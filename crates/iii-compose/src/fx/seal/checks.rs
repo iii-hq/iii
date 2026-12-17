@@ -37,6 +37,12 @@ pub const NETWORK_LIMIT: &str = "FX_SEAL_NETWORK_LIMIT";
 pub const OPERATOR_PLANE: &str = "FX_SEAL_OPERATOR_PLANE";
 /// A grant that is, holds or is under a protected project object.
 pub const PROTECTED: &str = "FX_SEAL_PROTECTED";
+/// The configuration of a sealed start holds a `${VAR}` reference that `config_override`
+/// does not write: only the operator's references expand in a sealed start.
+pub const CONFIG_REFERENCE: &str = "FX_SEAL_CONFIG_REFERENCE";
+/// Another container of the project resolves to the configuration name of a sealed worker:
+/// its starts would write the sealed run's entry.
+pub const CONFIG_SHARED: &str = "FX_SEAL_CONFIG_SHARED";
 /// No package identity for the worker.
 pub const NO_PACKAGE: &str = "FX_SEAL_NO_PACKAGE";
 /// The adapter refused the sealed start; no worker code ran.
@@ -59,7 +65,7 @@ pub const EVIDENCE_UNDELIVERED: &str = "FX_SEAL_EVIDENCE_UNDELIVERED";
 pub const BREACH_NOT_PERSISTED: &str = "FX_BREACH_NOT_PERSISTED";
 
 /// The refusals that a retry cannot change: no `restart:` attempt follows them.
-pub const PERMANENT: [&str; 14] = [
+pub const PERMANENT: [&str; 16] = [
     NEEDS_MANAGED_ENGINE,
     ADAPTER_UNSUPPORTED,
     NOT_COMPILED,
@@ -69,6 +75,8 @@ pub const PERMANENT: [&str; 14] = [
     NETWORK_LIMIT,
     OPERATOR_PLANE,
     PROTECTED,
+    CONFIG_REFERENCE,
+    CONFIG_SHARED,
     NO_PACKAGE,
     STOP_UNCONFIRMED,
     NEEDS_VM,

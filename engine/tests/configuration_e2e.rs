@@ -135,6 +135,7 @@ async fn register_set_get_round_trip_with_env_var_expansion() {
         .get_fn(ConfigurationGetInput {
             id: "iii-stream".into(),
             raw: false,
+            caller_worker_id: None,
         })
         .await;
     match read {
@@ -387,6 +388,7 @@ async fn ensure_seeds_once_then_preserves_and_fires_registered_event() {
         .get_fn(ConfigurationGetInput {
             id: "iii-stream".into(),
             raw: false,
+            caller_worker_id: None,
         })
         .await;
     match read {
@@ -407,6 +409,7 @@ async fn ensure_seeds_once_then_preserves_and_fires_registered_event() {
         .get_fn(ConfigurationGetInput {
             id: "iii-stream".into(),
             raw: false,
+            caller_worker_id: None,
         })
         .await;
     match read2 {
@@ -469,6 +472,7 @@ async fn migration_events_and_restart_preserve_the_entry() {
         .get_fn(ConfigurationGetInput {
             id: input.from_id.clone(),
             raw: true,
+            caller_worker_id: None,
         })
         .await
     {
@@ -479,6 +483,7 @@ async fn migration_events_and_restart_preserve_the_entry() {
         .get_fn(ConfigurationGetInput {
             id: input.to_id.clone(),
             raw: true,
+            caller_worker_id: None,
         })
         .await
     else {
@@ -520,6 +525,7 @@ async fn migration_events_and_restart_preserve_the_entry() {
         .get_fn(ConfigurationGetInput {
             id: "default-harness".into(),
             raw: true,
+            caller_worker_id: None,
         })
         .await
     else {

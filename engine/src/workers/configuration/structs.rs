@@ -143,6 +143,12 @@ pub struct ConfigurationGetInput {
     /// When `false` (default), expand `${VAR:default}` against the live process env.
     #[serde(default)]
     pub raw: bool,
+    /// Engine-injected id of the calling worker connection: a sealed run's read expands only
+    /// the references of its operator (iii fx). Never serialized, and skipped in the
+    /// published request format.
+    #[serde(default, rename = "_caller_worker_id", skip_serializing)]
+    #[schemars(skip)]
+    pub caller_worker_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

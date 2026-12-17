@@ -205,6 +205,7 @@ impl ConfigurationAdapter for BridgeAdapter {
                 ConfigurationGetInput {
                     id: id.to_string(),
                     raw: true,
+                    caller_worker_id: None,
                 },
             )
             .await
@@ -277,6 +278,7 @@ impl ConfigurationAdapter for BridgeAdapter {
                     ConfigurationGetInput {
                         id: view.id.clone(),
                         raw: true,
+                        caller_worker_id: None,
                     },
                 )
                 .await

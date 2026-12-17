@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 
 use super::testing::{self, TestSeal};
 use super::*;
+use crate::function::FunctionResult;
 use crate::protocol::Message;
 use crate::workers::observability::metrics::ensure_default_meter;
 
@@ -309,6 +310,7 @@ fn only_the_own_configuration_entry_is_reachable() {
         seal_id: SealId::try_from("0".repeat(32)).unwrap(),
         fx: None,
         config_name: Some("orders-orders".into()),
+        config_references: Default::default(),
     };
     let own = json!({"id": "orders-orders"});
     let other = json!({"id": "billing-billing"});
@@ -611,6 +613,7 @@ async fn a_read_after_the_lease_never_hides_the_transition_from_the_watcher() {
         seal_id: seal_id.clone(),
         fx: None,
         config_name: None,
+        config_references: Default::default(),
     });
     let digest = |byte: char| {
         ContentDigest::try_from(format!("sha256:{}", byte.to_string().repeat(64))).unwrap()
@@ -841,6 +844,7 @@ async fn the_watcher_keeps_watching_a_suspended_run() {
         seal_id: seal_id.clone(),
         fx: None,
         config_name: None,
+        config_references: Default::default(),
     });
     let digest = |byte: char| {
         ContentDigest::try_from(format!("sha256:{}", byte.to_string().repeat(64))).unwrap()
@@ -885,6 +889,7 @@ async fn a_control_call_after_the_armed_deadline_closes_the_bound_connections() 
         seal_id: seal_id.clone(),
         fx: None,
         config_name: None,
+        config_references: Default::default(),
     });
     let digest = |byte: char| {
         ContentDigest::try_from(format!("sha256:{}", byte.to_string().repeat(64))).unwrap()
@@ -1283,4 +1288,293 @@ async fn a_sealed_worker_observes_no_other_source() {
         assert!(refused(id), "{id}");
     }
     drop((guest_rx, host_rx, nameless_rx));
+}
+
+/// A configuration worker on `engine`, on files in a new folder.
+async fn configuration_worker(
+    engine: &Engine,
+) -> (
+    crate::workers::configuration::ConfigurationWorker,
+    tempfile::TempDir,
+) {
+    use crate::workers::configuration::adapters::{ConfigurationAdapter, fs::FsAdapter};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let adapter = Arc::new(
+        FsAdapter::new(Some(json!({ "directory": dir.path().to_str().unwrap() })))
+            .await
+            .expect("fs adapter"),
+    ) as Arc<dyn ConfigurationAdapter>;
+    let worker = crate::workers::configuration::ConfigurationWorker::for_test(
+        Arc::new(engine.clone()),
+        adapter,
+    );
+    (worker, dir)
+}
+
+/// `configuration::get` of `id` (not raw) by the connection `caller`, or by the engine.
+async fn read(
+    worker: &crate::workers::configuration::ConfigurationWorker,
+    id: &str,
+    caller: Option<Uuid>,
+) -> Result<Value, ErrorBody> {
+    use crate::workers::configuration::structs::ConfigurationGetInput;
+    match worker
+        .get_fn(ConfigurationGetInput {
+            id: id.into(),
+            raw: false,
+            caller_worker_id: caller.map(|id| id.to_string()),
+        })
+        .await
+    {
+        FunctionResult::Success(read) => Ok(read.value),
+        FunctionResult::Failure(error) => Err(error),
+        _ => panic!("get answers"),
+    }
+}
+
+async fn write(
+    worker: &crate::workers::configuration::ConfigurationWorker,
+    id: &str,
+    value: Value,
+    flush: bool,
+) {
+    use crate::workers::configuration::structs::ConfigurationSetInput;
+    let written = worker
+        .set_fn(ConfigurationSetInput {
+            id: id.into(),
+            value,
+            flush,
+        })
+        .await;
+    if let FunctionResult::Failure(error) = written {
+        panic!("set: {error:?}");
+    }
+}
+
+fn refused_reference(read: Result<Value, ErrorBody>, home: &str, path: &str) {
+    let error = read.expect_err("a reference the operator did not write must not expand");
+    assert_eq!(error.code, "FORBIDDEN");
+    assert!(error.message.contains("fx seal"), "{}", error.message);
+    assert!(
+        error
+            .message
+            .contains(&format!("{path} references ${{HOME}}")),
+        "{}",
+        error.message
+    );
+    assert!(!error.message.contains(home), "{}", error.message);
+}
+
+/// iii fx: a sealed run's read of its entry expands only the references that its operator
+/// writes in `config_override`, whatever value is active when it reads: a seed of an earlier
+/// unsealed run that surfaces when the start's injection drops, or a write after the start.
+/// Any other caller still reads the value expanded.
+#[tokio::test]
+async fn a_sealed_read_expands_only_the_operators_references() {
+    use crate::workers::configuration::{adapters::ExternalChange, structs::ConfigurationEntry};
+    ensure_default_meter();
+    let home = std::env::var("HOME").expect("HOME is set");
+    assert!(home.len() > 1, "a HOME to look for: {home:?}");
+    let engine = Engine::new();
+    testing::enable(&engine);
+    let mut seal = testing::new_seal("shop", "api", None);
+    seal.config_references = vec![iii_sandbox_contract::ConfigReference {
+        path: vec![iii_sandbox_contract::ConfigPathStep::Key("token".into())],
+        value: "Bearer ${HOME}".into(),
+    }];
+    testing::rearm(&engine, &seal).expect("arm");
+    let (guest, _rx) = testing::connect(&engine, &seal).await;
+    let (worker, _dir) = configuration_worker(&engine).await;
+    let id = "shop-api";
+
+    // An earlier unsealed run seeded the base with a reference; Compose's injection holds
+    // only the operator's.
+    let seed = ConfigurationEntry {
+        id: id.into(),
+        name: "api".into(),
+        description: String::new(),
+        schema: json!({"type": "object"}),
+        value: json!({"key": "${HOME}"}),
+        metadata: None,
+    };
+    worker.store.adapter().register(seed.clone()).await.unwrap();
+    worker
+        .store
+        .apply_external(&ExternalChange::Registered(seed))
+        .await;
+    write(&worker, id, json!({"token": "Bearer ${HOME}"}), false).await;
+    assert_eq!(
+        read(&worker, id, Some(guest.id)).await.unwrap(),
+        json!({"token": format!("Bearer {home}")}),
+        "the operator's reference expands"
+    );
+
+    // An edit of the stored base drops the injection: the seed surfaces.
+    let edited = ConfigurationEntry {
+        id: id.into(),
+        name: "api".into(),
+        description: String::new(),
+        schema: json!({"type": "object"}),
+        value: json!({"key": "${HOME}", "port": 1}),
+        metadata: None,
+    };
+    worker
+        .store
+        .adapter()
+        .register(edited.clone())
+        .await
+        .unwrap();
+    worker
+        .store
+        .apply_external(&ExternalChange::Updated { entry: edited })
+        .await;
+    refused_reference(read(&worker, id, Some(guest.id)).await, &home, "key");
+    // No sealed caller: unchanged.
+    assert_eq!(
+        read(&worker, id, None).await.unwrap(),
+        json!({"key": home, "port": 1})
+    );
+
+    // A write after the start: a saved value, and another container's injection under the
+    // same name.
+    write(
+        &worker,
+        id,
+        json!({"token": "Bearer ${HOME}", "extra": "${HOME}"}),
+        true,
+    )
+    .await;
+    refused_reference(read(&worker, id, Some(guest.id)).await, &home, "extra");
+    write(&worker, id, json!({"token": "${HOME}"}), false).await;
+    refused_reference(read(&worker, id, Some(guest.id)).await, &home, "token");
+    write(
+        &worker,
+        id,
+        json!({"token": "Bearer ${HOME}", "port": 2}),
+        false,
+    )
+    .await;
+    assert_eq!(
+        read(&worker, id, Some(guest.id)).await.unwrap(),
+        json!({"token": format!("Bearer {home}"), "port": 2})
+    );
+}
+
+/// iii fx: a run armed with no `config_references` expands no reference in a read.
+#[tokio::test]
+async fn a_sealed_run_with_no_listed_references_expands_none() {
+    ensure_default_meter();
+    let home = std::env::var("HOME").expect("HOME is set");
+    let engine = Engine::new();
+    testing::enable(&engine);
+    let seal = testing::arm(&engine, "shop", "api", None);
+    let (guest, _rx) = testing::connect(&engine, &seal).await;
+    let (worker, _dir) = configuration_worker(&engine).await;
+    write(
+        &worker,
+        "shop-api",
+        json!({"servers": [{"url": "x"}, {"url": "a ${HOME}"}]}),
+        false,
+    )
+    .await;
+    refused_reference(
+        read(&worker, "shop-api", Some(guest.id)).await,
+        &home,
+        "servers[1].url",
+    );
+    write(
+        &worker,
+        "shop-api",
+        json!({"port": 1, "name": "$HOME"}),
+        false,
+    )
+    .await;
+    assert_eq!(
+        read(&worker, "shop-api", Some(guest.id)).await.unwrap(),
+        json!({"port": 1, "name": "$HOME"}),
+        "no reference, nothing refused"
+    );
+}
+
+/// iii fx: a read whose stamped caller is no longer connected expands nothing: that caller
+/// may have been sealed, and the answer reaches no one.
+#[tokio::test]
+async fn a_read_by_a_gone_connection_expands_nothing() {
+    ensure_default_meter();
+    let engine = Engine::new();
+    let (worker, _dir) = configuration_worker(&engine).await;
+    write(&worker, "shop-api", json!({"port": 1}), false).await;
+    let gone = read(&worker, "shop-api", Some(Uuid::new_v4()))
+        .await
+        .expect_err("a gone caller");
+    assert_eq!(gone.code, "FORBIDDEN");
+    assert_eq!(
+        read(&worker, "shop-api", None).await.unwrap(),
+        json!({"port": 1})
+    );
+}
+
+/// iii fx: the arm of a run takes a bounded list of references.
+#[test]
+fn an_arm_with_too_many_references_is_refused() {
+    ensure_default_meter();
+    let engine = Engine::new();
+    testing::enable(&engine);
+    let reference = iii_sandbox_contract::ConfigReference {
+        path: vec![iii_sandbox_contract::ConfigPathStep::Key("k".into())],
+        value: "${X}".into(),
+    };
+    let mut seal = testing::new_seal("shop", "api", None);
+    seal.config_references =
+        vec![reference.clone(); iii_sandbox_contract::MAX_CONFIG_REFERENCES + 1];
+    let refused = testing::rearm(&engine, &seal).expect_err("too many");
+    assert_eq!(refused.code, FX_SEAL_INVALID);
+    let mut deep = reference;
+    deep.path = vec![
+        iii_sandbox_contract::ConfigPathStep::Index(0);
+        iii_sandbox_contract::MAX_CONFIG_PATH + 1
+    ];
+    seal.config_references = vec![deep];
+    assert_eq!(
+        testing::rearm(&engine, &seal).expect_err("too deep").code,
+        FX_SEAL_INVALID
+    );
+}
+
+/// iii fx: the event of `configuration::on-updated` that a sealed observer of its own entry
+/// gets never holds the value, so no reference in it is filled for the observer.
+#[tokio::test]
+async fn a_sealed_observer_gets_no_configuration_value() {
+    use crate::observer::events::{CONFIGURATION_ON_UPDATED, test_support};
+    let home = std::env::var("HOME").expect("HOME is set");
+    assert!(home.len() > 1, "a HOME to look for: {home:?}");
+    let engine = Arc::new(engine());
+    crate::observer::events::register_configuration_event_source(&engine);
+    let seal = testing::arm(&engine, "shop", "api", None);
+    let (guest, mut guest_rx) = testing::connect(&engine, &seal).await;
+    let features: Vec<String> = test_support::CAPTURE_ONLY
+        .iter()
+        .map(|feature| feature.to_string())
+        .collect();
+    assert!(guest.features.set(&features));
+    register(&engine, &guest, "shop::on-config").await;
+    let mut request =
+        test_support::request("config", CONFIGURATION_ON_UPDATED, "shop::on-config", None);
+    request.target.namespace = Some("shop".into());
+    test_support::observe_request(&engine, &guest, request).await;
+
+    let (worker, _dir) = configuration_worker(&engine).await;
+    write(
+        &worker,
+        "shop-api",
+        json!({"token": "${HOME}", "plain": "kept"}),
+        false,
+    )
+    .await;
+    let delivered = delivered_to(&mut guest_rx, 1).await;
+    let (_, data) = &delivered[0];
+    assert!(data.contains("shop-api"), "{data}");
+    for absent in [home.as_str(), "${HOME}", "kept", "\"value\""] {
+        assert!(!data.contains(absent), "{absent} in {data}");
+    }
 }

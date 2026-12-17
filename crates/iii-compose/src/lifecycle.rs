@@ -2397,6 +2397,9 @@ async fn start_sealed_inner(
         package,
         fx,
         config_name: Some(config.name.clone()),
+        config_references: crate::fx::seal::config_refs::operator_references(
+            container.config_override.as_ref(),
+        ),
     };
     let transport = std::sync::Arc::new(sealed_transport(ctx, key));
     run::SealedRun::start_until(
@@ -2978,6 +2981,27 @@ async fn resolve_config(
     shipped: Option<serde_yaml::Value>,
 ) -> Result<ResolvedConfig> {
     let name = container.resolved_config_name(ctx.project_namespace, key)?;
+    if container.fx.sealed
+        && let Some(other) = ctx.file.containers.iter().find_map(|(other, sibling)| {
+            (other != key
+                && sibling
+                    .resolved_config_name(ctx.project_namespace, other)
+                    .is_ok_and(|theirs| theirs == name))
+            .then_some(other)
+        })
+    {
+        return Err(sealed_refusal(
+            key,
+            crate::fx::seal::checks::Refusal::new(
+                crate::fx::seal::checks::CONFIG_SHARED,
+                format!(
+                    "the container '{other}' has the configuration name {name} too, and its \
+                     starts would write the entry of the sealed run; give the sealed worker a \
+                     config_name of its own"
+                ),
+            ),
+        ));
+    }
     if container.config_name.is_none() {
         let legacy = crate::configuration::legacy_config_name(ctx.project_namespace, key);
         ctx.engine.migrate_config(&legacy, &name).await?;
@@ -2999,11 +3023,24 @@ async fn resolve_config(
     // Lowest to highest: package defaults, current active value, compose override.
     // NOT_FOUND contributes nothing; transport/service failures still fail boot.
     let fetched = ctx.engine.fetch_config(&name).await?;
+    let sealed_shipped = container.fx.sealed.then(|| shipped.clone()).flatten();
     let value = resolve_config_value(shipped, fetched, container.config_override.clone());
 
     // GET supplies the current active value, not a forced reload from disk.
     // Omitting an override keeps that value, including after a worker restart.
     let value = execution_value(value);
+    if container.fx.sealed
+        && let Some(value) = &value
+    {
+        // iii fx: the engine fills a `${VAR}` from its own environment when the worker reads
+        // the value, so a sealed start passes only the references the operator writes.
+        crate::fx::seal::config_refs::operator_only(
+            value,
+            sealed_shipped.as_ref(),
+            container.config_override.as_ref(),
+        )
+        .map_err(|refusal| sealed_refusal(key, refusal))?;
+    }
     if let Some(value) = &value {
         ctx.engine.set_config(&name, value.clone()).await?;
     }
@@ -4307,6 +4344,150 @@ containers:
         )
         .await
         .unwrap_err()
+    }
+
+    /// iii fx: a sealed start expands only the `${VAR}` references that `config_override`
+    /// writes. A package default's or a stored value's reference refuses the start, for good,
+    /// before Compose injects the value; the operator's own reference passes.
+    #[tokio::test]
+    async fn a_sealed_start_expands_only_the_operators_configuration_references() {
+        use crate::fx::seal::checks::{CONFIG_REFERENCE, PERMANENT};
+        use crate::sandbox::tests::{answered, not_found};
+        async fn start(
+            sealed: bool,
+            stored: Option<serde_json::Value>,
+            shipped: Option<&str>,
+            overrides: &str,
+        ) -> (Result<ResolvedConfig>, Vec<serde_json::Value>) {
+            let sets = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = sets.clone();
+            let mut parts = SealedParts::with_engine(move |function, data| match function {
+                "configuration::get" => match &stored {
+                    Some(value) => answered(serde_json::json!({ "value": value })),
+                    None => {
+                        serde_json::json!({ "error": { "code": "NOT_FOUND", "message": "none" } })
+                    }
+                },
+                "configuration::set" => {
+                    seen.lock().unwrap().push(data["value"].clone());
+                    answered(serde_json::json!({}))
+                }
+                _ => not_found(),
+            })
+            .await;
+            parts.file = ComposeFile::parse(
+                &format!(
+                    "containers:\n  api:\n    worker: path://./api\n    config_name: api\n    \
+                     fx: {{sealed: {sealed}}}\n{overrides}"
+                ),
+                parts.dir.path().join("worker-compose.yaml"),
+            )
+            .unwrap();
+            let container = parts.file.containers["api"].clone();
+            let resolved = resolve_config(&parts.ctx(), &container, "api", shipped.map(yaml)).await;
+            let sets = sets.lock().unwrap().clone();
+            (resolved, sets)
+        }
+        let refused = |(resolved, sets): (Result<ResolvedConfig>, Vec<serde_json::Value>)| {
+            let error = resolved.err().expect("the sealed start goes on");
+            assert_eq!(error.code(), CONFIG_REFERENCE, "{error}");
+            assert!(PERMANENT.contains(&error.code()));
+            assert!(sets.is_empty(), "the value was injected: {sets:?}");
+            error.to_string()
+        };
+
+        // A package default that the operator did not write.
+        let error = refused(start(true, None, Some("token: ${GH_TOKEN}"), "").await);
+        assert!(
+            error.contains(
+                "the package default token references ${GH_TOKEN}; to pass it, write token: \
+                 ${GH_TOKEN} in config_override"
+            ),
+            "{error}"
+        );
+        // A stored value: an earlier unsealed run's seed, or an operator's set.
+        let stored = serde_json::json!({ "auth": { "key": "Bearer ${HOME}" }, "port": 1 });
+        let error = refused(start(true, Some(stored.clone()), None, "").await);
+        assert!(error.contains("the stored configuration auth.key references ${HOME}"));
+        // An override of another path does not cover it.
+        let other = "    config_override:\n      port: 2\n";
+        refused(start(true, Some(stored.clone()), None, other).await);
+
+        // The operator writes the same reference: it passes and is injected.
+        let operator = "    config_override:\n      auth:\n        key: Bearer ${HOME}\n";
+        let (resolved, sets) = start(true, Some(stored.clone()), None, operator).await;
+        resolved.expect("the operator's reference passes");
+        assert_eq!(sets, std::slice::from_ref(&stored));
+
+        // An unsealed start is unchanged.
+        let (resolved, sets) = start(false, Some(stored.clone()), None, "").await;
+        resolved.expect("an unsealed start expands every reference");
+        assert_eq!(sets, [stored]);
+
+        // The remedy works through the real merge: the operator writes the package's reference.
+        let operator = "    config_override:\n      token: ${GH_TOKEN}\n";
+        let (resolved, sets) = start(true, None, Some("token: ${GH_TOKEN}"), operator).await;
+        resolved.expect("the operator passes the package's reference");
+        assert_eq!(sets, [serde_json::json!({ "token": "${GH_TOKEN}" })]);
+    }
+
+    /// iii fx: a sealed container's configuration entry is its own. A start of another
+    /// container of the project that shares the name would inject that container's values,
+    /// references included, under the sealed run; the sealed start is refused for good.
+    #[tokio::test]
+    async fn a_sealed_start_refuses_a_configuration_name_another_container_shares() {
+        use crate::fx::seal::checks::{CONFIG_SHARED, PERMANENT};
+        use crate::sandbox::tests::{answered, not_found};
+        let check = |text: &str, expected: Option<&str>| {
+            let text = text.to_owned();
+            let expected = expected.map(str::to_owned);
+            async move {
+                let mut parts = SealedParts::with_engine(|function, _| match function {
+                    "configuration::get" => serde_json::json!({
+                        "error": { "code": "NOT_FOUND", "message": "none" }
+                    }),
+                    "configuration::set" => answered(serde_json::json!({})),
+                    _ => not_found(),
+                })
+                .await;
+                parts.file =
+                    ComposeFile::parse(&text, parts.dir.path().join("worker-compose.yaml"))
+                        .unwrap();
+                let container = parts.file.containers["api"].clone();
+                let resolved = resolve_config(&parts.ctx(), &container, "api", None).await;
+                match expected {
+                    None => {
+                        resolved.expect("no other container has the name");
+                    }
+                    Some(other) => {
+                        let error = resolved.err().expect("a shared name must be refused");
+                        assert_eq!(error.code(), CONFIG_SHARED, "{error}");
+                        assert!(PERMANENT.contains(&error.code()));
+                        assert!(error.to_string().contains(&format!("'{other}'")), "{error}");
+                    }
+                }
+            }
+        };
+        // An explicit name that a sibling also gives.
+        check(
+            "containers:\n  api: {worker: path://./api, config_name: shared, fx: {sealed: true}}\n  \
+             web: {worker: path://./web, config_name: shared}\n",
+            Some("web"),
+        )
+        .await;
+        // A sibling's explicit name equal to the sealed container's generated one.
+        check(
+            "containers:\n  api: {worker: path://./api, fx: {sealed: true}}\n  \
+             web: {worker: path://./web, config_name: shop-api}\n",
+            Some("web"),
+        )
+        .await;
+        check(
+            "containers:\n  api: {worker: path://./api, config_name: own, fx: {sealed: true}}\n  \
+             web: {worker: path://./web}\n",
+            None,
+        )
+        .await;
     }
 
     /// iii fx: a sealed worker on an engine Compose does not manage is refused before any call,

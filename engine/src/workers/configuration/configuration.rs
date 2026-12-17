@@ -491,6 +491,12 @@ impl ConfigurationWorker {
                         value: entry.value,
                     });
                 }
+                if let Some(refused) = self
+                    .engine
+                    .sealed_reference_refusal(input.caller_worker_id.as_deref(), &entry.value)
+                {
+                    return FunctionResult::Failure(refused);
+                }
 
                 // Validate the APPLIED (env-expanded + type-coerced) value, not
                 // the raw template. On failure we do NOT hand back a broken
@@ -924,6 +930,7 @@ mod tests {
             .get_fn(ConfigurationGetInput {
                 id: "iii-stream".into(),
                 raw: false,
+                caller_worker_id: None,
             })
             .await
         {
@@ -1044,6 +1051,7 @@ mod tests {
             .get_fn(ConfigurationGetInput {
                 id: "svc".into(),
                 raw: false,
+                caller_worker_id: None,
             })
             .await;
         match expanded {
@@ -1055,6 +1063,7 @@ mod tests {
             .get_fn(ConfigurationGetInput {
                 id: "svc".into(),
                 raw: true,
+                caller_worker_id: None,
             })
             .await;
         match raw {
@@ -1089,6 +1098,7 @@ mod tests {
             .get_fn(ConfigurationGetInput {
                 id: "iii-stream".into(),
                 raw: false,
+                caller_worker_id: None,
             })
             .await;
         match got {
@@ -1104,6 +1114,7 @@ mod tests {
             .get_fn(ConfigurationGetInput {
                 id: "iii-stream".into(),
                 raw: true,
+                caller_worker_id: None,
             })
             .await;
         match raw {
@@ -1150,6 +1161,7 @@ mod tests {
             .get_fn(ConfigurationGetInput {
                 id: "iii-stream".into(),
                 raw: false,
+                caller_worker_id: None,
             })
             .await;
         match got {
@@ -1192,6 +1204,7 @@ mod tests {
             .get_fn(ConfigurationGetInput {
                 id: "iii-stream".into(),
                 raw: false,
+                caller_worker_id: None,
             })
             .await;
         match got {
@@ -1368,6 +1381,7 @@ mod tests {
             .get_fn(ConfigurationGetInput {
                 id: "missing".into(),
                 raw: false,
+                caller_worker_id: None,
             })
             .await;
         match result {

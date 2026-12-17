@@ -226,6 +226,11 @@ pub struct SealArmRequest {
     /// and an observer of `configuration::on-updated` held to its events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_name: Option<String>,
+    /// The strings of the operator's `config_override` that hold a `${VAR}` reference, at their
+    /// paths. A `configuration::get` of the entry by the bound connection is refused when the
+    /// value holds any other reference. Absent: no reference expands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_references: Option<Vec<crate::ConfigReference>>,
 }
 
 /// [`SEAL_READY`].
