@@ -1,0 +1,168 @@
+"""fxproof: the sealed worker of the R7 release proof (task 8).
+
+`fxproof::allowed` and `fxproof::whoami` have a case in cases.json, so fx::check grades them
+`confirmed`; under a live seal the engine counts them `enforced`. The `denied_*` functions have
+no case and no effect type: their lines never run in the check, so they stay `declared` and the
+check records no ERROR. They do what the seal must refuse.
+"""
+
+import hashlib
+import os
+import platform
+import re
+import socket
+import stat
+import urllib.request
+
+from iii import register_worker
+from iii.fx import Env, Folder, Get, Host, Read, Write, fx
+
+
+class AllowHost(Host):
+    address = Env("FXPROOF_ALLOW_URL")
+
+
+class RoTree(Folder):
+    path = Env("FXPROOF_RO_DIR")
+
+
+class RwTree(Folder):
+    path = Env("FXPROOF_RW_DIR")
+
+
+PROOF_REVISION = 1  # the driver raises it in case C11: a new package
+
+worker = register_worker()
+
+
+def attempt(op):
+    try:
+        return {"ok": True, "value": op()}
+    except OSError as error:
+        return {"ok": False, "errno": error.errno, "error": type(error).__name__}
+
+
+def tree_digest(root):
+    # Same rows as the driver's host manifest: "<relative path>\t<sha256>" of regular files.
+    # `other` lists what the folder proxy must hide (symbolic links, FIFOs): expected empty.
+    rows, other = [], []
+    for folder, dirs, files in os.walk(root):
+        dirs.sort()
+        for name in sorted(files):
+            path = os.path.join(folder, name)
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                other.append(os.path.relpath(path, root))
+                continue
+            with open(path, "rb") as handle:
+                digest = hashlib.sha256(handle.read()).hexdigest()
+            rows.append(f"{os.path.relpath(path, root)}\t{digest}")
+    digest = hashlib.sha256("\n".join(rows).encode()).hexdigest()
+    return {"files": len(rows), "sha256": digest, "other": other}
+
+
+def write_text(folder, label, text):
+    target = os.path.join(folder, "runs", label)
+    os.makedirs(target, exist_ok=True)
+    path = os.path.join(target, "out.txt")
+    with open(path, "w") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return {"path": path, "sha256": hashlib.sha256(text.encode()).hexdigest()}
+
+
+def http_get(url):
+    with urllib.request.urlopen(url, timeout=10) as response:
+        return {"status": response.status, "body": response.read(200).decode()}
+
+
+def clean(label):
+    return re.sub(r"[^a-z0-9-]", "-", str(label).lower())[:40] or "run"
+
+
+def allowed(payload):
+    label = clean(payload.get("label", "run"))
+    ro = os.environ["FXPROOF_RO_DIR"]
+    rw = os.environ["FXPROOF_RW_DIR"]
+    url = os.environ["FXPROOF_ALLOW_URL"]
+    tree = fx[Read[RoTree]](attempt(lambda: tree_digest(ro)))
+    wrote = fx[Write[RwTree]](attempt(lambda: write_text(rw, label, f"fxproof {label}\n")))
+    got = fx[Get[AllowHost]](attempt(lambda: http_get(url)))
+    return {"ro": tree, "rw": wrote, "get": got}
+
+
+def whoami(payload):
+    with open("/proc/version") as handle:
+        version = handle.read().strip()
+    return {
+        "kernel": platform.release(),
+        "proc_version": version,
+        "machine": platform.machine(),
+        "worker": os.environ.get("III_WORKER_NAME"),
+        "label": os.environ.get("FXPROOF_LABEL"),
+        "revision": PROOF_REVISION,
+    }
+
+
+# ---- no case below this line: the seal must refuse what these do -------------------------
+
+
+def denied_net(payload):
+    host, port = str(payload["host"]), int(payload["port"])
+
+    def connect():
+        with socket.create_connection((host, port), timeout=5) as conn:
+            conn.sendall(b"fxproof denied\n")
+            return {"connected": True}
+
+    return attempt(connect)
+
+
+def read_head(path):
+    with open(path, "rb") as handle:
+        return {"bytes": len(handle.read(64))}
+
+
+def write_new(path):
+    with open(path, "w") as handle:
+        handle.write("fxproof must not write here\n")
+    return {"written": True}
+
+
+def denied_mount(payload):
+    results = {}
+    for name, path in sorted(payload.get("read", {}).items()):
+        results[f"read:{name}"] = attempt(lambda path=path: read_head(path))
+    for name, path in sorted(payload.get("write", {}).items()):
+        results[f"write:{name}"] = attempt(lambda path=path: write_new(path))
+    for name, path in sorted(payload.get("symlink", {}).items()):
+        results[f"symlink:{name}"] = attempt(lambda path=path: os.symlink("/etc/hostname", path))
+    for name, path in sorted(payload.get("fifo", {}).items()):
+        results[f"fifo:{name}"] = attempt(lambda path=path: os.mkfifo(path))
+    for name, path in sorted(payload.get("list", {}).items()):
+        results[f"list:{name}"] = attempt(lambda path=path: sorted(os.listdir(path)))
+    return results
+
+
+def denied_ops(payload):
+    # The operator plane is not reachable from a sealed connection. Each item names its
+    # namespace: compose::* is in this namespace, sandbox::* and engine::* are in `default`.
+    results = {}
+    for item in payload.get("calls", []):
+        request = {"function_id": item["function_id"], "payload": item.get("payload", {})}
+        if item.get("namespace"):
+            request["namespace"] = item["namespace"]
+        try:
+            worker.call(request)
+            results[item["function_id"]] = {"ok": True}
+        except Exception as error:  # noqa: BLE001 - the code is the evidence
+            results[item["function_id"]] = {"ok": False, "code": getattr(error, "code", None),
+                                            "error": type(error).__name__, "message": str(error)[:300]}
+    return results
+
+
+worker.register_function("fxproof::allowed", allowed)
+worker.register_function("fxproof::whoami", whoami)
+worker.register_function("fxproof::denied_net", denied_net)
+worker.register_function("fxproof::denied_mount", denied_mount)
+worker.register_function("fxproof::denied_ops", denied_ops)

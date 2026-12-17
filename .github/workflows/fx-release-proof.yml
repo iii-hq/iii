@@ -1,0 +1,259 @@
+# Release proof of sealed workers (iii fx, R7 task 8).
+#
+# Builds iii and iii-hq/workers at two refs, runs every case of the proof on disposable
+# GitHub-hosted runners (one job per lane), and uploads one JSON report per lane plus a compare.
+# The driver and the project live in .github/fx-release-proof/ (see WORKFLOWS.md).
+#
+# Manual triggers only:
+#   - workflow_dispatch (Actions tab or `gh workflow run`) with the inputs below. GitHub offers it
+#     only for a workflow file on the default branch.
+#   - a push to a branch named fx-release-proof/**. A push has no inputs: the refs are
+#     PUSH_III_REF and PUSH_WORKERS_REF below; edit them on the pushed branch.
+# No secret, no paid or self-hosted runner, read-only token.
+name: fx release proof
+
+on:
+  workflow_dispatch:
+    inputs:
+      iii_ref:
+        description: iii branch, tag or full commit SHA under test
+        required: true
+        default: feat/effects
+      workers_ref:
+        description: iii-hq/workers branch, tag or full commit SHA under test
+        required: true
+        default: feat/effects
+      state_version:
+        description: fx-enabled `state` release for case C15 (empty = gated)
+        required: false
+        default: ""
+  push:
+    branches:
+      - "fx-release-proof/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fx-release-proof-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PROOF_DIR: .github/fx-release-proof
+  # The refs of a push run.
+  PUSH_III_REF: feat/effects
+  PUSH_WORKERS_REF: feat/effects
+
+jobs:
+  # Offline checks of the driver before any build minute is spent.
+  selftest:
+    name: driver self-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the driver
+        run: bash "$PROOF_DIR/driver/selftest.sh"
+
+  refs:
+    name: resolve the refs under test
+    needs: selftest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      iii_sha: ${{ steps.resolve.outputs.iii_sha }}
+      workers_sha: ${{ steps.resolve.outputs.workers_sha }}
+      state_version: ${{ steps.resolve.outputs.state_version }}
+    steps:
+      - name: Resolve each ref to a commit
+        id: resolve
+        env:
+          EVENT: ${{ github.event_name }}
+          IN_III_REF: ${{ inputs.iii_ref }}
+          IN_WORKERS_REF: ${{ inputs.workers_ref }}
+          IN_STATE_VERSION: ${{ inputs.state_version }}
+        run: |
+          set -euo pipefail
+          if [[ $EVENT == workflow_dispatch ]]; then
+            iii_ref=$IN_III_REF workers_ref=$IN_WORKERS_REF state_version=$IN_STATE_VERSION
+          else
+            iii_ref=$PUSH_III_REF workers_ref=$PUSH_WORKERS_REF state_version=
+          fi
+          resolve() {
+            local repo=$1 ref=$2 rows sha
+            if [[ ! $ref =~ ^[A-Za-z0-9._/-]{1,200}$ || $ref == *..* ]]; then
+              echo "::error::not a ref: $ref" >&2; return 1
+            fi
+            if [[ $ref =~ ^[0-9a-f]{40}$ ]]; then echo "$ref"; return; fi
+            rows=$(git ls-remote "https://github.com/$repo.git" "refs/heads/$ref" "refs/tags/$ref" "refs/tags/$ref^{}")
+            # A peeled tag first, then a branch, then a tag.
+            sha=$(awk -v r="refs/tags/$ref^{}" '$2==r{print $1}' <<<"$rows")
+            [[ -n $sha ]] || sha=$(awk -v r="refs/heads/$ref" '$2==r{print $1}' <<<"$rows")
+            [[ -n $sha ]] || sha=$(awk -v r="refs/tags/$ref" '$2==r{print $1}' <<<"$rows")
+            if [[ ! $sha =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::$repo has no branch or tag $ref" >&2; return 1
+            fi
+            echo "$sha"
+          }
+          if [[ -n $state_version && ! $state_version =~ ^[0-9A-Za-z.+-]{1,64}$ ]]; then
+            echo "::error::not a version: $state_version"; exit 1
+          fi
+          iii_sha=$(resolve iii-hq/iii "$iii_ref")
+          workers_sha=$(resolve iii-hq/workers "$workers_ref")
+          {
+            echo "iii_sha=$iii_sha"
+            echo "workers_sha=$workers_sha"
+            echo "state_version=$state_version"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### Under test"
+            echo "| | ref | commit |"
+            echo "|---|---|---|"
+            echo "| iii | \`$iii_ref\` | \`$iii_sha\` |"
+            echo "| workers | \`$workers_ref\` | \`$workers_sha\` |"
+            echo "| state (C15) | \`${state_version:-none}\` | |"
+            echo "| proof | \`$GITHUB_REF_NAME\` | \`$GITHUB_SHA\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: build ${{ matrix.arch }}
+    needs: refs
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    steps:
+      - name: Require a hosted runner of the arch
+        env:
+          HOST_KIND: ${{ runner.environment }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          [[ $HOST_KIND == github-hosted && $(uname -m) == "$ARCH" ]] || { echo "::error::hosted $ARCH runner only"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          path: proof
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: iii-hq/iii
+          ref: ${{ needs.refs.outputs.iii_sha }}
+          path: src/iii
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: iii-hq/workers
+          ref: ${{ needs.refs.outputs.workers_sha }}
+          path: src/workers
+          persist-credentials: false
+      - name: Install the build packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libcap-ng-dev
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # No build cache: two release target folders per arch would evict the caches of the
+      # repository's CI from its shared 10 GB.
+      - name: Build the engine, the adapter and the Python SDK
+        run: bash "proof/$PROOF_DIR/driver/build.sh" src/iii src/workers out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fxproof-build-${{ matrix.arch }}
+          path: out
+          retention-days: 7
+          if-no-files-found: error
+
+  proof:
+    name: proof ${{ matrix.lane }}
+    needs: [refs, build]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    # aarch64-jail is extra evidence, never a claim: its result does not fail the run.
+    continue-on-error: ${{ !matrix.claim }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { lane: x86_64-vm, arch: x86_64, runner: ubuntu-24.04, claim: true }
+          - { lane: x86_64-jail, arch: x86_64, runner: ubuntu-24.04, claim: true }
+          - { lane: aarch64-jail, arch: aarch64, runner: ubuntu-24.04-arm, claim: false }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: proof
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: fxproof-build-${{ matrix.arch }}
+          path: build
+      - name: Prepare the runner
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q exfatprogs python3-venv
+          sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" /srv/fxproof
+      - name: Run the proof
+        env:
+          FXPROOF_III_REF: ${{ needs.refs.outputs.iii_sha }}
+          FXPROOF_WORKERS_REF: ${{ needs.refs.outputs.workers_sha }}
+          STATE_VERSION: ${{ needs.refs.outputs.state_version }}
+          LANE: ${{ matrix.lane }}
+        run: |
+          set -euo pipefail
+          args=(run --lane "$LANE" --build build --report "report-$LANE.json")
+          [[ -z $STATE_VERSION ]] || args+=(--state-version "$STATE_VERSION")
+          python3 -I "proof/$PROOF_DIR/driver/fxproof.py" "${args[@]}"
+      - name: Summary
+        if: always()
+        env:
+          LANE: ${{ matrix.lane }}
+        run: |
+          [[ -f report-$LANE.json ]] || exit 0
+          python3 -I "proof/$PROOF_DIR/driver/fxproof.py" summary "report-$LANE.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Collect logs
+        if: always()
+        run: bash "proof/$PROOF_DIR/driver/collect-logs.sh" logs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fxproof-report-${{ matrix.lane }}
+          path: |
+            report-${{ matrix.lane }}.json
+            logs
+          retention-days: 30
+
+  compare:
+    name: compare the lanes
+    needs: proof
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: fxproof-report-*
+          path: reports
+      - name: Compare the lanes
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          reports=(reports/fxproof-report-*/report-*.json)
+          rc=0
+          python3 -I "$PROOF_DIR/driver/compare.py" "${reports[@]}" --out compare.json --summary summary.md || rc=$?
+          cat summary.md >> "$GITHUB_STEP_SUMMARY" || true
+          exit "$rc"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fxproof-compare
+          path: compare.json
+          retention-days: 30

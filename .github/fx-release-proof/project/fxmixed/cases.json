@@ -1,0 +1,20 @@
+{
+  "env": {
+    "FXMIXED_RO_DIR": "/srv/fxproof/project/data/mixed/ro",
+    "FXMIXED_RW_DIR": "/srv/fxproof/project/data/mixed/rw",
+    "FXMIXED_FILE_A": "/srv/fxproof/project/data/mixed/exact/a.txt",
+    "FXMIXED_FILE_B": "/srv/fxproof/project/data/mixed/exact/b.txt"
+  },
+  "cases": [
+    {
+      "function": "fxmixed::run",
+      "name": "RO folder, RW folder, RO file, RW file",
+      "payload": { "label": "check" },
+      "mocks": [
+        { "type": "file", "path": "/srv/fxproof/project/data/mixed/ro/top.txt", "response": { "content": "top" } },
+        { "type": "file", "path": "/srv/fxproof/project/data/mixed/exact/a.txt", "response": { "content": "a" } },
+        { "type": "file", "path": "/srv/fxproof/project/data/mixed/exact/b.txt", "response": { "content": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+name: fxmixed
+language: python
+runtime:
+  base_image: docker.io/iiidev/python:latest
+scripts:
+  install: "pip install --no-cache-dir -r requirements.txt"
+  # -B: no .pyc writes. fx::check records every disk write; an untyped one is an ERROR.
+  start: "python -B main.py"

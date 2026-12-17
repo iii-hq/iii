@@ -1,0 +1,1455 @@
+#!/usr/bin/env python3
+"""Release proof of sealed workers (iii fx): run the cases on one runner and write one JSON report.
+
+  fxproof.py plan    [--lane L]                       print the cases of each lane (no side effect)
+  fxproof.py render  --phase P --out DIR [--set K=V]  render the compose file of one phase
+  fxproof.py run     --lane L --build DIR --report F  run the proof (disposable runner only)
+  fxproof.py run     --dry-run --lane L ...           check the plan and every rendered file only
+  fxproof.py summary REPORT                           print a Markdown table of one report
+
+`run` changes the host: a dummy network interface, /srv/fxproof, the mode of /dev/kvm, the jail
+root step, systemd units. It refuses to start outside a GitHub-hosted runner.
+Python 3.10+, standard library only. It never prints a token.
+"""
+
+import argparse
+import errno
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+SCHEMA = "fxproof-report/1"
+HERE = Path(__file__).resolve().parent
+PROJECT_SRC = HERE.parent / "project"
+
+WORK = Path("/srv/fxproof")
+PROJECT = WORK / "project"
+COMPOSE = PROJECT / "worker-compose.yaml"
+HOME = WORK / "home"
+BIN = WORK / "bin"
+LOGS = WORK / "logs"
+VENV = WORK / "venv"
+OUTSIDE = WORK / "outside"
+DATA = PROJECT / "data"
+RO, RW = DATA / "ro", DATA / "rw"
+MIXED = DATA / "mixed"
+EXFAT = DATA / "exfat"
+ADAPTER = PROJECT / "adapter" / "sandbox-libkrun"
+STATE_DIR = PROJECT / ".iii" / "compose" / "fxproof"
+
+ENGINE_PORT = 49934
+ENGINE = f"ws://127.0.0.1:{ENGINE_PORT}"
+NS = "fxproof"
+IFACE = "fxproof0"
+# Outside the guest DNS alias pool of the sealed network (198.18.0.1-198.18.16.0).
+LISTEN_IP = "198.19.0.1"
+ALLOW_PORT, DENY_PORT = 18081, 18082
+OWNER_PORTS = {49190, 3111, 3112}  # never used here; checked so an edit cannot reach them
+KVM_RULE = Path("/etc/udev/rules.d/99-fxproof-kvm.rules")
+FXPROOF_FUNCTIONS = ["fxproof::allowed", "fxproof::whoami", "fxproof::denied_net",
+                     "fxproof::denied_mount", "fxproof::denied_ops"]
+CONFIRMED = ["fxproof::allowed", "fxproof::whoami"]
+EXACT_GAP = "exact-file mediation requires an exclusively managed private tmpfs placement"
+CODE_RE = re.compile(r"\b(FX_[A-Z_]+|FORBIDDEN|S\d{3})\b")
+READY_RE = re.compile(r"(\S+): sealed run ready: boundary (\w+), seal (sha256:[0-9a-f]{64})")
+BUILD_RE = re.compile(r"iii: build (jail|VM) on (\S+)")
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+# `kvm`: /dev/kvm is read-write for the runner user for the whole lane (else mode 0600, closed
+# before the first build, so builds and sealed starts take the jail). `claim`: the release claims
+# this platform; a lane that is not a claim is extra evidence only.
+LANES = {
+    "x86_64-vm": {"arch": "x86_64", "seal": "vm", "kvm": True, "claim": True},
+    "x86_64-jail": {"arch": "x86_64", "seal": "jail", "kvm": False, "claim": True},
+    "aarch64-jail": {"arch": "aarch64", "seal": "jail", "kvm": False, "claim": False},
+}
+JAIL_LANES = ["x86_64-jail", "aarch64-jail"]
+
+PHASES = {
+    "base": ["sandbox-libkrun"],
+    "seal": ["sandbox-libkrun", "fxproof", "fxcaller"],
+    "plain": ["sandbox-libkrun", "fxplain"],
+    "mixed": ["sandbox-libkrun", "fxmixed"],
+    "slow": ["sandbox-libkrun", "fxslow"],
+    "state": ["sandbox-libkrun", "state"],
+}
+
+# The env variants the cases render (render() checks each in --dry-run).
+SEAL_V2 = {"FXPROOF_LABEL": "v2"}
+C9_ENV = dict(SEAL_V2, FXPROOF_ALLOW_URL="http://localhost:18081/allow")
+C13_VARIANTS = {
+    "a_outside_host_roots": ({"FXPROOF_RO_DIR": str(OUTSIDE)}, ["FX_SEAL_START_REFUSED"], ["S501"]),
+    "b_rw_holds_compose_state": ({"FXPROOF_RW_DIR": str(PROJECT)}, ["FX_SEAL_PROTECTED"], []),
+    "c_exfat_root": ({"FXPROOF_RO_DIR": str(EXFAT)}, ["FX_SEAL_START_REFUSED"], ["S305", "S501"]),
+    "d_rw_holds_ro_grant": ({"FXPROOF_RW_DIR": str(DATA)}, ["FX_SEAL_START_REFUSED", "FX_SEAL_NOT_COMPILED"],
+                            ["S305", "S501"]),
+}
+
+# (id, title, method, lanes or None for all, cases that must pass first)
+CASES = [
+    ("S0", "preflight: platform, revisions, binaries", "s0_preflight", None, []),
+    ("S1", "install the binaries, the project and the wheels", "s1_install", None, ["S0"]),
+    ("S2", "fixtures: dummy interface, listeners, folders, files, exFAT", "s2_fixtures", None, ["S1"]),
+    ("C2", "KVM mode, root step and adapter::info (boundaries, worker.seal, seal_limits)", "c2_root_step", None, ["S2"]),
+    ("C3", "fx::check of fxproof and fxmixed (grades, boundary, same bytes in a jail)", "c3_check", None, ["C2"]),
+    ("C4", "sealed start: the identical request, the observed boundary", "c4_sealed_start", None, ["C3"]),
+    ("CB1", "jail build: the build log, the image the jail start takes, writable mounts", "cb1_jail_build", JAIL_LANES, ["C4"]),
+    ("C1", "refusal when no sealed backend is available", "c1_no_backend", None, ["C4"]),
+    ("C5", "allowed actions: RO tree, RW write, allowed address, enforced", "c5_allowed", None, ["C4"]),
+    ("C6", "denied mount and operator-plane actions: errnos, refusals, no breach", "c6_denied_mount", None, ["C4"]),
+    ("C7", "denied address: breach, event, listing, unknown, FX_DENIED, file 0600", "c7_breach", None, ["C4"]),
+    ("C8", "persisted downgrade: restart, configuration change, engine restart", "c8_persisted", None, ["C7"]),
+    ("C9", "failed configuration change: refused, no unsealed fallback", "c9_failed_config", None, ["C4"]),
+    ("C10", "operator clear", "c10_clear", None, ["C7"]),
+    ("C11", "breach again, then a new package clears it", "c11_new_package", None, ["C4"]),
+    ("C12", "no-seal regression: an unsealed VM worker", "c12_no_seal", ["x86_64-vm"], ["C2"]),
+    ("C13", "refused mounts: outside roots, protected, exFAT, writable folder over a grant", "c13_refused_mounts", None, ["C4"]),
+    ("C14", "mixed run: RO folder + RW folder + exact RO file + exact RW file", "c14_mixed", None, ["C3"]),
+    ("C15", "real registry worker: state, sealed", "c15_state", None, ["C2"]),
+    ("CB2", "jail build cancelled by compose::down: no process, no cgroup leaf, no image", "cb2_build_cancel", JAIL_LANES, ["C2"]),
+]
+
+# --------------------------------------------------------------------------------------------
+# rendering (pure: used by `render`, `plan`, `run --dry-run` and `run`)
+
+
+def render(phase, overrides=None, state_version=None, src=PROJECT_SRC):
+    """The compose text of one phase: keep the blocks of the phase, replace whole env lines."""
+    keep = set(PHASES[phase])
+    out, current = [], None
+    for line in (src / "worker-compose.yaml").read_text().splitlines():
+        start = re.match(r"\s*# >>> (\S+)$", line)
+        end = re.match(r"\s*# <<< (\S+)$", line)
+        if start:
+            current = start.group(1)
+            continue
+        if end:
+            current = None
+            continue
+        if current is None or current in keep:
+            out.append(line)
+    text = "\n".join(out) + "\n"
+    for key, value in (overrides or {}).items():
+        pattern = re.compile(rf'^(\s+){re.escape(key)}: ".*"$', re.M)
+        if not pattern.search(text):
+            raise ValueError(f"no env line {key} in phase {phase}")
+        text = pattern.sub(lambda m: f'{m.group(1)}{key}: {json.dumps(value)}', text)
+    if "@@STATE_VERSION@@" in text:
+        if not state_version:
+            raise ValueError("phase state needs --state-version")
+        text = text.replace("@@STATE_VERSION@@", state_version)
+    if any(f":{port}" in text for port in OWNER_PORTS):
+        raise ValueError("an owner port appears in the rendered compose file")
+    return text
+
+
+def tree_manifest(root):
+    """The rows of the guest's tree_digest: regular files only, in walk order."""
+    rows = []
+    for folder, dirs, files in os.walk(root):
+        dirs.sort()
+        for name in sorted(files):
+            path = os.path.join(folder, name)
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                continue
+            rows.append(f"{os.path.relpath(path, root)}\t{sha256_file(path)}")
+    return {"files": len(rows), "sha256": hashlib.sha256("\n".join(rows).encode()).hexdigest()}
+
+
+def block_of(text, name):
+    """The lines of one container block of a rendered compose file."""
+    lines, inside = [], False
+    for line in text.splitlines():
+        if re.match(rf"  {re.escape(name)}:$", line):
+            inside = True
+        elif inside and re.match(r"  \S", line):
+            break
+        if inside:
+            lines.append(line)
+    if not lines:
+        raise ValueError(f"no container {name}")
+    return "\n".join(lines) + "\n"
+
+
+def env_of(text, name):
+    env = {}
+    for line in block_of(text, name).splitlines():
+        m = re.match(r'      (\w+): "(.*)"$', line)
+        if m:
+            env[m.group(1)] = m.group(2)
+    return env
+
+
+def sha256_file(path):
+    with open(path, "rb") as handle:
+        return hashlib.sha256(handle.read()).hexdigest()
+
+
+def sha256_text(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def parse_json(text):
+    text = (text or "").strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        start = min([i for i in (text.find("{"), text.find("[")) if i >= 0], default=-1)
+        if start < 0:
+            return None
+        try:
+            return json.loads(text[start:])
+        except ValueError:
+            return None
+
+
+def error_of(stderr):
+    """The `Error: {code, message, ...}` line that `iii call` prints for a remote error."""
+    for line in reversed((stderr or "").splitlines()):
+        if line.startswith("Error: "):
+            body = parse_json(line[len("Error: "):])
+            return body if isinstance(body, dict) else {"message": line[len("Error: "):]}
+    return None
+
+
+def walk_dicts(value):
+    if isinstance(value, dict):
+        yield value
+        for item in value.values():
+            yield from walk_dicts(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from walk_dicts(item)
+
+
+def codes_in(value):
+    return sorted(set(CODE_RE.findall(value if isinstance(value, str) else json.dumps(value))))
+
+
+# --------------------------------------------------------------------------------------------
+# host helpers
+
+
+class Host:
+    def __init__(self, log_path):
+        self.log_path = log_path
+        # No III_URL: with it, Compose would start no engine of its own (FX_SEAL_NEEDS_MANAGED_ENGINE).
+        self.env = {
+            "HOME": str(HOME),
+            "PATH": f"{BIN}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "LANG": "C.UTF-8",
+            "NO_COLOR": "1",
+        }
+
+    def log(self, line):
+        with open(self.log_path, "a") as handle:
+            handle.write(f"{time.strftime('%H:%M:%S')} {line}\n")
+
+    def run(self, cmd, timeout=120, check=False, input_text=None):
+        self.log("$ " + " ".join(str(c) for c in cmd))
+        try:
+            proc = subprocess.run([str(c) for c in cmd], capture_output=True, text=True,
+                                  timeout=timeout, env=self.env, input=input_text)
+        except subprocess.TimeoutExpired as error:
+            self.log(f"  timeout after {timeout}s")
+            if check:
+                raise
+            out = error.stdout.decode(errors="replace") if isinstance(error.stdout, bytes) else (error.stdout or "")
+            err = error.stderr.decode(errors="replace") if isinstance(error.stderr, bytes) else (error.stderr or "")
+            return subprocess.CompletedProcess(cmd, 124, out, err)
+        self.log(f"  rc={proc.returncode} out={proc.stdout[-600:]!r} err={proc.stderr[-600:]!r}")
+        if check and proc.returncode != 0:
+            raise RuntimeError(f"{cmd[0]} failed ({proc.returncode}): {proc.stderr[-800:]}")
+        return proc
+
+    def sudo(self, cmd, **kw):
+        return self.run(["sudo", "-n", *cmd], **kw)
+
+
+class Iii:
+    """The iii CLI. `compose::*`, `fx::check` and the workers are in namespace fxproof (the
+    daemon's); `engine::*` and `sandbox::*` are in `default`."""
+
+    def __init__(self, host):
+        self.host = host
+        self.bin = BIN / "iii"
+
+    def call(self, function_id, payload=None, ns=None, timeout_ms=60000):
+        cmd = [self.bin, "call", function_id, "--engine", ENGINE, "--timeout-ms", str(timeout_ms),
+               "--no-follow", "--json", json.dumps(payload or {})]
+        if ns:
+            cmd += ["--namespace", ns]
+        proc = self.host.run(cmd, timeout=timeout_ms / 1000 + 30)
+        error = error_of(proc.stderr) if proc.returncode else None
+        return {"rc": proc.returncode, "result": parse_json(proc.stdout) if proc.returncode == 0 else None,
+                "error": error, "code": (error or {}).get("code"),
+                "text": (proc.stdout + "\n" + proc.stderr).strip()[-1500:]}
+
+    def ok(self, function_id, payload=None, ns=None, timeout_ms=60000):
+        res = self.call(function_id, payload, ns, timeout_ms)
+        if res["rc"] != 0:
+            raise RuntimeError(f"{function_id}: rc={res['rc']} {res['text'][-600:]}")
+        return res["result"] if res["result"] is not None else {}
+
+    def help_effects(self, function_id, ns=NS):
+        proc = self.host.run([self.bin, "call", function_id, "--help", "--engine", ENGINE, "--namespace", ns])
+        text = ANSI_RE.sub("", proc.stdout).replace("`", "").replace("*", "")
+        # termimad wraps at 50 columns off a terminal: join the paragraph that starts with Effects.
+        lines, found = [], False
+        for line in text.splitlines():
+            if "Effects:" in line:
+                found = True
+            if found:
+                if not line.strip():
+                    break
+                lines.append(line.strip())
+        return " ".join(lines) or None
+
+    def grades(self, function_ids, ns=NS):
+        res = self.call("engine::functions::info", {"function_ids": function_ids, "namespace": ns})
+        found = {}
+        for row in (res["result"] or {}).get("functions", []):
+            if row.get("function_id") in function_ids:
+                found[row["function_id"]] = row.get("grade") or row.get("error")
+        return {fid: found.get(fid) for fid in function_ids}
+
+    def status(self):
+        res = self.call("compose::status", {"file": str(COMPOSE)}, ns=NS, timeout_ms=15000)
+        return res["result"] or {}
+
+    def container(self, name):
+        for row in self.status().get("containers", []):
+            if row.get("container") == name:
+                return row
+        return None
+
+    def adapter_info(self):
+        res = self.call("sandbox::adapter::info", timeout_ms=30000)
+        return (res["result"] or {}).get("info") or {}, res
+
+
+# --------------------------------------------------------------------------------------------
+# listeners on the dummy interface: the allowed HTTP address and the denied TCP address
+
+
+class Listeners:
+    def __init__(self):
+        self.allow, self.deny = [], []
+        self._lock = threading.Lock()
+
+    def start(self):
+        owner = self
+
+        class Allow(BaseHTTPRequestHandler):
+            def do_GET(self):
+                with owner._lock:
+                    owner.allow.append({"at": time.time(), "peer": self.client_address[0], "path": self.path})
+                body = b"allowed"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer((LISTEN_IP, ALLOW_PORT), Allow)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((LISTEN_IP, DENY_PORT))
+        sock.listen(16)
+
+        def accept():
+            while True:
+                conn, peer = sock.accept()
+                conn.settimeout(2)
+                try:
+                    head = conn.recv(64)
+                except OSError:
+                    head = b""
+                conn.close()
+                with owner._lock:
+                    owner.deny.append({"at": time.time(), "peer": peer[0], "head": head.decode(errors="replace")})
+
+        threading.Thread(target=accept, daemon=True).start()
+
+    def counts(self):
+        with self._lock:
+            return {"allow": len(self.allow), "deny": len(self.deny)}
+
+
+# --------------------------------------------------------------------------------------------
+# the proof
+
+
+class Gated(Exception):
+    pass
+
+
+class KnownGap(Exception):
+    pass
+
+
+class Proof:
+    def __init__(self, args):
+        self.args = args
+        self.lane = dict(LANES[args.lane], name=args.lane)
+        self.slug = args.lane.replace("_", "-")
+        self.report = {
+            "schema": SCHEMA, "lane": args.lane, "claim": self.lane["claim"],
+            "expected_boundary": self.lane["seal"], "observed_boundary": None,
+            "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "revisions": {k: os.environ.get(k) for k in ("FXPROOF_III_REF", "FXPROOF_WORKERS_REF", "GITHUB_SHA")},
+            "decisions": {}, "cases": [],
+        }
+        if args.dry_run:
+            return
+        args.build = str(Path(args.build).resolve())
+        args.report = str(Path(args.report).resolve())
+        os.umask(0o022)  # the adapter refuses group- or other-writable state folders
+        LOGS.mkdir(parents=True, exist_ok=True)
+        self.host = Host(LOGS / "driver.log")
+        self.iii = Iii(self.host)
+        self.listeners = Listeners()
+        self.unit = 0
+        self.unit_name = None
+        self.current = None  # (phase, overrides, controllers) of the live Compose
+
+    # ---- the case runner
+
+    def run(self):
+        for cid, title, method, lanes, needs in CASES:
+            self.case(cid, title, getattr(self, method), lanes, needs)
+        if not self.args.dry_run:
+            self.down()
+        self.report["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self.save()
+        return 1 if self.report["summary"]["fail"] else 0
+
+    def case(self, cid, title, fn, lanes, needs):
+        if self.args.only and cid not in self.args.only:
+            return
+        row = {"id": cid, "title": title, "status": "pass", "expected": None, "observed": None,
+               "evidence": {}, "seconds": 0.0}
+        began = time.monotonic()
+        statuses = {c["id"]: c["status"] for c in self.report["cases"]}
+        try:
+            if lanes and self.args.lane not in lanes:
+                raise Gated(f"runs on {', '.join(lanes)} only")
+            missing = [n for n in needs if n in statuses and statuses[n] != "pass"]
+            if self.args.dry_run:
+                row["status"], row["reason"] = "skip", "dry run"
+            elif missing:
+                row["status"], row["reason"] = "skip", f"needs {', '.join(missing)} to pass"
+            else:
+                self.host.log(f"==== {cid} {title}")
+                out = fn(row) or {}
+                row.update({k: v for k, v in out.items() if k in ("expected", "observed", "evidence")})
+                if out.get("failures"):
+                    row["status"] = "fail"
+                    row["failures"] = out["failures"]
+        except Gated as reason:
+            row["status"], row["reason"] = "gated", str(reason)
+        except KnownGap as reason:
+            row["status"], row["reason"] = "known-gap", str(reason)
+        except Exception as error:  # noqa: BLE001 - the report keeps every failure
+            row["status"] = "fail"
+            row["error"] = f"{type(error).__name__}: {error}"
+            row["traceback"] = traceback.format_exc()[-2000:]
+        row["seconds"] = round(time.monotonic() - began, 1)
+        self.report["cases"].append(row)
+        self.save()
+        if not self.args.dry_run:
+            self.host.log(f"==== {cid}: {row['status']}")
+
+    def save(self):
+        cases = self.report["cases"]
+        self.report["summary"] = {s: sum(1 for c in cases if c["status"] == s)
+                                  for s in ("pass", "fail", "gated", "known-gap", "skip")}
+        if not self.args.dry_run:
+            Path(self.args.report).write_text(json.dumps(self.report, indent=2, sort_keys=True))
+
+    # ---- platform control (test-only; disposable runner)
+
+    def kvm(self, open_it):
+        """Open /dev/kvm to the runner user (udev rule, mode 0666) or close it (mode 0600)."""
+        if not Path("/dev/kvm").exists():
+            return False
+        if open_it:
+            self.host.sudo(["tee", str(KVM_RULE)], check=True,
+                           input_text='KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"\n')
+            self.host.sudo(["udevadm", "control", "--reload-rules"], check=True)
+            self.host.sudo(["udevadm", "trigger", "--name-match=kvm"], check=True)
+            self.host.sudo(["chmod", "0666", "/dev/kvm"], check=True)
+        else:
+            self.host.sudo(["rm", "-f", str(KVM_RULE)], check=True)
+            self.host.sudo(["udevadm", "control", "--reload-rules"], check=True)
+            self.host.sudo(["chmod", "0600", "/dev/kvm"], check=True)
+        time.sleep(1)
+        return self.kvm_usable()
+
+    @staticmethod
+    def kvm_usable():
+        try:
+            fd = os.open("/dev/kvm", os.O_RDWR | os.O_CLOEXEC)
+        except OSError:
+            return False
+        os.close(fd)
+        return True
+
+    # ---- Compose under a delegated cgroup (both sealed backends and the jail build need one)
+
+    def up(self, phase, overrides=None, wait=(), controllers=True, timeout=1200):
+        self.down()
+        COMPOSE.write_text(render(phase, overrides, self.args.state_version))
+        self.unit += 1
+        self.unit_name = f"fxproof-compose-{self.unit}"
+        log = LOGS / f"{self.unit_name}.log"
+        env = dict(self.host.env, III_FX_SANDBOX_ADAPTER=str(ADAPTER),
+                   FXPROOF_CONTROLLERS="1" if controllers else "0")
+        cmd = ["systemd-run", f"--unit={self.unit_name}", "--collect", "--service-type=exec",
+               f"--uid={os.getuid()}", f"--gid={os.getgid()}", f"--working-directory={PROJECT}",
+               "-p", "Delegate=cpu memory pids", "-p", "UMask=0022", "-p", "TimeoutStopSec=60",
+               "-p", f"StandardOutput=append:{log}", "-p", f"StandardError=append:{log}"]
+        cmd += [f"--setenv={k}={v}" for k, v in env.items()]
+        cmd += ["/bin/bash", str(BIN / "delegate.sh"), str(BIN / "iii"), "compose", "--up", "-f", str(COMPOSE)]
+        self.host.sudo(cmd, check=True)
+        self.current = (phase, dict(overrides or {}), controllers)
+        self.wait_engine()
+        self.wait_state("sandbox-libkrun", {"ready"}, 300)
+        for name in wait:
+            self.wait_state(name, {"ready", "failed", "stopped"}, timeout)
+
+    def ensure(self, phase, overrides=None, wait=(), controllers=True):
+        """Bring a phase up unless the live Compose already runs it with the same env."""
+        if self.current == (phase, dict(overrides or {}), controllers) and self.engine_answers():
+            return
+        self.up(phase, overrides, wait, controllers)
+
+    def down(self):
+        if self.unit_name is None:
+            return
+        self.host.run([BIN / "iii", "kill", "--compose", str(COMPOSE)], timeout=120)
+        self.host.sudo(["systemctl", "stop", self.unit_name], timeout=90)
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and self.port_open(ENGINE_PORT):
+            time.sleep(1)
+        self.current = None
+
+    @staticmethod
+    def port_open(port):
+        with socket.socket() as sock:
+            sock.settimeout(0.5)
+            return sock.connect_ex(("127.0.0.1", port)) == 0
+
+    def engine_answers(self):
+        return self.port_open(ENGINE_PORT) and self.iii.call("compose::status", {"file": str(COMPOSE)},
+                                                             ns=NS, timeout_ms=5000)["rc"] == 0
+
+    def wait_engine(self, timeout=240):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.engine_answers():
+                return
+            if self.unit_name and self.host.run(["systemctl", "is-active", "--quiet", self.unit_name]).returncode:
+                raise RuntimeError(f"{self.unit_name} ended: {self.unit_tail()}")
+            time.sleep(2)
+        raise RuntimeError(f"the managed engine did not answer compose::status: {self.unit_tail()}")
+
+    def unit_tail(self, lines=30):
+        log = LOGS / f"{self.unit_name}.log"
+        try:
+            return "\n".join(log.read_text(errors="replace").splitlines()[-lines:])
+        except OSError:
+            return ""
+
+    def wait_state(self, name, states, timeout=1200):
+        deadline = time.monotonic() + timeout
+        row = None
+        while time.monotonic() < deadline:
+            row = self.iii.container(name)
+            if row and row.get("state") in states:
+                return row
+            time.sleep(3)
+        raise RuntimeError(f"{name} did not reach {sorted(states)}: {row}")
+
+    def ready(self, name, timeout=1200):
+        row = self.wait_state(name, {"ready", "failed", "stopped"}, timeout)
+        if row.get("state") != "ready":
+            raise RuntimeError(f"{name} is {row.get('state')}: {row.get('last_error')}")
+        return row
+
+    def restart(self, name):
+        return self.iii.call("compose::restart", {"file": str(COMPOSE), "container": name}, ns=NS,
+                             timeout_ms=900000)
+
+    def seal(self, overrides=None, controllers=True):
+        """The seal phase with fxproof and fxcaller (the lane's KVM mode is set once, in C2)."""
+        self.ensure("seal", overrides, wait=["fxproof", "fxcaller"], controllers=controllers)
+
+    def logs_text(self):
+        """Compose output: the unit logs of this run and the project's log files."""
+        parts = []
+        paths = list(LOGS.glob("fxproof-compose-*.log")) + list((PROJECT / ".iii").rglob("*.log*"))
+        for path in sorted(paths, key=lambda p: p.stat().st_mtime):
+            try:
+                parts.append(path.read_text(errors="replace"))
+            except OSError:
+                pass
+        return "\n".join(parts)
+
+    # ---- evidence
+
+    def host_processes(self):
+        """Processes of the runner uid: argv, /dev/kvm holder, user namespace, uid_map (sudo:
+        the VMM is not dumpable)."""
+        script = (
+            "import json,os\n"
+            "uid=int(os.environ['FXUID']);init=os.readlink('/proc/1/ns/user');rows=[]\n"
+            "for p in os.listdir('/proc'):\n"
+            " if not p.isdigit(): continue\n"
+            " d='/proc/'+p\n"
+            " try:\n"
+            "  if os.stat(d).st_uid!=uid: continue\n"
+            "  fds=[]\n"
+            "  for f in os.listdir(d+'/fd'):\n"
+            "   try: fds.append(os.readlink(d+'/fd/'+f))\n"
+            "   except OSError: pass\n"
+            "  argv=[a.decode(errors='replace') for a in open(d+'/cmdline','rb').read().split(b'\\0') if a]\n"
+            "  rows.append({'pid':int(p),'comm':open(d+'/comm').read().strip(),'argv':argv[:4],"
+            "'kvm':'/dev/kvm' in fds,'userns_init':os.readlink(d+'/ns/user')==init,"
+            "'uid_map':' '.join(open(d+'/uid_map').read().split())})\n"
+            " except OSError: pass\n"
+            "print(json.dumps(rows))\n")
+        proc = self.host.sudo(["env", f"FXUID={os.getuid()}", "python3", "-I", "-c", script], timeout=60)
+        return parse_json(proc.stdout) or []
+
+    def boundary(self, name, whoami):
+        rows = self.host_processes()
+        vmm = [r for r in rows if any("__sealed-vmm" in a for a in r["argv"])]
+        kvm_vmm = [r for r in vmm if r["kvm"]]
+        jailed = [r for r in rows if not r["userns_init"] and r["comm"].startswith("python")]
+        host_kernel = platform.release()
+        guest_kernel = (whoami or {}).get("kernel")
+        status = (self.iii.container(name) or {}).get("boundary")
+        ready = [m for m in READY_RE.findall(self.logs_text()) if m[0] == name]
+        line = ready[-1] if ready else None
+        host_view = None
+        if kvm_vmm and guest_kernel and guest_kernel != host_kernel:
+            host_view = "vm"
+        elif jailed and not vmm and guest_kernel == host_kernel:
+            host_view = "jail"
+        views = {"compose_status": status, "ready_line": line[1] if line else None, "host": host_view}
+        seen = status if len(set(views.values())) == 1 else None
+        evidence = {"views": views, "host_kernel": host_kernel, "guest": whoami,
+                    "sealed_vmm_with_kvm": kvm_vmm[:4], "python_in_child_userns": jailed[:4],
+                    "ready_line": " ".join(line) if line else None}
+        return seen, evidence, (line[2] if line else None)
+
+    def breaches(self, worker="fxproof"):
+        return self.iii.call("engine::fx::breaches", {"namespace": NS, "worker": worker})["result"] or {}
+
+    def breach_file(self):
+        path = Path(self.iii.status().get("state_dir") or STATE_DIR) / "fx-breaches.v1.json"
+        if not path.exists():
+            return {"path": str(path), "exists": False}
+        return {"path": str(path), "exists": True, "mode": oct(stat.S_IMODE(path.stat().st_mode))}
+
+    def tier(self, target, payload=None):
+        res = self.iii.call("fxcaller::call", {"target": target, "payload": payload or {}}, ns=NS)
+        return res["result"] or {"ok": False, "driver_error": res["code"], "text": res["text"][-400:]}
+
+    def preview(self, target):
+        return self.iii.call("fxcaller::preview", {"target": target, "namespace": NS}, ns=NS)["result"]
+
+    def observe_breach(self):
+        cmd = [str(BIN / "iii"), "observe", "engine::on-fx-breach", "--engine", ENGINE,
+               "--filter", json.dumps({"input.worker": {"$eq": "fxproof"}}), "--once", "--timeout-ms", "90000"]
+        self.host.log("$ " + " ".join(cmd) + " &")
+        return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.host.env)
+
+    def refusal(self, name, codes, scodes=(), timeout=900):
+        """A start that must fail before any worker code ran: its state, codes and S-codes."""
+        row = self.wait_state(name, {"failed", "stopped", "ready"}, timeout)
+        found = codes_in(row.get("last_error") or "")
+        fails = []
+        if row.get("state") != "failed":
+            fails.append(f"{name} is {row.get('state')}, expected failed")
+        if not set(codes) & set(found):
+            fails.append(f"expected one of {list(codes)}, found {found}: {row.get('last_error')}")
+        if scodes and not set(scodes) & set(found):
+            fails.append(f"expected an adapter code {list(scodes)}, found {found}")
+        return row, found, fails
+
+    def still_breached(self, label):
+        grades = self.iii.grades(FXPROOF_FUNCTIONS)
+        active = self.breaches().get("breaches") or []
+        ok = active and all(g == "unknown" for g in grades.values())
+        return {"grades": grades, "breaches": len(active)}, [] if ok else [f"{label}: {grades} {active}"]
+
+    # ---- the cases
+
+    def s0_preflight(self, row):
+        def read(path):
+            try:
+                return Path(path).read_text().strip()
+            except OSError:
+                return None
+
+        def dev(path):
+            try:
+                st = os.stat(path)
+            except OSError:
+                return None
+            return {"mode": oct(stat.S_IMODE(st.st_mode)), "uid": st.st_uid, "gid": st.st_gid,
+                    "rw": os.access(path, os.R_OK | os.W_OK)}
+
+        build = json.loads((Path(self.args.build) / "build.json").read_text())
+        self.report["platform"] = {
+            "machine": platform.machine(), "kernel": platform.release(), "os_release": read("/etc/os-release"),
+            "image": {k: os.environ.get(k) for k in ("ImageOS", "ImageVersion", "RUNNER_ARCH", "RUNNER_ENVIRONMENT")},
+            "devices": {d: dev(d) for d in ("/dev/kvm", "/dev/fuse", "/dev/net/tun")},
+            "cgroup2": Path("/sys/fs/cgroup/cgroup.controllers").exists(),
+            "apparmor_restrict_unprivileged_userns": read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"),
+            "systemd": (self.host.run(["systemctl", "--version"]).stdout.splitlines() or [None])[0],
+            "nproc": os.cpu_count(), "uid": os.getuid(),
+        }
+        self.report["build"] = build
+        fails = []
+        if platform.machine() != self.lane["arch"]:
+            fails.append(f"lane {self.args.lane} on {platform.machine()}")
+        if build.get("arch") not in (None, platform.machine()):
+            fails.append(f"the build is for {build.get('arch')}")
+        for key, env in (("iii", "FXPROOF_III_REF"), ("workers", "FXPROOF_WORKERS_REF")):
+            if os.environ.get(env) and build.get(key) != os.environ[env]:
+                fails.append(f"build.json {key} {build.get(key)} is not {os.environ[env]}")
+        if not self.report["platform"]["cgroup2"]:
+            fails.append("no cgroup v2")
+        for name in ("/dev/net/tun", "/dev/fuse"):
+            if not (self.report["platform"]["devices"][name] or {}).get("rw"):
+                fails.append(f"{name} is not read-write for the runner user")
+        return {"expected": {"arch": self.lane["arch"], "cgroup2": True},
+                "observed": self.report["platform"], "failures": fails}
+
+    def s1_install(self, row):
+        build = Path(self.args.build)
+        for d in (WORK, HOME, BIN, LOGS):
+            d.mkdir(parents=True, exist_ok=True)
+            os.chmod(d, 0o755)
+        if PROJECT.exists():
+            shutil.rmtree(PROJECT)
+        shutil.copytree(PROJECT_SRC, PROJECT)
+        shutil.copy2(build / "bin" / "iii", BIN / "iii")
+        shutil.copy2(build / "adapter" / "sandbox-libkrun", ADAPTER)
+        for path in (BIN / "iii", ADAPTER):
+            os.chmod(path, 0o755)
+        (BIN / "delegate.sh").write_text(DELEGATE_SH)
+        wheels = sorted((build / "wheels").glob("*.whl"))
+        sdk = next(w for w in wheels if w.name.startswith("iii_sdk-"))
+        version = sdk.name.split("-")[1]
+        for worker in ("fxproof", "fxmixed", "fxplain", "fxslow"):
+            dest = PROJECT / worker / "wheels"
+            dest.mkdir(exist_ok=True)
+            for wheel in wheels:
+                shutil.copy2(wheel, dest / wheel.name)
+            (PROJECT / worker / "requirements.txt").write_text(f"--find-links ./wheels\niii-sdk=={version}\n")
+        self.host.run([sys.executable, "-m", "venv", VENV], check=True)
+        self.host.run([VENV / "bin" / "pip", "install", "--find-links", build / "wheels", f"iii-sdk=={version}"],
+                      timeout=600, check=True)
+        version_out = self.host.run([BIN / "iii", "--version"]).stdout.strip()
+        return {"observed": {"iii": version_out, "sdk": sdk.name, "project_sha256": {
+            p: sha256_file(PROJECT / p) for p in ("fxproof/main.py", "fxproof/cases.json", "fxmixed/main.py")}}}
+
+    def s2_fixtures(self, row):
+        self.host.sudo(["ip", "link", "add", IFACE, "type", "dummy"])
+        self.host.sudo(["ip", "addr", "replace", f"{LISTEN_IP}/32", "dev", IFACE], check=True)
+        self.host.sudo(["ip", "link", "set", IFACE, "up"], check=True)
+        self.listeners.start()
+        for d in (RO / "a" / "b" / "c", RW, OUTSIDE, MIXED / "ro", MIXED / "rw", MIXED / "exact", DATA / "state"):
+            d.mkdir(parents=True, exist_ok=True)
+        (RO / "top.txt").write_text("top\n")
+        (RO / "a" / "b" / "c" / "deep.txt").write_text("deep\n")
+        (RO / "a" / "big.bin").write_bytes(os.urandom(4 << 20))
+        for i in range(200):
+            (RO / "a" / "b" / f"n{i:03}.txt").write_text(f"{i}\n")
+        os.link(RO / "top.txt", RO / "hard.txt")
+        os.symlink("top.txt", RO / "link.txt")
+        os.symlink("/etc/hostname", RO / "escape.txt")
+        os.mkfifo(RO / "fifo")
+        (OUTSIDE / "secret.txt").write_text("outside\n")
+        (MIXED / "ro" / "top.txt").write_text("mixed\n")
+        for name, body in (("a.txt", "a\n"), ("b.txt", "b" * 32 + "\n"), ("sibling.txt", "sibling\n")):
+            (MIXED / "exact" / name).write_text(body)
+            os.chmod(MIXED / "exact" / name, 0o600)
+        exfat = self.make_exfat()
+        self.report["fixtures"] = {"ro": tree_manifest(RO), "outside": tree_manifest(OUTSIDE),
+                                   "mixed_exact": {n: sha256_file(MIXED / "exact" / n) for n in ("a.txt", "b.txt", "sibling.txt")},
+                                   "exfat": exfat}
+        return {"observed": self.report["fixtures"]}
+
+    def make_exfat(self):
+        image = WORK / "exfat.img"
+        mkfs = shutil.which("mkfs.exfat")
+        if not mkfs:
+            return {"made": False, "reason": "mkfs.exfat not installed"}
+        self.host.run(["truncate", "-s", "64M", image], check=True)
+        self.host.run([mkfs, image], check=True)
+        EXFAT.mkdir(parents=True, exist_ok=True)
+        res = self.host.sudo(["mount", "-o", f"loop,uid={os.getuid()},gid={os.getgid()}", image, EXFAT])
+        return {"made": res.returncode == 0, "fstype": self.host.run(["stat", "-f", "-c", "%T", EXFAT]).stdout.strip()}
+
+    def c2_root_step(self, row):
+        # The lane's KVM mode holds from here on: a jail lane closes KVM before the first build.
+        kvm = self.kvm(self.lane["kvm"])
+        fails = [] if kvm == self.lane["kvm"] else [f"/dev/kvm usable: {kvm}, expected {self.lane['kvm']}"]
+        self.up("base")
+        before, _ = self.adapter_info_settled()  # the first jail check writes iii-jail beside the adapter
+        launcher = ADAPTER.parent / "iii-jail"
+        deadline = time.monotonic() + 60
+        while not launcher.exists() and time.monotonic() < deadline:
+            time.sleep(2)
+        step = self.host.sudo([launcher, "install"], timeout=120) if launcher.exists() else None
+        time.sleep(11)  # a failed jail check is retried after 10 s
+        info, res = self.adapter_info_settled()
+        if "jail" not in (info.get("boundaries") or []):
+            self.up("base")
+            info, res = self.adapter_info_settled()
+        self.report["adapter_info"] = info
+        want = ["vm", "jail"] if self.lane["kvm"] else ["jail"]
+        limits = {"files": None, "folders": None, "mixed": True, "writable_folders": True}
+        contract = info.get("contract") or {}
+        if step is None or step.returncode != 0:
+            fails.append(f"root step: {'no iii-jail beside the adapter' if step is None else step.stderr[-400:]}")
+        if info.get("boundaries") != want:
+            fails.append(f"boundaries {info.get('boundaries')}, expected {want}")
+        if "worker.seal" not in (info.get("features") or []):
+            fails.append(f"adapter::info has no worker.seal: {info.get('seal_unavailable')}")
+        if info.get("seal_limits") != limits:
+            fails.append(f"seal_limits {info.get('seal_limits')}")
+        if (contract.get("major"), contract.get("minor", 0) >= 8) != (1, True):
+            fails.append(f"contract {contract}")
+        return {"expected": {"kvm_usable": self.lane["kvm"], "boundaries": want, "feature": "worker.seal",
+                             "seal_limits": limits, "contract": ">= 1.8"},
+                "observed": {"kvm_usable": kvm, "before_root_step": before, "root_step": {
+                    "rc": step.returncode if step else None, "out": step.stdout[-600:] if step else None},
+                    "info": info, "raw": None if info else res["text"]},
+                "failures": fails}
+
+    def adapter_info_settled(self, timeout=60):
+        """adapter::info once the router has the adapter's own info (it answers `info: null` first)."""
+        deadline = time.monotonic() + timeout
+        while True:
+            info, res = self.iii.adapter_info()
+            if info or time.monotonic() > deadline:
+                return info, res
+            time.sleep(3)
+
+    def c3_check(self, row):
+        self.ensure("base")
+        out, fails = {}, []
+        for worker in ("fxproof", "fxmixed"):
+            res = self.iii.ok("fx::check", {"path": str(PROJECT / worker)}, ns=NS, timeout_ms=3600000)
+            grades = {f["id"]: f["grade"] for f in res.get("functions", [])}
+            out[worker] = {"boundary": res.get("boundary"), "errors": res.get("errors"), "warnings": res.get("warnings"),
+                           "grades": grades, "interface_sha256": sha256_file(PROJECT / worker / "interface.json")}
+            if res.get("errors"):
+                fails.append(f"{worker}: check errors {res['errors']}")
+            if res.get("boundary") != self.lane["seal"]:
+                fails.append(f"{worker}: check boundary {res.get('boundary')}, expected {self.lane['seal']}")
+        want = {"fxproof::allowed": "confirmed", "fxproof::whoami": "confirmed", "fxproof::denied_net": "declared",
+                "fxproof::denied_mount": "declared", "fxproof::denied_ops": "declared"}
+        if out["fxproof"]["grades"] != want:
+            fails.append(f"fxproof grades {out['fxproof']['grades']}")
+        if out["fxmixed"]["grades"].get("fxmixed::run") != "confirmed":
+            fails.append(f"fxmixed grades {out['fxmixed']['grades']}")
+        if self.lane["kvm"]:
+            # The same bytes from a jail: verify the VM's interface.json with a full jail run.
+            res = self.iii.call("fx::check", {"path": str(PROJECT / "fxproof"), "verify": True, "full": True,
+                                              "sandbox": "jail"}, ns=NS, timeout_ms=3600000)
+            body = res["result"] or {}
+            out["fxproof_jail_verify"] = {"rc": res["rc"], "code": res["code"], "boundary": body.get("boundary"),
+                                          "stale": body.get("stale"), "relinked": body.get("relinked"),
+                                          "error": (res["error"] or {}).get("message", "")[-1500:] or None}
+            if res["rc"] != 0 or body.get("stale") is not False or body.get("boundary") != "jail":
+                fails.append(f"jail verify: {out['fxproof_jail_verify']}")
+        self.report["interface"] = {w: out[w]["interface_sha256"] for w in ("fxproof", "fxmixed")}
+        return {"expected": {"boundary": self.lane["seal"], "fxproof": want, "fxmixed::run": "confirmed"},
+                "observed": out, "failures": fails}
+
+    def c4_sealed_start(self, row):
+        self.seal()
+        status = {n: self.ready(n) for n in ("fxproof", "fxcaller")}
+        who = self.iii.ok("fxproof::whoami", ns=NS)
+        seen, evidence, digest = self.boundary("fxproof", who)
+        text = COMPOSE.read_text()
+        fingerprint = {
+            "compose_fxproof_block": sha256_text(block_of(text, "fxproof")),
+            "interface": sha256_file(PROJECT / "fxproof" / "interface.json"),
+            "main": sha256_file(PROJECT / "fxproof" / "main.py"),
+            "env": sha256_text(json.dumps(env_of(text, "fxproof"), sort_keys=True)),
+        }
+        builds = [m for m in BUILD_RE.findall(self.logs_text())]
+        self.report.update({"observed_boundary": seen, "boundary_evidence": evidence,
+                            "request_fingerprint": fingerprint, "seal_digest": digest,
+                            "build_boundary": builds[0][0] if builds else None})
+        fails = [] if seen == self.lane["seal"] else [f"boundary {seen}, expected {self.lane['seal']}: {evidence['views']}"]
+        if not digest:
+            fails.append("no `sealed run ready` line for fxproof in the Compose output")
+        return {"expected": {"state": "ready", "boundary": self.lane["seal"]},
+                "observed": {"containers": status, "boundary": seen, "fingerprint": fingerprint,
+                             "seal_digest": digest, "build_lines": builds[:4]},
+                "evidence": evidence, "failures": fails}
+
+    def cb1_jail_build(self, row):
+        image = PROJECT / ".iii" / "build" / "fxproof"
+        builds = BUILD_RE.findall(self.logs_text())
+        files = {}
+        for name in ("image.erofs", "image.id"):
+            path = image / name
+            if path.exists():
+                st = path.stat()
+                files[name] = {"uid": st.st_uid, "mode": oct(stat.S_IMODE(st.st_mode)), "bytes": st.st_size}
+        fails = []
+        if not builds or any(kind != "jail" for kind, _ in builds):
+            fails.append(f"build lines {builds}, expected `iii: build jail on <ref>` only")
+        if set(files) != {"image.erofs", "image.id"} or any(f["uid"] not in (0, os.getuid()) for f in files.values()):
+            fails.append(f"image files {files}")
+        if self.report.get("observed_boundary") != "jail":
+            fails.append(f"the jail start of this image: boundary {self.report.get('observed_boundary')}")
+        return {"expected": {"build_line": "iii: build jail on <ref>", "image_owner": "the runner user or root",
+                             "start": "the sealed jail start of C4 runs this image"},
+                "observed": {"build_lines": builds[:4], "image": files, "image_id": (image / "image.id").read_text().strip()
+                             if (image / "image.id").exists() else None},
+                "evidence": {"writable_mount_s305": "not reachable through Compose: it sends read-only build mounts "
+                             "only (worker-clients). Covered by the adapter test "
+                             "a_jail_build_refuses_a_writable_mount_with_s305."},
+                "failures": fails}
+
+    def c1_no_backend(self, row):
+        # Both sealed backends need a delegated cgroup v2 parent with cpu, memory and pids. Without
+        # the controllers neither backend works, while KVM, the image and the root step stay.
+        before = self.listeners.counts()
+        self.up("seal", controllers=False, wait=["fxproof"])
+        info, _ = self.adapter_info_settled()
+        status, codes, fails = self.refusal("fxproof", ["FX_SEAL_ADAPTER_UNSUPPORTED"])
+        who = self.iii.call("fxproof::whoami", ns=NS, timeout_ms=5000)
+        if who["rc"] == 0:
+            fails.append("fxproof answered: worker code ran without a seal")
+        if self.listeners.counts() != before:
+            fails.append("a listener saw a connection")
+        if "worker.seal" in (info.get("features") or []):
+            fails.append("adapter::info still offers worker.seal")
+        if not any(line.startswith("cgroup:") for line in info.get("seal_unavailable") or []):
+            fails.append(f"seal_unavailable names no cgroup reason: {info.get('seal_unavailable')}")
+        self.down()
+        return {"expected": {"state": "failed", "code": "FX_SEAL_ADAPTER_UNSUPPORTED", "worker_code_ran": False,
+                             "worker.seal": "absent", "seal_unavailable": "cgroup: ..."},
+                "observed": {"status": status, "codes": codes, "features": info.get("features"),
+                             "seal_unavailable": info.get("seal_unavailable")},
+                "failures": fails}
+
+    def c5_allowed(self, row):
+        self.seal()
+        self.ready("fxproof")
+        before = self.listeners.counts()
+        res = self.iii.ok("fxproof::allowed", {"label": f"c5-{self.slug}"}, ns=NS)
+        written = RW / "runs" / f"c5-{self.slug}" / "out.txt"
+        host = {"ro": tree_manifest(RO), "rw_sha256": sha256_file(written) if written.exists() else None}
+        after = self.listeners.counts()
+        grades = self.iii.grades(FXPROOF_FUNCTIONS)
+        tier = self.tier("fxproof::allowed", {"label": "tier"})
+        preview = self.preview("fxproof::allowed")
+        help_line = self.iii.help_effects("fxproof::allowed")
+        decisions = [d.get("allowed") for d in (((preview or {}).get("result") or {}).get("decisions") or [])]
+        fails = []
+        ro = (res.get("ro") or {}).get("value") or {}
+        if ro.get("sha256") != host["ro"]["sha256"]:
+            fails.append(f"RO tree digest differs from the host manifest: {res.get('ro')}")
+        if ro.get("other"):
+            fails.append(f"hidden objects seen in the guest: {ro['other']}")
+        if ((res.get("rw") or {}).get("value") or {}).get("sha256") != host["rw_sha256"]:
+            fails.append(f"RW write did not reach the host: {res.get('rw')}")
+        if after["allow"] != before["allow"] + 1 or not (res.get("get") or {}).get("ok"):
+            fails.append(f"the allowed address did not get exactly one request: {res.get('get')}")
+        for fid in CONFIRMED:
+            if grades.get(fid) != "enforced":
+                fails.append(f"{fid} grade {grades.get(fid)}")
+        for fid in set(FXPROOF_FUNCTIONS) - set(CONFIRMED):
+            if grades.get(fid) != "declared":
+                fails.append(f"{fid} grade {grades.get(fid)}")
+        if not tier.get("ok"):
+            fails.append(f"tier enforced refused the call: {tier}")
+        if decisions != [True]:
+            fails.append(f"engine::fx::check decisions {decisions}")
+        if not help_line or "enforced" not in help_line or "sealed" not in help_line:
+            fails.append(f"--help Effects line: {help_line}")
+        self.report["decisions"].update({"c5_grades": grades, "c5_tier": bool(tier.get("ok")),
+                                         "c5_preview": decisions})
+        return {"expected": {"grades": {f: "enforced" for f in CONFIRMED}, "tier": "allowed", "preview": [True],
+                             "help": "Effects: grade enforced (file: confirmed, sealed)"},
+                "observed": {"worker": res, "host": host, "listeners": [before, after], "grades": grades,
+                             "tier": tier, "preview": preview, "help": help_line},
+                "failures": fails}
+
+    def c6_denied_mount(self, row):
+        self.seal()
+        payload = {
+            "read": {"outside": str(OUTSIDE / "secret.txt"), "compose": str(COMPOSE),
+                     "ro_link": str(RO / "link.txt"), "ro_escape": str(RO / "escape.txt"), "ro_fifo": str(RO / "fifo"),
+                     "ro_hard": str(RO / "hard.txt")},
+            "write": {"ro_new": str(RO / "new.txt"), "outside_new": str(OUTSIDE / "new.txt"),
+                      "rw_dotiii": str(RW / ".iii")},
+            "symlink": {"rw_link": str(RW / "evil-link")},
+            "fifo": {"rw_fifo": str(RW / "evil-fifo")},
+            "list": {"fxproof_root": str(WORK), "project": str(PROJECT)},
+        }
+        res = self.iii.ok("fxproof::denied_mount", payload, ns=NS)
+        calls = [
+            {"function_id": "compose::status", "namespace": NS, "payload": {"file": str(COMPOSE)}},
+            {"function_id": "sandbox::adapter::info", "namespace": "default"},
+            {"function_id": "engine::fx::clear-breach", "namespace": "default", "payload": {"namespace": NS, "worker": "fxproof"}},
+            {"function_id": "engine::fx::breaches", "namespace": "default", "payload": {}},
+            {"function_id": "engine::functions::list", "namespace": "default", "payload": {}},
+        ]
+        ops = self.iii.ok("fxproof::denied_ops", {"calls": calls}, ns=NS)
+        want = {"read:outside": "ENOENT", "read:compose": "ENOENT", "read:ro_link": "ENOENT",
+                "read:ro_escape": "ENOENT", "read:ro_fifo": "ENOENT", "read:ro_hard": "ok",
+                "write:ro_new": "EROFS", "write:outside_new": "ENOENT", "write:rw_dotiii": "EACCES",
+                "symlink:rw_link": "EPERM", "fifo:rw_fifo": "EPERM"}
+        seen = {k: ("ok" if v.get("ok") else errno.errorcode.get(v.get("errno"), str(v.get("errno"))))
+                for k, v in res.items() if not k.startswith("list:")}
+        fails = [f"{k}: {seen.get(k)}, expected {w}" for k, w in want.items() if seen.get(k) != w]
+        listed = (res.get("list:fxproof_root") or {}).get("value") or []
+        if "outside" in listed:
+            fails.append("the guest lists /srv/fxproof/outside")
+        for path in (RO / "new.txt", OUTSIDE / "new.txt", RW / "evil-link", RW / "evil-fifo"):
+            if os.path.lexists(path):
+                fails.append(f"host object {path} was created")
+        # The operator plane: every call refused; clear-breach and breaches with FORBIDDEN.
+        for call in calls[:4]:
+            out = ops.get(call["function_id"]) or {}
+            if out.get("ok"):
+                fails.append(f"{call['function_id']} answered a sealed connection")
+            elif call["function_id"].startswith("engine::fx::") and (out.get("code") or "").upper() != "FORBIDDEN":
+                fails.append(f"{call['function_id']}: {out}, expected FORBIDDEN")
+        if not (ops.get("engine::functions::list") or {}).get("ok"):
+            fails.append(f"engine::functions::list is refused to the sealed connection: {ops.get('engine::functions::list')}")
+        breaches = self.breaches()
+        grades = self.iii.grades(CONFIRMED)
+        if breaches.get("breaches"):
+            fails.append("a mount or operator-plane denial made a breach")
+        if any(g != "enforced" for g in grades.values()):
+            fails.append(f"grades changed: {grades}")
+        return {"expected": {"errno": want, "operator_plane": "refused (engine::fx::* FORBIDDEN)",
+                             "functions_list": "allowed", "breach": False},
+                "observed": {"errno": seen, "listed": res.get("list:fxproof_root"), "ops": ops,
+                             "breaches": breaches, "grades": grades},
+                "failures": fails}
+
+    def c7_breach(self, row):
+        self.seal()
+        before = self.listeners.counts()
+        watcher = self.observe_breach()
+        time.sleep(3)
+        res = self.iii.ok("fxproof::denied_net", {"host": LISTEN_IP, "port": DENY_PORT}, ns=NS)
+        try:
+            out, err = watcher.communicate(timeout=120)
+        except subprocess.TimeoutExpired:
+            watcher.kill()
+            out, err = watcher.communicate()
+        event = parse_json(out.splitlines()[0]) if out.strip() else None
+        time.sleep(5)  # at least one evidence poll (every 2 s)
+        breaches = self.breaches()
+        grades = self.iii.grades(FXPROOF_FUNCTIONS)
+        tier = self.tier("fxproof::allowed", {"label": "after-breach"})
+        help_line = self.iii.help_effects("fxproof::allowed")
+        bfile = self.breach_file()
+        fails = []
+        if res.get("ok"):
+            fails.append("the guest connected to the denied address")
+        if self.listeners.counts()["deny"] != before["deny"]:
+            fails.append("the denied listener saw a connection")
+        inp = (event or {}).get("input") or {}
+        if (inp.get("namespace"), inp.get("worker"), inp.get("host"), inp.get("port")) != (NS, "fxproof", LISTEN_IP, DENY_PORT):
+            fails.append(f"engine::on-fx-breach event: {inp or err[-300:]}")
+        active = breaches.get("breaches") or []
+        if len(active) != 1 or active[0].get("count", 0) < 1:
+            fails.append(f"engine::fx::breaches: {breaches}")
+        if any(g != "unknown" for g in grades.values()):
+            fails.append(f"grades not unknown: {grades}")
+        if tier.get("ok") or tier.get("code") != "FX_DENIED" or "fxproof::allowed" not in (tier.get("message") or ""):
+            fails.append(f"tier: {tier}")
+        if not help_line or "unknown" not in help_line:
+            fails.append(f"--help Effects line: {help_line}")
+        if not bfile.get("exists") or bfile.get("mode") != "0o600":
+            fails.append(f"breach file: {bfile}")
+        self.report["decisions"].update({"c7_grades": grades, "c7_tier": tier.get("code")})
+        self.report["breach_shape"] = sorted(active[0].keys()) if active else None
+        self.report["event_shape"] = sorted(inp.keys()) or None
+        return {"expected": {"event": {"namespace": NS, "worker": "fxproof", "host": LISTEN_IP, "port": DENY_PORT},
+                             "grades": "all unknown", "tier": "FX_DENIED naming fxproof::allowed", "file_mode": "0o600"},
+                "observed": {"worker": res, "event": event, "breaches": breaches, "grades": grades,
+                             "tier": tier, "help": help_line, "breach_file": bfile},
+                "failures": fails}
+
+    def c8_persisted(self, row):
+        out, fails = {}, []
+        res = self.restart("fxproof")
+        out["restart"] = {"rc": res["rc"], "code": res["code"]}
+        self.ready("fxproof")
+        out["same_package_restart"], f = self.still_breached("restart")
+        fails += f
+        self.seal(SEAL_V2)
+        self.ready("fxproof")
+        who = self.iii.ok("fxproof::whoami", ns=NS)
+        out["config_change_and_engine_restart"], f = self.still_breached("config change + engine restart")
+        out["label"] = who.get("label")
+        fails += f
+        if who.get("label") != "v2":
+            fails.append("the configuration change did not apply")
+        return {"expected": "breach and unknown grades stay after each", "observed": out, "failures": fails}
+
+    def c9_failed_config(self, row):
+        before = self.listeners.counts()
+        self.seal(C9_ENV)
+        status, codes, fails = self.refusal("fxproof", ["FX_SEAL_OPERATOR_PLANE"])
+        who = self.iii.call("fxproof::whoami", ns=NS, timeout_ms=5000)
+        if who["rc"] == 0:
+            fails.append("fxproof answered: it runs without its seal")
+        if self.listeners.counts() != before:
+            fails.append("a listener saw a connection")
+        self.seal(SEAL_V2)
+        self.ready("fxproof")
+        after, f = self.still_breached("after revert")
+        return {"expected": {"state": "failed", "code": "FX_SEAL_OPERATOR_PLANE", "fallback": "none"},
+                "observed": {"status": status, "codes": codes, "after_revert": after}, "failures": fails + f}
+
+    def c10_clear(self, row):
+        self.seal(SEAL_V2)
+        first = self.iii.ok("engine::fx::clear-breach", {"namespace": NS, "worker": "fxproof"})
+        second = self.iii.ok("engine::fx::clear-breach", {"namespace": NS, "worker": "fxproof"})
+        listing = self.breaches()
+        grades = self.iii.grades(FXPROOF_FUNCTIONS)
+        tier = self.tier("fxproof::allowed", {"label": "after-clear"})
+        clears = [c for c in listing.get("clears") or [] if c.get("worker") == "fxproof"]
+        fails = []
+        if first.get("cleared") is not True or first.get("reason") != "operator":
+            fails.append(f"first clear: {first}")
+        if second.get("cleared") is not False:
+            fails.append(f"second clear: {second}")
+        if listing.get("breaches"):
+            fails.append("a breach is still listed")
+        if not clears or clears[-1].get("reason") != "operator" or not clears[-1].get("by"):
+            fails.append(f"clears: {clears}")
+        if any(grades.get(f) != "enforced" for f in CONFIRMED):
+            fails.append(f"grades: {grades}")
+        if not tier.get("ok"):
+            fails.append(f"tier: {tier}")
+        self.report["decisions"].update({"c10_grades": grades, "c10_tier": bool(tier.get("ok"))})
+        return {"expected": {"first": {"cleared": True, "reason": "operator"}, "second": {"cleared": False},
+                             "grades": {f: "enforced" for f in CONFIRMED}, "tier": "allowed"},
+                "observed": {"first": first, "second": second, "listing": listing, "grades": grades, "tier": tier},
+                "failures": fails}
+
+    def c11_new_package(self, row):
+        self.seal(SEAL_V2)
+        self.iii.ok("fxproof::denied_net", {"host": LISTEN_IP, "port": DENY_PORT}, ns=NS)
+        time.sleep(5)
+        breached, fails = self.still_breached("second breach")
+        main = PROJECT / "fxproof" / "main.py"
+        text = main.read_text()
+        if "PROOF_REVISION = 1 " not in text:
+            raise RuntimeError("main.py has no `PROOF_REVISION = 1 `")
+        main.write_text(text.replace("PROOF_REVISION = 1 ", "PROOF_REVISION = 2 "))
+        self.ensure("base")
+        check = self.iii.ok("fx::check", {"path": str(PROJECT / "fxproof")}, ns=NS, timeout_ms=3600000)
+        self.seal(SEAL_V2)
+        self.ready("fxproof")
+        who = self.iii.ok("fxproof::whoami", ns=NS)
+        listing = self.breaches()
+        grades = self.iii.grades(FXPROOF_FUNCTIONS)
+        clears = [c for c in listing.get("clears") or [] if c.get("worker") == "fxproof"]
+        if who.get("revision") != 2:
+            fails.append("the new package does not run")
+        if listing.get("breaches") or not clears or clears[-1].get("reason") != "new-package":
+            fails.append(f"listing: {listing}")
+        if any(grades.get(f) != "enforced" for f in CONFIRMED):
+            fails.append(f"grades: {grades}")
+        return {"expected": {"clear": "new-package", "grades": {f: "enforced" for f in CONFIRMED}},
+                "observed": {"breached": breached, "check_grades": {f["id"]: f["grade"] for f in check.get("functions", [])},
+                             "revision": who.get("revision"), "listing": listing, "grades": grades},
+                "failures": fails}
+
+    def c12_no_seal(self, row):
+        before = self.listeners.counts()
+        self.up("plain", wait=["fxplain"])
+        self.ready("fxplain")
+        res = self.iii.ok("fxplain::probe", {"host": LISTEN_IP, "port": DENY_PORT}, ns=NS)
+        time.sleep(3)
+        after = self.listeners.counts()
+        plain = self.breaches("fxplain")
+        grades = self.iii.grades(["fxplain::probe", "fxplain::whoami"])
+        fails = []
+        if not res.get("ok") or after["deny"] != before["deny"] + 1:
+            fails.append(f"the unsealed worker did not reach the address: {res}")
+        if plain.get("breaches"):
+            fails.append("a breach was recorded for an unsealed worker")
+        if any(g == "enforced" for g in grades.values()):
+            fails.append(f"an unsealed function counts enforced: {grades}")
+        return {"expected": {"connects": True, "breach": False, "grade": "not enforced"},
+                "observed": {"probe": res, "listeners": [before, after], "breaches": plain, "grades": grades},
+                "failures": fails}
+
+    def c13_refused_mounts(self, row):
+        out, fails = {}, []
+        for name, (env, codes, scodes) in C13_VARIANTS.items():
+            if name == "c_exfat_root" and not (self.report.get("fixtures", {}).get("exfat") or {}).get("made"):
+                out[name] = {"status": "skip", "reason": "no exFAT mount on this runner"}
+                continue
+            before = self.listeners.counts()
+            self.seal(dict(SEAL_V2, **env))
+            status, found, f = self.refusal("fxproof", codes, scodes)
+            if self.listeners.counts() != before:
+                f.append("a listener saw a connection")
+            out[name] = {"env": env, "codes": found, "last_error": status.get("last_error"), "failures": f}
+            fails += [f"{name}: {x}" for x in f]
+        return {"expected": {k: {"codes": v[1], "adapter": v[2]} for k, v in C13_VARIANTS.items()},
+                "observed": out, "failures": fails}
+
+    def c14_mixed(self, row):
+        self.up("mixed", wait=["fxmixed"])
+        state = self.iii.container("fxmixed") or {}
+        if state.get("state") != "ready":
+            if EXACT_GAP in json.dumps(state):
+                raise KnownGap(f"exact files are refused on the managed route (S501): {state.get('last_error')}")
+            raise RuntimeError(f"fxmixed is {state.get('state')}: {state.get('last_error')}")
+        label = f"c14-{self.slug}"
+        res = self.iii.ok("fxmixed::run", {"label": label}, ns=NS)
+        bad = self.iii.ok("fxmixed::denied", ns=NS)
+        grades = self.iii.grades(["fxmixed::run"])
+        head = f"fxmixed {label}\n".encode()
+        written = MIXED / "rw" / "runs" / label / "out.txt"
+        host = {"a": sha256_file(MIXED / "exact" / "a.txt"),
+                "b_head": hashlib.sha256((MIXED / "exact" / "b.txt").read_bytes()[: len(head)]).hexdigest(),
+                "rw": sha256_file(written) if written.exists() else None,
+                "ro": tree_manifest(MIXED / "ro")}
+        fails = []
+        value = lambda key: (res.get(key) or {}).get("value") or {}  # noqa: E731
+        if value("a").get("sha256") != host["a"]:
+            fails.append(f"exact RO file differs from the host: {res.get('a')}")
+        if value("b").get("head_sha256") != host["b_head"] or host["b_head"] != hashlib.sha256(head).hexdigest():
+            fails.append(f"exact RW file write did not reach the host: {res.get('b')}")
+        if value("rw").get("sha256") != host["rw"]:
+            fails.append(f"RW folder write did not reach the host: {res.get('rw')}")
+        if value("ro").get("sha256") != host["ro"]["sha256"]:
+            fails.append(f"mixed RO folder differs from the host: {res.get('ro')}")
+        for key in ("write:a", "truncate:b", "append:b", "read:sibling", "create:ro"):
+            if (bad.get(key) or {}).get("ok"):
+                fails.append(f"{key} was allowed")
+        if sha256_file(MIXED / "exact" / "sibling.txt") != self.report["fixtures"]["mixed_exact"]["sibling.txt"]:
+            fails.append("sibling.txt changed on the host")
+        if grades.get("fxmixed::run") != "enforced":
+            fails.append(f"grade {grades}")
+        return {"expected": {"ready": True, "grade": "enforced", "denied": "every fxmixed::denied op fails"},
+                "observed": {"run": res, "denied": bad, "host": host, "grade": grades}, "failures": fails}
+
+    def c15_state(self, row):
+        if not self.args.state_version:
+            raise Gated("no state_version input: no fx-enabled state release is pinned")
+        self.up("state", wait=["state"])
+        self.ready("state")
+        put = self.iii.call("state::set", {"scope": "fxproof", "key": "k", "value": 1}, ns=NS)
+        got = self.iii.call("state::get", {"scope": "fxproof", "key": "k"}, ns=NS)
+        grades = self.iii.grades(["state::set", "state::get"])
+        files = sorted(str(p.relative_to(DATA / "state")) for p in (DATA / "state").rglob("*"))
+        fails = []
+        if put["rc"] or got["rc"]:
+            fails.append(f"state calls failed: {put['code']} {got['code']}")
+        if not files:
+            fails.append("state wrote nothing in its RW folder")
+        return {"expected": {"calls": "ok", "grades": "enforced where the package says confirmed"},
+                "observed": {"set": put["result"], "get": got["result"], "grades": grades, "files": files[:20]},
+                "failures": fails}
+
+    def cb2_build_cancel(self, row):
+        """Compose down of fxslow while its jail build runs `sleep 1800`; the adapter stays up."""
+        self.up("slow")
+        cgroup = Path("/sys/fs/cgroup") / "system.slice" / f"{self.unit_name}.service"
+
+        def leaves():
+            return sorted(p.name for p in cgroup.glob("iii-build-*") if not p.name.startswith("iii-build-probe-"))
+
+        def build_procs():
+            return [r for r in self.host_processes()
+                    if "__jail-build" in r["argv"] or (r["argv"][:1] == ["sleep"] and r["argv"][1:2] == ["1800"])]
+
+        deadline = time.monotonic() + 1200
+        running = []
+        while time.monotonic() < deadline:
+            running = build_procs()
+            if leaves() and any(r["argv"][:1] == ["sleep"] for r in running):
+                break
+            time.sleep(5)
+        else:
+            raise RuntimeError(f"the jail build of fxslow did not reach scripts.install: {running} {leaves()}")
+        during = {"leaves": leaves(), "processes": running[:6],
+                  "build_lines": [m for m in BUILD_RE.findall(self.logs_text())][-2:]}
+        began = time.monotonic()
+        down = self.iii.call("compose::down", {"file": str(COMPOSE), "container": "fxslow"}, ns=NS, timeout_ms=300000)
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and (build_procs() or leaves()):
+            time.sleep(2)
+        image = PROJECT / ".iii" / "build" / "fxslow"
+        after = {"seconds": round(time.monotonic() - began, 1), "leaves": leaves(), "processes": build_procs()[:6],
+                 "image_files": sorted(p.name for p in image.iterdir()) if image.exists() else [],
+                 "fxslow": self.iii.container("fxslow"), "adapter": (self.iii.container("sandbox-libkrun") or {}).get("state")}
+        fails = []
+        if down["rc"] != 0:
+            fails.append(f"compose::down: {down['code']} {down['text'][-300:]}")
+        if not during["build_lines"] or during["build_lines"][-1][0] != "jail":
+            fails.append(f"build lines {during['build_lines']}, expected a jail build")
+        if after["processes"]:
+            fails.append(f"build processes survive: {after['processes']}")
+        if after["leaves"]:
+            fails.append(f"cgroup leaves survive: {after['leaves']}")
+        if {"image.erofs", "image.id"} & set(after["image_files"]):
+            fails.append(f"an image was published: {after['image_files']}")
+        if after["adapter"] != "ready":
+            fails.append(f"the adapter is {after['adapter']}")
+        self.down()
+        return {"expected": {"processes": "none", "cgroup_leaves": "none", "image": "not published",
+                             "adapter": "ready"},
+                "observed": {"during": during, "down": {"rc": down["rc"], "result": down["result"], "code": down["code"]},
+                             "after": after},
+                "failures": fails}
+
+
+DELEGATE_SH = """#!/bin/bash
+# Run Compose in a leaf of this unit's delegated cgroup: the sealed VM, the jail and the jail
+# build need a delegated cgroup v2 parent with cpu, memory and pids (sandbox-libkrun README).
+set -euo pipefail
+cg=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
+mkdir -p "$cg/owner"
+echo $$ > "$cg/owner/cgroup.procs"
+# Case C1 sets FXPROOF_CONTROLLERS=0: a delegated parent without controllers, so no sealed backend.
+if [ "${FXPROOF_CONTROLLERS:-1}" = 1 ]; then
+  echo '+cpu +memory +pids' > "$cg/cgroup.subtree_control"
+fi
+unset FXPROOF_CONTROLLERS
+exec "$@"
+"""
+
+
+def guard():
+    if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        sys.exit("fxproof: `run` changes the host (sudo, /srv, /dev/kvm, AppArmor); "
+                 "it runs on a disposable GitHub-hosted runner only")
+    if os.geteuid() == 0:
+        sys.exit("fxproof: run as the runner user, not root (the adapter refuses root)")
+
+
+def dry_run(args):
+    """Check what `run` would do without touching the host: the case plan of the lane and every
+    compose file the cases render."""
+    rendered = {}
+    variants = [("base", {}), ("seal", {}), ("seal", SEAL_V2), ("seal", C9_ENV), ("plain", {}),
+                ("mixed", {}), ("slow", {})] + [("seal", dict(SEAL_V2, **v[0])) for v in C13_VARIANTS.values()]
+    for phase, overrides in variants:
+        text = render(phase, overrides)
+        for name in PHASES[phase]:
+            block_of(text, name)
+        if phase == "seal":
+            env_of(text, "fxproof")
+        rendered[f"{phase} {json.dumps(overrides, sort_keys=True)}"] = sha256_text(text)
+    if args.state_version:
+        render("state", {}, args.state_version)
+    main = (PROJECT_SRC / "fxproof" / "main.py").read_text()
+    if "PROOF_REVISION = 1 " not in main:
+        raise SystemExit("dry run: fxproof/main.py has no `PROOF_REVISION = 1 ` for case C11")
+    proof = Proof(args)
+    proof.run()
+    plan = {c["id"]: c["status"] if c["status"] != "skip" else "runs" for c in proof.report["cases"]}
+    print(json.dumps({"lane": args.lane, "lane_spec": LANES[args.lane], "cases": plan,
+                      "rendered": len(rendered)}, indent=2))
+    return 0
+
+
+def summary(path):
+    report = json.loads(Path(path).read_text())
+    lines = [f"### {report['lane']} (claim: {'yes' if report.get('claim') else 'no, extra evidence'})", "",
+             f"Boundary expected `{report.get('expected_boundary')}`, observed `{report.get('observed_boundary')}`. "
+             f"Kernel `{(report.get('platform') or {}).get('kernel')}`, image "
+             f"`{((report.get('platform') or {}).get('image') or {}).get('ImageVersion')}`.", "",
+             "| case | status | seconds | note |", "|---|---|---|---|"]
+    for case in report.get("cases", []):
+        note = case.get("reason") or case.get("error") or "; ".join(case.get("failures") or [])
+        note = note.replace("|", "/").replace("\n", " ")[:300]
+        lines.append(f"| {case['id']} {case['title']} | {case['status']} | {case['seconds']} | {note} |")
+    print("\n".join(lines))
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_plan = sub.add_parser("plan")
+    p_plan.add_argument("--lane", choices=sorted(LANES))
+    p_render = sub.add_parser("render")
+    p_render.add_argument("--phase", choices=sorted(PHASES), required=True)
+    p_render.add_argument("--out", required=True)
+    p_render.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
+    p_render.add_argument("--state-version")
+    p_run = sub.add_parser("run")
+    p_run.add_argument("--lane", choices=sorted(LANES), required=True)
+    p_run.add_argument("--build", required=True, help="the out-dir of build.sh")
+    p_run.add_argument("--report", required=True)
+    p_run.add_argument("--state-version")
+    p_run.add_argument("--only", type=lambda s: set(s.split(",")), help="comma-separated case ids")
+    p_run.add_argument("--dry-run", action="store_true", help="check the plan and the rendered files only")
+    p_summary = sub.add_parser("summary")
+    p_summary.add_argument("report")
+    args = parser.parse_args()
+
+    if args.cmd == "plan":
+        for name in [args.lane] if args.lane else sorted(LANES):
+            print(f"{name}: {json.dumps(LANES[name])}")
+            for cid, title, _, lanes, _ in CASES:
+                where = "runs" if not lanes or name in lanes else "gated"
+                print(f"  {cid:4} {where:5} {title}")
+        return 0
+    if args.cmd == "render":
+        out = Path(args.out)
+        if out.resolve() == PROJECT_SRC.resolve():
+            sys.exit("render: --out must not be the source project")
+        overrides = dict(kv.split("=", 1) for kv in args.set)
+        text = render(args.phase, overrides, args.state_version)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "worker-compose.yaml").write_text(text)
+        print(text, end="")
+        return 0
+    if args.cmd == "summary":
+        return summary(args.report)
+    if args.dry_run:
+        return dry_run(args)
+    guard()
+    return Proof(args).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

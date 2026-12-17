@@ -1,0 +1,30 @@
+{
+  "env": {
+    "FXPROOF_ALLOW_URL": "http://198.19.0.1:18081/allow",
+    "FXPROOF_RO_DIR": "/srv/fxproof/project/data/ro",
+    "FXPROOF_RW_DIR": "/srv/fxproof/project/data/rw",
+    "FXPROOF_LABEL": "check"
+  },
+  "cases": [
+    {
+      "function": "fxproof::whoami",
+      "name": "kernel and label"
+    },
+    {
+      "function": "fxproof::allowed",
+      "name": "read the RO folder, write the RW folder, GET the allowed host",
+      "payload": { "label": "check" },
+      "mocks": [
+        {
+          "type": "http",
+          "host": "198.19.0.1",
+          "port": 18081,
+          "request": { "method": "GET", "path": "/allow" },
+          "response": { "status": 200, "body": "allowed" }
+        },
+        { "type": "file", "path": "/srv/fxproof/project/data/ro/top.txt", "response": { "content": "top" } },
+        { "type": "file", "path": "/srv/fxproof/project/data/ro/a/b/c/deep.txt", "response": { "content": "deep" } }
+      ]
+    }
+  ]
+}

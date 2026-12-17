@@ -1,0 +1,7 @@
+name: fxplain
+language: python
+runtime:
+  base_image: docker.io/iiidev/python:latest
+scripts:
+  install: "pip install --no-cache-dir -r requirements.txt"
+  start: "python -B main.py"

@@ -1,0 +1,6 @@
+# The sandbox adapter of the proof: the binary that driver/build.sh builds from the workers
+# commit under test. Compose finds the adapter by this `name` and runs `scripts.start` in this
+# folder; the adapter writes `iii-jail` beside itself (the root step installs it).
+name: sandbox-libkrun
+scripts:
+  start: "exec ./sandbox-libkrun"

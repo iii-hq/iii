@@ -1,0 +1,113 @@
+# R7 task 8: the release proof project (iii fx, sealed workers).
+#
+# The driver (driver/fxproof.py) copies this folder to /srv/fxproof/project on a disposable
+# GitHub-hosted runner. Every path, address and port below is a fixed constant of the driver,
+# so the sealed request is byte-identical on every lane. Do not run this on a developer host.
+#
+# Each container block sits between "# >>> <name>" and "# <<< <name>". The driver removes
+# blocks for a phase (for example the fx::check phase keeps only the engine and the adapter)
+# and replaces whole env lines for the configuration cases. It never edits anything else.
+#
+#   sandbox-libkrun  the adapter, a local build of workers@<sha> (registry ^0.5 has no worker.seal)
+#   fxcaller         host process, unsealed, tier `enforced`: the policy decision of a routed call
+#   fxproof          SEALED: network allow-list + RO folder + RW folder (the identical request)
+#   fxmixed          SEALED: RO folder + RW folder + exact RO file + exact RW file (the mixed run)
+#   fxplain          VM worker, NOT sealed: the no-seal regression
+#   fxslow           VM worker whose build never ends: case CB2 cancels it
+#   state            SEALED real registry worker (case C15, only with --state-version)
+namespace: fxproof
+startup_timeout: 300s
+stop_timeout: 10s
+engine:
+  url: ws://127.0.0.1:49934
+containers:
+  # >>> sandbox-libkrun
+  # The prebuilt adapter as a path:// container: Compose finds it by the manifest `name`. A
+  # path:// adapter gets no package default configuration, so the image list is set here.
+  sandbox-libkrun:
+    worker: path://./adapter
+    config_override:
+      image_allowlist: [python, node]
+  # <<< sandbox-libkrun
+  # >>> fxcaller
+  fxcaller:
+    worker: path://./fxcaller
+    required: false
+    fx:
+      tiers: [enforced]
+    scripts:
+      run: /srv/fxproof/venv/bin/python -B main.py
+  # <<< fxcaller
+  # >>> fxproof
+  fxproof:
+    worker: path://./fxproof
+    start_after: [sandbox-libkrun]
+    required: false
+    restart: "no"
+    environment:
+      FXPROOF_ALLOW_URL: "http://198.19.0.1:18081/allow"
+      FXPROOF_RO_DIR: "/srv/fxproof/project/data/ro"
+      FXPROOF_RW_DIR: "/srv/fxproof/project/data/rw"
+      FXPROOF_LABEL: "v1"
+    fx:
+      sealed: true
+    scripts:
+      build: iii call sandbox::build worker=fxproof
+      run: iii call sandbox::start worker=fxproof
+  # <<< fxproof
+  # >>> fxplain
+  fxplain:
+    worker: path://./fxplain
+    start_after: [sandbox-libkrun]
+    required: false
+    restart: "no"
+    scripts:
+      build: iii call sandbox::build worker=fxplain
+      run: iii call sandbox::start worker=fxplain
+  # <<< fxplain
+  # >>> fxmixed
+  fxmixed:
+    worker: path://./fxmixed
+    start_after: [sandbox-libkrun]
+    required: false
+    restart: "no"
+    environment:
+      FXMIXED_RO_DIR: "/srv/fxproof/project/data/mixed/ro"
+      FXMIXED_RW_DIR: "/srv/fxproof/project/data/mixed/rw"
+      FXMIXED_FILE_A: "/srv/fxproof/project/data/mixed/exact/a.txt"
+      FXMIXED_FILE_B: "/srv/fxproof/project/data/mixed/exact/b.txt"
+    fx:
+      sealed: true
+    scripts:
+      build: iii call sandbox::build worker=fxmixed
+      run: iii call sandbox::start worker=fxmixed
+  # <<< fxmixed
+  # >>> fxslow
+  fxslow:
+    worker: path://./fxslow
+    start_after: [sandbox-libkrun]
+    required: false
+    restart: "no"
+    scripts:
+      build: iii call sandbox::build worker=fxslow
+      run: iii call sandbox::start worker=fxslow
+  # <<< fxslow
+  # >>> state
+  # Case C15 only, with the state_version input: an fx-enabled `state` release built from the R7
+  # SDKs (0.23.6-fx.1 predates R6 and R7). Without that input the case is gated.
+  state:
+    worker: package://state
+    version: "@@STATE_VERSION@@"
+    start_after: [sandbox-libkrun]
+    required: false
+    restart: "no"
+    config_override:
+      adapter:
+        config:
+          file_path: "/srv/fxproof/project/data/state"
+    fx:
+      sealed: true
+    scripts:
+      build: iii call sandbox::build worker=state
+      run: iii call sandbox::start worker=state
+  # <<< state
