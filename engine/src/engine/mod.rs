@@ -1593,10 +1593,20 @@ impl Engine {
         if session
             .fx_seal
             .as_ref()
-            .is_some_and(|bond| bond.reads_own_configuration(namespace, function_id, data))
+            .is_some_and(|bond| bond.calls_own_configuration(namespace, function_id, data))
             || self.is_function_allowed(session, namespace, function_id)
         {
             return Ok(());
+        }
+        // A sealed session reaches only what its seal opens: no RBAC grant changes that.
+        if session.fx_seal.is_some() {
+            return Err(ErrorBody::new(
+                crate::protocol::FORBIDDEN,
+                format!(
+                    "function '{function_id}' not allowed (the fx seal of this sealed run \
+                     does not open it)"
+                ),
+            ));
         }
         let remediation = if session.forbidden_functions.iter().any(|f| f == function_id) {
             "remove from rbac.forbidden_functions"
@@ -2586,6 +2596,15 @@ impl Engine {
                         function_id,
                         data,
                     ) {
+                        if let Some(bond) = &session.fx_seal {
+                            self.log_sealed_refusal(
+                                bond,
+                                worker.id,
+                                namespace.as_deref(),
+                                function_id,
+                                "call",
+                            );
+                        }
                         if restricted_void {
                             return Ok(());
                         }

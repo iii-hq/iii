@@ -528,16 +528,37 @@ impl ObserverRegistry {
             if let Some(prefix) = &session.function_registration_prefix {
                 target_id = format!("{prefix}::{target_id}");
             }
-            for (namespace, function) in [
-                (&function_namespace, &function_id),
-                (&target_namespace, &target_id),
+            for (namespace, function, observed) in [
+                (&function_namespace, &function_id, true),
+                (&target_namespace, &target_id, false),
             ] {
-                if !engine.is_function_allowed(session, Some(namespace), function) {
+                let allowed = if observed {
+                    engine.may_observe(session, namespace, function)
+                } else {
+                    engine.is_function_allowed(session, Some(namespace), function)
+                };
+                if !allowed {
+                    if let Some(bond) = &session.fx_seal {
+                        engine.log_sealed_refusal(
+                            bond,
+                            worker.id,
+                            Some(namespace),
+                            function,
+                            "observer",
+                        );
+                    }
                     return Err(reject(
                         observe_codes::FORBIDDEN,
                         format!("function '{function}' not allowed in namespace '{namespace}'"),
                     ));
                 }
+            }
+            // A sealed observer of its own configuration events gets those of its own
+            // entry only, whatever filters it asked for.
+            if let Some(bond) = &session.fx_seal
+                && engine.sealed_observes_own_configuration(bond, &function_namespace, &function_id)
+            {
+                filters = bond.own_configuration_filters(filters);
             }
         }
 
@@ -1234,11 +1255,14 @@ impl ObserverRegistry {
                 continue;
             }
             if let Some(session) = &observer.observing().session {
-                let denied = [&*observer.function, &*observer.target].into_iter().find(
-                    |(namespace, function)| {
-                        !engine.is_function_allowed(session, Some(namespace), function)
-                    },
-                );
+                let (namespace, function) = &*observer.function;
+                let denied = (!engine.may_observe(session, namespace, function))
+                    .then_some(&*observer.function)
+                    .or_else(|| {
+                        let (namespace, function) = &*observer.target;
+                        (!engine.is_function_allowed(session, Some(namespace), function))
+                            .then_some(&*observer.target)
+                    });
                 if let Some((namespace, function)) = denied {
                     self.dispose(
                         &observer,
