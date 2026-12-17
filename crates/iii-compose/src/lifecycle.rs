@@ -1147,13 +1147,24 @@ async fn remove_one_scoped(
     }
 
     report::plan(&[(key.to_string(), 0)]);
-    let changed = children.contains_key(key);
+    let mut changed = children.contains_key(key);
     // iii fx: an unconfirmed stop of a sealed run fails the remove, which still goes on.
     let mut error = None;
     if changed {
         report::starting(key, "stopping");
         emit(&operation_id, key, "stopping", "stopping").await;
         error = stop_one(ctx, children, records, key).await.into_error(key);
+        match &error {
+            Some(error) => report_stop_failed(&operation_id, key, error).await,
+            None => report::stopped(key),
+        }
+    } else if holds_unconfirmed_stop(records.get(key)) {
+        // iii fx: a sealed stop an earlier operation did not confirm is settled first.
+        let boot = records
+            .get(key)
+            .and_then(|record| record.sealed_run.clone());
+        error = settle_unconfirmed_stop(ctx, key, boot.as_ref()).await;
+        changed = error.is_none();
         match &error {
             Some(error) => report_stop_failed(&operation_id, key, error).await,
             None => report::stopped(key),
@@ -1169,8 +1180,17 @@ async fn remove_one_scoped(
     // into the build directory removed below.
     // Held to the end of the remove: a start or rebuild of it that takes the slot gives up.
     let _stopping = crate::build_step::stop(&ctx.file.path, key).await;
-    let vm = records
-        .remove(key)
+    // iii fx: the record of a sealed run that may still run stays, also for a key the file no
+    // longer declares: no new run of the key starts until a down, up or remove settles it.
+    let unconfirmed = error
+        .as_ref()
+        .is_some_and(|error| error.code() == crate::fx::seal::checks::STOP_UNCONFIRMED);
+    let record = if unconfirmed {
+        records.get(key).cloned()
+    } else {
+        records.remove(key)
+    };
+    let vm = record
         .and_then(|record| record.vm)
         .or_else(|| ctx.legacy_vm(key));
     ctx.forget_legacy_vm(key);
@@ -3195,6 +3215,52 @@ containers:
         .await;
         assert!(failed(&results[0]), "{results:?}");
         assert_eq!(records["api"].status, ChildStatus::Failed);
+    }
+
+    /// iii fx: a remove of a worker whose sealed stop an earlier `down` did not confirm settles
+    /// that stop first. While the adapter does not say that the run ended, the remove fails with
+    /// `FX_SEAL_STOP_UNCONFIRMED` and the record stays, so a later operation asks again. A
+    /// remove whose own stop is not confirmed keeps the record too.
+    #[tokio::test]
+    async fn a_remove_after_an_unconfirmed_down_reports_stop_unconfirmed() {
+        use crate::fx::seal::run::tests::{Fake, refused};
+        let parts = SealedParts::new().await;
+        let ctx = parts.ctx();
+        let unconfirmed = crate::fx::seal::checks::STOP_UNCONFIRMED;
+        let fake = || {
+            Fake::with(|name, _, _| {
+                (name == iii_sandbox_contract::WORKER_STOP).then(|| refused("S500", false).unwrap())
+            })
+        };
+        let (mut children, mut records) = SealedParts::running(&fake()).await;
+        let first = down(&ctx, &mut children, &mut records, None, "down".into()).await;
+        assert_eq!(first.primary_error.as_ref().unwrap().code, unconfirmed);
+        let result = remove_one(
+            &ctx,
+            &mut children,
+            &mut records,
+            "api",
+            "remove".into(),
+            false,
+        )
+        .await;
+        assert_eq!(result.status, OpStatus::Failed, "{result:?}");
+        assert_eq!(result.primary_error.as_ref().unwrap().code, unconfirmed);
+        assert_eq!(result.containers[0].state, ChildStatus::Failed);
+        assert!(holds_unconfirmed_stop(records.get("api")), "{records:?}");
+
+        let (mut children, mut records) = SealedParts::running(&fake()).await;
+        let result = remove_one(
+            &ctx,
+            &mut children,
+            &mut records,
+            "api",
+            "remove".into(),
+            false,
+        )
+        .await;
+        assert_eq!(result.primary_error.as_ref().unwrap().code, unconfirmed);
+        assert!(holds_unconfirmed_stop(records.get("api")), "{records:?}");
     }
 
     /// iii fx: a confirmed stop of a run that failed reports the failure only when no retry
