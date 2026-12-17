@@ -373,6 +373,53 @@ async fn a_failed_write_never_empties_the_unreadable_table_kept_aside() {
     );
 }
 
+fn failing_after_writes(engine: &Engine, on: bool) {
+    engine
+        .fx_seal
+        .breaches
+        .fail_after_writes
+        .store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[tokio::test]
+async fn a_failed_write_empties_the_table_after_a_write_that_failed_once_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    std::fs::write(&table, NO_BREACH).unwrap();
+    let engine = engine_at(&table);
+    let (mut seal, _connection) = live(&engine, "orders").await;
+    let mut refused_page = |engine: &Engine| {
+        let error =
+            testing::page(engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap_err();
+        assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
+        // The run took the page: only the table write failed.
+        seal.cursor += 1;
+    };
+
+    failing_writes(&engine, true);
+    refused_page(&engine);
+    assert!(std::fs::read(&table).unwrap().is_empty());
+
+    failing_writes(&engine, false);
+    failing_after_writes(&engine, true);
+    refused_page(&engine);
+    assert!(
+        std::fs::read(&table).unwrap().is_empty(),
+        "replaced, then failed: emptied too"
+    );
+
+    failing_after_writes(&engine, false);
+    failing_writes(&engine, true);
+    refused_page(&engine);
+    assert!(std::fs::read(&table).unwrap().is_empty(), "emptied again");
+
+    let restarted = engine_at(&table);
+    assert!(
+        restarted.fx_seal.is_breached("orders", "billing"),
+        "fails closed"
+    );
+}
+
 #[tokio::test]
 async fn a_table_that_can_be_neither_written_nor_emptied_lists_the_breach_as_not_persisted() {
     let dir = tempfile::tempdir().unwrap();
@@ -402,8 +449,18 @@ async fn a_table_that_can_be_neither_written_nor_emptied_lists_the_breach_as_not
         "the old table stays"
     );
 
-    failing_writes(&engine, false);
     failing_empties(&engine, false);
+    let error = engine
+        .fx_clear_breach("orders".into(), "orders".into(), None)
+        .unwrap_err();
+    assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
+    assert!(std::fs::read(&table).unwrap().is_empty());
+    assert!(
+        !not_persisted_listed(&engine),
+        "a later failed write that empties the table fails closed"
+    );
+
+    failing_writes(&engine, false);
     assert!(
         engine
             .fx_clear_breach("orders".into(), "orders".into(), None)
