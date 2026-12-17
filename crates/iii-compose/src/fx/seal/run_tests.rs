@@ -479,6 +479,26 @@ async fn a_refused_sealed_start_is_never_retried_as_worker_start() {
     assert_eq!(fake.count("worker::start"), 0);
 }
 
+/// A receipt for another seal names no boot of this one: the boot is unknown, so no `post_run`
+/// runs. The run it names is stopped.
+#[tokio::test]
+async fn a_receipt_for_another_seal_id_is_an_unknown_boot() {
+    let fake = Fake::with(|name, _, _| {
+        (name == WORKER_START_SEALED).then(|| {
+            Ok(json!({"run": {"vm_id": "vm-1", "instance": 1, "seal_id": "f".repeat(32)}, "boundary": "vm"}))
+        })
+    });
+    let control = crate::shutdown::ShutdownController::default();
+    let Err(StartError::BootUnknown(refusal)) = start_until(&fake, &control).await else {
+        panic!("an unknown boot");
+    };
+    assert_eq!(refusal.code, RECEIPT, "{refusal:?}");
+    assert_eq!(
+        fake.names(),
+        [SEAL_ARM, WORKER_START_SEALED, SEAL_REVOKE, WORKER_STOP]
+    );
+}
+
 #[tokio::test]
 async fn a_receipt_for_another_seal_id_stops_and_revokes_failed() {
     let fake = Fake::with(|name, _, _| {
@@ -523,17 +543,18 @@ async fn a_failed_start_whose_stop_is_not_confirmed_is_stop_unconfirmed() {
 }
 
 /// No answer to `worker::start-sealed` says nothing of the boot: the seal is revoked, and the
-/// adapter's lease stops a boot that did start.
+/// adapter's lease stops a boot that did start. The boot is unknown, so no `post_run` runs.
 #[tokio::test]
 async fn a_sealed_start_without_an_answer_revokes_and_does_not_say_no_code_ran() {
     let fake = Fake::with(|name, _, _| {
         (name == WORKER_START_SEALED).then(|| refused("not connected", true).unwrap())
     });
-    let refusal = SealedRun::start(fake.clone(), sealed_start(), same_package)
-        .await
-        .err()
-        .unwrap();
+    let control = crate::shutdown::ShutdownController::default();
+    let Err(StartError::BootUnknown(refusal)) = start_until(&fake, &control).await else {
+        panic!("an unknown boot");
+    };
     assert_eq!(refusal.code, START_REFUSED);
+    assert!(!super::super::checks::PERMANENT.contains(&refusal.code));
     assert!(
         !refusal.reason.contains("no worker code ran"),
         "{refusal:?}"
@@ -947,10 +968,10 @@ async fn an_unreadable_receipt_is_not_a_refused_start() {
     ] {
         let unnamed =
             Fake::with(move |name, _, _| (name == WORKER_START_SEALED).then(|| Ok(reply.clone())));
-        let refusal = SealedRun::start(unnamed.clone(), sealed_start(), same_package)
-            .await
-            .err()
-            .unwrap();
+        let control = crate::shutdown::ShutdownController::default();
+        let Err(StartError::BootUnknown(refusal)) = start_until(&unnamed, &control).await else {
+            panic!("an unknown boot");
+        };
         assert_eq!(refusal.code, RECEIPT, "{refusal:?}");
         assert!(
             !refusal.reason.contains("no worker code ran"),
@@ -1178,6 +1199,38 @@ async fn an_interrupt_during_the_start_waits_for_it_then_stops_the_boot() {
         [SEAL_ARM, WORKER_START_SEALED, SEAL_REVOKE, WORKER_STOP]
     );
     assert_eq!(fake.payloads(WORKER_STOP)[0]["vm_id"], json!("vm-1"));
+}
+
+/// No answer to the start call in flight says nothing of the boot: its stop stays unconfirmed.
+#[tokio::test(start_paused = true)]
+async fn an_interrupt_during_a_start_that_gets_no_answer_leaves_the_stop_unconfirmed() {
+    let control = crate::shutdown::ShutdownController::default();
+    let fake = Fake::timed(interrupt_at(WORKER_START_SEALED, &control), |name, _, _| {
+        if name == WORKER_START_SEALED {
+            Duration::from_secs(3_600)
+        } else {
+            Duration::ZERO
+        }
+    });
+    let Err(StartError::Refused(refusal)) = start_until(&fake, &control).await else {
+        panic!("an unconfirmed stop");
+    };
+    assert_eq!(refusal.code, STOP_UNCONFIRMED, "{refusal:?}");
+    assert_eq!(fake.names(), [SEAL_ARM, WORKER_START_SEALED, SEAL_REVOKE]);
+}
+
+/// The adapter refused the start call in flight: no boot started, and the start is interrupted.
+#[tokio::test]
+async fn an_interrupt_during_a_start_the_adapter_refuses_is_an_interrupt() {
+    let control = crate::shutdown::ShutdownController::default();
+    let cancel = interrupt_at(WORKER_START_SEALED, &control);
+    let fake = Fake::with(move |name, payload, seen| {
+        cancel(name, payload, seen);
+        (name == WORKER_START_SEALED).then(|| refused("S500", false).unwrap())
+    });
+    let error = start_until(&fake, &control).await.err().unwrap();
+    assert!(matches!(error, StartError::Interrupted), "{error:?}");
+    assert_eq!(fake.names(), [SEAL_ARM, WORKER_START_SEALED, SEAL_REVOKE]);
 }
 
 #[tokio::test]

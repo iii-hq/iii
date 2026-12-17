@@ -316,6 +316,10 @@ fn random_hex<const N: usize>() -> Result<String, Refusal> {
 #[derive(Debug)]
 pub enum StartError {
     Refused(Refusal),
+    /// The adapter did not say whether a boot started: no answer, or an answer that names no
+    /// run of this seal. The seal is revoked. A boot that runs ends with the adapter's lease, and
+    /// a retry goes on only once its preflight confirms that no earlier run is left.
+    BootUnknown(Refusal),
     /// The shutdown signal came first. Nothing stays armed, and a boot that started is stopped.
     Interrupted,
 }
@@ -402,7 +406,7 @@ impl SealedRun {
         Self::start_until(transport, start, package_now, None)
             .await
             .map_err(|error| match error {
-                StartError::Refused(refusal) => refusal,
+                StartError::Refused(refusal) | StartError::BootUnknown(refusal) => refusal,
                 StartError::Interrupted => {
                     Refusal::new(START_REFUSED, "the sealed start was interrupted")
                 }
@@ -480,8 +484,20 @@ impl SealedRun {
                 .as_ref()
                 .ok()
                 .and_then(|reply| named_run(reply, &arm.seal_id));
-            let boot = run.as_ref().map(|run| (start.auth.as_str(), run));
-            return Err(interrupted(t, &revoke, boot).await);
+            if let Some(run) = &run {
+                return Err(interrupted(t, &revoke, Some((start.auth.as_str(), run))).await);
+            }
+            // A refusal says that no boot started. No answer, or one that does not name the
+            // run, says nothing: the stop of a boot that may run stays unconfirmed.
+            if matches!(&reply, Err(error) if !error.transient) {
+                return Err(interrupted(t, &revoke, None).await);
+            }
+            let refusal = Refusal::new(
+                STOP_UNCONFIRMED,
+                "the sealed start was interrupted before the adapter said whether the boot \
+                 started; it is not started again until a start stops it",
+            );
+            return Err(StartError::Refused(failed(t, &revoke, None, refusal).await));
         }
         let receipt: WorkerStartSealedResponse = match reply {
             Ok(reply) => match serde_json::from_value(reply.clone()) {
@@ -502,8 +518,12 @@ impl SealedRun {
                             }
                         ),
                     );
-                    let boot = run.as_ref().map(|run| (start.auth.as_str(), run));
-                    return Err(failed(t, &revoke, boot, refusal).await.into());
+                    return Err(match run {
+                        Some(run) => failed(t, &revoke, Some((start.auth.as_str(), &run)), refusal)
+                            .await
+                            .into(),
+                        None => StartError::BootUnknown(failed(t, &revoke, None, refusal).await),
+                    });
                 }
             },
             // No answer says nothing of the boot: the adapter's lease stops one that started.
@@ -517,7 +537,9 @@ impl SealedRun {
                         error.message
                     ),
                 );
-                return Err(failed(t, &revoke, None, refusal).await.into());
+                return Err(StartError::BootUnknown(
+                    failed(t, &revoke, None, refusal).await,
+                ));
             }
             Err(error) => {
                 let code = error.code.as_deref().unwrap_or("no code");
@@ -533,10 +555,12 @@ impl SealedRun {
             }
         };
         let boot = Some((start.auth.as_str(), &receipt.run));
+        // A receipt that names no run of this seal says nothing of this seal's boot. The run it
+        // names is stopped.
         if let Err(error) = receipt.validate_for(&request) {
-            return Err(failed(t, &revoke, boot, Refusal::new(RECEIPT, error))
-                .await
-                .into());
+            return Err(StartError::BootUnknown(
+                failed(t, &revoke, boot, Refusal::new(RECEIPT, error)).await,
+            ));
         }
         let package = match package_now() {
             Ok(package) if package == start.package => package,

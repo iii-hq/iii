@@ -1486,7 +1486,7 @@ pub(crate) async fn own_vm_running(ctx: &LifecycleCtx<'_>, key: &str) -> Option<
 /// What [`stop_own_vm`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VmStop {
-    /// It found none running.
+    /// It found none running, or the status probe gave no answer: no proof that none runs.
     None,
     /// The adapter confirmed the stop.
     Stopped,
