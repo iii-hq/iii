@@ -481,44 +481,21 @@ async fn a_sealed_call_lists_the_connected_workers() {
     assert_ne!(listed, Some(crate::protocol::FORBIDDEN.to_owned()));
 }
 
-/// The warnings a test thread logs, each as its fields.
-#[derive(Clone, Default)]
-struct Warnings(Arc<std::sync::Mutex<Vec<String>>>);
-
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
-    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        struct Fields(String);
-        impl tracing::field::Visit for Fields {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                self.0.push_str(&format!("{}={:?} ", field.name(), value));
-            }
-        }
-        if *event.metadata().level() == tracing::Level::WARN {
-            let mut fields = Fields(String::new());
-            event.record(&mut fields);
-            self.0.lock().unwrap().push(fields.0);
-        }
-    }
+/// The refusals of the seal in `logs`.
+fn refusals(logs: &crate::deprecation::test_support::LogBuffer) -> Vec<String> {
+    logs.contents()
+        .lines()
+        .filter(|line| line.contains("the fx seal refused"))
+        .map(str::to_owned)
+        .collect()
 }
 
-impl Warnings {
-    fn refusals(&self) -> Vec<String> {
-        self.0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|line| line.contains("fx seal refused"))
-            .cloned()
-            .collect()
-    }
-}
-
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn a_sealed_refusal_names_the_seal_and_is_logged_once_per_session_and_function() {
-    use tracing_subscriber::layer::SubscriberExt;
-    let warnings = Warnings::default();
-    let _guard =
-        tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
+    // With one registered dispatch, tracing caches a callsite's interest from the first
+    // thread to hit it: keep a second one alive (not installed), as other log tests do.
+    let _other_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+    let (_guard, logs) = crate::deprecation::test_support::capture();
     let engine = engine();
     let seal = testing::arm(&engine, "orders", "orders", None);
     let (worker, mut rx) = testing::connect(&engine, &seal).await;
@@ -535,23 +512,19 @@ async fn a_sealed_refusal_names_the_seal_and_is_logged_once_per_session_and_func
     assert_eq!(refusal.code, crate::protocol::FORBIDDEN);
     assert!(refusal.message.contains("fx seal"), "{}", refusal.message);
     assert!(!refusal.message.contains("rbac"), "{}", refusal.message);
-    let logged = warnings.refusals();
+    let logged = refusals(&logs);
     assert_eq!(logged.len(), 1, "{logged:?}");
     for field in ["orders", "configuration::set", &worker.id.to_string()] {
         assert!(logged[0].contains(field), "{field}: {logged:?}");
     }
 
     call_refusal(&engine, &worker, &mut rx, "configuration::set", json!({})).await;
-    assert_eq!(
-        warnings.refusals().len(),
-        1,
-        "the same session and function"
-    );
+    assert_eq!(refusals(&logs).len(), 1, "the same session and function");
     call_refusal(&engine, &worker, &mut rx, "billing::pay", json!({})).await;
-    assert_eq!(warnings.refusals().len(), 2, "another function");
+    assert_eq!(refusals(&logs).len(), 2, "another function");
     let (again, mut again_rx) = testing::connect(&engine, &seal).await;
     call_refusal(&engine, &again, &mut again_rx, "billing::pay", json!({})).await;
-    assert_eq!(warnings.refusals().len(), 3, "another session");
+    assert_eq!(refusals(&logs).len(), 3, "another session");
 }
 
 #[tokio::test(start_paused = true)]

@@ -12,7 +12,7 @@ mod common;
 use std::time::Duration;
 
 use common::fx_seal::{SealedEngine, Start, call, guest, trusted};
-use iii_sdk::RegisterFunction;
+use iii_sdk::{Capture, RegisterFunction, Source};
 use serde_json::{Value, json};
 
 fn code(error: iii_sdk::Error) -> String {
@@ -99,13 +99,13 @@ async fn a_bound_guest_is_live_only_while_compose_holds_the_run() {
     assert_eq!(page["cursor"], 0);
 
     // The guest reaches its own namespace and the SDK functions, nothing else.
-    assert_eq!(
-        call(&sdk, "engine::workers::list", json!({}))
-            .await
-            .map_err(code)
-            .unwrap_err(),
-        "FORBIDDEN"
-    );
+    match call(&sdk, "engine::fx::seal::arm", json!({})).await {
+        Err(iii_sdk::Error::Remote { code, message, .. }) => {
+            assert_eq!(code, "FORBIDDEN");
+            assert!(message.contains("fx seal"), "{message}");
+        }
+        other => panic!("expected FORBIDDEN, got {other:?}"),
+    }
     assert_eq!(
         call(&sdk, "engine::fx::seal::revoke", json!({}))
             .await
@@ -149,6 +149,108 @@ async fn a_bound_guest_is_live_only_while_compose_holds_the_run() {
 
     start.revoke(&control, "stop").await.unwrap();
     assert!(engine.engine().live_seal(&owner).is_none());
+    sdk.shutdown_async().await;
+    control.shutdown_async().await;
+}
+
+/// What a worker that keeps its configuration does at boot, as `state` does: seed its own
+/// entry, read it, list the workers, and observe its changes. The seal opens these for the
+/// own entry only, and the observer never gets another entry's events.
+#[tokio::test]
+async fn a_sealed_guest_boots_on_its_own_configuration_entry() {
+    let engine = SealedEngine::start().await;
+    let control = trusted(&engine.main, "compose");
+    let start = Start::new("orders", "orders");
+    start
+        .arm(&control, Some(json!({"ceiling": "declared"})))
+        .await
+        .unwrap();
+    let sdk = guest(&engine.sealed_url(), "orders", "orders", &start.token);
+    let entry = |id: &str| {
+        json!({
+            "id": id,
+            "name": id,
+            "description": "",
+            "schema": {"type": "object"},
+            "initial_value": {"port": 1},
+        })
+    };
+    call(&control, "configuration::ensure", entry("billing-billing"))
+        .await
+        .unwrap();
+
+    call(&sdk, "configuration::ensure", entry("orders-orders"))
+        .await
+        .unwrap();
+    let own = call(&sdk, "configuration::get", json!({"id": "orders-orders"}))
+        .await
+        .unwrap();
+    assert_eq!(own["value"]["port"], 1, "{own}");
+    for (function, payload) in [
+        ("configuration::ensure", entry("billing-billing")),
+        ("configuration::get", json!({"id": "billing-billing"})),
+    ] {
+        let refused = call(&sdk, function, payload)
+            .await
+            .map_err(code)
+            .unwrap_err();
+        assert_eq!(refused, "FORBIDDEN", "{function}");
+    }
+    let listed = call(&sdk, "engine::workers::list", json!({}))
+        .await
+        .unwrap();
+    let names: Vec<&str> = listed["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|worker| worker["name"].as_str())
+        .collect();
+    assert!(names.contains(&"compose"), "{listed}");
+
+    let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    sdk.register_function(
+        "orders::on-config",
+        RegisterFunction::new(move |payload: Value| {
+            let _ = events_tx.send(payload["input"].clone());
+            Ok::<_, iii_sdk::Error>(Value::Null)
+        }),
+    );
+    // No filter: the engine narrows it to the own entry.
+    let observer = sdk.observe(
+        Source::function("configuration::on-updated").capture([Capture::Input]),
+        "orders::on-config",
+    );
+    tokio::time::timeout(Duration::from_secs(5), observer.ready())
+        .await
+        .expect("the observer is ready in time")
+        .expect("the own configuration events are observable");
+
+    for port in [2, 3] {
+        for id in ["billing-billing", "orders-orders"] {
+            call(
+                &control,
+                "configuration::set",
+                json!({"id": id, "value": {"port": port}}),
+            )
+            .await
+            .unwrap();
+        }
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("the own entry's event")
+            .expect("open");
+        assert_eq!(event["id"], "orders-orders", "{event}");
+    }
+    let fires = engine
+        .engine()
+        .observers
+        .get(observer.id())
+        .unwrap()
+        .fires();
+    assert_eq!(fires, 2, "the other entry never fired");
+    assert!(events.try_recv().is_err());
+
+    start.revoke(&control, "stop").await.unwrap();
     sdk.shutdown_async().await;
     control.shutdown_async().await;
 }
