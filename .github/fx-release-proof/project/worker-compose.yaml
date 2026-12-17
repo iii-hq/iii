@@ -105,6 +105,10 @@ containers:
     worker: package://state
     version: "@@STATE_VERSION@@"
     start_after: [sandbox-libkrun]
+    # A binary package names no image. aarch64 has only a glibc build (made on ubuntu-22.04):
+    # a glibc image; x86_64 gets the musl build, which runs on any image.
+    runtime:
+      base_image: docker.io/library/debian:bookworm-slim
     required: false
     restart: "no"
     config_override:
