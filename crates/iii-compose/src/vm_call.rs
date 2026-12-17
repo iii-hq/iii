@@ -218,8 +218,9 @@ pub(crate) fn worker_env(vars: &BTreeMap<String, String>) -> BTreeMap<String, St
         .collect()
 }
 
-/// What the VM boots: a `path://` worker's directory, or a package's, as a bundle or a binary.
-fn worker_source(vars: &BTreeMap<String, String>) -> Result<WorkerSource, String> {
+/// What the VM of container `worker` boots: a `path://` worker's directory, or a package's, as a
+/// bundle or a binary.
+fn worker_source(vars: &BTreeMap<String, String>, worker: &str) -> Result<WorkerSource, String> {
     if let Some(dir) = present(vars, WORKER_DIR_ENV) {
         return Ok(WorkerSource::Local {
             host_path: dir.to_string(),
@@ -233,8 +234,7 @@ fn worker_source(vars: &BTreeMap<String, String>) -> Result<WorkerSource, String
     };
     let package = required(vars, PACKAGE_NAME_ENV)?;
     if present(vars, PACKAGE_KIND_ENV) == Some("binary") {
-        let worker_name = required(vars, WORKER_NAME_ENV)?;
-        return crate::vm_binary::worker_source(&worker_name, &package, Path::new(dir))
+        return crate::vm_binary::worker_source(worker, &package, Path::new(dir))
             .map_err(|error| error.to_string());
     }
     Ok(WorkerSource::Bundle {
@@ -436,7 +436,7 @@ pub(crate) fn call_defaults(vars: &BTreeMap<String, String>) -> Result<Value, St
     let auth = required(vars, TOKEN_ENV)?;
     let state_key = required(vars, STATE_KEY_ENV)?;
     let build_dir = required(vars, BUILD_DIR_ENV)?;
-    let source = worker_source(vars)?;
+    let source = worker_source(vars, &worker)?;
     let env = worker_env(vars);
     let mounts = mounts(vars, present(vars, WORKER_NAME_ENV).unwrap_or_default())?;
     let stop_grace =
@@ -491,12 +491,13 @@ pub(crate) fn call_defaults(vars: &BTreeMap<String, String>) -> Result<Value, St
     Ok(Value::Object(defaults))
 }
 
-/// What a sealed start (iii fx) boots, from the VM context `vars`: the source, and the image of
-/// the container's last build, when there is one.
+/// What a sealed start (iii fx) of container `worker` boots, from the VM context `vars`: the
+/// source, and the image of the container's last build, when there is one.
 pub(crate) fn sealed_source(
     vars: &BTreeMap<String, String>,
+    worker: &str,
 ) -> Result<(WorkerSource, Option<iii_sandbox_contract::WorkerBuildRef>), String> {
-    let source = worker_source(vars)?;
+    let source = worker_source(vars, worker)?;
     let build_dir = required(vars, BUILD_DIR_ENV)?;
     let build = built_image(&build_dir).map(|build_id| iii_sandbox_contract::WorkerBuildRef {
         build_id,

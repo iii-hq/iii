@@ -2361,7 +2361,7 @@ async fn start_sealed_inner(
             format!("the worker has no package identity: {reason}"),
         ))
     })?;
-    let (source, build) = crate::vm_call::sealed_source(user_env)
+    let (source, build) = crate::vm_call::sealed_source(user_env, key)
         .map_err(|reason| refused(Refusal::new(START_REFUSED, reason)))?;
     let token = run::run_token().map_err(refused)?;
     let compose_file = crate::spawn::canonical_compose_file(&ctx.file.path);
@@ -4619,6 +4619,82 @@ containers:
         let kit = plan("kit");
         assert_eq!(kit[crate::spawn::FX_ENV], self_declared);
         assert_eq!(guest(&kit), self_declared);
+    }
+
+    /// iii fx: a sealed start reads what it boots from the environment that `container_env`
+    /// lays, for every kind of worker. A lock-attached binary package is named by its container
+    /// key, as the host plan's `III_WORKER_NAME` names it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sealed_start_reads_the_source_of_every_kind_of_worker() {
+        use iii_sandbox_contract::WorkerSource as Source;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        crate::sandbox::tests::manifest(dir.path(), "local", "scripts: {start: run}\n");
+        let vm = |key: &str| {
+            format!(
+                "start_after: [sb], scripts: {{build: iii call sandbox::build worker={key}, run: iii call sandbox::start worker={key}}}"
+            )
+        };
+        let mut file = ComposeFile::parse(
+            &format!(
+                "containers:\n  sb: {{worker: package://sandbox-libkrun, version: 0.5.0}}\n  \
+                 state: {{worker: package://state, version: 1.0.0, runtime: {{base_image: docker.io/library/alpine:3.20}}, fx: {{sealed: true}}, {}}}\n  \
+                 kit: {{worker: package://kit, version: 1.0.0, fx: {{sealed: true}}, {}}}\n  \
+                 local: {{worker: path://./local, fx: {{sealed: true}}, {}}}\n",
+                vm("state"),
+                vm("kit"),
+                vm("local"),
+            ),
+            dir.path().join("worker-compose.yaml"),
+        )
+        .unwrap();
+        for (key, kind) in [("sb", "binary"), ("state", "binary"), ("kit", "bundle")] {
+            let package: crate::registry::ResolvedPackage = serde_yaml::from_str(&format!(
+                "{{name: {key}, version: 1.0.0, type: {kind}, artifacts: {{}}}}"
+            ))
+            .unwrap();
+            file.containers[key].resolved_package = Some(package);
+            std::fs::create_dir_all(crate::build_record::package_dir(dir.path(), key)).unwrap();
+        }
+        let binary = crate::build_record::package_dir(dir.path(), "state").join("state");
+        std::fs::write(&binary, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let engine = EngineClient::connect("ws://127.0.0.1:1", "t", "t");
+        let (shutdown, post_runs, diagnostics) = Default::default();
+        let logs = crate::logs::LogStore::open(dir.path().join("logs")).unwrap();
+        let ctx = LifecycleCtx {
+            shutdown: &shutdown,
+            file: &file,
+            engine: &engine,
+            post_runs: &post_runs,
+            compose_namespace: "t",
+            project_namespace: "shop",
+            engine_url: "ws://127.0.0.1:1",
+            package_cache: dir.path(),
+            logs: &logs,
+            state_dir: dir.path(),
+            sandbox_token: "t",
+            empty_env_diagnostics: &diagnostics,
+            legacy_vms: &Default::default(),
+        };
+        let source = |key: &str| {
+            let user_env = container_env(&ctx, key, &file.containers[key], false).unwrap();
+            crate::vm_call::sealed_source(&user_env, key)
+                .unwrap_or_else(|reason| panic!("{key}: {reason}"))
+                .0
+        };
+        match source("state") {
+            Source::Binary {
+                package,
+                executable,
+                ..
+            } => assert_eq!((package.as_str(), executable.as_str()), ("state", "state")),
+            other => panic!("not a binary: {other:?}"),
+        }
+        assert!(matches!(source("kit"), Source::Bundle { package, .. } if package == "kit"));
+        assert!(matches!(source("local"), Source::Local { .. }));
     }
 
     const PROJECT: &str = r#"
