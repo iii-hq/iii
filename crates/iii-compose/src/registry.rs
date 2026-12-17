@@ -2057,6 +2057,23 @@ async fn resolve_response(
         .json()
         .await
         .map_err(|err| registry_error(container, endpoint, &err.without_url().to_string()))?;
+    // Names and versions are printed in diagnostics (a dependency cycle names
+    // each release): one that repeats the token sent would show it to whoever
+    // reads them. No real package is named or versioned by a token.
+    if resolved
+        .graph
+        .iter()
+        .any(|node| auth.echoes_token(&node.name) || auth.echoes_token(&node.version))
+    {
+        return Err(ComposeError::PackageNotResolved {
+            container: container.to_string(),
+            name: name.to_string(),
+            range: version_range.to_string(),
+            message: "the registry answered with a package name or version that repeats the \
+                      token sent to it"
+                .to_string(),
+        });
+    }
 
     validate_resolution(container, endpoint, name, version_range, resolved)
 }
