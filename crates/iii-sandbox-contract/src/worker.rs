@@ -7,6 +7,10 @@
 //! Every request carries `auth`: the project token, or, with
 //! [`FEATURE_SCOPED_AUTH`](crate::FEATURE_SCOPED_AUTH), the token scoped to the VM's state key
 //! ([`scoped_auth_token`]). A scoped token controls that one VM and no other.
+//!
+//! A call through the engine also carries the engine's top-level `_caller_worker_id`: an adapter
+//! drops that one field before it decodes, and a strict request still refuses every other unknown
+//! field.
 
 use crate::channel::StreamChannelRef;
 use hmac::{Hmac, Mac};
