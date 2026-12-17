@@ -3455,17 +3455,26 @@ fn an_update_that_never_opened_rows_leaves_another_calls_rows_alone() {
 /// Fixtures that assert on update rows of the process-wide console. In process,
 /// another test's startup panel can reset the console between a fixture's
 /// update and its assertion, so each runs alone in a subprocess.
-const UPDATE_ROW_FIXTURES: [&str; 5] = [
+const UPDATE_ROW_FIXTURES: [&str; 4] = [
     "a_failed_update_settles_its_row_as_failed_with_the_cycle_origins",
     "a_failed_staged_update_settles_its_row_as_failed_without_the_cause",
-    "a_staged_update_settles_every_row_it_opened_as_prepared",
     "a_cancelled_staged_update_leaves_its_row_cancelled",
     "an_update_that_never_opened_rows_leaves_another_calls_rows_alone",
 ];
 
+/// Fixtures that only exist on Unix: their registry serves a Unix binary.
+#[cfg(unix)]
+const UNIX_UPDATE_ROW_FIXTURES: [&str; 1] =
+    ["a_staged_update_settles_every_row_it_opened_as_prepared"];
+#[cfg(not(unix))]
+const UNIX_UPDATE_ROW_FIXTURES: [&str; 0] = [];
+
 #[test]
 fn update_row_fixtures_pass_each_in_its_own_process() {
-    for fixture in UPDATE_ROW_FIXTURES {
+    for fixture in UPDATE_ROW_FIXTURES
+        .into_iter()
+        .chain(UNIX_UPDATE_ROW_FIXTURES)
+    {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--ignored",
