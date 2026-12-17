@@ -12,8 +12,9 @@
 //! drops that one field before it decodes, and a strict request still refuses every other unknown
 //! field.
 //!
-//! Compose sets two variables on the adapter container. `III_SANDBOX_HOST_ROOTS` is the list of
-//! host directories a [`WorkerMount`] may be under, joined as a path list.
+//! Compose sets two variables on the adapter container that bound what a VM may mount.
+//! `III_SANDBOX_HOST_ROOTS` is the list of host directories a [`WorkerMount`] may be under,
+//! joined as a path list.
 //! `III_SANDBOX_PROJECT_ROOT` is the host root that holds the project; sealed mounts must be
 //! inside it. An adapter that does not know it needs exactly one host root for sealed mounts.
 //! Compose leaves it unset when the project's directory is not a host root.
