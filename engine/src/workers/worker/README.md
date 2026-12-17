@@ -83,8 +83,8 @@ An engine that Compose manages can open one more listener, the sealed listener, 
 bootstrap line on its stdin. It has no `config.yaml` key. Only sealed workers connect to it, each
 with the run token of a sealed run as `Authorization: Bearer`. A request without such a token gets
 HTTP 401 `FX_SEAL_UNBOUND`. The session of a bound connection allows only its own namespace, the
-SDK functions in `default`, and its own configuration entry. See "Engine evidence path" in
-`engine/src/workers/sandbox/README.md`.
+SDK functions in `default`, `engine::workers::list`, and its own configuration entry (read, seed,
+and observe). See "Engine evidence path" in `engine/src/workers/sandbox/README.md`.
 
 ## Middleware
 

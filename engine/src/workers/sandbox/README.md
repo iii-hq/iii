@@ -237,7 +237,15 @@ Compose ── one engine::fx::seal::events {"final": true} after revoke ──�
   fx installed before its first frame. It reaches the functions that worker connections registered
   in its namespace (not `compose::*` or the sandbox adapter), the SDK functions in `default`
   (`engine::workers::register`, `channels::create`, `functions::list`, `functions::info`,
-  `fx::check`, `log::*`, `baggage::*`), and `configuration::get` of its own `config_name` only.
+  `fx::check`, `log::*`, `baggage::*`), `engine::workers::list` (a read: a sealed worker sees the
+  connected workers, with their names, namespaces, and addresses), and its own `config_name` entry
+  only: `configuration::get` and `configuration::ensure` with that `id`, and an observer of
+  `configuration::on-updated` as the engine hosts it. The engine narrows that observer's filters
+  to the events of the own entry (`SealBond::own_configuration_filters`), so it never gets the
+  events of another entry.
+- Every other function is refused with `FORBIDDEN`, and the message names the fx seal. The engine
+  logs each refusal at warn (worker, connection, function id), once per connection and function
+  each minute (`fx/seal/denials.rs`).
 - Live evidence is in memory only. A lost control connection or a lease without a page suspends
   it; a continuous page makes it live again, and the connection that sends that page is the control
   connection from then on. An engine restart ends it: the Compose daemon ends with its engine.

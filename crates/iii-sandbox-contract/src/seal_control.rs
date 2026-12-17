@@ -221,8 +221,9 @@ pub struct SealArmRequest {
     /// connection of the run; its tiers replace the guest's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fx: Option<Value>,
-    /// The guest's `III_CONFIG_NAME`. The bound connection may read this one configuration
-    /// entry with `configuration::get`, and no other.
+    /// The guest's `III_CONFIG_NAME`. The bound connection may reach this one configuration
+    /// entry, and no other: `configuration::get` and `configuration::ensure` with this `id`,
+    /// and an observer of `configuration::on-updated` held to its events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_name: Option<String>,
 }
