@@ -499,7 +499,7 @@ async fn a_refused_sealed_start_is_never_retried_as_worker_start() {
 }
 
 /// A receipt for another seal names no boot of this one: the boot is unknown, so no `post_run`
-/// runs. The run it names is stopped.
+/// runs. The run it names may be another worker's, so nothing is stopped.
 #[tokio::test]
 async fn a_receipt_for_another_seal_id_is_an_unknown_boot() {
     let fake = Fake::with(|name, _, _| {
@@ -512,14 +512,11 @@ async fn a_receipt_for_another_seal_id_is_an_unknown_boot() {
         panic!("an unknown boot");
     };
     assert_eq!(refusal.code, RECEIPT, "{refusal:?}");
-    assert_eq!(
-        fake.names(),
-        [SEAL_ARM, WORKER_START_SEALED, SEAL_REVOKE, WORKER_STOP]
-    );
+    assert_eq!(fake.names(), [SEAL_ARM, WORKER_START_SEALED, SEAL_REVOKE]);
 }
 
 #[tokio::test]
-async fn a_receipt_for_another_seal_id_stops_and_revokes_failed() {
+async fn a_receipt_for_another_seal_id_stops_nothing_and_revokes_failed() {
     let fake = Fake::with(|name, _, _| {
         (name == WORKER_START_SEALED).then(|| {
             Ok(json!({"run": {"vm_id": "vm-1", "instance": 1, "seal_id": "f".repeat(32)}, "boundary": "vm"}))
@@ -530,20 +527,14 @@ async fn a_receipt_for_another_seal_id_stops_and_revokes_failed() {
         .err()
         .unwrap();
     assert_eq!(refusal.code, RECEIPT);
-    // Revoke first on every way out, then the stop.
-    assert_eq!(
-        fake.names(),
-        [SEAL_ARM, WORKER_START_SEALED, SEAL_REVOKE, WORKER_STOP]
-    );
+    assert_eq!(fake.names(), [SEAL_ARM, WORKER_START_SEALED, SEAL_REVOKE]);
     assert_eq!(revoke_reasons(&fake), [json!("failed")]);
 }
 
 #[tokio::test]
 async fn a_failed_start_whose_stop_is_not_confirmed_is_stop_unconfirmed() {
     let fake = Fake::with(|name, _, _| match name {
-        WORKER_START_SEALED => Some(Ok(
-            json!({"run": {"vm_id": "vm-1", "instance": 1, "seal_id": "f".repeat(32)}, "boundary": "vm"}),
-        )),
+        SEAL_READY => refused("FX_SEAL_INVALID", false),
         WORKER_STOP => refused("S500", false),
         _ => None,
     });
@@ -553,11 +544,17 @@ async fn a_failed_start_whose_stop_is_not_confirmed_is_stop_unconfirmed() {
         .unwrap();
     // A run that may still run is never started again by a restart policy.
     assert_eq!(refusal.code, STOP_UNCONFIRMED);
-    assert!(refusal.reason.contains(RECEIPT), "{refusal:?}");
+    assert!(refusal.reason.contains("FX_SEAL_INVALID"), "{refusal:?}");
     assert!(super::super::checks::PERMANENT.contains(&refusal.code));
     assert_eq!(
         fake.names(),
-        [SEAL_ARM, WORKER_START_SEALED, SEAL_REVOKE, WORKER_STOP]
+        [
+            SEAL_ARM,
+            WORKER_START_SEALED,
+            SEAL_READY,
+            SEAL_REVOKE,
+            WORKER_STOP
+        ]
     );
 }
 

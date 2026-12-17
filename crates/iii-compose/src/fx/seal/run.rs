@@ -567,14 +567,14 @@ impl SealedRun {
                 return Err(failed(t, &revoke, None, refusal).await.into());
             }
         };
-        let boot = Some((start.auth.as_str(), &receipt.run));
         // A receipt that names no run of this seal says nothing of this seal's boot. The run it
-        // names is stopped.
+        // names may be another worker's: nothing is stopped.
         if let Err(error) = receipt.validate_for(&request) {
             return Err(StartError::BootUnknown(
-                failed(t, &revoke, boot, Refusal::new(RECEIPT, error)).await,
+                failed(t, &revoke, None, Refusal::new(RECEIPT, error)).await,
             ));
         }
+        let boot = Some((start.auth.as_str(), &receipt.run));
         let package = match package_now() {
             Ok(package) if package == start.package => package,
             _ => {
