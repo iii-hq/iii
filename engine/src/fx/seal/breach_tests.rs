@@ -373,6 +373,33 @@ async fn a_failed_write_never_empties_the_unreadable_table_kept_aside() {
     );
 }
 
+#[tokio::test]
+async fn a_failed_write_never_empties_the_unreadable_table_once_its_aside_name_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    std::fs::write(&table, b"{not json").unwrap();
+    let engine = engine();
+    failing_writes(&engine, true);
+    engine.fx_seal.breaches.load(&table, now_ms());
+    let aside = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path != &table)
+        .expect("kept aside");
+    let moved = dir.path().join("moved-by-the-operator");
+    std::fs::rename(&aside, &moved).unwrap();
+
+    let (mut seal, _connection) = live(&engine, "orders").await;
+    let error = testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap_err();
+    assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
+    assert_eq!(std::fs::read(&table).unwrap(), b"{not json");
+    assert_eq!(std::fs::read(&moved).unwrap(), b"{not json");
+    assert!(
+        !not_persisted_listed(&engine),
+        "the next start fails closed"
+    );
+}
+
 fn failing_after_writes(engine: &Engine, on: bool) {
     engine
         .fx_seal

@@ -99,8 +99,6 @@ pub(crate) struct BreachBook {
     book: Mutex<Book>,
     /// The unreadable table could not be kept aside: it is never written over.
     held: std::sync::atomic::AtomicBool,
-    /// Where the unreadable table read at start was kept aside.
-    aside: OnceLock<PathBuf>,
     /// A write failed and the table could not be emptied either: it is readable and older
     /// than the memory, so a breach since its last write survives only until a restart.
     behind: std::sync::atomic::AtomicBool,
@@ -165,9 +163,6 @@ impl BreachBook {
                     empty,
                     "The iii fx breach table is unreadable (empty when an earlier write failed): every worker counts as breached until the operator clears it with `iii call engine::fx::clear-breach namespace=<namespace> worker=<worker>`"
                 );
-                if kept.is_ok() {
-                    let _ = self.aside.set(aside);
-                }
                 book.table = FxBreachTable {
                     version: TABLE_VERSION,
                     unreadable_since_ms: Some(now_ms),
@@ -204,9 +199,11 @@ impl BreachBook {
             }
             Err(reason) => reason,
         };
-        // Until a write replaces it, the file at `path` can be the unreadable table kept
-        // aside by a link: it fails closed already, and emptying it would empty the aside.
-        if self.aside.get().is_some_and(|aside| same_file(path, aside)) {
+        // A file that does not read as a table fails closed already. It can be the unreadable
+        // table kept aside by a link, which emptying would empty too.
+        if fails_closed(path) {
+            self.behind
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             return Err(reason);
         }
         match self.empty(path) {
@@ -440,21 +437,16 @@ fn keep_aside(path: &Path, aside: &Path) -> std::io::Result<()> {
     std::fs::copy(path, aside).map(drop)
 }
 
-/// Whether `path` and `aside` name one file: the unreadable table kept aside by a link.
-#[cfg(unix)]
-fn same_file(path: &Path, aside: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (std::fs::metadata(path), std::fs::metadata(aside)) {
-        (Ok(path), Ok(aside)) => path.dev() == aside.dev() && path.ino() == aside.ino(),
-        _ => false,
+/// Whether the file at `path` already makes the next start fail closed: it is there and does
+/// not read as a table (unreadable, corrupt or empty).
+fn fails_closed(path: &Path) -> bool {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice::<FxBreachTable>(&bytes)
+            .ok()
+            .filter(|table| table.version == TABLE_VERSION)
+            .is_none(),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
     }
-}
-
-/// Without a portable file identity, the same bytes count as one file: the file at
-/// `path` then holds the unreadable table, and it fails closed as it is.
-#[cfg(not(unix))]
-fn same_file(path: &Path, aside: &Path) -> bool {
-    matches!((std::fs::read(path), std::fs::read(aside)), (Ok(a), Ok(b)) if a == b)
 }
 
 fn exemptions(table: &FxBreachTable) -> HashSet<WorkerKey> {

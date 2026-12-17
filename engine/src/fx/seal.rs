@@ -424,7 +424,8 @@ impl SealRegistry {
                     }
                     Err(error) => {
                         // A refused arm has no outcome to carry them: the sync closes them.
-                        if let Some(sync) = sync.as_mut() {
+                        if !close.is_empty() {
+                            let sync = sync.get_or_insert_with(|| SealSync::of(binding, &close));
                             sync.close = close;
                         }
                         Err(error)

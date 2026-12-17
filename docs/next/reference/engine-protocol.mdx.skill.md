@@ -1512,8 +1512,9 @@ and the engine starts again.
 When the engine cannot write a breach that it records, it keeps the breach in memory, and the
 control call that brought the breach fails with `FX_BREACH_NOT_PERSISTED`. This is also true when
 the engine refuses that page for another reason. A failed write of the table, a clear included,
-leaves the table empty and so unreadable: the next start counts every worker as breached because
-the table write failed. The operator then clears each worker with
+leaves the table empty and so unreadable: the next start counts every worker as breached because the
+table write failed. A file that already does not read as a table stays as it is: it can be the
+unreadable file kept aside. The operator then clears each worker with
 `iii call engine::fx::clear-breach namespace=<namespace> worker=<worker>`. The `change` of an
 `FX_DENIED` refusal that names a function of such a worker gives this command. The engine empties
 the table file in place. When the file exists, this needs no write access to the folder. When the
@@ -1521,8 +1522,8 @@ file does not exist, the engine must create it empty, and that needs write acces
 
 If the host can neither write nor truncate the table, a breach survives only until the engine
 restarts. The engine then logs the error code, and `engine::fx::breaches` returns
-`not_persisted: true`. It returns `false` again after a later write of the whole table succeeds,
-or after a later failed write empties the table.
+`not_persisted: true`. It returns `false` again after a later write of the whole table succeeds, or
+after a later failed write empties the table.
 
 | Function                   | Input                     | Output                                                       |
 | -------------------------- | ------------------------- | ------------------------------------------------------------ |
@@ -1543,12 +1544,12 @@ is `true` when a write of the table failed and the engine could not empty the ta
 | `first`, `last`  | `{ at_ms, host, port }` of the first and the last refused connection. |
 | `recorded_at_ms` | The time of the last change.                                          |
 
-| Clear field | Meaning                                                           |
-| ----------- | ----------------------------------------------------------------- |
-| `reason`    | `operator` or `new-package`.                                      |
-| `package`   | The new package identity, for `new-package`.                      |
-| `by`        | The caller, as `<worker name> (<connection id>)`, for `operator`. |
-| `at_ms`     | The time of the clear.                                            |
+| Clear field | Meaning                                                                                             |
+| ----------- | --------------------------------------------------------------------------------------------------- |
+| `reason`    | `operator` or `new-package`.                                                                        |
+| `package`   | The new package identity, for `new-package`.                                                        |
+| `by`        | For `operator`: `<worker name> (<connection id>)`, else the connection id; absent without a caller. |
+| `at_ms`     | The time of the clear.                                                                              |
 
 `engine::fx::clear-breach` returns `cleared: false` when the worker is not breached. A connection of
 a sealed worker gets `FORBIDDEN`. When the engine cannot write the breach table, the call fails with
@@ -1557,7 +1558,7 @@ a sealed worker gets `FORBIDDEN`. When the engine cannot write the breach table,
 Every session that is not sealed and that may call `engine::fx::clear-breach` counts as the
 operator. On a listener without RBAC, every session may call it. On an RBAC listener, a session may
 call it only with a grant from the auth function or a match in `expose_functions`, and
-`forbidden_functions` denies it. The `by` field of each operator clear is the audit record of who
+`forbidden_functions` denies it. The `by` field of an operator clear is the audit record of who
 cleared the breach. See
 [Trusted and RBAC listeners](../creating-workers/worker-manager#trusted-and-rbac-listeners).
 
