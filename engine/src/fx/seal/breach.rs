@@ -121,6 +121,9 @@ pub(crate) struct BreachBook {
     /// Tests: the folder sync after the table file is made empty fails.
     #[cfg(test)]
     pub(crate) fail_folder_syncs: std::sync::atomic::AtomicBool,
+    /// Tests: an unreadable table cannot be kept aside.
+    #[cfg(test)]
+    pub(crate) fail_keep_asides: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -166,6 +169,17 @@ impl BreachBook {
             None => {
                 let aside = PathBuf::from(format!("{}.corrupt-{now_ms}", path.display()));
                 let kept = keep_aside(path, &aside);
+                #[cfg(test)]
+                let kept = if self
+                    .fail_keep_asides
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    Err(std::io::Error::other(
+                        "the test refuses to keep the table aside",
+                    ))
+                } else {
+                    kept
+                };
                 tracing::error!(
                     path = %path.display(),
                     kept_as = %aside.display(),
@@ -402,9 +416,8 @@ impl BreachBook {
     /// table is still behind. Every page of the worker answers it, so a lost answer is never
     /// the only one.
     pub(crate) fn unwritten(&self, namespace: &str, worker: &str) -> Option<String> {
-        if !self.behind.load(std::sync::atomic::Ordering::SeqCst) {
-            return None;
-        }
+        // Under the lock, as every write: a page never reads past a write in flight. An entry
+        // stays only while `behind` is true.
         let book = self.lock();
         book.record_of(namespace, worker)?;
         book.unwritten

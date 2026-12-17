@@ -731,6 +731,32 @@ async fn an_unreadable_table_that_cannot_be_kept_aside_is_never_written_over() {
     assert!(not_persisted_listed(&engine));
 }
 
+/// The same as above without a read-only folder, which a root user can still write: an
+/// unreadable table that cannot be kept aside is held, and every breach since is in memory only.
+#[tokio::test]
+async fn a_held_table_lists_every_breach_since_as_not_persisted() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    std::fs::write(&table, b"{ not json").unwrap();
+    let engine = engine();
+    engine
+        .fx_seal
+        .breaches
+        .fail_keep_asides
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    engine.fx_seal.breaches.load(&table, now_ms());
+    let (mut seal, _connection) = live(&engine, "orders").await;
+    assert!(!not_persisted_listed(&engine));
+
+    let error = testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap_err();
+    assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
+    assert!(not_persisted_listed(&engine));
+    assert_eq!(std::fs::read(&table).unwrap(), b"{ not json");
+    seal.cursor = 1;
+    let error = testing::page(&engine, &mut seal, &[], 0, false).unwrap_err();
+    assert_eq!(error.code, FX_BREACH_NOT_PERSISTED, "a clean page");
+}
+
 #[tokio::test]
 async fn breaches_lists_active_records_and_the_last_clear_of_each_worker() {
     let engine = engine();
