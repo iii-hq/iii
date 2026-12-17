@@ -70,7 +70,8 @@ LISTEN_IP = "198.19.0.1"
 ALLOW_PORT, DENY_PORT = 18081, 18082
 OWNER_PORTS = {49190, 3111, 3112}  # never used here; checked so an edit cannot reach them
 KVM_RULE = Path("/etc/udev/rules.d/99-fxproof-kvm.rules")
-FXPROOF_FUNCTIONS = ["fxproof::allowed", "fxproof::whoami", "fxproof::thread", "fxproof::denied_net",
+FXPROOF_FUNCTIONS = ["fxproof::allowed", "fxproof::whoami", "fxproof::thread", "fxproof::start_info",
+                     "fxproof::denied_net",
                      "fxproof::denied_mount", "fxproof::denied_ops"]
 CONFIRMED = ["fxproof::allowed", "fxproof::whoami"]
 CODE_RE = re.compile(r"\b(FX_[A-Z_]+|FORBIDDEN|S\d{3})\b")
@@ -1041,13 +1042,16 @@ class Proof:
         fails = [] if seen == self.lane["seal"] else [f"boundary {seen}, expected {self.lane['seal']}: {evidence['views']}"]
         if not digest:
             fails.append("no `sealed run ready` line for fxproof in the Compose output")
+        # How the boundary started Python: recorded only, never a failure.
+        start = self.iii.call("fxproof::start_info", {}, ns=NS)
         # A real program under the boundary's syscall filter: a static musl thread (CLONE_DETACHED).
         thread = self.iii.call("fxproof::thread", {}, ns=NS)
         if thread["rc"] or (thread["result"] or {}).get("rc") != 0:
             fails.append(f"fxthread did not exit 0: {thread['result'] or thread['error']}")
         return {"expected": {"state": "ready", "boundary": self.lane["seal"], "fxthread_rc": 0},
                 "observed": {"containers": status, "boundary": seen, "fingerprint": fingerprint,
-                             "seal_digest": digest, "build_lines": builds[:4], "fxthread": thread["result"]},
+                             "seal_digest": digest, "build_lines": builds[:4], "fxthread": thread["result"],
+                             "python_start": start["result"] or {"error": start["error"]}},
                 "evidence": evidence, "failures": fails}
 
     def cb1_jail_build(self, row):

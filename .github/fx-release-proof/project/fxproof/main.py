@@ -3,21 +3,48 @@
 `fxproof::allowed` and `fxproof::whoami` have a case in cases.json, so fx::check grades them
 `confirmed`; under a live seal the engine counts them `enforced`. The `denied_*` functions have
 no case and no effect type: their lines never run in the check, so they stay `declared` and the
-check records no ERROR. They do what the seal must refuse. `fxproof::thread` has no case either
-(`declared`): it runs `fxthread`, a static musl program that build.sh builds beside main.py.
+check records no ERROR. They do what the seal must refuse. `fxproof::thread` and `fxproof::start_info` have
+no case either (`declared`): the first runs `fxthread`, a static musl program that build.sh
+builds beside main.py; the second returns how Python was started.
 """
 
+import __main__
 import hashlib
+import json
 import os
 import platform
 import re
 import socket
 import stat
 import subprocess
+import sys
 import urllib.request
 from pathlib import Path
 
-from iii import register_worker
+
+def start_facts():
+    # How the boundary started Python (try-16: no __main__.__file__ in the sealed start).
+    facts = {}
+    for name, get in (("argv", lambda: list(sys.argv)), ("orig_argv", lambda: list(sys.orig_argv)),
+                      ("main_spec", lambda: repr(__main__.__spec__)), ("main_vars", lambda: sorted(vars(__main__)))):
+        try:
+            facts[name] = get()
+        except Exception as error:  # noqa: BLE001 - a missing value is a fact too
+            facts[name] = f"missing: {type(error).__name__}: {error}"
+    try:
+        with open("/proc/self/cmdline", "rb") as handle:
+            facts["cmdline"] = [part.decode(errors="replace") for part in handle.read().split(b"\0")]
+    except OSError as error:
+        facts["cmdline"] = f"missing: {type(error).__name__}: {error}"
+    return facts
+
+
+# Before the SDK import; not in fx::check (label `check`), where it would be an untyped read.
+START = start_facts() if os.environ.get("FXPROOF_LABEL") != "check" else {}
+if START:
+    print(f"fxproof start: {json.dumps(START)}", file=sys.stderr, flush=True)
+
+from iii import register_worker  # noqa: E402
 from iii.fx import Env, Folder, Get, Host, Read, Write, fx
 
 
@@ -126,6 +153,11 @@ def thread(payload):
     return {"rc": done.returncode, "stderr": done.stderr.decode(errors="replace")[-300:]}
 
 
+def start_info(payload):
+    # No case: graded declared. START is from before the SDK import; `now` is at this call.
+    return {"start": START, "now": start_facts()}
+
+
 # ---- no case below this line: the seal must refuse what these do -------------------------
 
 
@@ -186,6 +218,7 @@ def denied_ops(payload):
 worker.register_function("fxproof::allowed", allowed)
 worker.register_function("fxproof::whoami", whoami)
 worker.register_function("fxproof::thread", thread)
+worker.register_function("fxproof::start_info", start_info)
 worker.register_function("fxproof::denied_net", denied_net)
 worker.register_function("fxproof::denied_mount", denied_mount)
 worker.register_function("fxproof::denied_ops", denied_ops)
