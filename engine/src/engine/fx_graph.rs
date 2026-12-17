@@ -891,6 +891,31 @@ pub(super) fn refresh_namespace(
 }
 
 impl Engine {
+    /// The owner of `function_id` while `handler` is its current handler: `None` when another
+    /// handler, or none, holds the id now, and `Some(None)` when no worker owns it. Read under
+    /// the key's publication gate, which a registration holds from its claim to its handler,
+    /// so the owner and the handler are of one publication.
+    pub(crate) fn current_handler_owner(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        handler: &Arc<HandlerFn>,
+    ) -> Option<Option<Uuid>> {
+        let request = super::PublicationRequest::new(
+            &self.publication_gates,
+            (namespace.to_owned(), function_id.to_owned()),
+        );
+        let _mutation = request.gate.mutation.lock().unwrap();
+        // Publication lock order: owner, then registry.
+        let owner = self.function_owners.get(&request.key).map(|lease| lease.0);
+        self.functions
+            .with_function(namespace, function_id, |current| {
+                current
+                    .is_some_and(|current| Arc::ptr_eq(&current.handler, handler))
+                    .then_some(owner)
+            })
+    }
+
     /// Recheck the catalog's RBAC-checked handler and pin it and its owner lease
     /// in publication lock order (owner, registry, graph). Missing or stale
     /// evidence must not be replaced with another handler's policy.

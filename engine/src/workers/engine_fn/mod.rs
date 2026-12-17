@@ -980,28 +980,8 @@ impl EngineFunctionsWorker {
                 .unwrap_or_else(|| Self::first_segment(function_id)),
             None => Self::worker_name_for_function_id(index, namespace, function_id),
         };
+        let grade = self.engine.fx_info_grade(namespace, function_id, &function);
         let effects = function.effects.as_deref().cloned();
-        let grade = effects.as_ref().map(|effects| {
-            // The graph's grade when it holds the function: the one every tier counts.
-            if let Some(grade) = self
-                .engine
-                .fx_run_grade(namespace, function_id, &function.handler)
-            {
-                return grade.into();
-            }
-            let host = owner.copied().or_else(|| {
-                self.engine
-                    .function_owners
-                    .get(&(namespace.to_string(), function_id.to_string()))
-                    .map(|entry| entry.0)
-            });
-            let ceiling = host.map_or(iii_fx_policy::EarnedGrade::Confirmed, |host| {
-                self.engine.effective_ceiling(&host)
-            });
-            // No graph node ties this handler to the owner: never `enforced` (the owner
-            // may run a replacement of it).
-            crate::fx::enforced::shown_grade(effects.grade, ceiling, false)
-        });
         let (bound_owner_id, bound) = match publication {
             Some((owner, bound)) => (Some(owner.to_string()), Some(bound)),
             None => (None, None),

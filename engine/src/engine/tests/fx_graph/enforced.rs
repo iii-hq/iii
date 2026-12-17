@@ -766,3 +766,85 @@ async fn info_never_grades_a_handler_by_a_seal_the_graph_does_not_tie_to_it() {
     assert!(engine.live_seal(&orders.id).is_some());
     assert_eq!(info_grade(&engine, "orders::create").await, "confirmed");
 }
+
+#[tokio::test]
+async fn info_shows_no_grade_for_a_handler_whose_id_another_owner_now_runs() {
+    let engine = sealing_engine().await;
+    let seal = arm(&engine, "orders", "confirmed");
+    let (orders, _rx) = testing::connect(&engine, &seal).await;
+    register(&engine, &orders, "orders::create", writes_orders()).await;
+    // The function as `info` cloned it, before another owner replaced it.
+    let stale = engine.functions.get(NS, "orders::create").unwrap();
+    let mut other = stale.clone();
+    other.handler = Arc::new(|_, _, _, _| Box::pin(async { FunctionResult::NoResult }));
+    other.encoded_handler = None;
+    engine
+        .functions
+        .register_function_ns(NS, "orders::create".into(), other);
+    engine
+        .function_owners
+        .get_mut(&(NS.to_string(), "orders::create".to_string()))
+        .unwrap()
+        .0 = Uuid::new_v4();
+    assert_eq!(engine.fx_info_grade(NS, "orders::create", &stale), None);
+}
+
+/// A registration holds the key's publication gate from its claim to its handler: `info` never
+/// reads the new owner with the old handler in between.
+#[tokio::test]
+async fn info_reads_the_owner_and_the_handler_of_one_publication() {
+    let engine = sealing_engine().await;
+    let seal = arm(&engine, "orders", "confirmed");
+    let (orders, _rx) = testing::connect(&engine, &seal).await;
+    register(&engine, &orders, "orders::create", writes_orders()).await;
+    let stale = engine.functions.get(NS, "orders::create").unwrap();
+    let key = (NS.to_string(), "orders::create".to_string());
+
+    // Another owner's registration, past its claim and before its handler.
+    let request = crate::engine::PublicationRequest::new(&engine.publication_gates, key.clone());
+    let mutation = request.gate.mutation.lock().unwrap();
+    engine
+        .fx_graphs
+        .disconnect(NS, "orders::create", &orders.id);
+    engine.function_owners.get_mut(&key).unwrap().0 = Uuid::new_v4();
+    let (sent, grade) = std::sync::mpsc::channel();
+    let reader = {
+        let (engine, stale) = (engine.clone(), stale.clone());
+        std::thread::spawn(move || {
+            sent.send(engine.fx_info_grade(NS, "orders::create", &stale))
+                .unwrap()
+        })
+    };
+    assert!(
+        grade.recv_timeout(Duration::from_millis(200)).is_err(),
+        "info read the new owner with the old handler"
+    );
+    let mut other = stale.clone();
+    other.handler = Arc::new(|_, _, _, _| Box::pin(async { FunctionResult::NoResult }));
+    other.encoded_handler = None;
+    engine
+        .functions
+        .register_function_ns(NS, "orders::create".into(), other);
+    drop(mutation);
+
+    assert_eq!(grade.recv().unwrap(), None);
+    reader.join().unwrap();
+}
+
+/// `info` shows no grade for a handler that left the registry.
+#[tokio::test]
+async fn info_shows_no_grade_for_a_removed_handler() {
+    let engine = sealing_engine().await;
+    let seal = arm(&engine, "orders", "confirmed");
+    let (orders, _rx) = testing::connect(&engine, &seal).await;
+    register(&engine, &orders, "orders::create", writes_orders()).await;
+    let stale = engine.functions.get(NS, "orders::create").unwrap();
+    engine
+        .fx_graphs
+        .disconnect(NS, "orders::create", &orders.id);
+    engine
+        .function_owners
+        .remove(&(NS.to_string(), "orders::create".to_string()));
+    engine.functions.remove(NS, "orders::create");
+    assert_eq!(engine.fx_info_grade(NS, "orders::create", &stale), None);
+}

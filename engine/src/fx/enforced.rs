@@ -97,6 +97,27 @@ impl Engine {
     pub(crate) fn sync_fx_seal(&self, namespace: &str, owners: &[Uuid]) {
         self.fx_sync_owners(namespace, owners);
     }
+
+    /// The grade that `engine::functions::info` shows for `function`. `None` without effects,
+    /// or when another handler, or none, holds its id now: the owner of the id says nothing of
+    /// this handler then.
+    pub(crate) fn fx_info_grade(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        function: &crate::function::Function,
+    ) -> Option<ShownGrade> {
+        let effects = function.effects.as_deref()?;
+        // The graph's grade when it holds the function: the one every tier counts.
+        if let Some(grade) = self.fx_run_grade(namespace, function_id, &function.handler) {
+            return Some(grade.into());
+        }
+        let host = self.current_handler_owner(namespace, function_id, &function.handler)?;
+        let ceiling = host.map_or(EarnedGrade::Confirmed, |host| self.effective_ceiling(&host));
+        // No graph node ties this handler to the owner: never `enforced` (the owner may run
+        // a replacement of it).
+        Some(shown_grade(effects.grade, ceiling, false))
+    }
 }
 
 #[cfg(test)]
