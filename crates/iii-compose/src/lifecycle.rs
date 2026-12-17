@@ -2035,7 +2035,7 @@ async fn sealed_preflight_inner(
     }
     let transport = sealed_transport(ctx, key);
     // An adapter that Compose reports ready has registered as a worker, maybe not yet its
-    // `adapter::info`: the start waits for that as an unsealed one does.
+    // `adapter::info`: the start asks again for the wait of Compose's other adapter calls.
     let (limits, adapter) =
         crate::fx::seal::run::check_adapter_registered(&transport, crate::sandbox::INFO_RETRY)
             .await
@@ -4097,13 +4097,12 @@ containers:
     #[tokio::test]
     async fn a_sealed_start_waits_for_an_adapter_that_registers_adapter_info_late() {
         use crate::sandbox::tests::{answered, not_found, refused};
-        let first_ask = std::sync::OnceLock::new();
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asks = std::sync::Arc::new(AtomicUsize::new(0));
+        let asked = asks.clone();
         let mut parts = SealedParts::with_engine(move |function, _| match function {
-            // `adapter::info` registers 300 ms after the first ask.
-            "sandbox-libkrun::adapter::info"
-                if first_ask.get_or_init(std::time::Instant::now).elapsed()
-                    < Duration::from_millis(300) =>
-            {
+            // `adapter::info` registers after the third ask.
+            "sandbox-libkrun::adapter::info" if asked.fetch_add(1, Ordering::SeqCst) < 3 => {
                 not_found()
             }
             "sandbox-libkrun::adapter::info" => answered(serde_json::json!({
@@ -4125,6 +4124,7 @@ containers:
                 parts.dir.path(),
             ));
         sealed_preflight(&parts.ctx(), "api").await.unwrap();
+        assert_eq!(asks.load(Ordering::SeqCst), 4);
     }
 
     /// iii fx: a sealed start whose probe of an earlier run gets no answer goes no further: no

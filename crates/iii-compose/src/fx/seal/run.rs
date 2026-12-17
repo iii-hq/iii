@@ -174,8 +174,9 @@ const REGISTER_POLL: Duration = Duration::from_millis(if cfg!(test) { 20 } else 
 
 /// [`check_adapter_named`] for a sealed start. An adapter that is up but has not registered
 /// `adapter::info` yet, which the engine answers `function_not_found`, is asked again for up to
-/// `registering` from the first such answer, as an unsealed start waits for it. Every other
-/// answer, and one still not found after that, gives what [`check_adapter_named`] gives.
+/// `registering` from the first such answer. The engine answers the same when no adapter runs,
+/// so that refusal comes after the wait too. Every other answer, and one still not found after
+/// the wait, gives what [`check_adapter_named`] gives.
 pub async fn check_adapter_registered(
     transport: &dyn SealTransport,
     registering: Duration,
