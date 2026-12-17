@@ -157,6 +157,15 @@ fn invalid(error: serde_json::Error) -> CallError {
 /// `adapter::info` (absent, down, or restarting) is [`ADAPTER_UNAVAILABLE`], which a retry can
 /// change; one that answers without `worker.seal` is [`ADAPTER_UNSUPPORTED`].
 pub async fn check_adapter(transport: &dyn SealTransport) -> Result<SealLimits, Refusal> {
+    check_adapter_named(transport)
+        .await
+        .map(|(limits, _)| limits)
+}
+
+/// [`check_adapter`], with the name that the adapter gives itself.
+pub async fn check_adapter_named(
+    transport: &dyn SealTransport,
+) -> Result<(SealLimits, String), Refusal> {
     let payload = serde_json::to_value(AdapterInfoRequest {}).expect("an empty request");
     let answer = transport
         .adapter(ADAPTER_INFO_SUFFIX, payload, CALL_TIMEOUT)
@@ -177,7 +186,7 @@ pub async fn check_adapter(transport: &dyn SealTransport) -> Result<SealLimits, 
         )
     })?;
     if info.supports_worker_seal() {
-        return Ok(info.seal_mount_limits());
+        return Ok((info.seal_mount_limits(), info.adapter));
     }
     let mut reason = format!(
         "sandbox adapter {} {} cannot seal a worker here: a sealed worker needs contract 1.8 \

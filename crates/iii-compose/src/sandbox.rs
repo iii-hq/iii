@@ -1445,6 +1445,17 @@ fn vm_id(state_key: &str) -> String {
     hex::encode(Sha256::digest(state_key))[..32].to_string()
 }
 
+/// iii fx: the adapters whose VM ids [`vm_id`] derives, by the name they give themselves in
+/// `adapter::info`. A known derivation, not a proof: adapters are trusted code, and one that lies
+/// about its name breaks far more than this check. For any other adapter, an answer about a
+/// derived id is no evidence that a sealed run ended.
+pub(crate) const DERIVED_VM_ID_ADAPTERS: &[&str] = &["sandbox-libkrun"];
+
+/// iii fx: whether Compose derives the VM ids of `adapter`, the name from its `adapter::info`.
+pub(crate) fn derives_vm_ids(adapter: &str) -> bool {
+    DERIVED_VM_ID_ADAPTERS.contains(&adapter)
+}
+
 /// How long a registered adapter may take to register `adapter::info`; short under test.
 const INFO_RETRY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// How long an adapter call waits for the engine to reconnect; short under test.

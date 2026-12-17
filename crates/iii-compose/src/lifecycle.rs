@@ -1972,9 +1972,14 @@ async fn sealed_preflight_inner(
         ));
     }
     let transport = sealed_transport(ctx, key);
-    let limits = crate::fx::seal::run::check_adapter(&transport)
+    let (limits, adapter) = crate::fx::seal::run::check_adapter_named(&transport)
         .await
         .map_err(|refusal| sealed_refusal(key, refusal))?;
+    // Compose finds an earlier run by the VM id it derives from the state key, which only the
+    // adapters it knows give: for another, no answer says that no earlier run is left.
+    if !crate::sandbox::derives_vm_ids(&adapter) {
+        return Err(earlier_run_unprovable(key, &adapter));
+    }
     // Goes on only once the adapter says that no earlier run is left: it confirms the stop of a
     // running one (exited, stopped or S504) and the engine lets go of the name, or it says that
     // the latest one ended.
@@ -2008,6 +2013,8 @@ async fn settle_unconfirmed_stop(
 ) -> Option<ComposeError> {
     let ended = match boot {
         Some(boot) => crate::sandbox::stop_sealed_boot(ctx, boot).await,
+        // The derived VM id stands for the run only at an adapter whose ids Compose derives.
+        None if !derives_vm_ids_of(ctx, key).await => false,
         None => match crate::sandbox::stop_own_vm(ctx, key).await {
             crate::sandbox::VmStop::Stopped => true,
             crate::sandbox::VmStop::Unconfirmed => false,
@@ -2017,7 +2024,14 @@ async fn settle_unconfirmed_stop(
     (!ended).then(|| earlier_run_unconfirmed(key))
 }
 
-/// iii fx: the adapter did not confirm that an earlier run of container `key` ended.
+/// iii fx: whether the project's adapter, by its `adapter::info`, is one whose VM ids Compose
+/// derives. No answer: no.
+async fn derives_vm_ids_of(ctx: &LifecycleCtx<'_>, key: &str) -> bool {
+    crate::fx::seal::run::check_adapter_named(&sealed_transport(ctx, key))
+        .await
+        .is_ok_and(|(_, adapter)| crate::sandbox::derives_vm_ids(&adapter))
+}
+
 /// iii fx: no proof that an earlier sealed run ended: the probe has no answer, or the run has
 /// not ended. Retried: the run can end, or show as running and be stopped, before the next
 /// attempt.
@@ -2032,8 +2046,27 @@ fn earlier_run_not_known_ended(key: &str) -> ComposeError {
 }
 
 const EARLIER_RUN_NOT_KNOWN_ENDED: &str = "waiting: an earlier sealed run is not known to have \
-     ended; the start goes on once the adapter says that it ended";
+     ended; the start goes on once the adapter reports it running, which Compose then stops, or \
+     ended";
 
+/// iii fx: an adapter whose VM ids Compose does not derive can never show that no earlier sealed
+/// run is left. Retried, as the project can move to an adapter that can.
+fn earlier_run_unprovable(key: &str, adapter: &str) -> ComposeError {
+    sealed_refusal(
+        key,
+        crate::fx::seal::checks::Refusal::new(
+            crate::fx::seal::checks::START_REFUSED,
+            format!(
+                "waiting: an earlier sealed run is not known to have ended; adapter {adapter} \
+                 cannot prove it, as Compose knows the VM ids of {} only, and no stop or \
+                 destroy of the worker clears this today",
+                crate::sandbox::DERIVED_VM_ID_ADAPTERS.join(", ")
+            ),
+        ),
+    )
+}
+
+/// iii fx: the adapter did not confirm that an earlier run of container `key` ended.
 fn earlier_run_unconfirmed(key: &str) -> ComposeError {
     sealed_refusal(
         key,
@@ -3582,6 +3615,55 @@ containers:
         assert!(stopped.load(Ordering::SeqCst), "it went on before the stop");
     }
 
+    /// iii fx: Compose finds an earlier sealed run by the VM id it derives, which only the adapters
+    /// it knows give. The same S504 lets a start of `sandbox-libkrun` go on and keeps a start of
+    /// another adapter refused, retried, with the reason.
+    #[tokio::test]
+    async fn only_an_adapter_whose_vm_ids_compose_derives_can_say_no_earlier_run_is_left() {
+        use crate::sandbox::tests::{answered, refused};
+        for (adapter, goes_on) in [("sandbox-libkrun", true), ("other-vm", false)] {
+            let mut parts = SealedParts::with_engine(move |function, _| match function {
+                "sandbox-libkrun::adapter::info" => answered(serde_json::json!({
+                    "adapter": adapter, "adapter_version": "0.6.0",
+                    "contract": {"major": 1, "minor": 8},
+                    "features": [iii_sandbox_contract::FEATURE_WORKER_SEAL],
+                })),
+                // The derived id: the adapter holds no boot of it.
+                "sandbox-libkrun::worker::status" => {
+                    refused(iii_sandbox_contract::SandboxErrorCode::S504, 0)
+                }
+                _ => answered(serde_json::json!({ "workers": [] })),
+            })
+            .await;
+            parts.file.containers.get_mut("api").unwrap().scripts.run =
+                Some("iii call sandbox::start worker=api".into());
+            parts
+                .engine
+                .set_seal_control(crate::managed_engine::SealControl::for_tests(
+                    parts.dir.path(),
+                ));
+            let preflight = sealed_preflight(&parts.ctx(), "api").await;
+            if goes_on {
+                preflight.unwrap();
+                continue;
+            }
+            let error = preflight.unwrap_err();
+            assert_eq!(
+                error.code(),
+                crate::fx::seal::checks::START_REFUSED,
+                "{error}"
+            );
+            assert!(retries_start_failure(RestartPolicy::OnFailure, &error));
+            assert!(
+                error.to_string().contains(
+                    "waiting: an earlier sealed run is not known to have ended; adapter other-vm \
+                     cannot prove it"
+                ),
+                "{error}"
+            );
+        }
+    }
+
     /// iii fx: a sealed start whose probe of an earlier run gets no answer goes no further: no
     /// answer does not say that no run is left. It is retried.
     #[tokio::test]
@@ -3633,6 +3715,12 @@ containers:
         let says_gone = gone.clone();
         let mut parts = SealedParts::with_engine(move |function, _| match function {
             "engine::workers::list" => answered(serde_json::json!({ "workers": [] })),
+            // The derived VM id counts only for the adapter whose ids Compose derives.
+            "sandbox-libkrun::adapter::info" => answered(serde_json::json!({
+                "adapter": "sandbox-libkrun", "adapter_version": "0.6.0",
+                "contract": {"major": 1, "minor": 8},
+                "features": [iii_sandbox_contract::FEATURE_WORKER_SEAL],
+            })),
             "sandbox-libkrun::worker::status" if says_gone.load(Ordering::SeqCst) => {
                 crate::sandbox::tests::refused(iii_sandbox_contract::SandboxErrorCode::S504, 0)
             }

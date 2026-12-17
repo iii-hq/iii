@@ -1294,8 +1294,15 @@ the new run does not start.
 An unconfirmed stop fails the operation, whatever `required` says. The stop stays unconfirmed until
 the adapter says that the run ended: a later `compose::down`, restart, or `up` asks the adapter
 first, and fails with `FX_SEAL_STOP_UNCONFIRMED` until then. A sealed start first stops a run that
-is left from before, and goes on only when the adapter confirms that stop. A restart of the adapter,
-or an edit, stops a worker that starts after such a worker, and does not start it again.
+is left from before, and goes on only when the adapter confirms that stop. When the adapter cannot
+say that no earlier run is left (its status has no answer, or that run has not ended), the start
+fails with `FX_SEAL_START_REFUSED` and a reason that starts with `waiting:`, and `restart` retries
+it. Compose finds that run by the VM id that it derives from the worker's state, which only
+`sandbox-libkrun` gives: with another adapter, a sealed start always fails this way, and no stop or
+destroy of the worker changes that. A start that gets no answer from the adapter, or an answer that
+names no run of its seal, keeps its code but runs no `post_run`, as the boot may still run. A
+restart of the adapter, or an edit, stops a worker that starts after such a worker, and does not
+start it again.
 
 ### Worker fields
 
