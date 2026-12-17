@@ -8,7 +8,7 @@
 #   - workflow_dispatch (Actions tab or `gh workflow run`) with the inputs below. GitHub offers it
 #     only for a workflow file on the default branch.
 #   - a push to a branch named fx-release-proof/**. A push has no inputs: the refs are
-#     PUSH_III_REF and PUSH_WORKERS_REF below; edit them on the pushed branch.
+#     PUSH_III_REF, PUSH_WORKERS_REF and PUSH_STATE_VERSION below; edit them on the pushed branch.
 # No secret, no paid or self-hosted runner, read-only token.
 name: fx release proof
 
@@ -40,9 +40,10 @@ concurrency:
 
 env:
   PROOF_DIR: .github/fx-release-proof
-  # The refs of a push run.
+  # The refs of a push run, and its `state` version for C15 (empty = gated).
   PUSH_III_REF: feat/effects
   PUSH_WORKERS_REF: feat/effects
+  PUSH_STATE_VERSION: ""
 
 jobs:
   # Offline checks of the driver before any build minute is spent.
@@ -79,7 +80,7 @@ jobs:
           if [[ $EVENT == workflow_dispatch ]]; then
             iii_ref=$IN_III_REF workers_ref=$IN_WORKERS_REF state_version=$IN_STATE_VERSION
           else
-            iii_ref=$PUSH_III_REF workers_ref=$PUSH_WORKERS_REF state_version=
+            iii_ref=$PUSH_III_REF workers_ref=$PUSH_WORKERS_REF state_version=$PUSH_STATE_VERSION
           fi
           resolve() {
             local repo=$1 ref=$2 rows sha
