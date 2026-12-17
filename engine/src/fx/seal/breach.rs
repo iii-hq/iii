@@ -433,6 +433,14 @@ impl BreachBook {
         let key = (namespace.to_owned(), worker.to_owned());
         book.unwritten.get(&key)?;
         let written = self.write(&book.table);
+        if let Err(reason) = &written {
+            tracing::error!(
+                namespace,
+                worker,
+                %reason,
+                "An iii fx breach table write before a sealed start failed"
+            );
+        }
         self.forget_written(&mut book);
         let reason = book.unwritten.get_mut(&key)?;
         if let Err(now) = written {

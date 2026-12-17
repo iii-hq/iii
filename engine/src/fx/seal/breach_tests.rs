@@ -904,7 +904,7 @@ async fn a_worker_whose_breach_is_in_memory_only_is_not_armed_until_a_write_work
     assert_eq!(error.code, FX_BREACH_NOT_PERSISTED, "{}", error.message);
     assert!(
         not_persisted_listed(&engine),
-        "the refused arm wrote nothing"
+        "the arm's own write failed too"
     );
     testing::arm(&engine, "orders", "billing", None);
 

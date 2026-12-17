@@ -1535,8 +1535,10 @@ after a later failed write empties the table and syncs its folder. Until then, e
 worker whose breach changed after the table fell behind fails with `FX_BREACH_NOT_PERSISTED`, also a
 page with nothing new and a page that the engine refuses for another reason. So when the answer to
 one page is lost, the next page gives the same code. `engine::fx::seal::arm` for such a worker also
-fails with `FX_BREACH_NOT_PERSISTED`, so no new run of it starts. The engine first writes the table
-again: when that write succeeds, the arm goes on, and the breach stays.
+fails with `FX_BREACH_NOT_PERSISTED`: no new run of it starts, and a live run whose control
+connection was lost cannot be armed again, so it ends. The engine first writes the table again. When
+that write succeeds, or a failed write empties the table as above, the arm goes on, and the breach
+stays.
 
 | Function                   | Input                     | Output                                                       |
 | -------------------------- | ------------------------- | ------------------------------------------------------------ |

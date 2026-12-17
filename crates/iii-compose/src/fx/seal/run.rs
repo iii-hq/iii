@@ -962,7 +962,8 @@ impl Inner {
             }
             Err(error) => {
                 // The engine took this page and moved its cursor before its breach table write
-                // failed: the next page starts there.
+                // failed: the next page starts there. The same code also answers a page that the
+                // engine refused (its message says so); the run ends with it either way.
                 if error.is(BREACH_NOT_PERSISTED) {
                     live.cursor = next;
                 }
