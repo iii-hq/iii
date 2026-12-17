@@ -549,6 +549,7 @@ pub(crate) struct BreachClearer {
     pub session: Option<std::sync::Arc<crate::workers::worker::rbac_session::Session>>,
 }
 
+#[cfg(test)]
 impl BreachClearer {
     /// A caller known by its connection only, with no session.
     pub(crate) fn connection(connection: Uuid) -> Self {
