@@ -3369,3 +3369,62 @@ fn a_static_panel_after_startup_never_erases_what_another_process_wrote() {
     assert!(text.contains("Console: http://localhost:3113"), "{text}");
     assert!(text.contains("[ns/api] later"), "{text}");
 }
+
+#[tokio::test]
+async fn a_cancelled_staged_update_leaves_its_row_cancelled() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("worker-compose.yaml");
+    std::fs::write(
+        &path,
+        "containers:\n  harness:\n    worker: package://harness\n    version: latest\n",
+    )
+    .unwrap();
+    let server = MockServer::start().await;
+    let arrived = std::sync::Arc::new(tokio::sync::Notify::new());
+    let notify = arrived.clone();
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/resolve"))
+        .respond_with(move |_: &wiremock::Request| {
+            notify.notify_one();
+            ResponseTemplate::new(400).set_delay(Duration::from_secs(30))
+        })
+        .mount(&server)
+        .await;
+    let daemon = crate::daemon::Daemon::start(
+        "ws://127.0.0.1:1/ws".into(),
+        format!("cancel-stage-{}", uuid::Uuid::new_v4()),
+        None,
+        crate::daemon::EnginePolicy::External,
+    );
+    let operation = daemon
+        .operations
+        .create_with_id("cancel-stage".into(), 1)
+        .await
+        .unwrap();
+    let workers = ["harness@latest".to_string()];
+    let future = crate::registry::TEST_REGISTRY.scope(
+        server.uri(),
+        daemon.stage_update(&path, &workers, "cancel-stage".into()),
+    );
+    tokio::pin!(future);
+    tokio::select! {
+        _ = &mut future => panic!("the staging ended before the registry answered"),
+        arrived = tokio::time::timeout(Duration::from_secs(5), arrived.notified()) => arrived.unwrap(),
+    }
+
+    operation.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(2), &mut future)
+        .await
+        .unwrap();
+    daemon.shutdown().await;
+
+    let Err(error) = result else {
+        panic!("a cancelled staging must not stage");
+    };
+    assert_eq!(error.code(), "OPERATION_CANCELLED");
+    // The engine update ends cancelled, so the row reads cancelled, not failed.
+    let state = update_row_state(&path, "cancel-stage", "harness");
+    assert!(matches!(state, UpdateState::Cancelled(_)), "{state:?}");
+}

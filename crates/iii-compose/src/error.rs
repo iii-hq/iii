@@ -857,7 +857,10 @@ pub enum ComposeError {
 
 impl ComposeError {
     /// A dependency cycle, closed (`[a, b, a]`), with no origins known yet.
-    pub(crate) fn dependency_cycle(cycle: Vec<String>) -> Self {
+    ///
+    /// [`ComposeError::DependencyCycle`] is `#[non_exhaustive]`: code outside
+    /// this crate builds it here and matches it with `..`.
+    pub fn dependency_cycle(cycle: Vec<String>) -> Self {
         Self::DependencyCycle {
             path: cycle.join(" -> "),
             cycle,

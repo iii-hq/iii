@@ -145,9 +145,13 @@ impl UpdateOverlayGuard {
     /// every unfinished row as failed first, so none is ever shown cancelled
     /// on its way to failed. Dropping without settling (the update's future
     /// was dropped) still cancels them.
+    ///
+    /// A cancelled staging is no failure: the engine update ends cancelled,
+    /// so its rows are left for the drop to cancel too.
     fn settle<T>(self, result: &Result<T>, cause: Cause) {
         if let Err(error) = result {
             match cause {
+                Cause::Elsewhere if matches!(error, ComposeError::OperationCancelled { .. }) => {}
                 Cause::Print => crate::report::update_operation_failed(
                     &self.project,
                     &self.operation,
