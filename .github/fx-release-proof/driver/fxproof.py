@@ -34,14 +34,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 SCHEMA = "fxproof-report/1"
-# How Compose (so the managed engine and the adapter it starts) runs on each boundary.
+# How Compose (so the managed engine and the adapter it starts) runs; LANES picks one.
 SERVICE = {
-    "vm": {"identity": "systemd-run --uid --gid (User=: the runner user and its groups)"},
-    "jail": {"identity": "systemd-run as root, then setpriv --reuid --regid --clear-groups "
-                         "--inh-caps=-all --ambient-caps=-all (the runner user, no supplementary group)",
-             "why": "the managed jail launcher refuses an adapter user with a supplementary group "
-                    "(sandbox-libkrun crates/iii-init/src/jail/managed/security.rs), and systemd "
-                    "User= gives the unit the user's groups (adm, docker, ... on a GitHub runner)"},
+    "user": {"identity": "systemd-run --uid --gid (User=: the runner user and its groups)"},
+    "gidmap": {"identity": "systemd-run --uid --gid (User=: the runner user and its supplementary "
+                           "groups); the jail launcher drops the groups through the setuid "
+                           "newgidmap and the runner's /etc/subgid range",
+               "why": "owner decision: the jail drops supplementary groups itself. S0 installs "
+                      "uidmap and adds a subgid range as root when the runner lacks them; C4 "
+                      "needs the adapter to hold groups and the workload to hold none"},
+    "clear-groups": {"identity": "systemd-run as root, then setpriv --reuid --regid --clear-groups "
+                                 "--inh-caps=-all --ambient-caps=-all (the runner user, no supplementary group)",
+                     "why": "an adapter user with no supplementary group, as the jail README gives "
+                            "for hosts without newgidmap; systemd User= gives the unit the user's "
+                            "groups (adm, docker, ... on a GitHub runner)"},
 }
 HERE = Path(__file__).resolve().parent
 PROJECT_SRC = HERE.parent / "project"
@@ -88,9 +94,9 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # before the first build, so builds and sealed starts take the jail). `claim`: the release claims
 # this platform; a lane that is not a claim is extra evidence only.
 LANES = {
-    "x86_64-vm": {"arch": "x86_64", "seal": "vm", "kvm": True, "claim": True},
-    "x86_64-jail": {"arch": "x86_64", "seal": "jail", "kvm": False, "claim": True},
-    "aarch64-jail": {"arch": "aarch64", "seal": "jail", "kvm": False, "claim": False},
+    "x86_64-vm": {"arch": "x86_64", "seal": "vm", "kvm": True, "claim": True, "service": "user"},
+    "x86_64-jail": {"arch": "x86_64", "seal": "jail", "kvm": False, "claim": True, "service": "gidmap"},
+    "aarch64-jail": {"arch": "aarch64", "seal": "jail", "kvm": False, "claim": False, "service": "clear-groups"},
 }
 JAIL_LANES = ["x86_64-jail", "aarch64-jail"]
 
@@ -443,7 +449,7 @@ class Proof:
             "revisions": {k: os.environ.get(k) for k in ("FXPROOF_III_REF", "FXPROOF_WORKERS_REF", "GITHUB_SHA")},
             "decisions": {}, "cases": [],
             "planned": [cid for cid, _, _, lanes, _ in CASES if not lanes or args.lane in lanes],
-            "service": dict(SERVICE[self.lane["seal"]], adapter_groups=None),
+            "service": dict(SERVICE[self.lane["service"]], kind=self.lane["service"], adapter_groups=None),
         }
         if args.dry_run:
             return
@@ -580,7 +586,7 @@ class Proof:
         log = LOGS / f"{self.unit_name}.log"
         env = dict(self.host.env, III_FX_SANDBOX_ADAPTER=str(ADAPTER),
                    FXPROOF_CONTROLLERS="1" if controllers else "0")
-        if self.lane["seal"] == "jail":
+        if self.lane["service"] == "clear-groups":
             # See SERVICE: root unit, delegate.sh drops to the runner user with no group.
             user = pwd.getpwuid(os.getuid()).pw_name
             env.update(FXPROOF_DROP_UID=str(os.getuid()), FXPROOF_DROP_GID=str(os.getgid()),
@@ -865,8 +871,41 @@ class Proof:
         for name in ("/dev/net/tun", "/dev/fuse"):
             if not (self.report["platform"]["devices"][name] or {}).get("rw"):
                 fails.append(f"{name} is not read-write for the runner user")
+        if self.lane["service"] == "gidmap":
+            self.report["platform"]["gidmap"] = self.gidmap_setup(fails)
         return {"expected": {"arch": self.lane["arch"], "cgroup2": True},
                 "observed": self.report["platform"], "failures": fails}
+
+    def gidmap_setup(self, fails):
+        """The gidmap service: uidmap's setuid newgidmap and a subgid range for the runner user,
+        added as root only when missing, and a supplementary group to drop (else no test)."""
+        user = pwd.getpwuid(os.getuid()).pw_name
+        helper = Path("/usr/bin/newgidmap")
+        facts = {"user": user, "groups": sorted(set(os.getgroups()) - {os.getgid()}), "installed": []}
+        if not helper.exists():
+            self.host.sudo(["apt-get", "install", "-y", "-q", "uidmap"], timeout=600, check=True)
+            facts["installed"].append("uidmap")
+        st = helper.stat()
+        facts["newgidmap"] = f"{st.st_uid}:{st.st_gid} {oct(stat.S_IMODE(st.st_mode))}"
+        if (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) != (0, 0, 0o4755):
+            fails.append(f"/usr/bin/newgidmap is {facts['newgidmap']}, not 0:0 0o4755")
+        def ranges():
+            try:
+                return [line.split(":") for line in Path("/etc/subgid").read_text().splitlines() if line.count(":") == 2]
+            except FileNotFoundError:
+                return []
+        mine = [r for r in ranges() if r[0] in (user, str(os.getuid()))]
+        if not mine:
+            end = max([int(r[1]) + int(r[2]) for r in ranges() if r[1].isdigit() and r[2].isdigit()] + [100000])
+            self.host.sudo(["tee", "-a", "/etc/subgid"], input_text=f"{user}:{end}:65536\n", check=True)
+            facts["installed"].append("subgid")
+            mine = [r for r in ranges() if r[0] in (user, str(os.getuid()))]
+        facts["subgid"] = [":".join(r) for r in mine]
+        if not mine:
+            fails.append(f"no /etc/subgid range for {user}")
+        if not facts["groups"]:
+            fails.append(f"{user} has no supplementary group: the lane would not test the drop")
+        return facts
 
     def s1_install(self, row):
         build = Path(self.args.build)
@@ -1042,6 +1081,11 @@ class Proof:
         fails = [] if seen == self.lane["seal"] else [f"boundary {seen}, expected {self.lane['seal']}: {evidence['views']}"]
         if not digest:
             fails.append("no `sealed run ready` line for fxproof in the Compose output")
+        # The jail runs the workload with no supplementary group; gid 0 is the namespace's own.
+        if self.lane["seal"] == "jail" and set(who.get("groups") or []) - {0}:
+            fails.append(f"the jailed workload holds groups {who.get('groups')}")
+        if self.lane["service"] == "gidmap" and not any((self.report["service"]["adapter_groups"] or [""])):
+            fails.append("the adapter holds no supplementary group: the drop is not tested")
         # How the boundary started Python: recorded only, never a failure.
         start = self.iii.call("fxproof::start_info", {}, ns=NS)
         # A real program under the boundary's syscall filter: a static musl thread (CLONE_DETACHED).
@@ -1050,6 +1094,7 @@ class Proof:
             fails.append(f"fxthread did not exit 0: {thread['result'] or thread['error']}")
         return {"expected": {"state": "ready", "boundary": self.lane["seal"], "fxthread_rc": 0},
                 "observed": {"containers": status, "boundary": seen, "fingerprint": fingerprint,
+                             "workload_groups": who.get("groups"), "adapter_groups": self.report["service"]["adapter_groups"],
                              "seal_digest": digest, "build_lines": builds[:4], "fxthread": thread["result"],
                              "python_start": start["result"] or {"error": start["error"]}},
                 "evidence": evidence, "failures": fails}
@@ -1537,8 +1582,8 @@ class Proof:
 DELEGATE_SH = """#!/bin/bash
 # Run Compose in a leaf of this unit's delegated cgroup: the sealed VM, the jail and the jail
 # build need a delegated cgroup v2 parent with cpu, memory and pids (sandbox-libkrun README).
-# Jail lanes: the unit runs as root. This script gives the delegated cgroup to the runner user,
-# as Delegate= does for a User=, then drops to that user with no supplementary group (SERVICE).
+# The clear-groups service: the unit runs as root. This script gives the delegated cgroup to the
+# runner user, as Delegate= does for a User=, then drops to that user with no supplementary group.
 set -euo pipefail
 cg=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
 mkdir -p "$cg/owner"

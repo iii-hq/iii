@@ -137,6 +137,7 @@ def whoami(payload):
         "proc_version": version,
         "machine": platform.machine(),
         "worker": os.environ.get("III_WORKER_NAME"),
+        "groups": os.getgroups(),
         "label": os.environ.get("FXPROOF_LABEL"),
         "revision": PROOF_REVISION,
     }
