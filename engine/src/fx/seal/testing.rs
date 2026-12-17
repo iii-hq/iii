@@ -99,7 +99,8 @@ pub(crate) fn arm_unwatched(engine: &Engine, namespace: &str, worker: &str) -> T
     seal
 }
 
-fn new_seal(namespace: &str, worker: &str, fx: Option<Value>) -> TestSeal {
+/// A new start of `worker` in `namespace`, not armed yet: [`rearm`] arms it.
+pub(crate) fn new_seal(namespace: &str, worker: &str, fx: Option<Value>) -> TestSeal {
     let id = Uuid::new_v4().simple().to_string();
     TestSeal {
         namespace: namespace.to_owned(),

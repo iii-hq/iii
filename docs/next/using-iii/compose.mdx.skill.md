@@ -1288,29 +1288,32 @@ does not answer in time is sent again at the next poll. The run ends, and `resta
 The run also ends when the engine cannot write a breach to disk, for a page that it takes or
 refuses: `FX_BREACH_NOT_PERSISTED`. The engine keeps that breach in memory only, so `restart` does
 not apply: look at the run's log, then start the worker with `compose::restart` or `compose::up`.
+Until the engine can write its breach table again, it refuses a sealed start of that worker with the
+same code.
 
 A stop first takes the worker's access away, then stops it, then sends the last evidence. When the
 last evidence does not reach the engine (no answer in time, or a refusal), the worker is `failed`
 with `FX_SEAL_EVIDENCE_UNDELIVERED` and the cause. This is also true for a worker that exits on its
 own, and for a start that fails or is interrupted after its run started: the reason then keeps the
 first cause. That evidence can hold a breach, so `restart` does not apply: look at the run's log,
-then start the worker with `compose::restart` or `compose::up`. When the engine takes the last
-evidence but cannot write its breach to disk, the code is `FX_BREACH_NOT_PERSISTED`, as above.
-Before it takes the access away, Compose sends the evidence up to that point; a refusal of that page
-ends the run with its code, as for any page. When the stop in `compose::down`, `compose::remove`,
-the rollback of a failed `up`, or a change, removal or loss of the sandbox adapter ends the run with
-`FX_SEAL_EVIDENCE_UNDELIVERED` or `FX_BREACH_NOT_PERSISTED`, that operation reports the code. The
-`up` after that adapter change still starts the worker. A `compose::restart` of the worker or of the
-adapter, and a change to the worker, also start it, and only the daemon log names the code. A stop
-that the adapter does not confirm leaves the worker `failed` with `FX_SEAL_STOP_UNCONFIRMED`, and
-`restart` does not apply. This is true for the stop of a run and for the stop of a start that fails
-or is interrupted. `compose::down` and `compose::remove` then fail with this code, and the rollback
-of a failed `up` reports the worker `failed` with it. A `compose::restart` of the project, and a
-restart or a remove of the sandbox adapter, do not start the worker again, nor the workers that
-start after it. A change to the worker (its entry, a variable, `config_override`, the package, or
-`interface.json`) restarts it with a new seal. When the stop before that restart is not confirmed,
-the new run does not start. An edit restarts a worker before the workers that start after it, and it
-does not start those again while a stop of the worker is unconfirmed, from this edit or from before.
+then start the worker with `compose::restart` or `compose::up`. When the engine takes or refuses the
+last evidence but cannot write a breach of the worker to disk, the code is
+`FX_BREACH_NOT_PERSISTED`, as above. Before it takes the access away, Compose sends the evidence up
+to that point; a refusal of that page ends the run with its code, as for any page. When the stop in
+`compose::down`, `compose::remove`, the rollback of a failed `up`, or a change, removal or loss of
+the sandbox adapter ends the run with `FX_SEAL_EVIDENCE_UNDELIVERED` or `FX_BREACH_NOT_PERSISTED`,
+that operation reports the code. The `up` after that adapter change still starts the worker. A
+`compose::restart` of the worker or of the adapter, and a change to the worker, also start it, and
+only the daemon log names the code. A stop that the adapter does not confirm leaves the worker
+`failed` with `FX_SEAL_STOP_UNCONFIRMED`, and `restart` does not apply. This is true for the stop of
+a run and for the stop of a start that fails or is interrupted. `compose::down` and
+`compose::remove` then fail with this code, and the rollback of a failed `up` reports the worker
+`failed` with it. A `compose::restart` of the project, and a restart or a remove of the sandbox
+adapter, do not start the worker again, nor the workers that start after it. A change to the worker
+(its entry, a variable, `config_override`, the package, or `interface.json`) restarts it with a new
+seal. When the stop before that restart is not confirmed, the new run does not start. An edit
+restarts a worker before the workers that start after it, and it does not start those again while a
+stop of the worker is unconfirmed, from this edit or from before.
 
 An unconfirmed stop fails the operation, whatever `required` says. The stop stays unconfirmed until
 the adapter says that the run ended: a later `compose::down`, `compose::remove`, restart, or `up`

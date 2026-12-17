@@ -393,15 +393,13 @@ async fn fetch_events(
     Ok(Some(page))
 }
 
-/// Why the final page of `worker`'s run did not count, from `cause`: the engine took it but did
-/// not persist its breach (C9), or it never reached the engine.
+/// Why the final page of `worker`'s run did not count, from `cause`: a breach of the worker is
+/// not persisted (C9), whether the engine took the page or not, or the page never reached it.
 fn undelivered(worker: &str, cause: String) -> Refusal {
     let refusal = if cause.starts_with(BREACH_NOT_PERSISTED) {
         Refusal::new(
             BREACH_NOT_PERSISTED,
-            format!(
-                "the engine took the final evidence of the run but did not persist it: {cause}"
-            ),
+            format!("the engine did not persist the final evidence of the run: {cause}"),
         )
     } else {
         Refusal::new(
@@ -964,7 +962,8 @@ impl Inner {
             }
             Err(error) => {
                 // The engine took this page and moved its cursor before its breach table write
-                // failed: the next page starts there.
+                // failed: the next page starts there. The same code also answers a page that the
+                // engine refused (its message says so); the run ends with it either way.
                 if error.is(BREACH_NOT_PERSISTED) {
                     live.cursor = next;
                 }

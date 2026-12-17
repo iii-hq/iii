@@ -739,6 +739,9 @@ async fn a_final_page_not_taken_after_a_failed_ready_is_a_failure_for_good() {
         assert_eq!(refusal.code, code, "{refusal:?}");
         assert!(refusal.reason.contains("FX_SEAL_INVALID"), "{refusal:?}");
         assert!(super::super::checks::PERMANENT.contains(&refusal.code));
+        // The engine answers FX_BREACH_NOT_PERSISTED for a page it refused too: the reason does
+        // not say that it took the page.
+        assert!(!refusal.reason.contains("took"), "{refusal:?}");
     }
 }
 
