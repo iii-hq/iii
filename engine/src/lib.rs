@@ -63,3 +63,9 @@ mod cli {
     mod registry;
     mod state;
 }
+
+// The `iii call` payload parser, for tests of the commands the engine prints.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "cli_call/payload.rs"]
+pub(crate) mod cli_call_payload;

@@ -1491,7 +1491,9 @@ A sealed worker is breached when its sandbox refuses a connection outside its se
 events. A breach applies to the worker name in its namespace. While a worker is breached, every
 function of every connection of that worker counts as `unknown`, sealed or not. The `grade` of
 `engine::functions::info` and the tier checks read `unknown`. When a breached function sets the
-`unknown` grade of a refused call, the `FX_DENIED` message names that function.
+`unknown` grade of a refused call, the `FX_DENIED` message names that function. It also names a
+breached copy source that keeps a chain at `confirmed` when the tier requires `enforced`, and its
+`change` gives the breach recovery, not the `fx.sealed` advice.
 
 A breach ends when one of these occurs:
 
@@ -1515,11 +1517,12 @@ the engine refuses that page for another reason. A failed write of the table, a 
 leaves the table empty and so unreadable: the next start counts every worker as breached because the
 table write failed. A file that already does not read as a table stays as it is: it can be the
 unreadable file kept aside. The operator then clears each worker with
-`iii call engine::fx::clear-breach namespace=<namespace> worker=<worker>`. The `change` of an
-`FX_DENIED` refusal that names a function of such a worker gives this command. The engine empties
-the table file in place. When the file exists, this needs no write access to the folder. When the
-file does not exist, the engine must create it empty, and that needs write access to the folder. The
-engine then syncs the folder, so the new file survives a crash.
+`iii call engine::fx::clear-breach --json '{"namespace":"<namespace>","worker":"<worker>"}'`. The
+payload is JSON, so a worker name such as `123` stays a string. The `change` of an `FX_DENIED`
+refusal that names a function of such a worker gives this command. The engine empties the table file
+in place. When the file exists, this needs no write access to the folder. When the file does not
+exist, the engine must create it empty, and that needs write access to the folder. The engine then
+syncs the folder, so the new file survives a crash.
 
 If the host can neither write nor truncate the table, a breach survives only until the engine
 restarts. This is also true when the engine cannot read the table back after a failed write (the

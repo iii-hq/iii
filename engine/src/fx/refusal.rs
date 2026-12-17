@@ -6,7 +6,7 @@
 
 //! The engine wire wrapper for a tier policy refusal.
 
-use iii_fx_policy::{Denial, EarnedGrade, FunctionId, Reason, denial_details};
+use iii_fx_policy::{Denial, EarnedGrade, FunctionId, PolicyGrade, Reason, denial_details};
 use serde_json::Value;
 
 use crate::protocol::ErrorBody;
@@ -33,20 +33,32 @@ pub(crate) struct Breached {
     pub unreadable: bool,
 }
 
+/// The `iii call` command that clears the breach of (`namespace`, `worker`). The payload is
+/// JSON, so a worker named `123` or `true` stays a string.
+pub(crate) fn clear_command(namespace: &str, worker: &str) -> String {
+    let payload = serde_json::json!({ "namespace": namespace, "worker": worker }).to_string();
+    format!(
+        "iii call engine::fx::clear-breach --json '{}'",
+        payload.replace('\'', r"'\''")
+    )
+}
+
 /// Says why a function counts as unknown when its worker is breached (a connection its
 /// seal refused, or a breach table the engine could not read): an unknown function, or a
 /// call whose chain grade is unknown. For a chain, `lowest` (the function that set its
-/// grade) is asked first, then the called function. `breached` answers for one function.
-/// Other refusals stay as they are.
+/// grade) is asked first, then the called function. A confirmed chain that tier needs
+/// enforced asks only `lowest`: a breached copy source links as confirmed. `breached`
+/// answers for one function. Other refusals stay as they are.
 pub(crate) fn explain_breach(
     mut error: ErrorBody,
     denial: &Denial,
     lowest: Option<&FunctionId>,
     breached: impl Fn(&FunctionId) -> Option<Breached>,
 ) -> ErrorBody {
+    // The function, its breach, and whether it only kept the chain from enforced.
     let found = match &denial.reason {
         Reason::UnknownFunction { function_id } => {
-            breached(function_id).map(|breach| (function_id, breach))
+            breached(function_id).map(|breach| (function_id, breach, false))
         }
         Reason::Grade {
             found: EarnedGrade::Unknown,
@@ -54,16 +66,18 @@ pub(crate) fn explain_breach(
         } => lowest
             .into_iter()
             .chain([&denial.function_id])
-            .find_map(|id| breached(id).map(|breach| (id, breach))),
+            .find_map(|id| breached(id).map(|breach| (id, breach, false))),
+        Reason::Grade {
+            required: PolicyGrade::Enforced,
+            found: EarnedGrade::Confirmed,
+            ..
+        } => lowest.and_then(|id| breached(id).map(|breach| (id, breach, true))),
         _ => None,
     };
-    let Some((function_id, breach)) = found else {
+    let Some((function_id, breach, not_enforced)) = found else {
         return error;
     };
-    let clear = format!(
-        "iii call engine::fx::clear-breach namespace={} worker={}",
-        breach.namespace, breach.worker
-    );
+    let clear = clear_command(&breach.namespace, &breach.worker);
     let (why, recovery) = if breach.unreadable {
         (
             "the breach table could not be read at start (a failed write of the table leaves \
@@ -83,15 +97,18 @@ pub(crate) fn explain_breach(
             ),
         )
     };
-    let message = format!(
-        "{} {function_id} counts as unknown because {why}.",
-        error.message
-    );
+    let counts = if not_enforced {
+        "is not enforced"
+    } else {
+        "counts as unknown"
+    };
+    let message = format!("{} {function_id} {counts} because {why}.", error.message);
     if let Some(details) = error.details.as_mut() {
         details.insert("missing_text".into(), Value::String(message.clone()));
-        // The tier may still need more than the entries give: keep what it says.
+        // The tier may still need more than the entries give: keep what it says. Not the
+        // sealing advice of a confirmed chain: the breach, not the seal, keeps it there.
         let change = match details.get("change").and_then(Value::as_str) {
-            Some(grade) if !grade.is_empty() => format!("{recovery} {grade}"),
+            Some(grade) if !grade.is_empty() && !not_enforced => format!("{recovery} {grade}"),
             _ => recovery,
         };
         details.insert("change".into(), Value::String(change));
@@ -343,6 +360,107 @@ mod tests {
         );
     }
 
+    /// A breached copy source links as confirmed: the refusal names its breach, not sealing.
+    #[test]
+    fn a_confirmed_chain_whose_lowest_is_breached_explains_the_breach() {
+        let scopes = [support_scope(json!({"write": ["orders"]}), "enforced")];
+        let low = call(&["orders:Orders"], &[], "confirmed");
+        let grade = evaluate(&scopes, &low).expect_err("a confirmed chain is not enforced");
+        assert!(matches!(
+            grade.reason,
+            Reason::Grade {
+                required: PolicyGrade::Enforced,
+                found: EarnedGrade::Confirmed,
+                ..
+            }
+        ));
+        let plain = denial_error(&grade, low.effective_grade(), &path(), "graph-v1");
+        let source = FunctionId::new("stock::reserve").unwrap();
+        let explained = explain_breach(plain.clone(), &grade, Some(&source), |id| {
+            recorded(id.as_str() == "stock::reserve")
+        });
+        assert!(
+            explained.message.ends_with(
+                "stock::reserve is not enforced because its worker has a recorded breach."
+            ),
+            "{}",
+            explained.message
+        );
+        let details = details_of(&explained);
+        assert_eq!(details["missing_text"], explained.message.as_str());
+        let change = details["change"].as_str().unwrap();
+        assert!(change.contains("engine::fx::clear-breach"), "{change}");
+        assert!(change.contains("worker of stock::reserve"), "{change}");
+        assert!(!change.contains("fx.sealed"), "{change}");
+
+        // Only the lowest is asked: the called function and a missing lowest change nothing.
+        let same = explain_breach(plain.clone(), &grade, Some(&source), |id| {
+            recorded(id.as_str() == "orders::delete")
+        });
+        assert_eq!(same.message, plain.message);
+        let same = explain_breach(plain.clone(), &grade, None, |_| recorded(true));
+        assert_eq!(same.message, plain.message);
+    }
+
+    /// The `iii call` command in `change`, as a POSIX shell splits it after `iii call`.
+    #[cfg(unix)]
+    fn clear_argv(change: &str) -> Vec<String> {
+        let start = change.find("iii call ").expect("a clear command") + "iii call ".len();
+        let end = change[start..]
+            .find(". Then")
+            .expect("the end of the command")
+            + start;
+        let script = format!("printf '%s\\0' {}", &change[start..end]);
+        let out = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .expect("sh runs");
+        assert!(out.status.success(), "{script}");
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_clear_command_of_a_refusal_parses_for_a_numeric_worker() {
+        use crate::workers::engine_fn::FxClearBreachInput;
+
+        for worker in ["123", "true", "null", "it's"] {
+            let denial = unknown_denial();
+            let plain = denial_error(&denial, EarnedGrade::Unknown, &path(), "graph-v1");
+            let error = explain_breach(plain, &denial, None, |_| {
+                Some(Breached {
+                    namespace: "7".into(),
+                    worker: worker.into(),
+                    unreadable: true,
+                })
+            });
+            let change = details_of(&error)["change"].as_str().unwrap();
+            let argv = clear_argv(change);
+            assert_eq!(argv[0], "engine::fx::clear-breach", "{change}");
+            // As `iii call` reads its arguments: `--json <obj>`, else key=value.
+            let (mut kv, mut json) = (Vec::new(), None);
+            let mut rest = argv[1..].iter();
+            while let Some(arg) = rest.next() {
+                if arg == "--json" {
+                    json = rest.next().cloned();
+                } else {
+                    kv.push(arg.clone());
+                }
+            }
+            let payload = crate::cli_call_payload::parse(&kv, json.as_deref()).unwrap();
+            let input: FxClearBreachInput = serde_json::from_value(payload.clone())
+                .unwrap_or_else(|error| panic!("{change}: {payload} ({error})"));
+            assert_eq!(
+                (input.namespace.as_str(), input.worker.as_str()),
+                ("7", worker)
+            );
+        }
+    }
+
     #[test]
     fn an_unreadable_table_tells_the_operator_the_exact_clear() {
         let denial = unknown_denial();
@@ -359,7 +477,9 @@ mod tests {
         );
         let change = details_of(&error)["change"].as_str().unwrap();
         assert!(
-            change.contains("iii call engine::fx::clear-breach namespace=orders worker=orders"),
+            change.contains(
+                r#"iii call engine::fx::clear-breach --json '{"namespace":"orders","worker":"orders"}'"#
+            ),
             "{change}"
         );
         assert!(!change.contains("new package"), "{change}");

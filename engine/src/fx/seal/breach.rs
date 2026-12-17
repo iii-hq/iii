@@ -167,7 +167,7 @@ impl BreachBook {
                     kept_as = %aside.display(),
                     kept = kept.is_ok(),
                     empty,
-                    "The iii fx breach table is unreadable (empty when an earlier write failed): every worker counts as breached until the operator clears it with `iii call engine::fx::clear-breach namespace=<namespace> worker=<worker>`"
+                    "The iii fx breach table is unreadable (empty when an earlier write failed): every worker counts as breached until the operator clears it with `iii call engine::fx::clear-breach --json '{{\"namespace\":\"<namespace>\",\"worker\":\"<worker>\"}}'`"
                 );
                 book.table = FxBreachTable {
                     version: TABLE_VERSION,
@@ -236,7 +236,8 @@ impl BreachBook {
                 Err(format!(
                     "{reason}; the table was emptied, so at the next start every worker counts \
                      as breached until the operator clears each one with `iii call \
-                     engine::fx::clear-breach namespace=<namespace> worker=<worker>`"
+                     engine::fx::clear-breach --json \
+                     '{{\"namespace\":\"<namespace>\",\"worker\":\"<worker>\"}}'`"
                 ))
             }
             Err(error) => {

@@ -636,7 +636,7 @@ async fn a_failed_write_empties_the_table_so_the_next_start_breaches_every_worke
     assert!(
         error
             .message
-            .contains("iii call engine::fx::clear-breach namespace=<namespace> worker=<worker>"),
+            .contains(r#"iii call engine::fx::clear-breach --json '{"namespace":"<namespace>","worker":"<worker>"}'"#),
         "{}",
         error.message
     );
