@@ -1047,6 +1047,27 @@ impl Project {
                         entry.last_error = Some(format!("pid {pid} could not be verified"));
                     }
                 }
+                // iii fx: a sealed run is never adopted, and no stop of it was confirmed: it may
+                // still run. It holds the worker until its exact boot is known to have ended.
+                (
+                    Reconciliation::Gone | Reconciliation::Adopt | Reconciliation::Unverifiable,
+                    ..,
+                ) if record.sealed_run.is_some() => {
+                    let error = format!(
+                        "{}: the daemon stopped without confirming the end of the sealed run; it \
+                         is not started again until the adapter says that it ended",
+                        crate::fx::seal::checks::STOP_UNCONFIRMED
+                    );
+                    daemon_line(
+                        &self.project_namespace,
+                        &format!("{key}: {error}"),
+                        Tone::Warn,
+                    );
+                    if let Some(entry) = inner.state.containers.get_mut(&key) {
+                        entry.status = ChildStatus::Failed;
+                        entry.last_error = Some(error);
+                    }
+                }
                 // The rest is gone: a process that is not running, or a VM its
                 // adapter says has exited or no longer knows.
                 (
@@ -2758,6 +2779,93 @@ mod sealed_tests {
                 function == "sandbox-libkrun::worker::stop" && data["vm_id"] == "vm-1"
             }),
             "{asked:?}"
+        );
+    }
+
+    /// iii fx: a sealed run that a daemon crash left behind may still run. The next load holds
+    /// its worker with `FX_SEAL_STOP_UNCONFIRMED` and keeps its exact boot, and a start goes on
+    /// only once the adapter says that this boot ended.
+    #[tokio::test]
+    async fn a_sealed_record_left_by_a_daemon_crash_is_held_until_its_boot_ends() {
+        use crate::sandbox::tests::{answered, fake_engine_url, not_found, refused};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ended = Arc::new(AtomicBool::new(false));
+        let says_ended = ended.clone();
+        let (url, _called) = fake_engine_url(move |function, data| match function {
+            "engine::workers::list" => answered(serde_json::json!({ "workers": [] })),
+            "sandbox-libkrun::worker::stop" | "sandbox-libkrun::worker::status"
+                if data["vm_id"] == "vm-1" && says_ended.load(Ordering::SeqCst) =>
+            {
+                refused(iii_sandbox_contract::SandboxErrorCode::S504, 0)
+            }
+            _ => not_found(),
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        std::fs::write(
+            &path,
+            "stop_timeout: 100ms\ncontainers:\n  api: {worker: path://./api, fx: {sealed: true}}\n",
+        )
+        .unwrap();
+        let namespace = format!("sealed-crash-{}", uuid::Uuid::new_v4());
+        let file = ComposeFile::load(&path).unwrap();
+        let boot = crate::state::VmRecord {
+            adapter: "sandbox-libkrun".into(),
+            namespace: "shop".into(),
+            vm_id: "vm-1".into(),
+            instance: 1,
+        };
+        // The record of a live sealed run, and no live owner: the daemon crashed.
+        let mut state = DaemonState::new(&file.path, "shop");
+        state.containers.insert(
+            "api".into(),
+            crate::state::ChildRecord {
+                pid: None,
+                birth: None,
+                vm: None,
+                status: ChildStatus::Ready,
+                started_at: 0,
+                last_error: None,
+                sealed_run: Some(boot.clone()),
+            },
+        );
+        StateStore::for_project(&namespace, &file.path)
+            .unwrap()
+            .save(&state)
+            .unwrap();
+        let engine = Arc::new(EngineClient::connect(&url, "compose", "sealed"));
+        while !engine.is_connected() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let project = Project::open(&namespace, "shop".into(), file, engine, url)
+            .await
+            .unwrap();
+        {
+            let inner = project.inner.lock().await;
+            let record = &inner.state.containers["api"];
+            assert_eq!(record.status, ChildStatus::Failed);
+            assert!(
+                lifecycle::holds_unconfirmed_stop(Some(record)),
+                "{record:?}"
+            );
+            assert_eq!(record.sealed_run, Some(boot));
+        }
+
+        let up = project.up(Some("api"), "up-1".into()).await;
+        assert_eq!(
+            up.primary_error.as_ref().unwrap().code,
+            crate::fx::seal::checks::STOP_UNCONFIRMED,
+            "{up:?}"
+        );
+
+        // The boot ended: the start goes on, to its own refusal (no managed engine here).
+        ended.store(true, Ordering::SeqCst);
+        let up = project.up(Some("api"), "up-2".into()).await;
+        assert_eq!(
+            up.containers[0].error.as_ref().unwrap().code,
+            crate::fx::seal::checks::NEEDS_MANAGED_ENGINE,
+            "{up:?}"
         );
     }
 
