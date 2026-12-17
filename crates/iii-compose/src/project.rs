@@ -1087,6 +1087,11 @@ impl Project {
         if !owner_alive {
             inner.state.owner = Some(crate::state::Owner::current());
         }
+        // Another live compose owns the project, and the engine refuses this load: its state
+        // stays that compose's to write.
+        if owner_alive && !owner_is_this {
+            return;
+        }
 
         let state = inner.state.clone();
         drop(inner);
@@ -2593,6 +2598,59 @@ mod sealed_tests {
         assert_eq!(saved.containers["worker"].status, ChildStatus::Ready);
         child.stop(Duration::from_millis(100)).await;
         owner.stop(Duration::from_millis(100)).await;
+    }
+
+    /// A load of a project that another live compose owns writes nothing to its state, which
+    /// that compose may write at any time.
+    #[tokio::test]
+    async fn a_load_that_does_not_own_the_project_never_writes_its_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        std::fs::write(
+            &path,
+            "stop_timeout: 100ms\ncontainers:\n  worker:\n    worker: path://.\n    \
+             scripts: { run: sleep 60 }\n",
+        )
+        .unwrap();
+        let namespace = format!("non-owner-{}", uuid::Uuid::new_v4());
+        let file = ComposeFile::load(&path).unwrap();
+        let store = StateStore::for_project(&namespace, &file.path).unwrap();
+        let mut command = tokio::process::Command::new("sleep");
+        command.arg("60");
+        let owner = crate::process::spawn_supervised(command).unwrap();
+        // A child that is gone: a load that wrote would record it as failed.
+        let gone = crate::process::spawn_supervised(tokio::process::Command::new("true")).unwrap();
+        gone.wait().await;
+        let mut state = DaemonState::new(&file.path, "default");
+        state.owner = Some(crate::state::Owner {
+            pid: owner.pid,
+            birth: crate::process::birth_identity(owner.pid),
+        });
+        state.containers.insert(
+            "worker".into(),
+            crate::state::ChildRecord::from_supervised(&gone, ChildStatus::Ready),
+        );
+        store.save(&state).unwrap();
+        let before = std::fs::read(store.path()).unwrap();
+
+        let project = Project::open(
+            &namespace,
+            "default".into(),
+            file,
+            Arc::new(EngineClient::connect(
+                "ws://127.0.0.1:1/ws",
+                "compose",
+                "non-owner-test",
+            )),
+            "ws://127.0.0.1:1/ws".into(),
+        )
+        .await
+        .unwrap();
+        project.abandon().await;
+
+        assert_eq!(std::fs::read(store.path()).unwrap(), before);
+        owner.stop(Duration::from_millis(100)).await;
+        let _ = store.clear();
     }
 
     /// iii fx: a shutdown keeps the record of a sealed stop the adapter did not confirm and
