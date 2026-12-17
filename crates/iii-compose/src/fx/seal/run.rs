@@ -40,7 +40,7 @@ use tokio::task::JoinHandle;
 use super::CompiledSeal;
 use super::checks::{
     ADAPTER_UNAVAILABLE, ADAPTER_UNSUPPORTED, BREACH_NOT_PERSISTED, CONTROL, EVIDENCE_UNDELIVERED,
-    LOST, PACKAGE_CHANGED, RECEIPT, Refusal, START_REFUSED, STOP_UNCONFIRMED,
+    LOST, PACKAGE_CHANGED, PERMANENT, RECEIPT, Refusal, START_REFUSED, STOP_UNCONFIRMED,
 };
 use crate::process::Outcome;
 use crate::shutdown::ShutdownSignal;
@@ -784,6 +784,17 @@ impl Inner {
         }
     }
 
+    /// The catch-up page before the revoke: what the guest did up to now reaches the engine
+    /// first. Its refusal, with the engine's code, is a failure of the run.
+    async fn catch_up(&self, live: &mut Live) -> Option<Refusal> {
+        let refusal = self.relay(live, false).await.err()?;
+        crate::report::daemon_line(
+            &format!("{}: {}: {}", self.worker, refusal.code, refusal.reason),
+            true,
+        );
+        Some(refusal)
+    }
+
     /// The one final page. `Err` when the engine did not take it: the run's last evidence may be
     /// missing there, so the run does not end clean, whether or not the boot stopped.
     async fn final_page(&self, live: &mut Live) -> Result<(), Refusal> {
@@ -853,10 +864,8 @@ impl Inner {
         live.ended = true;
         let transport = self.transport.as_ref();
         let lost = reason == SealRevokeReason::Lost;
-        // The catch-up page: what the guest did up to now reaches the engine first. A refusal
-        // of it (a breach not persisted, lost events) is the run's failure.
         let mut failure = failure;
-        if !lost && let Err(refusal) = self.relay(&mut live, false).await {
+        if !lost && let Some(refusal) = self.catch_up(&mut live).await {
             failure.get_or_insert(refusal);
         }
         self.revoke_seal(reason).await;
@@ -904,7 +913,7 @@ impl Inner {
             return;
         }
         live.ended = true;
-        let catch_up = self.relay(&mut live, false).await.err();
+        let catch_up = self.catch_up(&mut live).await;
         self.revoke_seal(SealRevokeReason::Stop).await;
         let undelivered = self.final_page(&mut live).await.err();
         if let Some(failure) = with_undelivered(undelivered, catch_up) {
@@ -917,13 +926,17 @@ impl Inner {
     }
 }
 
-/// The failure of a run that ended: undelivered final evidence wins, as the failure that ended
-/// the run can be retried and it cannot.
+/// The failure of a run that ended. The final page's failure wins when no retry changes it
+/// (undelivered evidence, a breach not persisted) and the earlier one can be retried.
 fn with_undelivered(undelivered: Option<Refusal>, earlier: Option<Refusal>) -> Option<Refusal> {
+    let permanent = |refusal: &Refusal| PERMANENT.contains(&refusal.code);
     match (undelivered, earlier) {
-        (Some(undelivered), Some(earlier)) if undelivered.code == EVIDENCE_UNDELIVERED => {
+        (Some(undelivered), Some(earlier))
+            if undelivered.code == EVIDENCE_UNDELIVERED
+                || (permanent(&undelivered) && !permanent(&earlier)) =>
+        {
             Some(Refusal::new(
-                EVIDENCE_UNDELIVERED,
+                undelivered.code,
                 format!(
                     "{}; the run had ended with {}: {}",
                     undelivered.reason, earlier.code, earlier.reason

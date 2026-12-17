@@ -1274,7 +1274,7 @@ async fn a_catch_up_page_the_engine_cannot_persist_fails_the_exit() {
 }
 
 /// The catch-up page before a stop is refused by the engine: the stop reports it.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_catch_up_page_the_engine_cannot_persist_fails_the_stop() {
     let fake = Fake::with(|name, payload, _| {
         (name == SEAL_EVENTS && !is_final(payload))
@@ -1284,4 +1284,22 @@ async fn a_catch_up_page_the_engine_cannot_persist_fails_the_stop() {
     run.stop(SealRevokeReason::Stop, Duration::from_secs(3))
         .await;
     assert_eq!(run.failure().expect("a failure").code, BREACH_NOT_PERSISTED);
+    // The stop's own catch-up page, not a poll before it, ended the run.
+    assert_eq!(revoke_reasons(&fake), [json!("stop")]);
+}
+
+/// A final page the engine took but could not persist outranks a retryable catch-up refusal.
+#[tokio::test(start_paused = true)]
+async fn a_breach_not_persisted_on_the_final_page_outranks_a_retryable_catch_up() {
+    let fake = Fake::with(|name, payload, _| match name {
+        SEAL_EVENTS if is_final(payload) => refused(BREACH_NOT_PERSISTED, false),
+        SEAL_EVENTS => refused("FX_SEAL_GAP", false),
+        _ => None,
+    });
+    let run = started(&fake).await;
+    run.stop(SealRevokeReason::Stop, Duration::from_secs(3))
+        .await;
+    let failure = run.failure().expect("a failure");
+    assert_eq!(failure.code, BREACH_NOT_PERSISTED, "{failure:?}");
+    assert!(failure.reason.contains("FX_SEAL_GAP"), "{failure:?}");
 }

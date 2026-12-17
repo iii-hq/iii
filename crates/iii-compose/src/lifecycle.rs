@@ -2221,21 +2221,21 @@ enum Stop {
     Stopped,
     /// iii fx: the adapter did not confirm the stop of the sealed run; the record is failed.
     Unconfirmed(crate::fx::seal::checks::Refusal),
-    /// iii fx: the stop is confirmed, but the run failed, for example with its final evidence
-    /// undelivered; the record is failed.
+    /// iii fx: the stop is confirmed, but the run failed for a reason no retry changes, such as
+    /// its final evidence undelivered; the record is failed. A run that failed for another
+    /// reason is [`Stop::Stopped`].
     Failed(crate::fx::seal::checks::Refusal),
 }
 
 impl Stop {
     /// iii fx: the error an operation reports for container `key`: an unconfirmed stop, or a
-    /// run that failed for a reason no retry changes (such as undelivered evidence).
+    /// run that failed for a reason no retry changes.
     fn into_error(self, key: &str) -> Option<ComposeError> {
         match self {
-            Self::Unconfirmed(failure) => Some(sealed_refusal(key, failure)),
-            Self::Failed(failure) if crate::fx::seal::checks::PERMANENT.contains(&failure.code) => {
+            Self::Unconfirmed(failure) | Self::Failed(failure) => {
                 Some(sealed_refusal(key, failure))
             }
-            Self::Absent | Self::Stopped | Self::Failed(_) => None,
+            Self::Absent | Self::Stopped => None,
         }
     }
 }
@@ -2262,9 +2262,12 @@ async fn stop_one_for(
         return Stop::Absent;
     };
     child.stop_for(reason, ctx.file.stop_timeout).await;
-    // iii fx: a sealed run whose stop the adapter did not confirm, or that failed, stays failed.
+    // iii fx: a sealed run whose stop the adapter did not confirm, or that failed for a reason no
+    // retry changes, stays failed.
     let unconfirmed = child.unconfirmed_stop();
-    let failed = child.seal_failure().filter(|_| unconfirmed.is_none());
+    let failed = child.seal_failure().filter(|failure| {
+        unconfirmed.is_none() && crate::fx::seal::checks::PERMANENT.contains(&failure.code)
+    });
 
     // post_run fires after the exit is confirmed, on every path out. iii fx: a sealed stop the
     // adapter did not confirm is no confirmed exit, so no hook runs. Any step
@@ -2328,19 +2331,20 @@ async fn stop_one_for(
 /// still holds, and is the one to report it if the wait here runs out.
 ///
 /// iii fx: gives the error of a sealed stop the adapter did not confirm. The run may still hold
-/// its grants: that `up` must not start `key` (see [`held_by_unconfirmed_stops`]).
+/// its grants: that `up` must not start `key` (see [`held_by_unconfirmed_stops`]). A confirmed
+/// stop of a run that failed for a reason no retry changes gives that error too, and that `up`
+/// still starts `key`.
 pub(crate) async fn stop_for_up(
     ctx: &LifecycleCtx<'_>,
     children: &mut Children,
     records: &mut BTreeMap<String, ChildRecord>,
     key: &str,
 ) -> Option<ComposeError> {
-    // A confirmed stop of a run that failed is still a stop: the `up` may start `key` again.
-    if let Stop::Unconfirmed(failure) = stop_one(ctx, children, records, key).await {
-        return Some(sealed_refusal(key, failure));
+    let stop = stop_one(ctx, children, records, key).await;
+    if !matches!(stop, Stop::Unconfirmed(_)) {
+        let _ = await_name_release(ctx, key).await;
     }
-    let _ = await_name_release(ctx, key).await;
-    None
+    stop.into_error(key)
 }
 
 /// iii fx: the containers of `results` whose sealed stop the adapter did not confirm, and what
@@ -2412,7 +2416,8 @@ pub(crate) async fn stop_held(
     }
 }
 
-/// iii fx: the stops that [`stop_for_up`] could not confirm, as one failed operation.
+/// iii fx: the stops that [`stop_for_up`] could not confirm, or whose run failed for a reason no
+/// retry changes, as one failed operation.
 pub(crate) fn unconfirmed_stops_op(
     operation_id: String,
     stops: &[(String, ComposeError)],
@@ -3126,6 +3131,20 @@ containers:
             SealedParts::running(&catch_up_fails("FX_SEAL_GAP")).await;
         let result = down(&ctx, &mut children, &mut records, None, "down".into()).await;
         assert_ne!(result.status, OpStatus::Failed, "{result:?}");
+        assert_eq!(records["api"].status, ChildStatus::Stopped);
+
+        // The stop before an adapter's `up` reports a permanent failure and does not hold.
+        let (mut children, mut records) =
+            SealedParts::running(&catch_up_fails(BREACH_NOT_PERSISTED)).await;
+        let error = stop_for_up(&ctx, &mut children, &mut records, "api").await;
+        assert_eq!(error.unwrap().code(), BREACH_NOT_PERSISTED);
+        let (mut children, mut records) =
+            SealedParts::running(&catch_up_fails("FX_SEAL_GAP")).await;
+        assert!(
+            stop_for_up(&ctx, &mut children, &mut records, "api")
+                .await
+                .is_none()
+        );
 
         let (mut children, mut records) =
             SealedParts::running(&catch_up_fails(BREACH_NOT_PERSISTED)).await;
@@ -3141,12 +3160,16 @@ containers:
         )
         .await
         .unwrap();
-        // The new start ran: its own refusal is reported, not the old run's failure.
+        // The new start ran: its own refusal (no managed engine here) is reported.
         let code = result.containers[0]
             .error
             .as_ref()
             .map(|error| error.code.clone());
-        assert_ne!(code.as_deref(), Some(BREACH_NOT_PERSISTED), "{result:?}");
+        assert_eq!(
+            code.as_deref(),
+            Some(crate::fx::seal::checks::NEEDS_MANAGED_ENGINE),
+            "{result:?}"
+        );
     }
 
     /// iii fx: `post_run` runs after a confirmed exit only. A sealed stop the adapter does not
