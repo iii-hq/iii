@@ -386,6 +386,9 @@ struct Inner {
 struct Live {
     cursor: u64,
     ended: bool,
+    /// A poll's failure, kept under the lock: a stop that takes the lock before the poll ends
+    /// the run still reports it.
+    failed: Option<Refusal>,
 }
 
 impl SealedRun {
@@ -581,6 +584,7 @@ impl SealedRun {
             live: Mutex::new(Live {
                 cursor: 0,
                 ended: false,
+                failed: None,
             }),
             exit,
             reestablish: AtomicBool::new(false),
@@ -864,7 +868,7 @@ impl Inner {
         live.ended = true;
         let transport = self.transport.as_ref();
         let lost = reason == SealRevokeReason::Lost;
-        let mut failure = failure;
+        let mut failure = failure.or(live.failed.take());
         if !lost && let Some(refusal) = self.catch_up(&mut live).await {
             failure.get_or_insert(refusal);
         }
@@ -955,10 +959,14 @@ async fn supervise(inner: Arc<Inner>) {
             if live.ended {
                 return;
             }
-            match inner.relay(&mut live, false).await {
+            let outcome = match inner.relay(&mut live, false).await {
                 Err(refusal) => Err(refusal),
                 Ok(_) => inner.status().await,
+            };
+            if let Err(refusal) = &outcome {
+                live.failed = Some(refusal.clone());
             }
+            outcome
         };
         match outcome {
             Ok(Some(status)) if ended(&status) => {

@@ -1311,18 +1311,18 @@ impl Project {
         };
         // A VM ends with its adapter, so one being restarted stops them first, and the `up` below
         // boots them on its replacement. This one lock keeps the reaper from seeing them gone.
-        let mut unconfirmed = Vec::new();
+        let mut failed_stops = Vec::new();
         for vm in vms.iter().rev() {
             if let Some(error) =
                 lifecycle::stop_for_up(&ctx, children, &mut state.containers, vm).await
             {
-                unconfirmed.push((vm.clone(), error));
+                failed_stops.push((vm.clone(), error));
             }
         }
         let mut restarted = Vec::with_capacity(restart.len() + 1);
         restarted.extend(lifecycle::unconfirmed_stops_op(
             format!("{operation_id}-stop-vms"),
-            &unconfirmed,
+            &failed_stops,
         ));
         // iii fx: a sealed worker whose stop the adapter did not confirm may still run. This edit
         // starts no new run of it, nor of what starts after it: held before each restart.
@@ -1433,18 +1433,18 @@ impl Project {
             };
             // Removing an adapter that a VM still needs generates it again: as in
             // `reconcile_file`, its VMs stop first and the `up` below boots them on it.
-            let mut unconfirmed = Vec::new();
+            let mut failed_stops = Vec::new();
             for vm in vms.iter().rev().filter(|vm| !removed.contains(vm)) {
                 if let Some(error) =
                     lifecycle::stop_for_up(&ctx, children, &mut state.containers, vm).await
                 {
-                    unconfirmed.push((vm.clone(), error));
+                    failed_stops.push((vm.clone(), error));
                 }
             }
             let mut stopped = Vec::with_capacity(removed.len() + 1);
             stopped.extend(lifecycle::unconfirmed_stops_op(
                 format!("{operation_id}-stop-vms"),
-                &unconfirmed,
+                &failed_stops,
             ));
             for (index, worker) in removed.iter().enumerate() {
                 stopped.push(

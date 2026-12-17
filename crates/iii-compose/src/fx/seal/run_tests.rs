@@ -1288,6 +1288,34 @@ async fn a_catch_up_page_the_engine_cannot_persist_fails_the_stop() {
     assert_eq!(revoke_reasons(&fake), [json!("stop")]);
 }
 
+/// A poll that the engine refuses while a stop waits for it: the stop reports the refusal.
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_waits_for_a_refused_poll_reports_its_refusal() {
+    let fake = Fake::timed(
+        |name, payload, seen| {
+            (name == SEAL_EVENTS && !is_final(payload) && seen == 0)
+                .then(|| refused(BREACH_NOT_PERSISTED, false).unwrap())
+        },
+        |name, count, _| {
+            if name == SEAL_EVENTS && count == 0 {
+                Duration::from_secs(1)
+            } else {
+                Duration::ZERO
+            }
+        },
+    );
+    let run = started(&fake).await;
+    until(|| fake.count(SEAL_EVENTS) == 1).await;
+    run.stop(SealRevokeReason::Stop, Duration::from_secs(3))
+        .await;
+    assert_eq!(run.failure().expect("a failure").code, BREACH_NOT_PERSISTED);
+    assert_eq!(
+        revoke_reasons(&fake),
+        [json!("stop")],
+        "the stop ended the run"
+    );
+}
+
 /// A final page the engine took but could not persist outranks a retryable catch-up refusal.
 #[tokio::test(start_paused = true)]
 async fn a_breach_not_persisted_on_the_final_page_outranks_a_retryable_catch_up() {

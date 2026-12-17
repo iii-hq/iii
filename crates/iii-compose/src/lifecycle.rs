@@ -2475,15 +2475,16 @@ pub(crate) async fn fail_vms_of_lost_adapter(
     vms: &[String],
     result: &mut OpResult,
 ) {
-    let mut unconfirmed = BTreeMap::new();
+    let mut failed_stops = BTreeMap::new();
     for vm in vms.iter().rev() {
         if let Some(error) = stop_for_up(ctx, children, records, vm).await {
-            unconfirmed.insert(vm.clone(), error);
+            failed_stops.insert(vm.clone(), error);
         }
     }
     for vm in vms {
-        // iii fx: an unconfirmed sealed stop keeps its record and its code.
-        let error = match unconfirmed.remove(vm) {
+        // iii fx: a sealed stop that is unconfirmed, or whose run failed for a reason no retry
+        // changes, keeps its record and its code.
+        let error = match failed_stops.remove(vm) {
             Some(error) => error,
             None => {
                 let error = ComposeError::SpawnFailed {
