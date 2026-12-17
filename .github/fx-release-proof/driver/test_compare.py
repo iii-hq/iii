@@ -13,7 +13,8 @@ FINGERPRINT = {"compose_fxproof_block": "a" * 64, "interface": "b" * 64, "main":
 
 
 def report(lane, boundary, **over):
-    cases = [{"id": cid, "status": "pass"} for cid in ("S0", "S1", "S2", "C2", "C3", "C4", "C5", "C7", "C10")]
+    ids = ("S0", "S1", "S2", "C2", "C3", "C4", "C5", "C7", "C10")
+    cases = [{"id": cid, "status": "pass"} for cid in ids]
     base = {
         "schema": "fxproof-report/1", "lane": lane, "expected_boundary": boundary,
         "observed_boundary": boundary, "platform": {"machine": lane.split("-")[0], "kernel": "6.8",
@@ -23,6 +24,7 @@ def report(lane, boundary, **over):
         "decisions": {"c5_grades": {"fxproof::allowed": "enforced"}, "c7_tier": "FX_DENIED"},
         "breach_shape": ["count", "first", "last", "namespace", "packages", "worker"],
         "event_shape": ["host", "namespace", "port", "worker"],
+        "planned": list(ids), "finished_at": "2026-12-17T00:00:00Z",
     }
     base.update(over)
     return base
@@ -56,10 +58,18 @@ class CompareTest(unittest.TestCase):
         out = compare.compare(self.lanes(report("x86_64-vm", "vm"), jail))
         self.assertTrue(any("failed ['C7']" in p for p in out["problems"]))
 
-    def test_known_gap_is_not_a_failure(self):
+    def test_known_gap_on_a_claimed_lane_fails(self):
         vm = set_case(report("x86_64-vm", "vm"), "C5", "known-gap")
         out = compare.compare(self.lanes(vm, report("x86_64-jail", "jail")))
-        self.assertEqual(out["problems"], [])
+        self.assertTrue(any("cases with no result ['C5']" in p for p in out["problems"]))
+
+    def test_truncated_report_fails(self):
+        jail = report("x86_64-jail", "jail")
+        jail["cases"] = [c for c in jail["cases"] if c["id"] not in ("C7", "C10")]
+        del jail["finished_at"]
+        out = compare.compare(self.lanes(report("x86_64-vm", "vm"), jail))
+        self.assertTrue(any("cases missing from the report ['C7', 'C10']" in p for p in out["problems"]))
+        self.assertTrue(any("did not finish" in p for p in out["problems"]))
 
     def test_wrong_boundary_fails(self):
         jail = report("x86_64-jail", "jail", observed_boundary="vm")

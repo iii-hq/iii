@@ -15,4 +15,5 @@ done
 sudo -n dmesg 2>/dev/null | grep -iE 'apparmor|audit|seccomp|kvm' | tail -n 400 > "$dest/host/dmesg.txt"
 sudo -n journalctl --no-pager -o short-precise -u 'fxproof-*' 2>/dev/null | tail -n 2000 > "$dest/host/units.txt"
 find "$work/home/.iii" -maxdepth 4 -printf '%M %u %s %p\n' 2>/dev/null > "$dest/host/iii-home-tree.txt"
+find "$work/project/.iii" -maxdepth 5 -printf '%M %u %s %p\n' 2>/dev/null > "$dest/host/project-iii-tree.txt"
 exit 0

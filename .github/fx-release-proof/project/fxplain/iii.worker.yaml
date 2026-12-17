@@ -3,5 +3,6 @@ language: python
 runtime:
   base_image: docker.io/iiidev/python:latest
 scripts:
-  install: "pip install --no-cache-dir -r requirements.txt"
+  # The wheels of the iii commit under test, by path; the import check fails a wrong SDK early.
+  install: "pip install --no-cache-dir --force-reinstall -r requirements.txt && python -c 'import iii.fx'"
   start: "python -B main.py"

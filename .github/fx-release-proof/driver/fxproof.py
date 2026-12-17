@@ -62,7 +62,6 @@ KVM_RULE = Path("/etc/udev/rules.d/99-fxproof-kvm.rules")
 FXPROOF_FUNCTIONS = ["fxproof::allowed", "fxproof::whoami", "fxproof::denied_net",
                      "fxproof::denied_mount", "fxproof::denied_ops"]
 CONFIRMED = ["fxproof::allowed", "fxproof::whoami"]
-EXACT_GAP = "exact-file mediation requires an exclusively managed private tmpfs placement"
 CODE_RE = re.compile(r"\b(FX_[A-Z_]+|FORBIDDEN|S\d{3})\b")
 READY_RE = re.compile(r"(\S+): sealed run ready: boundary (\w+), seal (sha256:[0-9a-f]{64})")
 BUILD_RE = re.compile(r"iii: build (jail|VM) on (\S+)")
@@ -106,7 +105,7 @@ CASES = [
     ("C2", "KVM mode, root step and adapter::info (boundaries, worker.seal, seal_limits)", "c2_root_step", None, ["S2"]),
     ("C3", "fx::check of fxproof and fxmixed (grades, boundary, same bytes in a jail)", "c3_check", None, ["C2"]),
     ("C4", "sealed start: the identical request, the observed boundary", "c4_sealed_start", None, ["C3"]),
-    ("CB1", "jail build: the build log, the image the jail start takes, writable mounts", "cb1_jail_build", JAIL_LANES, ["C4"]),
+    ("CB1", "jail build: the build log and the image the jail start takes", "cb1_jail_build", JAIL_LANES, ["C4"]),
     ("C1", "refusal when no sealed backend is available", "c1_no_backend", None, ["C4"]),
     ("C5", "allowed actions: RO tree, RW write, allowed address, enforced", "c5_allowed", None, ["C4"]),
     ("C6", "denied mount and operator-plane actions: errnos, refusals, no breach", "c6_denied_mount", None, ["C4"]),
@@ -402,10 +401,6 @@ class Gated(Exception):
     pass
 
 
-class KnownGap(Exception):
-    pass
-
-
 class Proof:
     def __init__(self, args):
         self.args = args
@@ -417,6 +412,7 @@ class Proof:
             "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "revisions": {k: os.environ.get(k) for k in ("FXPROOF_III_REF", "FXPROOF_WORKERS_REF", "GITHUB_SHA")},
             "decisions": {}, "cases": [],
+            "planned": [cid for cid, _, _, lanes, _ in CASES if not lanes or args.lane in lanes],
         }
         if args.dry_run:
             return
@@ -466,8 +462,6 @@ class Proof:
                     row["failures"] = out["failures"]
         except Gated as reason:
             row["status"], row["reason"] = "gated", str(reason)
-        except KnownGap as reason:
-            row["status"], row["reason"] = "known-gap", str(reason)
         except Exception as error:  # noqa: BLE001 - the report keeps every failure
             row["status"] = "fail"
             row["error"] = f"{type(error).__name__}: {error}"
@@ -477,6 +471,8 @@ class Proof:
         self.save()
         if not self.args.dry_run:
             self.host.log(f"==== {cid}: {row['status']}")
+            note = row.get("reason") or row.get("error") or "; ".join(row.get("failures") or [])
+            print(f"{cid:4} {row['status']:6} {row['seconds']:7.1f}s {note[:600]}", flush=True)
 
     def save(self):
         cases = self.report["cases"]
@@ -531,7 +527,8 @@ class Proof:
         cmd += ["/bin/bash", str(BIN / "delegate.sh"), str(BIN / "iii"), "compose", "--up", "-f", str(COMPOSE)]
         self.host.sudo(cmd, check=True)
         self.current = (phase, dict(overrides or {}), controllers)
-        self.wait_engine()
+        # compose::status may not answer until the initial up (and its builds) is done.
+        self.wait_engine(timeout)
         self.wait_state("sandbox-libkrun", {"ready"}, 300)
         for name in wait:
             self.wait_state(name, {"ready", "failed", "stopped"}, timeout)
@@ -618,6 +615,9 @@ class Proof:
         """The seal phase with fxproof and fxcaller (the lane's KVM mode is set once, in C2)."""
         self.ensure("seal", overrides, wait=["fxproof", "fxcaller"], controllers=controllers)
 
+    def ready_lines(self, name):
+        return sum(1 for m in READY_RE.findall(self.logs_text()) if m[0] == name)
+
     def logs_text(self):
         """Compose output: the unit logs of this run and the project's log files."""
         parts = []
@@ -697,7 +697,17 @@ class Proof:
         cmd = [str(BIN / "iii"), "observe", "engine::on-fx-breach", "--engine", ENGINE,
                "--filter", json.dumps({"input.worker": {"$eq": "fxproof"}}), "--once", "--timeout-ms", "90000"]
         self.host.log("$ " + " ".join(cmd) + " &")
-        return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.host.env)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.host.env)
+        notices = []
+        threading.Thread(target=lambda: notices.extend(proc.stderr), daemon=True).start()
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline and proc.poll() is None:
+            if any(line.startswith("Observing ") for line in notices):
+                break
+            time.sleep(0.5)
+        else:
+            raise RuntimeError(f"iii observe did not become active: {notices[-5:]}")
+        return proc, notices
 
     def refusal(self, name, codes, scodes=(), timeout=900):
         """A start that must fail before any worker code ran: its state, codes and S-codes."""
@@ -777,16 +787,17 @@ class Proof:
         (BIN / "delegate.sh").write_text(DELEGATE_SH)
         wheels = sorted((build / "wheels").glob("*.whl"))
         sdk = next(w for w in wheels if w.name.startswith("iii_sdk-"))
-        version = sdk.name.split("-")[1]
+        # The wheels by path: PyPI has release builds of the same version without iii.fx.
+        requirements = "".join(f"./wheels/{w.name}\n" for w in wheels)
         for worker in ("fxproof", "fxmixed", "fxplain", "fxslow"):
             dest = PROJECT / worker / "wheels"
             dest.mkdir(exist_ok=True)
             for wheel in wheels:
                 shutil.copy2(wheel, dest / wheel.name)
-            (PROJECT / worker / "requirements.txt").write_text(f"--find-links ./wheels\niii-sdk=={version}\n")
+            (PROJECT / worker / "requirements.txt").write_text(requirements)
         self.host.run([sys.executable, "-m", "venv", VENV], check=True)
-        self.host.run([VENV / "bin" / "pip", "install", "--find-links", build / "wheels", f"iii-sdk=={version}"],
-                      timeout=600, check=True)
+        self.host.run([VENV / "bin" / "pip", "install", *wheels], timeout=600, check=True)
+        self.host.run([VENV / "bin" / "python", "-c", "import iii.fx"], check=True)
         version_out = self.host.run([BIN / "iii", "--version"]).stdout.strip()
         return {"observed": {"iii": version_out, "sdk": sdk.name, "project_sha256": {
             p: sha256_file(PROJECT / p) for p in ("fxproof/main.py", "fxproof/cases.json", "fxmixed/main.py")}}}
@@ -998,8 +1009,9 @@ class Proof:
             fails.append(f"RO tree digest differs from the host manifest: {res.get('ro')}")
         if ro.get("other"):
             fails.append(f"hidden objects seen in the guest: {ro['other']}")
-        if ((res.get("rw") or {}).get("value") or {}).get("sha256") != host["rw_sha256"]:
-            fails.append(f"RW write did not reach the host: {res.get('rw')}")
+        rw = res.get("rw") or {}
+        if not rw.get("ok") or host["rw_sha256"] is None or (rw.get("value") or {}).get("sha256") != host["rw_sha256"]:
+            fails.append(f"RW write did not reach the host: {rw}")
         if after["allow"] != before["allow"] + 1 or not (res.get("get") or {}).get("ok"):
             fails.append(f"the allowed address did not get exactly one request: {res.get('get')}")
         for fid in CONFIRMED:
@@ -1058,10 +1070,8 @@ class Proof:
                 fails.append(f"host object {path} was created")
         # The operator plane: every call refused; clear-breach and breaches with FORBIDDEN.
         for call in calls[:4]:
-            out = ops.get(call["function_id"]) or {}
-            if out.get("ok"):
-                fails.append(f"{call['function_id']} answered a sealed connection")
-            elif call["function_id"].startswith("engine::fx::") and (out.get("code") or "").upper() != "FORBIDDEN":
+            out = ops.get(call["function_id"])
+            if not out or out.get("ok") or (out.get("code") or "").upper() != "FORBIDDEN":
                 fails.append(f"{call['function_id']}: {out}, expected FORBIDDEN")
         if not (ops.get("engine::functions::list") or {}).get("ok"):
             fails.append(f"engine::functions::list is refused to the sealed connection: {ops.get('engine::functions::list')}")
@@ -1071,7 +1081,7 @@ class Proof:
             fails.append("a mount or operator-plane denial made a breach")
         if any(g != "enforced" for g in grades.values()):
             fails.append(f"grades changed: {grades}")
-        return {"expected": {"errno": want, "operator_plane": "refused (engine::fx::* FORBIDDEN)",
+        return {"expected": {"errno": want, "operator_plane": "FORBIDDEN",
                              "functions_list": "allowed", "breach": False},
                 "observed": {"errno": seen, "listed": res.get("list:fxproof_root"), "ops": ops,
                              "breaches": breaches, "grades": grades},
@@ -1080,14 +1090,14 @@ class Proof:
     def c7_breach(self, row):
         self.seal()
         before = self.listeners.counts()
-        watcher = self.observe_breach()
-        time.sleep(3)
+        watcher, notices = self.observe_breach()
         res = self.iii.ok("fxproof::denied_net", {"host": LISTEN_IP, "port": DENY_PORT}, ns=NS)
         try:
-            out, err = watcher.communicate(timeout=120)
+            out = watcher.stdout.read() if watcher.wait(timeout=120) is not None else ""
         except subprocess.TimeoutExpired:
             watcher.kill()
-            out, err = watcher.communicate()
+            out = watcher.stdout.read()
+        err = "\n".join(notices)
         event = parse_json(out.splitlines()[0]) if out.strip() else None
         time.sleep(5)  # at least one evidence poll (every 2 s)
         breaches = self.breaches()
@@ -1125,8 +1135,16 @@ class Proof:
 
     def c8_persisted(self, row):
         out, fails = {}, []
+        before = self.ready_lines("fxproof")
         res = self.restart("fxproof")
-        out["restart"] = {"rc": res["rc"], "code": res["code"]}
+        out["restart"] = {"rc": res["rc"], "code": res["code"], "result": res["result"]}
+        if res["rc"] != 0 or str((res["result"] or {}).get("status", "succeeded")).lower() not in ("succeeded", "ok"):
+            fails.append(f"compose::restart: {out['restart']} {res['text'][-300:]}")
+        deadline = time.monotonic() + 600
+        while time.monotonic() < deadline and self.ready_lines("fxproof") <= before:
+            time.sleep(3)
+        if self.ready_lines("fxproof") <= before:
+            fails.append("no new `sealed run ready` line for fxproof after the restart")
         self.ready("fxproof")
         out["same_package_restart"], f = self.still_breached("restart")
         fails += f
@@ -1174,6 +1192,8 @@ class Proof:
             fails.append(f"clears: {clears}")
         if any(grades.get(f) != "enforced" for f in CONFIRMED):
             fails.append(f"grades: {grades}")
+        if any(grades.get(f) != "declared" for f in set(FXPROOF_FUNCTIONS) - set(CONFIRMED)):
+            fails.append(f"grades of the functions with no case: {grades}")
         if not tier.get("ok"):
             fails.append(f"tier: {tier}")
         self.report["decisions"].update({"c10_grades": grades, "c10_tier": bool(tier.get("ok"))})
@@ -1251,8 +1271,6 @@ class Proof:
         self.up("mixed", wait=["fxmixed"])
         state = self.iii.container("fxmixed") or {}
         if state.get("state") != "ready":
-            if EXACT_GAP in json.dumps(state):
-                raise KnownGap(f"exact files are refused on the managed route (S501): {state.get('last_error')}")
             raise RuntimeError(f"fxmixed is {state.get('state')}: {state.get('last_error')}")
         label = f"c14-{self.slug}"
         res = self.iii.ok("fxmixed::run", {"label": label}, ns=NS)
@@ -1266,6 +1284,11 @@ class Proof:
                 "ro": tree_manifest(MIXED / "ro")}
         fails = []
         value = lambda key: (res.get(key) or {}).get("value") or {}  # noqa: E731
+        for key in ("ro", "rw", "a", "b"):
+            if not (res.get(key) or {}).get("ok"):
+                fails.append(f"{key} failed in the guest: {res.get(key)}")
+        if host["rw"] is None:
+            fails.append("the RW folder write is not on the host")
         if value("a").get("sha256") != host["a"]:
             fails.append(f"exact RO file differs from the host: {res.get('a')}")
         if value("b").get("head_sha256") != host["b_head"] or host["b_head"] != hashlib.sha256(head).hexdigest():
@@ -1317,24 +1340,25 @@ class Proof:
             return [r for r in self.host_processes()
                     if "__jail-build" in r["argv"] or (r["argv"][:1] == ["sleep"] and r["argv"][1:2] == ["1800"])]
 
+        # Without a stream, compose::build answers `accepted` at once and the build goes on.
         operation = f"fxproof-cb2-{os.getpid()}"
-        cmd = [str(BIN / "iii"), "call", "compose::build", "--engine", ENGINE, "--namespace", NS, "--no-follow",
-               "--timeout-ms", "3600000", "--json",
-               json.dumps({"file": str(COMPOSE), "worker": "fxslow", "operation_id": operation})]
-        self.host.log("$ " + " ".join(cmd) + " &")
-        build = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.host.env)
+        accepted = self.iii.ok("compose::build", {"file": str(COMPOSE), "worker": "fxslow", "operation_id": operation},
+                               ns=NS, timeout_ms=60000)
+
+        def snapshot():
+            return self.iii.call("compose::operation", {"operation_id": operation}, ns=NS, timeout_ms=15000)["result"] or {}
+
         deadline = time.monotonic() + 1200
         running = []
         while time.monotonic() < deadline:
             running = build_procs()
             if leaves() and any(r["argv"][:1] == ["sleep"] for r in running):
                 break
-            if build.poll() is not None and not running:
-                out, err = build.communicate()
-                raise RuntimeError(f"compose::build ended before the long step: rc={build.returncode} {err[-600:]}")
+            state = snapshot()
+            if state.get("status") not in (None, "running"):
+                raise RuntimeError(f"compose::build ended before the long step: {state}")
             time.sleep(5)
         else:
-            build.kill()
             raise RuntimeError(f"the jail build of fxslow did not reach scripts.install: {running} {leaves()}")
         during = {"leaves": leaves(), "processes": running[:6],
                   "build_lines": [m for m in BUILD_RE.findall(self.logs_text())][-2:]}
@@ -1343,15 +1367,16 @@ class Proof:
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline and (build_procs() or leaves()):
             time.sleep(2)
-        try:
-            out, err = build.communicate(timeout=120)
-        except subprocess.TimeoutExpired:
-            build.kill()
-            out, err = build.communicate()
+        deadline = time.monotonic() + 120
+        state = snapshot()
+        while time.monotonic() < deadline and state.get("status") in (None, "running"):
+            time.sleep(3)
+            state = snapshot()
         image = PROJECT / ".iii" / "build" / "fxslow"
         after = {"seconds": round(time.monotonic() - began, 1), "leaves": leaves(), "processes": build_procs()[:6],
                  "image_files": sorted(p.name for p in image.iterdir()) if image.exists() else [],
-                 "build_call": {"rc": build.returncode, "error": error_of(err), "out": out[-400:]},
+                 "build_operation": {"accepted": accepted, "status": state.get("status"),
+                                     "results": state.get("results"), "last_event": state.get("last_event")},
                  "adapter": (self.iii.container("sandbox-libkrun") or {}).get("state")}
         fails = []
         if down["rc"] != 0:
@@ -1364,13 +1389,13 @@ class Proof:
             fails.append(f"cgroup leaves survive: {after['leaves']}")
         if {"image.erofs", "image.id"} & set(after["image_files"]):
             fails.append(f"an image was published: {after['image_files']}")
-        if build.returncode == 0:
-            fails.append("compose::build reported success")
+        if state.get("status") not in ("cancelled", "failed"):
+            fails.append(f"the build operation is {state.get('status')}, expected cancelled or failed")
         if after["adapter"] != "ready":
             fails.append(f"the adapter is {after['adapter']}")
         self.down()
         return {"expected": {"processes": "none", "cgroup_leaves": "none", "image": "not published",
-                             "build_call": "fails (cancelled)", "adapter": "ready"},
+                             "build_operation": "cancelled or failed", "adapter": "ready"},
                 "observed": {"during": during, "down": {"rc": down["rc"], "result": down["result"], "code": down["code"]},
                              "after": after},
                 "failures": fails}

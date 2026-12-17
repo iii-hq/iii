@@ -3,8 +3,9 @@
 
 usage: compare.py <report.json>... --out compare.json [--summary summary.md]
 
-Exit 1 when a claimed lane is missing, failed a case, did not run the sealed cases, saw another
-boundary than its own, or when the claimed lanes disagree on the request or a decision. A lane
+Exit 1 when a claimed lane is missing, failed a case, left a planned case with no result, did not
+finish, did not run the sealed cases, saw another boundary than its own, or when the claimed lanes
+disagree on the request or a decision. A lane
 that is not a claim (aarch64-jail) is compared too, but its problems are notes only.
 """
 
@@ -61,6 +62,19 @@ def compare(lanes):
         failed = sorted(cid for cid, status in cases.items() if status == "fail")
         if failed:
             flag(name, f"failed {failed}")
+        # A lane stopped by the job timeout still uploads its report: each planned case must be
+        # there with a result (pass or gated), and the run must have finished.
+        planned = report.get("planned") or []
+        if not planned:
+            flag(name, "the report has no planned case list")
+        missing = [cid for cid in planned if cid not in cases]
+        if missing:
+            flag(name, f"cases missing from the report {missing}")
+        unsettled = [cid for cid in planned if cases.get(cid) in ("skip", "known-gap")]
+        if unsettled:
+            flag(name, f"cases with no result {unsettled}")
+        if not report.get("finished_at"):
+            flag(name, "the run did not finish")
         if cases.get("C4") != "pass":
             flag(name, f"did not run the sealed start (C4 {cases.get('C4', 'absent')})")
             continue

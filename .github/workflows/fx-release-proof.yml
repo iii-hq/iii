@@ -122,6 +122,8 @@ jobs:
     needs: refs
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    # The aarch64 build serves only the evidence lane: its failure must not skip the claimed lanes.
+    continue-on-error: ${{ matrix.arch == 'aarch64' }}
     strategy:
       fail-fast: false
       matrix:
