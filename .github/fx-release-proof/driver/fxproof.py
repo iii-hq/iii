@@ -613,9 +613,9 @@ class Proof:
             self.wait_state(name, {"ready", "failed", "stopped"}, timeout)
         # Compose registers its mutations (compose::restart, ::down, ::build) and fx::check only
         # once the initial up is complete.
-        self.wait_functions(["compose::down", "fx::check"], timeout)
+        self.wait_functions(["compose::down", "fx::check"], timeout, "Compose did not finish its initial up")
 
-    def wait_functions(self, function_ids, timeout):
+    def wait_functions(self, function_ids, timeout, why):
         deadline = time.monotonic() + timeout
         found = {}
         while time.monotonic() < deadline:
@@ -625,7 +625,7 @@ class Proof:
             if all(found.get(f) for f in function_ids):
                 return
             time.sleep(3)
-        raise RuntimeError(f"Compose did not finish its initial up: {found} {self.unit_tail(10)}")
+        raise RuntimeError(f"{why}: {found} {self.unit_tail(10)}")
 
     def ensure(self, phase, overrides=None, wait=(), controllers=True):
         """Bring a phase up unless the live Compose already runs it with the same env."""
@@ -1473,6 +1473,9 @@ class Proof:
             raise Gated("no state_version input: no fx-enabled state release is pinned")
         self.up("state", wait=["state"])
         self.ready("state")
+        # Ready means the worker connected. state registers its functions only after its
+        # configuration calls (state/src/main.rs), so wait for them.
+        self.wait_functions(["state::set", "state::get"], 120, "state registered no functions in 120 s")
         put = self.iii.call("state::set", {"scope": "fxproof", "key": "k", "value": 1}, ns=NS)
         got = self.iii.call("state::get", {"scope": "fxproof", "key": "k"}, ns=NS)
         grades = self.iii.grades(["state::set", "state::get"])
