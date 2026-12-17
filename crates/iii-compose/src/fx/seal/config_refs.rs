@@ -228,6 +228,12 @@ mod tests {
         );
         assert!(!reason.contains("acme"), "a default is a value: {reason}");
         assert!(refused("- [a, '${HOME}']", None, None).is_some());
+        // A YAML tag does not hide it, and the operator's tagged leaf covers it.
+        assert!(refused("key: !secret ${HOME}", None, None).is_some());
+        assert_eq!(
+            refused("key: !secret ${HOME}", None, Some("key: !secret ${HOME}")),
+            None
+        );
     }
 
     #[test]
