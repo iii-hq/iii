@@ -10,7 +10,7 @@
 //! the same cycle and produces the same start order — a diagnostic that moves
 //! between runs is a diagnostic nobody trusts.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::{
     config::ComposeFile,
@@ -29,60 +29,76 @@ pub fn validate_dependencies(file: &ComposeFile) -> Result<()> {
             }
         }
     }
-    detect_cycle(file)
-}
-
-fn detect_cycle(file: &ComposeFile) -> Result<()> {
-    let mut settled: HashSet<&str> = HashSet::new();
-    let mut on_path: Vec<&str> = Vec::new();
-
-    for key in file.containers.keys() {
-        visit(file, key.as_str(), &mut settled, &mut on_path)?;
+    let graph = file
+        .containers
+        .iter()
+        .map(|(key, container)| (key.as_str(), container.start_after.as_slice()));
+    match find_cycle(graph) {
+        Some(cycle) => Err(ComposeError::dependency_cycle(cycle)),
+        None => Ok(()),
     }
-    Ok(())
 }
 
-fn visit<'a>(
-    file: &'a ComposeFile,
+/// The first cycle a depth-first walk meets, closed: its first node is
+/// repeated at the end (`[a, b, a]`).
+///
+/// The walk follows the order of `graph` and of each `start_after` list, so
+/// the same graph always reports the same cycle. Edges to nodes outside
+/// `graph` are ignored: they cannot close a cycle.
+pub(crate) fn find_cycle<'a>(
+    graph: impl IntoIterator<Item = (&'a str, &'a [String])>,
+) -> Option<Vec<String>> {
+    let graph: Vec<(&'a str, &'a [String])> = graph.into_iter().collect();
+    let edges: HashMap<&'a str, &'a [String]> = graph.iter().copied().collect();
+    let mut settled: HashSet<&'a str> = HashSet::new();
+    let mut on_path: Vec<&'a str> = Vec::new();
+    graph
+        .iter()
+        .find_map(|(key, _)| walk(key, &edges, &mut settled, &mut on_path))
+}
+
+fn walk<'a>(
     key: &'a str,
+    edges: &HashMap<&'a str, &'a [String]>,
     settled: &mut HashSet<&'a str>,
     on_path: &mut Vec<&'a str>,
-) -> Result<()> {
+) -> Option<Vec<String>> {
     if settled.contains(key) {
-        return Ok(());
+        return None;
     }
     if let Some(start) = on_path.iter().position(|entry| *entry == key) {
-        let mut cycle: Vec<&str> = on_path[start..].to_vec();
-        cycle.push(key);
-        return Err(ComposeError::DependencyCycle {
-            path: cycle.join(" -> "),
-            edges: Vec::new(),
-        });
+        let mut cycle: Vec<String> = on_path[start..].iter().map(|key| key.to_string()).collect();
+        cycle.push(key.to_string());
+        return Some(cycle);
     }
-
     on_path.push(key);
-    // `validate_dependencies` rejects unknown edges before we get here, so a
-    // missing entry can only mean the graph was mutated between the two.
-    if let Some(container) = file.containers.get(key) {
-        for dependency in &container.start_after {
-            let dependency = file
-                .containers
-                .get_key_value(dependency)
-                .map(|(stored, _)| stored.as_str())
-                .unwrap_or(dependency.as_str());
-            visit(file, dependency, settled, on_path)?;
+    if let Some(dependencies) = edges.get(key) {
+        for dependency in dependencies.iter().map(String::as_str) {
+            if !edges.contains_key(dependency) {
+                continue;
+            }
+            if let Some(cycle) = walk(dependency, edges, settled, on_path) {
+                return Some(cycle);
+            }
         }
     }
     on_path.pop();
     settled.insert(key);
-    Ok(())
+    None
 }
 
 /// Where one edge of a dependency cycle was declared.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EdgeOrigin {
-    /// A `start_after` entry in the compose file, and nothing else.
-    ComposeFile { file: String },
+    /// Only a `start_after` entry in the compose file. `resolved` names the
+    /// release the same edit resolved for the dependent container, which does
+    /// not need this edge; `None` when the edit did not resolve that container,
+    /// so nothing says whether its release needs it.
+    ComposeFile {
+        file: String,
+        resolved: Option<String>,
+    },
     /// A dependency of the package release the registry resolved.
     Registry { package: String },
     /// Both: the compose file lists it, and the release requires it too.
@@ -97,64 +113,82 @@ pub struct CycleEdge {
     pub origin: EdgeOrigin,
 }
 
-/// The dependencies a resolved package release brings into the compose file.
+/// What the registry resolved for one container in an edit: its release and
+/// the dependencies that release brings into the compose file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RegistryEdges {
-    /// `reference@version`, as the operator would look it up.
+pub(crate) struct ResolvedEdges {
+    /// The release, as the operator would look it up (`harness@1.11.6`).
     pub package: String,
     pub start_after: Vec<String>,
 }
 
 /// Says where every edge of a cycle came from, when the cycle only exists
-/// after an edit merged `registry` dependencies into `declared`.
+/// after an edit merged the `resolved` dependencies into `declared`.
 ///
 /// The merged file keeps one `start_after` list per container, so without this
-/// the operator sees `a -> b -> a` and cannot tell which of the two edges is
-/// theirs to remove. Any other error is returned as it is.
+/// the operator sees `a -> b -> a` and cannot tell which edge is theirs to
+/// remove. An edge neither side declares leaves the cycle unexplained rather
+/// than half explained. Any other error is returned as it is.
 pub(crate) fn explain_cycle(
     error: ComposeError,
     declared: &ComposeFile,
     file: &str,
-    registry: &std::collections::BTreeMap<String, RegistryEdges>,
+    resolved: &BTreeMap<String, ResolvedEdges>,
 ) -> ComposeError {
-    let ComposeError::DependencyCycle { path, edges } = error else {
+    let ComposeError::DependencyCycle { path, cycle, edges } = error else {
         return error;
     };
-    if !edges.is_empty() {
-        return ComposeError::DependencyCycle { path, edges };
-    }
-    let nodes: Vec<&str> = path.split(" -> ").collect();
-    let edges: Vec<CycleEdge> = nodes
-        .windows(2)
-        .filter_map(|pair| {
-            let (from, to) = (pair[0], pair[1]);
+    let explained = if edges.is_empty() {
+        cycle_edges(&cycle, |from, to| {
             let local = declared
                 .containers
                 .get(from)
                 .is_some_and(|container| container.start_after.iter().any(|d| d == to));
-            let package = registry
-                .get(from)
-                .filter(|edges| edges.start_after.iter().any(|d| d == to))
-                .map(|edges| edges.package.clone());
-            let origin = match (local, package) {
-                (true, Some(package)) => EdgeOrigin::Both {
+            let release = resolved.get(from);
+            let required = release.filter(|release| release.start_after.iter().any(|d| d == to));
+            match (local, required) {
+                (true, Some(release)) => Some(EdgeOrigin::Both {
                     file: file.to_string(),
-                    package,
-                },
-                (true, None) => EdgeOrigin::ComposeFile {
+                    package: release.package.clone(),
+                }),
+                (true, None) => Some(EdgeOrigin::ComposeFile {
                     file: file.to_string(),
-                },
-                (false, Some(package)) => EdgeOrigin::Registry { package },
-                (false, None) => return None,
-            };
-            Some(CycleEdge {
+                    resolved: release.map(|release| release.package.clone()),
+                }),
+                (false, Some(release)) => Some(EdgeOrigin::Registry {
+                    package: release.package.clone(),
+                }),
+                (false, None) => None,
+            }
+        })
+        .unwrap_or_default()
+    } else {
+        edges
+    };
+    ComposeError::DependencyCycle {
+        path,
+        cycle,
+        edges: explained,
+    }
+}
+
+/// The edges of a closed `cycle`, each with the origin `origin` gives it.
+/// `None` when any edge has no known origin.
+pub(crate) fn cycle_edges(
+    cycle: &[String],
+    mut origin: impl FnMut(&str, &str) -> Option<EdgeOrigin>,
+) -> Option<Vec<CycleEdge>> {
+    cycle
+        .windows(2)
+        .map(|pair| {
+            let (from, to) = (pair[0].as_str(), pair[1].as_str());
+            origin(from, to).map(|origin| CycleEdge {
                 from: from.to_string(),
                 to: to.to_string(),
                 origin,
             })
         })
-        .collect();
-    ComposeError::DependencyCycle { path, edges }
+        .collect()
 }
 
 /// The part of a cycle message after its path: each edge with its origin, and
@@ -167,7 +201,14 @@ pub(crate) fn describe_cycle_edges(edges: &[CycleEdge]) -> String {
         .iter()
         .map(|edge| {
             let origin = match &edge.origin {
-                EdgeOrigin::ComposeFile { file } => format!("start_after in {file}"),
+                EdgeOrigin::ComposeFile {
+                    file,
+                    resolved: Some(release),
+                } => format!("start_after in {file}, not required by {release}"),
+                EdgeOrigin::ComposeFile {
+                    file,
+                    resolved: None,
+                } => format!("start_after in {file}"),
                 EdgeOrigin::Registry { package } => format!("required by {package}"),
                 EdgeOrigin::Both { file, package } => {
                     format!("start_after in {file}, also required by {package}")
@@ -177,14 +218,44 @@ pub(crate) fn describe_cycle_edges(edges: &[CycleEdge]) -> String {
         })
         .collect::<Vec<_>>()
         .join("; ");
-    let fix = edges.iter().find_map(|edge| match &edge.origin {
-        EdgeOrigin::ComposeFile { file } => Some(format!(
-            ". To break it, remove {} from {}'s start_after in {file}",
-            edge.to, edge.from
-        )),
+    format!(" ({described}){}", break_hint(edges))
+}
+
+/// Which compose-file edge breaks the cycle. One the resolved release does
+/// not need is safe to remove. Without one, every compose-file edge is a
+/// candidate, to remove once its container no longer needs it.
+fn break_hint(edges: &[CycleEdge]) -> String {
+    let safe = edges.iter().find_map(|edge| match &edge.origin {
+        EdgeOrigin::ComposeFile {
+            file,
+            resolved: Some(_),
+        } => Some((edge, file)),
         _ => None,
     });
-    format!(" ({described}){}", fix.unwrap_or_default())
+    if let Some((edge, file)) = safe {
+        return format!(
+            ". To break it, remove {} from {}'s start_after in {file}",
+            edge.to, edge.from
+        );
+    }
+    let mut file = None;
+    let candidates: Vec<String> = edges
+        .iter()
+        .filter_map(|edge| match &edge.origin {
+            EdgeOrigin::ComposeFile { file: named, .. } => {
+                file = Some(named.as_str());
+                Some(format!("{} from {}'s start_after", edge.to, edge.from))
+            }
+            _ => None,
+        })
+        .collect();
+    match file {
+        Some(file) => format!(
+            ". To break it, once the container no longer needs it, remove {} in {file}",
+            candidates.join(" or ")
+        ),
+        None => String::new(),
+    }
 }
 
 /// Start order: every dependency precedes its dependents. Ready containers are
@@ -322,6 +393,7 @@ pub fn topo_order(file: &ComposeFile) -> Result<Vec<String>> {
         // Unreachable through `ComposeFile::parse`, which rejects cycles first.
         return Err(ComposeError::DependencyCycle {
             path: "unresolved dependencies".to_string(),
+            cycle: Vec::new(),
             edges: Vec::new(),
         });
     }

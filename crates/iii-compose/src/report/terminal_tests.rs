@@ -3119,3 +3119,128 @@ async fn queued_warning_finish_fixture() {
     next.finish(true, "Ready");
     std::thread::sleep(Duration::from_millis(50));
 }
+
+/// A project whose `ade` starts after `harness`, and a registry whose
+/// `harness@1.11.6` depends on `ade`: updating harness closes a cycle.
+async fn cycle_project() -> (tempfile::TempDir, std::path::PathBuf, wiremock::MockServer) {
+    use serde_json::json;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("worker-compose.yaml");
+    std::fs::write(
+        &path,
+        "containers:\n  ade:\n    worker: package://ade\n    version: latest\n    start_after: [harness]\n  harness:\n    worker: package://harness\n    version: latest\n",
+    )
+    .unwrap();
+    let server = MockServer::start().await;
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/resolve"))
+        .respond_with(|request: &wiremock::Request| {
+            let request: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let node = |name: &str, version: &str| {
+                json!({"name": name, "version": version, "type": "bundle",
+                    "archive_url": "https://example.test/a.tar.gz", "sha256": "a".repeat(64)})
+            };
+            let body = if request["worker"] == "harness" {
+                json!({"graph": [node("harness", "1.11.6"), node("ade", "1.16.0")],
+                    "edges": [{"from": "harness", "to": "ade"}]})
+            } else {
+                json!({"graph": [node("ade", "1.16.0")], "edges": []})
+            };
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .mount(&server)
+        .await;
+    (dir, path, server)
+}
+
+fn update_row_state(path: &Path, operation: &str, worker: &str) -> UpdateState {
+    let owner = UpdateOwner {
+        project: canonical_project(path),
+        operation: operation.into(),
+    };
+    console().lock().unwrap().updates[&owner][worker]
+        .state
+        .clone()
+}
+
+#[tokio::test]
+async fn a_failed_update_settles_its_row_as_failed_with_the_cycle_origins() {
+    let (_dir, path, server) = cycle_project().await;
+    let daemon = crate::daemon::Daemon::start(
+        "ws://127.0.0.1:1/ws".into(),
+        format!("cycle-update-{}", uuid::Uuid::new_v4()),
+        None,
+        crate::daemon::EnginePolicy::External,
+    );
+    let cache = tempfile::tempdir().unwrap();
+    let result = crate::state::TEST_PACKAGE_CACHE
+        .scope(
+            cache.path().to_path_buf(),
+            crate::registry::TEST_REGISTRY.scope(
+                server.uri(),
+                daemon.update(
+                    Some(&path),
+                    &["harness@latest".into()],
+                    "cycle-update".into(),
+                ),
+            ),
+        )
+        .await;
+    daemon.shutdown().await;
+
+    let error = result.unwrap_err().to_string();
+    assert_eq!(
+        error,
+        "dependency cycle: ade -> harness -> ade (ade -> harness: start_after in \
+         worker-compose.yaml, not required by ade@1.16.0; harness -> ade: required by \
+         harness@1.11.6). To break it, remove harness from ade's start_after in \
+         worker-compose.yaml"
+    );
+    // Settled as failed before the overlay guard could cancel it: a row
+    // cancelled first would stay cancelled.
+    assert!(
+        matches!(
+            update_row_state(&path, "cycle-update", "harness"),
+            UpdateState::Error(status) if status == format!("Update failed: {error}")
+        ),
+        "{:?}",
+        update_row_state(&path, "cycle-update", "harness")
+    );
+}
+
+#[tokio::test]
+async fn a_failed_staged_update_settles_its_row_as_failed_without_the_cause() {
+    let (_dir, path, server) = cycle_project().await;
+    let daemon = crate::daemon::Daemon::start(
+        "ws://127.0.0.1:1/ws".into(),
+        format!("cycle-stage-{}", uuid::Uuid::new_v4()),
+        None,
+        crate::daemon::EnginePolicy::External,
+    );
+    let cache = tempfile::tempdir().unwrap();
+    let result = crate::state::TEST_PACKAGE_CACHE
+        .scope(
+            cache.path().to_path_buf(),
+            crate::registry::TEST_REGISTRY.scope(
+                server.uri(),
+                daemon.stage_update(&path, &["harness@latest".into()], "cycle-stage".into()),
+            ),
+        )
+        .await;
+    daemon.shutdown().await;
+
+    let Err(error) = result else {
+        panic!("the staged update must fail on the cycle");
+    };
+    assert_eq!(error.code(), "DEPENDENCY_CYCLE");
+    assert!(
+        matches!(
+            update_row_state(&path, "cycle-stage", "harness"),
+            UpdateState::Error(status) if status == "Update failed"
+        ),
+        "{:?}",
+        update_row_state(&path, "cycle-stage", "harness")
+    );
+}

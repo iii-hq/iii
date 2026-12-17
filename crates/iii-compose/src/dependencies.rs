@@ -71,6 +71,9 @@ pub(crate) struct Plan {
     pub aliases: Vec<Alias>,
     /// Exact registry selections keyed by the final container name.
     pub selected_versions: BTreeMap<String, String>,
+    /// The release the registry resolved for each planned package container,
+    /// whether or not its lock moves.
+    pub resolved_versions: BTreeMap<String, String>,
     pub selections: BTreeMap<String, registry::Selection>,
 }
 
@@ -454,6 +457,7 @@ fn retarget(
         if dependency == key {
             return Err(ComposeError::DependencyCycle {
                 path: format!("{original_key} -> {key}"),
+                cycle: Vec::new(),
                 edges: Vec::new(),
             });
         }
@@ -658,6 +662,7 @@ fn plan_resolved(
     let mut order = Vec::new();
     let mut aliases = Vec::new();
     let mut selected_versions = BTreeMap::new();
+    let mut resolved_versions = BTreeMap::new();
     let mut selection_candidates = Vec::new();
     for Candidate {
         mut declaration,
@@ -713,6 +718,7 @@ fn plan_resolved(
                 declared_source = true;
             }
             declaration.key = key;
+            resolved_versions.insert(declaration.key.clone(), package.node.version.clone());
             if let Some(version) = lock_version
                 && let Some(previous) =
                     selected_versions.insert(declaration.key.clone(), version.clone())
@@ -820,6 +826,7 @@ fn plan_resolved(
     containers.retain(|key, _| reachable.contains(key));
     aliases.retain(|alias| reachable.contains(&alias.container));
     selected_versions.retain(|key, _| reachable.contains(key));
+    resolved_versions.retain(|key, _| reachable.contains(key));
     let mut selections = BTreeMap::new();
     for (key, package, identity) in selection_candidates {
         if !selected_versions.contains_key(&key) {
@@ -860,10 +867,12 @@ fn plan_resolved(
                 .iter()
                 .all(|dep| !containers.contains_key(dep))
         }) else {
-            return Err(ComposeError::DependencyCycle {
-                path: order.join(" -> "),
-                edges: Vec::new(),
-            });
+            return Err(unordered_plan(
+                &order,
+                &containers,
+                &resolved_versions,
+                &requested,
+            ));
         };
         let key = order.remove(index);
         if let Some(container) = containers.remove(&key) {
@@ -874,8 +883,65 @@ fn plan_resolved(
         containers: sorted,
         aliases,
         selected_versions,
+        resolved_versions,
         selections,
     })
+}
+
+/// Why a plan's dependencies cannot be ordered: the cycle among them, each
+/// edge named after the release that requires it. An edge the request itself
+/// adds (`start_after` on `compose::add`) has no release, so a cycle through
+/// one names its path only.
+fn unordered_plan(
+    order: &[String],
+    containers: &BTreeMap<String, NewContainer>,
+    resolved_versions: &BTreeMap<String, String>,
+    requested: &BTreeMap<&str, &NewContainer>,
+) -> ComposeError {
+    let graph = order
+        .iter()
+        .filter_map(|key| containers.get_key_value(key))
+        .map(|(key, container)| (key.as_str(), container.start_after.as_slice()));
+    let Some(cycle) = crate::dag::find_cycle(graph) else {
+        return ComposeError::DependencyCycle {
+            path: order.join(" -> "),
+            cycle: Vec::new(),
+            edges: Vec::new(),
+        };
+    };
+    let edges = crate::dag::cycle_edges(&cycle, |from, to| {
+        let asked = requested
+            .get(from)
+            .is_some_and(|request| request.start_after.iter().any(|d| d == to));
+        let container = containers.get(from).filter(|_| !asked)?;
+        Some(crate::dag::EdgeOrigin::Registry {
+            package: release_label(container, resolved_versions.get(from)),
+        })
+    })
+    .unwrap_or_default();
+    ComposeError::DependencyCycle {
+        path: cycle.join(" -> "),
+        cycle,
+        edges,
+    }
+}
+
+/// How a message names the release a planned container resolved to:
+/// `harness@1.11.6`, with the registry host only when it is not the default.
+pub(crate) fn release_label(container: &NewContainer, resolved: Option<&String>) -> String {
+    let Source::Package { reference, version } = &container.source else {
+        return container.key.clone();
+    };
+    let (registry, name) = registry::split_reference(reference);
+    let name = if registry == registry::DEFAULT_REGISTRY {
+        name
+    } else {
+        format!("{}/{name}", registry.trim_start_matches("https://"))
+    };
+    match resolved.or(version.as_ref()) {
+        Some(version) => format!("{name}@{version}"),
+        None => name,
+    }
 }
 
 #[cfg(test)]
