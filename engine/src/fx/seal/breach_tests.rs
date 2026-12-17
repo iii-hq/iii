@@ -499,6 +499,74 @@ async fn a_table_that_can_be_neither_written_nor_emptied_lists_the_breach_as_not
     );
 }
 
+fn failing_reads(engine: &Engine, on: bool) {
+    engine
+        .fx_seal
+        .breaches
+        .fail_reads
+        .store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[tokio::test]
+async fn a_table_that_cannot_be_read_after_a_failed_write_lists_not_persisted() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    std::fs::write(&table, NO_BREACH).unwrap();
+    let engine = engine_at(&table);
+    let (mut seal, _connection) = live(&engine, "orders").await;
+    failing_writes(&engine, true);
+    failing_reads(&engine, true);
+
+    let error = testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap_err();
+    assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
+    assert!(
+        error.message.contains("only until the engine restarts"),
+        "{}",
+        error.message
+    );
+    assert_eq!(std::fs::read(&table).unwrap(), NO_BREACH, "never emptied");
+    assert!(
+        not_persisted_listed(&engine),
+        "the memory is ahead of a table that may still read"
+    );
+
+    failing_reads(&engine, false);
+    failing_writes(&engine, false);
+    assert!(
+        engine
+            .fx_clear_breach("orders".into(), "orders".into(), None)
+            .unwrap()
+    );
+    assert!(!not_persisted_listed(&engine), "a later write catches up");
+}
+
+#[tokio::test]
+async fn a_table_made_by_the_fallback_whose_folder_sync_fails_lists_not_persisted() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    let engine = engine_at(&table);
+    let (mut seal, _connection) = live(&engine, "orders").await;
+    failing_writes(&engine, true);
+    engine
+        .fx_seal
+        .breaches
+        .fail_folder_syncs
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let error = testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap_err();
+    assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
+    assert!(
+        error.message.contains("only until the engine restarts"),
+        "{}",
+        error.message
+    );
+    assert!(std::fs::read(&table).unwrap().is_empty(), "made empty");
+    assert!(
+        not_persisted_listed(&engine),
+        "the new file may not survive a crash"
+    );
+}
+
 /// Makes `dir` read-only for the test: no file in it can be written, renamed or made. `false`
 /// when the mode does not hold (as root): the test then has nothing to show.
 #[cfg(unix)]

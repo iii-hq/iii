@@ -111,6 +111,12 @@ pub(crate) struct BreachBook {
     /// Tests: emptying the table fails too.
     #[cfg(test)]
     pub(crate) fail_empties: std::sync::atomic::AtomicBool,
+    /// Tests: reading the table back after a failed write fails.
+    #[cfg(test)]
+    pub(crate) fail_reads: std::sync::atomic::AtomicBool,
+    /// Tests: the folder sync after the table file is made empty fails.
+    #[cfg(test)]
+    pub(crate) fail_folder_syncs: std::sync::atomic::AtomicBool,
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -201,10 +207,27 @@ impl BreachBook {
         };
         // A file that does not read as a table fails closed already. It can be the unreadable
         // table kept aside by a link, which emptying would empty too.
-        if fails_closed(path) {
-            self.behind
-                .store(false, std::sync::atomic::Ordering::SeqCst);
-            return Err(reason);
+        match self.on_disk(path) {
+            OnDisk::Table => {}
+            OnDisk::NotATable => {
+                self.behind
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                return Err(reason);
+            }
+            OnDisk::Unread(error) => {
+                self.behind.store(true, std::sync::atomic::Ordering::SeqCst);
+                tracing::error!(
+                    path = %path.display(),
+                    code = ?error.raw_os_error(),
+                    kind = %error.kind(),
+                    %error,
+                    "The iii fx breach table could not be written or read back: a breach since its last write survives only until the engine restarts"
+                );
+                return Err(format!(
+                    "{reason}; the table could not be read back ({error}), so it is not emptied \
+                     and a breach since its last write survives only until the engine restarts"
+                ));
+            }
         }
         match self.empty(path) {
             Ok(()) => {
@@ -226,8 +249,8 @@ impl BreachBook {
                     "The iii fx breach table could not be written or emptied: a breach since its last write survives only until the engine restarts"
                 );
                 Err(format!(
-                    "{reason}; the table could not be emptied either ({error}), so a breach \
-                     since its last write survives only until the engine restarts"
+                    "{reason}; the table could not be emptied durably either ({error}), so a \
+                     breach since its last write survives only until the engine restarts"
                 ))
             }
         }
@@ -252,17 +275,47 @@ impl BreachBook {
     }
 
     /// Truncates the table at `path` in place: no folder write is needed, and a full disk
-    /// gets its space back.
+    /// gets its space back. A missing table is made empty, then its folder is synced, so the
+    /// new name survives a crash.
     fn empty(&self, path: &Path) -> std::io::Result<()> {
         #[cfg(test)]
         if self.fail_empties.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(std::io::Error::other("the test refuses to empty the table"));
         }
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).truncate(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        options.open(path)?.sync_all()
+        match options.open(path) {
+            Ok(file) => return file.sync_all(),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            Err(_) => {}
+        }
+        options.create(true).open(path)?.sync_all()?;
+        self.sync_folder(path)
+    }
+
+    fn sync_folder(&self, path: &Path) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self
+            .fail_folder_syncs
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(std::io::Error::other("the test fails the folder sync"));
+        }
+        #[cfg(unix)]
+        {
+            let folder = path
+                .parent()
+                .filter(|folder| !folder.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            std::fs::File::open(folder)?.sync_all()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Ok(())
+        }
     }
 
     pub(crate) fn is_breached(&self, namespace: &str, worker: &str) -> bool {
@@ -437,15 +490,39 @@ fn keep_aside(path: &Path, aside: &Path) -> std::io::Result<()> {
     std::fs::copy(path, aside).map(drop)
 }
 
-/// Whether the file at `path` already makes the next start fail closed: it is there and does
-/// not read as a table (unreadable, corrupt or empty).
-fn fails_closed(path: &Path) -> bool {
-    match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice::<FxBreachTable>(&bytes)
-            .ok()
-            .filter(|table| table.version == TABLE_VERSION)
-            .is_none(),
-        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+/// The table file as a failed write finds it.
+enum OnDisk {
+    /// A table, or no file: the next start reads it, so it is emptied.
+    Table,
+    /// It does not read as a table: the next start fails closed already.
+    NotATable,
+    /// It cannot be read now: it is never emptied, and it may still read as a table.
+    Unread(std::io::Error),
+}
+
+impl BreachBook {
+    fn on_disk(&self, path: &Path) -> OnDisk {
+        match self.read_back(path) {
+            Ok(bytes) => {
+                match serde_json::from_slice::<FxBreachTable>(&bytes)
+                    .ok()
+                    .filter(|table| table.version == TABLE_VERSION)
+                {
+                    Some(_) => OnDisk::Table,
+                    None => OnDisk::NotATable,
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => OnDisk::Table,
+            Err(error) => OnDisk::Unread(error),
+        }
+    }
+
+    fn read_back(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        #[cfg(test)]
+        if self.fail_reads.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("the test refuses the read"));
+        }
+        std::fs::read(path)
     }
 }
 

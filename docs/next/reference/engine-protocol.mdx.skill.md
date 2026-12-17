@@ -1518,10 +1518,13 @@ unreadable file kept aside. The operator then clears each worker with
 `iii call engine::fx::clear-breach namespace=<namespace> worker=<worker>`. The `change` of an
 `FX_DENIED` refusal that names a function of such a worker gives this command. The engine empties
 the table file in place. When the file exists, this needs no write access to the folder. When the
-file does not exist, the engine must create it empty, and that needs write access to the folder.
+file does not exist, the engine must create it empty, and that needs write access to the folder. The
+engine then syncs the folder, so the new file survives a crash.
 
 If the host can neither write nor truncate the table, a breach survives only until the engine
-restarts. The engine then logs the error code, and `engine::fx::breaches` returns
+restarts. This is also true when the engine cannot read the table back after a failed write (the
+engine never empties a table it cannot read), and when it creates the empty table but cannot sync
+the folder. The engine then logs the error code, and `engine::fx::breaches` returns
 `not_persisted: true`. It returns `false` again after a later write of the whole table succeeds, or
 after a later failed write empties the table.
 
@@ -1532,7 +1535,8 @@ after a later failed write empties the table.
 
 `engine::fx::breaches` lists the active breaches and the last clear of each worker. Both filters are
 optional. `unreadable_since_ms` is the time the engine found the table unreadable. `not_persisted`
-is `true` when a write of the table failed and the engine could not empty the table either.
+is `true` when a write of the table failed and the engine could not empty the table either, or could
+not read it back.
 
 | Breach field     | Meaning                                                               |
 | ---------------- | --------------------------------------------------------------------- |
