@@ -442,6 +442,9 @@ pub struct SealedStart {
     pub fx: Option<Value>,
     /// The guest's `III_CONFIG_NAME`: the one configuration entry the guest may reach.
     pub config_name: Option<String>,
+    /// The references of the operator's `config_override`: the only ones that expand in a
+    /// read of the entry by the guest (see [`super::config_refs`]).
+    pub config_references: Vec<iii_sandbox_contract::ConfigReference>,
 }
 
 /// 32 random bytes as lowercase hex: the run token of a sealed start.
@@ -580,6 +583,8 @@ impl SealedRun {
             token_hash: TokenHash::of(&start.token),
             fx: start.fx.clone(),
             config_name: start.config_name.clone(),
+            config_references: (!start.config_references.is_empty())
+                .then(|| start.config_references.clone()),
         };
         let revoke = SealRevokeRequest {
             control_token: start.control.clone(),

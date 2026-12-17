@@ -8,152 +8,128 @@
 //! fills a reference in a configuration value from its own environment when the worker
 //! reads the value, so a reference that the package or a stored value brings would give
 //! the sealed worker a host value the operator never passed. A reference passes only when
-//! `config_override` writes the same string at the same path.
+//! `config_override` writes the same string at the same path. The engine holds the run to
+//! the same list ([`operator_references`], sent in the seal's `arm`) on every read.
 
-use std::sync::LazyLock;
-
-use regex::Regex;
-use serde_yaml::Value;
+use iii_sandbox_contract::{
+    ConfigPathStep, ConfigReference, UnlistedReference, config_references,
+    first_unlisted_reference, shown_config_names, shown_config_path,
+};
 
 use super::checks::{CONFIG_REFERENCE, Refusal};
 
-/// The engine configuration store's reference grammar (`ENV_VAR_RE` in
-/// `engine/src/workers/configuration/store.rs`): every match in a string is filled from the
-/// environment, and nothing escapes it.
-static REFERENCE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\$\{([^}:]+)(?::([^}]*))?\}").unwrap());
+/// The value as the engine stores it: what Compose's `configuration::set` sends.
+fn stored(value: &serde_yaml::Value) -> Option<serde_json::Value> {
+    serde_json::to_value(value).ok()
+}
 
-/// One step of a path into a value.
-#[derive(Clone)]
-enum Step<'a> {
-    Key(&'a Value),
-    Index(usize),
+/// The strings of `config_override` that hold a reference, at their paths in the stored
+/// value. A value that does not convert lists none: no reference of it expands.
+pub fn operator_references(overrides: Option<&serde_yaml::Value>) -> Vec<ConfigReference> {
+    overrides
+        .and_then(stored)
+        .map(|overrides| config_references(&overrides))
+        .unwrap_or_default()
 }
 
 /// `Ok` when every `${VAR}` reference in `merged`, the value a sealed start injects, is one
 /// that `overrides` writes at the same path. Else the refusal of the first other one, by
 /// path and variable names only: never a value.
 pub fn operator_only(
-    merged: &Value,
-    shipped: Option<&Value>,
-    overrides: Option<&Value>,
+    merged: &serde_yaml::Value,
+    shipped: Option<&serde_yaml::Value>,
+    overrides: Option<&serde_yaml::Value>,
 ) -> Result<(), Refusal> {
-    let mut path = Vec::new();
-    walk(merged, &mut path, &mut |path, leaf| {
-        let names = references(leaf);
-        if names.is_empty() || at(overrides, path).and_then(Value::as_str) == Some(leaf) {
-            return Ok(());
-        }
-        let from_package = at(shipped, path).and_then(Value::as_str) == Some(leaf);
-        Err(refusal(&shown(path), &names, from_package))
-    })
+    // A value that does not convert is refused by the injection itself.
+    let Some(merged) = stored(merged) else {
+        return Ok(());
+    };
+    let Some(unlisted) = first_unlisted_reference(&merged, &operator_references(overrides)) else {
+        return Ok(());
+    };
+    let from_package = shipped
+        .and_then(stored)
+        .is_some_and(|shipped| at(&shipped, &unlisted.path) == Some(unlisted.value.as_str()));
+    Err(refusal(&unlisted, from_package))
 }
 
-/// The variable names `leaf` references, in order, once each.
-fn references(leaf: &str) -> Vec<&str> {
-    let mut names: Vec<&str> = Vec::new();
-    for found in REFERENCE.captures_iter(leaf) {
-        let name = found.get(1).map_or("", |name| name.as_str());
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    names
-}
-
-fn walk<'a>(
-    value: &'a Value,
-    path: &mut Vec<Step<'a>>,
-    check: &mut impl FnMut(&[Step<'a>], &str) -> Result<(), Refusal>,
-) -> Result<(), Refusal> {
-    match value {
-        Value::String(leaf) => check(path, leaf),
-        Value::Sequence(items) => {
-            for (index, item) in items.iter().enumerate() {
-                path.push(Step::Index(index));
-                walk(item, path, check)?;
-                path.pop();
-            }
-            Ok(())
-        }
-        Value::Mapping(map) => {
-            for (key, item) in map {
-                path.push(Step::Key(key));
-                walk(item, path, check)?;
-                path.pop();
-            }
-            Ok(())
-        }
-        Value::Tagged(tagged) => walk(&tagged.value, path, check),
-        _ => Ok(()),
-    }
-}
-
-/// The node of `root` at `path`, when there is one.
-fn at<'v>(root: Option<&'v Value>, path: &[Step<'_>]) -> Option<&'v Value> {
-    let mut node = root?;
+/// The string of `root` at `path`, when there is one.
+fn at<'v>(root: &'v serde_json::Value, path: &[ConfigPathStep]) -> Option<&'v str> {
+    let mut node = root;
     for step in path {
-        if let Value::Tagged(tagged) = node {
-            node = &tagged.value;
-        }
-        node = match (step, node) {
-            (Step::Key(key), Value::Mapping(map)) => map.get(*key)?,
-            (Step::Index(index), Value::Sequence(items)) => items.get(*index)?,
-            _ => return None,
+        node = match step {
+            ConfigPathStep::Key(key) => node.get(key.as_str())?,
+            ConfigPathStep::Index(index) => node.get(*index)?,
         };
     }
-    if let Value::Tagged(tagged) = node {
-        node = &tagged.value;
-    }
-    Some(node)
+    node.as_str()
 }
 
-/// `path` as a reader writes it: `auth.token`, `servers[0].url`.
-fn shown(path: &[Step<'_>]) -> String {
-    let mut out = String::new();
-    for step in path {
-        match step {
-            Step::Index(index) => out.push_str(&format!("[{index}]")),
-            Step::Key(key) => {
-                if !out.is_empty() {
-                    out.push('.');
-                }
-                match key {
-                    Value::String(key) => out.push_str(key),
-                    other => {
-                        out.push_str(serde_yaml::to_string(other).unwrap_or_default().trim_end())
-                    }
-                }
-            }
-        }
-    }
-    if out.is_empty() {
-        out.push_str("(the whole value)");
-    }
-    out
-}
-
-fn refusal(path: &str, names: &[&str], from_package: bool) -> Refusal {
-    let refs: Vec<String> = names.iter().map(|name| format!("${{{name}}}")).collect();
-    let listed = refs.join(", ");
-    let remedy = match refs.as_slice() {
-        [one] => format!("to pass it, write {path}: {one} in config_override"),
-        _ => format!("to pass them, write {path} in config_override with {listed}"),
+fn refusal(unlisted: &UnlistedReference, from_package: bool) -> Refusal {
+    let names = shown_config_names(&unlisted.names);
+    let path = if unlisted.path.is_empty() {
+        "(the whole value)".to_owned()
+    } else {
+        shown_config_path(&unlisted.path)
     };
     let reason = if from_package {
-        format!("the package default {path} references {listed}; {remedy}")
+        format!(
+            "the package default {path} references {names}; {}",
+            remedy(unlisted)
+        )
     } else {
         format!(
-            "the stored configuration {path} references {listed}, and a sealed start expands only \
-             config_override; {remedy}"
+            "the stored configuration {path} references {names}, and a sealed start expands only \
+             config_override; {}",
+            remedy(unlisted)
         )
     };
     Refusal::new(CONFIG_REFERENCE, reason)
 }
 
+/// How the operator passes the reference. Only a lone reference at a top-level key is the
+/// short form; a nested path is a path, not a key with dots, and an array is replaced whole.
+fn remedy(unlisted: &UnlistedReference) -> String {
+    let it = if unlisted.names.len() == 1 {
+        "it"
+    } else {
+        "them"
+    };
+    let lone = unlisted.names.len() == 1
+        && unlisted.value.trim().starts_with("${")
+        && unlisted.value.trim().ends_with('}')
+        && unlisted.value.matches("${").count() == 1;
+    match unlisted.path.as_slice() {
+        [] => format!("to pass {it}, write the same value as config_override"),
+        [ConfigPathStep::Key(_)] if lone => format!(
+            "to pass it, write {}: {} in config_override",
+            shown_config_path(&unlisted.path),
+            shown_config_names(&unlisted.names)
+        ),
+        path => {
+            let at = shown_config_path(path);
+            match path
+                .iter()
+                .position(|step| matches!(step, ConfigPathStep::Index(_)))
+            {
+                Some(first) => format!(
+                    "to pass {it}, write the same string at {at} in config_override, in the whole \
+                     list {} (an array is replaced whole)",
+                    shown_config_path(&path[..first])
+                ),
+                None => format!(
+                    "to pass {it}, write the same string at {at} in config_override (a nested \
+                     mapping, not a key with dots)"
+                ),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_yaml::Value;
 
     fn yaml(text: &str) -> Value {
         serde_yaml::from_str(text).expect("fixture should parse")
@@ -202,7 +178,8 @@ mod tests {
         assert_eq!(
             reason,
             "the stored configuration auth.key references ${API_KEY}, and a sealed start expands \
-             only config_override; to pass it, write auth.key: ${API_KEY} in config_override"
+             only config_override; to pass it, write the same string at auth.key in \
+             config_override (a nested mapping, not a key with dots)"
         );
         // The operator's override of another path does not cover it.
         assert!(refused("a: ${X}\nb: ${Y}", None, Some("a: ${X}")).is_some());
@@ -223,7 +200,10 @@ mod tests {
             "{reason}"
         );
         assert!(
-            reason.contains("write servers[1].url in config_override with"),
+            reason.ends_with(
+                "to pass them, write the same string at servers[1].url in config_override, in \
+                 the whole list servers (an array is replaced whole)"
+            ),
             "{reason}"
         );
         assert!(!reason.contains("acme"), "a default is a value: {reason}");
@@ -251,6 +231,18 @@ mod tests {
         for plain in ["a: $HOME", "a: ${}", "a: '{HOME}'", "a: ${HOME", "a: 5"] {
             assert_eq!(refused(plain, None, None), None, "{plain}");
         }
+    }
+
+    #[test]
+    fn a_reference_that_is_the_whole_value_is_refused() {
+        assert_eq!(
+            refused("${HOME}", None, None).as_deref(),
+            Some(
+                "the stored configuration (the whole value) references ${HOME}, and a sealed \
+                 start expands only config_override; to pass it, write the same value as \
+                 config_override"
+            )
+        );
     }
 
     #[test]

@@ -217,6 +217,10 @@ pub(crate) fn sealed_start() -> SealedStart {
         package: ContentDigest::try_from(PACKAGE.to_string()).unwrap(),
         fx: Some(json!({"ceiling": "confirmed"})),
         config_name: Some("shop.api".into()),
+        config_references: vec![iii_sandbox_contract::ConfigReference {
+            path: vec![iii_sandbox_contract::ConfigPathStep::Key("token".into())],
+            value: "${GH_TOKEN}".into(),
+        }],
     }
 }
 
@@ -371,6 +375,10 @@ async fn order_is_arm_then_start_sealed_then_ready() {
     assert_eq!(arm["package"], json!(PACKAGE));
     assert_eq!(arm["fx"], json!({"ceiling": "confirmed"}));
     assert_eq!(arm["config_name"], json!("shop.api"));
+    assert_eq!(
+        arm["config_references"],
+        json!([{"path": ["token"], "value": "${GH_TOKEN}"}])
+    );
     assert!(!arm.to_string().contains(&"ab".repeat(32)));
     assert_eq!(start["env"]["III_TOKEN"], json!("ab".repeat(32)));
     assert_eq!(start["engine_url"], json!("ws://127.0.0.1:50001"));
