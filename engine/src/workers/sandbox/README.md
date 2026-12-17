@@ -218,7 +218,8 @@ on a managed engine's private stdin (`III_COMPOSE_ENGINE_LIFELINE_STDIN=2`, firs
 `{"fx":{"control","sealed_listener","breaches"}}`); no other engine seals a worker.
 
 ```
-Compose ── engine::fx::seal::arm {token_hash, fx, generation, package, config_name} ──► Armed (60 s)
+Compose ── engine::fx::seal::arm {token_hash, fx, generation, package, config_name,
+                                 config_references} ───────────────────────────────► Armed (60 s)
 guest   ── sealed listener, Authorization: Bearer <run token> ─────────────────────► bound connection
 Compose ── adapter worker::start-sealed ─► receipt ─► engine::fx::seal::ready ───────► Live (lease 10 s)
 Compose ── worker::seal-events page ─► engine::fx::seal::events {after, page} ───────► lease renewed;
@@ -248,6 +249,15 @@ Compose ── one engine::fx::seal::events {"final": true} after revoke ──�
   `configuration::ensure` whose `initial_value` holds a `${VAR}` reference is refused:
   `configuration::get` would fill it from the engine's environment. An `ensure` of the existing own
   entry replaces its name, description, schema, and metadata (accepted).
+- A bound connection's `configuration::get` (not `raw`) expands only the references of the
+  operator's `config_override`: the arm's `config_references`, each a string at its path
+  (`iii_sandbox_contract::ConfigReference`). When the active value holds any other `${VAR}`
+  (a seed under Compose's injection that surfaces, or a write after the start), the read is
+  refused with `FORBIDDEN`, by path and variable names only (`Engine::sealed_reference_refusal`,
+  from the engine-injected `_caller_worker_id`). Absent: no reference expands. The
+  `configuration::on-updated` event holds no value. Compose refuses the same references at the
+  start (`FX_SEAL_CONFIG_REFERENCE`), and a sealed container whose configuration name another
+  container shares (`FX_SEAL_CONFIG_SHARED`).
 - Every other function is refused with `FORBIDDEN`, and the message names the fx seal. The engine
   logs each refusal at warn (worker, connection, function id and namespace cut to 256 bytes),
   once per connection, namespace, and function each minute, for at most 32 such keys per run
