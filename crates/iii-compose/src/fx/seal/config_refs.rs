@@ -95,8 +95,7 @@ fn refusal(unlisted: &UnlistedReference, from_package: bool) -> Refusal {
     } else {
         format!(
             "the stored configuration {path} references {names}, and a sealed start expands only \
-             config_override; {}; to drop {}, set the entry without {} (configuration::set) or \
-             restart the engine",
+             config_override; {}; to drop {}, set the entry without {} (configuration::set)",
             remedy(unlisted),
             it(unlisted),
             it(unlisted)
@@ -203,7 +202,7 @@ mod tests {
             "the stored configuration auth.key references ${API_KEY}, and a sealed start expands \
              only config_override; to pass it, write the same string at auth.key in \
              config_override (a nested mapping, not a key with dots); to drop it, set the entry \
-             without it (configuration::set) or restart the engine"
+             without it (configuration::set)"
         );
         // The operator's override of another path does not cover it.
         assert!(refused("a: ${X}\nb: ${Y}", None, Some("a: ${X}")).is_some());
@@ -227,7 +226,7 @@ mod tests {
             reason.ends_with(
                 "to pass them, write the same string at servers[1].url in config_override, in \
                  the whole list servers (an array is replaced whole); to drop them, set the \
-                 entry without them (configuration::set) or restart the engine"
+                 entry without them (configuration::set)"
             ),
             "{reason}"
         );
@@ -265,8 +264,7 @@ mod tests {
             Some(
                 "the stored configuration (the whole value) references ${HOME}, and a sealed \
                  start expands only config_override; to pass it, write the same value as \
-                 config_override; to drop it, set the entry without it (configuration::set) or \
-                 restart the engine"
+                 config_override; to drop it, set the entry without it (configuration::set)"
             )
         );
     }

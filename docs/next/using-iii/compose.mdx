@@ -1276,8 +1276,9 @@ escapes it.
   the package default token references ${GH_TOKEN}; to pass it, write token: ${GH_TOKEN} in config_override
   ```
 
-  For a stored reference, the reason also says how to drop it: set the entry without it, or restart
-  the engine.
+  For a stored reference, the reason also says how to drop it: set the entry without it with
+  `configuration::set`. An engine restart drops only a value that is not saved, such as the value
+  that an earlier start injected.
 
 - During the run, the engine refuses the worker's `configuration::get` of the entry with `FORBIDDEN`
   when the value holds another reference, for example one that a `configuration::set` wrote after
