@@ -1340,10 +1340,13 @@ class Proof:
     def cb2_build_cancel(self, row):
         """compose::down of fxslow while compose::build of it runs `sleep 1800` in scripts.install
         (the documented way: compose::cancel or compose::down stops a compose::build)."""
+        # The first build must publish an image. fxslow is not sealed, so without KVM (the jail
+        # lanes) it does not run: only its builds matter here.
         self.up("slow", wait=["fxslow"])
-        self.ready("fxslow")
         image = PROJECT / ".iii" / "build" / "fxslow"
-        published = (image / "image.id").read_text() if (image / "image.id").exists() else None
+        if not (image / "image.id").exists():
+            raise RuntimeError(f"the first build of fxslow published no image: {self.iii.container('fxslow')}")
+        published = (image / "image.id").read_text()
         manifest = PROJECT / "fxslow" / "iii.worker.yaml"
         text = manifest.read_text()
         line = re.search(r'^  install: ".*"$', text, re.M)
