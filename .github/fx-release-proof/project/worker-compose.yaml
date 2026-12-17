@@ -12,6 +12,7 @@
 #   fxcaller         host process, unsealed, tier `enforced`: the policy decision of a routed call
 #   fxproof          SEALED: network allow-list + RO folder + RW folder (the identical request)
 #   fxmixed          SEALED: RO folder + RW folder + exact RO file + exact RW file (the mixed run)
+#   fxrefs           SEALED fxproof with its own configuration entry: C16, configuration references
 #   fxplain          VM worker, NOT sealed: the no-seal regression
 #   fxslow           VM worker: case CB2 stops its second build with compose::down
 #   state            SEALED real registry worker + RW folder data/state (case C15, only with --state-version)
@@ -58,6 +59,28 @@ containers:
       build: iii call sandbox::build worker=fxproof
       run: iii call sandbox::start worker=fxproof
   # <<< fxproof
+  # >>> fxrefs
+  # Case C16: the fxproof worker, sealed, with a configuration entry of its own and an operator
+  # reference in config_override. The driver gives Compose, and so the engine, FXPROOF_OPERATOR_VALUE.
+  fxrefs:
+    worker: path://./fxproof
+    start_after: [sandbox-libkrun]
+    required: false
+    restart: "no"
+    config_name: fxproof-refs
+    config_override:
+      operator: "${FXPROOF_OPERATOR_VALUE}"
+    environment:
+      FXPROOF_ALLOW_URL: "http://198.19.0.1:18081/allow"
+      FXPROOF_RO_DIR: "/srv/fxproof/project/data/ro"
+      FXPROOF_RW_DIR: "/srv/fxproof/project/data/rw"
+      FXPROOF_LABEL: "refs"
+    fx:
+      sealed: true
+    scripts:
+      build: iii call sandbox::build worker=fxrefs
+      run: iii call sandbox::start worker=fxrefs
+  # <<< fxrefs
   # >>> fxplain
   fxplain:
     worker: path://./fxplain

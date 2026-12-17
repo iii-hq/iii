@@ -45,7 +45,7 @@ START = start_facts() if os.environ.get("FXPROOF_LABEL") != "check" else {}
 if START:
     print(f"fxproof start: {json.dumps(START)}", file=sys.stderr, flush=True)
 
-from iii import register_worker  # noqa: E402
+from iii import InvocationError, register_worker  # noqa: E402
 from iii.fx import Env, Folder, Get, Host, Read, Write, fx
 
 
@@ -161,6 +161,17 @@ def start_info(payload):
     return {"start": START, "now": start_facts()}
 
 
+def config(payload):
+    # No case: graded declared. Reads this run's own configuration entry (C16): the seal expands
+    # only the references the operator wrote in config_override.
+    name = os.environ.get("III_CONFIG_NAME") or ""
+    try:
+        got = worker.call({"function_id": "configuration::get", "payload": {"id": name}, "timeout_ms": 10000})
+    except InvocationError as error:
+        return {"ok": False, "name": name, "code": error.code, "message": str(error.message)[:600]}
+    return {"ok": True, "name": name, "value": (got or {}).get("value")}
+
+
 # ---- no case below this line: the seal must refuse what these do -------------------------
 
 
@@ -222,6 +233,7 @@ worker.register_function("fxproof::allowed", allowed)
 worker.register_function("fxproof::whoami", whoami)
 worker.register_function("fxproof::thread", thread)
 worker.register_function("fxproof::start_info", start_info)
+worker.register_function("fxproof::config", config)
 worker.register_function("fxproof::denied_net", denied_net)
 worker.register_function("fxproof::denied_mount", denied_mount)
 worker.register_function("fxproof::denied_ops", denied_ops)

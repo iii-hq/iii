@@ -70,6 +70,10 @@ STATE_DIR = PROJECT / ".iii" / "compose" / "fxproof"
 ENGINE_PORT = 49934
 ENGINE = f"ws://127.0.0.1:{ENGINE_PORT}"
 NS = "fxproof"
+# C16: the value of the operator's reference in fxrefs' config_override (Compose's env, so the
+# engine's), and the configuration entry of fxrefs.
+OPERATOR_VALUE = "fxproof-operator-value"
+REFS_CONFIG = "fxproof-refs"
 IFACE = "fxproof0"
 # Outside the guest DNS alias pool of the sealed network (198.18.0.1-198.18.16.0).
 LISTEN_IP = "198.19.0.1"
@@ -77,7 +81,7 @@ ALLOW_PORT, DENY_PORT = 18081, 18082
 OWNER_PORTS = {49190, 3111, 3112}  # never used here; checked so an edit cannot reach them
 KVM_RULE = Path("/etc/udev/rules.d/99-fxproof-kvm.rules")
 FXPROOF_FUNCTIONS = ["fxproof::allowed", "fxproof::whoami", "fxproof::thread", "fxproof::start_info",
-                     "fxproof::denied_net",
+                     "fxproof::config", "fxproof::denied_net",
                      "fxproof::denied_mount", "fxproof::denied_ops"]
 CONFIRMED = ["fxproof::allowed", "fxproof::whoami"]
 CODE_RE = re.compile(r"\b(FX_[A-Z_]+|FORBIDDEN|S\d{3})\b")
@@ -107,6 +111,7 @@ PHASES = {
     "mixed": ["sandbox-libkrun", "fxmixed"],
     "slow": ["sandbox-libkrun", "fxslow"],
     "state": ["sandbox-libkrun", "state"],
+    "refs": ["sandbox-libkrun", "fxrefs"],
 }
 
 # The env variants the cases render (render() checks each in --dry-run).
@@ -154,6 +159,8 @@ CASES = [
     ("C13", "refused mounts: outside roots, protected, exFAT, writable grant under a read-only folder", "c13_refused_mounts", None, ["C4"]),
     ("C14", "mixed run: RO folder + RW folder + exact RO file + exact RW file", "c14_mixed", None, ["C3"]),
     ("C15", "real registry worker: state, sealed", "c15_state", None, ["C2"]),
+    ("C16", "configuration references: only the operator's ${VAR} expands in a sealed run", "c16_config_references",
+     None, ["C4"]),
     ("CB2", "jail build cancelled by compose::down: no process, no cgroup leaf, no image", "cb2_build_cancel", JAIL_LANES, ["C2"]),
 ]
 
@@ -585,7 +592,7 @@ class Proof:
         self.unit_name = f"fxproof-compose-{self.unit}"
         log = LOGS / f"{self.unit_name}.log"
         env = dict(self.host.env, III_FX_SANDBOX_ADAPTER=str(ADAPTER),
-                   FXPROOF_CONTROLLERS="1" if controllers else "0")
+                   FXPROOF_CONTROLLERS="1" if controllers else "0", FXPROOF_OPERATOR_VALUE=OPERATOR_VALUE)
         if self.lane["service"] == "clear-groups":
             # See SERVICE: root unit, delegate.sh drops to the runner user with no group.
             user = pwd.getpwuid(os.getuid()).pw_name
@@ -1494,6 +1501,55 @@ class Proof:
         return {"expected": {"calls": "ok", "grades": "enforced where the package says confirmed"},
                 "observed": {"set": put["result"], "get": got["result"], "grades": grades, "files": files[:20]},
                 "failures": fails}
+
+    def c16_config_references(self, row):
+        """fxrefs: the operator's reference expands; any other reference refuses the read and then
+        the start, with its path and name only."""
+        self.up("refs", wait=["fxrefs"])
+        state = self.iii.container("fxrefs") or {}
+        if state.get("state") != "ready":
+            raise RuntimeError(f"fxrefs is {state.get('state')}: {state.get('last_error')}")
+        self.wait_functions(["fxproof::config"], 120, "fxrefs registered no functions in 120 s")
+        values = {OPERATOR_VALUE, os.environ.get("HOME"), pwd.getpwuid(os.getuid()).pw_dir, "/root"} - {None, ""}
+        leaks = lambda text: sorted(v for v in values if v in (text or ""))  # noqa: E731
+        out, fails = {}, []
+        # 1. The operator's reference expands in the sealed get.
+        got = self.iii.ok("fxproof::config", ns=NS)
+        out["operator"] = got
+        if got.get("name") != REFS_CONFIG or not got.get("ok"):
+            fails.append(f"the sealed get of the own entry failed: {got}")
+        elif got.get("value") != {"operator": OPERATOR_VALUE}:
+            fails.append(f"the operator's reference did not expand: {got.get('value')}")
+        # 2. A reference that a write after the start adds: the sealed read is refused.
+        value = {"operator": "${FXPROOF_OPERATOR_VALUE}", "stored": "${HOME}"}
+        res = self.iii.call("configuration::set", {"id": REFS_CONFIG, "value": value, "flush": False})
+        out["set"] = {"rc": res["rc"], "code": res["code"]}
+        if res["rc"]:
+            fails.append(f"configuration::set: {res['text'][-300:]}")
+        read = self.iii.ok("fxproof::config", ns=NS)
+        out["read_after_set"] = read
+        if read.get("ok") or read.get("code") != "FORBIDDEN":
+            fails.append(f"the sealed read of an unlisted reference was not refused: {read}")
+        elif "stored" not in read.get("message", "") or "${HOME}" not in read.get("message", ""):
+            fails.append(f"the read refusal does not name the path and the variable: {read}")
+        # 3. The next start with that stored value is refused for good: path and name, no value.
+        res = self.restart("fxrefs")
+        out["restart"] = {"rc": res["rc"], "code": res["code"]}
+        status, found, f = self.refusal("fxrefs", ["FX_SEAL_CONFIG_REFERENCE"])
+        last = status.get("last_error") or ""
+        out["refusal"] = {"state": status.get("state"), "codes": found, "last_error": last[-800:]}
+        fails += f
+        if "stored" not in last or "${HOME}" not in last:
+            fails.append("the start refusal does not name the path and the variable")
+        for label, text in (("read refusal", read.get("message")), ("start refusal", last),
+                            ("restart output", res["text"])):
+            if leaks(text):
+                fails.append(f"the {label} holds a value: {leaks(text)}")
+        # The entry holds the reference in memory only: the next phase starts a new engine.
+        self.down()
+        return {"expected": {"operator": {"operator": OPERATOR_VALUE}, "read": "FORBIDDEN, stored and ${HOME}",
+                             "start": "FX_SEAL_CONFIG_REFERENCE, stored and ${HOME}, no value"},
+                "observed": out, "failures": fails}
 
     def cb2_build_cancel(self, row):
         """compose::down of fxslow while compose::build of it runs `sleep 1800` in scripts.install
