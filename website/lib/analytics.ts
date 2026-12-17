@@ -29,6 +29,7 @@ declare global {
       ) => void
     }
     iiiTrack?: (event: string, params?: AnalyticsParams, posthogOnlyParams?: AnalyticsParams) => void
+    iiiClearPendingPostHog?: () => void
     iiiLoadGTM?: () => void
     iiiLoadCommonRoomSignals?: () => void
     iiiLoadPostHog?: () => void
@@ -48,24 +49,43 @@ export function readConsent(): Consent | null {
 // Page-local only: never persist actions while consent is undecided.
 const pending: Array<[string, AnalyticsParams | undefined]> = []
 
+function discardPending() {
+  pending.length = 0
+  window.iiiClearPendingPostHog?.()
+}
+
 export function writeConsent(value: Consent) {
+  // A different tab may have declined before its storage event reaches this page.
+  if (readConsent() === 'rejected') discardPending()
   try {
     localStorage.setItem(CONSENT_KEY, value)
   } catch {
-    pending.length = 0
+    discardPending()
     return
   }
-  if (value === 'accepted') {
-    window.iiiLoadGTM?.()
-    window.iiiLoadCommonRoomSignals?.()
-    window.iiiLoadPostHog?.()
-    flushPending()
-  } else {
-    pending.length = 0
-  }
+  if (value === 'accepted') activateAnalytics()
+  else discardPending()
 }
 
-function flushPending() {
+export function watchConsent(onChange: (value: Consent | null) => void) {
+  function sync(event?: StorageEvent) {
+    if (event && event.key !== CONSENT_KEY && event.key !== null) return
+    // Honor a decline even if another tab has already changed the preference again.
+    if (event && event.newValue !== 'accepted') discardPending()
+    const value = readConsent()
+    if (value === 'accepted') activateAnalytics()
+    else if (value === 'rejected') discardPending()
+    onChange(value)
+  }
+  window.addEventListener('storage', sync)
+  sync()
+  return () => window.removeEventListener('storage', sync)
+}
+
+function activateAnalytics() {
+  window.iiiLoadGTM?.()
+  window.iiiLoadCommonRoomSignals?.()
+  window.iiiLoadPostHog?.()
   for (const args of pending.splice(0)) window.iiiTrack?.(...args)
 }
 
@@ -82,10 +102,10 @@ export function track(event: string, params?: AnalyticsParams, posthogOnlyParams
     return
   }
   if (consent === 'rejected') {
-    pending.length = 0
+    discardPending()
     return
   }
-  if (pending.length) flushPending()
+  if (pending.length) activateAnalytics()
   window.iiiTrack?.(event, params, posthogOnlyParams)
 }
 

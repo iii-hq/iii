@@ -4,7 +4,7 @@ import { AnimatePresence, motion } from 'motion/react'
 import { useEffect, useState } from 'react'
 
 import { Button } from '@/components/ui/button'
-import { type Consent, readConsent, writeConsent } from '@/lib/analytics'
+import { type Consent, watchConsent, writeConsent } from '@/lib/analytics'
 import { duration, easeOut } from '@/lib/motion'
 import { links } from '@/lib/site'
 
@@ -16,9 +16,7 @@ export function CookieBanner() {
   const [open, setOpen] = useState(false)
 
   // Consent lives in localStorage, so the banner can only decide after mount.
-  useEffect(() => {
-    if (readConsent() === null) setOpen(true)
-  }, [])
+  useEffect(() => watchConsent((value) => setOpen(value === null)), [])
 
   function choose(value: Consent) {
     writeConsent(value)

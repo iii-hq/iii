@@ -138,6 +138,8 @@
         blockSelector: '#overview svg, #ownership svg, #demo svg, #coder svg, #proof svg, #use-cases svg',
       },
     });
+    // The PostHog stub now queues captures until the SDK is ready.
+    if (window.iiiFlushPostHog) window.iiiFlushPostHog();
   };
 
   window.iiiLoadPostHog();
