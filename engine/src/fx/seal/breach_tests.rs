@@ -1006,3 +1006,60 @@ async fn an_observer_activation_clears_as_its_observing_worker() {
     let listed = engine.fx_seal.breaches.list(&FxBreachesRequest::default());
     assert_eq!(listed.clears[0].by, Some(observing.to_string()));
 }
+
+fn package(byte: char) -> iii_sandbox_contract::ContentDigest {
+    iii_sandbox_contract::ContentDigest::try_from(format!("sha256:{}", byte.to_string().repeat(64)))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_late_final_page_of_a_replaced_seal_records_its_own_packages() {
+    let engine = engine();
+    let (mut first, _connection) = live(&engine, "orders").await;
+    testing::page(&engine, &mut first, &[("198.51.100.1", 80)], 0, false).unwrap();
+    assert_eq!(first.cursor, 1);
+    testing::revoke(&engine, &first, SealRevokeReason::Stop);
+    let _next = testing::arm_with_package(&engine, "orders", "orders", '7');
+
+    let answer = testing::page(&engine, &mut first, &[("203.0.113.9", 443)], 0, true)
+        .expect("the final page of the replaced seal");
+    assert_eq!(answer.cursor, Some(2), "from its own cursor");
+    let listed = engine.fx_seal.breaches.list(&FxBreachesRequest::default());
+    assert_eq!(listed.breaches.len(), 1);
+    assert_eq!(
+        listed.breaches[0].packages,
+        vec![package('1'), package('2')]
+    );
+    assert_eq!(listed.breaches[0].count, 2);
+
+    let again = testing::page(&engine, &mut first, &[("203.0.113.10", 443)], 0, true).unwrap_err();
+    assert_eq!(
+        again.code,
+        iii_sandbox_contract::FX_SEAL_UNBOUND,
+        "taken once"
+    );
+    assert_eq!(
+        engine.fx_seal.state("orders", "orders"),
+        Some(SealState::Armed),
+        "the successor is untouched"
+    );
+}
+
+#[tokio::test]
+async fn a_late_page_of_a_replaced_seal_leaves_the_successor_live() {
+    let engine = engine();
+    let (mut first, _connection) = live(&engine, "orders").await;
+    testing::revoke(&engine, &first, SealRevokeReason::Stop);
+    let (mut next, _next_connection) = live(&engine, "orders").await;
+
+    for refused in [&[][..], &[("203.0.113.9", 443)][..]] {
+        let error = testing::page(&engine, &mut first, refused, 0, false).unwrap_err();
+        assert_eq!(error.code, iii_sandbox_contract::FX_SEAL_UNBOUND);
+    }
+    assert_eq!(
+        engine.fx_seal.state("orders", "orders"),
+        Some(SealState::Live)
+    );
+    assert!(!engine.fx_seal.is_breached("orders", "orders"));
+    assert_eq!(testing::renew(&engine, &mut next).state, SealState::Live);
+}

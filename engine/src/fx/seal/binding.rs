@@ -15,6 +15,8 @@
 //!                 Revoked ◄── revoke(stop|failed|reconf) ──┘  └──► Suspended ┘
 //!                                                          │
 //!              gap, page for another run, events or dropped, revoke(lost) ──► Invalid
+//!
+//!  page of a replaced seal ──► FX_SEAL_UNBOUND (its final page only: against its own record)
 //! ```
 
 use std::collections::HashSet;
@@ -73,6 +75,32 @@ pub(crate) struct Binding {
     pub connections: HashSet<Uuid>,
     /// Whether the final page after the end of the run was taken.
     pub final_taken: bool,
+    /// The ended run this binding replaced, until its final page is taken.
+    pub replaced: Option<Replaced>,
+}
+
+/// An ended run that a new seal replaced: what its late final page needs.
+pub(crate) struct Replaced {
+    run: SealRun,
+    state: SealState,
+    package_pre: ContentDigest,
+    package_post: Option<ContentDigest>,
+    cursor: u64,
+    final_taken: bool,
+}
+
+impl Replaced {
+    pub fn seal_id(&self) -> &SealId {
+        &self.run.seal_id
+    }
+
+    pub fn packages(&self) -> (Vec<ContentDigest>, u64) {
+        (packages(&self.package_pre, &self.package_post), self.cursor)
+    }
+}
+
+fn packages(pre: &ContentDigest, post: &Option<ContentDigest>) -> Vec<ContentDigest> {
+    std::iter::once(pre.clone()).chain(post.clone()).collect()
 }
 
 /// The answer of a transition, and the connections the caller must close.
@@ -102,6 +130,61 @@ fn error(code: &str, message: &str) -> ErrorBody {
     ErrorBody::new(code, message)
 }
 
+fn final_error(code: &'static str) -> ErrorBody {
+    error(
+        code,
+        if code == FX_SEAL_GAP {
+            "the final page does not start at the cursor"
+        } else {
+            "the final page does not account for its interval"
+        },
+    )
+}
+
+/// The part of a page past `cursor`. Compose reads from its own cursor: when it lost the
+/// answer to a page the engine took, it sends that interval again, and only the rest is new.
+/// `Err` is the code of a page that does not start at or before the cursor, or does not hold.
+fn unseen_at(
+    cursor: u64,
+    run: &SealRun,
+    request: &SealEventsRequest,
+) -> Result<WorkerSealEventsResponse, &'static str> {
+    let page = &request.page;
+    if request.after > cursor {
+        return Err(FX_SEAL_GAP);
+    }
+    if page.validate_cursor(run, request.after).is_err() || page.next < cursor {
+        return Err(FX_SEAL_INVALID);
+    }
+    let events: Vec<SealEvent> = page
+        .events
+        .iter()
+        .filter(|event| event.sequence.get() > cursor)
+        .cloned()
+        .collect();
+    let seen_returned = (page.events.len() - events.len()) as u64;
+    let seen_dropped = (cursor - request.after)
+        .checked_sub(seen_returned)
+        .ok_or(FX_SEAL_INVALID)?;
+    Ok(WorkerSealEventsResponse {
+        run: page.run.clone(),
+        events,
+        next: page.next,
+        dropped: page
+            .dropped
+            .checked_sub(seen_dropped)
+            .ok_or(FX_SEAL_INVALID)?,
+    })
+}
+
+fn breach_of(packages: Vec<ContentDigest>, page: WorkerSealEventsResponse) -> Option<PageBreach> {
+    (!page.events.is_empty() || page.dropped > 0).then(|| PageBreach {
+        packages,
+        events: page.events,
+        dropped: page.dropped,
+    })
+}
+
 impl Binding {
     pub fn armed(arming: Arming, control: Option<Uuid>, deadline: Instant, now: Instant) -> Self {
         Self {
@@ -119,7 +202,21 @@ impl Binding {
             control,
             connections: HashSet::new(),
             final_taken: false,
+            replaced: None,
         }
+    }
+
+    /// What a late final page of this ended run needs once a new seal replaces it. `None`
+    /// for a run that never started.
+    pub fn retire(&self) -> Option<Replaced> {
+        Some(Replaced {
+            run: self.run.clone()?,
+            state: self.state,
+            package_pre: self.package_pre.clone(),
+            package_post: self.package_post.clone(),
+            cursor: self.cursor,
+            final_taken: self.final_taken,
+        })
     }
 
     /// The state that [`Self::refresh`] would give at `now`, without changing it. Readers
@@ -235,6 +332,9 @@ impl Binding {
         control: Option<Uuid>,
         now: Instant,
     ) -> Result<Outcome, ErrorBody> {
+        if request.page.run.seal_id != self.bond.seal_id {
+            return self.replaced_page(request);
+        }
         if request.last {
             return self.final_page(request);
         }
@@ -283,49 +383,40 @@ impl Binding {
         })
     }
 
-    /// The part of a page past the cursor. Compose reads from its own cursor: when it lost the
-    /// answer to a page the engine took, it sends that interval again, and only the rest is new.
-    /// `Err` is the code of a page that does not start at or before the cursor, or does not hold.
+    /// The part of a page past the cursor: [`unseen_at`].
     pub fn unseen(
         &self,
         run: &SealRun,
         request: &SealEventsRequest,
     ) -> Result<WorkerSealEventsResponse, &'static str> {
-        let page = &request.page;
-        if request.after > self.cursor {
-            return Err(FX_SEAL_GAP);
-        }
-        if page.validate_cursor(run, request.after).is_err() || page.next < self.cursor {
-            return Err(FX_SEAL_INVALID);
-        }
-        let events: Vec<SealEvent> = page
-            .events
-            .iter()
-            .filter(|event| event.sequence.get() > self.cursor)
-            .cloned()
-            .collect();
-        let seen_returned = (page.events.len() - events.len()) as u64;
-        let seen_dropped = (self.cursor - request.after)
-            .checked_sub(seen_returned)
-            .ok_or(FX_SEAL_INVALID)?;
-        Ok(WorkerSealEventsResponse {
-            run: page.run.clone(),
-            events,
-            next: page.next,
-            dropped: page
-                .dropped
-                .checked_sub(seen_dropped)
-                .ok_or(FX_SEAL_INVALID)?,
-        })
+        unseen_at(self.cursor, run, request)
     }
 
     fn breach_of(&self, page: WorkerSealEventsResponse) -> Option<PageBreach> {
-        (!page.events.is_empty() || page.dropped > 0).then(|| PageBreach {
-            packages: std::iter::once(self.package_pre.clone())
-                .chain(self.package_post.clone())
-                .collect(),
-            events: page.events,
-            dropped: page.dropped,
+        breach_of(packages(&self.package_pre, &self.package_post), page)
+    }
+
+    /// A page of a seal this binding replaced. Only the final page of the replaced run is
+    /// taken, once, against its own packages and cursor; nothing of this binding changes.
+    fn replaced_page(&mut self, request: &SealEventsRequest) -> Result<Outcome, ErrorBody> {
+        let Some(replaced) = self.replaced.as_mut().filter(|replaced| {
+            request.last && !replaced.final_taken && replaced.run == request.page.run
+        }) else {
+            return Err(error(
+                FX_SEAL_UNBOUND,
+                "the page is of a replaced seal: only its final page is taken, once",
+            ));
+        };
+        let page = unseen_at(replaced.cursor, &replaced.run, request).map_err(final_error)?;
+        replaced.final_taken = true;
+        replaced.cursor = page.next;
+        Ok(Outcome {
+            cursor: Some(replaced.cursor),
+            breach: breach_of(
+                packages(&replaced.package_pre, &replaced.package_post),
+                page,
+            ),
+            ..Outcome::state(replaced.state)
         })
     }
 
@@ -347,16 +438,7 @@ impl Binding {
                 ));
             }
         };
-        let page = self.unseen(run, request).map_err(|code| {
-            error(
-                code,
-                if code == FX_SEAL_GAP {
-                    "the final page does not start at the cursor"
-                } else {
-                    "the final page does not account for its interval"
-                },
-            )
-        })?;
+        let page = self.unseen(run, request).map_err(final_error)?;
         self.final_taken = true;
         self.cursor = page.next;
         Ok(Outcome {

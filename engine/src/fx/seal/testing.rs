@@ -48,6 +48,8 @@ pub(crate) struct TestSeal {
     pub config_name: Option<String>,
     /// The `after` of the next page.
     pub cursor: u64,
+    /// The digest character of the package before the start.
+    pub package: char,
 }
 
 pub(crate) fn secret() -> ControlSecret {
@@ -113,7 +115,22 @@ fn new_seal(namespace: &str, worker: &str, fx: Option<Value>) -> TestSeal {
         fx,
         config_name: Some(format!("{namespace}-{worker}")),
         cursor: 0,
+        package: '1',
     }
+}
+
+/// [`arm`] with its own package before the start, `sha256:<package x 64>`.
+pub(crate) fn arm_with_package(
+    engine: &Engine,
+    namespace: &str,
+    worker: &str,
+    package: char,
+) -> TestSeal {
+    let mut seal = new_seal(namespace, worker, None);
+    seal.package = package;
+    let answer = rearm(engine, &seal).expect("arm");
+    assert_eq!(answer.state, iii_sandbox_contract::SealState::Armed);
+    seal
 }
 
 /// `arm` again with the same start, from the control connection `seal.control`: the
@@ -125,7 +142,7 @@ pub(crate) fn rearm(engine: &Engine, seal: &TestSeal) -> Result<SealControlRespo
         "worker": seal.worker,
         "seal_id": seal.seal_id,
         "generation": digest('3'),
-        "package": digest('1'),
+        "package": digest(seal.package),
         "token_hash": TokenHash::of(&seal.token),
         "_caller_worker_id": seal.control.to_string(),
     });

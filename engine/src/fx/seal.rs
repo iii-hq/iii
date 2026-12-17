@@ -349,18 +349,29 @@ impl SealRegistry {
         self.breaches.is_breached(namespace, worker)
     }
 
-    /// The packages of the run of (`namespace`, `worker`), before the start and after it, and
-    /// its cursor.
-    fn packages_of(&self, namespace: &str, worker: &str) -> Option<(Vec<ContentDigest>, u64)> {
-        self.lock()
+    /// The packages of the run of seal `seal_id` of (`namespace`, `worker`), before the start
+    /// and after it, and its cursor: the current run's, or the replaced one's.
+    fn packages_of(
+        &self,
+        namespace: &str,
+        worker: &str,
+        seal_id: &SealId,
+    ) -> Option<(Vec<ContentDigest>, u64)> {
+        let bindings = self.lock();
+        let binding = bindings
             .by_worker
-            .get(&(namespace.to_owned(), worker.to_owned()))
-            .map(|binding| {
-                let packages = std::iter::once(binding.package_pre.clone())
-                    .chain(binding.package_post.clone())
-                    .collect();
-                (packages, binding.cursor)
-            })
+            .get(&(namespace.to_owned(), worker.to_owned()))?;
+        if binding.bond.seal_id == *seal_id {
+            let packages = std::iter::once(binding.package_pre.clone())
+                .chain(binding.package_post.clone())
+                .collect();
+            return Some((packages, binding.cursor));
+        }
+        binding
+            .replaced
+            .as_ref()
+            .filter(|replaced| replaced.seal_id() == seal_id)
+            .map(binding::Replaced::packages)
     }
 
     fn bond_of(&self, namespace: &str, worker: &str) -> Option<Arc<SealBond>> {
@@ -410,6 +421,7 @@ impl SealRegistry {
         }
         let mut close = Vec::new();
         let mut sync = None;
+        let mut replaced = None;
         if let Some(binding) = bindings.by_worker.get_mut(&key) {
             let before = binding.state;
             close = binding.refresh(now);
@@ -433,6 +445,8 @@ impl SealRegistry {
                 };
                 return (outcome, sync);
             }
+            // The ended run keeps what its late final page needs.
+            replaced = binding.retire();
             let old = binding.token_hash.clone();
             bindings.by_token.remove(&old);
         }
@@ -440,9 +454,9 @@ impl SealRegistry {
         bindings
             .by_token
             .insert(arming.token_hash.clone(), key.clone());
-        bindings
-            .by_worker
-            .insert(key, Binding::armed(arming, control, deadline, now));
+        let mut armed = Binding::armed(arming, control, deadline, now);
+        armed.replaced = replaced;
+        bindings.by_worker.insert(key, armed);
         (
             Ok((
                 Outcome {
@@ -828,9 +842,11 @@ impl Engine {
                 // to the cursor are recorded already.
                 let page = &request.page;
                 if matches!(error.code.as_str(), FX_SEAL_GAP | FX_SEAL_INVALID)
-                    && let Some((packages, cursor)) = self
-                        .fx_seal
-                        .packages_of(&request.namespace, &request.worker)
+                    && let Some((packages, cursor)) = self.fx_seal.packages_of(
+                        &request.namespace,
+                        &request.worker,
+                        &page.run.seal_id,
+                    )
                 {
                     let events: Vec<_> = page
                         .events
