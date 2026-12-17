@@ -1479,7 +1479,13 @@ class Proof:
         put = self.iii.call("state::set", {"scope": "fxproof", "key": "k", "value": 1}, ns=NS)
         got = self.iii.call("state::get", {"scope": "fxproof", "key": "k"}, ns=NS)
         grades = self.iii.grades(["state::set", "state::get"])
-        files = sorted(str(p.relative_to(DATA / "state")) for p in (DATA / "state").rglob("*"))
+        # The file store flushes on its save_interval_ms cadence (default 5000 ms), not on a write.
+        deadline = time.monotonic() + 30
+        while True:
+            files = sorted(str(p.relative_to(DATA / "state")) for p in (DATA / "state").rglob("*"))
+            if files or time.monotonic() > deadline:
+                break
+            time.sleep(1)
         fails = []
         if put["rc"] or got["rc"]:
             fails.append(f"state calls failed: {put['code']} {got['code']}")
