@@ -808,7 +808,8 @@ iii call compose::status --namespace dev file=./worker-compose.yaml
 Each worker has its `state`, `version` (the locked version, or `local` for a `path://` worker),
 `requested` selector, `pid`, `owned`, `log_path`, and `last_error` when there is one. `owned` is
 `false` for a worker the daemon knows about but did not start. A [sealed worker](#a-sealed-worker)
-with a live run also has `boundary`: `vm` or `jail`, as the adapter's receipt states. See
+with a run also has `boundary`: `vm` or `jail`, as the adapter's receipt states, until Compose
+revokes the seal of the run. See
 [What compose::status reports](../understanding-iii/compose#what-composestatus-reports).
 
 ```json
@@ -1242,21 +1243,22 @@ These refusals, and the requirements above, are not retried: `restart` does not 
   `FX_SEAL_ADAPTER_UNAVAILABLE`. No worker code ran.
 - The adapter refuses the sealed start: `FX_SEAL_START_REFUSED`, with the adapter's S-code. No
   worker code ran.
-- The adapter does not answer the sealed start in time: `FX_SEAL_START_REFUSED`. The adapter's
-  lease stops a boot that started.
-- A failure after the start: `FX_SEAL_RECEIPT`, `FX_SEAL_PACKAGE_CHANGED`, an engine code such as
-  `FX_SEAL_BUSY`, or no registration before `startup_timeout`. Compose takes the worker's access
-  away, then stops the run. An answer to the sealed start that does not read is `FX_SEAL_RECEIPT`
-  too: Compose stops the run it names, or the adapter's lease stops the boot when it names no run
-  of this seal.
+- The adapter does not answer the sealed start in time: `FX_SEAL_START_REFUSED`. The adapter's lease
+  stops a boot that started.
+- A failure after the start: `FX_SEAL_PACKAGE_CHANGED`, an engine code such as `FX_SEAL_BUSY`, or no
+  registration before `startup_timeout`. Compose takes the worker's access away, then stops the run.
+  An answer to the sealed start that does not read, or that names no run of this seal, is
+  `FX_SEAL_RECEIPT`: Compose takes the access away, and stops the run that the answer names only
+  when that run is of this seal. Else it stops nothing, as that run can be another worker's, and the
+  adapter's lease stops a boot that started.
 
 A diagnostic never shows a value of a variable or of the configuration.
 
 When the run is ready, Compose prints one line, such as
 `orders: sealed run ready: boundary jail, seal sha256:<hex>`. The boundary is `vm` or `jail`, as the
 adapter's receipt states. The digest is the sha256 of the seal: the same seal gives the same digest.
-The line shows no value of the seal: no address and no path. While the run is live,
-`compose::status` shows the same `boundary`.
+The line shows no value of the seal: no address and no path. `compose::status` shows the same
+`boundary` until Compose revokes the seal of the run.
 
 While the worker runs, Compose sends the seal's evidence to the engine every 2 seconds. A call that
 does not answer in time is sent again at the next poll. The run ends, and `restart` applies, when:
@@ -1273,12 +1275,13 @@ not apply: look at the run's log, then start the worker with `compose::restart` 
 A stop first takes the worker's access away, then stops it, then sends the last evidence. When the
 last evidence does not reach the engine (no answer in time, or a refusal), the worker is `failed`
 with `FX_SEAL_EVIDENCE_UNDELIVERED` and the cause. This is also true for a worker that exits on its
-own. That evidence can hold a breach, so `restart` does not apply: look at the run's log, then start
-the worker with `compose::restart` or `compose::up`. When the engine takes the last evidence but
-cannot write its breach to disk, the code is `FX_BREACH_NOT_PERSISTED`, as above. Before it takes
-the access away, Compose sends the evidence up to that point; a refusal of that page ends the run
-with its code, as for any page. When the stop in `compose::down`, `compose::remove`, the rollback of
-a failed `up`, or a change, removal or loss of the sandbox adapter ends the run with
+own, and for a start that fails or is interrupted after its run started: the reason then keeps the
+first cause. That evidence can hold a breach, so `restart` does not apply: look at the run's log,
+then start the worker with `compose::restart` or `compose::up`. When the engine takes the last
+evidence but cannot write its breach to disk, the code is `FX_BREACH_NOT_PERSISTED`, as above.
+Before it takes the access away, Compose sends the evidence up to that point; a refusal of that page
+ends the run with its code, as for any page. When the stop in `compose::down`, `compose::remove`,
+the rollback of a failed `up`, or a change, removal or loss of the sandbox adapter ends the run with
 `FX_SEAL_EVIDENCE_UNDELIVERED` or `FX_BREACH_NOT_PERSISTED`, that operation reports the code. The
 `up` after that adapter change still starts the worker. A `compose::restart` of the worker or of the
 adapter, and a change to the worker, also start it, and only the daemon log names the code. A stop
@@ -1289,20 +1292,28 @@ of a failed `up` reports the worker `failed` with it. A `compose::restart` of th
 restart or a remove of the sandbox adapter, do not start the worker again, nor the workers that
 start after it. A change to the worker (its entry, a variable, `config_override`, the package, or
 `interface.json`) restarts it with a new seal. When the stop before that restart is not confirmed,
-the new run does not start.
+the new run does not start. An edit restarts a worker before the workers that start after it, and it
+does not start those again while a stop of the worker is unconfirmed, from this edit or from before.
 
 An unconfirmed stop fails the operation, whatever `required` says. The stop stays unconfirmed until
-the adapter says that the run ended: a later `compose::down`, restart, or `up` asks the adapter
-first, and fails with `FX_SEAL_STOP_UNCONFIRMED` until then. A sealed start first stops a run that
-is left from before, and goes on only when the adapter confirms that stop. When the adapter cannot
-say that no earlier run is left (its status has no answer, or that run has not ended), the start
-fails with `FX_SEAL_START_REFUSED` and a reason that starts with `waiting:`, and `restart` retries
-it. Compose finds that run by the VM id that it derives from the worker's state, which only
-`sandbox-libkrun` gives: with another adapter, a sealed start always fails this way, and no stop or
-destroy of the worker changes that. A start that gets no answer from the adapter, or an answer that
-names no run of its seal, keeps its code but runs no `post_run`, as the boot may still run. A
-restart of the adapter, or an edit, stops a worker that starts after such a worker, and does not
-start it again.
+the adapter says that the run ended: a later `compose::down`, `compose::remove`, restart, or `up`
+asks the adapter first, and fails with `FX_SEAL_STOP_UNCONFIRMED` until then. `compose::remove`
+keeps the record of the worker until then, also when the worker leaves the file: when it is added
+again, its start asks the adapter first. When the adapter says that the run ended, the last evidence
+of the run was never sent: `compose::down` and `compose::remove` fail with
+`FX_SEAL_EVIDENCE_UNDELIVERED`, and a restart or an `up` starts the worker, and only the daemon log
+names the code. No `post_run` runs for that run. A sealed run is never adopted: when the daemon
+stops without stopping it, as in a crash, the next start of the daemon records the worker `failed`
+with `FX_SEAL_STOP_UNCONFIRMED`, and keeps the boot of the run for the adapter to answer for. A
+sealed start first stops a run that is left from before, and goes on only when the adapter confirms
+that stop. When the adapter cannot say that no earlier run is left (its status has no answer, or
+that run has not ended), the start fails with `FX_SEAL_START_REFUSED` and a reason that starts with
+`waiting:`, and `restart` retries it. Compose finds that run by the VM id that it derives from the
+worker's state, which only `sandbox-libkrun` gives: with another adapter, a sealed start always
+fails this way, and no stop or destroy of the worker changes that. A start that gets no answer from
+the adapter, or an answer that names no run of its seal, keeps its code but runs no `post_run`, as
+the boot may still run. A restart of the adapter, or an edit, stops a worker that starts after such
+a worker, and does not start it again.
 
 ### Worker fields
 
@@ -1389,14 +1400,14 @@ honours.
 
 ### Scripts
 
-| Field             | Type   | Default | Description                                                                                           |
-| ----------------- | ------ | ------- | ----------------------------------------------------------------------------------------------------- |
-| `pre_run`         | string | absent  | Runs to completion before the worker is spawned, after any build.                                     |
-| `pre_run_timeout` | string | `60s`   | Budget for `pre_run`. Rejected without a `pre_run`.                                                   |
-| `build`           | string | absent  | Build command. `""` declares that there is no build step. See below.                                  |
-| `build_timeout`   | string | `20m`   | Budget for `build`, outside `startup_timeout`.                                                        |
-| `run`             | string | absent  | Start command. For a `binary` package, replaces its executable.                                       |
-| `post_run`        | string | absent  | Runs after the worker's exit is confirmed. A sealed stop that the adapter does not confirm runs none. |
+| Field             | Type   | Default | Description                                                                                                                                                    |
+| ----------------- | ------ | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pre_run`         | string | absent  | Runs to completion before the worker is spawned, after any build.                                                                                              |
+| `pre_run_timeout` | string | `60s`   | Budget for `pre_run`. Rejected without a `pre_run`.                                                                                                            |
+| `build`           | string | absent  | Build command. `""` declares that there is no build step. See below.                                                                                           |
+| `build_timeout`   | string | `20m`   | Budget for `build`, outside `startup_timeout`.                                                                                                                 |
+| `run`             | string | absent  | Start command. For a `binary` package, replaces its executable.                                                                                                |
+| `post_run`        | string | absent  | Runs after the worker's exit is confirmed. A sealed stop that the adapter does not confirm runs none, also when a later operation confirms that the run ended. |
 
 Both hooks run with the worker's environment, working directory, and their own process group. A
 `post_run` runs after the worker stops but before the compose daemon exits. The top-level
