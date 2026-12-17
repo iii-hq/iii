@@ -16,7 +16,7 @@
 //!  unreadable table at start ─► kept aside, every worker breached until the operator clears it
 //! ```
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -49,6 +49,9 @@ struct Book {
     table: FxBreachTable,
     /// Workers the operator cleared since the table became unreadable.
     exempt: HashSet<WorkerKey>,
+    /// While the table is behind the memory: workers whose breach changed since, with why the
+    /// table was not written.
+    unwritten: HashMap<WorkerKey, String>,
 }
 
 impl Book {
@@ -378,7 +381,35 @@ impl BreachBook {
         }
         record.recorded_at_ms = now_ms;
         let written = self.write(&book.table);
+        if let Err(reason) = &written
+            && self.behind.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            book.unwritten
+                .insert((namespace.to_owned(), worker.to_owned()), reason.clone());
+        }
+        self.forget_written(&mut book);
         (newly, written)
+    }
+
+    /// A table that is not behind the memory, written or failing closed, holds every breach.
+    fn forget_written(&self, book: &mut Book) {
+        if !self.behind.load(std::sync::atomic::Ordering::SeqCst) {
+            book.unwritten.clear();
+        }
+    }
+
+    /// Why the breach of (`namespace`, `worker`) is in memory only: a write failed and the
+    /// table is still behind. Every page of the worker answers it, so a lost answer is never
+    /// the only one.
+    pub(crate) fn unwritten(&self, namespace: &str, worker: &str) -> Option<String> {
+        if !self.behind.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        let book = self.lock();
+        book.record_of(namespace, worker)?;
+        book.unwritten
+            .get(&(namespace.to_owned(), worker.to_owned()))
+            .cloned()
     }
 
     /// Ends the breach of (`namespace`, `worker`). The table is written first: a failed write
@@ -395,6 +426,7 @@ impl BreachBook {
         let mut next = Book {
             table: book.table.clone(),
             exempt: book.exempt.clone(),
+            unwritten: HashMap::new(),
         };
         if let Some(index) = next.record_of(&clear.namespace, &clear.worker) {
             next.table.breaches.remove(index);
@@ -405,7 +437,10 @@ impl BreachBook {
                 .insert((clear.namespace.clone(), clear.worker.clone()));
         }
         next.push_clear(clear);
-        self.write(&next.table)?;
+        let written = self.write(&next.table);
+        self.forget_written(book);
+        written?;
+        next.unwritten = std::mem::take(&mut book.unwritten);
         *book = next;
         Ok(true)
     }
@@ -582,6 +617,15 @@ impl Engine {
     fn fx_breach_changed(&self, namespace: &str, worker: &str) {
         let owners = self.worker_registry.fx_owners_of(namespace, worker);
         self.sync_fx_seal(namespace, &owners);
+    }
+
+    /// FX_BREACH_NOT_PERSISTED for a page of (`namespace`, `worker`) while its breach is in
+    /// memory only, whatever the page holds.
+    pub(crate) fn fx_breach_unwritten(&self, namespace: &str, worker: &str) -> Option<ErrorBody> {
+        self.fx_seal
+            .breaches
+            .unwritten(namespace, worker)
+            .map(not_persisted)
     }
 
     /// Records `page` against (`namespace`, `worker`): table, views, then one

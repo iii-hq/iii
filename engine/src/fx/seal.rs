@@ -564,6 +564,17 @@ fn parse<T: DeserializeOwned>(mut input: Value) -> Result<(T, Option<Uuid>), Err
         })
 }
 
+/// FX_BREACH_NOT_PERSISTED for a page that was refused too, with why.
+fn refused_too(not_persisted: ErrorBody, refused: &ErrorBody) -> ErrorBody {
+    ErrorBody::new(
+        FX_BREACH_NOT_PERSISTED,
+        format!(
+            "{} The page was refused too ({}: {}).",
+            not_persisted.message, refused.code, refused.message
+        ),
+    )
+}
+
 fn blank(value: &str) -> bool {
     value.trim().is_empty()
 }
@@ -866,21 +877,23 @@ impl Engine {
                         if let Err(not_persisted) =
                             self.fx_breach_intake(&request.namespace, &request.worker, &breach)
                         {
-                            return Err(ErrorBody::new(
-                                FX_BREACH_NOT_PERSISTED,
-                                format!(
-                                    "{} The page was refused too ({}: {}).",
-                                    not_persisted.message, error.code, error.message
-                                ),
-                            ));
+                            return Err(refused_too(not_persisted, &error));
                         }
                     }
+                }
+                if let Some(not_persisted) =
+                    self.fx_breach_unwritten(&request.namespace, &request.worker)
+                {
+                    return Err(refused_too(not_persisted, &error));
                 }
                 return Err(error);
             }
         };
         if let Some(page) = &outcome.breach {
             self.fx_breach_intake(&request.namespace, &request.worker, page)?;
+        }
+        if let Some(not_persisted) = self.fx_breach_unwritten(&request.namespace, &request.worker) {
+            return Err(not_persisted);
         }
         Ok(self.respond(&request.namespace, &request.worker, &outcome))
     }

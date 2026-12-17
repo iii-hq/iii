@@ -796,6 +796,67 @@ async fn a_refused_page_whose_breach_is_not_written_answers_not_persisted() {
     );
 }
 
+/// The answer FX_BREACH_NOT_PERSISTED can be lost. While the breach is in memory only, every
+/// later page of the worker answers the same: a page sent again with nothing new, and a clean
+/// one. A page of another worker does not. Once a write goes through, pages answer as before.
+#[tokio::test]
+async fn every_page_of_a_worker_whose_breach_is_in_memory_only_answers_not_persisted() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    std::fs::write(&table, NO_BREACH).unwrap();
+    let engine = engine_at(&table);
+    let (mut seal, _connection) = live(&engine, "orders").await;
+    let (mut billing, _billing_connection) = live(&engine, "billing").await;
+    failing_writes(&engine, true);
+    failing_empties(&engine, true);
+
+    let lost = seal.clone();
+    let error = testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap_err();
+    assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
+    let error = testing::page(
+        &engine,
+        &mut lost.clone(),
+        &[("203.0.113.9", 443)],
+        0,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, FX_BREACH_NOT_PERSISTED, "the same page again");
+    seal.cursor = 1;
+    let error = testing::page(&engine, &mut seal, &[], 0, false).unwrap_err();
+    assert_eq!(error.code, FX_BREACH_NOT_PERSISTED, "a clean page");
+    assert!(!testing::renew(&engine, &mut billing).breached);
+
+    failing_writes(&engine, false);
+    failing_empties(&engine, false);
+    testing::page(&engine, &mut billing, &[("198.51.100.7", 5432)], 0, false).unwrap();
+    assert!(!not_persisted_listed(&engine));
+    assert!(testing::renew(&engine, &mut seal).breached);
+}
+
+/// A page refused for a gap, of a worker whose breach is in memory only, answers
+/// FX_BREACH_NOT_PERSISTED with the gap as its cause.
+#[tokio::test]
+async fn a_refused_page_of_a_worker_whose_breach_is_in_memory_only_answers_not_persisted() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    std::fs::write(&table, NO_BREACH).unwrap();
+    let engine = engine_at(&table);
+    let (mut seal, _connection) = live(&engine, "orders").await;
+    failing_writes(&engine, true);
+    failing_empties(&engine, true);
+    testing::page(&engine, &mut seal, &[("203.0.113.9", 443)], 0, false).unwrap_err();
+
+    seal.cursor = 50;
+    let error = testing::page(&engine, &mut seal, &[], 0, false).unwrap_err();
+    assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
+    assert!(
+        error.message.contains(iii_sandbox_contract::FX_SEAL_GAP),
+        "{}",
+        error.message
+    );
+}
+
 fn count_of(engine: &Engine) -> u64 {
     let all = engine.fx_seal.breaches.list(&FxBreachesRequest::default());
     all.breaches.iter().map(|record| record.count).sum()
