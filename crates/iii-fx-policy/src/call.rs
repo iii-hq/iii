@@ -6,12 +6,13 @@
 //! `CallBuilder`, which the engine uses: it takes each function's grade and
 //! ceiling in Rust, and keeps the lowest of them with the function that set it.
 //!
-//! The grade is the one R6 can earn (`unknown` to `confirmed`). A caller cannot
-//! raise it: `enforced` and `proven` are refused here.
+//! The JSON grade is a file grade (`unknown` to `confirmed`): `enforced` and
+//! `proven` are refused here. Only `CallBuilder::link_sealed`, through
+//! `run_grade`, gives `enforced`.
 
 use serde::Deserialize;
 
-use crate::grade::EarnedGrade;
+use crate::grade::{EarnedGrade, run_grade};
 use crate::limit::Level;
 use crate::names::{Connection, EffectName, FunctionId};
 
@@ -241,14 +242,22 @@ impl CallBuilder {
 
     /// Links a function of the chain with its earned grade and its ceiling. The
     /// chain keeps the lowest `min(earned, ceiling)`, and names that function.
-    /// On a tie the first linked function is kept.
-    pub fn link(
+    /// On a tie the first linked function is kept. Without a seal the function
+    /// counts at most `confirmed`.
+    pub fn link(self, function: &FunctionId, earned: EarnedGrade, ceiling: EarnedGrade) -> Self {
+        self.link_sealed(function, earned, ceiling, false)
+    }
+
+    /// Links a function at its `run_grade`: `sealed` says that its worker has a
+    /// live seal now. The boundary of the seal is not an input.
+    pub fn link_sealed(
         mut self,
         function: &FunctionId,
         earned: EarnedGrade,
         ceiling: EarnedGrade,
+        sealed: bool,
     ) -> Self {
-        let capped = earned.min(ceiling);
+        let capped = run_grade(earned, ceiling, sealed);
         let lower = self
             .lowest
             .as_ref()

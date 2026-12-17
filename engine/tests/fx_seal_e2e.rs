@@ -1,0 +1,675 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! iii fx trusted runtime evidence over real listeners: Compose's control calls on the
+//! main listener, a guest SDK on the private sealed listener with its run token.
+
+mod common;
+
+use std::time::Duration;
+
+use common::fx_seal::{SealedEngine, Start, call, guest, trusted};
+use iii_sdk::{Capture, RegisterFunction, Source};
+use serde_json::{Value, json};
+
+fn code(error: iii_sdk::Error) -> String {
+    match error {
+        iii_sdk::Error::Remote { code, .. } => code,
+        other => panic!("expected a remote error, got {other:?}"),
+    }
+}
+
+async fn upgrade_status(address: std::net::SocketAddr, token: Option<&str>) -> u16 {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = format!("ws://{address}/").into_client_request().unwrap();
+    if let Some(token) = token {
+        request
+            .headers_mut()
+            .insert("Authorization", format!("Bearer {token}").parse().unwrap());
+    }
+    match tokio_tungstenite::connect_async(request).await {
+        Ok(_) => 101,
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => response.status().as_u16(),
+        Err(other) => panic!("unexpected upgrade error: {other}"),
+    }
+}
+
+#[tokio::test]
+async fn the_sealed_listener_accepts_only_an_armed_run_token() {
+    let engine = SealedEngine::start().await;
+    assert_eq!(upgrade_status(engine.sealed, None).await, 401);
+    assert_eq!(upgrade_status(engine.sealed, Some("guess")).await, 401);
+
+    let control = trusted(&engine.main, "compose");
+    let start = Start::new("orders", "orders");
+    start.arm(&control, None).await.unwrap();
+    assert_eq!(upgrade_status(engine.sealed, Some(&start.token)).await, 101);
+    start.revoke(&control, "stop").await.unwrap();
+    assert_eq!(upgrade_status(engine.sealed, Some(&start.token)).await, 401);
+    control.shutdown_async().await;
+}
+
+#[tokio::test]
+async fn control_calls_need_the_engine_secret() {
+    let engine = SealedEngine::start().await;
+    let caller = trusted(&engine.main, "someone");
+    let error = call(
+        &caller,
+        "engine::fx::seal::arm",
+        json!({"control_token": "0".repeat(64), "namespace": "orders", "worker": "orders"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(error), "FX_SEAL_FORBIDDEN");
+    caller.shutdown_async().await;
+}
+
+#[tokio::test]
+async fn a_bound_guest_is_live_only_while_compose_holds_the_run() {
+    let engine = SealedEngine::start().await;
+    let control = trusted(&engine.main, "compose");
+    let mut start = Start::new("orders", "orders");
+    let armed = start
+        .arm(&control, Some(json!({"ceiling": "declared"})))
+        .await
+        .unwrap();
+    assert_eq!(armed["state"], "armed");
+
+    let sdk = guest(&engine.sealed_url(), "orders", "orders", &start.token);
+    sdk.register_function(
+        "orders::total",
+        RegisterFunction::new_async(|_: Value| async move { Ok(json!(42)) }),
+    );
+    let owner = engine.owner_of("orders", "orders::total").await;
+    assert!(
+        engine.engine().live_seal(&owner).is_none(),
+        "armed, not live"
+    );
+    assert_eq!(
+        engine.engine().effective_ceiling(&owner),
+        iii_fx_policy::EarnedGrade::Declared
+    );
+
+    assert_eq!(start.ready(&control).await.unwrap()["state"], "live");
+    assert!(engine.engine().live_seal(&owner).is_some());
+    let page = start.page(&control, &[], 0, false).await.unwrap();
+    assert_eq!(page["cursor"], 0);
+
+    // The guest reaches its own namespace and the SDK functions, nothing else.
+    match call(&sdk, "engine::fx::seal::arm", json!({})).await {
+        Err(iii_sdk::Error::Remote { code, message, .. }) => {
+            assert_eq!(code, "FORBIDDEN");
+            assert!(message.contains("fx seal"), "{message}");
+        }
+        other => panic!("expected FORBIDDEN, got {other:?}"),
+    }
+    assert_eq!(
+        call(&sdk, "engine::fx::seal::revoke", json!({}))
+            .await
+            .map_err(code)
+            .unwrap_err(),
+        "FORBIDDEN"
+    );
+    assert_eq!(
+        call(
+            &sdk,
+            "engine::fx::clear-breach",
+            json!({"namespace": "orders", "worker": "orders"})
+        )
+        .await
+        .map_err(code)
+        .unwrap_err(),
+        "FORBIDDEN"
+    );
+
+    // Compose's control connection goes away: the evidence is suspended at once.
+    control.shutdown_async().await;
+    for _ in 0..100 {
+        if engine.engine().live_seal(&owner).is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(engine.engine().live_seal(&owner).is_none(), "suspended");
+
+    // A new control connection re-arms the same start and resumes with a continuous page.
+    let control = trusted(&engine.main, "compose");
+    start
+        .arm(&control, Some(json!({"ceiling": "declared"})))
+        .await
+        .unwrap();
+    assert_eq!(
+        start.page(&control, &[], 0, false).await.unwrap()["state"],
+        "live"
+    );
+    assert!(engine.engine().live_seal(&owner).is_some());
+
+    start.revoke(&control, "stop").await.unwrap();
+    assert!(engine.engine().live_seal(&owner).is_none());
+    sdk.shutdown_async().await;
+    control.shutdown_async().await;
+}
+
+/// What a worker that keeps its configuration does at boot, as `state` does: seed its own
+/// entry, read it, list the workers, and observe its changes. The seal opens these for the
+/// own entry only, and the observer never gets another entry's events.
+#[tokio::test]
+async fn a_sealed_guest_boots_on_its_own_configuration_entry() {
+    let engine = SealedEngine::start().await;
+    let control = trusted(&engine.main, "compose");
+    let start = Start::new("orders", "orders");
+    start
+        .arm(&control, Some(json!({"ceiling": "declared"})))
+        .await
+        .unwrap();
+    let sdk = guest(&engine.sealed_url(), "orders", "orders", &start.token);
+    let entry = |id: &str| {
+        json!({
+            "id": id,
+            "name": id,
+            "description": "",
+            "schema": {"type": "object"},
+            "initial_value": {"port": 1},
+        })
+    };
+    call(&control, "configuration::ensure", entry("billing-billing"))
+        .await
+        .unwrap();
+
+    call(&sdk, "configuration::ensure", entry("orders-orders"))
+        .await
+        .unwrap();
+    let own = call(&sdk, "configuration::get", json!({"id": "orders-orders"}))
+        .await
+        .unwrap();
+    assert_eq!(own["value"]["port"], 1, "{own}");
+    for (function, payload) in [
+        ("configuration::ensure", entry("billing-billing")),
+        ("configuration::get", json!({"id": "billing-billing"})),
+    ] {
+        let refused = call(&sdk, function, payload)
+            .await
+            .map_err(code)
+            .unwrap_err();
+        assert_eq!(refused, "FORBIDDEN", "{function}");
+    }
+    let listed = call(&sdk, "engine::workers::list", json!({}))
+        .await
+        .unwrap();
+    let names: Vec<&str> = listed["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|worker| worker["name"].as_str())
+        .collect();
+    assert!(names.contains(&"compose"), "{listed}");
+
+    let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    sdk.register_function(
+        "orders::on-config",
+        RegisterFunction::new(move |payload: Value| {
+            let _ = events_tx.send(payload["input"].clone());
+            Ok::<_, iii_sdk::Error>(Value::Null)
+        }),
+    );
+    // No filter: the engine narrows it to the own entry.
+    let observer = sdk.observe(
+        Source::function("configuration::on-updated").capture([Capture::Input]),
+        "orders::on-config",
+    );
+    tokio::time::timeout(Duration::from_secs(5), observer.ready())
+        .await
+        .expect("the observer is ready in time")
+        .expect("the own configuration events are observable");
+
+    for port in [2, 3] {
+        for id in ["billing-billing", "orders-orders"] {
+            call(
+                &control,
+                "configuration::set",
+                json!({"id": id, "value": {"port": port}}),
+            )
+            .await
+            .unwrap();
+        }
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("the own entry's event")
+            .expect("open");
+        assert_eq!(event["id"], "orders-orders", "{event}");
+    }
+    let fires = engine
+        .engine()
+        .observers
+        .get(observer.id())
+        .unwrap()
+        .fires();
+    assert_eq!(fires, 2, "the other entry never fired");
+    assert!(events.try_recv().is_err());
+
+    start.revoke(&control, "stop").await.unwrap();
+    sdk.shutdown_async().await;
+    control.shutdown_async().await;
+}
+
+/// A sealed guest cannot read the engine's environment through its own entry: it may not
+/// seed a `${VAR}` reference that a read would fill.
+#[tokio::test]
+async fn a_sealed_guest_never_reads_the_engine_environment() {
+    let engine = SealedEngine::start().await;
+    let control = trusted(&engine.main, "compose");
+    let start = Start::new("orders", "orders");
+    start.arm(&control, None).await.unwrap();
+    let sdk = guest(&engine.sealed_url(), "orders", "orders", &start.token);
+    let home = std::env::var("HOME").expect("HOME is set");
+    assert!(home.len() > 1, "a HOME to look for: {home:?}");
+
+    let seeded = call(
+        &sdk,
+        "configuration::ensure",
+        json!({
+            "id": "orders-orders",
+            "name": "orders",
+            "description": "",
+            "schema": {},
+            "initial_value": {"x": "${HOME}"},
+        }),
+    )
+    .await;
+    match &seeded {
+        Err(iii_sdk::Error::Remote { code, message, .. }) => {
+            assert_eq!(code, "FORBIDDEN");
+            assert!(message.contains("${VAR}"), "{message}");
+            assert!(!message.contains(&home), "{message}");
+        }
+        other => panic!("expected FORBIDDEN, got {other:?}"),
+    }
+    let read = call(&sdk, "configuration::get", json!({"id": "orders-orders"})).await;
+    assert!(!format!("{read:?}").contains(&home), "{read:?}");
+    assert_eq!(
+        read.map_err(code).unwrap_err(),
+        "NOT_FOUND",
+        "nothing was seeded"
+    );
+
+    start.revoke(&control, "stop").await.unwrap();
+    sdk.shutdown_async().await;
+    control.shutdown_async().await;
+}
+
+/// A sealed guest's read of its own entry expands only the references that the operator
+/// writes in `config_override` (the arm's `config_references`), whatever writes the entry
+/// after the start. A caller on the main listener still reads the value expanded.
+#[tokio::test]
+async fn a_sealed_guest_expands_only_the_operators_references() {
+    let engine = SealedEngine::start().await;
+    let control = trusted(&engine.main, "compose");
+    let start = Start::new("orders", "orders");
+    start
+        .arm_with(
+            &control,
+            None,
+            Some(json!([{"path": ["token"], "value": "Bearer ${HOME}"}])),
+        )
+        .await
+        .unwrap();
+    let sdk = guest(&engine.sealed_url(), "orders", "orders", &start.token);
+    let home = std::env::var("HOME").expect("HOME is set");
+    assert!(home.len() > 1, "a HOME to look for: {home:?}");
+    let set = |value: Value| {
+        let control = &control;
+        async move {
+            call(
+                control,
+                "configuration::set",
+                json!({"id": "orders-orders", "value": value, "flush": false}),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    let get = || call(&sdk, "configuration::get", json!({"id": "orders-orders"}));
+
+    // Compose's injection: the operator's reference expands.
+    set(json!({"token": "Bearer ${HOME}"})).await;
+    assert_eq!(
+        get().await.unwrap()["value"],
+        json!({"token": format!("Bearer {home}")})
+    );
+
+    // A write after the start, by another container's start or any caller of the main
+    // listener: refused, by path and name only.
+    set(json!({"token": "Bearer ${HOME}", "extra": "${HOME}"})).await;
+    let read = get().await;
+    assert!(!format!("{read:?}").contains(&home), "{read:?}");
+    match &read {
+        Err(iii_sdk::Error::Remote { code, message, .. }) => {
+            assert_eq!(code, "FORBIDDEN");
+            assert!(message.contains("fx seal"), "{message}");
+            assert!(message.contains("extra references ${HOME}"), "{message}");
+        }
+        other => panic!("expected FORBIDDEN, got {other:?}"),
+    }
+    // The engine stamps the caller: a caller id that the guest sends changes nothing.
+    let forged = call(
+        &sdk,
+        "configuration::get",
+        json!({"id": "orders-orders", "_caller_worker_id": "00000000-0000-0000-0000-000000000001"}),
+    )
+    .await;
+    match &forged {
+        Err(iii_sdk::Error::Remote { code, message, .. }) => {
+            assert_eq!(code, "FORBIDDEN");
+            assert!(message.contains("extra references ${HOME}"), "{message}");
+        }
+        other => panic!("expected FORBIDDEN, got {other:?}"),
+    }
+    // A raw read fills nothing, and is not refused.
+    let raw = call(
+        &sdk,
+        "configuration::get",
+        json!({"id": "orders-orders", "raw": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(raw["value"]["extra"], json!("${HOME}"));
+    assert!(!raw.to_string().contains(&home), "{raw}");
+    let unsealed = call(
+        &control,
+        "configuration::get",
+        json!({"id": "orders-orders"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unsealed["value"]["extra"], json!(home));
+
+    start.revoke(&control, "stop").await.unwrap();
+    sdk.shutdown_async().await;
+    control.shutdown_async().await;
+}
+
+#[tokio::test]
+async fn a_breach_is_listed_survives_a_restart_and_the_operator_clears_it() {
+    let engine = SealedEngine::start().await;
+    let control = trusted(&engine.main, "compose");
+    let mut start = Start::new("orders", "orders");
+    start.arm(&control, None).await.unwrap();
+    start.ready(&control).await.unwrap();
+    let answer = start
+        .page(&control, &[("203.0.113.9", 443)], 0, false)
+        .await
+        .unwrap();
+    assert_eq!(answer["state"], "live");
+    assert_eq!(answer["breached"], true);
+
+    let listed = call(
+        &control,
+        "engine::fx::breaches",
+        json!({"namespace": "orders"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed["breaches"][0]["worker"], "orders");
+    assert_eq!(listed["breaches"][0]["count"], 1);
+    assert_eq!(listed["breaches"][0]["last"]["host"], "203.0.113.9");
+    start.revoke(&control, "stop").await.unwrap();
+    control.shutdown_async().await;
+
+    // Same project, new engine: the table holds the breach.
+    let dir = engine.stop().await;
+    let engine = SealedEngine::start_at(dir).await;
+    let control = trusted(&engine.main, "compose");
+    let again = Start::new("orders", "orders");
+    assert_eq!(again.arm(&control, None).await.unwrap()["breached"], true);
+    assert_eq!(
+        again.ready(&control).await.unwrap()["breached"],
+        true,
+        "same package"
+    );
+
+    let operator = trusted(&engine.main, "operator");
+    let cleared = call(
+        &operator,
+        "engine::fx::clear-breach",
+        json!({"namespace": "orders", "worker": "orders"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cleared, json!({"cleared": true, "reason": "operator"}));
+    let listed = call(&operator, "engine::fx::breaches", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(listed["breaches"], json!([]));
+    assert_eq!(listed["clears"][0]["reason"], "operator");
+    assert!(
+        listed["clears"][0]["by"]
+            .as_str()
+            .unwrap()
+            .starts_with("operator ("),
+        "{listed}"
+    );
+    operator.shutdown_async().await;
+    control.shutdown_async().await;
+}
+
+/// Compose's sealed run driver against this engine: arm, `worker::start-sealed`, ready, the
+/// relayed pages, revoke and the final page. Only the adapter is a fake; it binds a real guest
+/// to the sealed listener with the run token of the start.
+mod driver {
+    use std::collections::BTreeMap;
+    use std::num::NonZeroU16;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use futures::future::BoxFuture;
+    use iii_compose::fx::seal::run::{
+        CallError, SealTransport, SealedRun, SealedStart, call_error,
+    };
+    use iii_compose::fx::seal::{InterfaceSource, PathBase, Provenance, SealInput, compile};
+    use iii_compose::fx::trust::Ceiling;
+    use iii_compose::process::Outcome;
+    use iii_sandbox_contract::{
+        ContentDigest, ControlSecret, SealRevokeReason, WorkerSource, sealed_engine_destination,
+    };
+    use iii_sdk::IIIClient;
+
+    use super::*;
+    use crate::common::fx_seal::{SECRET, digest};
+
+    const NS: &str = "shop";
+    const WORKER: &str = "api";
+
+    struct Compose {
+        control: IIIClient,
+        sealed_url: String,
+        guest: Mutex<Option<IIIClient>>,
+        stopped: AtomicBool,
+    }
+
+    impl Compose {
+        /// The fake adapter: a refusal at sequence 1 while the guest runs, and one at
+        /// sequence 2 that only the final page after the stop carries.
+        fn adapter_reply(&self, suffix: &str, payload: &Value) -> Value {
+            match suffix {
+                "worker::start-sealed" => {
+                    let token = payload["env"]["III_TOKEN"].as_str().unwrap();
+                    let sdk = guest(&self.sealed_url, WORKER, NS, token);
+                    sdk.register_function(
+                        "api::ping",
+                        RegisterFunction::new_async(|_: Value| async move { Ok(json!("pong")) }),
+                    );
+                    *self.guest.lock().unwrap() = Some(sdk);
+                    json!({
+                        "run": {"vm_id": "vm-1", "instance": 1, "seal_id": payload["seal"]["seal_id"]},
+                        "boundary": "vm",
+                    })
+                }
+                "worker::seal-events" => {
+                    let after = payload["after"].as_u64().unwrap();
+                    let stopped = self.stopped.load(Ordering::SeqCst);
+                    let events: Vec<Value> = if (!stopped && after == 0) || (stopped && after == 1)
+                    {
+                        let host = if stopped {
+                            "198.51.100.7"
+                        } else {
+                            "203.0.113.9"
+                        };
+                        vec![
+                            json!({"sequence": after + 1, "at_ms": 1_700_000_000_000_u64, "host": host, "port": 443}),
+                        ]
+                    } else {
+                        Vec::new()
+                    };
+                    let next = after + events.len() as u64;
+                    json!({"run": payload["run"], "events": events, "next": next, "dropped": 0})
+                }
+                "worker::status" | "worker::stop" => {
+                    if suffix == "worker::stop" {
+                        self.stopped.store(true, Ordering::SeqCst);
+                    }
+                    let state = if self.stopped.load(Ordering::SeqCst) {
+                        "stopped"
+                    } else {
+                        "running"
+                    };
+                    json!({
+                        "vm_id": payload["vm_id"], "instance": payload["instance"], "state": state,
+                        "exit_code": 0, "signal": null, "started_at_ms": 1, "ended_at_ms": null,
+                    })
+                }
+                other => panic!("the driver called {other}"),
+            }
+        }
+    }
+
+    impl SealTransport for Compose {
+        fn adapter(
+            &self,
+            suffix: &'static str,
+            payload: Value,
+            _: Duration,
+        ) -> BoxFuture<'_, Result<Value, CallError>> {
+            Box::pin(async move { Ok(self.adapter_reply(suffix, &payload)) })
+        }
+
+        fn engine(
+            &self,
+            function: &'static str,
+            payload: Value,
+            _: Duration,
+        ) -> BoxFuture<'_, Result<Value, CallError>> {
+            Box::pin(async move {
+                call(&self.control, function, payload)
+                    .await
+                    .map_err(call_error)
+            })
+        }
+
+        fn follow_logs(&self, _: String, _: String) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                while !self.stopped.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+        }
+    }
+
+    fn sealed_start(sealed_port: u16) -> SealedStart {
+        let destination = sealed_engine_destination(NonZeroU16::new(sealed_port).unwrap());
+        let empty = BTreeMap::new();
+        let seal = compile(&SealInput {
+            interface: InterfaceSource::Absent,
+            provenance: Provenance::PathCurrent,
+            ceiling: Ceiling::Confirmed,
+            env: &empty,
+            config: &Value::Null,
+            operator_config: &Value::Null,
+            paths: PathBase {
+                compose_dir: "/srv/app",
+                home: None,
+            },
+            engine: &destination,
+            library: &[],
+            protected: &[],
+        })
+        .unwrap();
+        let token = iii_compose::fx::seal::run::run_token().unwrap();
+        SealedStart {
+            control: ControlSecret::from_bytes(SECRET),
+            namespace: NS.into(),
+            worker: WORKER.into(),
+            auth: "project-token".into(),
+            state_key: "state".into(),
+            source: WorkerSource::Local {
+                host_path: "/srv/app/api".into(),
+                run_override: None,
+            },
+            env: BTreeMap::from([("III_TOKEN".to_string(), token.clone())]),
+            token,
+            engine_url: format!("ws://127.0.0.1:{sealed_port}"),
+            build: None,
+            seal,
+            package: ContentDigest::try_from(digest('1')).unwrap(),
+            fx: Some(json!({"ceiling": "confirmed"})),
+            config_name: Some("shop-api".into()),
+            config_references: Vec::new(),
+        }
+    }
+
+    async fn breaches(control: &IIIClient) -> Value {
+        call(control, "engine::fx::breaches", json!({"namespace": NS}))
+            .await
+            .unwrap()["breaches"]
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn compose_drives_a_sealed_run_on_the_real_engine() {
+        let engine = SealedEngine::start().await;
+        let compose = Arc::new(Compose {
+            control: trusted(&engine.main, "compose"),
+            sealed_url: engine.sealed_url(),
+            guest: Mutex::new(None),
+            stopped: AtomicBool::new(false),
+        });
+        let run = SealedRun::start(compose.clone(), sealed_start(engine.sealed.port()), || {
+            Ok(ContentDigest::try_from(digest('1')).unwrap())
+        })
+        .await
+        .expect("the engine arms and takes the receipt");
+        let owner = engine.owner_of(NS, "api::ping").await;
+        assert!(engine.engine().live_seal(&owner).is_some(), "live");
+
+        // The first relayed page carries a refusal: a breach, and the run stays live.
+        let mut listed = Value::Null;
+        for _ in 0..100 {
+            listed = breaches(&compose.control).await;
+            if listed[0]["count"] == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(listed[0]["worker"], WORKER, "{listed}");
+        assert_eq!(listed[0]["count"], 1, "{listed}");
+        assert!(engine.engine().live_seal(&owner).is_some());
+        assert!(engine.engine().fx_breached(&owner));
+
+        // Stop: catch-up page, revoke, stop, then the final page with the last refusal.
+        run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+        assert!(matches!(run.poll(), Outcome::Exited(_)));
+        assert!(run.failure().is_none(), "{:?}", run.failure());
+        assert!(engine.engine().live_seal(&owner).is_none());
+        let listed = breaches(&compose.control).await;
+        assert_eq!(listed[0]["count"], 2, "{listed}");
+        assert_eq!(listed[0]["last"]["host"], "198.51.100.7");
+
+        let sdk = compose.guest.lock().unwrap().take();
+        if let Some(sdk) = sdk {
+            sdk.shutdown_async().await;
+        }
+        compose.control.shutdown_async().await;
+    }
+}

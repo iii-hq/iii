@@ -291,7 +291,15 @@ fn effects_md(meta: &Value) -> Option<String> {
         .filter(|grade| grade.is_string())
         .map_or_else(|| file.clone(), |grade| text(Some(grade)));
     let mut md = format!("\n**Effects:** grade `{counts}`");
-    if counts != file {
+    if counts == "enforced" {
+        // Above any file grade: the worker runs under a live seal.
+        md.push_str(&format!(" (file: `{file}`, sealed)"));
+    } else if counts == "unknown" && counts != file {
+        // Not only a ceiling: a breach or an unreadable item also counts as unknown.
+        md.push_str(&format!(
+            " (file: `{file}`; a ceiling, a recorded breach, or an item the check cannot read)"
+        ));
+    } else if counts != file {
         // Lower than the file grade, so it is the ceiling of the worker.
         md.push_str(&format!(" (file: `{file}`, ceiling: `{counts}`)"));
     }
@@ -665,6 +673,26 @@ mod tests {
             ),
             "{}",
             rendered(&capped)
+        );
+
+        let sealed = json!({ "effects": effects, "grade": "enforced" });
+        assert!(
+            rendered(&sealed).contains(
+                "**Effects:** grade `enforced` (file: `confirmed`, sealed) · idempotent (stated)\n"
+            ),
+            "{}",
+            rendered(&sealed)
+        );
+
+        // Unknown is not only a ceiling: a recorded breach or an item the check cannot read.
+        let unknown = json!({ "effects": effects, "grade": "unknown" });
+        assert!(
+            rendered(&unknown).contains(
+                "**Effects:** grade `unknown` (file: `confirmed`; a ceiling, a recorded \
+                 breach, or an item the check cannot read) · idempotent (stated)\n"
+            ),
+            "{}",
+            rendered(&unknown)
         );
 
         let same = json!({ "effects": effects, "grade": "confirmed" });

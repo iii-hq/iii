@@ -85,6 +85,23 @@ impl WorkerConnectionRegistry {
         self.has_fx_scope.load(Ordering::Acquire)
     }
 
+    /// Installs the fx of a sealed run on `worker` before it is registered here and
+    /// reads its first frame.
+    pub(crate) fn install_sealed_fx(&self, worker: &mut WorkerConnection) -> Result<(), String> {
+        let Some(bond) = worker.fx_seal.clone() else {
+            return Ok(());
+        };
+        let Some(fx) = bond.fx.clone() else {
+            return Ok(());
+        };
+        if let Some(scope) = fx.scope(Some(&bond.worker), &worker.id.to_string())? {
+            self.has_fx_scope.store(true, Ordering::Release);
+            worker.fx_scope.current.store(Some(Arc::new(scope)));
+        }
+        worker.fx = Some(fx);
+        Ok(())
+    }
+
     /// The outer option distinguishes a disconnected creator from a live one
     /// without a tier; neither path has to clone a full WorkerConnection.
     pub(crate) fn fx_scope(&self, id: &Uuid) -> Option<Option<Arc<iii_fx_policy::ScopeLimit>>> {
@@ -98,6 +115,27 @@ impl WorkerConnectionRegistry {
     /// ownership by name.
     pub fn get_worker_name(&self, id: &Uuid) -> Option<String> {
         self.workers.get(id).and_then(|w| w.value().name.clone())
+    }
+
+    /// The (namespace, worker name) whose fx state applies to connection `id`: the bound run
+    /// for a sealed connection, else what it registered with.
+    pub(crate) fn fx_worker_of(&self, id: &Uuid) -> Option<(String, String)> {
+        fx_worker_key(self.workers.get(id)?.value())
+    }
+
+    /// The connections whose fx state is the one of (`namespace`, `worker`), sealed or not.
+    pub(crate) fn fx_owners_of(&self, namespace: &str, worker: &str) -> Vec<Uuid> {
+        let mut owners: Vec<Uuid> = self
+            .workers
+            .iter()
+            .filter(|entry| {
+                fx_worker_key(entry.value())
+                    .is_some_and(|(ns, name)| ns == namespace && name == worker)
+            })
+            .map(|entry| *entry.key())
+            .collect();
+        owners.sort();
+        owners
     }
 
     /// Effective namespace of a connection: the namespace it registered with,
@@ -226,17 +264,29 @@ impl WorkerConnectionRegistry {
     pub(crate) fn set_worker_fx(
         &self,
         worker_id: &Uuid,
-        mut fx: crate::fx::WorkerFx,
+        fx: crate::fx::WorkerFx,
         scope: Option<iii_fx_policy::ScopeLimit>,
     ) -> Option<Arc<WorkerFxScope>> {
         let mut worker = self.workers.get_mut(worker_id)?;
+        let current = worker.fx.as_ref().and_then(|old| old.ceiling);
+        // A sealed run's operator fx holds: the guest's fx only lowers it.
+        let armed_tiers = worker
+            .fx_seal
+            .as_ref()
+            .is_some_and(|bond| bond.fx.as_ref().is_some_and(|fx| fx.tiers.is_some()));
+        let (mut fx, scope) = match worker.fx_seal.clone() {
+            Some(bond) => bond.combine(fx, scope, current),
+            None => (fx, scope),
+        };
         // Updating tiers does not lift an existing ceiling, or vice versa.
-        fx.ceiling = fx
-            .ceiling
-            .or_else(|| worker.fx.as_ref().and_then(|old| old.ceiling));
+        fx.ceiling = fx.ceiling.or(current);
         let installed = if let Some(scope) = scope {
             self.has_fx_scope.store(true, Ordering::Release);
             worker.fx_scope.current.store(Some(Arc::new(scope)));
+            Some(worker.fx_scope.clone())
+        } else if armed_tiers {
+            // The armed scope, installed before the first frame, is the limit: the
+            // announcement is admitted under it.
             Some(worker.fx_scope.clone())
         } else {
             if let Some(old) = &worker.fx {
@@ -471,6 +521,14 @@ impl PendingRequests {
     }
 }
 
+fn fx_worker_key(worker: &WorkerConnection) -> Option<(String, String)> {
+    if let Some(bond) = &worker.fx_seal {
+        return Some((bond.namespace.clone(), bond.worker.clone()));
+    }
+    let name = worker.name.clone()?;
+    Some((effective_namespace(&worker.namespace).to_string(), name))
+}
+
 #[derive(Clone)]
 pub struct WorkerConnection {
     pub id: Uuid,
@@ -545,6 +603,9 @@ pub struct WorkerConnection {
     /// Protocol features declared on `engine::workers::register`.
     pub features: Arc<WorkerFeatures>,
     pub(crate) fx_bindings: crate::fx::context::FxBindings,
+    /// iii fx: the sealed run this connection is bound to, by its run token on the
+    /// sealed listener. Set before the first frame, never changed.
+    pub fx_seal: Option<Arc<crate::fx::seal::SealBond>>,
     /// The removed message types (`REMOVED_MESSAGES` in the engine) this
     /// connection was warned about, one bit each.
     pub removed_messages_warned: Arc<AtomicU8>,
@@ -634,6 +695,7 @@ impl WorkerConnection {
             reattach_token: Uuid::new_v4(),
             features: Arc::new(WorkerFeatures::default()),
             fx_bindings: Default::default(),
+            fx_seal: None,
             removed_messages_warned: Arc::new(AtomicU8::new(0)),
             removed_messages_pending: Arc::default(),
             inflight_depths: Arc::default(),
@@ -682,6 +744,7 @@ impl WorkerConnection {
             reattach_token: Uuid::new_v4(),
             features: Arc::new(WorkerFeatures::default()),
             fx_bindings: Default::default(),
+            fx_seal: None,
             removed_messages_warned: Arc::new(AtomicU8::new(0)),
             removed_messages_pending: Arc::default(),
             inflight_depths: Arc::default(),
@@ -1084,6 +1147,7 @@ mod tests {
             allow_function_registration: false,
             context: serde_json::json!({}),
             function_registration_prefix: None,
+            fx_seal: None,
         };
         let worker = WorkerConnection::with_session(tx, session);
         assert_eq!(

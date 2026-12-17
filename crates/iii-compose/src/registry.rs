@@ -944,6 +944,26 @@ impl ProjectPackage {
     }
 }
 
+/// The lowercase sha256 of the artifact `resolved` locks for `platform`, when the installed
+/// receipt of `container` names the same package, version and digest. The one rule by which
+/// an installed package is the locked one.
+pub(crate) fn installed_artifact(
+    packages: Option<&ProjectPackages>,
+    container: &str,
+    resolved: &ResolvedPackage,
+    platform: Platform,
+) -> Option<String> {
+    let entry = packages?.containers.get(container)?;
+    let artifact = resolved
+        .artifacts
+        .get(artifact_target(resolved, platform))?;
+    let digest = entry.sha256.strip_prefix("sha256:")?;
+    (entry.name == package_name(resolved)
+        && entry.version == resolved.version
+        && digest.eq_ignore_ascii_case(&artifact.sha256))
+    .then(|| artifact.sha256.to_ascii_lowercase())
+}
+
 /// Reads `.iii/workers/.packages.json` of the project in `compose_dir`; `None` when there is none.
 pub(crate) fn read_project_packages(compose_dir: &Path) -> Result<Option<ProjectPackages>> {
     let path = crate::build_record::workers_root(compose_dir).join(PROJECT_PACKAGES_FILE);

@@ -25,6 +25,8 @@ pub(super) struct Node {
     pub(super) live: bool,
     pub(super) grade: EarnedGrade,
     pub(super) ceiling: EarnedGrade,
+    /// Whether the owner had a live seal. Counts only while `live`.
+    pub(super) sealed: bool,
     pub(super) items: OwnItems,
     /// Local calls the engine learned from this function. Owned by this caller only.
     pub(super) learned: BTreeSet<FunctionId>,
@@ -35,6 +37,11 @@ pub(super) struct Node {
 }
 
 impl Node {
+    /// The grade this node gives a chain now (`run_grade`).
+    pub(super) fn run_grade(&self) -> EarnedGrade {
+        crate::run_grade(self.grade, self.ceiling, self.sealed && self.live)
+    }
+
     /// The functions this node calls: its `call` items and its learned calls.
     pub(super) fn targets(&self) -> BTreeSet<FunctionId> {
         self.items.calls.union(&self.learned).cloned().collect()
@@ -152,6 +159,7 @@ impl NamespaceGraph {
             live: true,
             grade: registration.grade,
             ceiling: registration.ceiling,
+            sealed: registration.sealed,
             items: registration.items,
             learned: BTreeSet::new(),
             foreign: BTreeSet::new(),
@@ -212,6 +220,28 @@ impl NamespaceGraph {
             self.invalidate(id);
         }
         !changed.is_empty()
+    }
+
+    /// Sets the ceiling of every disconnected registration of `owner`, and publishes
+    /// once. Callers keep reading a retained node: a breach recorded after its owner
+    /// left must reach them, and so must its clear. Returns whether any ceiling changed.
+    pub fn set_retained_ceiling(&mut self, owner: &str, ceiling: EarnedGrade) -> bool {
+        let mut changed = Vec::new();
+        for (id, node) in &mut self.nodes {
+            if !node.live && node.owner == owner && node.ceiling != ceiling {
+                node.ceiling = ceiling;
+                changed.push(id.clone());
+            }
+        }
+        for id in &changed {
+            self.invalidate(id);
+        }
+        !changed.is_empty()
+    }
+
+    /// Whether any registration of `owner`, live or retained, is in the graph.
+    pub fn has_owner(&self, owner: &str) -> bool {
+        self.nodes.values().any(|node| node.owner == owner)
     }
 
     /// Records that `caller` called `callee`. Idempotent: `Ok(false)` when the
@@ -309,6 +339,51 @@ impl NamespaceGraph {
         }
         self.invalidate(id);
         Ok(true)
+    }
+
+    /// Sets whether every live registration of `owner` has a live seal, and
+    /// publishes once. A disconnected registration keeps its mark, which counts
+    /// for nothing while it is not live. Returns whether any mark changed.
+    pub fn set_owner_seal(&mut self, owner: &str, sealed: bool) -> bool {
+        let mut changed = Vec::new();
+        for (id, node) in &mut self.nodes {
+            if node.live && node.owner == owner && node.sealed != sealed {
+                node.sealed = sealed;
+                changed.push(id.clone());
+            }
+        }
+        for id in &changed {
+            self.invalidate(id);
+        }
+        !changed.is_empty()
+    }
+
+    /// Sets the seal mark of every live registration from `sealed`, asked once
+    /// per owner, and publishes once. Returns whether any mark changed.
+    pub fn set_seals(&mut self, mut sealed: impl FnMut(&str) -> bool) -> bool {
+        let mut marks: BTreeMap<String, bool> = BTreeMap::new();
+        let mut changed = Vec::new();
+        for (id, node) in &mut self.nodes {
+            if !node.live {
+                continue;
+            }
+            let mark = match marks.get(&node.owner) {
+                Some(mark) => *mark,
+                None => {
+                    let mark = sealed(&node.owner);
+                    marks.insert(node.owner.clone(), mark);
+                    mark
+                }
+            };
+            if node.sealed != mark {
+                node.sealed = mark;
+                changed.push(id.clone());
+            }
+        }
+        for id in &changed {
+            self.invalidate(id);
+        }
+        !changed.is_empty()
     }
 
     /// Adds a local learned edge. `false` when it is already there.
@@ -464,6 +539,7 @@ mod tests {
             owner: "worker".into(),
             grade: EarnedGrade::Declared,
             ceiling: EarnedGrade::Declared,
+            sealed: false,
             items: OwnItems::default(),
         };
         assert_eq!(
@@ -477,6 +553,7 @@ mod tests {
             Ok((Outcome::Replaced, false))
         );
         assert!(!graph.set_owner_ceiling("worker", EarnedGrade::Declared));
+        assert!(!graph.set_owner_seal("worker", false));
         assert!(!graph.set_hosted(&id, false));
         assert!(Arc::ptr_eq(&snapshot, &graph.snapshot()));
     }

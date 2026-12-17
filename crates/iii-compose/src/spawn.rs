@@ -46,13 +46,13 @@ use crate::manifest::StartSpec;
 ///   canonical parent of that file.
 /// - `III_CONFIG_NAME` identifies the configuration service entry. Compose
 ///   injects the merged execution value there without persisting overrides.
-/// - `III_SANDBOX_WORKER_TOKEN` and `III_SANDBOX_HOST_ROOTS` are not declared
-///   in the compose file at all: `sandbox::adapter_env` sets them on
+/// - `III_SANDBOX_WORKER_TOKEN`, `III_SANDBOX_HOST_ROOTS` and `III_SANDBOX_PROJECT_ROOT` are
+///   not declared in the compose file at all: `sandbox::adapter_env` sets them on
 ///   the sandbox adapter container and nowhere else. The token authenticates
-///   the engine to the adapter's `worker::*` functions and the roots bound the
-///   host directories a VM may mount. A value from the machine or from
-///   `environment` would put the token in another container, or in a VM guest
-///   whose environment starts from the host's, or widen the roots.
+///   the engine to the adapter's `worker::*` functions, the roots bound the
+///   host directories a VM may mount, and the project root bounds sealed mounts. A value from
+///   the machine or from `environment` would put the token in another container, or in a VM
+///   guest whose environment starts from the host's, or widen the roots.
 /// - `III_BUILD_DIR`, `III_BUILD_TIMEOUT_MS`, `III_BUILD_COMPOSE_FILE`, `III_PACKAGE_DIR` and
 ///   `III_PACKAGE_NAME` are what `iii call sandbox::build` and `iii call sandbox::start` read (spec 8.3), and
 ///   what a bundle on the host is handed (spec 7.5): Compose sets them, never the file.
@@ -61,7 +61,7 @@ use crate::manifest::StartSpec;
 ///   value from the machine would give every worker the effects of one.
 /// - `III_FX` carries the worker's trust ceiling ([`crate::fx::trust`]) and, when assigned, its
 ///   expanded `fx.tiers`. A value from the worker's environment must not override this policy.
-pub const RESERVED_ENV: [&str; 20] = [
+pub const RESERVED_ENV: [&str; 21] = [
     "III_URL",
     "III_NAMESPACE",
     "III_COMPOSE_NAMESPACE",
@@ -71,6 +71,7 @@ pub const RESERVED_ENV: [&str; 20] = [
     "III_WORKER_NAME",
     "III_SANDBOX_WORKER_TOKEN",
     "III_SANDBOX_HOST_ROOTS",
+    "III_SANDBOX_PROJECT_ROOT",
     crate::vm_call::BUILD_DIR_ENV,
     crate::vm_call::BUILD_TIMEOUT_ENV,
     crate::vm_call::BUILD_BASE_IMAGE_ENV,
@@ -744,10 +745,12 @@ mod tests {
         assert!(
             is_reserved_env("III_SANDBOX_WORKER_TOKEN")
                 && is_reserved_env("III_SANDBOX_HOST_ROOTS")
+                && is_reserved_env("III_SANDBOX_PROJECT_ROOT")
         );
         let host = env_of(&[
             ("III_SANDBOX_WORKER_TOKEN", "leak"),
             ("III_SANDBOX_HOST_ROOTS", "/"),
+            ("III_SANDBOX_PROJECT_ROOT", "/"),
         ]);
         let no_env = BTreeMap::new();
         for start in [
@@ -760,6 +763,7 @@ mod tests {
             let plan = spawn_plan_with_env(&ctx(&start, None, &no_env), host.clone());
             assert!(!plan.env.contains_key("III_SANDBOX_WORKER_TOKEN"));
             assert!(!plan.env.contains_key("III_SANDBOX_HOST_ROOTS"));
+            assert!(!plan.env.contains_key("III_SANDBOX_PROJECT_ROOT"));
         }
 
         let start = StartSpec::Shell("./adapter".to_string());
@@ -775,6 +779,7 @@ mod tests {
             plan.env["III_SANDBOX_HOST_ROOTS"],
             adapter["III_SANDBOX_HOST_ROOTS"]
         );
+        assert_eq!(plan.env["III_SANDBOX_PROJECT_ROOT"], "/srv/app");
     }
 
     #[cfg(windows)]

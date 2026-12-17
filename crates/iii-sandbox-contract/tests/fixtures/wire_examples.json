@@ -16,7 +16,8 @@
       "worker.mounts",
       "worker.seal"
     ],
-    "boundaries": ["vm", "jail"]
+    "boundaries": ["vm", "jail"],
+    "seal_limits": { "files": null, "folders": null, "mixed": true, "writable_folders": true }
   },
   "AdapterInfo@1.7": {
     "adapter": "sandbox-libkrun",
@@ -40,6 +41,7 @@
       "worker.mounts"
     ]
   },
+  "SealLimits": { "files": null, "folders": null, "mixed": true, "writable_folders": true },
   "RouterInfo": {
     "adapter": "sandbox-libkrun",
     "namespace": "sandbox-libkrun",
@@ -49,7 +51,8 @@
       "adapter_version": "1.0.0",
       "contract": { "major": 1, "minor": 8 },
       "features": ["worker.scoped_auth"],
-      "boundaries": ["vm"]
+      "boundaries": ["vm"],
+      "seal_unavailable": ["cgroup: no delegated cgroup v2 parent with cpu memory pids"]
     }
   },
   "WorkerPrepareRequest": {

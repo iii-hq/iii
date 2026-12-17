@@ -30,10 +30,17 @@
 //! operator set: see [`author_may_place`].
 
 mod address;
+pub mod checks;
+pub mod config_refs;
 mod diagnostic;
+pub mod guest_env;
 mod interface;
 mod merge;
+pub mod package;
 mod path;
+pub mod protect;
+pub mod run;
+pub mod start;
 #[cfg(test)]
 mod tests;
 
@@ -44,6 +51,13 @@ use iii_sandbox_contract::{SealDestination, SealId, SealMount, WorkerMount, Work
 use serde::Serialize;
 
 pub use diagnostic::{DiagnosticCode, KeyRef, SealDiagnostic, SealNote};
+
+/// The exit code of a managed engine whose sealed listener port another process took after
+/// Compose picked it: Compose starts the engine again on another port.
+pub const ENGINE_EXIT_SEALED_PORT_IN_USE: i32 = 75;
+/// The start of the stderr line a managed engine writes when its sealed listener step ends
+/// without a port race: `accepting`, or `unavailable` when the engine seals no worker.
+pub const ENGINE_SEALED_LISTENER_LINE: &str = "iii-fx-sealed-listener:";
 
 use self::address::{Origin, Values};
 use self::interface::{Claim, Want};

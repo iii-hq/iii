@@ -40,6 +40,7 @@ fn session(engine: &Engine, allow: bool, hook: bool) -> Session {
         allow_function_registration: allow,
         context: Value::Null,
         function_registration_prefix: Some("tenant".into()),
+        fx_seal: None,
     }
 }
 

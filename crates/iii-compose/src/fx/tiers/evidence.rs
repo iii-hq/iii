@@ -53,6 +53,9 @@ pub(super) struct EntryEvidence<'a> {
 
 pub(super) struct Evidence {
     pub snapshot: Arc<Snapshot>,
+    /// The same graph as if each `fx.sealed` worker held a live seal. Offline
+    /// this is a requirement, never earned evidence.
+    pub sealed_snapshot: Arc<Snapshot>,
     definitions: BTreeMap<FunctionId, Result<Recorded, String>>,
     calls: BTreeMap<String, Calls>,
 }
@@ -187,8 +190,11 @@ impl Evidence {
             };
             definitions.insert(id, definition);
         }
+        let snapshot = graph.snapshot();
+        graph.set_seals(|owner| compose.containers.get(owner).is_some_and(|c| c.fx.sealed));
         Ok(Self {
-            snapshot: graph.snapshot(),
+            snapshot,
+            sealed_snapshot: graph.snapshot(),
             definitions,
             calls,
         })
@@ -204,6 +210,38 @@ impl Evidence {
 
     pub(super) fn definition(&self, id: &FunctionId) -> Result<&Recorded, String> {
         self.definitions.get(id).ok_or_else(|| format!("no local interface definition for '{id}'; its owner or hosted status cannot be determined offline"))?.as_ref().map_err(Clone::clone)
+    }
+
+    /// The containers on the chain of `start` whose functions earn enforced only
+    /// with their seal, in name order. A copy's source and a copied call's target count by
+    /// their own grade only: the copy guard reads nothing they call or copy.
+    pub fn sealed_workers(&self, start: &FunctionId) -> Vec<String> {
+        let mut workers = BTreeSet::new();
+        let mut expanded = BTreeSet::new();
+        // Each id, and whether its calls and copies are on the chain too.
+        let mut pending = vec![(start, true)];
+        while let Some((id, expand)) = pending.pop() {
+            if let Some(view) = self.sealed_snapshot.function(id)
+                && view.run_grade() == EarnedGrade::Enforced
+            {
+                workers.insert(view.owner.clone());
+            }
+            if !expand || !expanded.insert(id) {
+                continue;
+            }
+            let Ok(recorded) = self.definition(id) else {
+                continue;
+            };
+            let items = &recorded.registration.items;
+            pending.extend(items.calls.iter().map(|id| (id, true)));
+            for copy in &items.copies {
+                pending.push((&copy.from, false));
+                if let Fact::Call(target) = &copy.fact {
+                    pending.push((target, false));
+                }
+            }
+        }
+        workers.into_iter().collect()
     }
 
     // The graph can grant Unknown facts explicitly. First ensure the entry relies
@@ -412,24 +450,13 @@ fn interface_problem(
         let Some(resolved) = &container.resolved_package else {
             return Some("no matching Compose lock entry for the package".into());
         };
-        let target = registry::artifact_target(resolved, vm_binary::platform(container));
-        let name = resolved.alias_of.as_deref().unwrap_or(&resolved.name);
         let packages = match packages {
             Ok(packages) => packages,
             Err(reason) => return Some(reason.into()),
         };
-        let matches = packages
-            .and_then(|packages| packages.containers.get(key))
-            .is_some_and(|entry| {
-                entry.name == name
-                    && entry.version == resolved.version
-                    && resolved.artifacts.get(target).is_some_and(|artifact| {
-                        entry
-                            .sha256
-                            .strip_prefix("sha256:")
-                            .is_some_and(|digest| digest.eq_ignore_ascii_case(&artifact.sha256))
-                    })
-            });
+        let matches =
+            registry::installed_artifact(packages, key, resolved, vm_binary::platform(container))
+                .is_some();
         return (!matches).then(|| "no installed package receipt matches the locked artifact; cannot establish that its interface belongs to this selection".into());
     }
     let source = interface.get("source")?;

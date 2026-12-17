@@ -2975,6 +2975,7 @@ async fn bridge_migration_uses_remote_authority_and_preserves_raw_cache() {
         .get_fn(ConfigurationGetInput {
             id: "readable".into(),
             raw: true,
+            caller_worker_id: None,
         })
         .await
     else {
@@ -2985,7 +2986,8 @@ async fn bridge_migration_uses_remote_authority_and_preserves_raw_cache() {
         local
             .get_fn(ConfigurationGetInput {
                 id: "legacy".into(),
-                raw: true
+                raw: true,
+                caller_worker_id: None,
             })
             .await,
         FunctionResult::Failure(_)
@@ -3104,6 +3106,7 @@ async fn bridge_relays_remote_configuration_changes_to_local_listeners() {
         .get_fn(ConfigurationGetInput {
             id: "relayed".into(),
             raw: false,
+            caller_worker_id: None,
         })
         .await
     else {

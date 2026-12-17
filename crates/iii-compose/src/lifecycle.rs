@@ -273,9 +273,79 @@ impl From<ComposeError> for StartFailure {
     }
 }
 
-/// One supervised container: a local process group. A VM container is one too: the
-/// `iii call sandbox::start` that boots its VM (spec 7.6).
-pub type Child = Supervised;
+/// One supervised container: a local process group (a VM container's is the
+/// `iii call sandbox::start` that boots its VM, spec 7.6), or a sealed run that the daemon
+/// drives itself (iii fx, `fx.sealed`).
+pub enum Child {
+    Process(Supervised),
+    Sealed(crate::fx::seal::run::SealedRun),
+}
+
+impl From<Supervised> for Child {
+    fn from(process: Supervised) -> Self {
+        Self::Process(process)
+    }
+}
+
+impl Child {
+    pub fn poll(&self) -> crate::process::Outcome {
+        match self {
+            Self::Process(process) => process.poll(),
+            Self::Sealed(run) => run.poll(),
+        }
+    }
+
+    /// Stops it; a sealed run is revoked first, as stopped.
+    pub async fn stop(&self, grace: Duration) {
+        self.stop_for(iii_sandbox_contract::SealRevokeReason::Stop, grace)
+            .await;
+    }
+
+    /// [`Self::stop`] with the reason a sealed run is revoked for.
+    pub async fn stop_for(&self, reason: iii_sandbox_contract::SealRevokeReason, grace: Duration) {
+        match self {
+            Self::Process(process) => {
+                process.stop(grace).await;
+            }
+            Self::Sealed(run) => run.stop(reason, grace).await,
+        }
+    }
+
+    /// Whether a previous daemon spawned it. A sealed run is never adopted.
+    pub fn is_adopted(&self) -> bool {
+        matches!(self, Self::Process(process) if process.is_adopted())
+    }
+
+    /// The boundary of a sealed run; `None` for a process.
+    pub fn boundary(&self) -> Option<iii_sandbox_contract::SealBoundary> {
+        match self {
+            Self::Process(_) => None,
+            Self::Sealed(run) => run.sealed_boundary(),
+        }
+    }
+
+    /// The local process; `None` for a sealed run.
+    pub fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Process(process) => Some(process.pid),
+            Self::Sealed(_) => None,
+        }
+    }
+
+    /// Why a sealed run ended on its own, or did not stop; `None` for a process.
+    pub fn seal_failure(&self) -> Option<crate::fx::seal::checks::Refusal> {
+        match self {
+            Self::Process(_) => None,
+            Self::Sealed(run) => run.failure(),
+        }
+    }
+
+    /// iii fx: [`Self::seal_failure`] when the adapter did not confirm the stop of the sealed run.
+    pub fn unconfirmed_stop(&self) -> Option<crate::fx::seal::checks::Refusal> {
+        self.seal_failure()
+            .filter(|failure| failure.code == crate::fx::seal::checks::STOP_UNCONFIRMED)
+    }
+}
 
 /// Containers currently supervised by this daemon, keyed by container id.
 pub type Children = BTreeMap<String, Child>;
@@ -453,14 +523,36 @@ async fn up_scoped(
         // Bounded: a wave may hold every container in the file, and each one
         // can be a download, a process, or a VM. An operator's machine should
         // not have to survive all of them at once.
+        // iii fx: an earlier sealed stop the adapter did not confirm is settled first.
+        let unresolved: BTreeMap<String, Option<crate::state::VmRecord>> = starting
+            .iter()
+            .filter_map(|key| {
+                let record = records.get(key);
+                holds_unconfirmed_stop(record).then(|| {
+                    (
+                        key.clone(),
+                        record.and_then(|record| record.sealed_run.clone()),
+                    )
+                })
+            })
+            .collect();
         let mut outcomes = futures::stream::iter(starting.into_iter().map(|key| {
             let shutdown = shutdown.clone();
             let start_operation_id = operation_id.clone();
+            let unresolved = unresolved.get(&key).cloned();
             async move {
                 let began = Instant::now();
+                // An undelivered final page does not hold the start: the daemon log names it.
+                if let Some(boot) = unresolved
+                    && let Stop::Unconfirmed(failure) =
+                        settle_unconfirmed_stop(ctx, &key, boot.as_ref()).await
+                {
+                    let error = sealed_refusal(&key, failure);
+                    return (key, began.elapsed(), StartAttempt::Failed(error), true);
+                }
                 let outcome =
                     start_one_with_retries(ctx, &key, shutdown, Some(&start_operation_id)).await;
-                (key, began.elapsed(), outcome)
+                (key, began.elapsed(), outcome, false)
             }
         }))
         .buffer_unordered(max_parallel_workers);
@@ -469,7 +561,7 @@ async fn up_scoped(
         // the already-launched wave before rollback so no child is orphaned.
         let mut failure: Option<(String, ComposeError)> = None;
         let mut interrupted = false;
-        while let Some((key, took, outcome)) = outcomes.next().await {
+        while let Some((key, took, outcome, held)) = outcomes.next().await {
             let key = &key;
             match outcome {
                 StartAttempt::Ready {
@@ -509,7 +601,11 @@ async fn up_scoped(
                         error.code(),
                         &strip_container_prefix(&error.to_string(), key),
                     );
-                    record_start_failure(ctx, records, key, &error);
+                    if held {
+                        record_unconfirmed(records, key, &error);
+                    } else {
+                        record_start_failure(ctx, records, key, &error);
+                    }
                     results.push(ContainerResult {
                         container: key.clone(),
                         state: ChildStatus::Failed,
@@ -519,7 +615,7 @@ async fn up_scoped(
                     if let Some(operation) = crate::operation::active(&operation_id) {
                         operation.emit(Some(key), "failed", error.to_string()).await;
                     }
-                    if is_required(ctx.file, key) {
+                    if fails_operation(ctx.file, key, &error) {
                         if failure.is_none() {
                             failure = Some((key.clone(), error));
                         }
@@ -607,11 +703,71 @@ fn is_required(file: &ComposeFile, key: &str) -> bool {
         .is_none_or(|container| container.required)
 }
 
+/// [`is_required`] for a failure with `error`. iii fx: an unconfirmed sealed stop, or a sealed
+/// start the adapter did not answer, fails the operation for any container, as the run may
+/// still hold its grants.
+fn fails_operation(file: &ComposeFile, key: &str, error: &ComposeError) -> bool {
+    is_required(file, key) || leaves_a_boot(&OpError::from(error))
+}
+
 /// Drops a leading `container '<name>': ` from a message that is already being
 /// printed under that container's name.
 fn strip_container_prefix(message: &str, container: &str) -> String {
     let prefix = format!("container '{container}': ");
     message.strip_prefix(&prefix).unwrap_or(message).to_string()
+}
+
+/// iii fx: records the unconfirmed sealed stop `error` of container `key`. The record keeps the
+/// boot of the run, which a later check that the run ended asks about.
+fn record_unconfirmed(
+    records: &mut BTreeMap<String, ChildRecord>,
+    key: &str,
+    error: &ComposeError,
+) {
+    let record = records
+        .entry(key.to_string())
+        .or_insert_with(|| ChildRecord {
+            pid: None,
+            birth: None,
+            vm: None,
+            status: ChildStatus::Failed,
+            started_at: crate::state::now_unix(),
+            last_error: None,
+            sealed_run: None,
+        });
+    record.status = ChildStatus::Failed;
+    record.last_error = Some(error.to_string());
+}
+
+/// The record of `child`, ready or not. iii fx: a sealed run's holds its exact boot at the
+/// project's adapter.
+pub(crate) fn record_of(ctx: &LifecycleCtx<'_>, child: &Child, status: ChildStatus) -> ChildRecord {
+    let mut record = ChildRecord::from_child(child, status);
+    if let Child::Sealed(run) = child {
+        record.sealed_run = Some(crate::state::VmRecord {
+            adapter: crate::sandbox::adapter_name(ctx.file).to_string(),
+            namespace: ctx.project_namespace.to_string(),
+            vm_id: run.run().vm_id.clone(),
+            instance: run.run().instance.get(),
+        });
+    }
+    record
+}
+
+/// The record of a supervisor attempt that failed: the supervisor retries, or marks the
+/// container Failed only after its dependents are down. iii fx: a sealed stop the attempt did
+/// not confirm, or a boot of it that may still run, is a hold at once, so a shutdown that skips
+/// that cascade keeps it.
+fn record_supervised_failure(
+    records: &mut BTreeMap<String, ChildRecord>,
+    key: &str,
+    error: &ComposeError,
+) {
+    if leaves_a_boot(&OpError::from(error)) {
+        record_unconfirmed(records, key, error);
+    } else if let Some(record) = records.get_mut(key) {
+        record.last_error = Some(error.to_string());
+    }
 }
 
 /// A start that never registered leaves no child, so only its record keeps
@@ -631,11 +787,14 @@ fn record_start_failure(
             status: ChildStatus::Failed,
             started_at: crate::state::now_unix(),
             last_error: None,
+            sealed_run: None,
         });
     record.status = ChildStatus::Failed;
     record.last_error = Some(error.to_string());
     // A 0.26 VM this start stopped is forgotten; one it could not stop is asked again next time.
     record.vm = ctx.legacy_vm(key);
+    // iii fx: the boot of an earlier run does not stand for this start.
+    record.sealed_run = None;
 }
 
 /// Stops one container and starts it again, touching nothing else.
@@ -755,9 +914,11 @@ async fn restart_one_inner(
     retry: Option<(u32, u32)>,
     cancel_replacement: bool,
 ) -> Option<OpResult> {
+    // Boxed: the stop and the start of one container make a deep future, and every caller of a
+    // restart (an edit, an update, the supervisor) would hold it in its own frame.
     report::in_project_scope(
         &ctx.file.path,
-        restart_one_scoped(
+        Box::pin(restart_one_scoped(
             ctx,
             children,
             records,
@@ -766,7 +927,7 @@ async fn restart_one_inner(
             shutdown,
             retry,
             cancel_replacement,
-        ),
+        )),
     )
     .await
 }
@@ -806,48 +967,84 @@ async fn restart_one_scoped(
         report::plan_labeled(&[(key.to_string(), 0)], &version_labels(ctx.file, [key]));
     }
     emit(&operation_id, key, "stopping", "stopping").await;
-    let stopped = stop_one(ctx, children, records, key).await;
-
-    // The child is gone, but the engine learns that from a socket closing and
-    // not from us. Starting into that window makes the replacement collide
-    // with the corpse of its predecessor and fail CONTAINER_NAME_TAKEN, which
-    // is the honest answer to the wrong question. `down` then `up` never saw
-    // this because re-reading the project happened to take long enough.
-    //
-    // The VM of a dead `iii call sandbox::start` stays up under the name. A supervised
-    // retry has no release to wait for, as its command reattaches; a restart
-    // someone asked for, after an edit say, boots that VM anew.
-    let released = async {
-        if retry.is_none() {
-            crate::sandbox::stop_own_vm(ctx, key).await;
-        } else if crate::sandbox::own_vm_running(ctx, key).await.is_some() {
-            return Ok(());
+    // iii fx: a sealed run is revoked as reconfigured, then stopped, and its final page sent,
+    // before the start below arms its new seal.
+    let stop = stop_one_for(
+        ctx,
+        children,
+        records,
+        key,
+        iii_sandbox_contract::SealRevokeReason::Reconfigure,
+    )
+    .await;
+    let stopped = !matches!(stop, Stop::Absent);
+    // iii fx: a sealed run whose stop the adapter did not confirm, now or before, may still run:
+    // it stays failed, and the new one never starts.
+    let unresolved = match stop {
+        Stop::Unconfirmed(failure) => Some(sealed_refusal(key, failure)),
+        // An undelivered final page does not hold the start: the daemon log names it.
+        Stop::Absent if holds_unconfirmed_stop(records.get(key)) => {
+            let boot = records
+                .get(key)
+                .and_then(|record| record.sealed_run.clone());
+            match settle_unconfirmed_stop(ctx, key, boot.as_ref()).await {
+                Stop::Unconfirmed(failure) => Some(sealed_refusal(key, failure)),
+                Stop::Absent | Stop::Stopped | Stop::Failed(_) => None,
+            }
         }
-        await_name_release(ctx, key).await
+        Stop::Absent | Stop::Stopped | Stop::Failed(_) => None,
     };
-    let replacement_shutdown = match shutdown.filter(|_| cancel_replacement) {
-        Some(signal) => signal.or(ctx.shutdown.signal()),
-        None => ctx.shutdown.signal(),
-    };
-    let Some(released) = replacement_shutdown.run(released).await else {
-        report::plan_done();
-        return None;
-    };
-    if let Err(error) = released {
-        report::failed(key, error.code(), &error.to_string());
-        report::plan_done();
-        report::summary_failed("restart", error.code(), began.elapsed());
-        return Some(failed_op(operation_id, Some(key), &error));
-    }
+    let held = unresolved.is_some();
+    let (outcome, took) = if let Some(error) = unresolved {
+        (StartAttempt::Failed(error), Duration::ZERO)
+    } else {
+        // The child is gone, but the engine learns that from a socket closing and
+        // not from us. Starting into that window makes the replacement collide
+        // with the corpse of its predecessor and fail CONTAINER_NAME_TAKEN, which
+        // is the honest answer to the wrong question. `down` then `up` never saw
+        // this because re-reading the project happened to take long enough.
+        //
+        // The VM of a dead `iii call sandbox::start` stays up under the name. A supervised
+        // retry has no release to wait for, as its command reattaches; a restart
+        // someone asked for, after an edit say, boots that VM anew. A sealed run never reattaches.
+        let sealed = ctx
+            .file
+            .containers
+            .get(key)
+            .is_some_and(|container| container.fx.sealed);
+        let released = async {
+            if retry.is_none() || sealed {
+                // A sealed start checks this stop again, before it goes on.
+                crate::sandbox::stop_own_vm(ctx, key).await;
+            } else if crate::sandbox::own_vm_running(ctx, key).await.is_some() {
+                return Ok(());
+            }
+            await_name_release(ctx, key).await
+        };
+        let replacement_shutdown = match shutdown.filter(|_| cancel_replacement) {
+            Some(signal) => signal.or(ctx.shutdown.signal()),
+            None => ctx.shutdown.signal(),
+        };
+        let Some(released) = replacement_shutdown.run(released).await else {
+            report::plan_done();
+            return None;
+        };
+        if let Err(error) = released {
+            report::failed(key, error.code(), &error.to_string());
+            report::plan_done();
+            report::summary_failed("restart", error.code(), began.elapsed());
+            return Some(failed_op(operation_id, Some(key), &error));
+        }
 
-    report::starting(key, "starting");
-    emit(&operation_id, key, "starting", "starting worker").await;
-    let started = Instant::now();
-    // Public individual restarts finish their replacement. Preparation's explicit signal
-    // instead drains the replacement, as daemon shutdown does, without dropping ownership.
-    let outcome =
-        start_one_attempt(ctx, key, Some(replacement_shutdown), Some(&operation_id)).await;
-    let took = started.elapsed();
+        report::starting(key, "starting");
+        emit(&operation_id, key, "starting", "starting worker").await;
+        let started = Instant::now();
+        // Public individual restarts finish their replacement. Preparation's explicit signal
+        // instead drains the replacement, as daemon shutdown does, without dropping ownership.
+        let outcome =
+            start_one_attempt(ctx, key, Some(replacement_shutdown), Some(&operation_id)).await;
+        (outcome, started.elapsed())
+    };
 
     let result = match outcome {
         StartAttempt::Ready {
@@ -878,16 +1075,14 @@ async fn restart_one_scoped(
             );
             emit(&operation_id, key, "failed", &error.to_string()).await;
             if retry.is_some() {
-                // A supervisor attempt: it retries, or marks the container
-                // Failed only after its dependents are down.
-                if let Some(record) = records.get_mut(key) {
-                    record.last_error = Some(error.to_string());
-                }
+                record_supervised_failure(records, key, &error);
+            } else if held {
+                record_unconfirmed(records, key, &error);
             } else {
                 record_start_failure(ctx, records, key, &error);
             }
             report::plan_done();
-            let required = is_required(ctx.file, key);
+            let required = fails_operation(ctx.file, key, &error);
             if required {
                 report::summary_failed("restart", error.code(), began.elapsed());
             } else {
@@ -972,12 +1167,29 @@ async fn remove_one_scoped(
     }
 
     report::plan(&[(key.to_string(), 0)]);
-    let changed = children.contains_key(key);
+    let mut changed = children.contains_key(key);
+    // iii fx: an unconfirmed stop of a sealed run fails the remove, which still goes on.
+    let mut error = None;
     if changed {
         report::starting(key, "stopping");
         emit(&operation_id, key, "stopping", "stopping").await;
-        stop_one(ctx, children, records, key).await;
-        report::stopped(key);
+        error = stop_one(ctx, children, records, key).await.into_error(key);
+        match &error {
+            Some(error) => report_stop_failed(&operation_id, key, error).await,
+            None => report::stopped(key),
+        }
+    } else if holds_unconfirmed_stop(records.get(key)) {
+        // iii fx: a sealed stop an earlier operation did not confirm is settled first.
+        let boot = records
+            .get(key)
+            .and_then(|record| record.sealed_run.clone());
+        let stop = settle_unconfirmed_stop(ctx, key, boot.as_ref()).await;
+        changed = !matches!(stop, Stop::Unconfirmed(_));
+        error = stop.into_error(key);
+        match &error {
+            Some(error) => report_stop_failed(&operation_id, key, error).await,
+            None => report::stopped(key),
+        }
     } else {
         report::unchanged(key, "not running");
     }
@@ -989,8 +1201,18 @@ async fn remove_one_scoped(
     // into the build directory removed below.
     // Held to the end of the remove: a start or rebuild of it that takes the slot gives up.
     let _stopping = crate::build_step::stop(&ctx.file.path, key).await;
-    let vm = records
-        .remove(key)
+    // iii fx: the record of a sealed run that may still run stays, also for a key the file no
+    // longer declares: no new run of the key starts until it settles. A key no longer declared
+    // settles only once it is declared again.
+    let unconfirmed = error
+        .as_ref()
+        .is_some_and(|error| error.code() == crate::fx::seal::checks::STOP_UNCONFIRMED);
+    let record = if unconfirmed {
+        records.get(key).cloned()
+    } else {
+        records.remove(key)
+    };
+    let vm = record
         .and_then(|record| record.vm)
         .or_else(|| ctx.legacy_vm(key));
     ctx.forget_legacy_vm(key);
@@ -1033,20 +1255,32 @@ async fn remove_one_scoped(
         );
     }
     report::plan_done();
-    report::summary_ok("remove", usize::from(changed), 1, began.elapsed());
+    let error = error.as_ref().map(OpError::from);
+    match &error {
+        Some(error) => report::summary_failed("remove", &error.code, began.elapsed()),
+        None => report::summary_ok("remove", usize::from(changed), 1, began.elapsed()),
+    }
     emit(&operation_id, key, "removed", "removed").await;
 
     OpResult {
         operation_id,
-        status: OpStatus::Ok,
+        status: if error.is_some() {
+            OpStatus::Failed
+        } else {
+            OpStatus::Ok
+        },
         changed,
         containers: vec![ContainerResult {
             container: key.to_string(),
-            state: ChildStatus::Stopped,
+            state: if error.is_some() {
+                ChildStatus::Failed
+            } else {
+                ChildStatus::Stopped
+            },
             changed,
-            error: None,
+            error: error.clone(),
         }],
-        primary_error: None,
+        primary_error: error,
     }
 }
 
@@ -1127,7 +1361,47 @@ async fn down_scoped(
         if !children.contains_key(&key) {
             // The VM of a killed `iii call sandbox::start` stays up until its lease ends, and the
             // next `up` would reattach to it.
-            let changed = crate::sandbox::stop_own_vm(ctx, &key).await;
+            // iii fx: a sealed stop the adapter did not confirm, now or before, stays failed
+            // until the adapter says that the run ended.
+            let (changed, error) = if holds_unconfirmed_stop(records.get(&key)) {
+                let boot = records
+                    .get(&key)
+                    .and_then(|record| record.sealed_run.clone());
+                let stop = settle_unconfirmed_stop(ctx, &key, boot.as_ref()).await;
+                (!matches!(stop, Stop::Unconfirmed(_)), stop.into_error(&key))
+            } else {
+                let sealed = ctx
+                    .file
+                    .containers
+                    .get(&key)
+                    .is_some_and(|container| container.fx.sealed);
+                match crate::sandbox::stop_own_vm(ctx, &key).await {
+                    crate::sandbox::VmStop::None => (false, None),
+                    crate::sandbox::VmStop::Unconfirmed if sealed => {
+                        (true, Some(earlier_run_unconfirmed(&key)))
+                    }
+                    crate::sandbox::VmStop::Stopped | crate::sandbox::VmStop::Unconfirmed => {
+                        (true, None)
+                    }
+                }
+            };
+            if let Some(error) = error {
+                report_stop_failed(&operation_id, &key, &error).await;
+                record_unconfirmed(records, &key, &error);
+                // iii fx: a settled stop leaves no boot to ask about.
+                if error.code() != crate::fx::seal::checks::STOP_UNCONFIRMED
+                    && let Some(record) = records.get_mut(&key)
+                {
+                    record.sealed_run = None;
+                }
+                results.push(ContainerResult {
+                    container: key,
+                    state: ChildStatus::Failed,
+                    changed,
+                    error: Some(OpError::from(&error)),
+                });
+                continue;
+            }
             if changed {
                 let _ = await_name_release(ctx, &key).await;
                 report::stopped(&key);
@@ -1150,14 +1424,25 @@ async fn down_scoped(
         }
         report::starting(&key, "stopping");
         emit(&operation_id, &key, "stopping", "stopping").await;
-        stop_one(ctx, children, records, &key).await;
-        report::stopped(&key);
-        emit(&operation_id, &key, "stopped", "stopped").await;
+        let error = stop_one(ctx, children, records, &key)
+            .await
+            .into_error(&key);
+        match &error {
+            Some(error) => report_stop_failed(&operation_id, &key, error).await,
+            None => {
+                report::stopped(&key);
+                emit(&operation_id, &key, "stopped", "stopped").await;
+            }
+        }
         results.push(ContainerResult {
             container: key,
-            state: ChildStatus::Stopped,
+            state: if error.is_some() {
+                ChildStatus::Failed
+            } else {
+                ChildStatus::Stopped
+            },
             changed: true,
-            error: None,
+            error: error.as_ref().map(OpError::from),
         });
     }
 
@@ -1167,13 +1452,22 @@ async fn down_scoped(
         .collect::<Vec<_>>();
     report::retries_cancelled(&cancelled);
     let changed = results.iter().filter(|result| result.changed).count();
-    report::summary_ok("down", changed, results.len(), began.elapsed());
+    // iii fx: a sealed run whose stop is not confirmed may still run: the operation fails.
+    let primary_error = results.iter().find_map(|result| result.error.clone());
+    match &primary_error {
+        Some(error) => report::summary_failed("down", &error.code, began.elapsed()),
+        None => report::summary_ok("down", changed, results.len(), began.elapsed()),
+    }
     OpResult {
         operation_id,
-        status: OpStatus::Ok,
+        status: if primary_error.is_some() {
+            OpStatus::Failed
+        } else {
+            OpStatus::Ok
+        },
         changed: changed > 0,
         containers: results,
-        primary_error: None,
+        primary_error,
     }
 }
 
@@ -1250,10 +1544,7 @@ async fn start_one_with_retries(
                 .emit(
                     Some(key),
                     "retrying",
-                    format!(
-                        "waiting before attempt {next_attempt} of {}",
-                        restart_config.max_attempts
-                    ),
+                    retry_wait_detail(key, next_attempt, restart_config.max_attempts, &error),
                 )
                 .await;
         }
@@ -1265,10 +1556,24 @@ async fn start_one_with_retries(
     StartAttempt::Failed(error)
 }
 
+/// The wait before attempt `next_attempt` of `total`, with why the last attempt failed.
+fn retry_wait_detail(key: &str, next_attempt: u32, total: u32, error: &ComposeError) -> String {
+    format!(
+        "waiting before attempt {next_attempt} of {total}: {}",
+        strip_container_prefix(&error.to_string(), key)
+    )
+}
+
 /// `on-failure` excludes the one start outcome that is not a failure: a child
 /// that exits successfully before registration. Every other startup error is a
 /// failed attempt, including a rejected `pre_run` hook.
 fn retries_start_failure(policy: RestartPolicy, error: &ComposeError) -> bool {
+    // iii fx: a sealed start refused before launch fails the same way on every attempt.
+    if let ComposeError::SealRefused { code, .. } = error
+        && crate::fx::seal::checks::PERMANENT.contains(code)
+    {
+        return false;
+    }
     match policy {
         RestartPolicy::No => false,
         RestartPolicy::Always => true,
@@ -1352,6 +1657,13 @@ async fn start_one_until_shutdown(
         wait_or_interrupt!(crate::sandbox::stop_legacy_vm(ctx, key))?;
         let _ = wait_or_interrupt!(await_name_release(ctx, key));
     }
+    // iii fx: a sealed worker needs the engine Compose manages and an adapter that seals. A run
+    // left from before goes first: a sealed run never reattaches.
+    let seal_limits = if container.fx.sealed {
+        Some(wait_or_interrupt!(sealed_preflight(ctx, key))?)
+    } else {
+        None
+    };
 
     // Readiness is "a worker named `key` is registered in this namespace". If
     // one already is before we spawn, that check would pass on the *stranger*:
@@ -1553,33 +1865,55 @@ async fn start_one_until_shutdown(
     )
     .await?;
 
-    // iii fx: chosen now, as the build or `pre_run` can write `interface.json`.
-    let mut run_env = user_env.clone();
-    if let Some(interface) = interface_env(&ctx.file.path, key, container) {
-        run_env.insert(crate::spawn::INTERFACE_ENV.to_string(), interface);
-    }
-    let plan = spawn_plan(&SpawnCtx {
-        user_env: &run_env,
-        ..spawn_ctx.clone()
-    });
-    let Some(command) = plan.command() else {
-        return Err(ComposeError::SpawnFailed {
-            container: key.to_string(),
-            message: "it has no command to run".to_string(),
+    let child = if let Some(limits) = seal_limits {
+        // iii fx: compiled now, as the build or `pre_run` can write `interface.json`.
+        report::starting(key, "starting sealed");
+        match start_sealed(
+            ctx,
+            key,
+            container,
+            &user_env,
+            &config,
+            limits,
+            shutdown.clone(),
+        )
+        .await
+        {
+            Ok(run) => Child::Sealed(run),
+            Err(failure) => {
+                return Err(after_failed_sealed_start(ctx, &spawn_ctx, container, failure).await);
+            }
         }
-        .into());
+    } else {
+        // iii fx: chosen now, as the build or `pre_run` can write `interface.json`.
+        let mut run_env = user_env.clone();
+        if let Some(interface) = interface_env(&ctx.file.path, key, container) {
+            run_env.insert(crate::spawn::INTERFACE_ENV.to_string(), interface);
+        }
+        let plan = spawn_plan(&SpawnCtx {
+            user_env: &run_env,
+            ..spawn_ctx.clone()
+        });
+        let Some(command) = plan.command() else {
+            return Err(ComposeError::SpawnFailed {
+                container: key.to_string(),
+                message: "it has no command to run".to_string(),
+            }
+            .into());
+        };
+        if shutdown.as_ref().is_some_and(|signal| signal.requested()) {
+            return Err(StartFailure::Interrupted);
+        }
+        let (child, output) =
+            spawn_supervised_piped(command).map_err(|err| ComposeError::SpawnFailed {
+                container: key.to_string(),
+                message: err.to_string(),
+            })?;
+        // Capture before waiting on readiness: whatever the child prints while starting is
+        // exactly what an operator needs when it does not.
+        ctx.logs.capture(key, output.stdout, output.stderr);
+        Child::Process(child)
     };
-    if shutdown.as_ref().is_some_and(|signal| signal.requested()) {
-        return Err(StartFailure::Interrupted);
-    }
-    let (child, output) =
-        spawn_supervised_piped(command).map_err(|err| ComposeError::SpawnFailed {
-            container: key.to_string(),
-            message: err.to_string(),
-        })?;
-    // Capture before waiting on readiness: whatever the child prints while starting is exactly
-    // what an operator needs when it does not.
-    ctx.logs.capture(key, output.stdout, output.stderr);
     report::starting(key, "waiting for engine registration");
     if let Some(operation) = operation_id.and_then(crate::operation::active) {
         operation
@@ -1587,51 +1921,515 @@ async fn start_one_until_shutdown(
             .await;
     }
 
-    let readiness = if let Some(signal) = shutdown.as_mut() {
-        tokio::select! {
-            biased;
-            _ = signal.wait() => {
-                stop_attempt(ctx, &child).await;
-                fire_post_run(ctx, &spawn_ctx, container).await;
-                return Err(StartFailure::Interrupted);
-            }
-            readiness = ctx.engine.wait_until_ready(
-                ctx.project_namespace,
-                key,
-                &child,
-                container.startup_timeout,
-                &baseline,
-                ctx.logs.dir(),
-            ) => readiness,
-        }
-    } else {
-        ctx.engine
-            .wait_until_ready(
-                ctx.project_namespace,
-                key,
-                &child,
-                container.startup_timeout,
-                &baseline,
-                ctx.logs.dir(),
-            )
-            .await
-    };
+    await_ready(
+        ctx,
+        &spawn_ctx,
+        key,
+        container,
+        &child,
+        &baseline,
+        shutdown.as_mut(),
+    )
+    .await?;
 
-    if let Err(error) = readiness {
-        // The child is ours whether or not it registered; it must not outlive
-        // the failed attempt.
-        stop_attempt(ctx, &child).await;
-        fire_post_run(ctx, &spawn_ctx, container).await;
-        return Err(StartFailure::Failed(error));
-    }
-
-    let record = ChildRecord::from_child(&child, ChildStatus::Ready);
+    let record = record_of(ctx, &child, ChildStatus::Ready);
     Ok((record, child))
 }
 
-/// Stops a child whose start did not finish.
+/// Waits for `child` to register. One that does not, or that `shutdown` interrupts, stops.
+async fn await_ready(
+    ctx: &LifecycleCtx<'_>,
+    spawn_ctx: &SpawnCtx<'_>,
+    key: &str,
+    container: &Container,
+    child: &Child,
+    baseline: &crate::engine::ReadinessBaseline,
+    shutdown: Option<&mut crate::shutdown::ShutdownSignal>,
+) -> std::result::Result<(), StartFailure> {
+    let ready = ctx.engine.wait_until_ready(
+        ctx.project_namespace,
+        key,
+        child,
+        container.startup_timeout,
+        baseline,
+        ctx.logs.dir(),
+    );
+    let failure = match shutdown {
+        Some(signal) => tokio::select! {
+            biased;
+            _ = signal.wait() => StartFailure::Interrupted,
+            readiness = ready => match readiness {
+                Ok(()) => return Ok(()),
+                Err(error) => StartFailure::Failed(error),
+            },
+        },
+        None => match ready.await {
+            Ok(()) => return Ok(()),
+            Err(error) => StartFailure::Failed(error),
+        },
+    };
+    // The child is ours whether or not it registered; it must not outlive
+    // the failed attempt.
+    stop_attempt(ctx, child).await;
+    let why = || match &failure {
+        StartFailure::Failed(error) => format!(
+            "{}: {}",
+            error.code(),
+            strip_container_prefix(&error.to_string(), key)
+        ),
+        StartFailure::Interrupted => "the start was interrupted".to_string(),
+    };
+    // iii fx: a sealed run whose stop is not confirmed may still run with its grants, so this
+    // start fails for good: no retry starts another beside it, and no post_run runs.
+    let Some(unconfirmed) = child.unconfirmed_stop() else {
+        fire_post_run(ctx, spawn_ctx, container).await;
+        // iii fx: a confirmed stop whose run failed for a reason no retry changes, such as its
+        // final evidence undelivered, fails for good too.
+        if let Some(failed) = child
+            .seal_failure()
+            .filter(|failed| crate::fx::seal::checks::PERMANENT.contains(&failed.code))
+        {
+            return Err(StartFailure::Failed(sealed_refusal(
+                key,
+                crate::fx::seal::checks::Refusal::new(
+                    failed.code,
+                    format!("{}; {}", why(), failed.reason),
+                ),
+            )));
+        }
+        return Err(failure);
+    };
+    Err(StartFailure::Failed(sealed_refusal(
+        key,
+        crate::fx::seal::checks::Refusal::new(
+            unconfirmed.code,
+            format!("{}; {}", why(), unconfirmed.reason),
+        ),
+    )))
+}
+
+/// iii fx: what a sealed start of container `key` needs before its build: the engine Compose
+/// manages, and an adapter that seals, with the grants one run of it takes. A run left from an
+/// earlier start stops now. Boxed here, so no start of an unsealed worker holds its frame.
+fn sealed_preflight<'a>(
+    ctx: &'a LifecycleCtx<'_>,
+    key: &'a str,
+) -> futures::future::BoxFuture<'a, Result<iii_sandbox_contract::SealLimits>> {
+    Box::pin(sealed_preflight_inner(ctx, key))
+}
+
+async fn sealed_preflight_inner(
+    ctx: &LifecycleCtx<'_>,
+    key: &str,
+) -> Result<iii_sandbox_contract::SealLimits> {
+    use crate::fx::seal::checks::{NEEDS_MANAGED_ENGINE, Refusal};
+    if ctx.engine.seal_control().is_none() {
+        return Err(sealed_refusal(
+            key,
+            Refusal::new(
+                NEEDS_MANAGED_ENGINE,
+                "a sealed worker runs only on the engine that Compose starts: add an `engine:` \
+                 section to the compose file",
+            ),
+        ));
+    }
+    let transport = sealed_transport(ctx, key);
+    let (limits, adapter) = crate::fx::seal::run::check_adapter_named(&transport)
+        .await
+        .map_err(|refusal| sealed_refusal(key, refusal))?;
+    // Compose finds an earlier run by the VM id it derives from the state key, which only the
+    // adapters it knows give: for another, no answer says that no earlier run is left.
+    if !crate::sandbox::derives_vm_ids(&adapter) {
+        return Err(earlier_run_unprovable(key, &adapter));
+    }
+    // Goes on only once the adapter says that no earlier run is left: it confirms the stop of a
+    // running one (exited, stopped or S504) and the engine lets go of the name, or it says that
+    // the latest one ended.
+    match crate::sandbox::stop_own_vm(ctx, key).await {
+        crate::sandbox::VmStop::None if crate::sandbox::own_vm_ended(ctx, key).await => {}
+        crate::sandbox::VmStop::None => return Err(earlier_run_not_known_ended(key)),
+        crate::sandbox::VmStop::Stopped => await_name_release(ctx, key).await?,
+        crate::sandbox::VmStop::Unconfirmed => return Err(earlier_run_unconfirmed(key)),
+    }
+    Ok(limits)
+}
+
+/// iii fx: whether `record` failed with an error that no retry changes, an unconfirmed sealed
+/// stop included.
+pub(crate) fn holds_permanent_error(record: Option<&ChildRecord>) -> bool {
+    record.is_some_and(|record| {
+        record.status == ChildStatus::Failed
+            && record.last_error.as_deref().is_some_and(|error| {
+                crate::fx::seal::checks::PERMANENT
+                    .iter()
+                    .any(|code| error.contains(code))
+            })
+    })
+}
+
+/// iii fx: whether `record` holds a sealed stop that the adapter did not confirm.
+pub(crate) fn holds_unconfirmed_stop(record: Option<&ChildRecord>) -> bool {
+    record.is_some_and(|record| {
+        record.status == ChildStatus::Failed
+            && record
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains(crate::fx::seal::checks::STOP_UNCONFIRMED))
+    })
+}
+
+/// iii fx: settles a sealed stop of container `key` that the adapter did not confirm: stops the
+/// run's exact `boot`, or without one the VM derived from the state key, if one still runs.
+/// [`Stop::Unconfirmed`] while the adapter does not say that the run ended. Once it does,
+/// [`Stop::Failed`] with `FX_SEAL_EVIDENCE_UNDELIVERED`: the run's final evidence page was never
+/// sent.
+async fn settle_unconfirmed_stop(
+    ctx: &LifecycleCtx<'_>,
+    key: &str,
+    boot: Option<&crate::state::VmRecord>,
+) -> Stop {
+    use crate::fx::seal::checks::{EVIDENCE_UNDELIVERED, Refusal};
+    let ended = match boot {
+        Some(boot) => crate::sandbox::stop_sealed_boot(ctx, boot).await,
+        // The derived VM id stands for the run only at an adapter whose ids Compose derives.
+        None if !derives_vm_ids_of(ctx, key).await => false,
+        None => match crate::sandbox::stop_own_vm(ctx, key).await {
+            crate::sandbox::VmStop::Stopped => true,
+            crate::sandbox::VmStop::Unconfirmed => false,
+            crate::sandbox::VmStop::None => crate::sandbox::own_vm_ended(ctx, key).await,
+        },
+    };
+    if !ended {
+        return Stop::Unconfirmed(earlier_run_unconfirmed_refusal());
+    }
+    let refusal = Refusal::new(
+        EVIDENCE_UNDELIVERED,
+        "the adapter says that the run ended, but the final evidence of the run was not \
+         delivered, as its stop was not confirmed, and it may hold a breach: look at the run's \
+         log, then start the worker with compose::restart or compose::up",
+    );
+    report::daemon_line(
+        &format!("{key}: {}: {}", refusal.code, refusal.reason),
+        true,
+    );
+    Stop::Failed(refusal)
+}
+
+/// iii fx: whether the project's adapter, by its `adapter::info`, is one whose VM ids Compose
+/// derives. No answer: no.
+async fn derives_vm_ids_of(ctx: &LifecycleCtx<'_>, key: &str) -> bool {
+    crate::fx::seal::run::check_adapter_named(&sealed_transport(ctx, key))
+        .await
+        .is_ok_and(|(_, adapter)| crate::sandbox::derives_vm_ids(&adapter))
+}
+
+/// iii fx: no proof that an earlier sealed run ended: the probe has no answer, or the run has
+/// not ended. Retried: the run can end, or show as running and be stopped, before the next
+/// attempt.
+fn earlier_run_not_known_ended(key: &str) -> ComposeError {
+    sealed_refusal(
+        key,
+        crate::fx::seal::checks::Refusal::new(
+            crate::fx::seal::checks::START_REFUSED,
+            EARLIER_RUN_NOT_KNOWN_ENDED,
+        ),
+    )
+}
+
+const EARLIER_RUN_NOT_KNOWN_ENDED: &str = "waiting: an earlier sealed run is not known to have \
+     ended; the start goes on once the adapter reports it running, which Compose then stops, or \
+     ended";
+
+/// iii fx: an adapter whose VM ids Compose does not derive can never show that no earlier sealed
+/// run is left. Retried, as the project can move to an adapter that can.
+fn earlier_run_unprovable(key: &str, adapter: &str) -> ComposeError {
+    sealed_refusal(
+        key,
+        crate::fx::seal::checks::Refusal::new(
+            crate::fx::seal::checks::START_REFUSED,
+            format!(
+                "waiting: an earlier sealed run is not known to have ended; adapter {adapter} \
+                 cannot prove it, as Compose knows the VM ids of {} only, and no stop or \
+                 destroy of the worker clears this today",
+                crate::sandbox::DERIVED_VM_ID_ADAPTERS.join(", ")
+            ),
+        ),
+    )
+}
+
+/// iii fx: the adapter did not confirm that an earlier run of container `key` ended.
+fn earlier_run_unconfirmed(key: &str) -> ComposeError {
+    sealed_refusal(key, earlier_run_unconfirmed_refusal())
+}
+
+fn earlier_run_unconfirmed_refusal() -> crate::fx::seal::checks::Refusal {
+    crate::fx::seal::checks::Refusal::new(
+        crate::fx::seal::checks::STOP_UNCONFIRMED,
+        "the adapter did not confirm that an earlier run of the worker ended; it is not started \
+         again until a start stops it",
+    )
+}
+
+fn sealed_refusal(key: &str, refusal: crate::fx::seal::checks::Refusal) -> ComposeError {
+    ComposeError::SealRefused {
+        container: key.to_string(),
+        code: refusal.code,
+        reason: refusal.reason,
+    }
+}
+
+/// The calls of a sealed run of container `key`: the daemon's engine connection, the project's
+/// adapter in the project namespace, and the container's log.
+fn sealed_transport(ctx: &LifecycleCtx<'_>, key: &str) -> crate::fx::seal::run::ClientTransport {
+    crate::fx::seal::run::ClientTransport::new(
+        ctx.engine.client().clone(),
+        crate::sandbox::adapter_name(ctx.file).to_string(),
+        ctx.project_namespace.to_string(),
+        ctx.logs.sink(key),
+    )
+}
+
+/// iii fx: why a sealed start gave no run, and whether a boot of it may still run.
+struct SealedStartFailure {
+    failure: Box<StartFailure>,
+    /// The adapter did not say whether the boot started.
+    boot_unknown: bool,
+}
+
+impl From<ComposeError> for SealedStartFailure {
+    fn from(error: ComposeError) -> Self {
+        Self {
+            failure: Box::new(StartFailure::Failed(error)),
+            boot_unknown: false,
+        }
+    }
+}
+
+/// iii fx: `error` of a sealed start that the adapter did not answer: the boot may still run.
+/// The code stays, so the start is retried when its code allows; a record that keeps the error
+/// holds the boot as it holds an unconfirmed stop, until a later operation settles it.
+fn boot_may_still_run(error: ComposeError) -> ComposeError {
+    match error {
+        ComposeError::SealRefused {
+            container,
+            code,
+            reason,
+        } if !leaves_a_boot(&error_of(code, &reason)) => ComposeError::SealRefused {
+            container,
+            code,
+            reason: format!("{reason}{}", boot_may_still_run_text()),
+        },
+        error => error,
+    }
+}
+
+/// The end of the reason of a sealed start whose boot may still run.
+fn boot_may_still_run_text() -> String {
+    format!(
+        "; {}: the boot may still run",
+        crate::fx::seal::checks::STOP_UNCONFIRMED
+    )
+}
+
+fn error_of(code: &str, message: &str) -> OpError {
+    OpError {
+        code: code.to_string(),
+        message: message.to_string(),
+        cause: None,
+    }
+}
+
+/// iii fx: whether `error` leaves a sealed boot that may still run: an unconfirmed stop, or a
+/// start that [`boot_may_still_run`] marked. The code alone, quoted in another message, is not.
+fn leaves_a_boot(error: &OpError) -> bool {
+    error.code == crate::fx::seal::checks::STOP_UNCONFIRMED
+        || error.message.ends_with(&boot_may_still_run_text())
+}
+
+/// iii fx: `post_run` after a failed sealed start, when its `pre_run` ran and no boot of it may
+/// still run: an unknown boot, or one whose stop is not confirmed, runs none. The start is
+/// retried only when its code allows, and the retry's preflight waits for the earlier run.
+async fn after_failed_sealed_start(
+    ctx: &LifecycleCtx<'_>,
+    spawn_ctx: &SpawnCtx<'_>,
+    container: &Container,
+    SealedStartFailure {
+        failure,
+        boot_unknown,
+    }: SealedStartFailure,
+) -> StartFailure {
+    let unconfirmed = matches!(
+        &*failure,
+        StartFailure::Failed(error) if error.code() == crate::fx::seal::checks::STOP_UNCONFIRMED
+    );
+    if container.scripts.pre_run.is_some() && !unconfirmed && !boot_unknown {
+        fire_post_run(ctx, spawn_ctx, container).await;
+    }
+    match *failure {
+        StartFailure::Failed(error) if boot_unknown => {
+            StartFailure::Failed(boot_may_still_run(error))
+        }
+        failure => failure,
+    }
+}
+
+/// iii fx: the sealed run of container `key` (R7 task 6), after its build, `pre_run` and the
+/// compare: the seal, its checks, then [`SealedRun::start`](crate::fx::seal::run::SealedRun).
+/// A refusal leaves nothing running, except an unknown boot that the adapter's lease ends.
+/// Boxed here, so no start of an unsealed worker holds its frame.
+fn start_sealed<'a>(
+    ctx: &'a LifecycleCtx<'_>,
+    key: &'a str,
+    container: &'a Container,
+    user_env: &'a BTreeMap<String, String>,
+    config: &'a ResolvedConfig,
+    limits: iii_sandbox_contract::SealLimits,
+    shutdown: Option<crate::shutdown::ShutdownSignal>,
+) -> futures::future::BoxFuture<
+    'a,
+    std::result::Result<crate::fx::seal::run::SealedRun, SealedStartFailure>,
+> {
+    Box::pin(start_sealed_inner(
+        ctx, key, container, user_env, config, limits, shutdown,
+    ))
+}
+
+async fn start_sealed_inner(
+    ctx: &LifecycleCtx<'_>,
+    key: &str,
+    container: &Container,
+    user_env: &BTreeMap<String, String>,
+    config: &ResolvedConfig,
+    limits: iii_sandbox_contract::SealLimits,
+    shutdown: Option<crate::shutdown::ShutdownSignal>,
+) -> std::result::Result<crate::fx::seal::run::SealedRun, SealedStartFailure> {
+    use crate::fx::seal::checks::{NEEDS_MANAGED_ENGINE, NO_PACKAGE, Refusal, START_REFUSED};
+    use crate::fx::seal::{guest_env, package::package_identity, run, start};
+
+    let refused = |refusal| sealed_refusal(key, refusal);
+    let control = ctx.engine.seal_control().ok_or_else(|| {
+        refused(Refusal::new(
+            NEEDS_MANAGED_ENGINE,
+            "the engine has no seal control",
+        ))
+    })?;
+    let port = std::num::NonZeroU16::new(control.sealed_listener().port()).ok_or_else(|| {
+        refused(Refusal::new(
+            START_REFUSED,
+            "the sealed listener has no port",
+        ))
+    })?;
+    // Every listener of the engine but the sealed one: each `iii-worker-manager` of its config.
+    let listener_ports = control.operator_ports(ctx.engine_url).map_err(|reason| {
+        refused(Refusal::new(
+            crate::fx::seal::checks::OPERATOR_PLANE,
+            format!("a listener port of the engine does not resolve: {reason}"),
+        ))
+    })?;
+    // The guest gets the container's own variables, as a VM does, and never the host's.
+    let own_env = crate::vm_call::worker_env(user_env);
+    let library = crate::vm_call::mounts(user_env, key)
+        .map_err(|reason| refused(Refusal::new(START_REFUSED, reason)))?;
+    let config_value = config
+        .value
+        .as_ref()
+        .and_then(|value| serde_json::to_value(value).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let home = user_env
+        .get("HOME")
+        .cloned()
+        .or_else(|| dirs::home_dir().map(|home| home.to_string_lossy().into_owned()));
+    let package = package_identity(ctx.file, key, container);
+    let seal = start::seal_for_start(&start::StartInput {
+        file: ctx.file,
+        key,
+        container,
+        user_env: &own_env,
+        home: home.as_deref(),
+        config: &config_value,
+        package: &package,
+        sealed_port: port,
+        listener_ports: &listener_ports,
+        library: &library,
+        limits,
+        own_state: &crate::fx::seal::protect::OwnState::of(ctx.file, ctx.state_dir),
+    })
+    .map_err(refused)?;
+    let package = package.map_err(|reason| {
+        refused(Refusal::new(
+            NO_PACKAGE,
+            format!("the worker has no package identity: {reason}"),
+        ))
+    })?;
+    let (source, build) = crate::vm_call::sealed_source(user_env, key)
+        .map_err(|reason| refused(Refusal::new(START_REFUSED, reason)))?;
+    let token = run::run_token().map_err(refused)?;
+    let compose_file = crate::spawn::canonical_compose_file(&ctx.file.path);
+    let compose_dir = compose_file
+        .parent()
+        .unwrap_or(std::path::Path::new("/"))
+        .to_string_lossy()
+        .into_owned();
+    let env = guest_env::guest_env(
+        &own_env,
+        &guest_env::GuestValues {
+            token: &token,
+            namespace: ctx.project_namespace,
+            config_name: Some(&config.name),
+            compose_dir: &compose_dir,
+        },
+    );
+    let fx = user_env
+        .get(crate::spawn::FX_ENV)
+        .and_then(|value| serde_json::from_str(value).ok());
+    let sealed = run::SealedStart {
+        control: control.secret().clone(),
+        namespace: ctx.project_namespace.to_string(),
+        worker: key.to_string(),
+        auth: ctx.sandbox_token.to_string(),
+        state_key: crate::sandbox::state_key(ctx.state_dir, key),
+        source,
+        env,
+        token,
+        engine_url: iii_sandbox_contract::sealed_engine_url(port),
+        build,
+        seal,
+        package,
+        fx,
+        config_name: Some(config.name.clone()),
+        config_references: crate::fx::seal::config_refs::operator_references(
+            container.config_override.as_ref(),
+        ),
+    };
+    let transport = std::sync::Arc::new(sealed_transport(ctx, key));
+    run::SealedRun::start_until(
+        transport,
+        sealed,
+        || package_identity(ctx.file, key, container),
+        shutdown,
+    )
+    .await
+    .map_err(|error| match error {
+        run::StartError::Interrupted => SealedStartFailure {
+            failure: Box::new(StartFailure::Interrupted),
+            boot_unknown: false,
+        },
+        run::StartError::Refused(refusal) => refused(refusal).into(),
+        run::StartError::BootUnknown(refusal) => SealedStartFailure {
+            failure: Box::new(StartFailure::Failed(refused(refusal))),
+            boot_unknown: true,
+        },
+    })
+}
+
+/// Stops a child whose start did not finish; a sealed run is revoked as failed.
 async fn stop_attempt(ctx: &LifecycleCtx<'_>, child: &Child) {
-    child.stop(ctx.file.stop_timeout).await;
+    child
+        .stop_for(
+            iii_sandbox_contract::SealRevokeReason::Failed,
+            ctx.file.stop_timeout,
+        )
+        .await;
 }
 
 async fn stop_one(
@@ -1639,13 +2437,74 @@ async fn stop_one(
     children: &mut Children,
     records: &mut BTreeMap<String, ChildRecord>,
     key: &str,
-) -> bool {
-    let Some(child) = children.remove(key) else {
-        return false;
-    };
-    child.stop(ctx.file.stop_timeout).await;
+) -> Stop {
+    stop_one_for(
+        ctx,
+        children,
+        records,
+        key,
+        iii_sandbox_contract::SealRevokeReason::Stop,
+    )
+    .await
+}
 
-    // post_run fires after the exit is confirmed, on every path out. Any step
+/// What [`stop_one_for`] did.
+enum Stop {
+    /// No child of that key runs here.
+    Absent,
+    Stopped,
+    /// iii fx: the adapter did not confirm the stop of the sealed run; the record is failed.
+    Unconfirmed(crate::fx::seal::checks::Refusal),
+    /// iii fx: the stop is confirmed, but the run failed for a reason no retry changes, such as
+    /// its final evidence undelivered; the record is failed. A run that failed for another
+    /// reason is [`Stop::Stopped`].
+    Failed(crate::fx::seal::checks::Refusal),
+}
+
+impl Stop {
+    /// iii fx: the error an operation reports for container `key`: an unconfirmed stop, or a
+    /// run that failed for a reason no retry changes.
+    fn into_error(self, key: &str) -> Option<ComposeError> {
+        match self {
+            Self::Unconfirmed(failure) | Self::Failed(failure) => {
+                Some(sealed_refusal(key, failure))
+            }
+            Self::Absent | Self::Stopped => None,
+        }
+    }
+}
+
+/// Reports the stop of `key` that `error` failed, as [`Stop::into_error`] gives it.
+async fn report_stop_failed(operation_id: &str, key: &str, error: &ComposeError) {
+    report::failed(
+        key,
+        error.code(),
+        &strip_container_prefix(&error.to_string(), key),
+    );
+    emit(operation_id, key, "failed", &error.to_string()).await;
+}
+
+/// [`stop_one`]; a sealed run is revoked for `reason`.
+async fn stop_one_for(
+    ctx: &LifecycleCtx<'_>,
+    children: &mut Children,
+    records: &mut BTreeMap<String, ChildRecord>,
+    key: &str,
+    reason: iii_sandbox_contract::SealRevokeReason,
+) -> Stop {
+    let Some(child) = children.remove(key) else {
+        return Stop::Absent;
+    };
+    child.stop_for(reason, ctx.file.stop_timeout).await;
+    // iii fx: a sealed run whose stop the adapter did not confirm, or that failed for a reason no
+    // retry changes, stays failed.
+    let unconfirmed = child.unconfirmed_stop();
+    let failed = child.seal_failure().filter(|failure| {
+        unconfirmed.is_none() && crate::fx::seal::checks::PERMANENT.contains(&failure.code)
+    });
+
+    // post_run fires after the exit is confirmed, on every path out. iii fx: a sealed stop the
+    // adapter did not confirm is no confirmed exit, so no hook runs. Any step
     // that cannot be rebuilt (a container that vanished from the file, an
     // env_file that is gone) simply means no hook runs — teardown never fails
     // because of its own cleanup hook.
@@ -1655,7 +2514,8 @@ async fn stop_one(
     // on an answer only a `path://` container has: a package container's spec
     // comes from what was installed, which teardown cannot resolve offline. So
     // post_run never fired for the containers most likely to need it.
-    if let Some(container) = ctx.file.containers.get(key)
+    if unconfirmed.is_none()
+        && let Some(container) = ctx.file.containers.get(key)
         && let Some(script) = container.scripts.post_run.clone()
         && let Ok(user_env) = container_env(ctx, key, container, false)
     {
@@ -1679,21 +2539,176 @@ async fn stop_one(
 
     if let Some(record) = records.get_mut(key) {
         record.status = ChildStatus::Stopped;
+        match (&unconfirmed, &failed) {
+            // iii fx: it keeps the boot of the run, which a later check asks about.
+            (Some(failure), _) => {
+                record.status = ChildStatus::Failed;
+                record.last_error = Some(format!("{}: {}", failure.code, failure.reason));
+            }
+            (None, Some(failure)) => {
+                record.status = ChildStatus::Failed;
+                record.last_error = Some(format!("{}: {}", failure.code, failure.reason));
+                record.sealed_run = None;
+            }
+            (None, None) => record.sealed_run = None,
+        }
     }
 
-    true
+    match (unconfirmed, failed) {
+        (Some(failure), _) => Stop::Unconfirmed(failure),
+        (None, Some(failure)) => Stop::Failed(failure),
+        (None, None) => Stop::Stopped,
+    }
 }
 
 /// Stops `key` for the `up` that follows to start it again. That `up` refuses a name the engine
 /// still holds, and is the one to report it if the wait here runs out.
+///
+/// iii fx: gives the error of a sealed stop the adapter did not confirm. The run may still hold
+/// its grants: that `up` must not start `key` (see [`held_by_unconfirmed_stops`]). A confirmed
+/// stop of a run that failed for a reason no retry changes gives that error too, and that `up`
+/// still starts `key`.
 pub(crate) async fn stop_for_up(
     ctx: &LifecycleCtx<'_>,
     children: &mut Children,
     records: &mut BTreeMap<String, ChildRecord>,
     key: &str,
-) {
-    stop_one(ctx, children, records, key).await;
-    let _ = await_name_release(ctx, key).await;
+) -> Option<ComposeError> {
+    let stop = stop_one(ctx, children, records, key).await;
+    if !matches!(stop, Stop::Unconfirmed(_)) {
+        let _ = await_name_release(ctx, key).await;
+    }
+    stop.into_error(key)
+}
+
+/// iii fx: the containers of `results` whose sealed stop the adapter did not confirm, or whose
+/// sealed start it did not answer, and what starts after each. They may still run, so no `up`
+/// starts them.
+pub(crate) fn held_by_unconfirmed_stops<'a>(
+    file: &ComposeFile,
+    results: impl IntoIterator<Item = &'a ContainerResult>,
+) -> std::collections::BTreeSet<String> {
+    let mut held = std::collections::BTreeSet::new();
+    for result in results {
+        if result.error.as_ref().is_some_and(leaves_a_boot) {
+            held.insert(result.container.clone());
+            held.extend(dag::transitive_dependents(file, &result.container));
+        }
+    }
+    held
+}
+
+/// iii fx: stops `key`, which starts after a sealed run whose stop the adapter did not confirm
+/// (see [`held_by_unconfirmed_stops`]), for an operation that would restart it. Its replacement
+/// does not start. With no child here, an unconfirmed stop of its own is settled, as `down` does.
+pub(crate) async fn stop_held(
+    ctx: &LifecycleCtx<'_>,
+    children: &mut Children,
+    records: &mut BTreeMap<String, ChildRecord>,
+    key: &str,
+    operation_id: String,
+) -> OpResult {
+    let (changed, error) = match stop_one(ctx, children, records, key).await {
+        Stop::Absent if holds_unconfirmed_stop(records.get(key)) => {
+            let boot = records
+                .get(key)
+                .and_then(|record| record.sealed_run.clone());
+            let stop = settle_unconfirmed_stop(ctx, key, boot.as_ref()).await;
+            let changed = !matches!(stop, Stop::Unconfirmed(_));
+            let error = stop.into_error(key);
+            if let Some(error) = &error {
+                record_unconfirmed(records, key, error);
+                // A settled stop leaves no boot to ask about.
+                if error.code() != crate::fx::seal::checks::STOP_UNCONFIRMED
+                    && let Some(record) = records.get_mut(key)
+                {
+                    record.sealed_run = None;
+                }
+            }
+            (changed, error)
+        }
+        stop => (!matches!(stop, Stop::Absent), stop.into_error(key)),
+    };
+    match &error {
+        Some(error) => report_stop_failed(&operation_id, key, error).await,
+        None => {
+            report::stopped(key);
+            emit(
+                &operation_id,
+                key,
+                "stopped",
+                "held: it starts after a sealed run whose stop is not confirmed",
+            )
+            .await;
+        }
+    }
+    let error = error.as_ref().map(OpError::from);
+    OpResult {
+        operation_id,
+        status: if error.is_some() {
+            OpStatus::Failed
+        } else {
+            OpStatus::Ok
+        },
+        changed,
+        containers: vec![ContainerResult {
+            container: key.to_string(),
+            state: if error.is_some() {
+                ChildStatus::Failed
+            } else {
+                ChildStatus::Stopped
+            },
+            changed,
+            error: error.clone(),
+        }],
+        primary_error: error,
+    }
+}
+
+/// iii fx: the stops that [`stop_for_up`] could not confirm, or whose run failed for a reason no
+/// retry changes, as one failed operation.
+pub(crate) fn unconfirmed_stops_op(
+    operation_id: String,
+    stops: &[(String, ComposeError)],
+) -> Option<OpResult> {
+    let (_, first) = stops.first()?;
+    Some(OpResult {
+        operation_id,
+        status: OpStatus::Failed,
+        changed: true,
+        containers: stops
+            .iter()
+            .map(|(key, error)| ContainerResult {
+                container: key.clone(),
+                state: ChildStatus::Failed,
+                changed: true,
+                error: Some(OpError::from(error)),
+            })
+            .collect(),
+        primary_error: Some(OpError::from(first)),
+    })
+}
+
+/// [`up_until_shutdown`] of every container but `held`.
+pub(crate) async fn up_except_until_shutdown(
+    ctx: &LifecycleCtx<'_>,
+    children: &mut Children,
+    records: &mut BTreeMap<String, ChildRecord>,
+    held: &std::collections::BTreeSet<String>,
+    operation_id: String,
+    shutdown: crate::shutdown::ShutdownSignal,
+) -> Option<OpResult> {
+    if held.is_empty() {
+        return up_until_shutdown(ctx, children, records, None, operation_id, shutdown).await;
+    }
+    let targets: Vec<&str> = ctx
+        .file
+        .containers
+        .keys()
+        .filter(|key| !held.contains(*key))
+        .map(String::as_str)
+        .collect();
+    up_targets_until_shutdown(ctx, children, records, &targets, operation_id, shutdown).await
 }
 
 /// Settles the VMs of an adapter that did not come back from its restart. They
@@ -1709,17 +2724,29 @@ pub(crate) async fn fail_vms_of_lost_adapter(
     vms: &[String],
     result: &mut OpResult,
 ) {
+    let mut failed_stops = BTreeMap::new();
     for vm in vms.iter().rev() {
-        stop_for_up(ctx, children, records, vm).await;
+        if let Some(error) = stop_for_up(ctx, children, records, vm).await {
+            failed_stops.insert(vm.clone(), error);
+        }
     }
     for vm in vms {
-        let error = ComposeError::SpawnFailed {
-            container: vm.clone(),
-            message: format!("its sandbox adapter '{adapter}' did not come back"),
+        // iii fx: a sealed stop that is unconfirmed, or whose run failed for a reason no retry
+        // changes, keeps its record and its code.
+        let error = match failed_stops.remove(vm) {
+            Some(error) => error,
+            None => {
+                let error = ComposeError::SpawnFailed {
+                    container: vm.clone(),
+                    message: format!("its sandbox adapter '{adapter}' did not come back"),
+                };
+                record_start_failure(ctx, records, vm, &error);
+                error
+            }
         };
-        record_start_failure(ctx, records, vm, &error);
+        let fails = fails_operation(ctx.file, vm, &error);
         let error = OpError::from(&error);
-        if is_required(ctx.file, vm) {
+        if fails {
             result.status = OpStatus::Failed;
             result.primary_error.get_or_insert_with(|| error.clone());
         }
@@ -1887,12 +2914,24 @@ async fn rollback(
     operation_id: &str,
 ) {
     for key in started.iter().rev() {
-        stop_one(ctx, children, records, key).await;
-        report::rolled_back(key);
-        emit(operation_id, key, "rolled_back", "rolled back").await;
+        let error = stop_one(ctx, children, records, key).await.into_error(key);
+        match &error {
+            Some(error) => report_stop_failed(operation_id, key, error).await,
+            None => {
+                report::rolled_back(key);
+                emit(operation_id, key, "rolled_back", "rolled back").await;
+            }
+        }
         if let Some(result) = results.iter_mut().find(|r| &r.container == key) {
-            result.state = ChildStatus::Stopped;
             result.changed = false;
+            match error {
+                // iii fx: an unconfirmed stop of a sealed run: it may still run.
+                Some(error) => {
+                    result.state = ChildStatus::Failed;
+                    result.error = Some(OpError::from(&error));
+                }
+                None => result.state = ChildStatus::Stopped,
+            }
         }
     }
 }
@@ -1900,6 +2939,8 @@ async fn rollback(
 /// The configuration identity is always delivered, even before first registration.
 pub struct ResolvedConfig {
     pub name: String,
+    /// What the start injects: defaults, the active value, then the override. `None` for none.
+    pub value: Option<serde_yaml::Value>,
 }
 
 fn resolve_config_value(
@@ -1940,6 +2981,27 @@ async fn resolve_config(
     shipped: Option<serde_yaml::Value>,
 ) -> Result<ResolvedConfig> {
     let name = container.resolved_config_name(ctx.project_namespace, key)?;
+    if container.fx.sealed
+        && let Some(other) = ctx.file.containers.iter().find_map(|(other, sibling)| {
+            (other != key
+                && sibling
+                    .resolved_config_name(ctx.project_namespace, other)
+                    .is_ok_and(|theirs| theirs == name))
+            .then_some(other)
+        })
+    {
+        return Err(sealed_refusal(
+            key,
+            crate::fx::seal::checks::Refusal::new(
+                crate::fx::seal::checks::CONFIG_SHARED,
+                format!(
+                    "the container '{other}' has the configuration name {name} too, and its \
+                     starts would write the entry of the sealed run; give the sealed worker a \
+                     config_name of its own"
+                ),
+            ),
+        ));
+    }
     if container.config_name.is_none() {
         let legacy = crate::configuration::legacy_config_name(ctx.project_namespace, key);
         ctx.engine.migrate_config(&legacy, &name).await?;
@@ -1961,14 +3023,28 @@ async fn resolve_config(
     // Lowest to highest: package defaults, current active value, compose override.
     // NOT_FOUND contributes nothing; transport/service failures still fail boot.
     let fetched = ctx.engine.fetch_config(&name).await?;
+    let sealed_shipped = container.fx.sealed.then(|| shipped.clone()).flatten();
     let value = resolve_config_value(shipped, fetched, container.config_override.clone());
 
     // GET supplies the current active value, not a forced reload from disk.
     // Omitting an override keeps that value, including after a worker restart.
-    if let Some(value) = execution_value(value) {
-        ctx.engine.set_config(&name, value).await?;
+    let value = execution_value(value);
+    if container.fx.sealed
+        && let Some(value) = &value
+    {
+        // iii fx: the engine fills a `${VAR}` from its own environment when the worker reads
+        // the value, so a sealed start passes only the references the operator writes.
+        crate::fx::seal::config_refs::operator_only(
+            value,
+            sealed_shipped.as_ref(),
+            container.config_override.as_ref(),
+        )
+        .map_err(|refusal| sealed_refusal(key, refusal))?;
     }
-    Ok(ResolvedConfig { name })
+    if let Some(value) = &value {
+        ctx.engine.set_config(&name, value.clone()).await?;
+    }
+    Ok(ResolvedConfig { name, value })
 }
 
 /// What to inject as the execution value. A null delivers nothing: the active
@@ -2117,6 +3193,1343 @@ fn binary_start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sealed container `api` against a fake engine that holds no worker name, and an engine
+    /// Compose does not manage: a sealed start of it is refused before any call.
+    struct SealedParts {
+        dir: tempfile::TempDir,
+        file: ComposeFile,
+        url: String,
+        engine: EngineClient,
+        shutdown: crate::shutdown::ShutdownController,
+        post_runs: hooks::PostRunSupervisor,
+        diagnostics: crate::config::EmptyEnvDiagnostics,
+        logs: crate::logs::LogStore,
+        legacy_vms: std::sync::Mutex<BTreeMap<String, crate::state::VmRecord>>,
+    }
+
+    impl SealedParts {
+        async fn new() -> Self {
+            use crate::sandbox::tests::{answered, not_found};
+            Self::with_engine(|function, _| match function {
+                "engine::workers::list" => answered(serde_json::json!({ "workers": [] })),
+                _ => not_found(),
+            })
+            .await
+        }
+
+        /// [`Self::new`] on a fake engine that gives `answer`.
+        async fn with_engine(
+            answer: impl Fn(&str, &serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
+        ) -> Self {
+            let (url, _called) = crate::sandbox::tests::fake_engine_url(answer).await;
+            let dir = tempfile::tempdir().unwrap();
+            let file = ComposeFile::parse(
+                "stop_timeout: 100ms
+containers:
+  api: {worker: path://./api, fx: {sealed: true}}
+",
+                dir.path().join("worker-compose.yaml"),
+            )
+            .unwrap();
+            let engine = EngineClient::connect(&url, "t", "t");
+            while !engine.is_connected() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let logs = crate::logs::LogStore::open(dir.path().join("logs")).unwrap();
+            Self {
+                dir,
+                file,
+                url,
+                engine,
+                shutdown: Default::default(),
+                post_runs: Default::default(),
+                diagnostics: Default::default(),
+                logs,
+                legacy_vms: Default::default(),
+            }
+        }
+
+        fn ctx(&self) -> LifecycleCtx<'_> {
+            LifecycleCtx {
+                shutdown: &self.shutdown,
+                file: &self.file,
+                engine: &self.engine,
+                post_runs: &self.post_runs,
+                compose_namespace: "t",
+                project_namespace: "shop",
+                engine_url: &self.url,
+                package_cache: self.dir.path(),
+                logs: &self.logs,
+                state_dir: self.dir.path(),
+                sandbox_token: "t",
+                empty_env_diagnostics: &self.diagnostics,
+                legacy_vms: &self.legacy_vms,
+            }
+        }
+
+        /// `api` as a live sealed run of `fake`.
+        async fn running(
+            fake: &std::sync::Arc<crate::fx::seal::run::tests::Fake>,
+        ) -> (Children, BTreeMap<String, ChildRecord>) {
+            let child = Child::Sealed(crate::fx::seal::run::tests::started(fake).await);
+            let record = ChildRecord::from_child(&child, ChildStatus::Ready);
+            (
+                BTreeMap::from([("api".to_string(), child)]),
+                BTreeMap::from([("api".to_string(), record)]),
+            )
+        }
+    }
+
+    /// iii fx: a restart whose stop of the sealed run is not confirmed stays failed and never
+    /// starts the new run (reconfiguration, step 2).
+    #[tokio::test]
+    async fn a_reconfigure_whose_stop_is_not_confirmed_never_starts_the_new_run() {
+        use crate::fx::seal::run::tests::{Fake, refused, revoke_reasons};
+        let parts = SealedParts::new().await;
+        let ctx = parts.ctx();
+        let fake = Fake::with(|name, _, _| {
+            (name == iii_sandbox_contract::WORKER_STOP).then(|| refused("S500", false).unwrap())
+        });
+        let (mut children, mut records) = SealedParts::running(&fake).await;
+        let result = restart_one_scoped(
+            &ctx,
+            &mut children,
+            &mut records,
+            "api",
+            "restart".into(),
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        let unconfirmed = crate::fx::seal::checks::STOP_UNCONFIRMED;
+        assert_eq!(result.containers[0].state, ChildStatus::Failed);
+        assert_eq!(
+            result.containers[0].error.as_ref().unwrap().code,
+            unconfirmed,
+            "{result:?}"
+        );
+        assert!(!children.contains_key("api"));
+        assert_eq!(records["api"].status, ChildStatus::Failed);
+        assert!(
+            records["api"]
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains(unconfirmed)),
+            "{:?}",
+            records["api"]
+        );
+        assert_eq!(revoke_reasons(&fake), [serde_json::json!("reconfigure")]);
+    }
+
+    /// iii fx: `down`, a remove and a rollback report a sealed run whose stop the adapter does
+    /// not confirm as failed with `FX_SEAL_STOP_UNCONFIRMED`, not as stopped.
+    #[tokio::test]
+    async fn down_remove_and_rollback_report_an_unconfirmed_sealed_stop() {
+        use crate::fx::seal::run::tests::{Fake, refused};
+        let parts = SealedParts::new().await;
+        let ctx = parts.ctx();
+        let unconfirmed = crate::fx::seal::checks::STOP_UNCONFIRMED;
+        let running = || async {
+            SealedParts::running(&Fake::with(|name, _, _| {
+                (name == iii_sandbox_contract::WORKER_STOP).then(|| refused("S500", false).unwrap())
+            }))
+            .await
+        };
+        let failed = |result: &ContainerResult| {
+            result.state == ChildStatus::Failed
+                && result
+                    .error
+                    .as_ref()
+                    .is_some_and(|error| error.code == unconfirmed)
+        };
+
+        let (mut children, mut records) = running().await;
+        let result = down(&ctx, &mut children, &mut records, None, "down".into()).await;
+        assert_eq!(result.status, OpStatus::Failed, "{result:?}");
+        assert_eq!(result.primary_error.as_ref().unwrap().code, unconfirmed);
+        assert!(failed(&result.containers[0]), "{result:?}");
+        assert_eq!(records["api"].status, ChildStatus::Failed);
+
+        let (mut children, mut records) = running().await;
+        let result = remove_one(
+            &ctx,
+            &mut children,
+            &mut records,
+            "api",
+            "remove".into(),
+            false,
+        )
+        .await;
+        assert_eq!(result.status, OpStatus::Failed, "{result:?}");
+        assert_eq!(result.primary_error.as_ref().unwrap().code, unconfirmed);
+        assert!(failed(&result.containers[0]), "{result:?}");
+
+        let (mut children, mut records) = running().await;
+        let mut results = vec![ContainerResult {
+            container: "api".into(),
+            state: ChildStatus::Ready,
+            changed: true,
+            error: None,
+        }];
+        rollback(
+            &ctx,
+            &mut children,
+            &mut records,
+            &["api".to_string()],
+            &mut results,
+            "up",
+        )
+        .await;
+        assert!(failed(&results[0]), "{results:?}");
+        assert_eq!(records["api"].status, ChildStatus::Failed);
+    }
+
+    /// iii fx: a remove of a worker whose sealed stop an earlier `down` did not confirm settles
+    /// that stop first. While the adapter does not say that the run ended, the remove fails with
+    /// `FX_SEAL_STOP_UNCONFIRMED` and the record stays, so a later operation asks again. A
+    /// remove whose own stop is not confirmed keeps the record too.
+    #[tokio::test]
+    async fn a_remove_after_an_unconfirmed_down_reports_stop_unconfirmed() {
+        use crate::fx::seal::run::tests::{Fake, refused};
+        let parts = SealedParts::new().await;
+        let ctx = parts.ctx();
+        let unconfirmed = crate::fx::seal::checks::STOP_UNCONFIRMED;
+        let fake = || {
+            Fake::with(|name, _, _| {
+                (name == iii_sandbox_contract::WORKER_STOP).then(|| refused("S500", false).unwrap())
+            })
+        };
+        let (mut children, mut records) = SealedParts::running(&fake()).await;
+        let first = down(&ctx, &mut children, &mut records, None, "down".into()).await;
+        assert_eq!(first.primary_error.as_ref().unwrap().code, unconfirmed);
+        let result = remove_one(
+            &ctx,
+            &mut children,
+            &mut records,
+            "api",
+            "remove".into(),
+            false,
+        )
+        .await;
+        assert_eq!(result.status, OpStatus::Failed, "{result:?}");
+        assert_eq!(result.primary_error.as_ref().unwrap().code, unconfirmed);
+        assert_eq!(result.containers[0].state, ChildStatus::Failed);
+        assert!(holds_unconfirmed_stop(records.get("api")), "{records:?}");
+
+        let (mut children, mut records) = SealedParts::running(&fake()).await;
+        let result = remove_one(
+            &ctx,
+            &mut children,
+            &mut records,
+            "api",
+            "remove".into(),
+            false,
+        )
+        .await;
+        assert_eq!(result.primary_error.as_ref().unwrap().code, unconfirmed);
+        assert!(holds_unconfirmed_stop(records.get("api")), "{records:?}");
+    }
+
+    /// iii fx: a confirmed stop of a run that failed reports the failure only when no retry
+    /// changes it, and a restart starts the new run either way.
+    #[tokio::test]
+    async fn a_failed_sealed_run_fails_its_down_only_when_permanent_and_never_holds_a_restart() {
+        use crate::fx::seal::checks::BREACH_NOT_PERSISTED;
+        use crate::fx::seal::run::tests::{Fake, is_final, refused};
+        let parts = SealedParts::new().await;
+        let ctx = parts.ctx();
+        let catch_up_fails = |code: &'static str| {
+            Fake::with(move |name, payload, _| {
+                (name == iii_sandbox_contract::SEAL_EVENTS && !is_final(payload))
+                    .then(|| refused(code, false).unwrap())
+            })
+        };
+
+        let (mut children, mut records) =
+            SealedParts::running(&catch_up_fails(BREACH_NOT_PERSISTED)).await;
+        let result = down(&ctx, &mut children, &mut records, None, "down".into()).await;
+        assert_eq!(result.status, OpStatus::Failed, "{result:?}");
+        assert_eq!(
+            result.primary_error.as_ref().unwrap().code,
+            BREACH_NOT_PERSISTED
+        );
+
+        let (mut children, mut records) =
+            SealedParts::running(&catch_up_fails("FX_SEAL_GAP")).await;
+        let result = down(&ctx, &mut children, &mut records, None, "down".into()).await;
+        assert_ne!(result.status, OpStatus::Failed, "{result:?}");
+        assert_eq!(records["api"].status, ChildStatus::Stopped);
+
+        // The stop before an adapter's `up` reports a permanent failure and does not hold.
+        let (mut children, mut records) =
+            SealedParts::running(&catch_up_fails(BREACH_NOT_PERSISTED)).await;
+        let error = stop_for_up(&ctx, &mut children, &mut records, "api").await;
+        assert_eq!(error.unwrap().code(), BREACH_NOT_PERSISTED);
+        let (mut children, mut records) =
+            SealedParts::running(&catch_up_fails("FX_SEAL_GAP")).await;
+        assert!(
+            stop_for_up(&ctx, &mut children, &mut records, "api")
+                .await
+                .is_none()
+        );
+
+        let (mut children, mut records) =
+            SealedParts::running(&catch_up_fails(BREACH_NOT_PERSISTED)).await;
+        let result = restart_one_scoped(
+            &ctx,
+            &mut children,
+            &mut records,
+            "api",
+            "restart".into(),
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        // The new start ran: its own refusal (no managed engine here) is reported.
+        let code = result.containers[0]
+            .error
+            .as_ref()
+            .map(|error| error.code.clone());
+        assert_eq!(
+            code.as_deref(),
+            Some(crate::fx::seal::checks::NEEDS_MANAGED_ENGINE),
+            "{result:?}"
+        );
+    }
+
+    /// iii fx: `post_run` runs after a confirmed exit only. A sealed stop the adapter does not
+    /// confirm, in a `down` or after a start that did not get ready, runs none.
+    #[tokio::test]
+    async fn post_run_waits_for_a_confirmed_sealed_stop() {
+        use crate::fx::seal::run::tests::{Fake, refused, started};
+        let mut parts = SealedParts::new().await;
+        std::fs::create_dir_all(parts.dir.path().join("api")).unwrap();
+        parts.file.stop_timeout = Duration::from_secs(5);
+        let api = parts.file.containers.get_mut("api").unwrap();
+        api.scripts.post_run = Some("echo x >> post_run".into());
+        api.startup_timeout = Duration::from_millis(50);
+        let ctx = parts.ctx();
+        let unconfirmed = || {
+            Fake::with(|name, _, _| {
+                (name == iii_sandbox_contract::WORKER_STOP).then(|| refused("S500", false).unwrap())
+            })
+        };
+        let start = StartSpec::Shell("true".into());
+        let env = BTreeMap::new();
+        let spawn_ctx = SpawnCtx {
+            engine_url: &parts.url,
+            namespace: "shop",
+            compose_namespace: "t",
+            compose_file: &parts.file.path,
+            container_key: "api",
+            start: &start,
+            config_name: None,
+            working_dir: &parts.dir.path().join("api"),
+            user_env: &env,
+        };
+
+        let (mut children, mut records) = SealedParts::running(&unconfirmed()).await;
+        let down_result = down(&ctx, &mut children, &mut records, None, "down".into()).await;
+        assert_eq!(down_result.status, OpStatus::Failed, "{down_result:?}");
+        let child = Child::Sealed(started(&unconfirmed()).await);
+        let container = &ctx.file.containers["api"];
+        let baseline = Default::default();
+        await_ready(&ctx, &spawn_ctx, "api", container, &child, &baseline, None)
+            .await
+            .unwrap_err();
+        parts.post_runs.shutdown().await;
+        let runs = || {
+            std::fs::read_to_string(parts.dir.path().join("api/post_run"))
+                .map_or(0, |text| text.lines().count())
+        };
+        assert_eq!(runs(), 0, "post_run ran before a confirmed exit");
+
+        // A confirmed stop runs it, as before.
+        let post_runs = hooks::PostRunSupervisor::default();
+        let ctx = LifecycleCtx {
+            post_runs: &post_runs,
+            ..parts.ctx()
+        };
+        let (mut children, mut records) = SealedParts::running(&Fake::new()).await;
+        let down_result = down(&ctx, &mut children, &mut records, None, "down".into()).await;
+        assert_eq!(down_result.status, OpStatus::Ok, "{down_result:?}");
+        post_runs.shutdown().await;
+        assert_eq!(runs(), 1);
+    }
+
+    /// iii fx: an unconfirmed sealed stop fails the restart even of a `required: false`
+    /// container: the run may still hold its grants.
+    #[tokio::test]
+    async fn an_unconfirmed_sealed_stop_fails_the_restart_of_an_optional_container() {
+        use crate::fx::seal::run::tests::{Fake, refused};
+        let mut parts = SealedParts::new().await;
+        parts.file.containers.get_mut("api").unwrap().required = false;
+        let ctx = parts.ctx();
+        let fake = Fake::with(|name, _, _| {
+            (name == iii_sandbox_contract::WORKER_STOP).then(|| refused("S500", false).unwrap())
+        });
+        let (mut children, mut records) = SealedParts::running(&fake).await;
+        let result = restart_one(&ctx, &mut children, &mut records, "api", "restart".into()).await;
+        let unconfirmed = crate::fx::seal::checks::STOP_UNCONFIRMED;
+        assert_eq!(result.status, OpStatus::Failed, "{result:?}");
+        assert_eq!(result.primary_error.as_ref().unwrap().code, unconfirmed);
+    }
+
+    /// iii fx: the record of a sealed run holds its exact boot, at the project's adapter.
+    #[tokio::test]
+    async fn the_record_of_a_sealed_run_holds_its_exact_boot() {
+        use crate::fx::seal::run::tests::{Fake, started};
+        let parts = SealedParts::new().await;
+        let child = Child::Sealed(started(&Fake::new()).await);
+        let record = record_of(&parts.ctx(), &child, ChildStatus::Ready);
+        assert_eq!(record.sealed_run, Some(exact_boot()));
+        child.stop(Duration::ZERO).await;
+    }
+
+    /// The boot that the fake adapter of `run::tests` gives a sealed run.
+    fn exact_boot() -> crate::state::VmRecord {
+        crate::state::VmRecord {
+            adapter: "sandbox-libkrun".into(),
+            namespace: "shop".into(),
+            vm_id: "vm-1".into(),
+            instance: 1,
+        }
+    }
+
+    /// iii fx: an unconfirmed sealed stop whose record holds its exact boot ends only when the
+    /// adapter says that this boot ended: an S504 for the boot derived from the state key does
+    /// not end it. A record without the boot keeps that derived probe (see
+    /// `a_second_down_keeps_an_unconfirmed_sealed_stop_until_the_adapter_says_it_ended`).
+    #[tokio::test]
+    async fn an_unconfirmed_sealed_stop_with_its_exact_boot_ends_only_with_that_boot() {
+        use crate::fx::seal::run::tests::{Fake, refused};
+        use crate::sandbox::tests::{answered, not_found};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ended = std::sync::Arc::new(AtomicBool::new(false));
+        let says_ended = ended.clone();
+        let mut parts = SealedParts::with_engine(move |function, data| {
+            let exact = data["vm_id"] == "vm-1" && data["instance"] == 1;
+            match function {
+                "engine::workers::list" => answered(serde_json::json!({ "workers": [] })),
+                "sandbox-libkrun::worker::stop" | "sandbox-libkrun::worker::status" => {
+                    if !exact || says_ended.load(Ordering::SeqCst) {
+                        crate::sandbox::tests::refused(
+                            iii_sandbox_contract::SandboxErrorCode::S504,
+                            0,
+                        )
+                    } else {
+                        not_found()
+                    }
+                }
+                _ => not_found(),
+            }
+        })
+        .await;
+        parts.file.containers.get_mut("api").unwrap().scripts.run =
+            Some("iii call sandbox::start worker=api".into());
+        let ctx = parts.ctx();
+        let fake = Fake::with(|name, _, _| {
+            (name == iii_sandbox_contract::WORKER_STOP).then(|| refused("S500", false).unwrap())
+        });
+        let (mut children, mut records) = SealedParts::running(&fake).await;
+        records.get_mut("api").unwrap().sealed_run = Some(exact_boot());
+        let unconfirmed = crate::fx::seal::checks::STOP_UNCONFIRMED;
+        let first = down(&ctx, &mut children, &mut records, None, "down-1".into()).await;
+        assert_eq!(first.primary_error.as_ref().unwrap().code, unconfirmed);
+        assert_eq!(records["api"].sealed_run, Some(exact_boot()));
+
+        let second = down(&ctx, &mut children, &mut records, None, "down-2".into()).await;
+        assert_eq!(second.status, OpStatus::Failed, "{second:?}");
+        assert_eq!(second.primary_error.as_ref().unwrap().code, unconfirmed);
+        assert_eq!(records["api"].sealed_run, Some(exact_boot()));
+
+        // The run ended, and its final evidence was never sent.
+        ended.store(true, Ordering::SeqCst);
+        let third = down(&ctx, &mut children, &mut records, None, "down-3".into()).await;
+        assert_eq!(
+            third.primary_error.as_ref().unwrap().code,
+            crate::fx::seal::checks::EVIDENCE_UNDELIVERED,
+            "{third:?}"
+        );
+        assert!(!holds_unconfirmed_stop(records.get("api")));
+        assert_eq!(records["api"].sealed_run, None);
+    }
+
+    /// iii fx: a settle of a sealed stop that the adapter did not confirm sends no final evidence
+    /// page. Once the adapter says that the run ended, `down` and a remove report
+    /// `FX_SEAL_EVIDENCE_UNDELIVERED`, and a restart or an `up` start the worker anyway.
+    #[tokio::test]
+    async fn a_settled_unconfirmed_stop_without_its_final_page_is_undelivered() {
+        use crate::fx::seal::checks::{
+            EVIDENCE_UNDELIVERED, NEEDS_MANAGED_ENGINE, STOP_UNCONFIRMED,
+        };
+        use crate::sandbox::tests::{answered, not_found};
+        let parts = SealedParts::with_engine(|function, data| match function {
+            "engine::workers::list" => answered(serde_json::json!({ "workers": [] })),
+            "sandbox-libkrun::worker::stop" | "sandbox-libkrun::worker::status"
+                if data["vm_id"] == "vm-1" =>
+            {
+                crate::sandbox::tests::refused(iii_sandbox_contract::SandboxErrorCode::S504, 0)
+            }
+            _ => not_found(),
+        })
+        .await;
+        let ctx = parts.ctx();
+        let held = || {
+            BTreeMap::from([(
+                "api".to_string(),
+                ChildRecord {
+                    pid: None,
+                    birth: None,
+                    vm: None,
+                    status: ChildStatus::Failed,
+                    started_at: 0,
+                    last_error: Some(format!("{STOP_UNCONFIRMED}: the stop was not confirmed")),
+                    sealed_run: Some(exact_boot()),
+                },
+            )])
+        };
+        let undelivered = |error: Option<&OpError>| {
+            error.is_some_and(|error| {
+                error.code == EVIDENCE_UNDELIVERED && error.message.contains("final evidence")
+            })
+        };
+        let started = |result: &OpResult| {
+            result.containers[0]
+                .error
+                .as_ref()
+                .map(|error| error.code.clone())
+                == Some(NEEDS_MANAGED_ENGINE.to_string())
+        };
+
+        let mut records = held();
+        let result = down(
+            &ctx,
+            &mut Children::new(),
+            &mut records,
+            None,
+            "down".into(),
+        )
+        .await;
+        assert_eq!(result.status, OpStatus::Failed, "{result:?}");
+        assert!(undelivered(result.primary_error.as_ref()), "{result:?}");
+        assert!(!holds_unconfirmed_stop(records.get("api")), "{records:?}");
+        assert_eq!(records["api"].status, ChildStatus::Failed);
+        assert_eq!(records["api"].sealed_run, None);
+
+        let mut records = held();
+        let result = remove_one(
+            &ctx,
+            &mut Children::new(),
+            &mut records,
+            "api",
+            "remove".into(),
+            false,
+        )
+        .await;
+        assert_eq!(result.status, OpStatus::Failed, "{result:?}");
+        assert!(undelivered(result.primary_error.as_ref()), "{result:?}");
+        assert!(!records.contains_key("api"), "{records:?}");
+
+        // The new run starts: its own refusal (no managed engine here) is reported.
+        let mut records = held();
+        let result = restart_one_scoped(
+            &ctx,
+            &mut Children::new(),
+            &mut records,
+            "api",
+            "restart".into(),
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(started(&result), "{result:?}");
+
+        let mut records = held();
+        let result = up(&ctx, &mut Children::new(), &mut records, None, "up".into()).await;
+        assert!(started(&result), "{result:?}");
+    }
+
+    /// iii fx: a sealed start stops a run of the worker left from before. When the adapter does
+    /// not confirm that stop, the start goes no further.
+    #[tokio::test]
+    async fn a_sealed_start_does_not_go_on_past_an_earlier_run_that_did_not_stop() {
+        use crate::sandbox::tests::{answered, not_found, refused, status};
+        let mut parts = SealedParts::with_engine(|function, data| match function {
+            "engine::workers::list" => answered(serde_json::json!({
+                "workers": [{ "name": "api", "namespace": "shop" }]
+            })),
+            "sandbox-libkrun::adapter::info" => answered(serde_json::json!({
+                "adapter": "sandbox-libkrun", "adapter_version": "0.6.0",
+                "contract": {"major": 1, "minor": 8},
+                "features": [iii_sandbox_contract::FEATURE_WORKER_SEAL],
+            })),
+            // The boot probe names live instance 7, which runs.
+            "sandbox-libkrun::worker::status" if data["instance"] == 0 => {
+                refused(iii_sandbox_contract::SandboxErrorCode::S503, 7)
+            }
+            "sandbox-libkrun::worker::status" => {
+                answered(status(iii_sandbox_contract::State::Running, None, None))
+            }
+            // No answer to the stop.
+            _ => not_found(),
+        })
+        .await;
+        parts.file.containers.get_mut("api").unwrap().scripts.run =
+            Some("iii call sandbox::start worker=api".into());
+        parts
+            .engine
+            .set_seal_control(crate::managed_engine::SealControl::for_tests(
+                parts.dir.path(),
+            ));
+        let error = sealed_preflight(&parts.ctx(), "api").await.unwrap_err();
+        assert_eq!(
+            error.code(),
+            crate::fx::seal::checks::STOP_UNCONFIRMED,
+            "{error}"
+        );
+    }
+
+    /// iii fx: a supervised attempt that ends with an unconfirmed sealed stop records the hold
+    /// itself, so a shutdown that skips the supervisor's cascade does not lose it. Any other
+    /// failure only notes its error: the supervisor decides the state.
+    #[test]
+    fn a_supervised_attempt_with_an_unconfirmed_stop_records_the_hold() {
+        use crate::fx::seal::checks::{Refusal, START_REFUSED, STOP_UNCONFIRMED};
+        let record = |status| ChildRecord {
+            pid: None,
+            birth: None,
+            vm: None,
+            status,
+            started_at: 0,
+            last_error: None,
+            sealed_run: None,
+        };
+        let failed = |code| sealed_refusal("api", Refusal::new(code, "the attempt failed"));
+
+        let mut records = BTreeMap::from([("api".to_string(), record(ChildStatus::Stopped))]);
+        record_supervised_failure(&mut records, "api", &failed(STOP_UNCONFIRMED));
+        assert!(holds_unconfirmed_stop(records.get("api")), "{records:?}");
+
+        let mut records = BTreeMap::from([("api".to_string(), record(ChildStatus::Restarting))]);
+        record_supervised_failure(&mut records, "api", &failed(START_REFUSED));
+        assert_eq!(records["api"].status, ChildStatus::Restarting);
+        assert!(records["api"].last_error.is_some());
+
+        // A start the adapter did not answer keeps its code and holds its boot.
+        let mut records = BTreeMap::from([("api".to_string(), record(ChildStatus::Restarting))]);
+        record_supervised_failure(
+            &mut records,
+            "api",
+            &boot_may_still_run(failed(START_REFUSED)),
+        );
+        assert!(holds_unconfirmed_stop(records.get("api")), "{records:?}");
+    }
+
+    /// iii fx: a boot that may still run fails the operation for any container, as an
+    /// unconfirmed stop does, and holds what starts after it; its error keeps the start's code.
+    /// Only the text that Compose adds says so, not the same code inside another message.
+    #[test]
+    fn a_boot_that_may_still_run_fails_the_operation_for_any_container() {
+        use crate::fx::seal::checks::{Refusal, START_REFUSED, STOP_UNCONFIRMED};
+        let file = ComposeFile::parse(
+            "containers:\n  api: {worker: path://./api, required: false, fx: {sealed: true}}\n  \
+             web: {worker: path://./web, required: false, start_after: [api]}\n",
+            "/srv/app/worker-compose.yaml",
+        )
+        .unwrap();
+        let refused = sealed_refusal("api", Refusal::new(START_REFUSED, "no answer"));
+        assert!(!fails_operation(&file, "api", &refused));
+        let held = boot_may_still_run(refused);
+        assert_eq!(held.code(), START_REFUSED);
+        assert!(fails_operation(&file, "api", &held), "{held}");
+        let result = |error: &ComposeError| ContainerResult {
+            container: "api".into(),
+            state: ChildStatus::Failed,
+            changed: false,
+            error: Some(OpError::from(error)),
+        };
+        assert_eq!(
+            held_by_unconfirmed_stops(&file, [&result(&held)]),
+            ["api".to_string(), "web".to_string()].into()
+        );
+
+        let quoted = sealed_refusal(
+            "api",
+            Refusal::new(
+                START_REFUSED,
+                format!("the adapter said: {STOP_UNCONFIRMED} elsewhere"),
+            ),
+        );
+        assert!(!fails_operation(&file, "api", &quoted), "{quoted}");
+        assert!(held_by_unconfirmed_stops(&file, [&result(&quoted)]).is_empty());
+    }
+
+    /// iii fx: a sealed start that gets no answer from the adapter may have booted. It runs no
+    /// `post_run`, and it is retried: a retry goes no further while the adapter still reports
+    /// that boot, and goes on once the adapter says that it ended.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sealed_start_with_no_answer_runs_no_post_run_and_its_retry_waits_for_the_run() {
+        use crate::fx::seal::checks::{Refusal, START_REFUSED};
+        use crate::sandbox::tests::{answered, not_found, refused, status};
+        use iii_sandbox_contract::State;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ended = std::sync::Arc::new(AtomicBool::new(false));
+        let boot_ended = ended.clone();
+        let mut parts = SealedParts::with_engine(move |function, data| match function {
+            "engine::workers::list" => answered(serde_json::json!({ "workers": [] })),
+            "sandbox-libkrun::adapter::info" => answered(serde_json::json!({
+                "adapter": "sandbox-libkrun", "adapter_version": "0.6.0",
+                "contract": {"major": 1, "minor": 8},
+                "features": [iii_sandbox_contract::FEATURE_WORKER_SEAL],
+            })),
+            // The boot that the start with no answer made: live instance 7, still preparing,
+            // until the adapter's lease ends it.
+            "sandbox-libkrun::worker::status" if data["instance"] == 0 => {
+                refused(iii_sandbox_contract::SandboxErrorCode::S503, 7)
+            }
+            "sandbox-libkrun::worker::status" => answered(status(
+                if boot_ended.load(Ordering::SeqCst) {
+                    State::Exited
+                } else {
+                    State::Preparing
+                },
+                None,
+                None,
+            )),
+            _ => not_found(),
+        })
+        .await;
+        let api = parts.file.containers.get_mut("api").unwrap();
+        api.scripts.run = Some("iii call sandbox::start worker=api".into());
+        api.scripts.pre_run = Some("true".into());
+        api.scripts.post_run = Some("echo x >> post_run".into());
+        parts
+            .engine
+            .set_seal_control(crate::managed_engine::SealControl::for_tests(
+                parts.dir.path(),
+            ));
+        let working_dir = parts.dir.path().join("api");
+        std::fs::create_dir_all(&working_dir).unwrap();
+        let ctx = parts.ctx();
+        let container = &parts.file.containers["api"];
+        let (start, user_env) = (StartSpec::Shell("true".into()), BTreeMap::new());
+        let spawn_ctx = SpawnCtx {
+            engine_url: ctx.engine_url,
+            namespace: ctx.project_namespace,
+            compose_namespace: ctx.compose_namespace,
+            compose_file: &ctx.file.path,
+            container_key: "api",
+            start: &start,
+            config_name: None,
+            working_dir: &working_dir,
+            user_env: &user_env,
+        };
+        let failure = |boot_unknown| SealedStartFailure {
+            failure: Box::new(StartFailure::Failed(sealed_refusal(
+                "api",
+                Refusal::new(START_REFUSED, "the adapter did not answer the sealed start"),
+            ))),
+            boot_unknown,
+        };
+
+        let StartFailure::Failed(error) =
+            after_failed_sealed_start(&ctx, &spawn_ctx, container, failure(true)).await
+        else {
+            panic!("not a failure");
+        };
+        assert_eq!(error.code(), START_REFUSED, "{error}");
+        assert!(retries_start_failure(RestartPolicy::OnFailure, &error));
+        // When no retry follows, its record holds the boot.
+        let mut records = BTreeMap::new();
+        record_start_failure(&ctx, &mut records, "api", &error);
+        assert!(holds_unconfirmed_stop(records.get("api")), "{records:?}");
+        // The retry waits, retried again, and says why.
+        let waiting = sealed_preflight(&ctx, "api").await.unwrap_err();
+        assert_eq!(waiting.code(), START_REFUSED, "{waiting}");
+        assert!(retries_start_failure(RestartPolicy::OnFailure, &waiting));
+        let detail = retry_wait_detail("api", 2, 3, &waiting);
+        assert!(
+            detail.starts_with("waiting before attempt 2 of 3: ")
+                && detail.contains("waiting: an earlier sealed run is not known to have ended"),
+            "{detail}"
+        );
+        // The adapter's lease ended the boot: the next retry goes on.
+        ended.store(true, Ordering::SeqCst);
+        sealed_preflight(&ctx, "api").await.unwrap();
+
+        // A refusal that says no boot started runs `post_run`, once, and holds nothing.
+        let StartFailure::Failed(error) =
+            after_failed_sealed_start(&ctx, &spawn_ctx, container, failure(false)).await
+        else {
+            panic!("not a failure");
+        };
+        let mut records = BTreeMap::new();
+        record_start_failure(&ctx, &mut records, "api", &error);
+        assert!(!holds_unconfirmed_stop(records.get("api")), "{records:?}");
+        parts.post_runs.shutdown().await;
+        let runs = std::fs::read_to_string(working_dir.join("post_run"))
+            .map_or(0, |text| text.lines().count());
+        assert_eq!(runs, 1, "post_run ran for a boot that may still run");
+    }
+
+    /// iii fx: the preflight stops an earlier run that is running, and goes on only once the
+    /// adapter confirms that stop. A stop answered with a run that has not ended goes no further.
+    #[tokio::test]
+    async fn a_sealed_start_goes_on_past_a_running_earlier_run_only_once_its_stop_is_confirmed() {
+        use crate::sandbox::tests::{answered, not_found, refused, status};
+        use iii_sandbox_contract::State;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let confirm = std::sync::Arc::new(AtomicBool::new(false));
+        let confirms = confirm.clone();
+        let stopped = std::sync::Arc::new(AtomicBool::new(false));
+        let stops = stopped.clone();
+        let mut parts = SealedParts::with_engine(move |function, data| match function {
+            "engine::workers::list" => answered(serde_json::json!({ "workers": [] })),
+            "sandbox-libkrun::adapter::info" => answered(serde_json::json!({
+                "adapter": "sandbox-libkrun", "adapter_version": "0.6.0",
+                "contract": {"major": 1, "minor": 8},
+                "features": [iii_sandbox_contract::FEATURE_WORKER_SEAL],
+            })),
+            "sandbox-libkrun::worker::status" if data["instance"] == 0 => {
+                refused(iii_sandbox_contract::SandboxErrorCode::S503, 7)
+            }
+            "sandbox-libkrun::worker::status" => answered(status(
+                if stops.load(Ordering::SeqCst) {
+                    State::Exited
+                } else {
+                    State::Running
+                },
+                None,
+                None,
+            )),
+            "sandbox-libkrun::worker::stop" if confirms.load(Ordering::SeqCst) => {
+                stops.store(true, Ordering::SeqCst);
+                answered(status(State::Exited, Some(0), None))
+            }
+            // The adapter answers the stop, and the run still runs.
+            "sandbox-libkrun::worker::stop" => answered(status(State::Running, None, None)),
+            _ => not_found(),
+        })
+        .await;
+        parts.file.containers.get_mut("api").unwrap().scripts.run =
+            Some("iii call sandbox::start worker=api".into());
+        parts
+            .engine
+            .set_seal_control(crate::managed_engine::SealControl::for_tests(
+                parts.dir.path(),
+            ));
+        let error = sealed_preflight(&parts.ctx(), "api").await.unwrap_err();
+        assert_eq!(
+            error.code(),
+            crate::fx::seal::checks::STOP_UNCONFIRMED,
+            "{error}"
+        );
+        assert!(!stopped.load(Ordering::SeqCst));
+
+        confirm.store(true, Ordering::SeqCst);
+        sealed_preflight(&parts.ctx(), "api").await.unwrap();
+        assert!(stopped.load(Ordering::SeqCst), "it went on before the stop");
+    }
+
+    /// iii fx: Compose finds an earlier sealed run by the VM id it derives, which only the adapters
+    /// it knows give. The same S504 lets a start of `sandbox-libkrun` go on and keeps a start of
+    /// another adapter refused, retried, with the reason.
+    #[tokio::test]
+    async fn only_an_adapter_whose_vm_ids_compose_derives_can_say_no_earlier_run_is_left() {
+        use crate::sandbox::tests::{answered, refused};
+        for (adapter, goes_on) in [("sandbox-libkrun", true), ("other-vm", false)] {
+            let mut parts = SealedParts::with_engine(move |function, _| match function {
+                "sandbox-libkrun::adapter::info" => answered(serde_json::json!({
+                    "adapter": adapter, "adapter_version": "0.6.0",
+                    "contract": {"major": 1, "minor": 8},
+                    "features": [iii_sandbox_contract::FEATURE_WORKER_SEAL],
+                })),
+                // The derived id: the adapter holds no boot of it.
+                "sandbox-libkrun::worker::status" => {
+                    refused(iii_sandbox_contract::SandboxErrorCode::S504, 0)
+                }
+                _ => answered(serde_json::json!({ "workers": [] })),
+            })
+            .await;
+            parts.file.containers.get_mut("api").unwrap().scripts.run =
+                Some("iii call sandbox::start worker=api".into());
+            parts
+                .engine
+                .set_seal_control(crate::managed_engine::SealControl::for_tests(
+                    parts.dir.path(),
+                ));
+            let preflight = sealed_preflight(&parts.ctx(), "api").await;
+            if goes_on {
+                preflight.unwrap();
+                continue;
+            }
+            let error = preflight.unwrap_err();
+            assert_eq!(
+                error.code(),
+                crate::fx::seal::checks::START_REFUSED,
+                "{error}"
+            );
+            assert!(retries_start_failure(RestartPolicy::OnFailure, &error));
+            assert!(
+                error.to_string().contains(
+                    "waiting: an earlier sealed run is not known to have ended; adapter other-vm \
+                     cannot prove it"
+                ),
+                "{error}"
+            );
+        }
+    }
+
+    /// iii fx: a sealed start whose probe of an earlier run gets no answer goes no further: no
+    /// answer does not say that no run is left. It is retried.
+    #[tokio::test]
+    async fn a_sealed_start_does_not_go_on_when_the_adapter_cannot_say_no_earlier_run_is_left() {
+        use crate::sandbox::tests::{answered, not_found};
+        let mut parts = SealedParts::with_engine(|function, _| match function {
+            "engine::workers::list" => answered(serde_json::json!({ "workers": [] })),
+            "sandbox-libkrun::adapter::info" => answered(serde_json::json!({
+                "adapter": "sandbox-libkrun", "adapter_version": "0.6.0",
+                "contract": {"major": 1, "minor": 8},
+                "features": [iii_sandbox_contract::FEATURE_WORKER_SEAL],
+            })),
+            // No answer to the status of the earlier run.
+            _ => not_found(),
+        })
+        .await;
+        parts.file.containers.get_mut("api").unwrap().scripts.run =
+            Some("iii call sandbox::start worker=api".into());
+        parts
+            .engine
+            .set_seal_control(crate::managed_engine::SealControl::for_tests(
+                parts.dir.path(),
+            ));
+        let error = sealed_preflight(&parts.ctx(), "api").await.unwrap_err();
+        // Refused for now, and retried: the adapter may answer the next time.
+        assert_eq!(
+            error.code(),
+            crate::fx::seal::checks::START_REFUSED,
+            "{error}"
+        );
+        assert!(retries_start_failure(RestartPolicy::OnFailure, &error));
+        assert!(
+            error
+                .to_string()
+                .contains("an earlier sealed run is not known to have ended"),
+            "{error}"
+        );
+    }
+
+    /// iii fx: a `down` after one that did not confirm a sealed stop fails the same way while the
+    /// adapter cannot say that the run ended. Once it says so, the `down` reports the final
+    /// evidence undelivered and holds no more, and the next one changes nothing.
+    #[tokio::test]
+    async fn a_second_down_keeps_an_unconfirmed_sealed_stop_until_the_adapter_says_it_ended() {
+        use crate::fx::seal::run::tests::{Fake, refused};
+        use crate::sandbox::tests::answered;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let gone = std::sync::Arc::new(AtomicBool::new(false));
+        let says_gone = gone.clone();
+        let mut parts = SealedParts::with_engine(move |function, _| match function {
+            "engine::workers::list" => answered(serde_json::json!({ "workers": [] })),
+            // The derived VM id counts only for the adapter whose ids Compose derives.
+            "sandbox-libkrun::adapter::info" => answered(serde_json::json!({
+                "adapter": "sandbox-libkrun", "adapter_version": "0.6.0",
+                "contract": {"major": 1, "minor": 8},
+                "features": [iii_sandbox_contract::FEATURE_WORKER_SEAL],
+            })),
+            "sandbox-libkrun::worker::status" if says_gone.load(Ordering::SeqCst) => {
+                crate::sandbox::tests::refused(iii_sandbox_contract::SandboxErrorCode::S504, 0)
+            }
+            _ => crate::sandbox::tests::not_found(),
+        })
+        .await;
+        parts.file.containers.get_mut("api").unwrap().scripts.run =
+            Some("iii call sandbox::start worker=api".into());
+        let ctx = parts.ctx();
+        let fake = Fake::with(|name, _, _| {
+            (name == iii_sandbox_contract::WORKER_STOP).then(|| refused("S500", false).unwrap())
+        });
+        let (mut children, mut records) = SealedParts::running(&fake).await;
+        let unconfirmed = crate::fx::seal::checks::STOP_UNCONFIRMED;
+        let first = down(&ctx, &mut children, &mut records, None, "down-1".into()).await;
+        assert_eq!(first.primary_error.as_ref().unwrap().code, unconfirmed);
+
+        // The adapter does not answer: nothing says that the run ended.
+        let second = down(&ctx, &mut children, &mut records, None, "down-2".into()).await;
+        assert_eq!(second.status, OpStatus::Failed, "{second:?}");
+        assert_eq!(second.primary_error.as_ref().unwrap().code, unconfirmed);
+        assert_eq!(second.containers[0].state, ChildStatus::Failed);
+        assert_eq!(records["api"].status, ChildStatus::Failed);
+
+        // It holds no VM of `api` any more: the run ended, and its final evidence was never sent.
+        gone.store(true, Ordering::SeqCst);
+        let third = down(&ctx, &mut children, &mut records, None, "down-3".into()).await;
+        assert_eq!(
+            third.primary_error.as_ref().unwrap().code,
+            crate::fx::seal::checks::EVIDENCE_UNDELIVERED,
+            "{third:?}"
+        );
+        assert!(third.changed, "{third:?}");
+        assert!(!holds_unconfirmed_stop(records.get("api")));
+        let fourth = down(&ctx, &mut children, &mut records, None, "down-4".into()).await;
+        assert_eq!(fourth.status, OpStatus::Ok, "{fourth:?}");
+        assert!(!fourth.changed, "{fourth:?}");
+    }
+
+    /// iii fx: a confirmed stop for a reconfiguration, then a start that fails, leaves the
+    /// container failed and stopped (reconfiguration, steps 3 and 4).
+    #[tokio::test]
+    async fn a_failed_recompile_or_start_after_reconfigure_stays_stopped() {
+        use crate::fx::seal::run::tests::{Fake, revoke_reasons};
+        let parts = SealedParts::new().await;
+        let ctx = parts.ctx();
+        let fake = Fake::new();
+        let (mut children, mut records) = SealedParts::running(&fake).await;
+        let result = restart_one_scoped(
+            &ctx,
+            &mut children,
+            &mut records,
+            "api",
+            "restart".into(),
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        let refused = crate::fx::seal::checks::NEEDS_MANAGED_ENGINE;
+        assert_eq!(result.containers[0].state, ChildStatus::Failed);
+        assert_eq!(
+            result.containers[0].error.as_ref().unwrap().code,
+            refused,
+            "{result:?}"
+        );
+        assert!(!children.contains_key("api"));
+        assert_eq!(records["api"].status, ChildStatus::Failed);
+        assert!(
+            records["api"]
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains(refused)),
+            "{:?}",
+            records["api"]
+        );
+        assert_eq!(revoke_reasons(&fake), [serde_json::json!("reconfigure")]);
+        assert_eq!(fake.count(iii_sandbox_contract::WORKER_STOP), 1);
+    }
+
+    /// iii fx: a sealed start whose readiness fails, or that a stop interrupts, revokes its seal
+    /// as failed, not as stopped (R19).
+    #[tokio::test]
+    async fn a_sealed_start_that_does_not_finish_revokes_failed() {
+        use crate::fx::seal::run::tests::{Fake, revoke_reasons, started};
+        let parts = SealedParts::new().await;
+        let fake = Fake::new();
+        let child = Child::Sealed(started(&fake).await);
+        stop_attempt(&parts.ctx(), &child).await;
+        assert_eq!(revoke_reasons(&fake), [serde_json::json!("failed")]);
+    }
+
+    /// iii fx: a sealed start that fails readiness, or that a shutdown interrupts, and whose stop
+    /// the adapter does not confirm, fails with `FX_SEAL_STOP_UNCONFIRMED`: the run may still hold
+    /// its grants, so no retry starts another. A confirmed stop keeps the first failure.
+    #[tokio::test]
+    async fn a_failed_sealed_start_whose_stop_is_not_confirmed_is_not_retried() {
+        use crate::fx::seal::run::tests::{Fake, refused, revoke_reasons};
+        let unconfirmed = || {
+            Fake::with(|name, _, _| {
+                (name == iii_sandbox_contract::WORKER_STOP).then(|| refused("S500", false).unwrap())
+            })
+        };
+        for shutdown in [false, true] {
+            let fake = unconfirmed();
+            let StartFailure::Failed(error) = failed_sealed_start(fake.clone(), shutdown).await
+            else {
+                panic!("an unconfirmed stop must fail the start, not interrupt it");
+            };
+            assert_eq!(
+                error.code(),
+                crate::fx::seal::checks::STOP_UNCONFIRMED,
+                "{error}"
+            );
+            assert!(!retries_start_failure(RestartPolicy::Always, &error));
+            assert_eq!(revoke_reasons(&fake), [serde_json::json!("failed")]);
+        }
+
+        let StartFailure::Failed(error) = failed_sealed_start(Fake::new(), false).await else {
+            panic!("readiness failed");
+        };
+        assert_eq!(error.code(), "STARTUP_TIMEOUT", "{error}");
+        assert!(matches!(
+            failed_sealed_start(Fake::new(), true).await,
+            StartFailure::Interrupted
+        ));
+    }
+
+    /// iii fx: a sealed start that fails readiness, or that a shutdown interrupts, whose stop is
+    /// confirmed but whose final evidence the engine did not take, fails with
+    /// `FX_SEAL_EVIDENCE_UNDELIVERED`, which no retry starts past. The first cause stays.
+    #[tokio::test]
+    async fn a_failed_sealed_start_whose_final_evidence_is_undelivered_is_not_retried() {
+        use crate::fx::seal::run::tests::{Fake, is_final, refused};
+        let undelivered = || {
+            Fake::with(|name, payload, _| {
+                (name == iii_sandbox_contract::SEAL_EVENTS && is_final(payload))
+                    .then(|| refused("FX_SEAL_GAP", false).unwrap())
+            })
+        };
+        for (shutdown, cause) in [(false, "STARTUP_TIMEOUT"), (true, "interrupted")] {
+            let StartFailure::Failed(error) = failed_sealed_start(undelivered(), shutdown).await
+            else {
+                panic!("undelivered final evidence must fail the start, not interrupt it");
+            };
+            assert_eq!(
+                error.code(),
+                crate::fx::seal::checks::EVIDENCE_UNDELIVERED,
+                "{error}"
+            );
+            assert!(error.to_string().contains(cause), "{error}");
+            assert!(error.to_string().contains("final evidence"), "{error}");
+            assert!(!retries_start_failure(RestartPolicy::Always, &error));
+        }
+    }
+
+    /// The failure of `await_ready` for a sealed run of `fake` that does not register within
+    /// 50ms, or that a shutdown interrupts.
+    async fn failed_sealed_start(
+        fake: std::sync::Arc<crate::fx::seal::run::tests::Fake>,
+        shutdown: bool,
+    ) -> StartFailure {
+        let mut parts = SealedParts::new().await;
+        parts
+            .file
+            .containers
+            .get_mut("api")
+            .unwrap()
+            .startup_timeout = Duration::from_millis(50);
+        let ctx = parts.ctx();
+        let container = &ctx.file.containers["api"];
+        let start = StartSpec::Shell("true".into());
+        let env = BTreeMap::new();
+        let spawn_ctx = SpawnCtx {
+            engine_url: &parts.url,
+            namespace: "shop",
+            compose_namespace: "t",
+            compose_file: &parts.file.path,
+            container_key: "api",
+            start: &start,
+            config_name: None,
+            working_dir: parts.dir.path(),
+            user_env: &env,
+        };
+        let child = Child::Sealed(crate::fx::seal::run::tests::started(&fake).await);
+        let controller = crate::shutdown::ShutdownController::default();
+        let mut signal = controller.signal();
+        if shutdown {
+            controller.cancel();
+        }
+        let shutdown = shutdown.then_some(&mut signal);
+        let baseline = Default::default();
+        await_ready(
+            &ctx, &spawn_ctx, "api", container, &child, &baseline, shutdown,
+        )
+        .await
+        .unwrap_err()
+    }
+
+    /// iii fx: a sealed start expands only the `${VAR}` references that `config_override`
+    /// writes. A package default's or a stored value's reference refuses the start, for good,
+    /// before Compose injects the value; the operator's own reference passes.
+    #[tokio::test]
+    async fn a_sealed_start_expands_only_the_operators_configuration_references() {
+        use crate::fx::seal::checks::{CONFIG_REFERENCE, PERMANENT};
+        use crate::sandbox::tests::{answered, not_found};
+        async fn start(
+            sealed: bool,
+            stored: Option<serde_json::Value>,
+            shipped: Option<&str>,
+            overrides: &str,
+        ) -> (Result<ResolvedConfig>, Vec<serde_json::Value>) {
+            let sets = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = sets.clone();
+            let mut parts = SealedParts::with_engine(move |function, data| match function {
+                "configuration::get" => match &stored {
+                    Some(value) => answered(serde_json::json!({ "value": value })),
+                    None => {
+                        serde_json::json!({ "error": { "code": "NOT_FOUND", "message": "none" } })
+                    }
+                },
+                "configuration::set" => {
+                    seen.lock().unwrap().push(data["value"].clone());
+                    answered(serde_json::json!({}))
+                }
+                _ => not_found(),
+            })
+            .await;
+            parts.file = ComposeFile::parse(
+                &format!(
+                    "containers:\n  api:\n    worker: path://./api\n    config_name: api\n    \
+                     fx: {{sealed: {sealed}}}\n{overrides}"
+                ),
+                parts.dir.path().join("worker-compose.yaml"),
+            )
+            .unwrap();
+            let container = parts.file.containers["api"].clone();
+            let resolved = resolve_config(&parts.ctx(), &container, "api", shipped.map(yaml)).await;
+            let sets = sets.lock().unwrap().clone();
+            (resolved, sets)
+        }
+        let refused = |(resolved, sets): (Result<ResolvedConfig>, Vec<serde_json::Value>)| {
+            let error = resolved.err().expect("the sealed start goes on");
+            assert_eq!(error.code(), CONFIG_REFERENCE, "{error}");
+            assert!(PERMANENT.contains(&error.code()));
+            assert!(sets.is_empty(), "the value was injected: {sets:?}");
+            error.to_string()
+        };
+
+        // A package default that the operator did not write.
+        let error = refused(start(true, None, Some("token: ${GH_TOKEN}"), "").await);
+        assert!(
+            error.contains(
+                "the package default token references ${GH_TOKEN}; to pass it, write token: \
+                 ${GH_TOKEN} in config_override"
+            ),
+            "{error}"
+        );
+        // A stored value: an earlier unsealed run's seed, or an operator's set.
+        let stored = serde_json::json!({ "auth": { "key": "Bearer ${HOME}" }, "port": 1 });
+        let error = refused(start(true, Some(stored.clone()), None, "").await);
+        assert!(error.contains("the stored configuration auth.key references ${HOME}"));
+        // An override of another path does not cover it.
+        let other = "    config_override:\n      port: 2\n";
+        refused(start(true, Some(stored.clone()), None, other).await);
+
+        // The operator writes the same reference: it passes and is injected.
+        let operator = "    config_override:\n      auth:\n        key: Bearer ${HOME}\n";
+        let (resolved, sets) = start(true, Some(stored.clone()), None, operator).await;
+        resolved.expect("the operator's reference passes");
+        assert_eq!(sets, std::slice::from_ref(&stored));
+
+        // An unsealed start is unchanged.
+        let (resolved, sets) = start(false, Some(stored.clone()), None, "").await;
+        resolved.expect("an unsealed start expands every reference");
+        assert_eq!(sets, [stored]);
+
+        // The remedy works through the real merge: the operator writes the package's reference.
+        let operator = "    config_override:\n      token: ${GH_TOKEN}\n";
+        let (resolved, sets) = start(true, None, Some("token: ${GH_TOKEN}"), operator).await;
+        resolved.expect("the operator passes the package's reference");
+        assert_eq!(sets, [serde_json::json!({ "token": "${GH_TOKEN}" })]);
+    }
+
+    /// iii fx: a sealed container's configuration entry is its own. A start of another
+    /// container of the project that shares the name would inject that container's values,
+    /// references included, under the sealed run; the sealed start is refused for good.
+    #[tokio::test]
+    async fn a_sealed_start_refuses_a_configuration_name_another_container_shares() {
+        use crate::fx::seal::checks::{CONFIG_SHARED, PERMANENT};
+        use crate::sandbox::tests::{answered, not_found};
+        let check = |text: &str, expected: Option<&str>| {
+            let text = text.to_owned();
+            let expected = expected.map(str::to_owned);
+            async move {
+                let mut parts = SealedParts::with_engine(|function, _| match function {
+                    "configuration::get" => serde_json::json!({
+                        "error": { "code": "NOT_FOUND", "message": "none" }
+                    }),
+                    "configuration::set" => answered(serde_json::json!({})),
+                    _ => not_found(),
+                })
+                .await;
+                parts.file =
+                    ComposeFile::parse(&text, parts.dir.path().join("worker-compose.yaml"))
+                        .unwrap();
+                let container = parts.file.containers["api"].clone();
+                let resolved = resolve_config(&parts.ctx(), &container, "api", None).await;
+                match expected {
+                    None => {
+                        resolved.expect("no other container has the name");
+                    }
+                    Some(other) => {
+                        let error = resolved.err().expect("a shared name must be refused");
+                        assert_eq!(error.code(), CONFIG_SHARED, "{error}");
+                        assert!(PERMANENT.contains(&error.code()));
+                        assert!(error.to_string().contains(&format!("'{other}'")), "{error}");
+                    }
+                }
+            }
+        };
+        // An explicit name that a sibling also gives.
+        check(
+            "containers:\n  api: {worker: path://./api, config_name: shared, fx: {sealed: true}}\n  \
+             web: {worker: path://./web, config_name: shared}\n",
+            Some("web"),
+        )
+        .await;
+        // A sibling's explicit name equal to the sealed container's generated one.
+        check(
+            "containers:\n  api: {worker: path://./api, fx: {sealed: true}}\n  \
+             web: {worker: path://./web, config_name: shop-api}\n",
+            Some("web"),
+        )
+        .await;
+        check(
+            "containers:\n  api: {worker: path://./api, config_name: own, fx: {sealed: true}}\n  \
+             web: {worker: path://./web}\n",
+            None,
+        )
+        .await;
+    }
+
+    /// iii fx: a sealed worker on an engine Compose does not manage is refused before any call,
+    /// and the refusal is not retried.
+    #[tokio::test]
+    async fn no_managed_engine_refuses_a_sealed_start_before_any_call() {
+        let (url, mut called) =
+            crate::sandbox::tests::fake_engine_url(|_, _| crate::sandbox::tests::not_found()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = ComposeFile::parse(
+            "containers:\n  api: {worker: path://./api, fx: {sealed: true}}\n",
+            dir.path().join("worker-compose.yaml"),
+        )
+        .unwrap();
+        let engine = EngineClient::connect(&url, "t", "t");
+        let (shutdown, post_runs, diagnostics) = Default::default();
+        let logs = crate::logs::LogStore::open(dir.path().join("logs")).unwrap();
+        let ctx = LifecycleCtx {
+            shutdown: &shutdown,
+            file: &file,
+            engine: &engine,
+            post_runs: &post_runs,
+            compose_namespace: "t",
+            project_namespace: "shop",
+            engine_url: &url,
+            package_cache: dir.path(),
+            logs: &logs,
+            state_dir: dir.path(),
+            sandbox_token: "t",
+            empty_env_diagnostics: &diagnostics,
+            legacy_vms: &Default::default(),
+        };
+        let error = sealed_preflight(&ctx, "api").await.unwrap_err();
+        assert_eq!(error.code(), crate::fx::seal::checks::NEEDS_MANAGED_ENGINE);
+        assert!(!retries_start_failure(RestartPolicy::Always, &error));
+        while let Ok((function, _)) = called.try_recv() {
+            assert!(
+                !function.contains("adapter::info") && !function.contains("fx::seal"),
+                "{function}"
+            );
+        }
+    }
 
     /// iii fx: a worker on this machine is handed the `interface.json` of its directory, or an
     /// empty value when there is none; a VM and a worker with no directory here are not.
@@ -2387,6 +4800,82 @@ containers:
         let kit = plan("kit");
         assert_eq!(kit[crate::spawn::FX_ENV], self_declared);
         assert_eq!(guest(&kit), self_declared);
+    }
+
+    /// iii fx: a sealed start reads what it boots from the environment that `container_env`
+    /// lays, for every kind of worker. A lock-attached binary package is named by its container
+    /// key, as the host plan's `III_WORKER_NAME` names it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sealed_start_reads_the_source_of_every_kind_of_worker() {
+        use iii_sandbox_contract::WorkerSource as Source;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        crate::sandbox::tests::manifest(dir.path(), "local", "scripts: {start: run}\n");
+        let vm = |key: &str| {
+            format!(
+                "start_after: [sb], scripts: {{build: iii call sandbox::build worker={key}, run: iii call sandbox::start worker={key}}}"
+            )
+        };
+        let mut file = ComposeFile::parse(
+            &format!(
+                "containers:\n  sb: {{worker: package://sandbox-libkrun, version: 0.5.0}}\n  \
+                 state: {{worker: package://state, version: 1.0.0, runtime: {{base_image: docker.io/library/alpine:3.20}}, fx: {{sealed: true}}, {}}}\n  \
+                 kit: {{worker: package://kit, version: 1.0.0, fx: {{sealed: true}}, {}}}\n  \
+                 local: {{worker: path://./local, fx: {{sealed: true}}, {}}}\n",
+                vm("state"),
+                vm("kit"),
+                vm("local"),
+            ),
+            dir.path().join("worker-compose.yaml"),
+        )
+        .unwrap();
+        for (key, kind) in [("sb", "binary"), ("state", "binary"), ("kit", "bundle")] {
+            let package: crate::registry::ResolvedPackage = serde_yaml::from_str(&format!(
+                "{{name: {key}, version: 1.0.0, type: {kind}, artifacts: {{}}}}"
+            ))
+            .unwrap();
+            file.containers[key].resolved_package = Some(package);
+            std::fs::create_dir_all(crate::build_record::package_dir(dir.path(), key)).unwrap();
+        }
+        let binary = crate::build_record::package_dir(dir.path(), "state").join("state");
+        std::fs::write(&binary, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let engine = EngineClient::connect("ws://127.0.0.1:1", "t", "t");
+        let (shutdown, post_runs, diagnostics) = Default::default();
+        let logs = crate::logs::LogStore::open(dir.path().join("logs")).unwrap();
+        let ctx = LifecycleCtx {
+            shutdown: &shutdown,
+            file: &file,
+            engine: &engine,
+            post_runs: &post_runs,
+            compose_namespace: "t",
+            project_namespace: "shop",
+            engine_url: "ws://127.0.0.1:1",
+            package_cache: dir.path(),
+            logs: &logs,
+            state_dir: dir.path(),
+            sandbox_token: "t",
+            empty_env_diagnostics: &diagnostics,
+            legacy_vms: &Default::default(),
+        };
+        let source = |key: &str| {
+            let user_env = container_env(&ctx, key, &file.containers[key], false).unwrap();
+            crate::vm_call::sealed_source(&user_env, key)
+                .unwrap_or_else(|reason| panic!("{key}: {reason}"))
+                .0
+        };
+        match source("state") {
+            Source::Binary {
+                package,
+                executable,
+                ..
+            } => assert_eq!((package.as_str(), executable.as_str()), ("state", "state")),
+            other => panic!("not a binary: {other:?}"),
+        }
+        assert!(matches!(source("kit"), Source::Bundle { package, .. } if package == "kit"));
+        assert!(matches!(source("local"), Source::Local { .. }));
     }
 
     const PROJECT: &str = r#"
@@ -2761,6 +5250,94 @@ mod findings_package_hook_tests {
             archive.append_data(&mut header, name, *body).unwrap();
         }
         archive.into_inner().unwrap().finish().unwrap()
+    }
+
+    /// iii fx: a project without `fx.sealed` runs as before: its up, restart and down make no
+    /// `adapter::info` call and no seal call.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unsealed_project_makes_no_adapter_info_or_seal_call() {
+        use crate::sandbox::tests::{answered, fake_engine_url, not_found};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("api")).unwrap();
+        let pid = dir.path().join("pid");
+        let _cleanup = crate::daemon::findings_lifecycle_tests::ProcessCleanup(vec![pid.clone()]);
+        let path = compose_path(
+            dir.path(),
+            &format!(
+                "startup_timeout: 5s\nstop_timeout: 500ms\ncontainers:\n  api:\n    worker: path://./api\n    scripts:\n      run: 'echo $$$$ > {pid}; exec sleep 60'\n",
+                pid = pid.display(),
+            ),
+        );
+        let pid_file = pid.clone();
+        let (url, mut called) = fake_engine_url(move |function, _| match function {
+            "engine::workers::list" => {
+                let alive = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|pid| pid.trim().parse::<u32>().ok())
+                    .is_some_and(crate::process::is_running);
+                let workers: Vec<serde_json::Value> = alive
+                    .then(|| serde_json::json!({ "name": "api", "namespace": "shop" }))
+                    .into_iter()
+                    .collect();
+                answered(serde_json::json!({ "workers": workers }))
+            }
+            "engine::functions::list" => answered(serde_json::json!({ "functions": [] })),
+            "configuration::get" => {
+                serde_json::json!({ "error": { "code": "NOT_FOUND", "message": "none" } })
+            }
+            "configuration::migration-capabilities" => {
+                answered(serde_json::json!({ "source_priority_archive_revision": 1 }))
+            }
+            "configuration::migrate" => answered(serde_json::json!({ "action": "missing" })),
+            _ => not_found(),
+        })
+        .await;
+        let engine = std::sync::Arc::new(crate::engine::EngineClient::connect(&url, "t", "shop"));
+        while !engine.is_connected() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let project = crate::project::Project::open(
+            &format!("unsealed-{}", uuid::Uuid::new_v4()),
+            "shop".into(),
+            ComposeFile::load(&path).unwrap(),
+            engine,
+            url,
+        )
+        .await
+        .unwrap();
+        let up = project.up(None, "up".into()).await;
+        assert_eq!(up.status, crate::lifecycle::OpStatus::Ok, "{up:?}");
+        let restart = project.restart_one("api", "restart".into()).await;
+        assert_eq!(
+            restart.status,
+            crate::lifecycle::OpStatus::Ok,
+            "{restart:?}"
+        );
+        let down = project.down(None, "down".into()).await;
+        assert_eq!(down.status, crate::lifecycle::OpStatus::Ok, "{down:?}");
+        project.shutdown().await;
+
+        let mut functions = Vec::new();
+        while let Ok((function, _)) = called.try_recv() {
+            functions.push(function);
+        }
+        assert!(
+            functions
+                .iter()
+                .any(|function| function == "engine::workers::list"),
+            "{functions:?}"
+        );
+        for function in &functions {
+            assert!(
+                !function.contains("adapter::info")
+                    && !function.contains("fx::seal")
+                    && !function.contains("start-sealed")
+                    && !function.contains("seal-events"),
+                "{function}"
+            );
+        }
     }
 
     /// Finding 3: a package's `scripts.run` gets `III_PACKAGE_DIR`; its `post_run`, fired by the stop,

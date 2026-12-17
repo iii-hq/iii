@@ -976,6 +976,7 @@ async fn a_call_that_a_middleware_intercepts_goes_on_without_a_mock() {
             allow_function_registration: true,
             context: json!({}),
             function_registration_prefix: None,
+            fx_seal: None,
         },
     );
     engine.worker_registry.register_worker(worker.clone());
@@ -998,4 +999,24 @@ async fn a_call_that_a_middleware_intercepts_goes_on_without_a_mock() {
         panic!("expected the call to be recorded");
     };
     assert_eq!(call.mock, None);
+}
+
+#[tokio::test]
+async fn the_seal_control_calls_are_never_recorded() {
+    let engine = on_engine();
+    let compose = connect(&engine, "compose");
+    for function_id in iii_sandbox_contract::SEAL_CONTROL_FUNCTIONS {
+        engine
+            .router_msg(
+                &compose.worker,
+                &invoke_message(
+                    function_id,
+                    json!({ "control_token": "5d".repeat(32) }),
+                    None,
+                ),
+            )
+            .await
+            .expect("invoke");
+    }
+    assert!(engine.calls.events(0).events.is_empty());
 }

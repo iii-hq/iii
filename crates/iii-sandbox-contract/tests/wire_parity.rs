@@ -6,8 +6,8 @@ use iii_sandbox_contract::{
     FEATURE_SCOPED_AUTH, FlowAction, FlowPeer, GrepRequest, ListRequest, ListResponse, LogRecord,
     LogStream, MkdirRequest, NetworkEvent, NetworkEventsRequest, NetworkEventsResponse,
     NetworkMode, NetworkPolicy, NetworkSetRequest, NetworkSetResponse, OPERATIONS, ReadResponse,
-    RouterInfo, RunResponse, SandboxErrorCode, SandboxSummary, SedRequest, State, StopRequest,
-    StreamChannelRef, WorkerBuildRef, WorkerBuildRequest, WorkerBuildResponse,
+    RouterInfo, RunResponse, SandboxErrorCode, SandboxSummary, SealLimits, SedRequest, State,
+    StopRequest, StreamChannelRef, WorkerBuildRef, WorkerBuildRequest, WorkerBuildResponse,
     WorkerDestroyRequest, WorkerDestroyResponse, WorkerLogsRequest, WorkerLogsResponse,
     WorkerMount, WorkerPrepareRequest, WorkerPrepareResponse, WorkerSource, WorkerStartRequest,
     WorkerStartResponse, WorkerStatus, WorkerStatusRequest, WorkerStopRequest, WriteContent,
@@ -432,6 +432,105 @@ fn contract_1_8_announces_its_features() {
         info.boundaries.as_deref(),
         Some(&["vm".into(), "jail".into()][..])
     );
+}
+
+/// A sealing adapter states which grants one sealed run takes. One that states none takes one
+/// read-only folder alone, or up to 64 exact files.
+#[test]
+fn seal_limits_are_advertised_or_the_first_release_ones() {
+    let examples = wire_examples();
+    let info: AdapterInfo = from_value(examples["AdapterInfo"].clone()).unwrap();
+    let limits = info.seal_limits.expect("advertised");
+    assert_eq!(
+        (
+            limits.files,
+            limits.folders,
+            limits.mixed,
+            limits.writable_folders
+        ),
+        (None, None, true, true)
+    );
+    let alone: SealLimits = from_value(examples["SealLimits"].clone()).unwrap();
+    assert_eq!(alone, limits);
+    assert_eq!(&to_value(alone).unwrap(), &examples["SealLimits"]);
+    // Absent counts: no fixed cap; an absent writable_folders: read-only folders only.
+    let capped: SealLimits =
+        from_value(json!({"files": 1024, "folders": 32, "mixed": true})).unwrap();
+    assert_eq!(
+        (capped.files, capped.folders, capped.writable_folders),
+        (Some(1024), Some(32), false)
+    );
+    let open: SealLimits = from_value(json!({"mixed": false})).unwrap();
+    assert_eq!((open.files, open.folders), (None, None));
+    assert_eq!(info.seal_mount_limits(), limits);
+    assert_eq!(&to_value(&info).unwrap(), &examples["AdapterInfo"]);
+
+    let old: AdapterInfo = from_value(examples["AdapterInfo@1.7"].clone()).unwrap();
+    assert!(old.seal_limits.is_none());
+    assert_eq!(old.seal_mount_limits(), SealLimits::FIRST_RELEASE);
+    assert_eq!(
+        SealLimits::FIRST_RELEASE,
+        SealLimits {
+            files: Some(64),
+            folders: Some(1),
+            mixed: false,
+            writable_folders: false,
+        }
+    );
+    assert!(to_value(&old).unwrap().get("seal_limits").is_none());
+}
+
+/// An absent `mixed` reads as `false`: folder and file grants not together. It never breaks the
+/// read of the whole `adapter::info`, which an unsealed start also reads.
+#[test]
+fn seal_limits_without_mixed_read_as_not_mixed() {
+    let limits: SealLimits = from_value(json!({"files": 64})).unwrap();
+    assert!(!limits.mixed);
+    let mut info = wire_examples()["AdapterInfo"].clone();
+    info["seal_limits"] = json!({"writable_folders": true});
+    let info: AdapterInfo = from_value(info).unwrap();
+    let limits = info.seal_mount_limits();
+    assert_eq!(
+        (
+            limits.files,
+            limits.folders,
+            limits.mixed,
+            limits.writable_folders
+        ),
+        (None, None, false, true)
+    );
+}
+
+/// An adapter that cannot seal on its host says why in `seal_unavailable`, as plain text. The
+/// reasons are a diagnostic only: they never change whether the adapter seals.
+#[test]
+fn seal_unavailable_says_why_a_host_cannot_seal() {
+    let examples = wire_examples();
+    let unsealed: AdapterInfo = from_value(examples["RouterInfo"]["info"].clone()).unwrap();
+    assert!(!unsealed.supports_worker_seal());
+    assert_eq!(
+        unsealed.seal_unavailable.as_deref(),
+        Some(&["cgroup: no delegated cgroup v2 parent with cpu memory pids".to_string()][..])
+    );
+    assert_eq!(
+        &to_value(&unsealed).unwrap(),
+        &examples["RouterInfo"]["info"]
+    );
+
+    // Absent from a sealing adapter and from an older peer, and not sent back.
+    for key in ["AdapterInfo", "AdapterInfo@1.7", "AdapterInfo@1.6"] {
+        let info: AdapterInfo = from_value(examples[key].clone()).unwrap();
+        assert!(info.seal_unavailable.is_none(), "{key}");
+        assert!(
+            to_value(&info).unwrap().get("seal_unavailable").is_none(),
+            "{key}"
+        );
+    }
+
+    let mut sealing = examples["AdapterInfo"].clone();
+    sealing["seal_unavailable"] = json!(["jail: no root step"]);
+    let sealing: AdapterInfo = from_value(sealing).unwrap();
+    assert!(sealing.supports_worker_seal());
 }
 
 /// A 1.7 adapter lists the boundaries it can make on its host, its default first.
@@ -1011,6 +1110,7 @@ fn wire_examples_round_trip() {
             ContractVersion,
             AdapterInfoRequest,
             AdapterInfo,
+            SealLimits,
             RouterInfo,
             WorkerPrepareRequest,
             WorkerPrepareResponse,

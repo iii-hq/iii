@@ -43,7 +43,7 @@ fn is_unsafe_display_char(c: char) -> bool {
         || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}')
 }
 
-fn sanitize_worker_text(raw: String) -> Option<String> {
+pub(crate) fn sanitize_worker_text(raw: String) -> Option<String> {
     let cleaned: String = raw
         .chars()
         .filter(|c| !is_unsafe_display_char(*c))
@@ -70,6 +70,33 @@ pub struct CreateChannelInput {
     /// its disconnect releases the ends nobody has attached yet. Absent for
     /// in-process callers, whose channels are left to the TTL sweeper.
     #[serde(rename = "_caller_worker_id", default)]
+    pub caller_worker_id: Option<String>,
+}
+
+/// `engine::fx::clear-breach`: [`iii_sandbox_contract::FxClearBreachRequest`] and the caller.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FxClearBreachInput {
+    pub namespace: String,
+    /// The worker name (the Compose container key).
+    pub worker: String,
+    /// Injected by the engine and taken only so the strict decode accepts it: the caller
+    /// recorded as `by` is the connection of the call context.
+    #[serde(rename = "_caller_worker_id", default, skip_serializing)]
+    #[schemars(skip)]
+    pub caller_worker_id: Option<String>,
+}
+
+/// `engine::fx::breaches`: [`iii_sandbox_contract::FxBreachesRequest`].
+#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FxBreachesInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    #[serde(rename = "_caller_worker_id", default, skip_serializing)]
+    #[schemars(skip)]
     pub caller_worker_id: Option<String>,
 }
 
@@ -279,9 +306,10 @@ pub struct FunctionDetail {
     pub effects: Option<crate::fx::FunctionEffects>,
     /// The grade that counts (iii fx): the grade of `effects`, at most the
     /// ceiling of the worker that hosts the function (`fx.ceiling` of
-    /// `engine::workers::info`). Absent when `effects` is absent.
+    /// `engine::workers::info`), and `enforced` while a `confirmed` function's
+    /// connection has a live seal. Absent when `effects` is absent.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub grade: Option<crate::fx::Grade>,
+    pub grade: Option<crate::fx::enforced::ShownGrade>,
     /// Original validated tier name or inline bound of this public registration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound: Option<Value>,
@@ -850,6 +878,34 @@ impl EngineFunctionsWorker {
         worker_summaries
     }
 
+    /// Who calls `engine::fx::clear-breach`. Through an observer it is the observing
+    /// worker, whose session the call runs under, as it was when the activation started; else
+    /// the calling connection. A stamp in the payload is never the caller: outside a call
+    /// context it is the sender's word. `None`: no caller is known.
+    fn breach_clearer(
+        &self,
+        session: Option<Arc<Session>>,
+    ) -> Option<crate::fx::seal::breach::BreachClearer> {
+        let ctx = crate::observer::InvocationCtx::current();
+        if let Some(ctx) = ctx.as_ref().filter(|ctx| ctx.activation.is_some()) {
+            let observing = ctx.observing()?;
+            return Some(crate::fx::seal::breach::BreachClearer {
+                connection: observing.connection,
+                worker: observing
+                    .name
+                    .as_ref()
+                    .map(|name| (observing.namespace.to_string(), name.to_string())),
+                session,
+            });
+        }
+        let connection = ctx.and_then(|ctx| ctx.connection_id())?;
+        Some(crate::fx::seal::breach::BreachClearer {
+            connection,
+            worker: None,
+            session,
+        })
+    }
+
     // ── Detail builders ─────────────────────────────────────────────────
 
     fn session_allows_function(
@@ -953,14 +1009,8 @@ impl EngineFunctionsWorker {
                 .unwrap_or_else(|| Self::first_segment(function_id)),
             None => Self::worker_name_for_function_id(index, namespace, function_id),
         };
+        let grade = self.engine.fx_info_grade(namespace, function_id, &function);
         let effects = function.effects.as_deref().cloned();
-        let grade = effects.as_ref().map(|effects| {
-            let ceiling = match owner {
-                Some(owner) => self.engine.worker_registry.fx_ceiling(owner),
-                None => self.fx_ceiling_of_function(namespace, function_id),
-            };
-            effects.grade.under(ceiling)
-        });
         let (bound_owner_id, bound) = match publication {
             Some((owner, bound)) => (Some(owner.to_string()), Some(bound)),
             None => (None, None),
@@ -985,19 +1035,6 @@ impl EngineFunctionsWorker {
     /// The ceiling of the worker that hosts `(namespace, function_id)`, read
     /// now: a ceiling that comes after the function applies to it too. A
     /// function of the engine has no ceiling.
-    fn fx_ceiling_of_function(
-        &self,
-        namespace: &str,
-        function_id: &str,
-    ) -> Option<crate::fx::Grade> {
-        let owner = self
-            .engine
-            .function_owners
-            .get(&(namespace.to_string(), function_id.to_string()))?
-            .0;
-        self.engine.worker_registry.fx_ceiling(&owner)
-    }
-
     fn worker_detail_envelope_from_connection(
         &self,
         w: &WorkerConnection,
@@ -1229,14 +1266,17 @@ impl Worker for EngineFunctionsWorker {
     fn register_functions(&self, engine: Arc<Engine>) {
         // A query's ignored payload and caller-specific scopes must not be
         // copied to observers or engine debug logs.
-        engine.observers.set_options(
-            crate::protocol::DEFAULT_NAMESPACE,
-            FX_CHECK,
-            FunctionOptions {
-                observable: false,
-                ..FunctionOptions::default()
-            },
-        );
+        // The seal control carries the control secret: never observed.
+        for id in std::iter::once(FX_CHECK).chain(iii_sandbox_contract::SEAL_CONTROL_FUNCTIONS) {
+            engine.observers.set_options(
+                crate::protocol::DEFAULT_NAMESPACE,
+                id,
+                FunctionOptions {
+                    observable: false,
+                    ..FunctionOptions::default()
+                },
+            );
+        }
         self.register_functions(engine);
     }
 
@@ -1344,6 +1384,100 @@ impl EngineFunctionsWorker {
         session: Option<Arc<Session>>,
     ) -> FunctionResult<FxCheckOutput, ErrorBody> {
         FunctionResult::Success(self.engine.fx_check(input, session.as_deref()))
+    }
+
+    #[function(
+        id = "engine::fx::seal::arm",
+        description = "Compose only, with the engine control secret: arm the binding of a sealed run."
+    )]
+    pub(crate) async fn fx_seal_arm(
+        &self,
+        input: Value,
+    ) -> FunctionResult<iii_sandbox_contract::SealControlResponse, ErrorBody> {
+        match self.engine.fx_seal_arm(input) {
+            Ok(response) => FunctionResult::Success(response),
+            Err(error) => FunctionResult::Failure(error),
+        }
+    }
+
+    #[function(
+        id = "engine::fx::seal::ready",
+        description = "Compose only, with the engine control secret: make a sealed run live with the adapter's receipt."
+    )]
+    pub(crate) async fn fx_seal_ready(
+        &self,
+        input: Value,
+    ) -> FunctionResult<iii_sandbox_contract::SealControlResponse, ErrorBody> {
+        match self.engine.fx_seal_ready(input) {
+            Ok(response) => FunctionResult::Success(response),
+            Err(error) => FunctionResult::Failure(error),
+        }
+    }
+
+    #[function(
+        id = "engine::fx::seal::events",
+        description = "Compose only, with the engine control secret: relay one page of a sealed run's refused connections."
+    )]
+    pub(crate) async fn fx_seal_events(
+        &self,
+        input: Value,
+    ) -> FunctionResult<iii_sandbox_contract::SealControlResponse, ErrorBody> {
+        match self.engine.fx_seal_events(input) {
+            Ok(response) => FunctionResult::Success(response),
+            Err(error) => FunctionResult::Failure(error),
+        }
+    }
+
+    #[function(
+        id = "engine::fx::seal::revoke",
+        description = "Compose only, with the engine control secret: end the binding of a sealed run."
+    )]
+    pub(crate) async fn fx_seal_revoke(
+        &self,
+        input: Value,
+    ) -> FunctionResult<iii_sandbox_contract::SealControlResponse, ErrorBody> {
+        match self.engine.fx_seal_revoke(input) {
+            Ok(response) => FunctionResult::Success(response),
+            Err(error) => FunctionResult::Failure(error),
+        }
+    }
+
+    #[function(
+        id = "engine::fx::clear-breach",
+        description = "Operator: end the iii fx breach of a worker. Its functions get their grades back at once. Recorded with reason operator and the caller."
+    )]
+    pub async fn fx_clear_breach(
+        &self,
+        input: FxClearBreachInput,
+        session: Option<Arc<Session>>,
+    ) -> FunctionResult<iii_sandbox_contract::FxClearBreachResponse, ErrorBody> {
+        let caller = self.breach_clearer(session);
+        match self
+            .engine
+            .fx_clear_breach(input.namespace, input.worker, caller)
+        {
+            Ok(cleared) => FunctionResult::Success(iii_sandbox_contract::FxClearBreachResponse {
+                cleared,
+                reason: iii_sandbox_contract::FxBreachClearReason::Operator,
+            }),
+            Err(error) => FunctionResult::Failure(error),
+        }
+    }
+
+    #[function(
+        id = "engine::fx::breaches",
+        description = "List the active iii fx breaches and the last clear of each worker, with its reason (operator or new-package). Filter by namespace and worker."
+    )]
+    pub async fn fx_breaches(
+        &self,
+        input: FxBreachesInput,
+    ) -> FunctionResult<iii_sandbox_contract::FxBreachesResponse, ErrorBody> {
+        FunctionResult::Success(self.engine.fx_seal.breaches.list(
+            &iii_sandbox_contract::FxBreachesRequest {
+                namespace: input.namespace,
+                worker: input.worker,
+            },
+        ))
     }
 
     #[function(
@@ -1727,6 +1861,22 @@ impl EngineFunctionsWorker {
                 ),
             ));
         }
+        // A connection bound to a sealed run registers only as the run's worker.
+        if let Some(worker) = uuid.and_then(|id| self.engine.worker_registry.get_worker(&id))
+            && let Some(bond) = &worker.fx_seal
+            && worker_name.as_deref() != Some(bond.worker.as_str())
+        {
+            tracing::warn!(%worker_id, expected = %bond.worker, "sealed worker name mismatch; closing connection");
+            self.engine.abort_namespace_resolution(&worker);
+            worker.end_session();
+            return FunctionResult::Failure(ErrorBody::new(
+                iii_sandbox_contract::FX_SEAL_UNBOUND,
+                format!(
+                    "a connection of the sealed run of '{}' registers only under that name",
+                    bond.worker
+                ),
+            ));
+        }
         let namespace = declared;
         input.namespace = Some(namespace.clone());
 
@@ -1786,6 +1936,11 @@ impl EngineFunctionsWorker {
         let fixed_now = uuid::Uuid::parse_str(&worker_id)
             .ok()
             .and_then(|uuid| self.engine.already_fixed_namespace(&uuid));
+        // The worker name can be new, and a breach is recorded by name: read the
+        // ceiling again for the functions this connection registered before it.
+        if let (Some(uuid), Some(fixed)) = (uuid, fixed_now.as_deref()) {
+            self.engine.sync_fx_seal(fixed, &[uuid]);
+        }
         if features_fixed
             && (namespace_was_fixed || fixed_now.is_some())
             && let Ok(uuid) = uuid::Uuid::parse_str(&worker_id)

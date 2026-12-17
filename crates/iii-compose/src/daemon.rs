@@ -2415,7 +2415,11 @@ impl Daemon {
         let project = self
             .prepare_start_project(path, false, &self.shutdown.signal())
             .await?;
-        let up = project.up(container, format!("{operation_id}-up")).await;
+        // iii fx: a worker whose sealed stop `down` did not confirm, and what starts after it, stay
+        // stopped.
+        let up = project
+            .up_after_down(container, &down, format!("{operation_id}-up"))
+            .await;
         Ok((down, up))
     }
 
