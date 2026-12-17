@@ -648,25 +648,30 @@ class Proof:
     # ---- evidence
 
     def host_processes(self):
-        """Processes of the runner uid: argv, /dev/kvm holder, user namespace, uid_map (sudo:
+        """Processes of the runner uid: argv, KVM holder, user namespace, uid_map (sudo:
         the VMM is not dumpable). The real uid comes from `status`: /proc/<pid> of a process
-        that is not dumpable is owned by root."""
+        that is not dumpable is owned by root. A KVM holder has an fd on the /dev/kvm device
+        (by device number: the path differs in another mount namespace) or a KVM VM or vCPU fd."""
         script = (
             "import json,os\n"
             "uid=int(os.environ['FXUID']);init=os.readlink('/proc/1/ns/user');rows=[]\n"
+            "rdev=os.stat('/dev/kvm').st_rdev if os.path.exists('/dev/kvm') else None\n"
             "for p in os.listdir('/proc'):\n"
             " if not p.isdigit(): continue\n"
             " d='/proc/'+p\n"
             " try:\n"
             "  ids=[l.split() for l in open(d+'/status') if l.startswith('Uid:')]\n"
             "  if not ids or int(ids[0][1])!=uid: continue\n"
-            "  fds=[]\n"
+            "  kvm=[]\n"
             "  for f in os.listdir(d+'/fd'):\n"
-            "   try: fds.append(os.readlink(d+'/fd/'+f))\n"
+            "   try:\n"
+            "    t=os.readlink(d+'/fd/'+f)\n"
+            "    if t.startswith('anon_inode:kvm-') or (rdev and os.stat(d+'/fd/'+f).st_rdev==rdev): kvm.append(t)\n"
             "   except OSError: pass\n"
             "  argv=[a.decode(errors='replace') for a in open(d+'/cmdline','rb').read().split(b'\\0') if a]\n"
             "  rows.append({'pid':int(p),'comm':open(d+'/comm').read().strip(),'argv':argv[:4],"
-            "'kvm':'/dev/kvm' in fds,'userns_init':os.readlink(d+'/ns/user')==init,"
+            "'kvm':bool(kvm),'kvm_fds':sorted(set(kvm))[:4],"
+            "'userns_init':os.readlink(d+'/ns/user')==init,"
             "'uid_map':' '.join(open(d+'/uid_map').read().split())})\n"
             " except OSError: pass\n"
             "print(json.dumps(rows))\n")
