@@ -237,20 +237,22 @@ Compose ── one engine::fx::seal::events {"final": true} after revoke ──�
   fx installed before its first frame. It reaches the functions that worker connections registered
   in its namespace (not `compose::*` or the sandbox adapter), the SDK functions in `default`
   (`engine::workers::register`, `channels::create`, `functions::list`, `functions::info`,
-  `fx::check`, `log::*`, `baggage::*`), `engine::workers::list` (a read: a sealed worker sees the
-  connected workers, with their names, namespaces, and addresses), and its own `config_name` entry
-  only: `configuration::get` and `configuration::ensure` with that `id`, and an observer of
-  `configuration::on-updated`, each as the engine hosts it
+  `fx::check`, `log::*`, `baggage::*`), `engine::workers::list` (a read: a sealed worker sees each
+  connected worker's `WorkerSummary`: id, name, description, version, namespace, runtime, os,
+  status, function count, connect time, running invocations, isolation, and IP address), and its
+  own `config_name` entry only: `configuration::get` and `configuration::ensure` with that `id`,
+  and an observer of `configuration::on-updated`, each as the engine hosts it
   (`Engine::sealed_calls_own_configuration`, `Engine::sealed_observes_own_configuration`). The
   engine narrows that observer's filters to the events of the own entry
-  (`SealBond::own_configuration_filters`), so it never gets the events of another entry. A sealed `configuration::ensure` whose `initial_value` holds a `${VAR}` reference
-  is refused: `configuration::get` would fill it from the engine's environment. An `ensure` of the
-  existing own entry replaces its name, description, schema, and metadata (accepted).
+  (`SealBond::own_configuration_filters`), so it never gets the events of another entry. A sealed
+  `configuration::ensure` whose `initial_value` holds a `${VAR}` reference is refused:
+  `configuration::get` would fill it from the engine's environment. An `ensure` of the existing own
+  entry replaces its name, description, schema, and metadata (accepted).
 - Every other function is refused with `FORBIDDEN`, and the message names the fx seal. The engine
   logs each refusal at warn (worker, connection, function id cut to 256 bytes), once per
-  connection and function each minute, for at most 32 functions per connection, then one line for
-  the rest; a full table evicts the connection that logged last the longest ago
-  (`fx/seal/denials.rs`).
+  connection and function each minute, for at most 32 such pairs per run whatever its
+  connections, then one line for the rest; a full table evicts the run that logged last the
+  longest ago (`fx/seal/denials.rs`).
 - Live evidence is in memory only. A lost control connection or a lease without a page suspends
   it; a continuous page makes it live again, and the connection that sends that page is the control
   connection from then on. An engine restart ends it: the Compose daemon ends with its engine.

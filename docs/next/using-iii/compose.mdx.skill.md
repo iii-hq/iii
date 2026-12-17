@@ -1234,9 +1234,9 @@ The seal opens only these functions to the worker:
 - In `default`, what an SDK needs: `engine::workers::register`, `engine::channels::create`,
   `engine::functions::list`, `engine::functions::info`, `engine::fx::check`, `engine::log::*`, and
   `engine::baggage::*`.
-- `engine::workers::list`, in `default`. The worker sees every connected worker, with its connection
-  id, name, namespace, version, runtime, OS, isolation, status, address, connect time, and function
-  and invocation counts.
+- `engine::workers::list`, in `default`. The worker sees every connected worker: its connection id,
+  name, description, version, namespace, runtime, OS, isolation, status, address, connect time,
+  function count, and the number of calls it runs now.
 - `configuration::get` and `configuration::ensure`, only with `id` equal to `III_CONFIG_NAME`: the
   worker's own entry, through the configuration functions of the engine. A `configuration::ensure`
   whose `initial_value` holds a `${VAR}` reference is refused: a read of the entry would fill it
@@ -1248,8 +1248,8 @@ The seal opens only these functions to the worker:
 
 Every other function is refused with `FORBIDDEN`, and the refusal names the fx seal. The engine logs
 each refusal at warn with the worker and the function id, once per connection and function each
-minute. A connection that is refused more than 32 functions in a minute gets one more line, and the
-rest are not logged until the minute ends.
+minute. A run logs at most 32 such lines in a minute, whatever its connections. Then one more line
+says that the rest are not logged for a minute.
 
 The sealed listener has its own loopback port. Compose selects a free port when it starts the
 engine. When another process takes that port before the engine binds it, the engine stops, and

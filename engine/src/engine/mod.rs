@@ -1597,8 +1597,10 @@ impl Engine {
             return Ok(());
         }
         // A sealed session reaches only what its seal opens: no RBAC grant changes that.
-        if session.fx_seal.is_some() {
-            let refused = if crate::fx::seal::SealBond::seeds_placeholder(function_id, data) {
+        if let Some(bond) = &session.fx_seal {
+            let refused = if bond.calls_own_configuration(namespace, function_id, data)
+                && crate::fx::seal::SealBond::seeds_placeholder(function_id, data)
+            {
                 "the fx seal of this sealed run does not open a ${VAR} reference in \
                  initial_value"
             } else {

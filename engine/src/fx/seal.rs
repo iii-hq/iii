@@ -660,8 +660,8 @@ impl Engine {
 
     /// Whether a connection bound to `bond` may call `function_id` with `data` as a call of
     /// its own configuration entry ([`SealBond::calls_own_configuration`]), to the function
-    /// the engine hosts, never a worker's function of that name, and with no `${VAR}` seed
-    /// ([`SealBond::seeds_placeholder`]).
+    /// the engine hosts now (a worker cannot take an id the engine hosts), never a worker's
+    /// function of that name, and with no `${VAR}` seed ([`SealBond::seeds_placeholder`]).
     pub(crate) fn sealed_calls_own_configuration(
         &self,
         bond: &SealBond,
@@ -674,6 +674,10 @@ impl Engine {
             && !self
                 .function_owners
                 .contains_key(&(DEFAULT_NAMESPACE.to_owned(), function_id.to_owned()))
+            && self
+                .functions
+                .get_handler(DEFAULT_NAMESPACE, function_id)
+                .is_some()
     }
 
     /// Whether a connection bound to `bond` may observe `function_id` in `namespace` as
@@ -707,8 +711,8 @@ impl Engine {
 
     /// Logs at warn that the seal of `bond` refused `function_id` to the connection
     /// `connection` (`what`: a call, an observer): once per connection and function in
-    /// each [`denials::WINDOW`], for a few functions per connection, so a refused sealed
-    /// boot shows and a guest cannot flood the log.
+    /// each [`denials::WINDOW`], for a few of them per run, so a refused sealed boot shows
+    /// and a guest cannot flood the log.
     pub(crate) fn log_sealed_refusal(
         &self,
         bond: &SealBond,
@@ -717,11 +721,12 @@ impl Engine {
         function_id: &str,
         what: &'static str,
     ) {
-        match self
-            .fx_seal
-            .denials
-            .note(connection, function_id, Instant::now())
-        {
+        match self.fx_seal.denials.note(
+            bond.seal_id.as_str(),
+            connection,
+            function_id,
+            Instant::now(),
+        ) {
             denials::Refusal::Log => tracing::warn!(
                 worker = %bond.worker,
                 namespace = %bond.namespace,
@@ -735,8 +740,8 @@ impl Engine {
                 worker = %bond.worker,
                 namespace = %bond.namespace,
                 %connection,
-                "the fx seal refuses more functions to this sealed connection; the rest are \
-                 not logged for a minute"
+                "the fx seal refuses more functions to this sealed run; the rest are not \
+                 logged for a minute"
             ),
             denials::Refusal::Quiet => {}
         }

@@ -265,6 +265,7 @@ async fn a_sealed_guest_never_reads_the_engine_environment() {
     start.arm(&control, None).await.unwrap();
     let sdk = guest(&engine.sealed_url(), "orders", "orders", &start.token);
     let home = std::env::var("HOME").expect("HOME is set");
+    assert!(home.len() > 1, "a HOME to look for: {home:?}");
 
     let seeded = call(
         &sdk,
@@ -288,6 +289,11 @@ async fn a_sealed_guest_never_reads_the_engine_environment() {
     }
     let read = call(&sdk, "configuration::get", json!({"id": "orders-orders"})).await;
     assert!(!format!("{read:?}").contains(&home), "{read:?}");
+    assert_eq!(
+        read.map_err(code).unwrap_err(),
+        "NOT_FOUND",
+        "nothing was seeded"
+    );
 
     start.revoke(&control, "stop").await.unwrap();
     sdk.shutdown_async().await;

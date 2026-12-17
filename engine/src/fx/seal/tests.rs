@@ -406,6 +406,16 @@ async fn a_sealed_call_reads_only_its_own_configuration_entry() {
     let seal = testing::arm(&engine, "orders", "orders", None);
     let (worker, mut rx) = testing::connect(&engine, &seal).await;
     let forbidden = Some(crate::protocol::FORBIDDEN.to_owned());
+    let unhosted = call_error(
+        &engine,
+        &worker,
+        &mut rx,
+        "configuration::get",
+        json!({"id": "orders-orders"}),
+    )
+    .await;
+    assert_eq!(unhosted, forbidden, "only the function the engine hosts");
+    let _get = crate::observer::events::test_support::capture(&engine, "configuration::get");
     let other = call_error(
         &engine,
         &worker,
@@ -441,6 +451,7 @@ async fn a_sealed_call_reads_only_its_own_configuration_entry() {
 #[tokio::test]
 async fn a_sealed_call_ensures_only_its_own_configuration_entry() {
     let engine = engine();
+    let _ensure = crate::observer::events::test_support::capture(&engine, "configuration::ensure");
     let seal = testing::arm(&engine, "orders", "orders", None);
     let (worker, mut rx) = testing::connect(&engine, &seal).await;
     let forbidden = Some(crate::protocol::FORBIDDEN.to_owned());
@@ -475,6 +486,8 @@ async fn a_sealed_call_never_seeds_an_environment_reference() {
     let seal = testing::arm(&engine, "orders", "orders", None);
     let (worker, mut rx) = testing::connect(&engine, &seal).await;
     let home = std::env::var("HOME").expect("HOME is set");
+    assert!(home.len() > 1, "a HOME to look for: {home:?}");
+    let _ensure = crate::observer::events::test_support::capture(&engine, "configuration::ensure");
     for initial_value in [
         json!("${HOME}"),
         json!({"nested": ["a", {"path": "x-${HOME:/tmp}-y"}]}),
