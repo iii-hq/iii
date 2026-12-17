@@ -44,46 +44,52 @@ pub fn validate_dependencies(file: &ComposeFile) -> Result<()> {
 ///
 /// The walk follows the order of `graph` and of each `start_after` list, so
 /// the same graph always reports the same cycle. Edges to nodes outside
-/// `graph` are ignored: they cannot close a cycle.
+/// `graph` are ignored: they cannot close a cycle. The walk keeps its own
+/// stack, so a long chain of dependencies cannot overflow the thread's.
 pub(crate) fn find_cycle<'a>(
     graph: impl IntoIterator<Item = (&'a str, &'a [String])>,
 ) -> Option<Vec<String>> {
     let graph: Vec<(&'a str, &'a [String])> = graph.into_iter().collect();
     let edges: HashMap<&'a str, &'a [String]> = graph.iter().copied().collect();
     let mut settled: HashSet<&'a str> = HashSet::new();
-    let mut on_path: Vec<&'a str> = Vec::new();
-    graph
-        .iter()
-        .find_map(|(key, _)| walk(key, &edges, &mut settled, &mut on_path))
-}
-
-fn walk<'a>(
-    key: &'a str,
-    edges: &HashMap<&'a str, &'a [String]>,
-    settled: &mut HashSet<&'a str>,
-    on_path: &mut Vec<&'a str>,
-) -> Option<Vec<String>> {
-    if settled.contains(key) {
-        return None;
-    }
-    if let Some(start) = on_path.iter().position(|entry| *entry == key) {
-        let mut cycle: Vec<String> = on_path[start..].iter().map(|key| key.to_string()).collect();
-        cycle.push(key.to_string());
-        return Some(cycle);
-    }
-    on_path.push(key);
-    if let Some(dependencies) = edges.get(key) {
-        for dependency in dependencies.iter().map(String::as_str) {
-            if !edges.contains_key(dependency) {
+    for (root, _) in &graph {
+        if settled.contains(root) {
+            continue;
+        }
+        // The path from `root`: each node with how many of its dependencies
+        // the walk has already followed.
+        let mut path: Vec<(&'a str, usize)> = vec![(*root, 0)];
+        let mut on_path: HashSet<&'a str> = HashSet::from([*root]);
+        while let Some(&(key, followed)) = path.last() {
+            let dependencies = edges.get(key).copied().unwrap_or_default();
+            let Some(dependency) = dependencies.get(followed).map(String::as_str) else {
+                path.pop();
+                on_path.remove(key);
+                settled.insert(key);
+                continue;
+            };
+            if let Some((_, followed)) = path.last_mut() {
+                *followed += 1;
+            }
+            if !edges.contains_key(dependency) || settled.contains(dependency) {
                 continue;
             }
-            if let Some(cycle) = walk(dependency, edges, settled, on_path) {
+            if on_path.contains(dependency) {
+                let start = path
+                    .iter()
+                    .position(|(entry, _)| *entry == dependency)
+                    .unwrap_or_default();
+                let mut cycle: Vec<String> = path[start..]
+                    .iter()
+                    .map(|(entry, _)| entry.to_string())
+                    .collect();
+                cycle.push(dependency.to_string());
                 return Some(cycle);
             }
+            path.push((dependency, 0));
+            on_path.insert(dependency);
         }
     }
-    on_path.pop();
-    settled.insert(key);
     None
 }
 
@@ -464,7 +470,46 @@ pub fn transitive_dependents(file: &ComposeFile, key: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CycleEdge, EdgeOrigin, describe_cycle_edges};
+    use super::{CycleEdge, EdgeOrigin, describe_cycle_edges, find_cycle};
+
+    #[test]
+    fn a_cycle_at_the_end_of_a_long_chain_is_found_without_overflowing_the_stack() {
+        // Far deeper than a recursive walk fits in a test thread's stack.
+        let length = 200_000;
+        let keys: Vec<String> = (0..length).map(|index| format!("n{index}")).collect();
+        let mut start_after: Vec<Vec<String>> =
+            keys.iter().skip(1).map(|next| vec![next.clone()]).collect();
+        start_after.push(vec![keys[length - 2].clone()]);
+        let graph = keys
+            .iter()
+            .zip(&start_after)
+            .map(|(key, deps)| (key.as_str(), deps.as_slice()));
+
+        let cycle = find_cycle(graph).expect("the chain ends in a cycle");
+
+        assert_eq!(
+            cycle,
+            [
+                keys[length - 2].clone(),
+                keys[length - 1].clone(),
+                keys[length - 2].clone()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cycle_is_reported_in_walk_order_and_closed() {
+        let a = vec!["b".to_string(), "outside".to_string()];
+        let b = vec!["c".to_string()];
+        let c = vec!["a".to_string()];
+        let graph = [
+            ("a", a.as_slice()),
+            ("b", b.as_slice()),
+            ("c", c.as_slice()),
+        ];
+
+        assert_eq!(find_cycle(graph).unwrap(), ["a", "b", "c", "a"]);
+    }
 
     #[test]
     fn a_cycle_without_a_compose_file_only_edge_names_no_fix() {

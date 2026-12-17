@@ -72,8 +72,10 @@ pub(crate) struct Plan {
     /// Exact registry selections keyed by the final container name.
     pub selected_versions: BTreeMap<String, String>,
     /// The release the registry resolved for each planned package container,
-    /// whether or not its lock moves.
-    pub resolved_versions: BTreeMap<String, String>,
+    /// whether or not its lock moves, as messages name it (`harness@1.11.6`).
+    /// Built from the effective package, never from the declaration text,
+    /// which keeps references like `${REGISTRY}/a` unexpanded.
+    pub resolved_releases: BTreeMap<String, String>,
     pub selections: BTreeMap<String, registry::Selection>,
 }
 
@@ -662,7 +664,7 @@ fn plan_resolved(
     let mut order = Vec::new();
     let mut aliases = Vec::new();
     let mut selected_versions = BTreeMap::new();
-    let mut resolved_versions = BTreeMap::new();
+    let mut resolved_releases = BTreeMap::new();
     let mut selection_candidates = Vec::new();
     for Candidate {
         mut declaration,
@@ -718,7 +720,10 @@ fn plan_resolved(
                 declared_source = true;
             }
             declaration.key = key;
-            resolved_versions.insert(declaration.key.clone(), package.node.version.clone());
+            resolved_releases.insert(
+                declaration.key.clone(),
+                release_label(&package.registry, &package.node.name, &package.node.version),
+            );
             if let Some(version) = lock_version
                 && let Some(previous) =
                     selected_versions.insert(declaration.key.clone(), version.clone())
@@ -826,7 +831,7 @@ fn plan_resolved(
     containers.retain(|key, _| reachable.contains(key));
     aliases.retain(|alias| reachable.contains(&alias.container));
     selected_versions.retain(|key, _| reachable.contains(key));
-    resolved_versions.retain(|key, _| reachable.contains(key));
+    resolved_releases.retain(|key, _| reachable.contains(key));
     let mut selections = BTreeMap::new();
     for (key, package, identity) in selection_candidates {
         if !selected_versions.contains_key(&key) {
@@ -870,7 +875,7 @@ fn plan_resolved(
             return Err(unordered_plan(
                 &order,
                 &containers,
-                &resolved_versions,
+                &resolved_releases,
                 &requested,
             ));
         };
@@ -883,7 +888,7 @@ fn plan_resolved(
         containers: sorted,
         aliases,
         selected_versions,
-        resolved_versions,
+        resolved_releases,
         selections,
     })
 }
@@ -895,7 +900,7 @@ fn plan_resolved(
 fn unordered_plan(
     order: &[String],
     containers: &BTreeMap<String, NewContainer>,
-    resolved_versions: &BTreeMap<String, String>,
+    resolved_releases: &BTreeMap<String, String>,
     requested: &BTreeMap<&str, &NewContainer>,
 ) -> ComposeError {
     let graph = order
@@ -913,9 +918,9 @@ fn unordered_plan(
         let asked = requested
             .get(from)
             .is_some_and(|request| request.start_after.iter().any(|d| d == to));
-        let container = containers.get(from).filter(|_| !asked)?;
+        let package = resolved_releases.get(from).filter(|_| !asked)?;
         Some(crate::dag::EdgeOrigin::Registry {
-            package: release_label(container, resolved_versions.get(from)),
+            package: package.clone(),
         })
     })
     .unwrap_or_default();
@@ -926,21 +931,17 @@ fn unordered_plan(
     }
 }
 
-/// How a message names the release a planned container resolved to:
-/// `harness@1.11.6`, with the registry host only when it is not the default.
-pub(crate) fn release_label(container: &NewContainer, resolved: Option<&String>) -> String {
-    let Source::Package { reference, version } = &container.source else {
-        return container.key.clone();
-    };
-    let (registry, name) = registry::split_reference(reference);
-    let name = if registry == registry::DEFAULT_REGISTRY {
-        name
+/// How a message names a release: `harness@1.11.6`, with the registry host
+/// only when it is not the default (`registry.example/harness@1.11.6`).
+/// `registry` and `name` are the effective package's, never declaration text.
+pub(crate) fn release_label(registry: &str, name: &str, version: &str) -> String {
+    if registry == registry::DEFAULT_REGISTRY {
+        format!("{name}@{version}")
     } else {
-        format!("{}/{name}", registry.trim_start_matches("https://"))
-    };
-    match resolved.or(version.as_ref()) {
-        Some(version) => format!("{name}@{version}"),
-        None => name,
+        format!(
+            "{}/{name}@{version}",
+            registry.trim_start_matches("https://")
+        )
     }
 }
 

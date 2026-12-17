@@ -530,14 +530,17 @@ fn resolved_edges(plan: &crate::dependencies::Plan) -> BTreeMap<String, crate::d
     plan.containers
         .iter()
         .map(|container| {
-            let resolved = plan
-                .resolved_versions
+            // Every planned package container has a release; the key is only a
+            // fallback that names something rather than nothing.
+            let package = plan
+                .resolved_releases
                 .get(&container.key)
-                .or_else(|| plan.selected_versions.get(&container.key));
+                .cloned()
+                .unwrap_or_else(|| container.key.clone());
             (
                 container.key.clone(),
                 crate::dag::ResolvedEdges {
-                    package: crate::dependencies::release_label(container, resolved),
+                    package,
                     start_after: container.start_after.clone(),
                 },
             )
@@ -3900,18 +3903,12 @@ pub(crate) fn expand_graph(
                 edges: Vec::new(),
             });
         };
-        // Named as release_label names them: the host only off the default registry.
         let (registry, _) = crate::registry::split_reference(reference);
-        let host = if registry == crate::registry::DEFAULT_REGISTRY {
-            String::new()
-        } else {
-            format!("{}/", registry.trim_start_matches("https://"))
-        };
         let edges = crate::dag::cycle_edges(&cycle, |from, _| {
             nodes
                 .get(from)
                 .map(|node| crate::dag::EdgeOrigin::Registry {
-                    package: format!("{host}{from}@{}", node.version),
+                    package: crate::dependencies::release_label(&registry, from, &node.version),
                 })
         })
         .unwrap_or_default();
@@ -4714,7 +4711,7 @@ containers:
             containers: vec![api.clone()],
             aliases: Vec::new(),
             selected_versions: BTreeMap::from([("api".to_string(), "2.0.0".to_string())]),
-            resolved_versions: BTreeMap::new(),
+            resolved_releases: BTreeMap::new(),
         };
 
         let edit = apply_update_plan(&text, &compose, &previous, &[api], plan).unwrap();
@@ -4772,7 +4769,7 @@ containers:
             containers: vec![api.clone()],
             aliases: Vec::new(),
             selected_versions: BTreeMap::from([("api".to_string(), "2.0.0".to_string())]),
-            resolved_versions: BTreeMap::new(),
+            resolved_releases: BTreeMap::new(),
         };
 
         let edit = apply_update_plan(&text, &compose, &previous, &[api], plan).unwrap();
@@ -5113,6 +5110,44 @@ containers:
                 "To break it, once the container no longer needs it, remove b from a's \
                  start_after in worker-compose.yaml"
             ),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_update_cycle_names_a_custom_registry_by_its_effective_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("worker-compose.yaml");
+        let text = concat!(
+            "containers:\n",
+            "  ade:\n    worker: package://registry.example.test/ade\n    version: latest\n",
+            "    start_after: [harness]\n",
+            "  harness:\n    worker: package://registry.example.test/harness\n",
+            "    version: latest\n",
+        );
+        let compose = crate::ComposeFile::parse(text, &path).unwrap();
+        let (roots, plan) = plan_update_of(
+            &compose,
+            "harness",
+            vec![
+                registry_node("harness", "1.11.6"),
+                registry_node("ade", "1.16.0"),
+            ],
+            vec![("harness".to_string(), "ade".to_string())],
+        )
+        .await
+        .unwrap();
+        let resolved = resolved_edges(&plan);
+        let edit = apply_update_plan(text, &compose, &BTreeMap::new(), &roots, plan).unwrap();
+
+        let error = crate::ComposeFile::parse(&edit.edited, &path)
+            .map_err(|error| explain_update_cycle(error, &compose, &path, &resolved))
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("harness -> ade: required by registry.example.test/harness@1.11.6"),
             "{error}"
         );
     }
