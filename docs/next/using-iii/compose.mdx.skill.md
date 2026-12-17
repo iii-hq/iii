@@ -273,9 +273,19 @@ containers:
 ```
 
 A worker is not required by default: its failure is listed in `not_required_failures`, and the
-operation still returns `status: ok` with no top-level `error`. A required failure ends the operation
-with `PROJECT_DID_NOT_START` and rolls back the partial start in reverse dependency order. See
+operation still returns `status: ok` with no top-level `error`. A required failure fails the
+operation and rolls back the partial start in reverse dependency order. `compose::up` and a
+`compose::restart` of the project then answer `status: failed`, and `error` carries the code of the
+worker that failed, such as `STARTUP_TIMEOUT` or `FX_SEAL_CONFIG_SHARED`. A `compose::restart` of
+one required worker answers the same, and leaves the worker `failed`. From `iii call` with progress,
+the call exits with `1` and prints that code, as
+[Progress from `iii call`](#progress-from-iii-call) says. See
 [Saying it in the file](../understanding-iii/compose#saying-it-in-the-file).
+
+`PROJECT_DID_NOT_START` is the error of the first start of `iii compose --up` only. When a required
+worker fails there, the command stops Compose, its workers, and the engine it started, and exits
+with `1` and `PROJECT_DID_NOT_START`. The progress above that error names the worker and its own
+code.
 
 #### Retrying a worker that fails
 
@@ -476,6 +486,25 @@ iii call compose::restart
 
 Restarting the sandbox adapter (`worker=sandbox-libkrun`) also restarts every VM worker it runs.
 See [Restarting the sandbox adapter](../understanding-iii/compose#restarting-the-sandbox-adapter).
+
+#### Applying an edit of the compose file
+
+Compose holds a project's compose file as it read it when it loaded the project, and it does not
+watch the file. An edit of the file by hand, such as a new `environment` value, does not reach a
+running worker. To start every worker from the edited file, restart the whole project:
+
+```bash
+# Stop the project, read the file again, and start the project from it.
+iii call compose::restart
+```
+
+- A new start of Compose, such as `iii compose --up`, also reads the file.
+- `compose::up`, also after `compose::down`, and a `compose::restart` of one worker start from the
+  file Compose holds. A worker restarted alone keeps its old values.
+- `compose::add` and `compose::remove` hold the file as it is on disk, with their own change, and
+  start, restart, or stop only the workers that change touches. An edit of another worker then
+  applies at that worker's next start.
+- A `compose::update` that restarts the project reads the file again.
 
 ### Updating workers
 
@@ -1203,7 +1232,12 @@ At each start, after the build, `pre_run`, and the compare, Compose makes the se
   `iii-worker-manager` listener of the engine, on any host. A listener with `port: 0` binds a port
   Compose cannot know, so a sealed start fails with `FX_SEAL_OPERATOR_PLANE`.
 - **Files and folders.** The paths of the effects. A file or a folder is read-only, or writable when
-  an effect writes or deletes in it. The adapter's `adapter::info` gives its limits in
+  an effect writes or deletes in it. Compose merges the grants by path: a path that is read and
+  written is one writable grant, and a grant inside a granted folder takes the mode of that folder
+  and is not sent. So a read-only folder or file inside a writable folder is writable in the run,
+  and the adapter gets no grant inside another. A writable grant inside a read-only folder, one
+  path granted as a file and as a folder, and a path inside a file grant are refused with
+  `FX_SEAL_NOT_COMPILED`. The adapter's `adapter::info` gives its limits in
   `seal_limits`: a writable folder needs `writable_folders`, and a cap on files or folders applies
   only when the adapter states one. A current adapter states no fixed cap. An adapter without
   `seal_limits` takes one read-only folder alone, or at most 64 files.
@@ -1374,9 +1408,11 @@ a run and for the stop of a start that fails or is interrupted. `compose::down` 
 `failed` with it. A `compose::restart` of the project, and a restart or a remove of the sandbox
 adapter, do not start the worker again, nor the workers that start after it. A change to the worker
 (its entry, a variable, `config_override`, the package, or `interface.json`) restarts it with a new
-seal. When the stop before that restart is not confirmed, the new run does not start. An edit
-restarts a worker before the workers that start after it, and it does not start those again while a
-stop of the worker is unconfirmed, from this edit or from before.
+seal. An edit of the file by hand reaches the worker only at a start after Compose read the file
+again: see [Applying an edit of the compose file](#applying-an-edit-of-the-compose-file). When the
+stop before that restart is not confirmed, the new run does not start. An edit restarts a worker
+before the workers that start after it, and it does not start those again while a stop of the worker
+is unconfirmed, from this edit or from before.
 
 An unconfirmed stop fails the operation, whatever `required` says. The stop stays unconfirmed until
 the adapter says that the run ended: a later `compose::down`, `compose::remove`, restart, or `up`
