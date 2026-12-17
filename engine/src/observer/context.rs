@@ -38,6 +38,17 @@ pub struct InvocationCtx {
     pub observe_depth: u32,
     /// Set on an observer activation.
     pub activation: Option<Activation>,
+    observing: Option<ObservingWorker>,
+}
+
+/// The observing worker of an activation, taken when the activation starts:
+/// its observer may be disposed, or its id taken by another connection,
+/// before the target runs.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ObservingWorker {
+    pub connection: Uuid,
+    pub name: Option<Arc<str>>,
+    pub namespace: Arc<str>,
 }
 
 enum CallerOrigin {
@@ -160,7 +171,19 @@ impl InvocationCtx {
             fx_delivery: None,
             observe_depth,
             activation,
+            observing: None,
         }
+    }
+
+    pub(crate) fn with_observing(mut self, observing: ObservingWorker) -> Self {
+        self.observing = Some(observing);
+        self
+    }
+
+    /// The observing worker of the activation, as it was when the
+    /// activation started.
+    pub(crate) fn observing(&self) -> Option<&ObservingWorker> {
+        self.observing.as_ref()
     }
 
     pub(crate) fn with_fx_path(

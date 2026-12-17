@@ -379,6 +379,9 @@ pub struct ObserverRegistry {
     /// Invocations the engine did not send because the target worker cannot
     /// receive them, newest last (see [`ObserverRegistry::refused_send`]).
     refused_sends: Mutex<std::collections::VecDeque<dispatch::RefusedSend>>,
+    /// Tests: runs once in `create`, after its checks and before its publish.
+    #[cfg(test)]
+    pub(crate) before_publish: std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
 }
 
 impl Default for ObserverRegistry {
@@ -428,6 +431,8 @@ impl ObserverRegistry {
             revision_order: Mutex::new(std::collections::VecDeque::new()),
             drop_export: std::sync::atomic::AtomicBool::new(false),
             refused_sends: Mutex::new(std::collections::VecDeque::new()),
+            #[cfg(test)]
+            before_publish: std::sync::Mutex::new(None),
         }
     }
 

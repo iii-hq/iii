@@ -1086,6 +1086,16 @@ impl Observer {
         self.status.read().observing.connection
     }
 
+    /// The observing worker: its connection, name and namespace.
+    pub(crate) fn observing_worker(&self) -> super::context::ObservingWorker {
+        let status = self.status.read();
+        super::context::ObservingWorker {
+            connection: status.observing.connection,
+            name: status.observing.worker_name.clone(),
+            namespace: status.observing.namespace.clone(),
+        }
+    }
+
     /// The observing connection's session, read without copying the rest of
     /// [`Self::observing`]: what each activation runs with.
     pub(crate) fn observing_session(

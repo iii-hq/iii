@@ -1977,7 +1977,8 @@ impl ObserverRegistry {
                 observer_id: observer.id.clone(),
                 activation_id: Some(activation_id),
             },
-        );
+        )
+        .with_observing(observer.observing_worker());
         let ctx = match fx_path {
             Some(path) => ctx.with_fx_path(path, target_namespace),
             None => ctx,
@@ -2595,7 +2596,8 @@ impl ObserverRegistry {
                 observer_id: observer.id.clone(),
                 activation_id: Some(Uuid::new_v4().to_string()),
             },
-        );
+        )
+        .with_observing(observer.observing_worker());
         let ctx = match fx_path {
             Some(path) => ctx.with_fx_path(path, target_namespace),
             None => ctx,

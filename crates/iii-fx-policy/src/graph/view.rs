@@ -17,7 +17,7 @@ use crate::{CallBuilder, CallSummary, EarnedGrade, FunctionId, Level};
 use sha2::{Digest, Sha256};
 
 use super::state::{NamespaceGraph, Node};
-use super::{Access, CopyItem, Fact, FunctionView, OwnItems, Restriction};
+use super::{Access, CopyItem, Fact, FunctionView, Lowest, OwnItems, Restriction};
 
 /// The members reached from one start, the ids reached that the namespace does
 /// not hold, and the hosted ids reached.
@@ -72,7 +72,7 @@ impl NamespaceGraph {
                 hop = hop.unknown(target.clone());
             }
         }
-        let (hop, _) = hop.build();
+        let (hop, hop_lowest) = hop.build();
 
         let walk = self.closure(id);
         let mut provenance: BTreeMap<_, BTreeSet<FunctionId>> = BTreeMap::new();
@@ -96,8 +96,8 @@ impl NamespaceGraph {
             }
         }
 
-        let (entry, _) = self.fill(CallBuilder::new(id.clone()), &walk, None).build();
-        let (guard, _) = self
+        let (entry, entry_lowest) = self.fill(CallBuilder::new(id.clone()), &walk, None).build();
+        let (guard, guard_lowest) = self
             .fill(CallBuilder::new(id.clone()), &walk, Some(&restrictions))
             .build();
 
@@ -108,6 +108,7 @@ impl NamespaceGraph {
             own: node.items.clone(),
             grade: node.grade,
             ceiling: node.ceiling,
+            sealed: node.sealed,
             learned: node.learned.clone(),
             foreign: node.foreign.clone(),
             opaque_target: node.opaque_target,
@@ -118,6 +119,11 @@ impl NamespaceGraph {
             retained,
             restrictions,
             guard,
+            lowest: Lowest {
+                hop: hop_lowest.lowest_from,
+                entry: entry_lowest.lowest_from,
+                guard: guard_lowest.lowest_from,
+            },
             version: String::new(),
         };
         view.version = version_of(&canonical(&view));
@@ -182,11 +188,18 @@ impl NamespaceGraph {
         builder
     }
 
-    /// One copy as a restriction: its declared grade of `from`, its fact, and a
-    /// placeholder unknown when `from` cannot be proven in this namespace.
+    /// One copy as a restriction: its fact, and a placeholder unknown when `from`
+    /// cannot be proven in this namespace. A copy counts at the grade its file
+    /// declares for `from`; the live grade of `from` counts where `from` runs, on
+    /// the chain. A file grade cannot say `enforced`: a `confirmed` copy counts as
+    /// `enforced` only while its `from` is `enforced` now, never past the live `from`.
     fn restrict(&self, builder: CallBuilder, restriction: &Restriction) -> CallBuilder {
         let copy: &CopyItem = &restriction.copy;
-        let mut builder = builder.link(&copy.from, copy.grade, copy.grade);
+        let from_enforced = self
+            .nodes
+            .get(&copy.from)
+            .is_some_and(|node| node.run_grade() == EarnedGrade::Enforced);
+        let mut builder = builder.link_sealed(&copy.from, copy.grade, copy.grade, from_enforced);
         if !self.nodes.contains_key(&copy.from) && !self.hosted.contains(&copy.from) {
             builder = builder.unknown(copy.from.clone());
         }
@@ -199,7 +212,7 @@ impl NamespaceGraph {
                 if self.hosted.contains(target) {
                     builder
                 } else if let Some(node) = self.nodes.get(target) {
-                    builder.link(target, node.grade, node.ceiling)
+                    link_node(builder, target, node)
                 } else {
                     builder.unknown(target.clone())
                 }
@@ -225,7 +238,12 @@ fn own_into(mut builder: CallBuilder, id: &FunctionId, node: &Node) -> CallBuild
     for unknown in &node.items.unknown {
         builder = builder.unknown(unknown.clone());
     }
-    builder.link(id, node.grade, node.ceiling)
+    link_node(builder, id, node)
+}
+
+/// Links a node at its run grade: `enforced` only while it is live and sealed.
+fn link_node(builder: CallBuilder, id: &FunctionId, node: &Node) -> CallBuilder {
+    builder.link_sealed(id, node.grade, node.ceiling, node.sealed && node.live)
 }
 
 /// `sha256:` of the canonical bytes.
@@ -334,6 +352,7 @@ fn canonical(view: &FunctionView) -> Vec<u8> {
     enc.bool(view.live);
     grade(&mut enc, view.grade);
     grade(&mut enc, view.ceiling);
+    enc.bool(view.sealed);
     own(&mut enc, &view.own);
     enc.len(view.learned.len());
     for learned in &view.learned {

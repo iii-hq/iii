@@ -96,6 +96,11 @@ pub struct ChildRecord {
     pub started_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// iii fx: the exact boot of the last sealed run that started, at the adapter that runs it,
+    /// until its stop is confirmed. A check that the run ended asks about this boot only. `None`
+    /// for any other child, and in state written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_run: Option<VmRecord>,
 }
 
 /// One boot of a VM container: `instance` names it, so a call about an older
@@ -118,6 +123,7 @@ impl ChildRecord {
             status,
             started_at: now_unix(),
             last_error: None,
+            sealed_run: None,
         }
     }
 
@@ -126,7 +132,20 @@ impl ChildRecord {
     }
 
     pub fn from_child(child: &crate::lifecycle::Child, status: ChildStatus) -> Self {
-        Self::from_supervised(child, status)
+        match child {
+            crate::lifecycle::Child::Process(process) => Self::from_supervised(process, status),
+            // A sealed run has no local process; a new daemon never adopts it. Its boot is the
+            // lifecycle's to add, which knows the adapter.
+            crate::lifecycle::Child::Sealed(_) => Self {
+                pid: None,
+                birth: None,
+                vm: None,
+                status,
+                started_at: now_unix(),
+                last_error: None,
+                sealed_run: None,
+            },
+        }
     }
 }
 
@@ -455,6 +474,7 @@ mod reconcile_tests {
             status: ChildStatus::Failed,
             started_at: 1,
             last_error: Some("container 'mailer' was not ready after 2s".into()),
+            sealed_run: None,
         };
         assert_eq!(reconcile(&never_ran), Reconciliation::Stopped);
         // A restart that failed reuses the stopped record, dead pid and all.
@@ -493,6 +513,30 @@ mod reconcile_tests {
         assert_eq!(state.sandbox_token, None);
     }
 
+    /// iii fx: the boot of a sealed run is an optional field. A state written before it loads
+    /// without it and writes none back; a record with it round-trips.
+    #[test]
+    fn a_sealed_run_boot_is_optional_in_state_json() {
+        let old = r#"{"compose_path": "/srv/app/worker-compose.yaml", "namespace": "app", "containers": {"api": {"status": "failed", "started_at": 1, "last_error": "FX_SEAL_STOP_UNCONFIRMED: no answer"}}}"#;
+        let state: super::DaemonState = serde_json::from_str(old).unwrap();
+        assert_eq!(state.containers["api"].sealed_run, None);
+        let text = serde_json::to_string(&state).unwrap();
+        assert!(!text.contains("sealed_run"), "{text}");
+
+        let mut state = state;
+        let boot = super::VmRecord {
+            adapter: "sandbox-libkrun".into(),
+            namespace: "app".into(),
+            vm_id: "vm-1".into(),
+            instance: 3,
+        };
+        state.containers.get_mut("api").unwrap().sealed_run = Some(boot.clone());
+        let text = serde_json::to_string(&state).unwrap();
+        let back: super::DaemonState = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, state);
+        assert_eq!(back.containers["api"].sealed_run, Some(boot));
+    }
+
     #[test]
     fn a_vm_record_round_trips_and_reconciles_as_gone() {
         let record = ChildRecord {
@@ -507,6 +551,7 @@ mod reconcile_tests {
             status: ChildStatus::Ready,
             started_at: 1,
             last_error: None,
+            sealed_run: None,
         };
         let text = serde_json::to_string(&record).unwrap();
         assert_eq!(serde_json::from_str::<ChildRecord>(&text).unwrap(), record);

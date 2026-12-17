@@ -651,6 +651,12 @@ impl ObserverRegistry {
             function: self.function_key(function),
         }));
 
+        #[cfg(test)]
+        let hook = self.before_publish.lock().unwrap().take();
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook.await;
+        }
         let inserted = self.publish(&observer, worker.id, warnings, replacing.as_ref());
         if !inserted {
             // The suspended observer's connection came back meanwhile, or
@@ -672,6 +678,19 @@ impl ObserverRegistry {
             flags.function_available = function_available;
             flags.target_available = target_available;
         });
+        // A sealed observer: an adapter that registered between the checks above and the
+        // publish was scanned before this observer could be found. Check it again.
+        if worker
+            .session
+            .as_ref()
+            .is_some_and(|session| session.fx_seal.is_some())
+            && let Some(error) = [&*observer.function, &*observer.target]
+                .into_iter()
+                .find_map(|key| self.check_session_allows(&observer, key).err())
+        {
+            self.fail(&observer, error);
+            return Ok(());
+        }
         self.arm_expiry(&observer);
         // The connection went away while this `observe` was being handled:
         // its teardown may already have suspended its other observers, so
@@ -1143,6 +1162,26 @@ impl ObserverRegistry {
         let Some(token) = token else {
             return false;
         };
+        // A connection never moves into or out of a sealed run: the observers stay with
+        // the run of the connection that made them.
+        let seal = new_connection.fx_seal.as_ref();
+        let crosses = self.by_connection.get(&previous).is_some_and(|held| {
+            held.iter().any(|Held(observer)| {
+                let made = observer
+                    .observing()
+                    .session
+                    .and_then(|session| session.fx_seal.clone());
+                match (made.as_ref(), seal) {
+                    (None, None) => false,
+                    (Some(made), Some(seal)) => !Arc::ptr_eq(made, seal),
+                    _ => true,
+                }
+            })
+        });
+        if crosses {
+            tracing::warn!(%previous, %connection, "Reattach across a sealed run boundary; ignoring");
+            return false;
+        }
         let Some((_, departed)) = self
             .departed
             .remove_if(&previous, |_, d| d.token.to_string() == token)

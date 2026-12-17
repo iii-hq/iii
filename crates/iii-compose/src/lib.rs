@@ -772,6 +772,10 @@ async fn serve_daemon(
         engine_policy,
         shutdown::ShutdownController::with_parent(shutdown.clone()),
     );
+    // iii fx: a sealed start needs the engine Compose manages, and its control.
+    if let Some(control) = managed_engine.and_then(managed_engine::ManagedEngine::seal_control) {
+        daemon.engine().set_seal_control(control.clone());
+    }
 
     // Announce only once the engine has accepted this daemon. A rejection
     // arrives within a round trip, and printing "serving" before hearing it

@@ -305,3 +305,127 @@ fn ordinary_start_keeps_its_unsealed_wire_shape() {
         assert!(properties.get(field).is_none());
     }
 }
+
+fn control_fixture() -> Value {
+    serde_json::from_str(include_str!("fixtures/fx_seal_control.json")).unwrap()
+}
+
+#[test]
+fn seal_control_fixture_round_trips_and_redacts_in_debug() {
+    use iii_sandbox_contract::{
+        ContentDigest, EngineBootstrap, FxBreachEvent, FxBreachTable, FxBreachesResponse,
+        FxClearBreachRequest, FxClearBreachResponse, SealArmRequest, SealControlResponse,
+        SealEventsRequest, SealReadyRequest, SealRevokeRequest, SealState, TokenHash,
+    };
+
+    let f = control_fixture();
+    let secret = f["arm"]["control_token"].as_str().unwrap();
+    let bootstrap = round_trip::<EngineBootstrap>(&f["bootstrap"]);
+    bootstrap.fx.validate().unwrap();
+    assert!(bootstrap.fx.control.matches(secret));
+    assert!(!bootstrap.fx.control.matches(&secret.replace('5', "6")));
+    let arm = round_trip::<SealArmRequest>(&f["arm"]);
+    assert_eq!(
+        arm.token_hash,
+        TokenHash::of(f["run_token"].as_str().unwrap())
+    );
+    let ready = round_trip::<SealReadyRequest>(&f["ready"]);
+    assert_eq!(ready.receipt.run.seal_id, arm.seal_id);
+    assert_eq!(arm.config_name.as_deref(), Some("orders-orders"));
+    for key in ["events_clean", "events_refused", "events_final"] {
+        let events = round_trip::<SealEventsRequest>(&f[key]);
+        events
+            .page
+            .validate_cursor(&ready.receipt.run, events.after)
+            .unwrap();
+    }
+    let last = round_trip::<SealEventsRequest>(&f["events_final"]);
+    assert!(last.last);
+    assert!(!round_trip::<SealEventsRequest>(&f["events_clean"]).last);
+    round_trip::<SealRevokeRequest>(&f["revoke"]);
+    round_trip::<FxBreachEvent>(&f["breach_event"]);
+    let lost = round_trip::<FxBreachEvent>(&f["lost_event"]);
+    assert_eq!((lost.host, lost.port, lost.dropped), (None, None, Some(1)));
+    let table = round_trip::<FxBreachTable>(&f["table"]);
+    assert_eq!(table.version, 1);
+    round_trip::<FxClearBreachRequest>(&f["clear_breach"]);
+    assert!(round_trip::<FxBreachesResponse>(&f["breaches_response"]).not_persisted);
+    let mut persisted = f["breaches_response"].clone();
+    remove(&mut persisted, "not_persisted");
+    assert!(!round_trip::<FxBreachesResponse>(&persisted).not_persisted);
+    round_trip::<FxClearBreachResponse>(&f["clear_breach_response"]);
+    assert_eq!(
+        round_trip::<SealControlResponse>(&f["armed"]).state,
+        SealState::Armed
+    );
+    assert_eq!(
+        round_trip::<SealControlResponse>(&f["live"]).cursor,
+        Some(0)
+    );
+
+    for debug in [
+        format!("{bootstrap:?}"),
+        format!("{arm:?}"),
+        format!("{ready:?}"),
+    ] {
+        assert!(!debug.contains(secret), "secret in {debug}");
+    }
+
+    let mut wrong = f["arm"].clone();
+    wrong["control_token"] = json!(secret.to_uppercase());
+    assert!(from_value::<SealArmRequest>(wrong).is_err());
+    let mut wrong = f["arm"].clone();
+    wrong["package"] = json!("sha256:abc");
+    assert!(from_value::<SealArmRequest>(wrong).is_err());
+    let mut wrong = f["arm"].clone();
+    wrong["sealed"] = json!(true);
+    assert!(from_value::<SealArmRequest>(wrong).is_err());
+    let mut public = f["bootstrap"].clone();
+    public["fx"]["sealed_listener"] = json!("0.0.0.0:49200");
+    let mut relative = f["bootstrap"].clone();
+    relative["fx"]["breaches"] = json!("fx-breaches.v1.json");
+    assert!(
+        from_value::<EngineBootstrap>(relative)
+            .unwrap()
+            .fx
+            .validate()
+            .is_err()
+    );
+    assert!(
+        from_value::<EngineBootstrap>(public)
+            .unwrap()
+            .fx
+            .validate()
+            .is_err()
+    );
+    assert!(ContentDigest::try_from(format!("sha256:{}", "A".repeat(64))).is_err());
+}
+
+/// R7 task 6: what a sealed guest keeps of the `III_*` names of its request env, and the address
+/// at which it reaches the host's loopback. Both sides of the wire pin these literals.
+#[test]
+fn sealed_guest_env_and_gateway_constants_are_pinned() {
+    use iii_sandbox_contract::{
+        SEALED_ENGINE_GATEWAY, SEALED_GUEST_ENV, sealed_engine_destination, sealed_engine_url,
+    };
+    assert_eq!(
+        SEALED_GUEST_ENV,
+        [
+            "III_COMPOSE_DIR",
+            "III_CONFIG_NAME",
+            "III_NAMESPACE",
+            "III_TOKEN"
+        ]
+    );
+    assert_eq!(SEALED_ENGINE_GATEWAY, "100.96.0.1");
+    let port = std::num::NonZeroU16::new(49_200).unwrap();
+    let grant = sealed_engine_destination(port);
+    assert_eq!(
+        to_value(&grant).unwrap(),
+        json!({"host": "100.96.0.1", "port": 49200})
+    );
+    assert_eq!(sealed_engine_url(port), "ws://127.0.0.1:49200");
+    for name in SEALED_GUEST_ENV {
+        assert!(!["III_URL", "III_ENGINE_URL", "III_WORKER_NAME", "III_FX"].contains(&name));
+    }
+}

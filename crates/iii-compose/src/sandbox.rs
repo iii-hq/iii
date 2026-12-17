@@ -521,6 +521,7 @@ pub(crate) fn validate_script_rules(file: &ComposeFile) -> Result<()> {
 
 /// The rules of [`validate_scripts`]; `no_vm_here` refuses any container that runs in a VM.
 fn check_scripts(file: &ComposeFile, no_vm_here: bool) -> Result<()> {
+    check_sealed(file)?;
     for (key, container) in &file.containers {
         let scripts = &container.scripts;
         // A binary's scripts run on the host like any other's; one in a VM needs its image.
@@ -573,6 +574,39 @@ fn check_scripts(file: &ComposeFile, no_vm_here: bool) -> Result<()> {
             return Err(ComposeError::SandboxRunWithoutBuild {
                 container: key.clone(),
                 build: build.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The rules of `fx.sealed` (R7 task 6): a sealed worker runs in a VM, the adapter is never one,
+/// and Compose alone sets `III_TOKEN` of the guest.
+fn check_sealed(file: &ComposeFile) -> Result<()> {
+    let sealed: Vec<(&String, &Container)> = file
+        .containers
+        .iter()
+        .filter(|(_, container)| container.fx.sealed)
+        .collect();
+    if sealed.is_empty() {
+        return Ok(());
+    }
+    let adapter = adapter_key(file, adapter_name(file))?;
+    for (key, container) in sealed {
+        if adapter.as_deref() == Some(key.as_str()) {
+            return Err(ComposeError::FxSealedAdapter {
+                container: key.clone(),
+            });
+        }
+        if !runs_in_vm(container) {
+            return Err(ComposeError::FxSealedNeedsVm {
+                container: key.clone(),
+            });
+        }
+        if container.environment.contains_key("III_TOKEN") {
+            return Err(ComposeError::FxSealedReservedEnv {
+                container: key.clone(),
+                name: "III_TOKEN".to_string(),
             });
         }
     }
@@ -1073,7 +1107,8 @@ pub(crate) async fn apply_adapter_change(
 
 /// What only the adapter container gets, over its own environment: the worker
 /// token, the host directories a guest may mount from (the compose file's, the
-/// package cache, and each `vm_dirs`), and `III_DISABLE_TRACE_PAYLOADS` so iii-sdk records
+/// package cache, and each `vm_dirs`), the one of them that holds the project, which sealed
+/// mounts must be inside, and `III_DISABLE_TRACE_PAYLOADS` so iii-sdk records
 /// no handler input (`auth`, the guest `env`, `channel.access_key`) as the
 /// `iii.invocation.input` span event.
 pub(crate) fn adapter_env(
@@ -1104,15 +1139,22 @@ pub(crate) fn adapter_env(
             joinable
         })
         .collect();
+    // iii fx: unset when the compose directory is no host root.
+    let project_root = (!compose_dir.as_os_str().is_empty() && roots.contains(&compose_dir))
+        .then(|| compose_dir.to_string_lossy().into_owned());
     let roots = std::env::join_paths(roots).unwrap_or_default();
-    BTreeMap::from([
+    let mut env = BTreeMap::from([
         ("III_SANDBOX_WORKER_TOKEN".to_string(), token.to_string()),
         (
             "III_SANDBOX_HOST_ROOTS".to_string(),
             roots.to_string_lossy().into_owned(),
         ),
         ("III_DISABLE_TRACE_PAYLOADS".to_string(), "1".to_string()),
-    ])
+    ]);
+    if let Some(root) = project_root {
+        env.insert("III_SANDBOX_PROJECT_ROOT".to_string(), root);
+    }
+    env
 }
 
 /// Lays [`adapter_env`] over `user_env` when `key` is this project's adapter
@@ -1411,6 +1453,17 @@ fn vm_id(state_key: &str) -> String {
     hex::encode(Sha256::digest(state_key))[..32].to_string()
 }
 
+/// iii fx: the adapters whose VM ids [`vm_id`] derives, by the name they give themselves in
+/// `adapter::info`. A known derivation, not a proof: adapters are trusted code, and one that lies
+/// about its name breaks far more than this check. For any other adapter, an answer about a
+/// derived id is no evidence that a sealed run ended.
+pub(crate) const DERIVED_VM_ID_ADAPTERS: &[&str] = &["sandbox-libkrun"];
+
+/// iii fx: whether Compose derives the VM ids of `adapter`, the name from its `adapter::info`.
+pub(crate) fn derives_vm_ids(adapter: &str) -> bool {
+    DERIVED_VM_ID_ADAPTERS.contains(&adapter)
+}
+
 /// How long a registered adapter may take to register `adapter::info`; short under test.
 const INFO_RETRY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// How long an adapter call waits for the engine to reconnect; short under test.
@@ -1449,20 +1502,78 @@ pub(crate) async fn own_vm_running(ctx: &LifecycleCtx<'_>, key: &str) -> Option<
     matches!(status.state, State::Running).then_some(latest)
 }
 
-/// Stops what [`own_vm_running`] finds, for a start that must boot the VM anew or a `down`, and
-/// says whether it found one. One that does not stop keeps the name, which the start then refuses.
-pub(crate) async fn stop_own_vm(ctx: &LifecycleCtx<'_>, key: &str) -> bool {
+/// What [`stop_own_vm`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VmStop {
+    /// It found none running, or the status probe gave no answer: no proof that none runs.
+    None,
+    /// The adapter confirmed the stop.
+    Stopped,
+    /// One ran, and the adapter did not confirm its stop.
+    Unconfirmed,
+}
+
+/// Stops what [`own_vm_running`] finds, for a start that must boot the VM anew or a `down`. One
+/// that does not stop keeps the name, which the start then refuses.
+pub(crate) async fn stop_own_vm(ctx: &LifecycleCtx<'_>, key: &str) -> VmStop {
     let Some(running) = own_vm_running(ctx, key).await else {
-        return false;
+        return VmStop::None;
     };
-    let _ = worker_stop(
+    let reply = worker_stop(
         ctx.engine.client(),
         &running,
         ctx.sandbox_token,
         ctx.file.stop_timeout,
     )
     .await;
-    true
+    if says_ended(&reply) {
+        VmStop::Stopped
+    } else {
+        VmStop::Unconfirmed
+    }
+}
+
+/// Whether the adapter says that no VM of container `key` runs: it holds no boot of its state, or
+/// the latest one ended. One that does not answer says nothing: `false`.
+pub(crate) async fn own_vm_ended(ctx: &LifecycleCtx<'_>, key: &str) -> bool {
+    if ctx.engine.has_exited() {
+        return false;
+    }
+    let (client, token) = (ctx.engine.client(), ctx.sandbox_token);
+    let probe = boot_probe(ctx, key);
+    let reply = worker_status(client, &probe, token).await;
+    match superseded_by(&reply, &probe) {
+        Some(latest) => says_ended(&worker_status(client, &latest, token).await),
+        None => says_ended(&reply),
+    }
+}
+
+/// iii fx: stops `boot`, the exact boot of a sealed run at the adapter that ran it, and says
+/// whether the adapter confirms that it ended. An S504 counts for this boot only. When another
+/// boot of its state is live (S503), that one must stop too.
+pub(crate) async fn stop_sealed_boot(ctx: &LifecycleCtx<'_>, boot: &VmRecord) -> bool {
+    if ctx.engine.has_exited() {
+        return false;
+    }
+    let (client, token, grace) = (
+        ctx.engine.client(),
+        ctx.sandbox_token,
+        ctx.file.stop_timeout,
+    );
+    let mut reply = worker_stop(client, boot, token, grace).await;
+    if let Some(live) = superseded_by(&reply, boot) {
+        reply = worker_stop(client, &live, token, grace).await;
+    }
+    says_ended(&reply)
+}
+
+/// Whether a `worker::stop` or `worker::status` reply says that the boot ended: stopped, exited,
+/// or gone from the adapter (S504). No answer, and a boot superseded by another, say nothing.
+fn says_ended(reply: &std::result::Result<WorkerStatus, iii_sdk::Error>) -> bool {
+    match reply {
+        Ok(status) => matches!(status.state, State::Exited | State::Stopped),
+        Err(error) => sandbox_code(error) == Some(SandboxErrorCode::S504),
+    }
 }
 
 /// [`call`] for `destroy_vm`: retry idempotent adapter calls after an engine reconnect,
@@ -1926,6 +2037,23 @@ pub(crate) async fn call<T: serde::de::DeserializeOwned>(
         .unwrap_or(Err(iii_sdk::Error::Timeout))
 }
 
+/// [`call`] of any function: `function_id` in `namespace`.
+pub(crate) async fn call_id<T: serde::de::DeserializeOwned>(
+    client: &IIIClient,
+    function_id: String,
+    namespace: &str,
+    request: &impl serde::Serialize,
+    timeout: Duration,
+) -> std::result::Result<T, iii_sdk::Error> {
+    let sent = async {
+        connection(client, true).await;
+        send_id(client, function_id, namespace, request, timeout).await
+    };
+    tokio::time::timeout(timeout, sent)
+        .await
+        .unwrap_or(Err(iii_sdk::Error::Timeout))
+}
+
 /// [`call`] without its wait for the connection: one that is down when this
 /// begins, or drops, ends it at once as `NotConnected`.
 async fn send<T: serde::de::DeserializeOwned>(
@@ -1936,8 +2064,25 @@ async fn send<T: serde::de::DeserializeOwned>(
     request: &impl serde::Serialize,
     timeout: Duration,
 ) -> std::result::Result<T, iii_sdk::Error> {
+    send_id(
+        client,
+        adapter_function_id(adapter, suffix),
+        namespace,
+        request,
+        timeout,
+    )
+    .await
+}
+
+async fn send_id<T: serde::de::DeserializeOwned>(
+    client: &IIIClient,
+    function_id: String,
+    namespace: &str,
+    request: &impl serde::Serialize,
+    timeout: Duration,
+) -> std::result::Result<T, iii_sdk::Error> {
     let request = CallRequest {
-        function_id: adapter_function_id(adapter, suffix),
+        function_id,
         payload: serde_json::to_value(request)?,
         action: None,
         timeout_ms: Some(timeout.as_millis() as u64),
@@ -2921,6 +3066,7 @@ pub(crate) mod tests {
                 PathBuf::from("/home/u/.iii/compose/packages")
             ]
         );
+        assert_eq!(env["III_SANDBOX_PROJECT_ROOT"], "/srv/app");
     }
 
     // ':' separates PATH entries on Unix only.
@@ -2937,6 +3083,7 @@ pub(crate) mod tests {
             std::env::split_paths(&env["III_SANDBOX_HOST_ROOTS"]).collect::<Vec<_>>(),
             vec![PathBuf::from("/home/u/.iii/compose/packages")]
         );
+        assert!(!env.contains_key("III_SANDBOX_PROJECT_ROOT"));
         assert_eq!(env["III_SANDBOX_WORKER_TOKEN"], "t0k");
     }
 
@@ -2963,6 +3110,7 @@ pub(crate) mod tests {
         let other = layer("app");
         assert!(!other.contains_key("III_SANDBOX_WORKER_TOKEN"));
         assert!(!other.contains_key("III_SANDBOX_HOST_ROOTS"));
+        assert!(!other.contains_key("III_SANDBOX_PROJECT_ROOT"));
         assert_eq!(other["III_DISABLE_TRACE_PAYLOADS"], "0");
     }
 
@@ -3316,6 +3464,7 @@ pub(crate) mod tests {
             status: ChildStatus::Failed,
             started_at: 1,
             last_error: Some("container 'vm' was not ready after 60s".into()),
+            sealed_run: None,
         };
         for mut records in [
             BTreeMap::from([("vm".to_string(), failed)]),
@@ -3945,6 +4094,53 @@ pub(crate) mod tests {
         }
     }
 
+    /// `fx.sealed` runs only in a VM, never on the adapter itself, and Compose alone sets
+    /// `III_TOKEN` of a sealed guest (R7 task 6).
+    #[test]
+    fn fx_sealed_needs_the_vm_scripts_is_refused_on_the_adapter_and_refuses_a_user_iii_token() {
+        let dir = tempfile::tempdir().unwrap();
+        manifest(dir.path(), "vm", VM_MANIFEST);
+        manifest(dir.path(), "host", "scripts: {start: run}\n");
+        manifest(
+            dir.path(),
+            "sb",
+            "name: sandbox-libkrun\nscripts: {start: run}\n",
+        );
+        let check = |containers: &str| {
+            let file = parse(dir.path(), &format!("containers:\n{containers}"));
+            check_scripts(&file, false).err().map(|error| error.code())
+        };
+        let vm = "start_after: [sb], scripts: {build: iii call sandbox::build worker=vm, run: iii call sandbox::start worker=vm}";
+        let sb = "  sb: {worker: path://./sb}\n";
+        for (containers, code) in [
+            (
+                format!("{sb}  vm: {{worker: path://./vm, fx: {{sealed: true}}, {vm}}}\n"),
+                None,
+            ),
+            (
+                "  host: {worker: path://./host, fx: {sealed: true}}\n".to_string(),
+                Some("FX_SEALED_NEEDS_VM"),
+            ),
+            (
+                "  sb: {worker: path://./sb, fx: {sealed: true}}\n".to_string(),
+                Some("FX_SEALED_ADAPTER"),
+            ),
+            (
+                format!(
+                    "{sb}  vm: {{worker: path://./vm, fx: {{sealed: true}}, environment: {{III_TOKEN: x}}, {vm}}}\n"
+                ),
+                Some("FX_SEALED_RESERVED_ENV"),
+            ),
+            // An unsealed container keeps its own III_TOKEN.
+            (
+                "  host: {worker: path://./host, environment: {III_TOKEN: x}}\n".to_string(),
+                None,
+            ),
+        ] {
+            assert_eq!(check(&containers), code, "{containers}");
+        }
+    }
+
     /// `destroy` answers S509 while the adapter aborts a stopped build of the same state: it is
     /// asked again, and a refusal that outlasts the grace only leaves the state behind.
     #[tokio::test]
@@ -4041,6 +4237,8 @@ pub(crate) mod tests {
                     contract: contract::ContractVersion::CURRENT,
                     features: advertised.clone(),
                     boundaries: None,
+                    seal_limits: None,
+                    seal_unavailable: None,
                 }),
                 "sandbox-libkrun::worker::destroy" => answered(serde_json::json!({
                     "destroyed": true,
@@ -4265,7 +4463,7 @@ pub(crate) mod tests {
         sleep.arg("60");
         let mut children = crate::lifecycle::Children::from([(
             "api".to_string(),
-            crate::process::spawn_supervised(sleep).unwrap(),
+            crate::process::spawn_supervised(sleep).unwrap().into(),
         )]);
 
         // After the start, `worker-clients` becomes a link out of the folder.

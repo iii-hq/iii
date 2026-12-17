@@ -154,16 +154,103 @@ For the ready reply, match `seal_id` to the request. Retain all three run fields
 notifications; never use a timestamp. A restart needs a new receipt. The returned `vm` or
 `jail` describes the mechanism the adapter actually used, for diagnostics only.
 
-Subscribe to the trusted adapter's control-plane `worker::on-seal-breach` **before** starting the
-worker; do not accept worker self-reports. A notice is `{run, event}` for a refused connection;
-`event` contains only `sequence`, `at_ms`, `host`, and `port`, not credentials, environment, or URL paths.
-Reconcile notices against the ready receipt. If catch-up is needed, call `worker::seal-events` once
-with that run and `after` (initially `0`, then the last confirmed sequence). Its response is
-`{run, events, next, dropped}`. Check run identity and sequence continuity before advancing to `next`;
-use sequence, not `at_ms`, for ordering. A missing or different run, a cursor gap, or `dropped > 0`
-means the evidence is incomplete: fail closed, even if `events` is empty.
+The evidence is the page of `worker::seal-events`, never a worker self-report. Call it with that
+run and `after` (initially `0`, then the last confirmed sequence). Its response is
+`{run, events, next, dropped}`; an event contains only `sequence`, `at_ms`, `host`, and `port`, not
+credentials, environment, or URL paths. Check run identity and sequence continuity before advancing
+to `next`; use sequence, not `at_ms`, for ordering. A missing or different run, a cursor gap, or
+`dropped > 0` means the evidence is incomplete: fail closed, even if `events` is empty. The notice
+`worker::on-seal-breach` (`{run, event}`) is a hint to read a page sooner; a caller that reads a page
+at a fixed interval needs no subscription. After a confirmed stop (`worker::stop` answers `stopped`
+or `exited`), the adapter answers one more page of the finished run: its final page. A sealed
+`worker::stop` does not use `grace_ms`: it revokes, reaps, and drains, in at most about 15 seconds.
+For a run that ended, `worker::seal-events` waits up to 30 seconds for the reap before it answers.
+
+`adapter::info` of a sealing adapter states in `seal_limits` (`{files, folders, mixed,
+writable_folders}`) which `seal.mounts` one run takes. `files` and `folders` are caps; absent or
+`null` means no fixed cap, and the host is the limit. `mixed` says whether file and folder grants go
+together. `writable_folders` says whether a folder grant can be writable (absent: `false`). A
+current adapter sends `{"files": null, "folders": null, "mixed": true, "writable_folders": true}`.
+An adapter that sends no `seal_limits` takes one read-only folder alone, or up to 64 files
+(`SealLimits::FIRST_RELEASE`).
+
+An adapter that cannot seal on its host sends no `worker.seal` and may say why in
+`seal_unavailable`: a list of plain-text reasons, such as
+`"cgroup: no delegated cgroup v2 parent with cpu memory pids"`. It is a diagnostic only; it never
+changes whether the adapter seals. Compose adds the reasons to `FX_SEAL_ADAPTER_UNSUPPORTED`: at
+most 8, each one cut to 200 characters.
 
 See the [wire fixture](../../../../crates/iii-sandbox-contract/tests/fixtures/worker_seal.json) for a start, receipt, denial, and catch-up with a dropped event.
+
+#### How Compose starts a sealed worker (`fx.sealed`)
+
+- **Guest environment.** `env` holds the container's own variables, without `III_*` names, and the
+  values of `SEALED_GUEST_ENV`: `III_COMPOSE_DIR`, `III_CONFIG_NAME`, `III_NAMESPACE`, and
+  `III_TOKEN`, the run token. The adapter keeps these four `III_*` names, drops every other one,
+  and sets `III_URL`, `III_ENGINE_URL`, and `III_WORKER_NAME` itself.
+- **Engine route.** `engine_url` is `ws://127.0.0.1:<sealed port>`, the engine's private sealed
+  listener. The adapter rewrites a loopback `engine_url` to `SEALED_ENGINE_GATEWAY`
+  (`100.96.0.1`), and `seal.network` grants `{100.96.0.1, <sealed port>}` only. The guest presents
+  `III_TOKEN` as its bearer there.
+- **Order.** `engine::fx::seal::arm`, then `worker::start-sealed` (auth: the project token), then
+  the receipt check and the package identity, then `engine::fx::seal::ready`. Every 2 seconds:
+  `worker::seal-events`, relayed unchanged to `engine::fx::seal::events`, and `worker::status`.
+  A stop: a catch-up page, `engine::fx::seal::revoke`, `worker::stop`, then the final page with
+  `"final": true`, before any new `arm` of the same worker.
+- **Ready line.** After `ready`, Compose prints one line with the receipt's `boundary` and the
+  seal's digest (`generation`), never a value of the seal: `<worker>: sealed run ready: boundary
+  jail, seal sha256:<hex>`. `compose::status` shows the same `boundary` while the run is live.
+- **Budgets.** `worker::start-sealed` gets 45 seconds, so that `ready` arrives before the arm
+  deadline (`SEAL_ARM_DEADLINE_MS`, 60 seconds). Every other call gets 10 seconds. A sealed
+  `worker::stop` gets the larger of the grace and 15 seconds, plus 10 seconds. The final page gets
+  40 seconds: the adapter's reap wait, plus one call.
+- **Failures.** A failed start revokes first (`failed`), then stops the boot. When the adapter
+  does not confirm the stop of a failed start or of a run, the worker is
+  `FX_SEAL_STOP_UNCONFIRMED`, and Compose does not start it again by itself. A page call that does
+  not answer in time is sent again at the next poll, from the same cursor. When the engine answers
+  a page with `FX_BREACH_NOT_PERSISTED`, it already took the page: the next page starts at that
+  page's `next`.
+
+#### Engine evidence path (iii fx)
+
+The engine trusts only what Compose relays with the engine control secret. Compose gets the secret
+on a managed engine's private stdin (`III_COMPOSE_ENGINE_LIFELINE_STDIN=2`, first line
+`{"fx":{"control","sealed_listener","breaches"}}`); no other engine seals a worker.
+
+```
+Compose ── engine::fx::seal::arm {token_hash, fx, generation, package, config_name} ──► Armed (60 s)
+guest   ── sealed listener, Authorization: Bearer <run token> ─────────────────────► bound connection
+Compose ── adapter worker::start-sealed ─► receipt ─► engine::fx::seal::ready ───────► Live (lease 10 s)
+Compose ── worker::seal-events page ─► engine::fx::seal::events {after, page} ───────► lease renewed;
+           refusals: breach recorded; dropped > 0: breach, run invalid; gap: run invalid
+Compose ── engine::fx::seal::revoke {reason} ──────────────────────────────────────► Revoked or Invalid
+Compose ── one engine::fx::seal::events {"final": true} after revoke ────────────────► breach intake only
+```
+
+- The four `engine::fx::seal::*` functions check `control_token` before they read anything else. A
+  wrong token gets `FX_SEAL_FORBIDDEN` with no detail. Wire types and codes:
+  `crates/iii-sandbox-contract/src/seal_control.rs`.
+- A seal grants only the engine's sealed listener (`ManagedEngine::seal_control().sealed_listener()`),
+  never the main listener. A request there without the run token of an armed or live run gets HTTP
+  401 `FX_SEAL_UNBOUND` before the upgrade.
+- A bound connection registers under the bound worker name, in the bound namespace, with the armed
+  fx installed before its first frame. It reaches the functions that worker connections registered
+  in its namespace (not `compose::*` or the sandbox adapter), the SDK functions in `default`
+  (`engine::workers::register`, `channels::create`, `functions::list`, `functions::info`,
+  `fx::check`, `log::*`, `baggage::*`), and `configuration::get` of its own `config_name` only.
+- Live evidence is in memory only. A lost control connection or a lease without a page suspends
+  it; a continuous page makes it live again, and the connection that sends that page is the control
+  connection from then on. An engine restart ends it: the Compose daemon ends with its engine.
+- A page starts at or before the engine's cursor. A page sent again after a lost answer repeats
+  events the engine took: the engine takes only the part after its cursor, so no refusal is
+  recorded twice. A page that starts after the cursor is a gap: the run is invalid.
+- A sealed connection cannot register an HTTP function (the engine would call it from the host)
+  or an id of the operator plane (`compose::*`, `sandbox::*`, `<adapter>::adapter::*`,
+  `<adapter>::worker::*`). The four control calls are never observed or recorded by
+  `iii-calls-record`.
+- Breaches persist in `fx-breaches.v1.json` (mode 0600) in the project state folder. See
+  `engine::fx::breaches`, `engine::fx::clear-breach` and `engine::on-fx-breach` in the engine
+  protocol reference.
 
 ## Functions
 

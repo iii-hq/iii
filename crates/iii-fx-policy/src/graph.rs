@@ -109,7 +109,7 @@ pub enum Fact {
 }
 
 /// A `from` item: inherited evidence. It can only add restrictions at entry,
-/// at the grade the file declares for `from`.
+/// at the grade the file declares for `from` (`enforced` only while `from` is).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CopyItem {
     pub from: FunctionId,
@@ -149,6 +149,9 @@ pub struct Registration {
     pub grade: EarnedGrade,
     /// The ceiling of the worker that registers it (`fx.ceiling`).
     pub ceiling: EarnedGrade,
+    /// Whether the registering connection has a live seal now. Only the engine
+    /// sets it, from its own seal evidence; the boundary is not an input.
+    pub sealed: bool,
     pub items: OwnItems,
 }
 
@@ -182,6 +185,8 @@ pub struct FunctionView {
     pub own: OwnItems,
     pub grade: EarnedGrade,
     pub ceiling: EarnedGrade,
+    /// Whether its connection had a live seal. It counts only while `live`.
+    pub sealed: bool,
     /// The local calls the engine learned from this function's routed calls.
     pub learned: BTreeSet<FunctionId>,
     /// Calls to other namespaces, kept as evidence of an unknown target. They
@@ -202,8 +207,18 @@ pub struct FunctionView {
     pub restrictions: BTreeSet<Restriction>,
     /// The entry with every copy added. It can only deny: see `evaluate_entry`.
     guard: CallSummary,
+    /// The function that sets the grade of each summary.
+    lowest: Lowest,
     /// `sha256:` of the canonical encoding of this view.
     pub version: String,
+}
+
+/// The function that sets the grade of `hop`, `entry` and `guard` (`GradeEvidence`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Lowest {
+    hop: Option<FunctionId>,
+    entry: Option<FunctionId>,
+    guard: Option<FunctionId>,
 }
 
 /// Selects the called function's base evidence for summary composition.
@@ -216,6 +231,12 @@ pub enum SummaryMode {
 }
 
 impl FunctionView {
+    /// The function's own grade now: its entry under its ceiling, and
+    /// `enforced` only while it is live, `confirmed` and sealed.
+    pub fn run_grade(&self) -> EarnedGrade {
+        crate::run_grade(self.grade, self.ceiling, self.sealed && self.live)
+    }
+
     /// Composes `(effective, restriction_guard)` for the called function.
     /// Every resolved reference contributes its full entry in either mode.
     /// The guard also carries the references' entry copies, and in entry mode
@@ -243,10 +264,37 @@ impl FunctionView {
         )
     }
 
+    /// The function that sets the grade of one summary of `summaries_with_refs`:
+    /// the effective one, or the guard when `guard`. On a tie, this view's own.
+    pub fn lowest_from<'a>(
+        &'a self,
+        mode: SummaryMode,
+        guard: bool,
+        references: &[&'a FunctionView],
+    ) -> Option<&'a FunctionId> {
+        let (summary, lowest) = match (mode, guard) {
+            (SummaryMode::Hop, _) => (&self.hop, &self.lowest.hop),
+            (SummaryMode::Entry, false) => (&self.entry, &self.lowest.entry),
+            (SummaryMode::Entry, true) => (&self.guard, &self.lowest.guard),
+        };
+        let mut best = (summary.grade(), lowest.as_ref());
+        for view in references {
+            let (summary, lowest) = if guard {
+                (&view.guard, &view.lowest.guard)
+            } else {
+                (&view.entry, &view.lowest.entry)
+            };
+            if summary.grade() < best.0 {
+                best = (summary.grade(), lowest.as_ref());
+            }
+        }
+        best.1
+    }
+
     /// Decides the entry of this function. The first answer is the real entry
     /// summary; the copies then add restrictions only. The call is allowed only
     /// when both allow it, so no copy can grant, and no grant is merged in.
-    pub fn evaluate_entry(&self, path: &[ScopeLimit]) -> Result<(), Denial> {
+    pub fn evaluate_entry(&self, path: &[ScopeLimit]) -> Result<(), Box<Denial>> {
         crate::evaluate(path, &self.entry)?;
         crate::evaluate(path, &self.guard)
     }
@@ -259,6 +307,8 @@ mod tests;
 mod tests_entry;
 #[cfg(test)]
 mod tests_flow;
+#[cfg(test)]
+mod tests_seal;
 mod view;
 mod wire;
 

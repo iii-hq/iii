@@ -2153,8 +2153,9 @@ fn op_description(function_id: &str) -> &'static str {
              of every declared container, with a package's declared version \
              selector as 'requested'. A container declaring a 'restart' policy \
              reports as 'restarting' while it waits for the supervisor's next \
-             attempt. Waits for a current snapshot; cancellation or the request \
-             deadline returns an error, never persisted fallback state."
+             attempt. A live sealed worker reports its 'boundary', vm or jail. \
+             Waits for a current snapshot; cancellation or the request deadline \
+             returns an error, never persisted fallback state."
         }
         "compose::ps" => {
             "List the operating-system processes of this daemon's projects, or of \
@@ -2969,6 +2970,9 @@ mod tests {
                 .as_array()
                 .unwrap();
             assert!(!container_required.contains(&json!("requested")));
+            // iii fx: the boundary of a live sealed run; absent for every other worker.
+            assert!(container.contains_key("boundary"));
+            assert!(!container_required.contains(&json!("boundary")));
         }
     }
 
