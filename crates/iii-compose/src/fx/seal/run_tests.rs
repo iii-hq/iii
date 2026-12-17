@@ -463,6 +463,25 @@ async fn a_refused_arm_starts_nothing() {
     assert_eq!(fake.names(), [SEAL_ARM]);
 }
 
+/// No answer to `arm` does not say the seal is not armed: its exact seal id is revoked, so the
+/// next start is not `FX_SEAL_BUSY` until the arm expires.
+#[tokio::test]
+async fn an_arm_without_an_answer_revokes_its_seal_id() {
+    let fake = Fake::with(|name, _, _| {
+        (name == SEAL_ARM).then(|| refused("not connected", true).unwrap())
+    });
+    let refusal = SealedRun::start(fake.clone(), sealed_start(), same_package)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refusal.code, CONTROL, "{refusal:?}");
+    assert_eq!(fake.names(), [SEAL_ARM, SEAL_REVOKE]);
+    let armed = &fake.payloads(SEAL_ARM)[0]["seal_id"];
+    assert!(armed.is_string(), "{armed:?}");
+    assert_eq!(&fake.payloads(SEAL_REVOKE)[0]["seal_id"], armed);
+    assert_eq!(revoke_reasons(&fake), [json!("failed")]);
+}
+
 #[tokio::test]
 async fn a_refused_sealed_start_is_never_retried_as_worker_start() {
     let fake = Fake::with(|name, _, _| {

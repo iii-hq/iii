@@ -473,9 +473,13 @@ impl SealedRun {
         if requested(&shutdown) {
             return Err(StartError::Interrupted);
         }
-        engine_call(t, SEAL_ARM, &arm)
-            .await
-            .map_err(|error| engine_refusal(&error, "the engine did not arm the seal"))?;
+        if let Err(error) = engine_call(t, SEAL_ARM, &arm).await {
+            // No answer: the seal may be armed. The revoke names this seal id only.
+            if error.transient {
+                let _ = engine_call(t, SEAL_REVOKE, &revoke).await;
+            }
+            return Err(engine_refusal(&error, "the engine did not arm the seal").into());
+        }
 
         // Armed: from here every failure revokes.
         if requested(&shutdown) {
