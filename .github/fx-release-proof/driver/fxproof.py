@@ -29,6 +29,7 @@ import tempfile
 import threading
 import time
 import traceback
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -73,6 +74,11 @@ FXPROOF_FUNCTIONS = ["fxproof::allowed", "fxproof::whoami", "fxproof::denied_net
                      "fxproof::denied_mount", "fxproof::denied_ops"]
 CONFIRMED = ["fxproof::allowed", "fxproof::whoami"]
 CODE_RE = re.compile(r"\b(FX_[A-Z_]+|FORBIDDEN|S\d{3})\b")
+# The adapter's INFO line when its jail check fails. Expected only for the sibling copy
+# <adapter dir>/iii-jail before the root step: that copy has no AppArmor profile, so with
+# apparmor_restrict_unprivileged_userns=1 its probe cannot write /proc/self/setgroups.
+JAIL_UNAVAILABLE_RE = re.compile(
+    r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)\s+\w+\s+\S+: the jail boundary is not available reason=(.*)$")
 READY_RE = re.compile(r"(\S+): sealed run ready: boundary (\w+), seal (sha256:[0-9a-f]{64})")
 BUILD_RE = re.compile(r"iii: build (jail|VM) on (\S+)")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -450,6 +456,7 @@ class Proof:
         self.unit = 0
         self.unit_name = None
         self.current = None  # (phase, overrides, controllers) of the live Compose
+        self.root_step_at = None  # UTC time the root step ended without error (C2)
 
     # ---- the case runner
 
@@ -458,9 +465,38 @@ class Proof:
             self.case(cid, title, getattr(self, method), lanes, needs)
         if not self.args.dry_run:
             self.down()
+            self.report["adapter_log"] = self.jail_unavailable_lines()
         self.report["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         self.save()
-        return 1 if self.report["summary"]["fail"] else 0
+        return 1 if self.report["summary"]["fail"] or (self.report.get("adapter_log") or {}).get("failures") else 0
+
+    def jail_unavailable_lines(self):
+        """Each "jail boundary is not available" line of the adapter logs (the live one and the
+        copies kept at each stop), once. Expected only from the sibling copy before the root step
+        ended: the adapter probes that copy while the driver waits for it, so the two can overlap."""
+        sibling = f"{ADAPTER.parent / 'iii-jail'} probe failed"
+        paths = list(LOGS.rglob("*sandbox-libkrun.log*")) + list((PROJECT / ".iii").rglob("*sandbox-libkrun.log*"))
+        seen = {}
+        for path in paths:
+            try:
+                text = path.read_text(errors="replace")
+            except OSError:
+                continue
+            for line in text.splitlines():
+                m = JAIL_UNAVAILABLE_RE.search(line)
+                if m:
+                    seen[(m.group(1), m.group(2))] = None
+        rows, fails = [], []
+        for at, reason in sorted(seen):
+            whole, frac = (at[:-1].split(".") + ["0"])[:2]
+            when = datetime.fromisoformat(f"{whole}.{frac[:6]:0<6}+00:00")
+            expected = (reason.startswith(sibling) and self.root_step_at is not None
+                        and when < self.root_step_at)
+            rows.append({"at": at, "reason": reason[:400], "expected": expected})
+            if not expected:
+                fails.append(f"{at}: the jail boundary is not available: {reason[:300]}")
+        return {"jail_unavailable": rows, "failures": fails,
+                "rule": "expected only from the sibling copy beside the adapter, before the root step ended"}
 
     def case(self, cid, title, fn, lanes, needs):
         if self.args.only and cid not in self.args.only:
@@ -910,6 +946,8 @@ class Proof:
         while not launcher.exists() and time.monotonic() < deadline:
             time.sleep(2)
         step = self.host.sudo([launcher, "install"], timeout=120) if launcher.exists() else None
+        if step is not None and step.returncode == 0:
+            self.root_step_at = datetime.now(timezone.utc)
         time.sleep(11)  # a failed jail check is retried after 10 s
         info, res = self.adapter_info_settled()
         if "jail" not in (info.get("boundaries") or []):
@@ -1566,6 +1604,12 @@ def summary(path):
         note = case.get("reason") or case.get("error") or "; ".join(case.get("failures") or [])
         note = note.replace("|", "/").replace("\n", " ")[:300]
         lines.append(f"| {case['id']} {case['title']} | {case['status']} | {case['seconds']} | {note} |")
+    log = report.get("adapter_log") or {}
+    expected = sum(1 for row in log.get("jail_unavailable") or [] if row.get("expected"))
+    if expected:
+        lines += ["", f"Adapter log: {expected} expected jail check failure(s) of the sibling copy before the root step."]
+    for line in log.get("failures") or []:
+        lines.append(f"- **adapter log failure:** {line.replace(chr(10), ' ')[:300]}")
     print("\n".join(lines))
     return 0
 

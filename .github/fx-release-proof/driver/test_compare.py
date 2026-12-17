@@ -71,6 +71,11 @@ class CompareTest(unittest.TestCase):
         self.assertTrue(any("cases missing from the report ['C7', 'C10']" in p for p in out["problems"]))
         self.assertTrue(any("did not finish" in p for p in out["problems"]))
 
+    def test_adapter_log_failure_on_a_claimed_lane_fails(self):
+        jail = report("x86_64-jail", "jail", adapter_log={"failures": ["11:31: the jail boundary is not available"]})
+        out = compare.compare(self.lanes(report("x86_64-vm", "vm"), jail))
+        self.assertTrue(any("adapter log:" in p for p in out["problems"]))
+
     def test_wrong_boundary_fails(self):
         jail = report("x86_64-jail", "jail", observed_boundary="vm")
         out = compare.compare(self.lanes(report("x86_64-vm", "vm"), jail))

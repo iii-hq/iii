@@ -75,6 +75,8 @@ def compare(lanes):
             flag(name, f"cases with no result {unsettled}")
         if not report.get("finished_at"):
             flag(name, "the run did not finish")
+        for line in (report.get("adapter_log") or {}).get("failures") or []:
+            flag(name, f"adapter log: {line}")
         if cases.get("C4") != "pass":
             flag(name, f"did not run the sealed start (C4 {cases.get('C4', 'absent')})")
             continue

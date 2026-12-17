@@ -98,6 +98,39 @@ class ParseTest(unittest.TestCase):
             self.assertEqual(manifest["files"], 3)
 
 
+class AdapterLogTest(unittest.TestCase):
+    def test_jail_unavailable_lines(self):
+        sibling = f"{fxproof.ADAPTER.parent / 'iii-jail'} probe failed (exit status: 111): iii-jail: write /proc/self/setgroups"
+        line = "stderr\t{at}  INFO sandbox_libkrun::sandbox_daemon::jail: the jail boundary is not available reason={r}\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            logs, project = Path(tmp) / "logs", Path(tmp) / "project"
+            (logs / "u-1-logs").mkdir(parents=True)
+            (project / ".iii").mkdir(parents=True)
+            text = (line.format(at="2026-12-17T11:30:10.072810Z", r=sibling)
+                    + line.format(at="2026-12-17T11:31:00.5Z", r=sibling)
+                    + line.format(at="2026-12-17T11:29:00Z", r="/usr/local/libexec/iii/iii-jail probe failed"))
+            (logs / "u-1-logs" / "compose_fxproof_logs_sandbox-libkrun.log").write_text(text)
+            (project / ".iii" / "sandbox-libkrun.log").write_text(text)  # a copy: counted once
+            proof = fxproof.Proof.__new__(fxproof.Proof)
+            proof.root_step_at = fxproof.datetime(2026, 12, 17, 11, 30, 20, tzinfo=fxproof.timezone.utc)
+            old = fxproof.LOGS, fxproof.PROJECT
+            fxproof.LOGS, fxproof.PROJECT = logs, project
+            try:
+                out = proof.jail_unavailable_lines()
+            finally:
+                fxproof.LOGS, fxproof.PROJECT = old
+        self.assertEqual([r["expected"] for r in out["jail_unavailable"]], [False, True, False])
+        self.assertEqual(len(out["failures"]), 2)
+        proof.root_step_at = None
+        with tempfile.TemporaryDirectory() as tmp:
+            old = fxproof.LOGS, fxproof.PROJECT
+            fxproof.LOGS = fxproof.PROJECT = Path(tmp)
+            try:
+                self.assertEqual(proof.jail_unavailable_lines()["failures"], [])
+            finally:
+                fxproof.LOGS, fxproof.PROJECT = old
+
+
 class CliTest(unittest.TestCase):
     def run_main(self, *argv):
         out = io.StringIO()
