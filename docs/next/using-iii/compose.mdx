@@ -1306,6 +1306,11 @@ Compose starts it again on a different port, at most two more times. Then the st
 
 These refusals, and the requirements above, are not retried: `restart` does not apply.
 
+A refused start follows `required`, as any failed start does. When the worker is not required,
+`compose::up` and `compose::restart` answer `status: ok`, the call exits with `0`, and
+`not_required_failures` names the worker. The code stays in the worker's `last_error`. Set
+`required: true` to make a refusal fail the call.
+
 `restart` applies to the failures that follow, and each attempt is a new sealed start:
 
 - The adapter does not answer `adapter::info`: it is not running, or it restarts:
