@@ -117,8 +117,10 @@ def whoami(payload):
 def thread(payload):
     # A static musl program that starts and joins one thread: musl's pthread_create clones with
     # CLONE_DETACHED, which the boundary's syscall filter must allow. No case: graded declared.
+    # The sealed start has no __main__.__file__; the code object still names this file.
     try:
-        done = subprocess.run([str(Path(__file__).with_name("fxthread"))], capture_output=True, timeout=30)
+        done = subprocess.run([str(Path(thread.__code__.co_filename).with_name("fxthread"))],
+                              capture_output=True, timeout=30)
     except (OSError, subprocess.SubprocessError) as error:
         return {"rc": None, "error": f"{type(error).__name__}: {error}"[:300]}
     return {"rc": done.returncode, "stderr": done.stderr.decode(errors="replace")[-300:]}
