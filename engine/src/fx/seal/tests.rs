@@ -721,6 +721,20 @@ async fn a_control_call_after_the_armed_deadline_closes_the_bound_connections() 
         .expect("the bound connection is closed");
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_refused_arm_after_the_armed_deadline_closes_the_bound_connections() {
+    let engine = engine();
+    let seal = testing::arm_unwatched(&engine, "orders", "orders");
+    let (worker, _rx) = testing::connect(&engine, &seal).await;
+
+    tokio::time::advance(ARM_DEADLINE + Duration::from_millis(1)).await;
+    let error = testing::rearm(&engine, &seal).unwrap_err();
+    assert_eq!(error.code, FX_SEAL_INVALID);
+    tokio::time::timeout(Duration::from_secs(1), worker.evict.notified())
+        .await
+        .expect("the bound connection is closed");
+}
+
 #[tokio::test]
 async fn arm_refuses_a_worker_name_no_guest_can_register() {
     let engine = engine();

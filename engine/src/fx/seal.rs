@@ -417,10 +417,19 @@ impl SealRegistry {
                 sync = Some(SealSync::of(binding, &close));
             }
             if binding.is_active() || binding.bond.seal_id == arming.bond.seal_id {
-                let outcome = binding.rearm(&arming, control).map(|mut outcome| {
-                    outcome.close.extend(close);
-                    (outcome, None)
-                });
+                let outcome = match binding.rearm(&arming, control) {
+                    Ok(mut outcome) => {
+                        outcome.close.extend(close);
+                        Ok((outcome, None))
+                    }
+                    Err(error) => {
+                        // A refused arm has no outcome to carry them: the sync closes them.
+                        if let Some(sync) = sync.as_mut() {
+                            sync.close = close;
+                        }
+                        Err(error)
+                    }
+                };
                 return (outcome, sync);
             }
             let old = binding.token_hash.clone();

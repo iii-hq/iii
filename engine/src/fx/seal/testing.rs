@@ -68,8 +68,38 @@ pub(crate) fn enable(engine: &Engine) {
 
 /// Arms a new start of `worker` in `namespace`, with the operator `fx` (`III_FX`).
 pub(crate) fn arm(engine: &Engine, namespace: &str, worker: &str, fx: Option<Value>) -> TestSeal {
+    let seal = new_seal(namespace, worker, fx);
+    let answer = rearm(engine, &seal).expect("arm");
+    assert_eq!(answer.state, iii_sandbox_contract::SealState::Armed);
+    seal
+}
+
+/// `arm` at the registry, as `arm` does but with no watcher: the test meets the armed
+/// deadline itself.
+pub(crate) fn arm_unwatched(engine: &Engine, namespace: &str, worker: &str) -> TestSeal {
+    let seal = new_seal(namespace, worker, None);
+    let arming = super::binding::Arming {
+        bond: Arc::new(super::SealBond {
+            namespace: seal.namespace.clone(),
+            worker: seal.worker.clone(),
+            seal_id: seal.seal_id.clone(),
+            fx: None,
+            config_name: seal.config_name.clone(),
+        }),
+        token_hash: TokenHash::of(&seal.token),
+        generation: ContentDigest::try_from(digest('3')).unwrap(),
+        package: ContentDigest::try_from(digest('1')).unwrap(),
+    };
+    let (armed, _) = engine
+        .fx_seal
+        .arm(arming, Some(seal.control), tokio::time::Instant::now());
+    armed.expect("arm");
+    seal
+}
+
+fn new_seal(namespace: &str, worker: &str, fx: Option<Value>) -> TestSeal {
     let id = Uuid::new_v4().simple().to_string();
-    let seal = TestSeal {
+    TestSeal {
         namespace: namespace.to_owned(),
         worker: worker.to_owned(),
         seal_id: SealId::try_from(id.clone()).unwrap(),
@@ -83,10 +113,7 @@ pub(crate) fn arm(engine: &Engine, namespace: &str, worker: &str, fx: Option<Val
         fx,
         config_name: Some(format!("{namespace}-{worker}")),
         cursor: 0,
-    };
-    let answer = rearm(engine, &seal).expect("arm");
-    assert_eq!(answer.state, iii_sandbox_contract::SealState::Armed);
-    seal
+    }
 }
 
 /// `arm` again with the same start, from the control connection `seal.control`: the
