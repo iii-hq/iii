@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import platform
+import pwd
 import re
 import shutil
 import socket
@@ -32,6 +33,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 SCHEMA = "fxproof-report/1"
+# How Compose (so the managed engine and the adapter it starts) runs on each boundary.
+SERVICE = {
+    "vm": {"identity": "systemd-run --uid --gid (User=: the runner user and its groups)"},
+    "jail": {"identity": "systemd-run as root, then setpriv --reuid --regid --clear-groups "
+                         "--inh-caps=-all --ambient-caps=-all (the runner user, no supplementary group)",
+             "why": "the managed jail launcher refuses an adapter user with a supplementary group "
+                    "(sandbox-libkrun crates/iii-init/src/jail/managed/security.rs), and systemd "
+                    "User= gives the unit the user's groups (adm, docker, ... on a GitHub runner)"},
+}
 HERE = Path(__file__).resolve().parent
 PROJECT_SRC = HERE.parent / "project"
 
@@ -413,6 +423,7 @@ class Proof:
             "revisions": {k: os.environ.get(k) for k in ("FXPROOF_III_REF", "FXPROOF_WORKERS_REF", "GITHUB_SHA")},
             "decisions": {}, "cases": [],
             "planned": [cid for cid, _, _, lanes, _ in CASES if not lanes or args.lane in lanes],
+            "service": dict(SERVICE[self.lane["seal"]], adapter_groups=None),
         }
         if args.dry_run:
             return
@@ -519,8 +530,16 @@ class Proof:
         log = LOGS / f"{self.unit_name}.log"
         env = dict(self.host.env, III_FX_SANDBOX_ADAPTER=str(ADAPTER),
                    FXPROOF_CONTROLLERS="1" if controllers else "0")
+        if self.lane["seal"] == "jail":
+            # See SERVICE: root unit, delegate.sh drops to the runner user with no group.
+            user = pwd.getpwuid(os.getuid()).pw_name
+            env.update(FXPROOF_DROP_UID=str(os.getuid()), FXPROOF_DROP_GID=str(os.getgid()),
+                       USER=user, LOGNAME=user)
+            ids = []
+        else:
+            ids = [f"--uid={os.getuid()}", f"--gid={os.getgid()}"]
         cmd = ["systemd-run", f"--unit={self.unit_name}", "--collect", "--service-type=exec",
-               f"--uid={os.getuid()}", f"--gid={os.getgid()}", f"--working-directory={PROJECT}",
+               *ids, f"--working-directory={PROJECT}",
                "-p", "Delegate=cpu memory pids", "-p", "UMask=0022", "-p", "TimeoutStopSec=60",
                "-p", f"StandardOutput=append:{log}", "-p", f"StandardError=append:{log}"]
         cmd += [f"--setenv={k}={v}" for k, v in env.items()]
@@ -530,6 +549,10 @@ class Proof:
         # compose::status may not answer until the initial up (and its builds) is done.
         self.wait_engine(timeout)
         self.wait_state("sandbox-libkrun", {"ready"}, 300)
+        if self.report["service"]["adapter_groups"] is None:
+            adapter = [r for r in self.host_processes()
+                       if r["comm"] == "sandbox-libkrun" and not any(a.startswith("__") for a in r["argv"])]
+            self.report["service"]["adapter_groups"] = [r["groups"] for r in adapter][:2]
         for name in wait:
             self.wait_state(name, {"ready", "failed", "stopped"}, timeout)
         # Compose registers its mutations (compose::restart, ::down, ::build) and fx::check only
@@ -660,8 +683,8 @@ class Proof:
             " if not p.isdigit(): continue\n"
             " d='/proc/'+p\n"
             " try:\n"
-            "  ids=[l.split() for l in open(d+'/status') if l.startswith('Uid:')]\n"
-            "  if not ids or int(ids[0][1])!=uid: continue\n"
+            "  st={l.split(':')[0]:l.split(':',1)[1].split() for l in open(d+'/status') if ':' in l}\n"
+            "  if int(st['Uid'][0])!=uid: continue\n"
             "  kvm=[]\n"
             "  for f in os.listdir(d+'/fd'):\n"
             "   try:\n"
@@ -670,7 +693,7 @@ class Proof:
             "   except OSError: pass\n"
             "  argv=[a.decode(errors='replace') for a in open(d+'/cmdline','rb').read().split(b'\\0') if a]\n"
             "  rows.append({'pid':int(p),'comm':open(d+'/comm').read().strip(),'argv':argv[:4],"
-            "'kvm':bool(kvm),'kvm_fds':sorted(set(kvm))[:4],"
+            "'kvm':bool(kvm),'kvm_fds':sorted(set(kvm))[:4],'groups':' '.join(st.get('Groups',[])),"
             "'userns_init':os.readlink(d+'/ns/user')==init,"
             "'uid_map':' '.join(open(d+'/uid_map').read().split())})\n"
             " except OSError: pass\n"
@@ -1450,6 +1473,8 @@ class Proof:
 DELEGATE_SH = """#!/bin/bash
 # Run Compose in a leaf of this unit's delegated cgroup: the sealed VM, the jail and the jail
 # build need a delegated cgroup v2 parent with cpu, memory and pids (sandbox-libkrun README).
+# Jail lanes: the unit runs as root. This script gives the delegated cgroup to the runner user,
+# as Delegate= does for a User=, then drops to that user with no supplementary group (SERVICE).
 set -euo pipefail
 cg=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
 mkdir -p "$cg/owner"
@@ -1459,7 +1484,23 @@ if [ "${FXPROOF_CONTROLLERS:-1}" = 1 ]; then
   echo '+cpu +memory +pids' > "$cg/cgroup.subtree_control"
 fi
 unset FXPROOF_CONTROLLERS
-exec "$@"
+drop=()
+if [ -n "${FXPROOF_DROP_UID:-}" ]; then
+  owner="$FXPROOF_DROP_UID:$FXPROOF_DROP_GID"
+  chown "$owner" "$cg" "$cg/owner"
+  for f in $(cat /sys/kernel/cgroup/delegate); do
+    for d in "$cg" "$cg/owner"; do
+      if [ -e "$d/$f" ]; then chown "$owner" "$d/$f"; fi
+    done
+  done
+  drop=(setpriv --reuid="$FXPROOF_DROP_UID" --regid="$FXPROOF_DROP_GID" --clear-groups
+        --inh-caps=-all --ambient-caps=-all --)
+  unset FXPROOF_DROP_UID FXPROOF_DROP_GID
+fi
+# The identity Compose, the engine and the adapter run with, in the unit log.
+exec "${drop[@]}" /bin/bash -c 'echo "fxproof: service identity: $(id)"
+grep -E "^(Groups|CapInh|CapPrm|CapEff|CapAmb|NoNewPrivs):" /proc/self/status | sed "s/^/fxproof: /"
+exec "$@"' fxproof-service "$@"
 """
 
 
