@@ -30,6 +30,7 @@ mod binding;
 pub(crate) mod breach;
 #[cfg(test)]
 mod breach_tests;
+pub(crate) mod denials;
 pub mod listener;
 #[cfg(test)]
 pub(crate) mod testing;
@@ -56,6 +57,7 @@ use self::binding::{Arming, Binding, Outcome};
 use self::breach::PageBreach;
 use crate::engine::Engine;
 use crate::fx::WorkerFx;
+use crate::observer::events::CONFIGURATION_ON_UPDATED;
 use crate::protocol::{DEFAULT_NAMESPACE, ErrorBody};
 
 const ARM_DEADLINE: Duration = Duration::from_millis(SEAL_ARM_DEADLINE_MS);
@@ -77,10 +79,16 @@ pub(crate) fn sealed_may_register(function_id: &str) -> bool {
 }
 
 /// The functions in `default` that a sealed connection may call: what an SDK needs to
-/// register, stream, log and read the function list. Everything else in `default` and
-/// every other namespace stays closed; see [`Engine::sealed_allows`].
-pub(crate) const SEALED_ENGINE_FUNCTIONS: [&str; 13] = [
+/// register, stream, log, and read the function and worker lists. Everything else in
+/// `default` and every other namespace stays closed; see [`Engine::sealed_allows`].
+///
+/// `engine::workers::list` is a read: a sealed worker sees the connected workers, as any
+/// worker does. Its own configuration entry is opened apart, per call
+/// ([`SealBond::calls_own_configuration`]) and per observer
+/// ([`Engine::sealed_observes_own_configuration`]).
+pub(crate) const SEALED_ENGINE_FUNCTIONS: [&str; 14] = [
     "engine::workers::register",
+    "engine::workers::list",
     "engine::channels::create",
     "engine::functions::list",
     "engine::functions::info",
@@ -95,8 +103,10 @@ pub(crate) const SEALED_ENGINE_FUNCTIONS: [&str; 13] = [
     "engine::baggage::get_all",
 ];
 
-/// The one configuration read a bound connection may make, of its own entry only.
-pub(crate) const CONFIGURATION_GET: &str = "configuration::get";
+/// The configuration calls a bound connection may make, of its own entry only: read it,
+/// and seed its default.
+const OWN_CONFIGURATION_CALLS: [&str; 2] = ["configuration::get", CONFIGURATION_ENSURE];
+const CONFIGURATION_ENSURE: &str = "configuration::ensure";
 
 /// What a bound connection carries: the run it belongs to and the operator's fx.
 #[derive(Debug, PartialEq)]
@@ -106,26 +116,56 @@ pub struct SealBond {
     pub seal_id: SealId,
     /// The fx of `arm`. Its ceiling caps the connection; its tiers replace the guest's.
     pub fx: Option<WorkerFx>,
-    /// The one configuration entry the connection may read (`III_CONFIG_NAME`).
+    /// The one configuration entry the connection may reach (`III_CONFIG_NAME`).
     pub config_name: Option<String>,
 }
 
 impl SealBond {
-    /// Whether calling `function_id` with `data` reads the run's own configuration entry:
-    /// `configuration::get` in `default` with `id` = `III_CONFIG_NAME`. Only a call checks
-    /// this; a trigger or a listing never opens `configuration::get`.
-    pub(crate) fn reads_own_configuration(
+    /// Whether calling `function_id` with `data` reaches only the run's own configuration
+    /// entry: `configuration::get` or `configuration::ensure` in `default` with `id` =
+    /// `III_CONFIG_NAME`. Only a call checks this; a trigger or a listing never opens them.
+    pub(crate) fn calls_own_configuration(
         &self,
         namespace: Option<&str>,
         function_id: &str,
         data: &Value,
     ) -> bool {
-        function_id == CONFIGURATION_GET
+        OWN_CONFIGURATION_CALLS.contains(&function_id)
             && namespace.unwrap_or(DEFAULT_NAMESPACE) == DEFAULT_NAMESPACE
             && self
                 .config_name
                 .as_deref()
                 .is_some_and(|name| data.get("id").and_then(Value::as_str) == Some(name))
+    }
+
+    /// Whether `data` is a `configuration::ensure` whose `initial_value` holds a `${VAR}`
+    /// reference. A sealed guest never seeds one: a read of its entry would fill it from
+    /// the engine's environment.
+    pub(crate) fn seeds_placeholder(function_id: &str, data: &Value) -> bool {
+        function_id == CONFIGURATION_ENSURE
+            && data
+                .get("initial_value")
+                .is_some_and(crate::workers::configuration::store::holds_placeholder)
+    }
+
+    /// Whether `function_id` in `namespace` is `configuration::on-updated`, which an
+    /// observer of the connection may watch for its own entry: see
+    /// [`Self::own_configuration_filters`].
+    pub(crate) fn observes_own_configuration(&self, namespace: &str, function_id: &str) -> bool {
+        self.config_name.is_some()
+            && namespace == DEFAULT_NAMESPACE
+            && function_id == CONFIGURATION_ON_UPDATED
+    }
+
+    /// The `filters` of an observer of `configuration::on-updated`, narrowed to the events
+    /// of the own entry: the events of the other entries name them, and the workers whose
+    /// secrets they hold. `None` without an own entry.
+    pub(crate) fn own_configuration_filters(&self, filters: Option<Value>) -> Option<Value> {
+        let own = serde_json::json!({ "input.id": { "$eq": self.config_name.as_deref()? } });
+        Some(match filters {
+            None | Some(Value::Null) => own,
+            Some(asked) => serde_json::json!({ "$and": [asked, own] }),
+        })
     }
 
     /// The fx a bound connection keeps after the guest sends `fx`: the armed ceiling
@@ -208,6 +248,8 @@ pub struct SealRegistry {
     /// The breach table. Its lock is never taken under the bindings lock's caller chain
     /// in the other order: bindings, when held, come first.
     pub(crate) breaches: breach::BreachBook,
+    /// The refusals logged lately, to log each once per window.
+    denials: denials::Denials,
 }
 
 impl SealRegistry {
@@ -614,6 +656,97 @@ impl Engine {
             && !function_id.starts_with(COMPOSE_PREFIX)
             && regular
             && !adapter
+    }
+
+    /// Whether a connection bound to `bond` may call `function_id` with `data` as a call of
+    /// its own configuration entry ([`SealBond::calls_own_configuration`]), to the function
+    /// the engine hosts now (a worker cannot take an id the engine hosts), never a worker's
+    /// function of that name, and with no `${VAR}` seed ([`SealBond::seeds_placeholder`]).
+    pub(crate) fn sealed_calls_own_configuration(
+        &self,
+        bond: &SealBond,
+        namespace: Option<&str>,
+        function_id: &str,
+        data: &Value,
+    ) -> bool {
+        bond.calls_own_configuration(namespace, function_id, data)
+            && !SealBond::seeds_placeholder(function_id, data)
+            && !self
+                .function_owners
+                .contains_key(&(DEFAULT_NAMESPACE.to_owned(), function_id.to_owned()))
+            && self
+                .functions
+                .get_handler(DEFAULT_NAMESPACE, function_id)
+                .is_some()
+    }
+
+    /// Whether a connection bound to `bond` may observe `function_id` in `namespace` as
+    /// the one source opened for its own entry: `configuration::on-updated` as the engine
+    /// hosts it, never a worker's function of that name. The observer's filters are then
+    /// narrowed to the own entry ([`SealBond::own_configuration_filters`]).
+    pub(crate) fn sealed_observes_own_configuration(
+        &self,
+        bond: &SealBond,
+        namespace: &str,
+        function_id: &str,
+    ) -> bool {
+        bond.observes_own_configuration(namespace, function_id)
+            && !self
+                .function_owners
+                .contains_key(&(namespace.to_owned(), function_id.to_owned()))
+    }
+
+    /// Whether `session` may observe `function_id` in `namespace`: what it may call, and
+    /// for a sealed session also its own configuration events.
+    pub(crate) fn may_observe(
+        &self,
+        session: &crate::workers::worker::rbac_session::Session,
+        namespace: &str,
+        function_id: &str,
+    ) -> bool {
+        session.fx_seal.as_ref().is_some_and(|bond| {
+            self.sealed_observes_own_configuration(bond, namespace, function_id)
+        }) || self.is_function_allowed(session, Some(namespace), function_id)
+    }
+
+    /// Logs at warn that the seal of `bond` refused `function_id` to the connection
+    /// `connection` (`what`: a call, an observer): once per connection and namespaced function in
+    /// each [`denials::WINDOW`], for a few of them per run, so a refused sealed boot shows
+    /// and a guest cannot flood the log.
+    pub(crate) fn log_sealed_refusal(
+        &self,
+        bond: &SealBond,
+        connection: Uuid,
+        namespace: Option<&str>,
+        function_id: &str,
+        what: &'static str,
+    ) {
+        let function_namespace = namespace.unwrap_or(DEFAULT_NAMESPACE);
+        match self.fx_seal.denials.note(
+            bond.seal_id.as_str(),
+            connection,
+            function_namespace,
+            function_id,
+            Instant::now(),
+        ) {
+            denials::Refusal::Log => tracing::warn!(
+                worker = %bond.worker,
+                namespace = %bond.namespace,
+                %connection,
+                function_id = denials::shown(function_id),
+                function_namespace = denials::shown(function_namespace),
+                refused = what,
+                "the fx seal refused a function to a sealed worker"
+            ),
+            denials::Refusal::Suppress => tracing::warn!(
+                worker = %bond.worker,
+                namespace = %bond.namespace,
+                %connection,
+                "the fx seal refuses more functions to this sealed run; the rest are not \
+                 logged for a minute"
+            ),
+            denials::Refusal::Quiet => {}
+        }
     }
 
     /// The connection that registered `function_id` in `namespace`: the owner the fx

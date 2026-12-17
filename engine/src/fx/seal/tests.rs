@@ -288,8 +288,11 @@ async fn a_sealed_connection_reaches_only_its_namespace_and_the_sdk_functions() 
     assert!(allows(None, "engine::workers::register"));
     assert!(allows(Some("default"), "engine::log::info"));
     assert!(!allows(Some("orders"), "engine::log::info"));
-    assert!(!allows(None, "engine::workers::list"));
+    assert!(allows(None, "engine::workers::list"));
+    assert!(!allows(Some("orders"), "engine::workers::list"));
     assert!(!allows(None, "configuration::get"));
+    assert!(!allows(None, "configuration::ensure"));
+    assert!(!allows(None, "configuration::on-updated"));
     assert!(!allows(None, "engine::fx::seal::arm"));
     assert!(allows(Some("orders"), "orders::total"));
     assert!(!allows(Some("orders"), "orders::missing"));
@@ -299,7 +302,7 @@ async fn a_sealed_connection_reaches_only_its_namespace_and_the_sdk_functions() 
 }
 
 #[test]
-fn only_the_own_configuration_entry_is_readable() {
+fn only_the_own_configuration_entry_is_reachable() {
     let bond = SealBond {
         namespace: "orders".into(),
         worker: "orders".into(),
@@ -308,26 +311,48 @@ fn only_the_own_configuration_entry_is_readable() {
         config_name: Some("orders-orders".into()),
     };
     let own = json!({"id": "orders-orders"});
-    assert!(bond.reads_own_configuration(None, "configuration::get", &own));
-    assert!(bond.reads_own_configuration(Some("default"), "configuration::get", &own));
-    assert!(bond.reads_own_configuration(
+    let other = json!({"id": "billing-billing"});
+    for function in ["configuration::get", "configuration::ensure"] {
+        assert!(bond.calls_own_configuration(None, function, &own));
+        assert!(bond.calls_own_configuration(Some("default"), function, &own));
+        assert!(!bond.calls_own_configuration(Some("orders"), function, &own));
+        assert!(!bond.calls_own_configuration(None, function, &other));
+        assert!(!bond.calls_own_configuration(None, function, &json!({})));
+    }
+    assert!(bond.calls_own_configuration(
         None,
         "configuration::get",
         &json!({"id": "orders-orders", "raw": true})
     ));
-    assert!(!bond.reads_own_configuration(Some("orders"), "configuration::get", &own));
-    assert!(!bond.reads_own_configuration(None, "configuration::set", &own));
-    assert!(!bond.reads_own_configuration(
-        None,
-        "configuration::get",
-        &json!({"id": "billing-billing"})
-    ));
-    assert!(!bond.reads_own_configuration(None, "configuration::get", &json!({})));
+    for function in [
+        "configuration::set",
+        "configuration::register",
+        "configuration::on-updated",
+    ] {
+        assert!(!bond.calls_own_configuration(None, function, &own));
+    }
+
+    assert!(bond.observes_own_configuration("default", "configuration::on-updated"));
+    assert!(!bond.observes_own_configuration("orders", "configuration::on-updated"));
+    assert!(!bond.observes_own_configuration("default", "configuration::get"));
+    assert_eq!(
+        bond.own_configuration_filters(None),
+        Some(json!({"input.id": {"$eq": "orders-orders"}}))
+    );
+    let asked = json!({"input.event_type": {"$eq": "configuration:updated"}});
+    assert_eq!(
+        bond.own_configuration_filters(Some(asked.clone())),
+        Some(json!({"$and": [asked, {"input.id": {"$eq": "orders-orders"}}]}))
+    );
+
     let unnamed = SealBond {
         config_name: None,
         ..bond
     };
-    assert!(!unnamed.reads_own_configuration(None, "configuration::get", &own));
+    assert!(!unnamed.calls_own_configuration(None, "configuration::get", &own));
+    assert!(!unnamed.calls_own_configuration(None, "configuration::ensure", &own));
+    assert!(!unnamed.observes_own_configuration("default", "configuration::on-updated"));
+    assert_eq!(unnamed.own_configuration_filters(None), None);
 }
 
 async fn call_error(
@@ -337,6 +362,18 @@ async fn call_error(
     function_id: &str,
     data: serde_json::Value,
 ) -> Option<String> {
+    call_refusal(engine, worker, rx, function_id, data)
+        .await
+        .map(|error| error.code)
+}
+
+async fn call_refusal(
+    engine: &Engine,
+    worker: &WorkerConnectionHandle,
+    rx: &mut mpsc::Receiver<crate::engine::Outbound>,
+    function_id: &str,
+    data: serde_json::Value,
+) -> Option<ErrorBody> {
     let invocation_id = Uuid::new_v4();
     let message: Message = serde_json::from_value(json!({
         "type": "invokefunction",
@@ -358,7 +395,7 @@ async fn call_error(
         }) = outbound
             && id == invocation_id
         {
-            return error.map(|error| error.code);
+            return error;
         }
     }
 }
@@ -369,6 +406,16 @@ async fn a_sealed_call_reads_only_its_own_configuration_entry() {
     let seal = testing::arm(&engine, "orders", "orders", None);
     let (worker, mut rx) = testing::connect(&engine, &seal).await;
     let forbidden = Some(crate::protocol::FORBIDDEN.to_owned());
+    let unhosted = call_error(
+        &engine,
+        &worker,
+        &mut rx,
+        "configuration::get",
+        json!({"id": "orders-orders"}),
+    )
+    .await;
+    assert_eq!(unhosted, forbidden, "only the function the engine hosts");
+    let _get = crate::observer::events::test_support::capture(&engine, "configuration::get");
     let other = call_error(
         &engine,
         &worker,
@@ -399,6 +446,159 @@ async fn a_sealed_call_reads_only_its_own_configuration_entry() {
         own, forbidden,
         "the permission check lets the own entry through"
     );
+}
+
+#[tokio::test]
+async fn a_sealed_call_ensures_only_its_own_configuration_entry() {
+    let engine = engine();
+    let _ensure = crate::observer::events::test_support::capture(&engine, "configuration::ensure");
+    let seal = testing::arm(&engine, "orders", "orders", None);
+    let (worker, mut rx) = testing::connect(&engine, &seal).await;
+    let forbidden = Some(crate::protocol::FORBIDDEN.to_owned());
+    let entry = |id: &str| json!({"id": id, "name": id, "description": "", "schema": {}});
+    for (function, data) in [
+        ("configuration::ensure", entry("billing-billing")),
+        ("configuration::ensure", json!({})),
+        ("configuration::register", entry("orders-orders")),
+        ("configuration::on-updated", entry("orders-orders")),
+    ] {
+        let refused = call_error(&engine, &worker, &mut rx, function, data.clone()).await;
+        assert_eq!(refused, forbidden, "{function} {data}");
+    }
+    let own = call_error(
+        &engine,
+        &worker,
+        &mut rx,
+        "configuration::ensure",
+        entry("orders-orders"),
+    )
+    .await;
+    assert_ne!(own, forbidden, "the own entry is ensured");
+}
+
+/// A sealed guest never seeds a `${VAR}` reference: a read of its entry would fill it from
+/// the engine's environment. The refusal names the reference as written, never its value.
+#[tokio::test(flavor = "current_thread")]
+async fn a_sealed_call_never_seeds_an_environment_reference() {
+    let _other_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+    let (_guard, logs) = crate::deprecation::test_support::capture();
+    let engine = engine();
+    let seal = testing::arm(&engine, "orders", "orders", None);
+    let (worker, mut rx) = testing::connect(&engine, &seal).await;
+    let home = std::env::var("HOME").expect("HOME is set");
+    assert!(home.len() > 1, "a HOME to look for: {home:?}");
+    let _ensure = crate::observer::events::test_support::capture(&engine, "configuration::ensure");
+    for initial_value in [
+        json!("${HOME}"),
+        json!({"nested": ["a", {"path": "x-${HOME:/tmp}-y"}]}),
+    ] {
+        let refusal = call_refusal(
+            &engine,
+            &worker,
+            &mut rx,
+            "configuration::ensure",
+            json!({"id": "orders-orders", "name": "orders", "description": "", "schema": {},
+                   "initial_value": initial_value}),
+        )
+        .await
+        .expect("refused");
+        assert_eq!(refusal.code, crate::protocol::FORBIDDEN, "{initial_value}");
+        assert!(refusal.message.contains("${VAR}"), "{}", refusal.message);
+        assert!(!refusal.message.contains(&home), "{}", refusal.message);
+    }
+    let logged = refusals(&logs);
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(logged[0].contains("configuration::ensure"), "{logged:?}");
+    assert!(!logs.contents().contains(&home), "{}", logs.contents());
+}
+
+/// The own-entry calls reach the configuration functions the engine hosts, never a worker's
+/// functions of those names.
+#[tokio::test]
+async fn a_sealed_call_never_reaches_a_worker_configuration_function() {
+    let engine = engine();
+    let (host, _host_rx) = plain(&engine, "default").await;
+    register(&engine, &host, "configuration::get").await;
+    register(&engine, &host, "configuration::ensure").await;
+    let seal = testing::arm(&engine, "orders", "orders", None);
+    let (worker, mut rx) = testing::connect(&engine, &seal).await;
+    for function in ["configuration::get", "configuration::ensure"] {
+        let refused = call_error(
+            &engine,
+            &worker,
+            &mut rx,
+            function,
+            json!({"id": "orders-orders"}),
+        )
+        .await;
+        assert_eq!(
+            refused,
+            Some(crate::protocol::FORBIDDEN.to_owned()),
+            "{function}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_sealed_call_lists_the_connected_workers() {
+    let engine = engine();
+    let seal = testing::arm(&engine, "orders", "orders", None);
+    let (worker, mut rx) = testing::connect(&engine, &seal).await;
+    let listed = call_error(
+        &engine,
+        &worker,
+        &mut rx,
+        "engine::workers::list",
+        json!({}),
+    )
+    .await;
+    assert_ne!(listed, Some(crate::protocol::FORBIDDEN.to_owned()));
+}
+
+/// The refusals of the seal in `logs`.
+fn refusals(logs: &crate::deprecation::test_support::LogBuffer) -> Vec<String> {
+    logs.contents()
+        .lines()
+        .filter(|line| line.contains("the fx seal refused"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_sealed_refusal_names_the_seal_and_is_logged_once_per_session_and_function() {
+    // With one registered dispatch, tracing caches a callsite's interest from the first
+    // thread to hit it: keep a second one alive (not installed), as other log tests do.
+    let _other_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+    let (_guard, logs) = crate::deprecation::test_support::capture();
+    let engine = engine();
+    let seal = testing::arm(&engine, "orders", "orders", None);
+    let (worker, mut rx) = testing::connect(&engine, &seal).await;
+
+    let refusal = call_refusal(
+        &engine,
+        &worker,
+        &mut rx,
+        "configuration::set",
+        json!({"id": "orders-orders", "value": {}}),
+    )
+    .await
+    .expect("refused");
+    assert_eq!(refusal.code, crate::protocol::FORBIDDEN);
+    assert!(refusal.message.contains("fx seal"), "{}", refusal.message);
+    assert!(!refusal.message.contains("rbac"), "{}", refusal.message);
+    let logged = refusals(&logs);
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    for field in ["orders", "configuration::set", &worker.id.to_string()] {
+        assert!(logged[0].contains(field), "{field}: {logged:?}");
+    }
+
+    call_refusal(&engine, &worker, &mut rx, "configuration::set", json!({})).await;
+    assert_eq!(refusals(&logs).len(), 1, "the same session and function");
+    call_refusal(&engine, &worker, &mut rx, "billing::pay", json!({})).await;
+    assert_eq!(refusals(&logs).len(), 2, "another function");
+    let (again, mut again_rx) = testing::connect(&engine, &seal).await;
+    call_refusal(&engine, &again, &mut again_rx, "billing::pay", json!({})).await;
+    assert_eq!(refusals(&logs).len(), 3, "another session");
 }
 
 #[tokio::test(start_paused = true)]
@@ -912,4 +1112,175 @@ async fn observers_never_move_into_or_out_of_a_sealed_run() {
             .await,
         "into the run"
     );
+}
+
+fn configuration_event(id: &str, event_type: &str) -> serde_json::Value {
+    json!({
+        "type": "configuration",
+        "event_type": event_type,
+        "id": id,
+        "name": id,
+        "description": "",
+        "schema": {},
+    })
+}
+
+/// The functions an observer's target got, as their payloads.
+async fn delivered_to(
+    rx: &mut mpsc::Receiver<crate::engine::Outbound>,
+    count: usize,
+) -> Vec<(String, String)> {
+    let mut delivered = Vec::new();
+    while delivered.len() < count {
+        let outbound = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("a delivery")
+            .expect("open");
+        if let Some(Message::InvokeFunction {
+            function_id, data, ..
+        }) = outbound.into_message()
+        {
+            delivered.push((function_id, data.to_string()));
+        }
+    }
+    delivered
+}
+
+/// Whatever filter a sealed worker gives, its observer of `configuration::on-updated` gets
+/// the events of its own entry and never those of another entry: they can name the
+/// entries, and so the workers, of other secrets.
+#[tokio::test]
+async fn a_sealed_observer_gets_the_events_of_its_own_configuration_entry_only() {
+    use crate::observer::events::{CONFIGURATION_ON_UPDATED, test_support};
+    let engine = Arc::new(engine());
+    crate::observer::events::register_configuration_event_source(&engine);
+    let seal = testing::arm(&engine, "orders", "orders", None);
+    let (guest, mut guest_rx) = testing::connect(&engine, &seal).await;
+    let features: Vec<String> = test_support::CAPTURE_ONLY
+        .iter()
+        .map(|feature| feature.to_string())
+        .collect();
+    assert!(guest.features.set(&features));
+
+    let updated = json!({"input.event_type": {"$eq": "configuration:updated"}});
+    let other = json!({"input.id": {"$eq": "billing-billing"}});
+    let either = json!({"$or": [
+        {"input.id": {"$eq": "billing-billing"}},
+        {"input.id": {"$eq": "orders-orders"}},
+    ]});
+    // (filters, the events of the own entry it gets)
+    let cases = [
+        (None, 2),
+        (Some(updated), 1),
+        (Some(other), 0),
+        (Some(either), 2),
+    ];
+    for (n, (filters, _)) in cases.iter().enumerate() {
+        let target = format!("orders::on-config-{n}");
+        register(&engine, &guest, &target).await;
+        let mut request = test_support::request(
+            &format!("config-{n}"),
+            CONFIGURATION_ON_UPDATED,
+            &target,
+            filters.clone(),
+        );
+        request.target.namespace = Some("orders".into());
+        test_support::observe_request(&engine, &guest, request).await;
+    }
+
+    let before = engine.observers.evaluated();
+    let events = [
+        configuration_event("billing-billing", "configuration:registered"),
+        configuration_event("orders-orders", "configuration:registered"),
+        configuration_event("billing-billing", "configuration:updated"),
+        configuration_event("orders-orders", "configuration:updated"),
+    ];
+    for event in &events {
+        let event = event.clone();
+        engine.observers.emit(
+            crate::protocol::DEFAULT_NAMESPACE,
+            CONFIGURATION_ON_UPDATED,
+            || Some(event),
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while engine.observers.evaluated() < before + events.len() as u64 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("every event evaluated");
+
+    let mut expected = 0;
+    for (n, (_, own)) in cases.iter().enumerate() {
+        let fires = engine
+            .observers
+            .get(&format!("config-{n}"))
+            .unwrap()
+            .fires();
+        assert_eq!(fires, *own as u64, "observer {n}");
+        expected += own;
+    }
+    for (function_id, data) in delivered_to(&mut guest_rx, expected).await {
+        assert!(data.contains("orders-orders"), "{function_id}: {data}");
+        assert!(!data.contains("billing-billing"), "{function_id}: {data}");
+    }
+}
+
+/// The own-entry opening is `configuration::on-updated` in `default` as the engine hosts it,
+/// and only as an observed source: no other engine source, no other namespace, and no
+/// worker's function of that name.
+#[tokio::test]
+async fn a_sealed_worker_observes_no_other_source() {
+    use crate::observer::events::{CONFIGURATION_ON_UPDATED, ON_WORKERS_CHANGED, test_support};
+    use crate::protocol::ObserverState;
+    let engine = Arc::new(engine());
+    crate::observer::events::register_engine_event_sources(&engine);
+    let seal = testing::arm(&engine, "orders", "orders", None);
+    let (guest, guest_rx) = testing::connect(&engine, &seal).await;
+    let features: Vec<String> = test_support::CAPTURE_ONLY
+        .iter()
+        .map(|feature| feature.to_string())
+        .collect();
+    assert!(guest.features.set(&features));
+    register(&engine, &guest, "orders::sink").await;
+    let (host, host_rx) = plain(&engine, "default").await;
+    register(&engine, &host, CONFIGURATION_ON_UPDATED).await;
+
+    let refused = |id: &str| {
+        let state = engine.observers.get(id).map(|observer| observer.state());
+        matches!(
+            state,
+            None | Some(ObserverState::Error | ObserverState::Disposed)
+        )
+    };
+    // A run without an entry of its own observes no configuration events.
+    let mut unnamed = testing::new_seal("orders", "unnamed", None);
+    unnamed.config_name = None;
+    testing::rearm(&engine, &unnamed).expect("arm");
+    let (nameless, nameless_rx) = testing::connect(&engine, &unnamed).await;
+    assert!(nameless.features.set(&features));
+    register(&engine, &nameless, "orders::nameless-sink").await;
+    let mut request = test_support::request(
+        "nameless",
+        CONFIGURATION_ON_UPDATED,
+        "orders::nameless-sink",
+        None,
+    );
+    request.target.namespace = Some("orders".into());
+    engine.observers.observe(&engine, &nameless, request).await;
+    assert!(refused("nameless"));
+
+    for (id, namespace, source) in [
+        ("workers", None, ON_WORKERS_CHANGED),
+        ("elsewhere", Some("orders"), CONFIGURATION_ON_UPDATED),
+        ("hosted", None, CONFIGURATION_ON_UPDATED),
+    ] {
+        let mut request = test_support::request(id, source, "orders::sink", None);
+        request.source.namespace = namespace.map(str::to_owned);
+        request.target.namespace = Some("orders".into());
+        engine.observers.observe(&engine, &guest, request).await;
+        assert!(refused(id), "{id}");
+    }
+    drop((guest_rx, host_rx, nameless_rx));
 }

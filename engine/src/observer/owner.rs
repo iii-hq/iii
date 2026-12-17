@@ -2342,10 +2342,19 @@ impl ObserverRegistry {
             return Ok(());
         };
         // Before the registry lock: it reads `function_owners`.
-        let sealed = session
-            .fx_seal
-            .as_ref()
-            .is_none_or(|bond| session.engine.sealed_allows(bond, Some(&key.0), &key.1));
+        let sealed = match session.fx_seal.as_ref() {
+            None => true,
+            // Its filters hold it to the own entry (see `SealBond::own_configuration_filters`).
+            Some(bond)
+                if *key == *observer.function
+                    && session
+                        .engine
+                        .sealed_observes_own_configuration(bond, &key.0, &key.1) =>
+            {
+                return Ok(());
+            }
+            Some(bond) => session.engine.sealed_allows(bond, Some(&key.0), &key.1),
+        };
         let allowed = sealed
             && deps.functions.with_function(&key.0, &key.1, |function| {
                 crate::workers::worker::rbac_config::is_function_allowed_ref(

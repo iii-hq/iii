@@ -134,6 +134,17 @@ fn expand_value_inner(v: &Value, missing: &mut Vec<String>) -> Value {
     }
 }
 
+/// Whether a string leaf of `v` holds a `${VAR}` reference: what [`expand_value`] would
+/// fill from the engine's environment.
+pub(crate) fn holds_placeholder(v: &Value) -> bool {
+    match v {
+        Value::String(s) => ENV_VAR_RE.is_match(s),
+        Value::Array(items) => items.iter().any(holds_placeholder),
+        Value::Object(map) => map.values().any(holds_placeholder),
+        _ => false,
+    }
+}
+
 /// Validate `value` against `schema`. Returns a list of human-readable
 /// error strings; an empty list means the value is valid.
 pub fn validate_against_schema(value: &Value, schema: &Value) -> Result<(), Vec<String>> {

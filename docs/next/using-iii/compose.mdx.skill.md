@@ -1224,8 +1224,32 @@ path holds a path separator. Neither variable can be declared in the compose fil
 
 The worker gets its own variables (`environment` and `env_file`) without `III_*` names, and
 `III_COMPOSE_DIR`, `III_CONFIG_NAME`, `III_NAMESPACE`, and `III_TOKEN`. It connects to the engine
-only through the sealed listener, with `III_TOKEN`. It can read only its own configuration entry,
-with `configuration::get`. The build runs without a seal, as for every VM worker.
+only through the sealed listener, with `III_TOKEN`. The build runs without a seal, as for every VM
+worker.
+
+The seal opens only these functions to the worker:
+
+- The functions that workers registered in its namespace, except an HTTP function, a function of the
+  Compose daemon (`compose::*`), and a function of a sandbox adapter.
+- In `default`, what an SDK needs: `engine::workers::register`, `engine::channels::create`,
+  `engine::functions::list`, `engine::functions::info`, `engine::fx::check`, `engine::log::*`, and
+  `engine::baggage::*`.
+- `engine::workers::list`, in `default`. The worker sees every connected worker: its connection id,
+  name, description, version, namespace, runtime, OS, isolation, status, address, connect time,
+  function count, and the number of calls it runs now.
+- `configuration::get` and `configuration::ensure`, only with `id` equal to `III_CONFIG_NAME`: the
+  worker's own entry, through the configuration functions of the engine. A `configuration::ensure`
+  whose `initial_value` holds a `${VAR}` reference is refused: a read of the entry would fill it
+  from the engine's environment. A `configuration::ensure` of an entry that exists replaces its
+  name, description, schema, and metadata, and notifies consumers. So the worker sets the schema of
+  its own entry: a later `configuration::set` must match it.
+- `configuration::on-updated`, only as the source of an observer, never as a call. The engine
+  narrows the observer to the events of the `III_CONFIG_NAME` entry, whatever filters it gives.
+
+Every other function is refused with `FORBIDDEN`, and the refusal names the fx seal. The engine logs
+each refusal at warn with the worker, the function id, and its namespace, once per connection,
+namespace, and function each minute. A run logs at most 32 such lines in a minute, whatever its
+connections. Then one more line says that the rest are not logged for a minute.
 
 The sealed listener has its own loopback port. Compose selects a free port when it starts the
 engine. When another process takes that port before the engine binds it, the engine stops, and

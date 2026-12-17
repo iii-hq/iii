@@ -440,7 +440,7 @@ pub struct SealedStart {
     pub package: ContentDigest,
     /// The operator's fx, the value `III_FX` would hold.
     pub fx: Option<Value>,
-    /// The guest's `III_CONFIG_NAME`: the one entry it may read with `configuration::get`.
+    /// The guest's `III_CONFIG_NAME`: the one configuration entry the guest may reach.
     pub config_name: Option<String>,
 }
 
