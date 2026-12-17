@@ -120,7 +120,7 @@ pub struct SealBond {
     pub config_name: Option<String>,
     /// The references of the operator's `config_override`: the only ones a read of the entry
     /// by the connection expands. Empty: none expands.
-    pub config_references: Vec<iii_sandbox_contract::ConfigReference>,
+    pub config_references: std::collections::HashSet<iii_sandbox_contract::ConfigReference>,
 }
 
 impl SealBond {
@@ -763,7 +763,15 @@ impl Engine {
         value: &Value,
     ) -> Option<ErrorBody> {
         let caller = caller_worker_id.and_then(|id| Uuid::parse_str(id).ok())?;
-        let bond = self.worker_registry.get_worker(&caller)?.fx_seal?;
+        // A caller that is gone (its connection ended while the read waited) may have been
+        // sealed: its read expands nothing. The answer reaches no one anyway.
+        let Some(connection) = self.worker_registry.get_worker(&caller) else {
+            return Some(ErrorBody::new(
+                "FORBIDDEN",
+                "the calling connection is no longer connected",
+            ));
+        };
+        let bond = connection.fx_seal?;
         let unlisted =
             iii_sandbox_contract::first_unlisted_reference(value, &bond.config_references)?;
         self.log_sealed_refusal(
@@ -981,7 +989,7 @@ impl Engine {
                 seal_id: request.seal_id,
                 fx,
                 config_name: request.config_name,
-                config_references,
+                config_references: config_references.into_iter().collect(),
             }),
             token_hash: request.token_hash,
             generation: request.generation,

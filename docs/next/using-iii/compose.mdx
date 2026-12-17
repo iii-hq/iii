@@ -1267,14 +1267,17 @@ worker reads the value. In a sealed run, only the references that the operator w
 worker fills: `${NAME}` or `${NAME:default}`, also as a part of a string or in an array, and nothing
 escapes it.
 
-- At the start, Compose refuses a reference that the package ships as a default, or that the stored
-  entry holds (a seed of an earlier unsealed run, or a `configuration::set`), with
-  `FX_SEAL_CONFIG_REFERENCE`, before it delivers the value. The reason gives the path and the
-  variable names, never a value, and the remedy:
+- At the start, Compose refuses a reference that the package ships as a default, or that the active
+  value of the entry holds (a seed of an earlier unsealed run, an earlier start's injection, or a
+  `configuration::set`), with `FX_SEAL_CONFIG_REFERENCE`, before it delivers the value. The reason
+  gives the path and the variable names, never a value, and the remedy:
 
   ```text
   the package default token references ${GH_TOKEN}; to pass it, write token: ${GH_TOKEN} in config_override
   ```
+
+  For a stored reference, the reason also says how to drop it: set the entry without it, or restart
+  the engine.
 
 - During the run, the engine refuses the worker's `configuration::get` of the entry with `FORBIDDEN`
   when the value holds another reference, for example one that a `configuration::set` wrote after

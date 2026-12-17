@@ -89,7 +89,7 @@ pub(crate) fn arm_unwatched(engine: &Engine, namespace: &str, worker: &str) -> T
             seal_id: seal.seal_id.clone(),
             fx: None,
             config_name: seal.config_name.clone(),
-            config_references: seal.config_references.clone(),
+            config_references: seal.config_references.iter().cloned().collect(),
         }),
         token_hash: TokenHash::of(&seal.token),
         generation: ContentDigest::try_from(digest('3')).unwrap(),

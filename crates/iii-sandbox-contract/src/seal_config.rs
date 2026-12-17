@@ -7,6 +7,7 @@
 //! Compose lists them in [`SealArmRequest::config_references`](crate::SealArmRequest); Compose
 //! refuses a start, and the engine refuses a read, when the value holds any other.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
@@ -90,13 +91,14 @@ pub fn config_references(value: &Value) -> Vec<ConfigReference> {
 /// string at the same path.
 pub fn first_unlisted_reference(
     value: &Value,
-    listed: &[ConfigReference],
+    listed: &HashSet<ConfigReference>,
 ) -> Option<UnlistedReference> {
     walk(value, &mut Vec::new(), &mut |path, text| {
         if !REFERENCE.is_match(text)
-            || listed
-                .iter()
-                .any(|reference| reference.value == text && reference.path == path)
+            || listed.contains(&ConfigReference {
+                path: path.to_vec(),
+                value: text.to_owned(),
+            })
         {
             return None;
         }
@@ -195,9 +197,9 @@ mod tests {
     #[test]
     fn the_listed_string_at_its_path_passes_and_nothing_else() {
         let value = json!({"auth": {"key": "Bearer ${K}"}, "servers": [{"url": "x"}, {"url": "${U}"}], "port": 1});
-        let listed = config_references(&value);
+        let found = config_references(&value);
         assert_eq!(
-            listed,
+            found,
             [
                 ConfigReference {
                     path: vec![key("auth"), key("key")],
@@ -209,9 +211,11 @@ mod tests {
                 },
             ]
         );
+        let listed: HashSet<_> = found.iter().cloned().collect();
         assert_eq!(first_unlisted_reference(&value, &listed), None);
 
-        let unlisted = first_unlisted_reference(&value, &listed[1..]).unwrap();
+        let unlisted =
+            first_unlisted_reference(&value, &found[1..].iter().cloned().collect()).unwrap();
         assert_eq!(unlisted.path, [key("auth"), key("key")]);
         assert_eq!(unlisted.names, ["K"]);
         // The same string at another path, or another string at the path, is not listed.
@@ -219,7 +223,7 @@ mod tests {
         assert!(first_unlisted_reference(&moved, &listed).is_some());
         let changed = json!({"auth": {"key": "${K}"}});
         assert!(first_unlisted_reference(&changed, &listed).is_some());
-        assert!(first_unlisted_reference(&json!("${HOME}"), &[]).is_some());
+        assert!(first_unlisted_reference(&json!("${HOME}"), &HashSet::new()).is_some());
     }
 
     #[test]

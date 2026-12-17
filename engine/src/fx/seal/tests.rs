@@ -310,7 +310,7 @@ fn only_the_own_configuration_entry_is_reachable() {
         seal_id: SealId::try_from("0".repeat(32)).unwrap(),
         fx: None,
         config_name: Some("orders-orders".into()),
-        config_references: Vec::new(),
+        config_references: Default::default(),
     };
     let own = json!({"id": "orders-orders"});
     let other = json!({"id": "billing-billing"});
@@ -613,7 +613,7 @@ async fn a_read_after_the_lease_never_hides_the_transition_from_the_watcher() {
         seal_id: seal_id.clone(),
         fx: None,
         config_name: None,
-        config_references: Vec::new(),
+        config_references: Default::default(),
     });
     let digest = |byte: char| {
         ContentDigest::try_from(format!("sha256:{}", byte.to_string().repeat(64))).unwrap()
@@ -844,7 +844,7 @@ async fn the_watcher_keeps_watching_a_suspended_run() {
         seal_id: seal_id.clone(),
         fx: None,
         config_name: None,
-        config_references: Vec::new(),
+        config_references: Default::default(),
     });
     let digest = |byte: char| {
         ContentDigest::try_from(format!("sha256:{}", byte.to_string().repeat(64))).unwrap()
@@ -889,7 +889,7 @@ async fn a_control_call_after_the_armed_deadline_closes_the_bound_connections() 
         seal_id: seal_id.clone(),
         fx: None,
         config_name: None,
-        config_references: Vec::new(),
+        config_references: Default::default(),
     });
     let digest = |byte: char| {
         ContentDigest::try_from(format!("sha256:{}", byte.to_string().repeat(64))).unwrap()
@@ -1493,6 +1493,24 @@ async fn a_sealed_run_with_no_listed_references_expands_none() {
         read(&worker, "shop-api", Some(guest.id)).await.unwrap(),
         json!({"port": 1, "name": "$HOME"}),
         "no reference, nothing refused"
+    );
+}
+
+/// iii fx: a read whose stamped caller is no longer connected expands nothing: that caller
+/// may have been sealed, and the answer reaches no one.
+#[tokio::test]
+async fn a_read_by_a_gone_connection_expands_nothing() {
+    ensure_default_meter();
+    let engine = Engine::new();
+    let (worker, _dir) = configuration_worker(&engine).await;
+    write(&worker, "shop-api", json!({"port": 1}), false).await;
+    let gone = read(&worker, "shop-api", Some(Uuid::new_v4()))
+        .await
+        .expect_err("a gone caller");
+    assert_eq!(gone.code, "FORBIDDEN");
+    assert_eq!(
+        read(&worker, "shop-api", None).await.unwrap(),
+        json!({"port": 1})
     );
 }
 

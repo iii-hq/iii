@@ -54,6 +54,7 @@ impl Arming {
             && self.package == other.package_pre
             && self.bond.fx == other.bond.fx
             && self.bond.config_name == other.bond.config_name
+            && self.bond.config_references == other.bond.config_references
     }
 }
 

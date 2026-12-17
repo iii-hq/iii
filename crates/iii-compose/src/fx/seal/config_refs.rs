@@ -12,8 +12,8 @@
 //! the same list ([`operator_references`], sent in the seal's `arm`) on every read.
 
 use iii_sandbox_contract::{
-    ConfigPathStep, ConfigReference, UnlistedReference, config_references,
-    first_unlisted_reference, shown_config_names, shown_config_path,
+    ConfigPathStep, ConfigReference, MAX_CONFIG_PATH, MAX_CONFIG_REFERENCES, UnlistedReference,
+    config_references, first_unlisted_reference, shown_config_names, shown_config_path,
 };
 
 use super::checks::{CONFIG_REFERENCE, Refusal};
@@ -40,11 +40,26 @@ pub fn operator_only(
     shipped: Option<&serde_yaml::Value>,
     overrides: Option<&serde_yaml::Value>,
 ) -> Result<(), Refusal> {
+    let listed = operator_references(overrides);
+    // The engine's arm takes no more: refused here, for good, rather than at each arm.
+    if listed.len() > MAX_CONFIG_REFERENCES
+        || listed
+            .iter()
+            .any(|reference| reference.path.len() > MAX_CONFIG_PATH)
+    {
+        return Err(Refusal::new(
+            CONFIG_REFERENCE,
+            format!(
+                "config_override holds more than {MAX_CONFIG_REFERENCES} ${{VAR}} references, or one \
+                 nested deeper than {MAX_CONFIG_PATH} steps"
+            ),
+        ));
+    }
     // A value that does not convert is refused by the injection itself.
     let Some(merged) = stored(merged) else {
         return Ok(());
     };
-    let Some(unlisted) = first_unlisted_reference(&merged, &operator_references(overrides)) else {
+    let Some(unlisted) = first_unlisted_reference(&merged, &listed.into_iter().collect()) else {
         return Ok(());
     };
     let from_package = shipped
@@ -80,8 +95,11 @@ fn refusal(unlisted: &UnlistedReference, from_package: bool) -> Refusal {
     } else {
         format!(
             "the stored configuration {path} references {names}, and a sealed start expands only \
-             config_override; {}",
-            remedy(unlisted)
+             config_override; {}; to drop {}, set the entry without {} (configuration::set) or \
+             restart the engine",
+            remedy(unlisted),
+            it(unlisted),
+            it(unlisted)
         )
     };
     Refusal::new(CONFIG_REFERENCE, reason)
@@ -89,12 +107,16 @@ fn refusal(unlisted: &UnlistedReference, from_package: bool) -> Refusal {
 
 /// How the operator passes the reference. Only a lone reference at a top-level key is the
 /// short form; a nested path is a path, not a key with dots, and an array is replaced whole.
-fn remedy(unlisted: &UnlistedReference) -> String {
-    let it = if unlisted.names.len() == 1 {
+fn it(unlisted: &UnlistedReference) -> &'static str {
+    if unlisted.names.len() == 1 {
         "it"
     } else {
         "them"
-    };
+    }
+}
+
+fn remedy(unlisted: &UnlistedReference) -> String {
+    let it = it(unlisted);
     let lone = unlisted.names.len() == 1
         && unlisted.value.trim().starts_with("${")
         && unlisted.value.trim().ends_with('}')
@@ -117,10 +139,11 @@ fn remedy(unlisted: &UnlistedReference) -> String {
                      list {} (an array is replaced whole)",
                     shown_config_path(&path[..first])
                 ),
-                None => format!(
+                None if path.len() > 1 => format!(
                     "to pass {it}, write the same string at {at} in config_override (a nested \
                      mapping, not a key with dots)"
                 ),
+                None => format!("to pass {it}, write the same string at {at} in config_override"),
             }
         }
     }
@@ -179,7 +202,8 @@ mod tests {
             reason,
             "the stored configuration auth.key references ${API_KEY}, and a sealed start expands \
              only config_override; to pass it, write the same string at auth.key in \
-             config_override (a nested mapping, not a key with dots)"
+             config_override (a nested mapping, not a key with dots); to drop it, set the entry \
+             without it (configuration::set) or restart the engine"
         );
         // The operator's override of another path does not cover it.
         assert!(refused("a: ${X}\nb: ${Y}", None, Some("a: ${X}")).is_some());
@@ -202,7 +226,8 @@ mod tests {
         assert!(
             reason.ends_with(
                 "to pass them, write the same string at servers[1].url in config_override, in \
-                 the whole list servers (an array is replaced whole)"
+                 the whole list servers (an array is replaced whole); to drop them, set the \
+                 entry without them (configuration::set) or restart the engine"
             ),
             "{reason}"
         );
@@ -240,9 +265,38 @@ mod tests {
             Some(
                 "the stored configuration (the whole value) references ${HOME}, and a sealed \
                  start expands only config_override; to pass it, write the same value as \
-                 config_override"
+                 config_override; to drop it, set the entry without it (configuration::set) or \
+                 restart the engine"
             )
         );
+    }
+
+    #[test]
+    fn a_top_level_string_with_more_than_a_reference_names_the_key() {
+        let reason = refused("url: Bearer ${T}", Some("url: Bearer ${T}"), None).unwrap();
+        assert_eq!(
+            reason,
+            "the package default url references ${T}; to pass it, write the same string at url \
+             in config_override"
+        );
+    }
+
+    #[test]
+    fn more_references_than_the_engine_takes_are_refused_for_good() {
+        let many: String = (0..=MAX_CONFIG_REFERENCES)
+            .map(|n| format!("k{n}: ${{X}}\n"))
+            .collect();
+        let reason = refused(&many, None, Some(&many)).unwrap();
+        assert!(
+            reason.starts_with("config_override holds more than"),
+            "{reason}"
+        );
+        let deep = format!(
+            "{}'${{X}}'{}",
+            "{a: ".repeat(MAX_CONFIG_PATH + 1),
+            "}".repeat(MAX_CONFIG_PATH + 1)
+        );
+        assert!(refused(&deep, None, Some(&deep)).is_some());
     }
 
     #[test]

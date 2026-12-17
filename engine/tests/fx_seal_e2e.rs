@@ -353,6 +353,30 @@ async fn a_sealed_guest_expands_only_the_operators_references() {
         }
         other => panic!("expected FORBIDDEN, got {other:?}"),
     }
+    // The engine stamps the caller: a caller id that the guest sends changes nothing.
+    let forged = call(
+        &sdk,
+        "configuration::get",
+        json!({"id": "orders-orders", "_caller_worker_id": "00000000-0000-0000-0000-000000000001"}),
+    )
+    .await;
+    match &forged {
+        Err(iii_sdk::Error::Remote { code, message, .. }) => {
+            assert_eq!(code, "FORBIDDEN");
+            assert!(message.contains("extra references ${HOME}"), "{message}");
+        }
+        other => panic!("expected FORBIDDEN, got {other:?}"),
+    }
+    // A raw read fills nothing, and is not refused.
+    let raw = call(
+        &sdk,
+        "configuration::get",
+        json!({"id": "orders-orders", "raw": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(raw["value"]["extra"], json!("${HOME}"));
+    assert!(!raw.to_string().contains(&home), "{raw}");
     let unsealed = call(
         &control,
         "configuration::get",
