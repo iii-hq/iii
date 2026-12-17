@@ -193,6 +193,8 @@ impl BreachBook {
             return Ok(());
         };
         if self.held.load(std::sync::atomic::Ordering::SeqCst) {
+            // The table may be unreadable for a passing reason: the memory is ahead of it.
+            self.behind.store(true, std::sync::atomic::Ordering::SeqCst);
             return Err(
                 "the unreadable breach table could not be kept aside, so it is not written over"
                     .into(),

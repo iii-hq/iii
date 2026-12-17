@@ -727,6 +727,8 @@ async fn an_unreadable_table_that_cannot_be_kept_aside_is_never_written_over() {
     assert_eq!(error.code, FX_BREACH_NOT_PERSISTED);
     assert!(engine.fx_seal.is_breached("notes", "notes"), "fails closed");
     assert_eq!(std::fs::read(&table).unwrap(), b"{ not json");
+    // The table may have been unreadable for a passing reason: the breach is in memory only.
+    assert!(not_persisted_listed(&engine));
 }
 
 #[tokio::test]
