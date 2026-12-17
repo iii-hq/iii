@@ -350,7 +350,24 @@ impl StartupProgress {
         }
         // Keep the completed startup panel and worker lifecycle rows available
         // for subsequent updates and diagnostics.
+        if std::env::var_os(STATIC_AFTER_STARTUP_ENV).is_some() {
+            // Another process (the `--learn-iii` parent) writes to this
+            // terminal once startup is done, so the panel's cursor offset is
+            // no longer safe: keep it as history and print later changes as
+            // lines, as after a resize.
+            settle_static(&mut state);
+        }
     }
+}
+
+/// Set by a parent process that shares the terminal and writes to it once
+/// startup finishes (`iii project init --learn-iii`): from then on the panel
+/// is left on screen and later changes are printed as lines, never redrawn.
+pub const STATIC_AFTER_STARTUP_ENV: &str = "III_COMPOSE_STATIC_AFTER_STARTUP";
+
+fn settle_static(state: &mut Console) {
+    state.static_output = true;
+    state.drawn = 0;
 }
 
 /// The engine header once connected: the version Compose runs when it manages
@@ -1665,6 +1682,65 @@ pub fn line(text: &str) {
     let mut stderr = std::io::stderr().lock();
     let _ = write!(stderr, "{out}");
     let _ = stderr.flush();
+}
+
+/// One line on stdout. When stdout and stderr share the terminal, the line is
+/// written under the console lock: the live panel is cleared first and redrawn
+/// below the line, so its cursor bookkeeping stays right. Redirected stdout is
+/// written without the lock by [`stdout_writer`], so a stalled reader never
+/// holds up the panel or the worker's stdout pump.
+pub fn stdout_line(text: &str) {
+    let shares_terminal = std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
+    if !shares_terminal {
+        // Full: the reader is stalled. Drop the CLI copy rather than block
+        // the worker; the line is still in the worker's log.
+        let _ = stdout_writer().try_send(text.to_string());
+        return;
+    }
+    let console = console();
+    let mut state = console
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let size = terminal_size();
+    let redraw_panel = state.drawn > 0;
+    if redraw_panel {
+        state.observe_size(size);
+        let mut cleared = String::new();
+        state.clear_block(&mut cleared);
+        let mut stderr = std::io::stderr().lock();
+        let _ = write!(stderr, "{cleared}");
+        let _ = stderr.flush();
+    }
+    {
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "{text}");
+        let _ = stdout.flush();
+    }
+    if redraw_panel {
+        let out = state.render(size);
+        let mut stderr = std::io::stderr().lock();
+        let _ = write!(stderr, "{out}");
+        let _ = stderr.flush();
+    }
+}
+
+/// Lines for redirected stdout, written by one dedicated thread.
+fn stdout_writer() -> &'static std::sync::mpsc::SyncSender<String> {
+    static WRITER: OnceLock<std::sync::mpsc::SyncSender<String>> = OnceLock::new();
+    WRITER.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<String>(1024);
+        std::thread::Builder::new()
+            .name("iii-compose-stdout".to_string())
+            .spawn(move || {
+                for text in receiver {
+                    let mut stdout = std::io::stdout().lock();
+                    let _ = writeln!(stdout, "{text}");
+                    let _ = stdout.flush();
+                }
+            })
+            .expect("spawn the stdout writer thread");
+        sender
+    })
 }
 
 /// Turns the frame for the whole block. One task, not one per container: the

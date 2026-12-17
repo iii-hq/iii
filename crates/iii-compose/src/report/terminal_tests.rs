@@ -3331,3 +3331,41 @@ async fn a_staged_update_settles_every_row_it_opened_as_prepared() {
         );
     }
 }
+
+#[test]
+fn a_stdout_line_prints_above_the_live_panel() {
+    let size = Some((24, 100));
+    let mut state = progress(2);
+    let mut terminal = vt100::Parser::new(24, 100, 1000);
+    write_terminal(&mut terminal, &state.render(size));
+    // What `stdout_line` does on a shared terminal: clear, line, redraw.
+    let mut out = String::new();
+    state.clear_block(&mut out);
+    out.push_str("[ns/api] hello\n");
+    out.push_str(&state.render(size));
+    write_terminal(&mut terminal, &out);
+    let text = screen_and_history(&mut terminal);
+    assert_eq!(text.matches("worker-01").count(), 1, "{text}");
+    let line = text.find("[ns/api] hello").expect("line printed");
+    assert!(line < text.find("worker-00").unwrap(), "{text}");
+}
+
+#[test]
+fn a_static_panel_after_startup_never_erases_what_another_process_wrote() {
+    let size = Some((24, 100));
+    let mut state = progress(2);
+    let mut terminal = vt100::Parser::new(24, 100, 1000);
+    write_terminal(&mut terminal, &state.render(size));
+    settle_static(&mut state);
+    // The `--learn-iii` parent prints the console URL below the panel.
+    write_terminal(&mut terminal, "Console: http://localhost:3113\n");
+    state.rows[0].state = RowState::Failed;
+    let mut out = String::new();
+    state.clear_block(&mut out);
+    out.push_str("[ns/api] later\n");
+    out.push_str(&state.render(size));
+    write_terminal(&mut terminal, &out);
+    let text = screen_and_history(&mut terminal);
+    assert!(text.contains("Console: http://localhost:3113"), "{text}");
+    assert!(text.contains("[ns/api] later"), "{text}");
+}
