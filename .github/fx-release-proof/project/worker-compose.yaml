@@ -26,6 +26,9 @@ containers:
   # path:// adapter gets no package default configuration, so the image list is set here.
   sandbox-libkrun:
     worker: path://./adapter
+    # The adapter logs only warnings by default; its own log is evidence of a failed start.
+    environment:
+      RUST_LOG: "info"
     config_override:
       image_allowlist: [python, node]
   # <<< sandbox-libkrun
