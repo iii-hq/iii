@@ -475,8 +475,21 @@ async fn run_serve(
         builder = builder.with_fx_bootstrap(bootstrap);
     }
     let engine = builder.build().await?;
-    engine.serve().await?;
+    if let Err(err) = engine.serve().await {
+        if let Some(code) = serve_exit_code(&err) {
+            eprintln!("{err}");
+            iii_compose::ps::retract_process_markers();
+            std::process::exit(code);
+        }
+        return Err(err);
+    }
     Ok(())
+}
+
+/// The exit code Compose reads to start its managed engine again: `None` for any other error.
+fn serve_exit_code(err: &anyhow::Error) -> Option<i32> {
+    err.is::<iii::fx::seal::listener::SealedListenerInUse>()
+        .then_some(iii_compose::fx::seal::ENGINE_EXIT_SEALED_PORT_IN_USE)
 }
 
 /// Raises the soft open-file limit toward the hard one. The engine holds a
@@ -684,6 +697,17 @@ async fn run(
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn a_taken_sealed_port_exits_with_the_code_compose_retries() {
+        let address = "127.0.0.1:1".parse().unwrap();
+        let taken = anyhow::Error::from(iii::fx::seal::listener::SealedListenerInUse(address));
+        assert_eq!(
+            serve_exit_code(&taken),
+            Some(iii_compose::fx::seal::ENGINE_EXIT_SEALED_PORT_IN_USE)
+        );
+        assert_eq!(serve_exit_code(&anyhow::anyhow!("other")), None);
+    }
 
     #[cfg(unix)]
     #[test]

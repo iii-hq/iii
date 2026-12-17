@@ -1171,7 +1171,10 @@ The key is a worker's own; the file's `fx` group does not take it.
 engine:
   url: ws://127.0.0.1:49134
 containers:
-  # sandbox-libkrun: the project's sandbox adapter, as compose::add writes it.
+  # The project's sandbox adapter. It must offer worker.seal: see the table below.
+  sandbox-libkrun:
+    worker: package://api.workers.iii.dev/sandbox-libkrun
+    version: "^0.5"
   orders:
     worker: path://./orders
     start_after: [sandbox-libkrun]
@@ -1182,13 +1185,13 @@ containers:
       run: iii call sandbox::start worker=orders
 ```
 
-| Requirement                                                                                                        | Otherwise                      |
-| ------------------------------------------------------------------------------------------------------------------ | ------------------------------ |
-| The worker runs in a VM: `scripts.build` is `iii call sandbox::build`, `scripts.run` is `iii call sandbox::start`. | `FX_SEALED_NEEDS_VM`           |
-| The worker is not the sandbox adapter.                                                                             | `FX_SEALED_ADAPTER`            |
-| `environment` does not set `III_TOKEN`.                                                                            | `FX_SEALED_RESERVED_ENV`       |
-| The file has an `engine:` section, so Compose starts the engine.                                                   | `FX_SEAL_NEEDS_MANAGED_ENGINE` |
-| The adapter has contract 1.8 and the `worker.seal` feature.                                                        | `FX_SEAL_ADAPTER_UNSUPPORTED`  |
+| Requirement                                                                                                                                                                                                                                           | Otherwise                      |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| The worker runs in a VM: `scripts.build` is `iii call sandbox::build`. `scripts.run` is exactly `iii call sandbox::start`, or that command with `worker=<name>`, where `<name>` is the container's key. It has no other argument, such as `command=`. | `FX_SEALED_NEEDS_VM`           |
+| The worker is not the sandbox adapter.                                                                                                                                                                                                                | `FX_SEALED_ADAPTER`            |
+| `environment` does not set `III_TOKEN`.                                                                                                                                                                                                               | `FX_SEALED_RESERVED_ENV`       |
+| The file has an `engine:` section, so Compose starts the engine.                                                                                                                                                                                      | `FX_SEAL_NEEDS_MANAGED_ENGINE` |
+| The adapter has contract 1.8 and the `worker.seal` feature.                                                                                                                                                                                           | `FX_SEAL_ADAPTER_UNSUPPORTED`  |
 
 Both sealed boundaries, VM and jail, need a delegated cgroup v2 parent on the host, with the `cpu`,
 `memory`, and `pids` controllers. Without it, the adapter does not offer `worker.seal`. The adapter
@@ -1202,7 +1205,8 @@ At each start, after the build, `pre_run`, and the compare, Compose makes the se
 
 - **Network.** The addresses of the effects, IPv4 only, at most 4096, and the engine's sealed
   listener. No other address of the engine or of the host's loopback: no port of an
-  `iii-worker-manager` listener of the engine, on any host.
+  `iii-worker-manager` listener of the engine, on any host. A listener with `port: 0` binds a port
+  Compose cannot know, so a sealed start fails with `FX_SEAL_OPERATOR_PLANE`.
 - **Files and folders.** The paths of the effects. A file or a folder is read-only, or writable when
   an effect writes or deletes in it. The adapter's `adapter::info` gives its limits in
   `seal_limits`: a writable folder needs `writable_folders`, and a cap on files or folders applies
@@ -1219,6 +1223,11 @@ The worker gets its own variables (`environment` and `env_file`) without `III_*`
 `III_COMPOSE_DIR`, `III_CONFIG_NAME`, `III_NAMESPACE`, and `III_TOKEN`. It connects to the engine
 only through the sealed listener, with `III_TOKEN`. It can read only its own configuration entry,
 with `configuration::get`. The build runs without a seal, as for every VM worker.
+
+The sealed listener has its own loopback port. Compose selects a free port when it starts the
+engine. When another process takes that port before the engine binds it, the engine stops, and
+Compose starts it again on a different port, at most two more times. Then the start fails with
+`ENGINE_SPAWN_FAILED`.
 
 | Start refused before the worker runs                                    | Code                                               |
 | ----------------------------------------------------------------------- | -------------------------------------------------- |
@@ -1243,7 +1252,9 @@ These refusals, and the requirements above, are not retried: `restart` does not 
   lease stops a boot that started.
 - A failure after the start: `FX_SEAL_RECEIPT`, `FX_SEAL_PACKAGE_CHANGED`, an engine code such as
   `FX_SEAL_BUSY`, or no registration before `startup_timeout`. Compose takes the worker's access
-  away, then stops the run.
+  away, then stops the run. An answer to the sealed start that does not read is `FX_SEAL_RECEIPT`
+  too: Compose stops the run it names, or the adapter's lease stops the boot when it names no run
+  of this seal.
 
 A diagnostic never shows a value of a variable or of the configuration.
 
@@ -1257,18 +1268,34 @@ While the worker runs, Compose sends the seal's evidence to the engine every 2 s
 does not answer in time is sent again at the next poll. The run ends, and `restart` applies, when:
 
 - The adapter loses the evidence, or a page of it is not correct: `FX_SEAL_LOST`.
-- The engine refuses a page: its code, unchanged, such as `FX_SEAL_GAP`, `FX_SEAL_INVALID`, or
-  `FX_BREACH_NOT_PERSISTED`. A code that Compose does not know is `FX_SEAL_CONTROL`.
+- The engine refuses a page: its code, unchanged, such as `FX_SEAL_GAP` or `FX_SEAL_INVALID`. A code
+  that Compose does not know is `FX_SEAL_CONTROL`.
+- The engine takes a page with lost events, which makes the run invalid: `FX_SEAL_INVALID`.
 
-A stop first takes the worker's access away, then stops it, then sends the last evidence. A stop
-that the adapter does not confirm leaves the worker `failed` with `FX_SEAL_STOP_UNCONFIRMED`, and
-`restart` does not apply. This is true for the stop of a run and for the stop of a start that fails
-or is interrupted. `compose::down` and `compose::remove` then fail with this code, and the rollback
-of a failed `up` reports the worker `failed` with it. A `compose::restart` of the project, and a
-restart or a remove of the sandbox adapter, do not start the worker again, nor the workers that
-start after it. A change to the worker (its entry, a variable, `config_override`, the package, or
+The run also ends when the engine cannot write a breach to disk, for a page that it takes or
+refuses: `FX_BREACH_NOT_PERSISTED`. The engine keeps that breach in memory only, so `restart` does
+not apply: look at the run's log, then start the worker with `compose::restart` or `compose::up`.
+
+A stop first takes the worker's access away, then stops it, then sends the last evidence. When the
+last evidence does not reach the engine (no answer in time, or a refusal), the worker is `failed`
+with `FX_SEAL_EVIDENCE_UNDELIVERED` and the cause. This is also true for a worker that exits on its
+own. That evidence can hold a breach, so `restart` does not apply: look at the run's log, then start
+the worker with `compose::restart` or `compose::up`. When the engine takes the last evidence but
+cannot write its breach to disk, the code is `FX_BREACH_NOT_PERSISTED`, as above. A stop that the
+adapter does not confirm leaves the worker `failed` with `FX_SEAL_STOP_UNCONFIRMED`, and `restart`
+does not apply. This is true for the stop of a run and for the stop of a start that fails or is
+interrupted. `compose::down` and `compose::remove` then fail with this code, and the rollback of a
+failed `up` reports the worker `failed` with it. A `compose::restart` of the project, and a restart
+or a remove of the sandbox adapter, do not start the worker again, nor the workers that start after
+it. A change to the worker (its entry, a variable, `config_override`, the package, or
 `interface.json`) restarts it with a new seal. When the stop before that restart is not confirmed,
 the new run does not start.
+
+An unconfirmed stop fails the operation, whatever `required` says. The stop stays unconfirmed until
+the adapter says that the run ended: a later `compose::down`, restart, or `up` asks the adapter
+first, and fails with `FX_SEAL_STOP_UNCONFIRMED` until then. A sealed start first stops a run that
+is left from before, and goes on only when the adapter confirms that stop. A restart of the adapter,
+or an edit, stops a worker that starts after such a worker, and does not start it again.
 
 ### Worker fields
 
@@ -1355,14 +1382,14 @@ honours.
 
 ### Scripts
 
-| Field             | Type   | Default | Description                                                          |
-| ----------------- | ------ | ------- | -------------------------------------------------------------------- |
-| `pre_run`         | string | absent  | Runs to completion before the worker is spawned, after any build.    |
-| `pre_run_timeout` | string | `60s`   | Budget for `pre_run`. Rejected without a `pre_run`.                  |
-| `build`           | string | absent  | Build command. `""` declares that there is no build step. See below. |
-| `build_timeout`   | string | `20m`   | Budget for `build`, outside `startup_timeout`.                       |
-| `run`             | string | absent  | Start command. For a `binary` package, replaces its executable.      |
-| `post_run`        | string | absent  | Runs after the worker's exit is confirmed.                           |
+| Field             | Type   | Default | Description                                                                                           |
+| ----------------- | ------ | ------- | ----------------------------------------------------------------------------------------------------- |
+| `pre_run`         | string | absent  | Runs to completion before the worker is spawned, after any build.                                     |
+| `pre_run_timeout` | string | `60s`   | Budget for `pre_run`. Rejected without a `pre_run`.                                                   |
+| `build`           | string | absent  | Build command. `""` declares that there is no build step. See below.                                  |
+| `build_timeout`   | string | `20m`   | Budget for `build`, outside `startup_timeout`.                                                        |
+| `run`             | string | absent  | Start command. For a `binary` package, replaces its executable.                                       |
+| `post_run`        | string | absent  | Runs after the worker's exit is confirmed. A sealed stop that the adapter does not confirm runs none. |
 
 Both hooks run with the worker's environment, working directory, and their own process group. A
 `post_run` runs after the worker stops but before the compose daemon exits. The top-level
@@ -1787,17 +1814,17 @@ over with its code (`Error::Remote { code, message }` in Rust, an `InvocationErr
 Node, Python, and Go). A request the handler cannot read at all, such as a call without a required
 argument, answers `invocation_failed` with a message that starts `handler error:` instead.
 
-| Area                | Codes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Compose file        | `COMPOSE_FILE_UNREADABLE`, `INVALID_COMPOSE_FILE`, `EMPTY_CONTAINERS`, `INVALID_DURATION`, `UNKNOWN_DEPENDENCY`, `SELF_DEPENDENCY`, `DEPENDENCY_CYCLE`, `UNSUPPORTED_WORKER_SOURCE`, `UNDEFINED_VARIABLE`, `INVALID_REFERENCE`, `UNTERMINATED_REFERENCE`, `INVALID_CONTAINER_KEY`                                                                                                                                                                                                                                          |
-| Worker declaration  | `MISSING_VERSION_FOR_PACKAGE`, `INVALID_BASE_IMAGE`, `BASE_IMAGE_WITHOUT_VM`, `NOT_A_PACKAGE_CONTAINER`, `PRE_RUN_TIMEOUT_WITHOUT_PRE_RUN`, `RESERVED_ENV_OVERRIDE`, `MISSING_ENV_FILE`                                                                                                                                                                                                                                                                                                                                    |
-| Worker resolution   | `MISSING_WORKER_DIRECTORY`, `MISSING_START_COMMAND`, `INVALID_MANIFEST`, `INVALID_WORKER_SPEC`, `WORKER_SOURCE_CHANGED`, `ENGINE_WORKER_IS_BUILTIN`, `INCOMPATIBLE_ENGINE`                                                                                                                                                                                                                                                                                                                                                 |
-| Packages            | `REGISTRY_UNREACHABLE`, `PACKAGE_NOT_RESOLVED`, `PACKAGE_NOT_INSTALLED`, `PACKAGE_DOWNLOAD_FAILED`, `PACKAGE_DIGEST_MISMATCH`, `PACKAGE_ARTIFACT_EMPTY`, `REGISTRY_NAME_REFUSED`, `REGISTRY_AUTH_FAILED`, `REGISTRY_CREDENTIALS_INVALID`, `UNSUPPORTED_PACKAGE_KIND`, `UNSUPPORTED_PLATFORM`, `BUNDLE_NEEDS_A_VM`                                                                                                                                                                                                          |
-| Start and readiness | `SPAWN_FAILED`, `HOOK_SPAWN_FAILED`, `HOOK_FAILED`, `HOOK_TIMEOUT`, `STARTUP_TIMEOUT`, `CHILD_EXITED_BEFORE_REGISTRATION`, `WORKER_IGNORED_NAMESPACE`, `WORKER_NAME_MISMATCH`, `FUNCTIONS_IN_WRONG_NAMESPACE`, `CONTAINER_NAME_TAKEN`, `CONFIG_FETCH_FAILED`, `CONFIG_PUBLISH_FAILED`, `ENGINE_CALL_FAILED`, `PROJECT_DID_NOT_START`, `INTERFACE_STALE`                                                                                                                                                                    |
-| Managed engine      | `ENGINE_SECTION_REQUIRES_MANAGED_START`, `ENGINE_ALREADY_OWNED`, `ENGINE_RESTART_REQUIRED`, `ENGINE_WORKER_IS_INJECTED`, `UNSUPPORTED_ENGINE_WORKER`, `INVALID_ENGINE_WORKER_CONFIG`, `INVALID_MANAGED_ENGINE_URL`, `MANAGED_ENGINE_ENDPOINT_MISMATCH`, `MANAGED_ENGINE_LISTENER_UNAVAILABLE`, `ENGINE_SPAWN_FAILED`, `ENGINE_STARTUP_TIMEOUT`, `ENGINE_EXITED`                                                                                                                                                            |
-| Daemon and project  | `NO_COMPOSE_FILE`, `COMPOSE_FILE_AMBIGUOUS`, `WRONG_DAEMON`, `INVALID_NAMESPACE`, `UNKNOWN_CONTAINER`, `UNKNOWN_PROJECT`, `INVALID_STATE_FILE`, `STATE_DIR_UNAVAILABLE`, `DAEMON_ALREADY_SERVING`, `DAEMON_NAMESPACE_TAKEN`, `IO_ERROR`                                                                                                                                                                                                                                                                                    |
-| VM workers          | `VM_SCRIPTS_MISSING`, `SANDBOX_ADAPTER_NOT_DECLARED`, `SANDBOX_ADAPTER_TOO_OLD`, `SANDBOX_BUILD_UNSUPPORTED`, `SANDBOX_BINARY_UNSUPPORTED`, `SANDBOX_RUN_NOT_A_VM_WORKER`, `SANDBOX_BINARY_WITHOUT_BASE_IMAGE`, `SANDBOX_BUILD_WITHOUT_RUN`, `SANDBOX_RUN_WITHOUT_BUILD`, `SANDBOX_WORKER_MISMATCH`, `SANDBOX_UNSUPPORTED_PLATFORM`, `SANDBOX_CONTRACT_UNSUPPORTED`, `BUILD_INPUT_CHANGED`, `BUILD_FAILED`, `OPERATION_CANCELLED` |
-| Sealed workers      | `FX_SEALED_NEEDS_VM`, `FX_SEALED_ADAPTER`, `FX_SEALED_RESERVED_ENV`, `FX_SEAL_NEEDS_MANAGED_ENGINE`, `FX_SEAL_ADAPTER_UNSUPPORTED`, `FX_SEAL_ADAPTER_UNAVAILABLE`, `FX_SEAL_NOT_COMPILED`, `FX_SEAL_WRITABLE_FOLDER`, `FX_SEAL_MOUNT_SET`, `FX_SEAL_LIBRARY`, `FX_SEAL_NETWORK_LIMIT`, `FX_SEAL_OPERATOR_PLANE`, `FX_SEAL_PROTECTED`, `FX_SEAL_NO_PACKAGE`, `FX_SEAL_START_REFUSED`, `FX_SEAL_RECEIPT`, `FX_SEAL_PACKAGE_CHANGED`, `FX_SEAL_LOST`, `FX_SEAL_STOP_UNCONFIRMED`, `FX_SEAL_CONTROL`; from the engine, unchanged: `FX_SEAL_UNAVAILABLE`, `FX_SEAL_FORBIDDEN`, `FX_SEAL_UNBOUND`, `FX_SEAL_BUSY`, `FX_SEAL_GAP`, `FX_SEAL_INVALID`, `FX_BREACH_NOT_PERSISTED` |
+| Area                | Codes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Compose file        | `COMPOSE_FILE_UNREADABLE`, `INVALID_COMPOSE_FILE`, `EMPTY_CONTAINERS`, `INVALID_DURATION`, `UNKNOWN_DEPENDENCY`, `SELF_DEPENDENCY`, `DEPENDENCY_CYCLE`, `UNSUPPORTED_WORKER_SOURCE`, `UNDEFINED_VARIABLE`, `INVALID_REFERENCE`, `UNTERMINATED_REFERENCE`, `INVALID_CONTAINER_KEY`                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Worker declaration  | `MISSING_VERSION_FOR_PACKAGE`, `INVALID_BASE_IMAGE`, `BASE_IMAGE_WITHOUT_VM`, `NOT_A_PACKAGE_CONTAINER`, `PRE_RUN_TIMEOUT_WITHOUT_PRE_RUN`, `RESERVED_ENV_OVERRIDE`, `MISSING_ENV_FILE`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Worker resolution   | `MISSING_WORKER_DIRECTORY`, `MISSING_START_COMMAND`, `INVALID_MANIFEST`, `INVALID_WORKER_SPEC`, `WORKER_SOURCE_CHANGED`, `ENGINE_WORKER_IS_BUILTIN`, `INCOMPATIBLE_ENGINE`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Packages            | `REGISTRY_UNREACHABLE`, `PACKAGE_NOT_RESOLVED`, `PACKAGE_NOT_INSTALLED`, `PACKAGE_DOWNLOAD_FAILED`, `PACKAGE_DIGEST_MISMATCH`, `PACKAGE_ARTIFACT_EMPTY`, `REGISTRY_NAME_REFUSED`, `REGISTRY_AUTH_FAILED`, `REGISTRY_CREDENTIALS_INVALID`, `UNSUPPORTED_PACKAGE_KIND`, `UNSUPPORTED_PLATFORM`, `BUNDLE_NEEDS_A_VM`                                                                                                                                                                                                                                                                                                                                                                                        |
+| Start and readiness | `SPAWN_FAILED`, `HOOK_SPAWN_FAILED`, `HOOK_FAILED`, `HOOK_TIMEOUT`, `STARTUP_TIMEOUT`, `CHILD_EXITED_BEFORE_REGISTRATION`, `WORKER_IGNORED_NAMESPACE`, `WORKER_NAME_MISMATCH`, `FUNCTIONS_IN_WRONG_NAMESPACE`, `CONTAINER_NAME_TAKEN`, `CONFIG_FETCH_FAILED`, `CONFIG_PUBLISH_FAILED`, `ENGINE_CALL_FAILED`, `PROJECT_DID_NOT_START`, `INTERFACE_STALE`                                                                                                                                                                                                                                                                                                                                                  |
+| Managed engine      | `ENGINE_SECTION_REQUIRES_MANAGED_START`, `ENGINE_ALREADY_OWNED`, `ENGINE_RESTART_REQUIRED`, `ENGINE_WORKER_IS_INJECTED`, `UNSUPPORTED_ENGINE_WORKER`, `INVALID_ENGINE_WORKER_CONFIG`, `INVALID_MANAGED_ENGINE_URL`, `MANAGED_ENGINE_ENDPOINT_MISMATCH`, `MANAGED_ENGINE_LISTENER_UNAVAILABLE`, `ENGINE_SPAWN_FAILED`, `ENGINE_STARTUP_TIMEOUT`, `ENGINE_EXITED`                                                                                                                                                                                                                                                                                                                                          |
+| Daemon and project  | `NO_COMPOSE_FILE`, `COMPOSE_FILE_AMBIGUOUS`, `WRONG_DAEMON`, `INVALID_NAMESPACE`, `UNKNOWN_CONTAINER`, `UNKNOWN_PROJECT`, `INVALID_STATE_FILE`, `STATE_DIR_UNAVAILABLE`, `DAEMON_ALREADY_SERVING`, `DAEMON_NAMESPACE_TAKEN`, `IO_ERROR`                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| VM workers          | `VM_SCRIPTS_MISSING`, `SANDBOX_ADAPTER_NOT_DECLARED`, `SANDBOX_ADAPTER_TOO_OLD`, `SANDBOX_BUILD_UNSUPPORTED`, `SANDBOX_BINARY_UNSUPPORTED`, `SANDBOX_RUN_NOT_A_VM_WORKER`, `SANDBOX_BINARY_WITHOUT_BASE_IMAGE`, `SANDBOX_BUILD_WITHOUT_RUN`, `SANDBOX_RUN_WITHOUT_BUILD`, `SANDBOX_WORKER_MISMATCH`, `SANDBOX_UNSUPPORTED_PLATFORM`, `SANDBOX_CONTRACT_UNSUPPORTED`, `BUILD_INPUT_CHANGED`, `BUILD_FAILED`, `OPERATION_CANCELLED`                                                                                                                                                                                                                                                                        |
+| Sealed workers      | `FX_SEALED_NEEDS_VM`, `FX_SEALED_ADAPTER`, `FX_SEALED_RESERVED_ENV`, `FX_SEAL_NEEDS_MANAGED_ENGINE`, `FX_SEAL_ADAPTER_UNSUPPORTED`, `FX_SEAL_ADAPTER_UNAVAILABLE`, `FX_SEAL_NOT_COMPILED`, `FX_SEAL_WRITABLE_FOLDER`, `FX_SEAL_MOUNT_SET`, `FX_SEAL_LIBRARY`, `FX_SEAL_NETWORK_LIMIT`, `FX_SEAL_OPERATOR_PLANE`, `FX_SEAL_PROTECTED`, `FX_SEAL_NO_PACKAGE`, `FX_SEAL_START_REFUSED`, `FX_SEAL_RECEIPT`, `FX_SEAL_PACKAGE_CHANGED`, `FX_SEAL_LOST`, `FX_SEAL_STOP_UNCONFIRMED`, `FX_SEAL_EVIDENCE_UNDELIVERED`, `FX_SEAL_CONTROL`; from the engine, unchanged: `FX_SEAL_UNAVAILABLE`, `FX_SEAL_FORBIDDEN`, `FX_SEAL_UNBOUND`, `FX_SEAL_BUSY`, `FX_SEAL_GAP`, `FX_SEAL_INVALID`, `FX_BREACH_NOT_PERSISTED` |
 | Command line        | `FILE_REQUIRES_UP`, `BUILD_CONFLICTS_WITH_SERVE_OPTIONS`, `BUILD_PLAN_STALE`                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 
 These are literal diagnostic identifiers emitted by Compose, not worker categories.

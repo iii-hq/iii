@@ -15,10 +15,10 @@ use std::path::Path;
 
 use iii_sandbox_contract::{ContentDigest, SealLimits, WorkerMount, sealed_engine_destination};
 
-use super::checks::{self, LIBRARY, NOT_COMPILED, Refusal};
+use super::checks::{self, LIBRARY, NEEDS_VM, NOT_COMPILED, Refusal};
 use super::{CompiledSeal, InterfaceSource, PathBase, Provenance, SealInput, compile, protect};
 use crate::config::{ComposeFile, Container, FxStale, WorkerSource};
-use crate::fx::start::{Compared, compare};
+use crate::fx::start::{Compared, compare_bytes};
 use crate::fx::target::INTERFACE_FILE;
 
 /// What a sealed start of container `key` is compiled from, beside the file itself.
@@ -54,6 +54,16 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
         container,
         ..
     } = *input;
+    if let Some(run) = container.scripts.run.as_deref()
+        && !bare_sandbox_start(key, run)
+    {
+        return Err(Refusal::new(
+            NEEDS_VM,
+            "a sealed worker boots from its VM context alone: its scripts.run must be \
+             `iii call sandbox::start worker=<name>`, with no other argument such as command=, \
+             and no other command",
+        ));
+    }
     // A binary runs no code of the library; a bundle or a path worker that needs the mount
     // cannot have it: the adapter takes one provisioned folder alone (owner decision G3).
     let binary = crate::vm_binary::is_binary(container);
@@ -72,7 +82,7 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => InterfaceSource::Absent,
         Err(_) => InterfaceSource::Unreadable,
     };
-    let provenance = provenance(container, &folder, input.package);
+    let provenance = provenance(container, &folder, input.package, &interface);
     let compose_file = crate::spawn::canonical_compose_file(&file.path);
     let compose_dir = compose_file
         .parent()
@@ -115,12 +125,26 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
     Ok(seal)
 }
 
+/// Whether `run` is the bare `sandbox::start` of container `key`: the one form a sealed start
+/// boots as written, with no guest command, no other argument and no other command.
+fn bare_sandbox_start(key: &str, run: &str) -> bool {
+    let words = |line: &str| {
+        line.split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let run = words(run);
+    run == words(crate::sandbox::SANDBOX_RUN)
+        || run == words(&crate::sandbox::start_line(key, None))
+}
+
 /// How the interface relates to what the worker runs: a package by its identity, a path
-/// worker by its `fx.stale` rule and the compare.
+/// worker by its `fx.stale` rule and the compare of `interface`, the bytes the seal compiles.
 fn provenance(
     container: &Container,
     folder: &Path,
     package: &Result<ContentDigest, String>,
+    interface: &InterfaceSource<'_>,
 ) -> Provenance {
     match &container.worker {
         WorkerSource::Package { .. } => match package {
@@ -132,7 +156,14 @@ fn provenance(
                 return Provenance::PathNotCompared;
             }
             let folder = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
-            match compare(&folder, INTERFACE_FILE) {
+            let compared = match interface {
+                InterfaceSource::Absent => Compared::NotRecorded,
+                InterfaceSource::Unreadable => {
+                    Compared::Stale(format!("cannot read {INTERFACE_FILE}"))
+                }
+                InterfaceSource::Bytes(bytes) => compare_bytes(&folder, INTERFACE_FILE, bytes),
+            };
+            match compared {
                 Compared::Current | Compared::NotRecorded => Provenance::PathCurrent,
                 Compared::Stale(_) => Provenance::PathStale {
                     refuse: container.fx.stale == FxStale::Refuse,
@@ -484,5 +515,85 @@ mod tests {
                 NOT_COMPILED,
             ]
         );
+    }
+
+    /// The freshness check reads the same bytes the seal compiles: a current file put there
+    /// after the read does not stand for the stale bytes.
+    #[test]
+    fn freshness_is_checked_on_the_compiled_bytes() {
+        let project = setup(
+            None,
+            "{worker: path://./api, fx: {sealed: true, stale: refuse}}",
+        );
+        let folder = project.file.path.parent().unwrap().join("api");
+        let container = &project.file.containers["api"];
+        let stale =
+            serde_json::to_vec(&json!({"worker": "api", "source": {"gone.py": "sha256:0"}}))
+                .unwrap();
+        // On disk: a file with no `source`, which is not compared.
+        std::fs::write(folder.join(INTERFACE_FILE), br#"{"worker": "api"}"#).unwrap();
+        let package = Err("no package".to_string());
+        assert_eq!(
+            provenance(
+                container,
+                &folder,
+                &package,
+                &InterfaceSource::Bytes(&stale)
+            ),
+            Provenance::PathStale { refuse: true }
+        );
+        assert_eq!(
+            provenance(container, &folder, &package, &InterfaceSource::Absent),
+            Provenance::PathCurrent
+        );
+        assert_eq!(
+            provenance(container, &folder, &package, &InterfaceSource::Unreadable),
+            Provenance::PathStale { refuse: true }
+        );
+        let warn = setup(
+            None,
+            "{worker: path://./api, fx: {sealed: true, stale: warn}}",
+        );
+        assert_eq!(
+            provenance(
+                &warn.file.containers["api"],
+                &folder,
+                &package,
+                &InterfaceSource::Bytes(b"[]")
+            ),
+            Provenance::PathStale { refuse: false }
+        );
+    }
+
+    /// A sealed start boots from the VM context alone: a `scripts.run` with anything beside
+    /// `worker=<key>` is refused before anything is armed, never dropped.
+    #[test]
+    fn a_sealed_run_script_with_more_than_the_worker_is_refused() {
+        let entry = |run: &str| {
+            format!(
+                "{{worker: path://./api, fx: {{sealed: true, stale: ignore}}, scripts: {{build: iii call sandbox::build worker=api, run: \"{run}\"}}}}"
+            )
+        };
+        for run in [
+            "iii call sandbox::start worker=api",
+            "iii call sandbox::start",
+            "iii  call sandbox::start   worker=api ",
+        ] {
+            let project = setup(None, &entry(run));
+            seal(&project, &[], &[]).unwrap_or_else(|refused| panic!("{run}: {refused:?}"));
+        }
+        for run in [
+            "iii call sandbox::start worker=api 'command=python main.py'",
+            "iii call sandbox::start worker=api --json '{}'",
+            "iii call sandbox::start worker=api; echo SECRET",
+            "iii call sandbox::start worker=other",
+        ] {
+            let project = setup(None, &entry(run));
+            let refused = seal(&project, &[], &[]).unwrap_err();
+            assert_eq!(refused.code, checks::NEEDS_VM, "{run}");
+            assert!(checks::PERMANENT.contains(&refused.code));
+            assert!(!refused.reason.contains("SECRET"), "{refused:?}");
+            assert!(!refused.reason.contains("python"), "{refused:?}");
+        }
     }
 }

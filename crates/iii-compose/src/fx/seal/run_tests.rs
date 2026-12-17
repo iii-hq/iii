@@ -912,3 +912,338 @@ async fn refusals_never_hold_the_run_token_or_the_seal_json() {
         }
     }
 }
+
+/// A reply to `worker::start-sealed` that does not read is no refusal: the boot may run. The run
+/// it names, when that run is ours, is stopped; the refusal never says no worker code ran.
+#[tokio::test]
+async fn an_unreadable_receipt_is_not_a_refused_start() {
+    let named = Fake::with(|name, payload, _| {
+        (name == WORKER_START_SEALED).then(|| {
+            Ok(json!({
+                "run": {"vm_id": "vm-1", "instance": 1, "seal_id": payload["seal"]["seal_id"]},
+                "boundary": "moon",
+            }))
+        })
+    });
+    let refusal = SealedRun::start(named.clone(), sealed_start(), same_package)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refusal.code, RECEIPT, "{refusal:?}");
+    assert!(
+        !refusal.reason.contains("no worker code ran"),
+        "{refusal:?}"
+    );
+    assert_eq!(
+        named.names(),
+        [SEAL_ARM, WORKER_START_SEALED, SEAL_REVOKE, WORKER_STOP]
+    );
+    assert_eq!(named.payloads(WORKER_STOP)[0]["vm_id"], json!("vm-1"));
+
+    // No run of this seal to stop: the boot is unknown, and the adapter's lease stops it.
+    for reply in [
+        json!({"boundary": "vm"}),
+        json!({"run": {"vm_id": "vm-9", "instance": 1, "seal_id": "f".repeat(32)}, "boundary": 7}),
+    ] {
+        let unnamed =
+            Fake::with(move |name, _, _| (name == WORKER_START_SEALED).then(|| Ok(reply.clone())));
+        let refusal = SealedRun::start(unnamed.clone(), sealed_start(), same_package)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(refusal.code, RECEIPT, "{refusal:?}");
+        assert!(
+            !refusal.reason.contains("no worker code ran"),
+            "{refusal:?}"
+        );
+        assert!(refusal.reason.contains("lease"), "{refusal:?}");
+        assert_eq!(
+            unnamed.names(),
+            [SEAL_ARM, WORKER_START_SEALED, SEAL_REVOKE]
+        );
+    }
+}
+
+fn is_final(payload: &Value) -> bool {
+    payload.get("final") == Some(&json!(true))
+}
+
+/// The fake of a run whose final page fails: `adapter` with no answer to the page after the
+/// stop, else the engine refusing that page with `code` (transient for "not connected").
+fn final_page_fails(adapter: bool, code: &'static str) -> Arc<Fake> {
+    let stopped = Arc::new(AtomicBool::new(false));
+    Fake::with(move |name, payload, _| match name {
+        WORKER_STOP => {
+            stopped.store(true, Ordering::SeqCst);
+            None
+        }
+        WORKER_SEAL_EVENTS if adapter && stopped.load(Ordering::SeqCst) => refused("timeout", true),
+        SEAL_EVENTS if !adapter && is_final(payload) => refused(code, code == "not connected"),
+        _ => None,
+    })
+}
+
+/// The failure of a final page the engine did not take: it may hold a breach, so no restart
+/// follows on its own, and the reason tells the operator what to do.
+fn assert_undelivered(failure: &Refusal, cause: &str) {
+    assert_eq!(failure.code, EVIDENCE_UNDELIVERED, "{failure:?}");
+    assert!(
+        super::super::checks::PERMANENT.contains(&failure.code),
+        "{failure:?}"
+    );
+    assert!(failure.reason.contains("final evidence"), "{failure:?}");
+    assert!(failure.reason.contains(cause), "{failure:?}");
+    assert!(failure.reason.contains("compose::restart"), "{failure:?}");
+}
+
+/// After a confirmed stop, a final page that does not reach the engine is a failure of the run,
+/// kept apart from the stop: the stop stays confirmed.
+#[tokio::test]
+async fn a_final_page_the_engine_did_not_take_is_a_failure_not_a_clean_stop() {
+    for (fake, cause) in [
+        (final_page_fails(true, ""), "no answer"),
+        (final_page_fails(false, "not connected"), "no answer"),
+        (final_page_fails(false, "FX_SEAL_GAP"), "FX_SEAL_GAP"),
+    ] {
+        let run = started(&fake).await;
+        run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+        assert!(matches!(run.poll(), Outcome::Exited(_)), "{cause}");
+        assert!(!run.stop_unconfirmed(), "{cause}");
+        let failure = run
+            .failure()
+            .unwrap_or_else(|| panic!("{cause}: no failure"));
+        assert_undelivered(&failure, cause);
+    }
+    // The engine took the page and holds its breach in memory: its own code stands.
+    let fake = final_page_fails(false, BREACH_NOT_PERSISTED);
+    let run = started(&fake).await;
+    run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+    let failure = run.failure().expect("a failure");
+    assert_eq!(failure.code, BREACH_NOT_PERSISTED, "{failure:?}");
+    assert!(failure.reason.contains("final evidence"), "{failure:?}");
+}
+
+/// Undelivered final evidence wins over the failure that ended the run: that one can be
+/// retried, and this one must not be.
+#[tokio::test(start_paused = true)]
+async fn undelivered_final_evidence_wins_over_an_earlier_failure() {
+    let fake = Fake::with(|name, payload, _| match name {
+        SEAL_EVENTS if is_final(payload) => refused("not connected", true),
+        SEAL_EVENTS => refused(BREACH_NOT_PERSISTED, false),
+        _ => None,
+    });
+    let run = started(&fake).await;
+    until_within(Duration::from_secs(60), || {
+        matches!(run.poll(), Outcome::Exited(_))
+    })
+    .await;
+    let failure = run.failure().expect("a failure");
+    assert_undelivered(&failure, BREACH_NOT_PERSISTED);
+}
+
+/// A final page that runs out of its budget is not delivered either.
+#[tokio::test(start_paused = true)]
+async fn a_final_page_that_times_out_is_a_failure() {
+    let fake = Fake::timed(
+        |_, _, _| None,
+        |name, _, stopped| {
+            if name == WORKER_SEAL_EVENTS && stopped {
+                FINAL_PAGE_TIMEOUT + Duration::from_secs(1)
+            } else {
+                Duration::ZERO
+            }
+        },
+    );
+    let run = started(&fake).await;
+    run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+    assert!(!run.stop_unconfirmed());
+    assert_undelivered(&run.failure().expect("a failure"), "no answer");
+    assert!(
+        fake.payloads(SEAL_EVENTS)
+            .iter()
+            .all(|page| !is_final(page))
+    );
+}
+
+/// The guest's own exit with a final page the engine did not take is not a clean exit: the run
+/// keeps the guest's status and reports the failure.
+#[tokio::test(start_paused = true)]
+async fn a_guest_exit_without_its_final_evidence_is_a_failure() {
+    let fake = Fake::with(|name, payload, seen| match name {
+        WORKER_STATUS if seen >= 1 => Some(Ok(json!({
+            "vm_id": payload["vm_id"], "instance": payload["instance"], "state": "exited",
+            "exit_code": 0, "signal": null, "started_at_ms": 1, "ended_at_ms": 2,
+        }))),
+        SEAL_EVENTS if is_final(payload) => refused("not connected", true),
+        _ => None,
+    });
+    let run = started(&fake).await;
+    until_within(Duration::from_secs(60), || {
+        matches!(run.poll(), Outcome::Exited(_))
+    })
+    .await;
+    let Outcome::Exited(status) = run.poll() else {
+        unreachable!()
+    };
+    assert!(status.success());
+    let failure = run.failure().expect("a failure");
+    assert_undelivered(&failure, "no answer");
+}
+
+/// A page the engine takes but whose lost events make the run invalid ends the run, even when
+/// the adapter's next pages do not answer.
+#[tokio::test(start_paused = true)]
+async fn a_page_that_makes_the_run_invalid_ends_it() {
+    let fake = Fake::with(|name, payload, seen| match name {
+        WORKER_SEAL_EVENTS if seen == 1 => Some(Ok(json!({
+            "run": payload["run"], "events": [], "next": 2, "dropped": 2,
+        }))),
+        WORKER_SEAL_EVENTS if seen > 1 => refused("timeout", true),
+        SEAL_EVENTS if payload["page"]["dropped"] == json!(2) => Some(Ok(json!({
+            "state": "invalid", "cursor": 2, "breached": true,
+        }))),
+        _ => None,
+    });
+    let run = started(&fake).await;
+    until_within(Duration::from_secs(60), || {
+        matches!(run.poll(), Outcome::Exited(_))
+    })
+    .await;
+    assert_eq!(run.failure().unwrap().code, "FX_SEAL_INVALID");
+    assert_eq!(revoke_reasons(&fake), [json!("lost")]);
+    assert_eq!(fake.count(WORKER_STOP), 1);
+}
+
+/// A start that `control` interrupts when `name` is called.
+fn interrupt_at(
+    name: &'static str,
+    control: &crate::shutdown::ShutdownController,
+) -> impl Fn(&str, &Value, usize) -> Option<Result<Value, CallError>> + Send + Sync + 'static {
+    let control = control.clone();
+    move |called, _, _| {
+        if called == name {
+            control.cancel();
+        }
+        None
+    }
+}
+
+async fn start_until(
+    fake: &Arc<Fake>,
+    control: &crate::shutdown::ShutdownController,
+) -> Result<SealedRun, StartError> {
+    SealedRun::start_until(
+        fake.clone(),
+        sealed_start(),
+        same_package,
+        Some(control.signal()),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_interrupt_before_the_arm_arms_nothing() {
+    let fake = Fake::new();
+    let control = crate::shutdown::ShutdownController::default();
+    control.cancel();
+    let error = start_until(&fake, &control).await.err().unwrap();
+    assert!(matches!(error, StartError::Interrupted), "{error:?}");
+    assert!(fake.names().is_empty(), "{:?}", fake.names());
+}
+
+#[tokio::test]
+async fn an_interrupt_after_the_arm_revokes_before_the_start() {
+    let control = crate::shutdown::ShutdownController::default();
+    let fake = Fake::with(interrupt_at(SEAL_ARM, &control));
+    let error = start_until(&fake, &control).await.err().unwrap();
+    assert!(matches!(error, StartError::Interrupted), "{error:?}");
+    assert_eq!(fake.names(), [SEAL_ARM, SEAL_REVOKE]);
+}
+
+/// The start call in flight runs to its end; then the seal is revoked and its boot stopped.
+#[tokio::test(start_paused = true)]
+async fn an_interrupt_during_the_start_waits_for_it_then_stops_the_boot() {
+    let control = crate::shutdown::ShutdownController::default();
+    let fake = Fake::timed(interrupt_at(WORKER_START_SEALED, &control), |name, _, _| {
+        if name == WORKER_START_SEALED {
+            Duration::from_secs(5)
+        } else {
+            Duration::ZERO
+        }
+    });
+    let error = start_until(&fake, &control).await.err().unwrap();
+    assert!(matches!(error, StartError::Interrupted), "{error:?}");
+    assert_eq!(
+        fake.names(),
+        [SEAL_ARM, WORKER_START_SEALED, SEAL_REVOKE, WORKER_STOP]
+    );
+    assert_eq!(fake.payloads(WORKER_STOP)[0]["vm_id"], json!("vm-1"));
+}
+
+#[tokio::test]
+async fn an_interrupted_start_whose_stop_is_not_confirmed_is_unconfirmed() {
+    let control = crate::shutdown::ShutdownController::default();
+    let cancel = interrupt_at(WORKER_START_SEALED, &control);
+    let fake = Fake::with(move |name, payload, seen| match name {
+        WORKER_STOP => refused("S500", false),
+        _ => cancel(name, payload, seen),
+    });
+    let Err(StartError::Refused(refusal)) = start_until(&fake, &control).await else {
+        panic!("an unconfirmed stop");
+    };
+    assert_eq!(refusal.code, STOP_UNCONFIRMED, "{refusal:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_has_no_boundary_once_its_seal_is_revoked() {
+    let run = started(&Fake::new()).await;
+    assert_eq!(run.sealed_boundary(), Some(run.boundary()));
+    run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+    assert_eq!(run.sealed_boundary(), None);
+
+    // The guest's own end.
+    let fake = Fake::with(|name, payload, seen| match name {
+        WORKER_STATUS if seen >= 1 => Some(Ok(json!({
+            "vm_id": payload["vm_id"], "instance": payload["instance"], "state": "exited",
+            "exit_code": 0, "signal": null, "started_at_ms": 1, "ended_at_ms": 2,
+        }))),
+        _ => None,
+    });
+    let run = started(&fake).await;
+    until_within(Duration::from_secs(60), || {
+        matches!(run.poll(), Outcome::Exited(_))
+    })
+    .await;
+    assert_eq!(run.sealed_boundary(), None);
+
+    // A revoke the engine did not take leaves the seal, and so its boundary.
+    let fake = Fake::with(|name, _, _| {
+        (name == SEAL_REVOKE).then(|| refused("FX_SEAL_FORBIDDEN", false).unwrap())
+    });
+    let run = started(&fake).await;
+    run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+    assert_eq!(run.sealed_boundary(), Some(run.boundary()));
+}
+
+/// A breach the engine could not persist is never followed by a restart: on a page, taken or
+/// refused, and on the final page.
+#[tokio::test(start_paused = true)]
+async fn a_breach_the_engine_did_not_persist_is_permanent() {
+    assert!(super::super::checks::PERMANENT.contains(&BREACH_NOT_PERSISTED));
+    let fake = Fake::with(|name, _, _| {
+        (name == SEAL_EVENTS).then(|| refused(BREACH_NOT_PERSISTED, false).unwrap())
+    });
+    let run = started(&fake).await;
+    until_within(Duration::from_secs(60), || {
+        matches!(run.poll(), Outcome::Exited(_))
+    })
+    .await;
+    let failure = run.failure().expect("a failure");
+    assert_eq!(failure.code, BREACH_NOT_PERSISTED, "{failure:?}");
+
+    let fake = final_page_fails(false, BREACH_NOT_PERSISTED);
+    let run = started(&fake).await;
+    run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+    let failure = run.failure().expect("a failure");
+    assert_eq!(failure.code, BREACH_NOT_PERSISTED, "{failure:?}");
+}

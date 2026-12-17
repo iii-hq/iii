@@ -213,29 +213,31 @@ impl Evidence {
     }
 
     /// The containers on the chain of `start` whose functions earn enforced only
-    /// with their seal, in name order.
+    /// with their seal, in name order. A copy's source and a copied call's target count by
+    /// their own grade only: the copy guard reads nothing they call or copy.
     pub fn sealed_workers(&self, start: &FunctionId) -> Vec<String> {
         let mut workers = BTreeSet::new();
-        let mut seen = BTreeSet::new();
-        let mut pending = vec![start];
-        while let Some(id) = pending.pop() {
-            if !seen.insert(id) {
-                continue;
-            }
+        let mut expanded = BTreeSet::new();
+        // Each id, and whether its calls and copies are on the chain too.
+        let mut pending = vec![(start, true)];
+        while let Some((id, expand)) = pending.pop() {
             if let Some(view) = self.sealed_snapshot.function(id)
                 && view.run_grade() == EarnedGrade::Enforced
             {
                 workers.insert(view.owner.clone());
             }
+            if !expand || !expanded.insert(id) {
+                continue;
+            }
             let Ok(recorded) = self.definition(id) else {
                 continue;
             };
             let items = &recorded.registration.items;
-            pending.extend(&items.calls);
+            pending.extend(items.calls.iter().map(|id| (id, true)));
             for copy in &items.copies {
-                pending.push(&copy.from);
+                pending.push((&copy.from, false));
                 if let Fact::Call(target) = &copy.fact {
-                    pending.push(target);
+                    pending.push((target, false));
                 }
             }
         }

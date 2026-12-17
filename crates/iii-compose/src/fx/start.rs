@@ -46,14 +46,16 @@ pub(crate) enum Compared {
 /// Compares the `source` of `folder/interface.json` (`folder` canonical) with the files of
 /// `folder` now. `shown` names the file in a message.
 pub(crate) fn compare(folder: &Path, shown: &str) -> Compared {
-    let bytes = match std::fs::read(folder.join(INTERFACE_FILE)) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Compared::NotRecorded;
-        }
-        Err(error) => return Compared::Stale(format!("cannot read {shown}: {error}")),
-    };
-    let Ok(Json::Object(interface)) = serde_json::from_slice(&bytes) else {
+    match std::fs::read(folder.join(INTERFACE_FILE)) {
+        Ok(bytes) => compare_bytes(folder, shown, &bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Compared::NotRecorded,
+        Err(error) => Compared::Stale(format!("cannot read {shown}: {error}")),
+    }
+}
+
+/// [`compare`] of the `interface.json` bytes the caller already read.
+pub(crate) fn compare_bytes(folder: &Path, shown: &str, bytes: &[u8]) -> Compared {
+    let Ok(Json::Object(interface)) = serde_json::from_slice(bytes) else {
         return Compared::Stale(format!("{shown} is not a JSON object"));
     };
     interface
