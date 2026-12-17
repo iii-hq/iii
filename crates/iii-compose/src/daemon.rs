@@ -1836,20 +1836,11 @@ impl Daemon {
     ) -> Result<MutationOutcome> {
         let path = self.resolve_file(file).await?;
         let path = path.as_path();
-        let mut overlay = UpdateOverlayGuard::new(path, &operation_id);
-        let result = crate::report::in_project_scope(
+        crate::report::in_project_scope(
             path,
-            self.update_scoped(
-                Some(path),
-                workers,
-                operation_id.clone(),
-                None,
-                &mut overlay,
-            ),
+            self.update_scoped(Some(path), workers, operation_id, None, Cause::Print),
         )
-        .await;
-        overlay.settle(&result, Cause::Print);
-        result
+        .await
     }
 
     /// What `compose::update` of `workers` would write, with their packages already in the cache,
@@ -1863,36 +1854,36 @@ impl Daemon {
         operation_id: String,
     ) -> Result<Option<StagedUpdate>> {
         let mut staged = None;
-        let mut overlay = UpdateOverlayGuard::new(file, &operation_id);
-        let result = Box::pin(crate::report::in_project_scope(
+        // The engine update prints the cause on its own line.
+        Box::pin(crate::report::in_project_scope(
             file,
             self.update_scoped(
                 Some(file),
                 workers,
                 operation_id,
                 Some(&mut staged),
-                &mut overlay,
+                Cause::Elsewhere,
             ),
         ))
-        .await;
-        // The engine update prints the cause on its own line.
-        overlay.settle(&result, Cause::Elsewhere);
-        result?;
+        .await?;
         Ok(staged)
     }
 
+    /// Runs one update under the project's mutation lock (a staging, under the
+    /// lock its caller holds) and settles its terminal rows before that lock is
+    /// released: another update of the project can then neither replace them
+    /// before they are settled nor have its own rows settled by this one.
     async fn update_scoped(
         &self,
         file: Option<&Path>,
         workers: &[String],
         operation_id: String,
         stage: Option<&mut Option<StagedUpdate>>,
-        overlay: &mut UpdateOverlayGuard,
+        cause: Cause,
     ) -> Result<MutationOutcome> {
         let path = self.resolve_file(file).await?;
         let path = path.as_path();
-        let staging = stage.is_some();
-        let _mutation = if staging {
+        let _mutation = if stage.is_some() {
             None
         } else {
             Some(
@@ -1903,6 +1894,30 @@ impl Daemon {
                 .await?,
             )
         };
+        // Declared after the lock, so even a dropped update cancels its rows
+        // before the lock is released.
+        let mut overlay = UpdateOverlayGuard::new(path, &operation_id);
+        // Type-erased: proving Send through the whole update's future from
+        // the engine update's spawn otherwise exceeds the recursion limit.
+        let locked: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<MutationOutcome>> + Send + '_>,
+        > = Box::pin(self.update_locked(path, workers, operation_id.clone(), stage, &mut overlay));
+        let result = locked.await;
+        overlay.settle(&result, cause);
+        result
+    }
+
+    /// The update itself, under the lock `update_scoped` holds; `overlay`
+    /// opens its rows.
+    async fn update_locked(
+        &self,
+        path: &Path,
+        workers: &[String],
+        operation_id: String,
+        stage: Option<&mut Option<StagedUpdate>>,
+        overlay: &mut UpdateOverlayGuard,
+    ) -> Result<MutationOutcome> {
+        let staging = stage.is_some();
         let text = std::fs::read_to_string(path).map_err(|source| ComposeError::Io {
             path: path.to_path_buf(),
             source,

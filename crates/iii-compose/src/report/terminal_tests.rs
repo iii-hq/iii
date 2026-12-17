@@ -3166,6 +3166,7 @@ fn update_row_state(path: &Path, operation: &str, worker: &str) -> UpdateState {
 }
 
 #[tokio::test]
+#[ignore = "subprocess fixture: reads the process-wide console"]
 async fn a_failed_update_settles_its_row_as_failed_with_the_cycle_origins() {
     let (_dir, path, server) = cycle_project().await;
     let daemon = crate::daemon::Daemon::start(
@@ -3211,6 +3212,7 @@ async fn a_failed_update_settles_its_row_as_failed_with_the_cycle_origins() {
 }
 
 #[tokio::test]
+#[ignore = "subprocess fixture: reads the process-wide console"]
 async fn a_failed_staged_update_settles_its_row_as_failed_without_the_cause() {
     let (_dir, path, server) = cycle_project().await;
     let daemon = crate::daemon::Daemon::start(
@@ -3263,6 +3265,7 @@ fn binary_archive() -> Vec<u8> {
 
 #[cfg(unix)]
 #[tokio::test]
+#[ignore = "subprocess fixture: reads the process-wide console"]
 async fn a_staged_update_settles_every_row_it_opened_as_prepared() {
     use serde_json::json;
     use sha2::Digest;
@@ -3371,6 +3374,7 @@ fn a_static_panel_after_startup_never_erases_what_another_process_wrote() {
 }
 
 #[tokio::test]
+#[ignore = "subprocess fixture: reads the process-wide console"]
 async fn a_cancelled_staged_update_leaves_its_row_cancelled() {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
 
@@ -3430,6 +3434,7 @@ async fn a_cancelled_staged_update_leaves_its_row_cancelled() {
 }
 
 #[test]
+#[ignore = "subprocess fixture: reads the process-wide console"]
 fn an_update_that_never_opened_rows_leaves_another_calls_rows_alone() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("worker-compose.yaml");
@@ -3445,4 +3450,38 @@ fn an_update_that_never_opened_rows_leaves_another_calls_rows_alone() {
 
     let state = update_row_state(&path, "shared-operation", "api");
     assert!(matches!(state, UpdateState::Active(_)), "{state:?}");
+}
+
+/// Fixtures that assert on update rows of the process-wide console. In process,
+/// another test's startup panel can reset the console between a fixture's
+/// update and its assertion, so each runs alone in a subprocess.
+const UPDATE_ROW_FIXTURES: [&str; 5] = [
+    "a_failed_update_settles_its_row_as_failed_with_the_cycle_origins",
+    "a_failed_staged_update_settles_its_row_as_failed_without_the_cause",
+    "a_staged_update_settles_every_row_it_opened_as_prepared",
+    "a_cancelled_staged_update_leaves_its_row_cancelled",
+    "an_update_that_never_opened_rows_leaves_another_calls_rows_alone",
+];
+
+#[test]
+fn update_row_fixtures_pass_each_in_its_own_process() {
+    for fixture in UPDATE_ROW_FIXTURES {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                &format!("report::terminal_tests::{fixture}"),
+            ])
+            .env_remove("CLICOLOR_FORCE")
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // `1 passed` also proves the filter found the fixture.
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{fixture}:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
