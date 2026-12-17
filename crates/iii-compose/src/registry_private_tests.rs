@@ -120,6 +120,12 @@ async fn an_answer_that_repeats_the_token_as_a_version_is_refused_without_showin
     .unwrap_err();
 
     assert_eq!(error.code(), "PACKAGE_NOT_RESOLVED");
+    // The version check would refuse this answer too: only this message
+    // proves the token guard did.
+    assert!(
+        error.to_string().contains("repeats the token sent to it"),
+        "{error}"
+    );
     assert!(!error.to_string().contains(ENV_TOKEN), "{error}");
 }
 
