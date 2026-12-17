@@ -478,6 +478,24 @@ struct PublicationGate {
     committed: tokio::sync::Mutex<u64>,
     // Synchronous engine module registration shares only the non-awaiting commit.
     mutation: std::sync::Mutex<()>,
+    /// Tests: callers of [`Self::lock_mutation`] that found `mutation` held.
+    #[cfg(test)]
+    waiters: std::sync::atomic::AtomicUsize,
+}
+
+impl PublicationGate {
+    fn lock_mutation(&self) -> std::sync::MutexGuard<'_, ()> {
+        #[cfg(test)]
+        match self.mutation.try_lock() {
+            Ok(guard) => return guard,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.waiters
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {}
+        }
+        self.mutation.lock().unwrap()
+    }
 }
 
 /// The writer opens only this handler's delivery gate after feeding its ACK.

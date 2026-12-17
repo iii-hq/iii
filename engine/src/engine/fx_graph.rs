@@ -905,7 +905,7 @@ impl Engine {
             &self.publication_gates,
             (namespace.to_owned(), function_id.to_owned()),
         );
-        let _mutation = request.gate.mutation.lock().unwrap();
+        let _mutation = request.gate.lock_mutation();
         // Publication lock order: owner, then registry.
         let owner = self.function_owners.get(&request.key).map(|lease| lease.0);
         self.functions

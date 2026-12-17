@@ -815,8 +815,22 @@ async fn info_reads_the_owner_and_the_handler_of_one_publication() {
                 .unwrap()
         })
     };
+    // The reader waits on the gate before it reads the owner.
+    let since = std::time::Instant::now();
+    while request
+        .gate
+        .waiters
+        .load(std::sync::atomic::Ordering::SeqCst)
+        == 0
+    {
+        assert!(
+            since.elapsed() < Duration::from_secs(5),
+            "info never waited on the publication gate"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     assert!(
-        grade.recv_timeout(Duration::from_millis(200)).is_err(),
+        grade.try_recv().is_err(),
         "info read the new owner with the old handler"
     );
     let mut other = stale.clone();
@@ -827,7 +841,7 @@ async fn info_reads_the_owner_and_the_handler_of_one_publication() {
         .register_function_ns(NS, "orders::create".into(), other);
     drop(mutation);
 
-    assert_eq!(grade.recv().unwrap(), None);
+    assert_eq!(grade.recv_timeout(Duration::from_secs(5)).unwrap(), None);
     reader.join().unwrap();
 }
 
