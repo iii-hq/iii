@@ -1518,11 +1518,13 @@ leaves the table empty and so unreadable: the next start counts every worker as 
 the table write failed. The operator then clears each worker with
 `iii call engine::fx::clear-breach namespace=<namespace> worker=<worker>`. The `change` of an
 `FX_DENIED` refusal that names a function of such a worker gives this command. The engine empties
-the table in place, so it needs no write access to the folder.
+the table file in place. When the file exists, this needs no write access to the folder. When the
+file does not exist, the engine must create it empty, and that needs write access to the folder.
 
 If the host can neither write nor truncate the table, a breach survives only until the engine
 restarts. The engine then logs the error code, and `engine::fx::breaches` returns
-`not_persisted: true` until a later write of the whole table succeeds.
+`not_persisted: true`. It returns `false` again after a later write of the whole table succeeds,
+or after a later failed write empties the table.
 
 | Function                   | Input                     | Output                                                       |
 | -------------------------- | ------------------------- | ------------------------------------------------------------ |
@@ -1553,6 +1555,13 @@ is `true` when a write of the table failed and the engine could not empty the ta
 `engine::fx::clear-breach` returns `cleared: false` when the worker is not breached. A connection of
 a sealed worker gets `FORBIDDEN`. When the engine cannot write the breach table, the call fails with
 `FX_BREACH_NOT_PERSISTED` and the breach stays.
+
+Every session that is not sealed and that may call `engine::fx::clear-breach` counts as the
+operator. On a listener without RBAC, every session may call it. On an RBAC listener, a session may
+call it only with a grant from the auth function or a match in `expose_functions`, and
+`forbidden_functions` denies it. The `by` field of each operator clear is the audit record of who
+cleared the breach. See
+[Trusted and RBAC listeners](../creating-workers/worker-manager#trusted-and-rbac-listeners).
 
 ## Worker tiers
 
