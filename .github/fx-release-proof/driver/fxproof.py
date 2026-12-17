@@ -1043,9 +1043,10 @@ class Proof:
                 fails.append(f"{worker}: check errors {res['errors']}")
             if res.get("boundary") != self.lane["seal"]:
                 fails.append(f"{worker}: check boundary {res.get('boundary')}, expected {self.lane['seal']}")
-        # fx::check lists the functions with a case; interface.json has every function.
+        # fx::check lists the functions with a case, and a function with an effect in code
+        # (fxproof::config calls configuration::get); interface.json has every function.
         want = {"fxproof::allowed": "confirmed", "fxproof::whoami": "confirmed"}
-        if out["fxproof"]["grades"] != want:
+        if out["fxproof"]["grades"] != dict(want, **{"fxproof::config": "declared"}):
             fails.append(f"fxproof grades {out['fxproof']['grades']}")
         rows = json.loads((PROJECT / "fxproof" / "interface.json").read_text()).get("functions") or []
         in_file = {r.get("id"): r.get("grade") for r in rows}
