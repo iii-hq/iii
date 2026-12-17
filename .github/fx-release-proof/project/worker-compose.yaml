@@ -13,7 +13,7 @@
 #   fxproof          SEALED: network allow-list + RO folder + RW folder (the identical request)
 #   fxmixed          SEALED: RO folder + RW folder + exact RO file + exact RW file (the mixed run)
 #   fxplain          VM worker, NOT sealed: the no-seal regression
-#   fxslow           VM worker whose build never ends: case CB2 cancels it
+#   (fxslow          VM worker whose build never ends: case CB2 adds it with compose::add)
 #   state            SEALED real registry worker (case C15, only with --state-version)
 namespace: fxproof
 startup_timeout: 300s
@@ -82,16 +82,6 @@ containers:
       build: iii call sandbox::build worker=fxmixed
       run: iii call sandbox::start worker=fxmixed
   # <<< fxmixed
-  # >>> fxslow
-  fxslow:
-    worker: path://./fxslow
-    start_after: [sandbox-libkrun]
-    required: false
-    restart: "no"
-    scripts:
-      build: iii call sandbox::build worker=fxslow
-      run: iii call sandbox::start worker=fxslow
-  # <<< fxslow
   # >>> state
   # Case C15 only, with the state_version input: an fx-enabled `state` release built from the R7
   # SDKs (0.23.6-fx.1 predates R6 and R7). Without that input the case is gated.

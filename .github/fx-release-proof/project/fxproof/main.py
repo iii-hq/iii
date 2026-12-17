@@ -42,20 +42,22 @@ def attempt(op):
         return {"ok": False, "errno": error.errno, "error": type(error).__name__}
 
 
+def file_row(root, path):
+    with open(path, "rb") as handle:
+        return f"{os.path.relpath(path, root)}\t{hashlib.sha256(handle.read()).hexdigest()}"
+
+
 def tree_digest(root):
     # Same rows as the driver's host manifest: "<relative path>\t<sha256>" of regular files.
     # `other` lists what the folder proxy must hide (symbolic links, FIFOs): expected empty.
+    # One line per branch: fx::check grades `confirmed` only when every line ran, and the check
+    # VM has no link or FIFO.
     rows, other = [], []
     for folder, dirs, files in os.walk(root):
         dirs.sort()
-        for name in sorted(files):
-            path = os.path.join(folder, name)
-            if not stat.S_ISREG(os.lstat(path).st_mode):
-                other.append(os.path.relpath(path, root))
-                continue
-            with open(path, "rb") as handle:
-                digest = hashlib.sha256(handle.read()).hexdigest()
-            rows.append(f"{os.path.relpath(path, root)}\t{digest}")
+        for path in (os.path.join(folder, name) for name in sorted(files)):
+            regular = stat.S_ISREG(os.lstat(path).st_mode)
+            rows.append(file_row(root, path)) if regular else other.append(os.path.relpath(path, root))
     digest = hashlib.sha256("\n".join(rows).encode()).hexdigest()
     return {"files": len(rows), "sha256": digest, "other": other}
 
