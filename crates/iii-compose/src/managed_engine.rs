@@ -224,6 +224,17 @@ impl ManagedEngine {
         namespace: &str,
         mut mint: impl FnMut(&[u16]) -> Result<SealControl>,
     ) -> Result<Self> {
+        // A start cancelled while it waits for the sealed listener drops the engine, which
+        // stops it: its configuration goes with it, as a stop's does.
+        struct Pending<'a>(Option<&'a Path>);
+        impl Drop for Pending<'_> {
+            fn drop(&mut self) {
+                if let Some(path) = self.0 {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        let mut pending = Pending(Some(config_path));
         let mut taken = Vec::new();
         loop {
             let seal_control = mint(&taken)?;
@@ -237,6 +248,7 @@ impl ManagedEngine {
             )
             .await?;
             if !engine.sealed_port_taken().await {
+                pending.0 = None;
                 return Ok(engine);
             }
             // One writer at a time on the log.
