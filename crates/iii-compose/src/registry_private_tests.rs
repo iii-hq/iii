@@ -97,6 +97,32 @@ async fn with_credentials<F: std::future::Future>(
         .await
 }
 
+#[tokio::test]
+async fn an_answer_that_repeats_the_token_as_a_version_is_refused_without_showing_it() {
+    let server = MockServer::start().await;
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/resolve"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"graph": [
+                {"name": "tool", "version": ENV_TOKEN, "type": "bundle",
+                 "archive_url": "https://example.test/a.tar.gz", "sha256": "a".repeat(64)},
+            ]})),
+        )
+        .mount(&server)
+        .await;
+
+    let error = with_credentials(
+        &server,
+        environment_token(),
+        resolve_graph("tool", "tool", "*"),
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(error.code(), "PACKAGE_NOT_RESOLVED");
+    assert!(!error.to_string().contains(ENV_TOKEN), "{error}");
+}
+
 // --- Names ---
 
 #[test]
