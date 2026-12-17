@@ -3244,3 +3244,90 @@ async fn a_failed_staged_update_settles_its_row_as_failed_without_the_cause() {
         update_row_state(&path, "cycle-stage", "harness")
     );
 }
+
+/// A gzipped host binary a registry may serve.
+#[cfg(unix)]
+fn binary_archive() -> Vec<u8> {
+    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut archive = tar::Builder::new(encoder);
+    let body = b"#!/bin/sh\nexit 0\n";
+    let mut header = tar::Header::new_gnu();
+    header.set_size(body.len() as u64);
+    header.set_mode(0o755);
+    header.set_cksum();
+    archive
+        .append_data(&mut header, "worker", &body[..])
+        .unwrap();
+    archive.into_inner().unwrap().finish().unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_staged_update_settles_every_row_it_opened_as_prepared() {
+    use serde_json::json;
+    use sha2::Digest;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("worker-compose.yaml");
+    std::fs::write(
+        &path,
+        "containers:\n  harness:\n    worker: package://harness\n    version: latest\n",
+    )
+    .unwrap();
+    let server = MockServer::start().await;
+    let mut nodes = Vec::new();
+    for (name, version) in [("harness", "1.11.6"), ("ade", "1.16.0")] {
+        let archive = binary_archive();
+        nodes.push(json!({"name": name, "version": version, "type": "binary",
+            "binaries": {(crate::registry::host_target()): {
+                "url": format!("{}/{name}.tar.gz", server.uri()),
+                "sha256": hex::encode(sha2::Sha256::digest(&archive))}}}));
+        Mock::given(matchers::method("GET"))
+            .and(matchers::path(format!("/{name}.tar.gz")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(archive))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/resolve"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                json!({"graph": nodes, "edges": [{"from": "harness", "to": "ade"}]}),
+            ),
+        )
+        .mount(&server)
+        .await;
+    let daemon = crate::daemon::Daemon::start(
+        "ws://127.0.0.1:1/ws".into(),
+        format!("staged-{}", uuid::Uuid::new_v4()),
+        None,
+        crate::daemon::EnginePolicy::External,
+    );
+    let cache = tempfile::tempdir().unwrap();
+    let result = crate::state::TEST_PACKAGE_CACHE
+        .scope(
+            cache.path().to_path_buf(),
+            crate::registry::TEST_REGISTRY.scope(
+                server.uri(),
+                daemon.stage_update(&path, &["harness@latest".into()], "staged".into()),
+            ),
+        )
+        .await;
+    daemon.shutdown().await;
+
+    let Ok(Some(_)) = result else {
+        panic!("the update must stage: {:?}", result.err());
+    };
+    // The dependency it brings has a row too, and none is left cancelled.
+    for (worker, status) in [
+        ("harness", "Prepared to 1.11.6"),
+        ("ade", "Prepared to 1.16.0"),
+    ] {
+        let state = update_row_state(&path, "staged", worker);
+        assert!(
+            matches!(&state, UpdateState::Updated(text) if text == status),
+            "{worker}: {state:?}"
+        );
+    }
+}

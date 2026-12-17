@@ -101,8 +101,9 @@ pub(crate) async fn finish_updated_workers(
 }
 
 const UP_TO_DATE: &str = "Everything already up to date.";
-/// A staged update's rows: written and restarted by the engine update.
-const STAGED: &str = "Staged; applied when the engine restarts";
+/// What a staged update's moving rows read: prepared for the engine update,
+/// which writes, restarts and reports them.
+const PREPARED: &str = "Prepared";
 
 /// Reports requested workers that an update leaves unchanged, on the terminal
 /// and to operation subscribers, so every exit of an update ends each worker
@@ -2157,8 +2158,18 @@ impl Daemon {
 
         self.prepare(&operation_id, std::future::ready(())).await?;
         if let Some(stage) = stage {
-            for worker in &requested_names {
-                crate::report::update_status(path, &operation_id, worker, STAGED, true);
+            // The engine update writes and restarts these, and reports how that
+            // ends; here they are only prepared. Every row this update opened
+            // is settled, dependencies moving with it included.
+            for (worker, (from, to)) in &changed_versions {
+                let detail = version_message(PREPARED, from.as_deref(), to);
+                crate::report::update_status(path, &operation_id, worker, &detail, true);
+            }
+            for worker in requested_names
+                .iter()
+                .filter(|worker| !changed_versions.contains_key(*worker))
+            {
+                crate::report::update_status(path, &operation_id, worker, UP_TO_DATE, true);
             }
             *stage = Some(StagedUpdate {
                 path: path.to_path_buf(),
@@ -3889,11 +3900,18 @@ pub(crate) fn expand_graph(
                 edges: Vec::new(),
             });
         };
+        // Named as release_label names them: the host only off the default registry.
+        let (registry, _) = crate::registry::split_reference(reference);
+        let host = if registry == crate::registry::DEFAULT_REGISTRY {
+            String::new()
+        } else {
+            format!("{}/", registry.trim_start_matches("https://"))
+        };
         let edges = crate::dag::cycle_edges(&cycle, |from, _| {
             nodes
                 .get(from)
                 .map(|node| crate::dag::EdgeOrigin::Registry {
-                    package: format!("{from}@{}", node.version),
+                    package: format!("{host}{from}@{}", node.version),
                 })
         })
         .unwrap_or_default();

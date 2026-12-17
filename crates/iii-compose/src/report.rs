@@ -1135,7 +1135,7 @@ pub(crate) fn update_status(project: &Path, operation: &str, worker: &str, what:
         worker,
         if !done {
             UpdateState::Active(what.to_string())
-        } else if what.starts_with("Updated") {
+        } else if what.starts_with("Updated") || what.starts_with("Prepared") {
             UpdateState::Updated(what.to_string())
         } else {
             UpdateState::Unchanged(what.to_string())
