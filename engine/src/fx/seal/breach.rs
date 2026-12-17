@@ -304,7 +304,7 @@ impl BreachBook {
         #[cfg(unix)]
         {
             // The folder of the file itself: the table may be a link.
-            let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let path = std::fs::canonicalize(path)?;
             let folder = path
                 .parent()
                 .filter(|folder| !folder.as_os_str().is_empty())
