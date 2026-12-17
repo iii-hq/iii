@@ -879,20 +879,22 @@ impl EngineFunctionsWorker {
     }
 
     /// Who calls `engine::fx::clear-breach`. Through an observer it is the observing
-    /// worker, whose session the call runs under; else the calling connection. A stamp in the
-    /// payload is never the caller: outside a call context it is the sender's word. `None`: no
-    /// caller is known.
+    /// worker, whose session the call runs under, as it was when the activation started; else
+    /// the calling connection. A stamp in the payload is never the caller: outside a call
+    /// context it is the sender's word. `None`: no caller is known.
     fn breach_clearer(
         &self,
         session: Option<Arc<Session>>,
     ) -> Option<crate::fx::seal::breach::BreachClearer> {
         let ctx = crate::observer::InvocationCtx::current();
-        if let Some(activation) = ctx.as_ref().and_then(|ctx| ctx.activation.as_ref()) {
-            let observer = self.engine.observers.get(&activation.observer_id)?;
-            let (connection, name, namespace) = observer.observing_worker();
+        if let Some(ctx) = ctx.as_ref().filter(|ctx| ctx.activation.is_some()) {
+            let observing = ctx.observing()?;
             return Some(crate::fx::seal::breach::BreachClearer {
-                connection,
-                worker: name.map(|name| (namespace.to_string(), name.to_string())),
+                connection: observing.connection,
+                worker: observing
+                    .name
+                    .as_ref()
+                    .map(|name| (observing.namespace.to_string(), name.to_string())),
                 session,
             });
         }

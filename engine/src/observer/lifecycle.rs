@@ -1087,13 +1087,13 @@ impl Observer {
     }
 
     /// The observing worker: its connection, name and namespace.
-    pub(crate) fn observing_worker(&self) -> (Uuid, Option<Arc<str>>, Arc<str>) {
+    pub(crate) fn observing_worker(&self) -> super::context::ObservingWorker {
         let status = self.status.read();
-        (
-            status.observing.connection,
-            status.observing.worker_name.clone(),
-            status.observing.namespace.clone(),
-        )
+        super::context::ObservingWorker {
+            connection: status.observing.connection,
+            name: status.observing.worker_name.clone(),
+            namespace: status.observing.namespace.clone(),
+        }
     }
 
     /// The observing connection's session, read without copying the rest of

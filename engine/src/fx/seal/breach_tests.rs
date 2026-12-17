@@ -1026,8 +1026,7 @@ async fn an_observer_activation_clears_as_its_observing_worker() {
         .observers
         .get("obs-clear")
         .unwrap()
-        .observing_worker()
-        .0;
+        .observing_worker();
 
     let functions = crate::workers::engine_fn::EngineFunctionsWorker::new(shared);
     // A stamp in the activation's payload is not the caller.
@@ -1043,7 +1042,8 @@ async fn an_observer_activation_clears_as_its_observing_worker() {
             observer_id: "obs-clear".into(),
             activation_id: Some("activation-1".into()),
         },
-    );
+    )
+    .with_observing(observing.clone());
     let result = crate::observer::InvocationCtx::scope(
         Arc::new(ctx),
         functions.fx_clear_breach(input, None),
@@ -1054,7 +1054,135 @@ async fn an_observer_activation_clears_as_its_observing_worker() {
         crate::function::FunctionResult::Success(ref answer) if answer.cleared
     ));
     let listed = engine.fx_seal.breaches.list(&FxBreachesRequest::default());
-    assert_eq!(listed.clears[0].by, Some(observing.to_string()));
+    assert_eq!(listed.clears[0].by, Some(observing.connection.to_string()));
+}
+
+/// An unsealed connection named `name` in `namespace` that may observe, and its socket.
+fn observing_connection(
+    engine: &Engine,
+    namespace: &str,
+    name: &str,
+) -> (
+    crate::worker_connections::WorkerConnection,
+    tokio::sync::mpsc::Receiver<crate::engine::Outbound>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel(1024);
+    let mut worker = crate::worker_connections::WorkerConnection::new(tx);
+    worker.name = Some(name.into());
+    worker.namespace = Some(namespace.into());
+    assert!(worker.features.set(&["observe.capture".to_string()]));
+    engine.worker_registry.register_worker(worker.clone());
+    (worker, rx)
+}
+
+/// `observer` (at most one fire) from `worker` activates `test::clear-orders` on the breach
+/// of `orders`. The target holds until `go` is notified, then asks to clear that breach; its
+/// answer comes on the receiver.
+async fn a_held_clear_by(
+    shared: &Arc<Engine>,
+    worker: &crate::worker_connections::WorkerConnection,
+) -> (
+    Arc<tokio::sync::Notify>,
+    tokio::sync::mpsc::UnboundedReceiver<Result<bool, (String, String)>>,
+) {
+    register_engine_event_sources(shared);
+    let go = Arc::new(tokio::sync::Notify::new());
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let functions = Arc::new(crate::workers::engine_fn::EngineFunctionsWorker::new(
+        shared.clone(),
+    ));
+    let held = go.clone();
+    crate::engine::EngineTrait::register_function_handler(
+        shared.as_ref(),
+        crate::engine::RegisterFunctionRequest {
+            function_id: "test::clear-orders".into(),
+            description: None,
+            request_format: None,
+            response_format: None,
+            metadata: None,
+        },
+        crate::engine::Handler::new(move |_input: Value| {
+            let (held, tx, functions) = (held.clone(), tx.clone(), functions.clone());
+            async move {
+                held.notified().await;
+                let input =
+                    serde_json::from_value(json!({"namespace": "orders", "worker": "orders"}))
+                        .unwrap();
+                let answer = match functions.fx_clear_breach(input, None).await {
+                    crate::function::FunctionResult::Success(answer) => Ok(answer.cleared),
+                    crate::function::FunctionResult::Failure(error) => {
+                        Err((error.code, error.message))
+                    }
+                    _ => panic!("a clear answers"),
+                };
+                let _ = tx.send(answer);
+                crate::function::FunctionResult::Success(None)
+            }
+        }),
+    );
+    let mut request = test_support::request("obs-clear", ON_FX_BREACH, "test::clear-orders", None);
+    request.source.raw_input = true;
+    request.max_fires = Some(1);
+    test_support::observe_request(shared, worker, request).await;
+    (go, rx)
+}
+
+/// Waits until the observer that fired its last time is forgotten.
+async fn forgotten(engine: &Engine, id: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while engine.observers.get(id).is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the observer is forgotten after its max_fires");
+}
+
+#[tokio::test]
+async fn an_activation_whose_observer_is_gone_clears_as_its_observing_worker() {
+    let engine = engine();
+    let shared = Arc::new(engine.clone());
+    let (ops, _socket) = observing_connection(&engine, "ops", "ops");
+    let (go, mut answers) = a_held_clear_by(&shared, &ops).await;
+    breached_orders(&engine).await;
+    forgotten(&engine, "obs-clear").await;
+
+    go.notify_one();
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(5), answers.recv())
+        .await
+        .expect("the clear answers")
+        .unwrap();
+    assert_eq!(answer, Ok(true));
+    assert!(!engine.fx_seal.is_breached("orders", "orders"));
+    let listed = engine.fx_seal.breaches.list(&FxBreachesRequest::default());
+    assert_eq!(listed.clears[0].by, Some(format!("ops ({})", ops.id)));
+}
+
+#[tokio::test]
+async fn an_observer_id_taken_by_another_worker_does_not_lend_its_identity() {
+    let engine = engine();
+    let shared = Arc::new(engine.clone());
+    let (orders, _orders_socket) = observing_connection(&engine, "orders", "orders");
+    let (go, mut answers) = a_held_clear_by(&shared, &orders).await;
+    breached_orders(&engine).await;
+    forgotten(&engine, "obs-clear").await;
+    let (ops, _ops_socket) = observing_connection(&engine, "ops", "ops");
+    test_support::observe_request(
+        &shared,
+        &ops,
+        test_support::request("obs-clear", ON_FX_BREACH, "test::clear-orders", None),
+    )
+    .await;
+
+    go.notify_one();
+    let (code, message) = tokio::time::timeout(std::time::Duration::from_secs(5), answers.recv())
+        .await
+        .expect("the clear answers")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(code, crate::protocol::FORBIDDEN);
+    assert_eq!(message, "a worker cannot clear its own breach");
+    assert!(engine.fx_seal.is_breached("orders", "orders"));
 }
 
 fn package(byte: char) -> iii_sandbox_contract::ContentDigest {
