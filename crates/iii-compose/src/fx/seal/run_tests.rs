@@ -660,6 +660,36 @@ async fn a_refusal_before_the_run_was_bound_is_evidence_undelivered() {
     );
 }
 
+/// Before `ready`, a read of the boot's events that fails keeps the start's own failure, and an
+/// interrupted start whose boot saw a refusal stays on record, not as an interrupt.
+#[tokio::test]
+async fn the_boot_events_before_bind_keep_or_record_the_failure() {
+    let fake = Fake::with(|name, _, _| {
+        (name == WORKER_SEAL_EVENTS).then(|| refused("S504", false).unwrap())
+    });
+    let refusal = SealedRun::start(fake.clone(), sealed_start(), || {
+        Ok(ContentDigest::try_from(OTHER.to_string()).unwrap())
+    })
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(refusal.code, PACKAGE_CHANGED, "{refusal:?}");
+
+    let control = crate::shutdown::ShutdownController::default();
+    let interrupt = interrupt_at(WORKER_START_SEALED, &control);
+    let fake = Fake::with(move |name, payload, seen| {
+        if name == WORKER_SEAL_EVENTS {
+            return refusals_before_bind(payload);
+        }
+        interrupt(name, payload, seen)
+    });
+    let Err(StartError::Refused(refusal)) = start_until(&fake, &control).await else {
+        panic!("a refused start");
+    };
+    assert_eq!(refusal.code, EVIDENCE_UNDELIVERED, "{refusal:?}");
+    assert!(refusal.reason.contains("interrupted"), "{refusal:?}");
+}
+
 /// `ready` without an answer: the engine may hold the run. After the confirmed stop the final
 /// page goes to the engine; taken, the start keeps the ready error.
 #[tokio::test]

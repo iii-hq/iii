@@ -707,7 +707,7 @@ fn is_required(file: &ComposeFile, key: &str) -> bool {
 /// start the adapter did not answer, fails the operation for any container, as the run may
 /// still hold its grants.
 fn fails_operation(file: &ComposeFile, key: &str, error: &ComposeError) -> bool {
-    is_required(file, key) || leaves_a_boot(&error.to_string())
+    is_required(file, key) || leaves_a_boot(&OpError::from(error))
 }
 
 /// Drops a leading `container '<name>': ` from a message that is already being
@@ -763,7 +763,7 @@ fn record_supervised_failure(
     key: &str,
     error: &ComposeError,
 ) {
-    if leaves_a_boot(&error.to_string()) {
+    if leaves_a_boot(&OpError::from(error)) {
         record_unconfirmed(records, key, error);
     } else if let Some(record) = records.get_mut(key) {
         record.last_error = Some(error.to_string());
@@ -2214,21 +2214,36 @@ fn boot_may_still_run(error: ComposeError) -> ComposeError {
             container,
             code,
             reason,
-        } if !leaves_a_boot(&reason) => ComposeError::SealRefused {
+        } if !leaves_a_boot(&error_of(code, &reason)) => ComposeError::SealRefused {
             container,
             code,
-            reason: format!(
-                "{reason}; {}: the boot may still run",
-                crate::fx::seal::checks::STOP_UNCONFIRMED
-            ),
+            reason: format!("{reason}{}", boot_may_still_run_text()),
         },
         error => error,
     }
 }
 
-/// iii fx: whether `text`, an error or its record, names a sealed boot that may still run.
-fn leaves_a_boot(text: &str) -> bool {
-    text.contains(crate::fx::seal::checks::STOP_UNCONFIRMED)
+/// The end of the reason of a sealed start whose boot may still run.
+fn boot_may_still_run_text() -> String {
+    format!(
+        "; {}: the boot may still run",
+        crate::fx::seal::checks::STOP_UNCONFIRMED
+    )
+}
+
+fn error_of(code: &str, message: &str) -> OpError {
+    OpError {
+        code: code.to_string(),
+        message: message.to_string(),
+        cause: None,
+    }
+}
+
+/// iii fx: whether `error` leaves a sealed boot that may still run: an unconfirmed stop, or a
+/// start that [`boot_may_still_run`] marked. The code alone, quoted in another message, is not.
+fn leaves_a_boot(error: &OpError) -> bool {
+    error.code == crate::fx::seal::checks::STOP_UNCONFIRMED
+        || error.message.ends_with(&boot_may_still_run_text())
 }
 
 /// iii fx: `post_run` after a failed sealed start, when its `pre_run` ran and no boot of it may
@@ -2563,19 +2578,16 @@ pub(crate) async fn stop_for_up(
     stop.into_error(key)
 }
 
-/// iii fx: the containers of `results` whose sealed stop the adapter did not confirm, and what
-/// starts after each. They may still run, so no `up` starts them.
+/// iii fx: the containers of `results` whose sealed stop the adapter did not confirm, or whose
+/// sealed start it did not answer, and what starts after each. They may still run, so no `up`
+/// starts them.
 pub(crate) fn held_by_unconfirmed_stops<'a>(
     file: &ComposeFile,
     results: impl IntoIterator<Item = &'a ContainerResult>,
 ) -> std::collections::BTreeSet<String> {
     let mut held = std::collections::BTreeSet::new();
     for result in results {
-        if result
-            .error
-            .as_ref()
-            .is_some_and(|error| error.code == crate::fx::seal::checks::STOP_UNCONFIRMED)
-        {
+        if result.error.as_ref().is_some_and(leaves_a_boot) {
             held.insert(result.container.clone());
             held.extend(dag::transitive_dependents(file, &result.container));
         }
@@ -3785,12 +3797,14 @@ containers:
     }
 
     /// iii fx: a boot that may still run fails the operation for any container, as an
-    /// unconfirmed stop does; its error keeps the start's code.
+    /// unconfirmed stop does, and holds what starts after it; its error keeps the start's code.
+    /// Only the text that Compose adds says so, not the same code inside another message.
     #[test]
     fn a_boot_that_may_still_run_fails_the_operation_for_any_container() {
-        use crate::fx::seal::checks::{Refusal, START_REFUSED};
+        use crate::fx::seal::checks::{Refusal, START_REFUSED, STOP_UNCONFIRMED};
         let file = ComposeFile::parse(
-            "containers:\n  api: {worker: path://./api, required: false, fx: {sealed: true}}\n",
+            "containers:\n  api: {worker: path://./api, required: false, fx: {sealed: true}}\n  \
+             web: {worker: path://./web, required: false, start_after: [api]}\n",
             "/srv/app/worker-compose.yaml",
         )
         .unwrap();
@@ -3799,6 +3813,26 @@ containers:
         let held = boot_may_still_run(refused);
         assert_eq!(held.code(), START_REFUSED);
         assert!(fails_operation(&file, "api", &held), "{held}");
+        let result = |error: &ComposeError| ContainerResult {
+            container: "api".into(),
+            state: ChildStatus::Failed,
+            changed: false,
+            error: Some(OpError::from(error)),
+        };
+        assert_eq!(
+            held_by_unconfirmed_stops(&file, [&result(&held)]),
+            ["api".to_string(), "web".to_string()].into()
+        );
+
+        let quoted = sealed_refusal(
+            "api",
+            Refusal::new(
+                START_REFUSED,
+                format!("the adapter said: {STOP_UNCONFIRMED} elsewhere"),
+            ),
+        );
+        assert!(!fails_operation(&file, "api", &quoted), "{quoted}");
+        assert!(held_by_unconfirmed_stops(&file, [&result(&quoted)]).is_empty());
     }
 
     /// iii fx: a sealed start that gets no answer from the adapter may have booted. It runs no
