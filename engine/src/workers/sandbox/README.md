@@ -249,10 +249,10 @@ Compose ── one engine::fx::seal::events {"final": true} after revoke ──�
   `configuration::get` would fill it from the engine's environment. An `ensure` of the existing own
   entry replaces its name, description, schema, and metadata (accepted).
 - Every other function is refused with `FORBIDDEN`, and the message names the fx seal. The engine
-  logs each refusal at warn (worker, connection, function id cut to 256 bytes), once per
-  connection and function each minute, for at most 32 such pairs per run whatever its
-  connections, then one line for the rest; a full table evicts the run that logged last the
-  longest ago (`fx/seal/denials.rs`).
+  logs each refusal at warn (worker, connection, function id and namespace cut to 256 bytes),
+  once per connection, namespace, and function each minute, for at most 32 such keys per run
+  whatever its connections, then one line for the rest; a full table evicts the run that
+  logged last the longest ago (`fx/seal/denials.rs`).
 - Live evidence is in memory only. A lost control connection or a lease without a page suspends
   it; a continuous page makes it live again, and the connection that sends that page is the control
   connection from then on. An engine restart ends it: the Compose daemon ends with its engine.

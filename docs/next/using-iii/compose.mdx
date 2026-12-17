@@ -1253,9 +1253,9 @@ The seal opens only these functions to the worker:
   narrows the observer to the events of the `III_CONFIG_NAME` entry, whatever filters it gives.
 
 Every other function is refused with `FORBIDDEN`, and the refusal names the fx seal. The engine logs
-each refusal at warn with the worker and the function id, once per connection and function each
-minute. A run logs at most 32 such lines in a minute, whatever its connections. Then one more line
-says that the rest are not logged for a minute.
+each refusal at warn with the worker, the function id, and its namespace, once per connection,
+namespace, and function each minute. A run logs at most 32 such lines in a minute, whatever its
+connections. Then one more line says that the rest are not logged for a minute.
 
 The sealed listener has its own loopback port. Compose selects a free port when it starts the
 engine. When another process takes that port before the engine binds it, the engine stops, and

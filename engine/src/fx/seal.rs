@@ -710,7 +710,7 @@ impl Engine {
     }
 
     /// Logs at warn that the seal of `bond` refused `function_id` to the connection
-    /// `connection` (`what`: a call, an observer): once per connection and function in
+    /// `connection` (`what`: a call, an observer): once per connection and namespaced function in
     /// each [`denials::WINDOW`], for a few of them per run, so a refused sealed boot shows
     /// and a guest cannot flood the log.
     pub(crate) fn log_sealed_refusal(
@@ -721,9 +721,11 @@ impl Engine {
         function_id: &str,
         what: &'static str,
     ) {
+        let function_namespace = namespace.unwrap_or(DEFAULT_NAMESPACE);
         match self.fx_seal.denials.note(
             bond.seal_id.as_str(),
             connection,
+            function_namespace,
             function_id,
             Instant::now(),
         ) {
@@ -732,7 +734,7 @@ impl Engine {
                 namespace = %bond.namespace,
                 %connection,
                 function_id = denials::shown(function_id),
-                function_namespace = denials::shown(namespace.unwrap_or(DEFAULT_NAMESPACE)),
+                function_namespace = denials::shown(function_namespace),
                 refused = what,
                 "the fx seal refused a function to a sealed worker"
             ),

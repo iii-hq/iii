@@ -4,8 +4,8 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! When the engine logs a refusal of the seal: once per connection and function in each
-//! window, for a few of them per run, so a refused sealed boot shows and a guest cannot
+//! When the engine logs a refusal of the seal: once per connection and namespaced function in
+//! each window, for a few of them per run, so a refused sealed boot shows and a guest cannot
 //! flood the log, with more connections or more functions, or silence the refusals of
 //! other runs.
 
@@ -16,10 +16,11 @@ use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-/// How long a (connection, function) pair logs once.
+/// How long a (connection, namespace, function) key logs once.
 pub(crate) const WINDOW: Duration = Duration::from_secs(60);
 
-/// The (connection, function) pairs of one run logged in a window, whatever its connections.
+/// The (connection, namespace, function) keys of one run logged in a window, whatever its
+/// connections.
 /// One more line then says that the rest are not logged.
 const MAX_PER_RUN: usize = 32;
 
@@ -27,7 +28,7 @@ const MAX_PER_RUN: usize = 32;
 /// longest ago.
 const MAX_RUNS: usize = 1024;
 
-/// The bytes of a function id the table holds and the log shows.
+/// The bytes of a function id or namespace the table holds and the log shows.
 const MAX_FUNCTION_ID: usize = 256;
 
 /// What the engine logs for one refusal.
@@ -42,7 +43,7 @@ pub(crate) enum Refusal {
 }
 
 struct Run {
-    pairs: HashMap<(Uuid, String), Instant>,
+    pairs: HashMap<(Uuid, String, String), Instant>,
     suppressed: Option<Instant>,
     last: Instant,
 }
@@ -65,12 +66,13 @@ pub(crate) fn shown(function_id: &str) -> &str {
 }
 
 impl Denials {
-    /// What to log for the refusal of `function_id` to `connection` of the run `run` (its
-    /// seal id) at `now`.
+    /// What to log for the refusal of `function_id` in `namespace` to `connection` of the run
+    /// `run` (its seal id) at `now`.
     pub(crate) fn note(
         &self,
         run: &str,
         connection: Uuid,
+        namespace: &str,
         function_id: &str,
         now: Instant,
     ) -> Refusal {
@@ -95,7 +97,11 @@ impl Denials {
             suppressed: None,
             last: now,
         });
-        let key = (connection, shown(function_id).to_owned());
+        let key = (
+            connection,
+            shown(namespace).to_owned(),
+            shown(function_id).to_owned(),
+        );
         if held.pairs.get(&key).is_some_and(open) {
             return Refusal::Quiet;
         }
@@ -125,23 +131,31 @@ mod tests {
         let denials = Denials::default();
         let (one, two) = (Uuid::new_v4(), Uuid::new_v4());
         let start = Instant::now();
-        assert_eq!(denials.note("r", one, "a::b", start), Refusal::Log);
         assert_eq!(
-            denials.note("r", one, "a::b", start + WINDOW / 2),
+            denials.note("r", one, "default", "a::b", start),
+            Refusal::Log
+        );
+        assert_eq!(
+            denials.note("r", one, "default", "a::b", start + WINDOW / 2),
             Refusal::Quiet
         );
         assert_eq!(
-            denials.note("r", one, "a::c", start),
+            denials.note("r", one, "default", "a::c", start),
             Refusal::Log,
             "another function"
         );
         assert_eq!(
-            denials.note("r", two, "a::b", start),
+            denials.note("r", one, "other", "a::b", start),
+            Refusal::Log,
+            "the same function in another namespace"
+        );
+        assert_eq!(
+            denials.note("r", two, "default", "a::b", start),
             Refusal::Log,
             "another connection"
         );
         assert_eq!(
-            denials.note("r", one, "a::b", start + WINDOW),
+            denials.note("r", one, "default", "a::b", start + WINDOW),
             Refusal::Log,
             "the window ended"
         );
@@ -155,26 +169,26 @@ mod tests {
         for n in 0..MAX_PER_RUN {
             let connection = Uuid::new_v4();
             assert_eq!(
-                denials.note("r", connection, &n.to_string(), start),
+                denials.note("r", connection, "default", &n.to_string(), start),
                 Refusal::Log
             );
         }
         assert_eq!(
-            denials.note("r", Uuid::new_v4(), "more", start),
+            denials.note("r", Uuid::new_v4(), "default", "more", start),
             Refusal::Suppress
         );
         assert_eq!(
-            denials.note("r", Uuid::new_v4(), "again", start),
+            denials.note("r", Uuid::new_v4(), "default", "again", start),
             Refusal::Quiet
         );
         let other = Uuid::new_v4();
         assert_eq!(
-            denials.note("s", other, "more", start),
+            denials.note("s", other, "default", "more", start),
             Refusal::Log,
             "another run logs"
         );
         assert_eq!(
-            denials.note("r", other, "more", start + WINDOW),
+            denials.note("r", other, "default", "more", start + WINDOW),
             Refusal::Log
         );
     }
@@ -185,18 +199,21 @@ mod tests {
         let start = Instant::now();
         let connection = Uuid::new_v4();
         assert_eq!(
-            denials.note("first", connection, "a::b", start),
+            denials.note("first", connection, "default", "a::b", start),
             Refusal::Log
         );
         for n in 1..MAX_RUNS {
             let at = start + Duration::from_millis(n as u64);
             assert_eq!(
-                denials.note(&n.to_string(), connection, "a::b", at),
+                denials.note(&n.to_string(), connection, "default", "a::b", at),
                 Refusal::Log
             );
         }
         let late = start + WINDOW / 2;
-        assert_eq!(denials.note("new", connection, "a::b", late), Refusal::Log);
+        assert_eq!(
+            denials.note("new", connection, "default", "a::b", late),
+            Refusal::Log
+        );
         let runs = denials.runs.lock().unwrap();
         assert_eq!(runs.len(), MAX_RUNS);
         assert!(!runs.contains_key("first"), "the oldest left");
@@ -210,9 +227,12 @@ mod tests {
         let denials = Denials::default();
         let guest = Uuid::new_v4();
         let start = Instant::now();
-        assert_eq!(denials.note("r", guest, &long, start), Refusal::Log);
         assert_eq!(
-            denials.note("r", guest, &format!("{long}x"), start),
+            denials.note("r", guest, "default", &long, start),
+            Refusal::Log
+        );
+        assert_eq!(
+            denials.note("r", guest, "default", &format!("{long}x"), start),
             Refusal::Quiet,
             "one key past the cut"
         );
