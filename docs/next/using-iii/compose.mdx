@@ -1258,13 +1258,20 @@ These refusals, and the requirements above, are not retried: `restart` does not 
 - The adapter refuses the sealed start: `FX_SEAL_START_REFUSED`, with the adapter's S-code. No
   worker code ran.
 - The adapter does not answer the sealed start in time: `FX_SEAL_START_REFUSED`. The adapter's lease
-  stops a boot that started.
+  stops a boot that started. The reason adds `FX_SEAL_STOP_UNCONFIRMED: the boot may still run`.
+  When no attempt follows, the worker stays `failed` and holds that boot as an unconfirmed stop
+  (below), and the operation fails whatever `required` says.
 - A failure after the start: `FX_SEAL_PACKAGE_CHANGED`, an engine code such as `FX_SEAL_BUSY`, or no
   registration before `startup_timeout`. Compose takes the worker's access away, then stops the run.
   An answer to the sealed start that does not read, or that names no run of this seal, is
   `FX_SEAL_RECEIPT`: Compose takes the access away, and stops the run that the answer names only
   when that run is of this seal. Else it stops nothing, as that run can be another worker's, and the
-  adapter's lease stops a boot that started.
+  adapter's lease stops a boot that started. After a confirmed stop, Compose reads the evidence of
+  the run. When the engine did not take the run's receipt in time, or refused it, Compose sends that
+  evidence to the engine, as for the stop of a run (below). Before that point the engine has no run
+  for it: when the evidence holds a refusal, the start fails with `FX_SEAL_EVIDENCE_UNDELIVERED`,
+  and the reason keeps the number of refusals, the first one, and the code that the start had.
+  `restart` does not apply then.
 
 A diagnostic never shows a value of a variable or of the configuration.
 

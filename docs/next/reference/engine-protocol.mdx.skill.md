@@ -1529,7 +1529,10 @@ restarts. This is also true when the engine cannot read the table back after a f
 engine never empties a table it cannot read), and when it cannot sync the folder of the emptied
 table. The engine then logs the error code, and `engine::fx::breaches` returns
 `not_persisted: true`. It returns `false` again after a later write of the whole table succeeds, or
-after a later failed write empties the table and syncs its folder.
+after a later failed write empties the table and syncs its folder. Until then, every page of a
+worker whose breach changed after the table fell behind fails with `FX_BREACH_NOT_PERSISTED`, also a
+page with nothing new and a page that the engine refuses for another reason. So when the answer to
+one page is lost, the next page gives the same code.
 
 | Function                   | Input                     | Output                                                       |
 | -------------------------- | ------------------------- | ------------------------------------------------------------ |
@@ -1578,8 +1581,9 @@ operator. A listener without RBAC is the trust domain of the operator: any conne
 not sealed can clear the breach of another worker. On an RBAC listener, a session may call it only
 with a grant from the auth function or a match in `expose_functions`, and `forbidden_functions`
 denies it. The grant must also cover the `namespace` of the request. A call through an observer runs
-as the observing worker, with its session. The `by` field of an operator clear is the audit record
-of who cleared the breach. See
+as the observing worker, with its session, as they were when the activation started. This stays true
+when the observer is disposed, or another connection takes its id, before the call runs. The `by`
+field of an operator clear is the audit record of who cleared the breach. See
 [Trusted and RBAC listeners](../creating-workers/worker-manager#trusted-and-rbac-listeners).
 
 ## Worker tiers
