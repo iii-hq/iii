@@ -14,7 +14,7 @@
 #   fxmixed          SEALED: RO folder + RW folder + exact RO file + exact RW file (the mixed run)
 #   fxplain          VM worker, NOT sealed: the no-seal regression
 #   fxslow           VM worker: case CB2 stops its second build with compose::down
-#   state            SEALED real registry worker (case C15, only with --state-version)
+#   state            SEALED real registry worker + RW folder data/state (case C15, only with --state-version)
 namespace: fxproof
 startup_timeout: 300s
 stop_timeout: 10s
@@ -95,6 +95,9 @@ containers:
   # >>> state
   # Case C15 only, with the state_version input: an fx-enabled `state` release built from the R7
   # SDKs (0.23.6-fx.1 predates R6 and R7). Without that input the case is gated.
+  # The RW folder grant: Compose has no `mounts` key. The package's interface.json claims
+  # read/write/delete of the folder at `adapter.config.file_path`; the value set here is an
+  # operator value, so the seal gets one writable directory mount for data/state.
   state:
     worker: package://state
     version: "@@STATE_VERSION@@"
