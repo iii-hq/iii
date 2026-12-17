@@ -4,7 +4,8 @@
 # usage: build.sh <iii-src> <workers-src> <out-dir>
 #   <iii-src>      iii checkout (engine + Compose, Python SDK)
 #   <workers-src>  iii-hq/workers checkout (sandbox-libkrun, iii-jail)
-#   <out-dir>      gets bin/iii, adapter/sandbox-libkrun, adapter/iii-jail.built, wheels/*.whl, build.json
+#   <out-dir>      gets bin/iii, adapter/sandbox-libkrun, adapter/iii-jail.built, wheels/*.whl,
+#                  fxproof/fxthread, build.json
 #
 # The adapter is built as the release builds it (.deploy/workers.yaml of workers: features
 # embed-init and embed-libkrunfw, scripts/build-init.sh first, the toolchain of
@@ -12,6 +13,7 @@
 # time), `release` (the release profile as is) or `debug`. Run on a disposable runner only.
 set -euo pipefail
 
+here=$(cd "$(dirname "$0")" && pwd)
 iii_src=$(cd "$1" && pwd)
 workers_src=$(cd "$2" && pwd)
 out=$3
@@ -31,7 +33,7 @@ case $profile in
   *) echo "build.sh: FXPROOF_PROFILE=$profile" >&2; exit 2 ;;
 esac
 
-mkdir -p "$out"/{bin,adapter,wheels}
+mkdir -p "$out"/{bin,adapter,wheels,fxproof}
 out=$(cd "$out" && pwd)
 
 echo "::group::toolchains"
@@ -58,6 +60,13 @@ target=${CARGO_TARGET_DIR:-$workers_src/sandbox-libkrun/target}
 install -m 0755 "$target/$dir/sandbox-libkrun" "$out/adapter/sandbox-libkrun"
 # The adapter writes iii-jail beside itself at run time; this copy is for the build record only.
 install -m 0644 "$target/$arch-unknown-linux-musl/release/iii-jail" "$out/adapter/iii-jail.built"
+echo "::endgroup::"
+
+echo "::group::fxthread (static musl, one thread)"
+# The workers toolchain already has the musl target and links it with rust-lld, as iii-jail.
+(cd "$workers_src/sandbox-libkrun" && rustc --edition 2021 -C opt-level=2 -C strip=symbols -C linker=rust-lld \
+  --target "$arch-unknown-linux-musl" -o "$out/fxproof/fxthread" "$here/fxthread.rs")
+chmod 0755 "$out/fxproof/fxthread"
 echo "::endgroup::"
 
 echo "::group::Python SDK wheels"

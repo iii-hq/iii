@@ -3,7 +3,8 @@
 `fxproof::allowed` and `fxproof::whoami` have a case in cases.json, so fx::check grades them
 `confirmed`; under a live seal the engine counts them `enforced`. The `denied_*` functions have
 no case and no effect type: their lines never run in the check, so they stay `declared` and the
-check records no ERROR. They do what the seal must refuse.
+check records no ERROR. They do what the seal must refuse. `fxproof::thread` has no case either
+(`declared`): it runs `fxthread`, a static musl program that build.sh builds beside main.py.
 """
 
 import hashlib
@@ -12,6 +13,7 @@ import platform
 import re
 import socket
 import stat
+import subprocess
 import urllib.request
 from pathlib import Path
 
@@ -112,6 +114,16 @@ def whoami(payload):
     }
 
 
+def thread(payload):
+    # A static musl program that starts and joins one thread: musl's pthread_create clones with
+    # CLONE_DETACHED, which the boundary's syscall filter must allow. No case: graded declared.
+    try:
+        done = subprocess.run([str(Path(__file__).with_name("fxthread"))], capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as error:
+        return {"rc": None, "error": f"{type(error).__name__}: {error}"[:300]}
+    return {"rc": done.returncode, "stderr": done.stderr.decode(errors="replace")[-300:]}
+
+
 # ---- no case below this line: the seal must refuse what these do -------------------------
 
 
@@ -171,6 +183,7 @@ def denied_ops(payload):
 
 worker.register_function("fxproof::allowed", allowed)
 worker.register_function("fxproof::whoami", whoami)
+worker.register_function("fxproof::thread", thread)
 worker.register_function("fxproof::denied_net", denied_net)
 worker.register_function("fxproof::denied_mount", denied_mount)
 worker.register_function("fxproof::denied_ops", denied_ops)
