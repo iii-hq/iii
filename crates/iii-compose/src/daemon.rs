@@ -584,6 +584,18 @@ fn explain_update_cycle(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
+    // The name lands in terminal output: a control character in it must not
+    // move the cursor or recolour what follows.
+    let file: String = file
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect();
     crate::dag::explain_cycle(error, declared, &file, resolved)
 }
 
@@ -2161,14 +2173,18 @@ impl Daemon {
             .await
             .and_then(|result| result);
         if let Err(error) = acquired {
-            for (worker, (from, to)) in &changed_versions {
-                let detail = format!(
-                    "{}: {error}",
-                    version_message("Update failed", from.as_deref(), to)
-                );
-                crate::report::update_failed(path, &operation_id, worker, &detail);
-                if let Some(operation) = crate::operation::active(&operation_id) {
-                    operation.emit(Some(worker), "failed", detail).await;
+            // A staging's rows are settled by its guard: the engine update
+            // prints the cause once, and a cancelled one leaves them cancelled.
+            if !staging {
+                for (worker, (from, to)) in &changed_versions {
+                    let detail = format!(
+                        "{}: {error}",
+                        version_message("Update failed", from.as_deref(), to)
+                    );
+                    crate::report::update_failed(path, &operation_id, worker, &detail);
+                    if let Some(operation) = crate::operation::active(&operation_id) {
+                        operation.emit(Some(worker), "failed", detail).await;
+                    }
                 }
             }
             return Err(error);
@@ -5163,6 +5179,44 @@ containers:
                  start_after in worker-compose.yaml"
             ),
             "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_update_cycle_escapes_control_characters_in_the_file_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A name that would clear the screen if printed verbatim.
+        let path = tmp.path().join("worker\u{1b}[2J.yaml");
+        let text = concat!(
+            "containers:\n",
+            "  ade:\n    worker: package://ade\n    version: latest\n",
+            "    start_after: [harness]\n",
+            "  harness:\n    worker: package://harness\n    version: latest\n",
+        );
+        let compose = crate::ComposeFile::parse(text, &path).unwrap();
+        let (roots, plan) = plan_update_of(
+            &compose,
+            "harness",
+            vec![
+                registry_node("harness", "1.11.6"),
+                registry_node("ade", "1.16.0"),
+            ],
+            vec![("harness".to_string(), "ade".to_string())],
+        )
+        .await
+        .unwrap();
+        let resolved = resolved_edges(&plan);
+        let edit = apply_update_plan(text, &compose, &BTreeMap::new(), &roots, plan).unwrap();
+
+        let message = crate::ComposeFile::parse(&edit.edited, &path)
+            .map_err(|error| explain_update_cycle(error, &compose, &path, &resolved))
+            .unwrap_err()
+            .to_string();
+
+        assert!(!message.contains('\u{1b}'), "{message:?}");
+        assert!(
+            message.contains("start_after in worker\\u{1b}[2J.yaml"),
+            "{message}"
         );
     }
 

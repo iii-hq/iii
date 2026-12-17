@@ -3464,8 +3464,10 @@ const UPDATE_ROW_FIXTURES: [&str; 4] = [
 
 /// Fixtures that only exist on Unix: their registry serves a Unix binary.
 #[cfg(unix)]
-const UNIX_UPDATE_ROW_FIXTURES: [&str; 1] =
-    ["a_staged_update_settles_every_row_it_opened_as_prepared"];
+const UNIX_UPDATE_ROW_FIXTURES: [&str; 2] = [
+    "a_staged_update_settles_every_row_it_opened_as_prepared",
+    "a_staged_update_whose_download_fails_leaves_the_cause_to_the_engine_update",
+];
 #[cfg(not(unix))]
 const UNIX_UPDATE_ROW_FIXTURES: [&str; 0] = [];
 
@@ -3491,6 +3493,76 @@ fn update_row_fixtures_pass_each_in_its_own_process() {
             output.status.success() && stdout.contains("1 passed"),
             "{fixture}:\n{stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "subprocess fixture: reads the process-wide console"]
+async fn a_staged_update_whose_download_fails_leaves_the_cause_to_the_engine_update() {
+    use serde_json::json;
+    use sha2::Digest;
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("worker-compose.yaml");
+    std::fs::write(
+        &path,
+        "containers:\n  harness:\n    worker: package://harness\n    version: latest\n",
+    )
+    .unwrap();
+    let server = MockServer::start().await;
+    let archive = binary_archive();
+    let nodes: Vec<_> = [("harness", "1.11.6"), ("ade", "1.16.0")]
+        .into_iter()
+        .map(|(name, version)| {
+            json!({"name": name, "version": version, "type": "binary",
+                "binaries": {(crate::registry::host_target()): {
+                    "url": format!("{}/{name}.tar.gz", server.uri()),
+                    "sha256": hex::encode(sha2::Sha256::digest(&archive))}}})
+        })
+        .collect();
+    // Every artifact download fails.
+    Mock::given(matchers::method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path("/resolve"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                json!({"graph": nodes, "edges": [{"from": "harness", "to": "ade"}]}),
+            ),
+        )
+        .mount(&server)
+        .await;
+    let daemon = crate::daemon::Daemon::start(
+        "ws://127.0.0.1:1/ws".into(),
+        format!("staged-download-{}", uuid::Uuid::new_v4()),
+        None,
+        crate::daemon::EnginePolicy::External,
+    );
+    let cache = tempfile::tempdir().unwrap();
+    let workers = ["harness@latest".to_string()];
+    let result = crate::state::TEST_PACKAGE_CACHE
+        .scope(
+            cache.path().to_path_buf(),
+            crate::registry::TEST_REGISTRY.scope(
+                server.uri(),
+                daemon.stage_update(&path, &workers, "staged-download".into()),
+            ),
+        )
+        .await;
+    daemon.shutdown().await;
+
+    assert!(result.is_err(), "a failed download must not stage");
+    // The engine update prints the cause; the rows only read as failed.
+    for worker in ["harness", "ade"] {
+        let state = update_row_state(&path, "staged-download", worker);
+        assert!(
+            matches!(&state, UpdateState::Error(text) if text == "Update failed"),
+            "{worker}: {state:?}"
         );
     }
 }
