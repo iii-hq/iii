@@ -1364,7 +1364,8 @@ the call. An unconfirmed stop (below) fails the call whatever `required` says.
 `restart` applies to the failures that follow, and each attempt is a new sealed start:
 
 - The adapter does not answer `adapter::info`: it is not running, or it restarts:
-  `FX_SEAL_ADAPTER_UNAVAILABLE`. No worker code ran.
+  `FX_SEAL_ADAPTER_UNAVAILABLE`. An adapter that is up but has not registered `adapter::info` yet
+  gets up to 10 s first. No worker code ran.
 - The adapter refuses the sealed start: `FX_SEAL_START_REFUSED`, with the adapter's S-code. No
   worker code ran.
 - The adapter does not answer the sealed start in time: `FX_SEAL_START_REFUSED`. The adapter's lease

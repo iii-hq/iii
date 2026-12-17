@@ -2034,9 +2034,12 @@ async fn sealed_preflight_inner(
         ));
     }
     let transport = sealed_transport(ctx, key);
-    let (limits, adapter) = crate::fx::seal::run::check_adapter_named(&transport)
-        .await
-        .map_err(|refusal| sealed_refusal(key, refusal))?;
+    // An adapter that Compose reports ready has registered as a worker, maybe not yet its
+    // `adapter::info`: the start waits for that as an unsealed one does.
+    let (limits, adapter) =
+        crate::fx::seal::run::check_adapter_registered(&transport, crate::sandbox::INFO_RETRY)
+            .await
+            .map_err(|refusal| sealed_refusal(key, refusal))?;
     // Compose finds an earlier run by the VM id it derives from the state key, which only the
     // adapters it knows give: for another, no answer says that no earlier run is left.
     if !crate::sandbox::derives_vm_ids(&adapter) {
@@ -4087,6 +4090,41 @@ containers:
                 "{error}"
             );
         }
+    }
+
+    /// iii fx: Compose reports the adapter ready once it registers as a worker, which can be before
+    /// it registers `adapter::info`. A sealed start in that window waits for it, then goes on.
+    #[tokio::test]
+    async fn a_sealed_start_waits_for_an_adapter_that_registers_adapter_info_late() {
+        use crate::sandbox::tests::{answered, not_found, refused};
+        let first_ask = std::sync::OnceLock::new();
+        let mut parts = SealedParts::with_engine(move |function, _| match function {
+            // `adapter::info` registers 300 ms after the first ask.
+            "sandbox-libkrun::adapter::info"
+                if first_ask.get_or_init(std::time::Instant::now).elapsed()
+                    < Duration::from_millis(300) =>
+            {
+                not_found()
+            }
+            "sandbox-libkrun::adapter::info" => answered(serde_json::json!({
+                "adapter": "sandbox-libkrun", "adapter_version": "0.6.0",
+                "contract": {"major": 1, "minor": 8},
+                "features": [iii_sandbox_contract::FEATURE_WORKER_SEAL],
+            })),
+            "sandbox-libkrun::worker::status" => {
+                refused(iii_sandbox_contract::SandboxErrorCode::S504, 0)
+            }
+            _ => answered(serde_json::json!({ "workers": [] })),
+        })
+        .await;
+        parts.file.containers.get_mut("api").unwrap().scripts.run =
+            Some("iii call sandbox::start worker=api".into());
+        parts
+            .engine
+            .set_seal_control(crate::managed_engine::SealControl::for_tests(
+                parts.dir.path(),
+            ));
+        sealed_preflight(&parts.ctx(), "api").await.unwrap();
     }
 
     /// iii fx: a sealed start whose probe of an earlier run gets no answer goes no further: no
