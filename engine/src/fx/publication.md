@@ -4,7 +4,7 @@ A function name selects a route, not a publication. On a connection declaring
 `fx.publication.v1`, the SDK generates a fresh canonical UUID for **each** wire
 registration attempt, including reconnects. The SDK sends no registration
 before it has read the connection's `WorkerRegistered`, so the one frame of a
-function on a connection already carries its UUID: no legacy frame precedes it,
+registration on a connection already carries its UUID: no legacy frame precedes it,
 and no publication-less window exists for a call to race. The engine echoes it with the
 effective (possibly prefixed or rewritten) function ID and namespace. A refusal
 names the rejected attempt; revocation names the old accepted publication. The

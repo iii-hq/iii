@@ -31,7 +31,7 @@ Register the worker with a iii instance, returns a connected worker client.
 Blocks up to 30 seconds for the WebSocket connection to be established.
 If the engine is not reachable in time, a warning is logged and the
 client is returned anyway; it keeps retrying in the background and
-flushes registrations once connected. Use
+flushes registrations once the engine accepted the connection. Use
 ``add_connection_state_listener`` to observe the actual transition.
 
 The SDK reads `III_FX` once and sends it to the engine as `fx`. A nonempty value is a JSON object

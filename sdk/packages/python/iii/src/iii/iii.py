@@ -1012,7 +1012,7 @@ class III:
             if ws is not None:
                 # The socket failed after the handshake, before the receive
                 # loop started (e.g. a proxy reload closed it while the
-                # registrations were replayed). Keeping it in `_ws` would end
+                # queued frames were flushed). Keeping it in `_ws` would end
                 # the reconnect loop (`while not self._ws`) with no receiver:
                 # the same zombie as iii-hq/iii#2180.
                 if self._ws is ws:
@@ -1112,34 +1112,36 @@ class III:
         # of this worker leave the queue (as the Node SDK).
         pending, self._queue = self._queue, []
         held: list[dict[str, Any]] = []
-        for queued_msg in pending:
-            if queued_msg.get("type") in _OBSERVE_FAMILY:
-                # Sent once `WorkerRegistered` says this engine supports observe.
-                self._held_observe_frames.append(queued_msg)
-                continue
-            if self._waits_for_hello(queued_msg):
-                held.append(queued_msg)
-                continue
-            if self._ws:
-                try:
-                    # Replay must surface a dead transport to _do_connect;
-                    # _send would requeue on a non-OPEN socket and let setup
-                    # falsely succeed, resetting the retry budget forever.
-                    await self._send_json(self._ws, self._prepare_json(queued_msg))
-                except InvocationError as error:
-                    if error.code != "payload_too_large":
-                        raise
-                    log.warning("Queued JSON rejected: %s", error)
-                    invocation_id = queued_msg.get("invocation_id")
-                    pending_call = (
-                        self._pending.pop(invocation_id, None)
-                        if isinstance(invocation_id, str)
-                        else None
-                    )
-                    if pending_call and not pending_call.future.done():
-                        pending_call.future.set_exception(error)
-        # Older than anything queued during the flush.
-        self._queue[:0] = held
+        try:
+            for queued_msg in pending:
+                if queued_msg.get("type") in _OBSERVE_FAMILY:
+                    # Sent once `WorkerRegistered` says this engine supports observe.
+                    self._held_observe_frames.append(queued_msg)
+                    continue
+                if self._waits_for_hello(queued_msg):
+                    held.append(queued_msg)
+                    continue
+                if self._ws:
+                    try:
+                        # Replay must surface a dead transport to _do_connect;
+                        # _send would requeue on a non-OPEN socket and let setup
+                        # falsely succeed, resetting the retry budget forever.
+                        await self._send_json(self._ws, self._prepare_json(queued_msg))
+                    except InvocationError as error:
+                        if error.code != "payload_too_large":
+                            raise
+                        log.warning("Queued JSON rejected: %s", error)
+                        invocation_id = queued_msg.get("invocation_id")
+                        pending_call = (
+                            self._pending.pop(invocation_id, None)
+                            if isinstance(invocation_id, str)
+                            else None
+                        )
+                        if pending_call and not pending_call.future.done():
+                            pending_call.future.set_exception(error)
+        finally:
+            # Older than anything queued during the flush; kept if it failed.
+            self._queue[:0] = held
 
         self._receiver_task = asyncio.create_task(self._receive_loop())
         self._set_connection_state("connected")
@@ -1298,15 +1300,22 @@ class III:
 
     async def _send(self, msg: Any) -> None:
         payload = self._prepare_json(msg)
-        if self._ws and self._ws.state.name == "OPEN":
-            if self._registered_on_connection:
+        data: dict[str, Any] | None = None
+        waited = False
+        while self._ws and self._ws.state.name == "OPEN":
+            if self._registered_on_connection and (waited or not self._frame_sends):
                 await self._send_json(self._ws, payload)
                 return
-            data = json.loads(payload)
+            data = data if data is not None else json.loads(payload)
             if not self._waits_for_hello(data):
                 await self._send_json(self._ws, payload)
                 return
-        else:
+            if not self._registered_on_connection:
+                break
+            # The registrations scheduled at the hello go out before this call.
+            waited = True
+            await asyncio.wait(list(self._frame_sends))
+        if data is None:
             data = json.loads(payload)
         if len(self._queue) >= MAX_QUEUE_SIZE:
             log.warning("Message queue full, dropping oldest message")
@@ -1342,9 +1351,21 @@ class III:
                 and isinstance(invocation_id, str) and invocation_id not in self._pending
             ):
                 continue  # the caller stopped waiting (timeout, cancel): not sent late
-            elif self._send_frame(self._prepare_json(frame)) is None:
+            elif self._send_frame(self._prepare_json(frame), self._held_frame_failed(frame)) is None:
                 self._queue[:0] = pending[index:]  # closed: the next connection sends them
                 return
+
+    def _held_frame_failed(self, frame: dict[str, Any]) -> Callable[[BaseException], None]:
+        def failed(error: BaseException) -> None:
+            if isinstance(error, websockets.ConnectionClosed):
+                self._queue.append(frame)  # the next connection sends it after its hello
+                return
+            invocation_id = frame.get("invocation_id")
+            pending_call = self._pending.pop(invocation_id, None) if isinstance(invocation_id, str) else None
+            if pending_call and not pending_call.future.done():
+                pending_call.future.set_exception(error)
+
+        return failed
 
     def _enqueue(self, msg: Any) -> None:
         data = json.loads(self._prepare_json(msg))
@@ -4600,7 +4621,7 @@ def register_worker(address: str | None = None, options: InitOptions | None = No
     Blocks up to 30 seconds for the WebSocket connection to be established.
     If the engine is not reachable in time, a warning is logged and the
     client is returned anyway; it keeps retrying in the background and
-    flushes registrations once connected. Use
+    flushes registrations once the engine accepted the connection. Use
     ``add_connection_state_listener`` to observe the actual transition.
 
     iii compose can set ``III_FX`` with a ``ceiling``, ``tiers``, or both.

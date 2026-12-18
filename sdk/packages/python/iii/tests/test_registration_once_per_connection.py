@@ -130,3 +130,21 @@ def test_call_queued_while_disconnected_follows_the_registration(engine_factory,
     assert len(sent(engine, 1)) == 1
     registered = engine.frames(1).index(sent(engine, 1)[0])
     assert registered < calls_to(engine, NAME, 1)[0]
+
+
+def test_call_ready_before_the_hello_step_follows_the_registration(engine_factory, connect) -> None:
+    # The call's task is ready before the receive loop handles the hello and runs after it.
+    engine = engine_factory("silent")
+    client = connect(engine, wait_registered=False)
+    client.register_function(NAME, lambda _: None)
+    loop_barrier(client)
+
+    async def race() -> None:
+        call = asyncio.ensure_future(client._send({"type": "invokefunction", "function_id": NAME, "data": {}}))
+        client._on_engine_features(FEATURES)
+        await call
+
+    client._run_on_loop(race())
+    wait_until(lambda: calls_to(engine, NAME, 0), what="the call")
+    registered = engine.frames(0).index(sent(engine, 0)[0])
+    assert registered < calls_to(engine, NAME, 0)[0]
