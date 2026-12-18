@@ -265,10 +265,12 @@ iii call compose::up frozen=true
 | Field       | Description                                                                                  |
 | ----------- | -------------------------------------------------------------------------------------------- |
 | `file`      | The project to start.                                                                        |
-| `container` | Starts that worker and the workers it depends on, and nothing else.                          |
+| `container` | Starts that worker and the workers it depends on, and nothing else. Of an edit of the file, it restarts only those workers, and the VMs of a sandbox adapter among them; it removes every worker that the file no longer declares. |
 | `frozen`    | Requires a current lock for the selected compose file and does not resolve package selectors when `true`. |
 
-Workers that are already ready stay as they are. A container with no build yet gets
+`compose::up` reads the compose file again and applies an edit of it first: see
+[Applying an edit of the compose file](#applying-an-edit-of-the-compose-file). Workers that are
+ready and did not change stay as they are. A container with no build yet gets
 [its first build](../understanding-iii/compose#the-first-build) before it runs.
 
 #### compose::up failures
@@ -521,27 +523,84 @@ See [Restarting the sandbox adapter](../understanding-iii/compose#restarting-the
 
 Compose holds a project's compose file as it read it when it loaded the project, and it does not
 watch the file. An edit of the file by hand, such as a new `environment` value, does not reach a
-running worker. To start every worker from the edited file, check the file, then restart the whole
-project:
+running worker until a call reads the file again. To apply the edit, run `compose::up`:
 
 ```bash
-# Check the edited file. The restart refuses a file that is not YAML before it stops anything,
-# but a file that parses and does not load leaves the project stopped.
-iii call compose::validate
-
-# Stop the project, read the file again, and start the project from it.
-iii call compose::restart
+iii call compose::up
 ```
 
+`compose::up` reads the file again and checks all of it before it stops anything. A file that does
+not load is refused with the error of a load, such as `INVALID_COMPOSE_FILE` or
+`UNKNOWN_DEPENDENCY`, and every worker keeps running. Then `compose::up` compares each worker's
+declaration in the file with the declaration that Compose holds:
+
+| In the file on disk                      | What `compose::up` does                                                                             |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| The worker, with the same declaration    | Nothing: the worker keeps running.                                                                  |
+| The worker, with a changed declaration   | Stops the running worker, then starts it from the new declaration. Dependencies restart first.      |
+| A worker that Compose does not hold      | Starts the worker.                                                                                  |
+| No entry for a worker that Compose holds | Stops the worker and removes it from the project, as `compose::remove` does. |
+
+Then Compose holds the new file, and `compose::up` starts every declared worker that does not run.
+
+The removal of a worker that has no entry stops the worker, deletes its build folder
+`.iii/build/<key>/`, and destroys its VM. The data of the VM stays. `docker compose up` keeps such
+a container running, and removes it only with `--remove-orphans`. To keep a worker, keep its entry
+in the file.
+
+- A changed declaration is a change of any key of the worker's entry, or of a file-level value
+  that the worker takes: `startup_timeout`, `required_default`, `fx.stale`, `fx.tiers`, and the
+  grade ceiling that `fx.trust.authors` gives the worker. A changed `stop_timeout` restarts no
+  worker: it applies to the next stop.
+- A new value in an `env_file`, and a change in the worker's own files, such as its code or its
+  `interface.json`, are not a change of the declaration. They apply at the worker's next start, such
+  as `compose::restart worker=<key>`.
+- A changed worker that does not run, such as a `failed` worker, is not stopped. It starts from the
+  new declaration when `compose::up` starts it.
+- The restart of a worker does not restart the workers that start after it, as
+  `compose::restart worker=<key>` does not.
+- `compose::up container=<key>` restarts only the changed workers among that worker and the workers
+  it depends on. Another changed worker keeps running its previous declaration until a
+  `compose::up` that starts it, such as `compose::up` without a container. The removal of a worker
+  that has no entry applies all the same. When the edit restarts or removes a sandbox adapter,
+  `compose::up` also starts the VMs that the adapter hosted again.
+- When the change gives a worker a new package `version`, Compose builds the new package while the
+  worker still runs, as `compose::add` does. When that build fails, the worker keeps running on its
+  previous build and declaration, the call fails with `BUILD_FAILED`, and the next `compose::up`
+  tries again. A VM worker whose sandbox adapter restarts in the same call cannot keep running: it
+  builds when it starts again, and stays down when that build fails.
+- When the restart of a changed worker fails, the worker stays `failed`, and the same `compose::up`
+  does not start it again. A worker that is not required is named in `not_required_failures`. A
+  required worker fails the call with its code, as a `compose::restart` of that worker does, the
+  workers that start after it do not start, and nothing is rolled back.
+- When a `compose::up` is cancelled before it restarts a changed worker, that worker keeps running
+  its previous declaration, and the next `compose::up` restarts it.
+- A sealed worker that changed gets a new sealed run with a new seal: see
+  [A sealed worker](#a-sealed-worker). The live run never changes.
+
+A change that applies to the whole project and not to one worker is refused before anything stops:
+
+| Change                  | Code                       | To apply it                                            |
+| ----------------------- | -------------------------- | ------------------------------------------------------ |
+| The project `namespace` | `PROJECT_RESTART_REQUIRED` | Restart the whole project: `iii call compose::restart` |
+| The `engine:` section   | `ENGINE_RESTART_REQUIRED`, or `ENGINE_SECTION_REQUIRES_MANAGED_START` when Compose uses an engine that it did not start | Start Compose again                                    |
+
+Other calls that read the file:
+
+- `compose::restart` without a worker stops the project, reads the file again, and starts the
+  project from it. It refuses a file that is not YAML before it stops anything, but a file that
+  parses and does not load leaves the project stopped: check the file with `compose::validate`
+  first.
 - A new start of Compose, such as `iii compose --up`, also reads the file.
-- `compose::up`, also after `compose::down`, and a `compose::restart` of one worker start from the
-  declarations Compose holds. They read the file on disk only to check it and to resolve its
-  packages, and they fail when it does not load. A worker restarted alone keeps the values Compose
-  holds. Each start reads its `env_file` again.
+- `compose::restart worker=<key>` restarts the worker from the declaration that Compose holds. It
+  does not apply an edit of the file, as `docker compose restart` does not. It reads the file only
+  to check it and to resolve its packages, and it fails when the file does not load. Each start
+  reads its `env_file` again.
 - When `compose::add` or `compose::remove` changes the file, Compose then holds the file as it is
   on disk, with that change. The call starts, restarts, or stops the workers its change touches,
-  then starts every declared worker that is not running, from that file. An edit of a running worker
-  applies at its next start.
+  then starts every declared worker that is not running, from that file. An edit by hand of another
+  running worker applies at that worker's next start: as Compose then holds the edited declaration,
+  `compose::up` does not restart the worker.
 - A `compose::update` that restarts the project reads the file again.
 
 ### Updating workers
@@ -1525,8 +1584,11 @@ adapter, do not start the worker again, nor the workers that start after it. A c
 seal. When the stop before that restart is not confirmed, the new run does not start. An edit
 restarts a worker before the workers that start after it, and it does not start those again while a
 stop of the worker is unconfirmed, from this edit or from before. An edit of the file by hand
-reaches the worker only at a start after Compose holds the edited file: see
-[Applying an edit of the compose file](#applying-an-edit-of-the-compose-file).
+restarts the worker at the next `compose::up`: see
+[Applying an edit of the compose file](#applying-an-edit-of-the-compose-file). Compose revokes the
+live run as reconfigured and stops it, then starts a new sealed run from the new declaration, with
+every check of a sealed start. When a check refuses the new start, the previous run does not come
+back: the worker stays `failed` with the code, and `required` applies as for a restart.
 
 An unconfirmed stop fails the operation, whatever `required` says. The stop stays unconfirmed until
 the adapter says that the run ended: a later `compose::down`, `compose::remove`, restart, or `up`
@@ -2115,7 +2177,7 @@ argument, answers `invocation_failed` with a message that starts `handler error:
 | Packages            | `REGISTRY_UNREACHABLE`, `PACKAGE_NOT_RESOLVED`, `PACKAGE_NOT_INSTALLED`, `PACKAGE_DOWNLOAD_FAILED`, `PACKAGE_DIGEST_MISMATCH`, `PACKAGE_ARTIFACT_EMPTY`, `REGISTRY_NAME_REFUSED`, `REGISTRY_AUTH_FAILED`, `REGISTRY_CREDENTIALS_INVALID`, `UNSUPPORTED_PACKAGE_KIND`, `UNSUPPORTED_PLATFORM`, `BUNDLE_NEEDS_A_VM`                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Start and readiness | `SPAWN_FAILED`, `HOOK_SPAWN_FAILED`, `HOOK_FAILED`, `HOOK_TIMEOUT`, `STARTUP_TIMEOUT`, `CHILD_EXITED_BEFORE_REGISTRATION`, `WORKER_IGNORED_NAMESPACE`, `WORKER_NAME_MISMATCH`, `FUNCTIONS_IN_WRONG_NAMESPACE`, `CONTAINER_NAME_TAKEN`, `CONFIG_FETCH_FAILED`, `CONFIG_PUBLISH_FAILED`, `ENGINE_CALL_FAILED`, `PROJECT_DID_NOT_START`, `INTERFACE_STALE`                                                                                                                                                                                                                                                                                                                                                                                                       |
 | Managed engine      | `ENGINE_SECTION_REQUIRES_MANAGED_START`, `ENGINE_ALREADY_OWNED`, `ENGINE_RESTART_REQUIRED`, `ENGINE_WORKER_IS_INJECTED`, `UNSUPPORTED_ENGINE_WORKER`, `INVALID_ENGINE_WORKER_CONFIG`, `INVALID_MANAGED_ENGINE_URL`, `MANAGED_ENGINE_ENDPOINT_MISMATCH`, `MANAGED_ENGINE_LISTENER_UNAVAILABLE`, `ENGINE_SPAWN_FAILED`, `ENGINE_STARTUP_TIMEOUT`, `ENGINE_EXITED`                                                                                                                                                                                                                                                                                                                                                                                               |
-| Daemon and project  | `NO_COMPOSE_FILE`, `COMPOSE_FILE_AMBIGUOUS`, `WRONG_DAEMON`, `INVALID_NAMESPACE`, `UNKNOWN_CONTAINER`, `UNKNOWN_PROJECT`, `INVALID_STATE_FILE`, `STATE_DIR_UNAVAILABLE`, `DAEMON_ALREADY_SERVING`, `DAEMON_NAMESPACE_TAKEN`, `PROJECT_BUSY`, `IO_ERROR`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Daemon and project  | `NO_COMPOSE_FILE`, `COMPOSE_FILE_AMBIGUOUS`, `WRONG_DAEMON`, `INVALID_NAMESPACE`, `UNKNOWN_CONTAINER`, `UNKNOWN_PROJECT`, `PROJECT_RESTART_REQUIRED`, `INVALID_STATE_FILE`, `STATE_DIR_UNAVAILABLE`, `DAEMON_ALREADY_SERVING`, `DAEMON_NAMESPACE_TAKEN`, `PROJECT_BUSY`, `IO_ERROR`                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | VM workers          | `VM_SCRIPTS_MISSING`, `SANDBOX_ADAPTER_NOT_DECLARED`, `SANDBOX_ADAPTER_TOO_OLD`, `SANDBOX_BUILD_UNSUPPORTED`, `SANDBOX_BINARY_UNSUPPORTED`, `SANDBOX_RUN_NOT_A_VM_WORKER`, `SANDBOX_BINARY_WITHOUT_BASE_IMAGE`, `SANDBOX_BUILD_WITHOUT_RUN`, `SANDBOX_RUN_WITHOUT_BUILD`, `SANDBOX_WORKER_MISMATCH`, `SANDBOX_UNSUPPORTED_PLATFORM`, `SANDBOX_CONTRACT_UNSUPPORTED`, `BUILD_INPUT_CHANGED`, `BUILD_FAILED`, `OPERATION_CANCELLED`                                                                                                                                                                                                                                                                                                                             |
 | Sealed workers      | `FX_SEALED_NEEDS_VM`, `FX_SEALED_ADAPTER`, `FX_SEALED_RESERVED_ENV`, `FX_SEAL_NEEDS_MANAGED_ENGINE`, `FX_SEAL_ADAPTER_UNSUPPORTED`, `FX_SEAL_ADAPTER_UNAVAILABLE`, `FX_SEAL_NOT_COMPILED`, `FX_SEAL_WRITABLE_FOLDER`, `FX_SEAL_MOUNT_SET`, `FX_SEAL_LIBRARY`, `FX_SEAL_NETWORK_LIMIT`, `FX_SEAL_OPERATOR_PLANE`, `FX_SEAL_PROTECTED`, `FX_SEAL_CONFIG_REFERENCE`, `FX_SEAL_CONFIG_SHARED`, `FX_SEAL_NO_PACKAGE`, `FX_SEAL_START_REFUSED`, `FX_SEAL_RECEIPT`, `FX_SEAL_PACKAGE_CHANGED`, `FX_SEAL_LOST`, `FX_SEAL_WORKLOAD_EXITED`, `FX_SEAL_STOP_UNCONFIRMED`, `FX_SEAL_EVIDENCE_UNDELIVERED`, `FX_SEAL_CONTROL`; from the engine, unchanged: `FX_SEAL_UNAVAILABLE`, `FX_SEAL_FORBIDDEN`, `FX_SEAL_UNBOUND`, `FX_SEAL_BUSY`, `FX_SEAL_GAP`, `FX_SEAL_INVALID`, `FX_BREACH_NOT_PERSISTED` |
 | Command line        | `FILE_REQUIRES_UP`, `BUILD_CONFLICTS_WITH_SERVE_OPTIONS`, `BUILD_PLAN_STALE`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
