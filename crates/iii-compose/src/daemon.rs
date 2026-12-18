@@ -1066,17 +1066,23 @@ impl Daemon {
         crate::manifest::validate_offline(&compose, &namespace)?;
         // Every worker registers in the project's namespace: no edit of one worker moves it. A
         // project this call loads reads the namespace from this file.
-        if applying
-            && let Some(loaded) = self.loaded_project(file).await
-            && loaded.project_namespace != namespace
-        {
-            return Err(ComposeError::ProjectRestartRequired {
-                path: loaded.file_path().to_path_buf(),
-                change: format!(
-                    "the project namespace changed from '{}' to '{namespace}'",
-                    loaded.project_namespace
-                ),
-            });
+        if applying && let Some(loaded) = self.loaded_project(file).await {
+            if loaded.project_namespace != namespace {
+                return Err(ComposeError::ProjectRestartRequired {
+                    path: loaded.file_path().to_path_buf(),
+                    change: format!(
+                        "the project namespace changed from '{}' to '{namespace}'",
+                        loaded.project_namespace
+                    ),
+                });
+            }
+            // Also when the engine policy takes no section, as with an engine URL given on the
+            // command line: the section still names the sandbox adapter.
+            if loaded.held_engine().await != compose.engine {
+                return Err(ComposeError::EngineRestartRequired {
+                    path: loaded.file_path().to_path_buf(),
+                });
+            }
         }
         let package_cache = crate::state::StateStore::package_cache()?;
         let mut edited = text.clone();
@@ -6721,6 +6727,44 @@ containers:
                     .map(|status| status.container)
                     .collect();
                 assert_eq!(listed, ["a", "c"]);
+            })
+            .await;
+        daemon.shutdown().await;
+    }
+
+    /// F5: a required worker whose restart fails fails the `up`, and a new worker that starts
+    /// after it does not start, as after the required failure of any `up`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn up_starts_nothing_after_a_required_worker_whose_restart_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("worker-compose.yaml");
+        let head = "required_default: true\n";
+        std::fs::write(&path, label_project(&root, head, &[("a", "", "v1")])).unwrap();
+        let daemon = connected_daemon("up-required-restart", pid_engine(&root).await).await;
+        let cache = tempfile::tempdir().unwrap();
+        crate::state::TEST_PACKAGE_CACHE
+            .scope(cache.path().to_path_buf(), async {
+                let up = daemon.up(Some(&path), None, "first".into()).await.unwrap();
+                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                std::fs::create_dir_all(root.join("b")).unwrap();
+                std::fs::write(
+                    &path,
+                    format!(
+                        "{head}startup_timeout: 5s\nstop_timeout: 100ms\ncontainers:\n  \
+                         a: {{worker: path://./a, restart: 'no', scripts: {{run: exit 3}}}}\n  \
+                         b: {{worker: path://./b, start_after: [a], scripts: {{run: echo $$$$ > \
+                         {root}/b/pid; exec sleep 60}}}}\n",
+                        root = root.display()
+                    ),
+                )
+                .unwrap();
+
+                let up = daemon.up(Some(&path), None, "edit".into()).await.unwrap();
+
+                assert_eq!(up.status, OpStatus::Failed, "{up:?}");
+                assert!(!root.join("b/pid").exists(), "b started: {up:?}");
             })
             .await;
         daemon.shutdown().await;

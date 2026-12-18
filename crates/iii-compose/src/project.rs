@@ -379,6 +379,11 @@ impl Project {
         self.file.read().await.clone()
     }
 
+    /// The `engine:` section of the file as held in memory.
+    pub(crate) async fn held_engine(&self) -> Option<crate::config::EngineSpec> {
+        self.file.read().await.engine.clone()
+    }
+
     /// Commits the package lock and refreshes the metadata used by future starts.
     /// Existing declarations and running child supervision stay unchanged.
     /// Cancellation while waiting for the metadata lock leaves disk untouched;
@@ -1642,16 +1647,55 @@ impl Project {
     ) -> Reconciled {
         let package_cache = self.package_cache();
         let empty_env_diagnostics = crate::config::EmptyEnvDiagnostics::default();
-        let declared: std::collections::BTreeSet<String> = {
+        let (declared, held) = {
             let mut current = self.file.write().await;
-            let declared = current.containers.keys().cloned().collect();
-            *current = file;
-            declared
+            let declared: std::collections::BTreeSet<String> =
+                current.containers.keys().cloned().collect();
+            (declared, std::mem::replace(&mut *current, file))
         };
         let vms = self.vms_hosted_by_any(inner, restart).await;
         let Inner {
             children, state, ..
         } = inner;
+        // A worker that the edit moves out of its own VM: the start of its new declaration does
+        // not look for that VM, which still holds its name. Stopped against the declaration it
+        // ran.
+        let mut failed_stops = Vec::new();
+        let leaving: Vec<&String> = {
+            let file = self.file.read().await;
+            restart
+                .iter()
+                .filter(|key| {
+                    crate::sandbox::runs_own_vm(&held, key)
+                        && !crate::sandbox::runs_own_vm(&file, key)
+                })
+                .collect()
+        };
+        if !leaving.is_empty() {
+            let ctx = LifecycleCtx {
+                shutdown: &self.shutdown,
+                file: &held,
+                engine: &self.engine,
+                post_runs: &self.post_runs,
+                compose_namespace: &self.compose_namespace,
+                project_namespace: &self.project_namespace,
+                engine_url: &self.engine_url,
+                logs: &self.logs,
+                package_cache: &package_cache,
+                state_dir: self.store.dir(),
+                sandbox_token: &self.sandbox_token,
+                empty_env_diagnostics: &empty_env_diagnostics,
+                legacy_vms: &self.legacy_vms,
+            };
+            for key in leaving {
+                if let Some(error) =
+                    lifecycle::stop_leaving_vm(&ctx, children, &mut state.containers, key).await
+                {
+                    failed_stops.push((key.clone(), error));
+                }
+            }
+        }
+        drop(held);
         let file = self.file.read().await;
         let ctx = LifecycleCtx {
             shutdown: &self.shutdown,
@@ -1671,7 +1715,6 @@ impl Project {
 
         // A VM ends with its adapter, so one being restarted stops them first, and the `up` below
         // boots them on its replacement. This one lock keeps the reaper from seeing them gone.
-        let mut failed_stops = Vec::new();
         for vm in vms.iter().rev() {
             if let Some(error) =
                 lifecycle::stop_for_up(&ctx, children, &mut state.containers, vm).await
@@ -1780,19 +1823,27 @@ impl Project {
                 stopped,
             } => {
                 // A worker whose restart failed stays failed: this `up` does not start it again.
-                // A hold from an earlier operation is not skipped: as any `up`, this one asks the
-                // adapter whether that run ended before it starts the worker.
+                // One that is required fails the call, so what starts after it does not start, as
+                // after the required failure of any `up`. A hold from an earlier operation is not
+                // skipped: as any `up`, this one asks the adapter whether that run ended before it
+                // starts the worker.
                 let mut skip = fresh;
-                skip.extend(
-                    restarted
-                        .iter()
-                        .flat_map(|result| &result.containers)
-                        .filter(|result| {
-                            result.state == ChildStatus::Failed
-                                && restart.contains(&result.container)
-                        })
-                        .map(|result| result.container.clone()),
-                );
+                for result in &restarted {
+                    for container in &result.containers {
+                        if container.state != ChildStatus::Failed
+                            || !restart.contains(&container.container)
+                        {
+                            continue;
+                        }
+                        skip.insert(container.container.clone());
+                        if result.status == OpStatus::Failed {
+                            skip.extend(crate::dag::transitive_dependents(
+                                &file,
+                                &container.container,
+                            ));
+                        }
+                    }
+                }
                 let targets: Option<Vec<&str>> = target.map(|target| {
                     std::iter::once(target)
                         .chain(vms.iter().chain(&stopped).map(String::as_str))

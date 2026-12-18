@@ -2673,6 +2673,29 @@ pub(crate) async fn stop_for_up(
     stop.into_error(key)
 }
 
+/// Stops `key` and the VM it runs in, against `ctx`, the declaration it ran: for an edit that
+/// moves it out of its VM, whose next start does not look for that VM. A sealed run is revoked as
+/// reconfigured.
+pub(crate) async fn stop_leaving_vm(
+    ctx: &LifecycleCtx<'_>,
+    children: &mut Children,
+    records: &mut BTreeMap<String, ChildRecord>,
+    key: &str,
+) -> Option<ComposeError> {
+    let stop = stop_one_for(
+        ctx,
+        children,
+        records,
+        key,
+        iii_sandbox_contract::SealRevokeReason::Reconfigure,
+    )
+    .await;
+    if !matches!(stop, Stop::Unconfirmed(_)) {
+        crate::sandbox::stop_own_vm(ctx, key).await;
+    }
+    stop.into_error(key)
+}
+
 /// iii fx: the containers of `results` whose sealed stop the adapter did not confirm, or whose
 /// sealed start it did not answer, and what starts after each. They may still run, so no `up`
 /// starts them.

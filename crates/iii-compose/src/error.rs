@@ -101,7 +101,8 @@ pub enum ComposeError {
     #[error(
         "{path}: {change}. compose::up applies an edit worker by worker, and this change is the \
          whole project's: nothing was stopped. To apply it, restart the whole project with \
-         `iii call compose::restart file={path}`"
+         `iii call compose::restart file={}`",
+        shell_arg(path)
     )]
     ProjectRestartRequired { path: PathBuf, change: String },
 
@@ -1151,9 +1152,39 @@ fn mutation_in_progress(path: &std::path::Path, holder: Option<&MutationHolder>)
     }
 }
 
+/// `path` as one shell word: as it is when every character is safe, else in single quotes.
+fn shell_arg(path: &std::path::Path) -> String {
+    let text = path.display().to_string();
+    let safe = |c: char| c.is_ascii_alphanumeric() || "/._-+:=@%,".contains(c);
+    if !text.is_empty() && text.chars().all(safe) {
+        text
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_whole_project_restart_names_the_file_as_one_shell_word() {
+        let message = |path: &str| {
+            ComposeError::ProjectRestartRequired {
+                path: PathBuf::from(path),
+                change: "the project namespace changed".into(),
+            }
+            .to_string()
+        };
+        assert!(
+            message("/srv/app/iii.yaml")
+                .ends_with("`iii call compose::restart file=/srv/app/iii.yaml`")
+        );
+        assert!(
+            message("/srv/My Project/it's.yaml")
+                .ends_with("`iii call compose::restart file='/srv/My Project/it'\\''s.yaml'`")
+        );
+    }
 
     #[test]
     fn the_refusals_name_the_running_operation_when_they_know_it() {

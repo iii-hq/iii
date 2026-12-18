@@ -241,7 +241,7 @@ iii call compose::up frozen=true
 | Field       | Description                                                                                  |
 | ----------- | -------------------------------------------------------------------------------------------- |
 | `file`      | The project to start.                                                                        |
-| `container` | Starts that worker and the workers it depends on, and nothing else. Of an edit of the file, it restarts only those workers. |
+| `container` | Starts that worker and the workers it depends on, and nothing else. Of an edit of the file, it restarts only those workers, and the VMs of a sandbox adapter among them; it removes every worker that the file no longer declares. |
 | `frozen`    | Requires a current lock for the selected compose file and does not resolve package selectors when `true`. |
 
 `compose::up` reads the compose file again and applies an edit of it first: see
@@ -547,8 +547,8 @@ in the file.
   builds when it starts again, and stays down when that build fails.
 - When the restart of a changed worker fails, the worker stays `failed`, and the same `compose::up`
   does not start it again. A worker that is not required is named in `not_required_failures`. A
-  required worker fails the call with its code, as a `compose::restart` of that worker does, and
-  nothing is rolled back.
+  required worker fails the call with its code, as a `compose::restart` of that worker does, the
+  workers that start after it do not start, and nothing is rolled back.
 - When a `compose::up` is cancelled before it restarts a changed worker, that worker keeps running
   its previous declaration, and the next `compose::up` restarts it.
 - A sealed worker that changed gets a new sealed run with a new seal: see
