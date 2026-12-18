@@ -129,9 +129,11 @@ type Client struct {
 	// will be delivered on. Guarded by mu.
 	pending map[uuid.UUID]chan invocationOutcome
 
-	// offline buffers invoke/result frames sent while disconnected; flushed after
-	// registrations on reconnect. Registration frames are NOT buffered here: they are
-	// replayed from the registries above. Mirrors the Node SDK's messagesToSend.
+	// offline buffers invoke frames sent while disconnected, and calls to this worker's
+	// own functions made before the connection's WorkerRegistered. On connect the
+	// others go out; these wait for WorkerRegistered and follow the registrations.
+	// Registration frames are NOT buffered here: they are replayed from the
+	// registries above. Mirrors the Node SDK's messagesToSend.
 	offline []offlineFrame
 
 	// Policy call admission and pending function changes, guarded by mu. Enqueueing
@@ -754,9 +756,10 @@ func (c *Client) missingFunctionFeatureLocked(fn registeredFunction) string {
 }
 
 // publishFunctionLocked queues an ordered registration or asks the caller to send
-// an ordinary registration after releasing observeMu and mu. Otherwise replay owns it.
+// an ordinary registration after releasing observeMu and mu. Before this
+// connection's WorkerRegistered nothing goes out: onWorkerRegistered sends it.
 func (c *Client) publishFunctionLocked(fn registeredFunction, frame []byte) (ordinary outboundFrame, feature string, warn bool) {
-	if c.terminating || c.state != StateConnected || ((fn.policy || c.needsV2Locked(fn)) && !c.registeredOnConnection) {
+	if c.terminating || c.state != StateConnected || !c.registeredOnConnection {
 		return ordinary, "", false
 	}
 	if feature := c.missingFunctionFeatureLocked(fn); feature != "" {
@@ -1200,23 +1203,13 @@ func (c *Client) sendOrdinaryRegistration(frame outboundFrame) {
 	c.mu.Lock()
 	done, current := c.writerDone, c.epoch == frame.epoch
 	c.mu.Unlock()
-	if current {
-		c.enqueueRegistration(frame, done)
+	if !current {
+		return
 	}
-}
-
-func (c *Client) enqueueRegistration(frame outboundFrame, writerDone <-chan struct{}) {
-	send := func() {
-		select {
-		case c.outbound <- frame:
-		case <-writerDone:
-		case <-c.shutdown:
-		}
-	}
-	if frame.publication != nil {
-		frame.publication.enqueue.Do(send)
-	} else {
-		send()
+	select {
+	case c.outbound <- frame:
+	case <-done:
+	case <-c.shutdown:
 	}
 }
 
@@ -1574,9 +1567,10 @@ func (c *Client) keepaliveLoop(ctx context.Context, conn *websocket.Conn, done c
 	}
 }
 
-// onConnect replays the in-memory registry and flushes buffered frames in the order
-// the engine expects: functions, then the offline buffer. Functions
-// that need engine feature negotiation wait for WorkerRegistered (onWorkerRegistered).
+// onConnect flushes the offline buffer on a new connection. Registrations wait for
+// this connection's WorkerRegistered (onWorkerRegistered), and so does a buffered
+// call to a function of this worker: before it only the other calls go out (the
+// Node SDK's flushQueuedMessages).
 func (c *Client) onConnect(writerDone <-chan struct{}) {
 	c.observeMu.Lock()
 	c.mu.Lock()
@@ -1586,29 +1580,7 @@ func (c *Client) onConnect(writerDone <-chan struct{}) {
 		return
 	}
 	var frames []offlineFrame
-	epoch := c.epoch
-	for _, fn := range c.functions {
-		if fn.policy || c.needsV2Locked(fn) {
-			continue
-		}
-		if f, err := prepareJSON(fn.message); err == nil {
-			p := c.publishedFunctions[fn.message.ID]
-			if p == nil {
-				p, f = c.recordPublicationLocked(fn, f)
-			} else if p.ordered || p.sent {
-				continue
-			} else {
-				f, err = publicationFrame(f, p.token)
-				if err != nil {
-					continue
-				}
-			}
-			if p != nil {
-				frames = append(frames, offlineFrame{data: f, publication: p})
-			}
-		}
-	}
-	registrationCount := len(frames)
+	held := c.offline[:0]
 	for _, f := range c.offline {
 		if call := f.candidate; call != nil {
 			if !c.orderedInvokeLiveLocked(call) {
@@ -1622,9 +1594,14 @@ func (c *Client) onConnect(writerDone <-chan struct{}) {
 			}
 			continue
 		}
+		if c.waitsForRegistrationLocked(f) {
+			held = append(held, f)
+			continue
+		}
 		frames = append(frames, f)
 	}
-	c.offline = nil
+	clear(c.offline[len(held):])
+	c.offline = held
 	c.mu.Unlock()
 	c.observeMu.Unlock()
 
@@ -1633,22 +1610,16 @@ func (c *Client) onConnect(writerDone <-chan struct{}) {
 		if err != nil {
 			c.rejectFrame(f.data, err)
 		} else {
-			out := outboundFrame{data: checked, publication: f.publication}
-			if f.publication != nil {
-				out.epoch = epoch
-				c.enqueueRegistration(out, writerDone)
-				continue
-			}
 			select {
-			case c.outbound <- out:
+			case c.outbound <- outboundFrame{data: checked}:
 				if f.candidate != nil {
 					f.candidate.voidPumps = nil
 				}
 			case <-writerDone:
-				c.restoreOfflineFrames(frames[max(i, registrationCount):])
+				c.restoreOfflineFrames(frames[i:])
 				return
 			case <-c.shutdown:
-				c.restoreOfflineFrames(frames[max(i, registrationCount):])
+				c.restoreOfflineFrames(frames[i:])
 				return
 			}
 		}
@@ -1663,6 +1634,12 @@ func (c *Client) onConnect(writerDone <-chan struct{}) {
 func (c *Client) restoreOfflineFrames(frames []offlineFrame) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.restoreOfflineFramesLocked(frames)
+}
+
+// restoreOfflineFramesLocked puts unsent frames back at the head of the offline
+// buffer. The caller holds mu.
+func (c *Client) restoreOfflineFramesLocked(frames []offlineFrame) {
 	kept := frames[:0]
 	var promoted []*orderedInvoke
 	for _, f := range frames {
@@ -1796,7 +1773,7 @@ func (c *Client) writeLoop(ctx context.Context, conn *websocket.Conn, reply <-ch
 			}
 		case f := <-c.observeOut:
 			c.wakeObservePump()
-			// What outbound already holds (the registration replay) goes first: local
+			// What outbound already holds (ordinary registrations) goes first: local
 			// targets exist before the observers that name them.
 			for n := len(c.outbound); n > 0; n-- {
 				var frame outboundFrame

@@ -104,9 +104,15 @@ func TestFnPolicyNegotiationAndReplay(t *testing.T) {
 			t.Fatalf("plain registration sent bound = %s", frame["bound"])
 		}
 	}
-	assertPlain()
-	assertUnpublished("policy::inline", "policy::ref")
+	// The socket is open: nothing registers before the engine's WorkerRegistered.
+	connected := func() {
+		t.Helper()
+		fe.waitFrames(MsgInvokeFunction, 1, func(d *DecodedMessage) bool { return d.InvokeFunction.FunctionID == FnRegisterWorker })
+	}
+	connected()
+	assertUnpublished("policy::plain", "policy::inline", "policy::ref")
 	ack(featureFXFunctionPolicy, featureFXPublication)
+	assertPlain()
 	assertPolicy()
 	FnWithBound(fnTestCreate, NamedFnBound("read-only"), RegisterFunctionOptions{FunctionID: "policy::named"})
 	if got := string(reg("policy::named").Bound); got != `"read-only"` {
@@ -128,10 +134,11 @@ func TestFnPolicyNegotiationAndReplay(t *testing.T) {
 	// definition (including one made after the new ack) is also withheld.
 	fe.m.closeActiveConnection()
 	fe.m.clear()
-	assertPlain()
+	connected()
 	FnWithBound(fnTestCreate, NamedFnBound("read-only"), RegisterFunctionOptions{FunctionID: "policy::before-ack"})
-	assertUnpublished("policy::inline", "policy::ref", "policy::named", "policy::before-ack")
+	assertUnpublished("policy::plain", "policy::inline", "policy::ref", "policy::named", "policy::before-ack")
 	ack(featureFXContext) // scoped deliveries alone are not function-policy support
+	assertPlain()
 	FnWithBound(fnTestCreate, NamedFnBound("read-only"), RegisterFunctionOptions{FunctionID: "policy::after-ack"})
 	id := fe.invoke(InvokeFunctionMessage{FunctionID: "policy::after-ack"})
 	if got := fe.waitResult(id); got.Error == nil || got.Error.Code != "FX_DENIED" {
@@ -143,9 +150,10 @@ func TestFnPolicyNegotiationAndReplay(t *testing.T) {
 	// that could not be published on the previous socket.
 	fe.m.closeActiveConnection()
 	fe.m.clear()
-	assertPlain()
-	assertUnpublished("policy::inline", "policy::ref", "policy::named", "policy::before-ack", "policy::after-ack")
+	connected()
+	assertUnpublished("policy::plain", "policy::inline", "policy::ref", "policy::named", "policy::before-ack", "policy::after-ack")
 	ack(featureFXFunctionPolicy, featureFXPublication)
+	assertPlain()
 	assertPolicy()
 	for _, id := range []string{"policy::named", "policy::before-ack", "policy::after-ack"} {
 		if got := string(reg(id).Bound); got != `"read-only"` {

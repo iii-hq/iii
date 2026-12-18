@@ -60,8 +60,10 @@
 // function to observers: ArgsFormat, Private and Observable.
 // [Client.RegisterHTTPFunction] registers a function hosted elsewhere that the engine
 // invokes over HTTP ([HTTPInvocationRef], with [HMACAuth], [BearerAuth] or
-// [APIKeyAuth]). Registrations are replayed on every reconnect until
-// [FunctionRef.Unregister] removes them.
+// [APIKeyAuth]). Each connection registers every function once, after the engine's
+// workerregistered, and every reconnect registers them again until
+// [FunctionRef.Unregister] removes them. A routed call to one of them made before
+// that waits for its registration.
 //
 // [Fn] defines a function with a typed handler at package level, before the client
 // exists, and infers its id from the worker's iii.worker.yaml and the handler's name:

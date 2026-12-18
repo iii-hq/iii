@@ -30,17 +30,14 @@ type orderedInvoke struct {
 }
 
 type offlineFrame struct {
-	data        []byte
-	candidate   *orderedInvoke       // Ordinary offline call, not a policy reservation.
-	publication *functionPublication // only used for registration replay, not buffered offline
+	data      []byte
+	candidate *orderedInvoke // Ordinary offline call, not a policy reservation.
+	target    string         // the called function, when it can be this worker's
 }
 
 // queueFunctionFrameLocked keeps an ID on the same lane until all its changes and
 // invocations have left the writer. Caller holds observeMu and mu.
 func (c *Client) queueFunctionFrameLocked(id string, f observeFrame) {
-	if f.publication != nil && !f.withdrawal {
-		f.publication.ordered = true
-	}
 	c.functionOrder[id]++
 	f.epoch, f.functionID = c.epoch, id
 	c.queueObserveFrameLocked(f)
@@ -146,6 +143,7 @@ func (c *Client) sendInvoke(ctx context.Context, msg *InvokeFunctionMessage, fra
 	if err == nil && (c.terminating || (epoch != nil && (c.epoch != *epoch || c.state != StateConnected))) {
 		err = ErrNotConnected
 	}
+	var target string
 	if err == nil && msg.Activation == nil && defaultNamespace(msg.Namespace) == defaultNamespace(c.namespace) {
 		fn := c.wireFunctionLocked(msg.FunctionID)
 		id := msg.FunctionID
@@ -158,7 +156,10 @@ func (c *Client) sendInvoke(ctx context.Context, msg *InvokeFunctionMessage, fra
 			return changedPolicyDefinition(msg.FunctionID)
 		}
 		ordered := fn.policy || c.functionOrder[id] != 0
-		offline := epoch == nil && c.state != StateConnected
+		// Before this socket's WorkerRegistered, a call to an own function waits
+		// in the offline buffer for the function's registration.
+		offline := epoch == nil && (c.state != StateConnected || (fn.message != nil && !c.registeredOnConnection))
+		target = id
 		if ordered || offline {
 			call := &orderedInvoke{frame: frame, wireID: msg.FunctionID, functionID: id, definition: policy.definition}
 			if msg.InvocationID == nil {
@@ -173,7 +174,7 @@ func (c *Client) sendInvoke(ctx context.Context, msg *InvokeFunctionMessage, fra
 			} else if c.state == StateFailed {
 				err = ErrNotConnected
 			} else {
-				c.offline = append(c.offline, offlineFrame{data: frame, candidate: call})
+				c.offline = append(c.offline, offlineFrame{data: frame, candidate: call, target: id})
 			}
 			c.mu.Unlock()
 			c.observeMu.Unlock()
@@ -181,7 +182,7 @@ func (c *Client) sendInvoke(ctx context.Context, msg *InvokeFunctionMessage, fra
 		}
 	}
 	if err == nil && epoch == nil && c.state != StateConnected {
-		c.offline = append(c.offline, offlineFrame{data: frame})
+		c.offline = append(c.offline, offlineFrame{data: frame, target: target})
 		c.mu.Unlock()
 		c.observeMu.Unlock()
 		return nil
@@ -306,6 +307,33 @@ func (c *Client) promoteInvokeLocked(call *orderedInvoke, fn registeredFunction)
 	call.definition, call.reserved = fn.observe, true
 	c.orderedInvokes++
 	c.watchHeldVoidLocked(call)
+}
+
+// waitsForRegistrationLocked: a buffered call to a function of this worker. It
+// must not reach the engine before that function's registration on the
+// connection. The caller holds mu.
+func (c *Client) waitsForRegistrationLocked(f offlineFrame) bool {
+	return f.target != "" && c.wireFunctionLocked(f.target).message != nil
+}
+
+// queueHeldCallsLocked queues the buffered calls held for WorkerRegistered behind
+// the registrations it queued. The caller holds observeMu and mu.
+func (c *Client) queueHeldCallsLocked() {
+	for _, f := range c.offline {
+		if call := f.candidate; call != nil && !c.orderedInvokeLiveLocked(call) {
+			c.releaseOrderedInvokeLocked(call, nil)
+			continue
+		}
+		held := observeFrame{data: f.data, invoke: f.candidate, target: f.target}
+		if fn := c.wireFunctionLocked(f.target); fn.message != nil {
+			c.queueFunctionFrameLocked(fn.message.ID, held)
+		} else {
+			held.epoch = c.epoch
+			c.queueObserveFrameLocked(held)
+		}
+	}
+	clear(c.offline)
+	c.offline = nil
 }
 
 func unsupportedPolicyInvoke(id, feature string) error {
