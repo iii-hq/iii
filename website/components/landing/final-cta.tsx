@@ -15,7 +15,7 @@ const ctaBase = 'group h-12 w-full gap-2.5 rounded-xl px-5 text-[15px] sm:h-11 s
  * The closing CTA as one row on the wide container: the message on the left, the actions on the right, both
  * sitting on the same baseline so the eye reads title, line, button in one pass. Stacks on phones.
  */
-export function FinalCta() {
+export function FinalCta({ copy = finalCta }: { copy?: typeof finalCta }) {
   return (
     // biome-ignore lint/correctness/useUniqueElementIds: Stable anchors for the single closing CTA.
     <section id="final-cta" aria-labelledby="final-cta-title" className="relative">
@@ -32,18 +32,18 @@ export function FinalCta() {
             id="final-cta-title"
             className="text-[32px] leading-[1.1] tracking-[-0.01em] sm:text-[36px] md:text-[44px] md:leading-[1.08]"
           >
-            {finalCta.title}
+            {copy.title}
           </PixelHeading>
           <p className="mt-3 max-w-[520px] text-pretty font-sans text-base text-muted-foreground leading-relaxed sm:mt-4 sm:text-[17px]">
-            {finalCta.copy}
+            {copy.copy}
           </p>
         </Reveal>
         <Reveal
           delay={0.1}
           className="flex w-full max-w-sm flex-col items-stretch gap-3 sm:w-auto sm:max-w-none sm:flex-row sm:items-center lg:shrink-0 lg:justify-end"
         >
-          <a href={finalCta.primary.href} className={cn(buttonVariants(), ctaBase, 'pr-4')}>
-            {finalCta.primary.label}
+          <a href={copy.primary.href} className={cn(buttonVariants(), ctaBase, 'pr-4')}>
+            {copy.primary.label}
             <ArrowRightIcon
               aria-hidden
               strokeWidth={1.75}
@@ -51,14 +51,14 @@ export function FinalCta() {
             />
           </a>
           <a
-            href={finalCta.secondary.href}
+            href={copy.secondary.href}
             className={cn(
               buttonVariants({ variant: 'outline' }),
               ctaBase,
               'pr-4 text-foreground/90 hover:text-foreground dark:bg-transparent dark:hover:bg-faint',
             )}
           >
-            {finalCta.secondary.label}
+            {copy.secondary.label}
             <ArrowUpRightIcon
               aria-hidden
               strokeWidth={1.75}

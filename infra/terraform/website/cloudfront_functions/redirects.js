@@ -73,6 +73,42 @@ var TECH_SPEC_RENAMES = {
   '2026-06-codegen': '2026-06-29-codegen',
 }
 
+// Rollouts are operator-owned. The deploy-owned ready key restricts rewrites
+// to the exact path and variants exported for this experiment, including control.
+async function experiment(request) {
+  var headers = request.headers
+  if (request.method !== 'GET' || headers.rsc || headers['next-router-prefetch'] ||
+      /bot|crawler|spider|slurp|preview/i.test((headers['user-agent'] || {}).value)) return false
+  try {
+    var config = JSON.parse(await routes.get('experiment:' + request.uri))
+    var id = config.id
+    if (config.enabled !== true || typeof id !== 'string' || !/^[a-z][a-z0-9-]{0,39}$/.test(id)) return false
+    var ready = JSON.parse(await routes.get('ready:' + id))
+    if (ready.path !== request.uri || !Array.isArray(ready.variants) || ready.variants[0] !== 'control' ||
+        ready.variants.length < 2 || ready.variants.length > 10) return false
+    var saved = (request.cookies['__Host-iii-' + id] || {}).value
+    var draw = Math.random() * 100
+    var total = 0
+    var selected = ''
+    var sticky = false
+    for (var i = 0; i < ready.variants.length; i++) {
+      var name = ready.variants[i]
+      var weight = config.weights[name]
+      if (typeof name !== 'string' || !/^[a-z][a-z0-9-]{0,39}$/.test(name) ||
+          ready.variants.indexOf(name) !== i || typeof weight !== 'number' || weight % 1 !== 0 || weight < 0 || weight > 100) return false
+      total += weight
+      if (!selected && draw < total) selected = name
+      if (saved === name && weight > 0) sticky = true
+    }
+    if (total !== 100 || !selected || Object.keys(config.weights).length !== ready.variants.length) return false
+    request.uri = '/variants/' + id + '/' + (sticky ? saved : selected) + '.html'
+    return true
+  } catch (err) {
+    // Missing/disabled rollout or KVS failure: preserve normal routing.
+    return false
+  }
+}
+
 // biome-ignore lint/correctness/noUnusedVariables: CloudFront Function entry point
 // biome-ignore lint/complexity/useOptionalChain: cloudfront-js-2.0 does NOT support optional chaining
 async function handler(event) {
@@ -194,6 +230,9 @@ async function handler(event) {
     request.uri = md ? mdOf(page) : target !== null ? target : page + '.html'
     return request
   }
+
+  if (uri.indexOf('/variants/') === 0) return notFound()
+  if (/^\/([a-z][a-z0-9-]*)?$/.test(uri) && await experiment(request)) return request
 
   // Extensionless top-level paths resolve to a pretty page via the KVS route
   // map (e.g. /privacy-policy → /privacy-policy.html), or return a real 404.

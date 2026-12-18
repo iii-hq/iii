@@ -57,7 +57,7 @@ function useAxisAlignment(
   return shift
 }
 
-export function Overview() {
+export function Overview({ copy = overview }: { copy?: typeof overview }) {
   const { ref, active } = useGraphicLoop<HTMLDivElement>()
   const { step, cycle } = useBeat(active)
   const caption = captionFor(step)
@@ -67,19 +67,19 @@ export function Overview() {
 
   return (
     // biome-ignore lint/correctness/useUniqueElementIds: One stable anchor per section on this page.
-    <Section id="overview" eyebrow={overview.eyebrow} title={overview.title} lede={overview.subtitle}>
+    <Section id="overview" eyebrow={copy.eyebrow} title={copy.title} lede={copy.subtitle}>
       <div
         ref={ref}
         className="mt-8 grid grid-cols-[minmax(0,1fr)] gap-8 lg:mt-10 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] lg:gap-12"
       >
         <Reveal className="flex min-w-0 max-w-[46ch] flex-col gap-4 lg:pt-4">
-          {overview.paragraphs.map((body, i) => (
+          {copy.paragraphs.map((body, i) => (
             <p
               key={body}
               /* The graph's request → engine axis lines up with the third paragraph's first line, the middle of the copy. */
               ref={i === 2 ? anchorRef : undefined}
               className={
-                i === overview.paragraphs.length - 1
+                i === copy.paragraphs.length - 1
                   ? 'text-pretty text-[16px] text-foreground leading-[1.55] md:text-[17px]'
                   : 'text-pretty text-[16px] text-muted-foreground leading-[1.55] md:text-[17px]'
               }

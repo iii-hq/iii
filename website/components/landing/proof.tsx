@@ -63,7 +63,7 @@ function stepState(at: number, stepAt: number, ms: number): CallState {
   return ms < BEAT_MS[stepAt] * RUN_SHARE ? 'running' : 'done'
 }
 
-export function Proof() {
+export function Proof({ copy = proof }: { copy?: typeof proof }) {
   const { ref, at, ms, running, paused, setPaused, reduce } = useSession()
   const search = stepState(at, SEARCH_AT, ms)
   const calls = CALLS.map((_, i) => stepState(at, CALL_AT + i, ms))
@@ -76,7 +76,7 @@ export function Proof() {
 
   return (
     // biome-ignore lint/correctness/useUniqueElementIds: One stable anchor per section on this page.
-    <Section id="proof" eyebrow={proof.eyebrow} title={proof.title} lede={proof.subtitle}>
+    <Section id="proof" eyebrow={copy.eyebrow} title={copy.title} lede={copy.subtitle}>
       <Reveal className={styles.stage}>
         <div ref={ref} className={styles.app}>
           {/* Title bar: the app, the session, its status, and the one control. */}
@@ -225,12 +225,12 @@ export function Proof() {
         </p>
 
         <div className={styles.after}>
-          <p>{proof.solution}</p>
+          <p>{copy.solution}</p>
           <a
-            href={proof.cta.href}
+            href={copy.cta.href}
             className={cn(buttonVariants(), 'group h-11 w-fit gap-2.5 rounded-xl px-5 pr-4 text-[15px]')}
           >
-            {proof.cta.label}
+            {copy.cta.label}
             <ArrowRightIcon
               aria-hidden
               strokeWidth={1.75}

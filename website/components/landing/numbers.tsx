@@ -13,11 +13,11 @@ import { Section } from './section'
  * settles on its value in reading order, latencies counting down as a benchmark converges, with the label
  * and detail following a beat later. The footnote says where the benchmarks ran and links to every run.
  */
-export function Numbers() {
+export function Numbers({ copy = numbers }: { copy?: typeof numbers }) {
   const { metrics, footnote } = numbers
   return (
     // biome-ignore lint/correctness/useUniqueElementIds: One stable anchor per section on this page.
-    <Section id="numbers" eyebrow={numbers.eyebrow} title={numbers.title}>
+    <Section id="numbers" eyebrow={numbers.eyebrow} title={copy.title}>
       <Reveal delay={0.1} className="mt-10 lg:mt-14">
         <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-xl border bg-border lg:grid-cols-3">
           {metrics.map((m, i) => {
