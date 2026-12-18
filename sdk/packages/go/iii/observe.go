@@ -383,11 +383,10 @@ func (c *Client) observePumpStopped() bool {
 // mu. Keep only unobserves that the next connection must replay after reattachment,
 // and buffered calls the writer never took.
 func (c *Client) discardObserveFramesLocked(reconnecting bool) {
-	var unsent []offlineFrame
+	var unsent []observeFrame
 	discard := func(f observeFrame) {
-		if reconnecting && f.target != "" {
-			// a buffered call the writer never took stays buffered
-			unsent = append(unsent, offlineFrame{data: f.data, candidate: f.invoke, target: f.target})
+		if f.target != "" {
+			unsent = append(unsent, f)
 			return
 		}
 		c.finishObserveFrameLocked(f, ErrNotConnected)
@@ -402,7 +401,10 @@ func (c *Client) discardObserveFramesLocked(reconnecting bool) {
 		discard(f)
 	}
 	c.observeQueue = nil
-	c.restoreOfflineFramesLocked(unsent)
+	unsent = append(unsent, c.helloFrames...)
+	c.helloFrames = nil
+	c.helloPending.Store(false)
+	c.returnHeldFramesLocked(unsent, reconnecting)
 	c.wakeObservePump()
 }
 
@@ -551,11 +553,14 @@ func (c *Client) onWorkerRegistered(msg *WorkerRegisteredMessage) {
 	for _, fn := range held {
 		if frame, err := prepareJSON(fn.message); err == nil {
 			if out, _, _ := c.publishFunctionLocked(fn, frame); out.data != nil {
-				c.queueFunctionFrameLocked(fn.message.ID, observeFrame{data: out.data, publication: out.publication})
+				// An ordinary registration: the writer takes it before any other frame,
+				// so later calls to the function need no ordered lane.
+				c.helloFrames = append(c.helloFrames, observeFrame{data: out.data, epoch: epoch, publication: out.publication})
 			}
 		}
 	}
 	c.queueHeldCallsLocked()
+	c.readyHelloFramesLocked(epoch)
 	c.replayPolicyInvokesLocked()
 	c.mu.Unlock()
 	slices.SortFunc(handles, func(a, b *ObserverHandle) int { return cmp.Compare(a.seq, b.seq) })

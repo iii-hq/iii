@@ -216,19 +216,26 @@ func TestPublicationRegistrationWaitsForHello(t *testing.T) {
 				}
 				c.onWorkerRegistered(&WorkerRegisteredMessage{Features: features})
 				synctest.Wait()
+				// The writer takes these before any other frame.
+				frames := c.takeHelloFrames(1)
+				if len(frames) != 3 {
+					t.Fatalf("%d frames at WorkerRegistered, want a registration and two calls", len(frames))
+				}
 				for i, typ := range []MessageType{MsgRegisterFunction, MsgInvokeFunction, MsgInvokeFunction} {
-					f := takePolicyFrame(t, c, typ)
-					if _, stamp, err := decodeWireMessage(f.data); err != nil || (stamp != "") != (tagged && i == 0) {
-						t.Fatalf("frame %d: publication_id %q", i, stamp)
+					d, stamp, err := decodeWireMessage(frames[i].data)
+					if err != nil || d.Type != typ || (stamp != "") != (tagged && i == 0) {
+						t.Fatalf("frame %d: %s, publication_id %q", i, frames[i].data, stamp)
 					}
-					c.beginFunctionFrame(f)
-					c.finishObserveFrame(f, nil)
-					synctest.Wait()
+					c.beginFunctionFrame(frames[i])
+					c.finishObserveFrame(frames[i], nil)
 				}
 				c.onWorkerRegistered(&WorkerRegisteredMessage{Features: features})
 				synctest.Wait()
-				if len(c.observeOut) != 0 || len(c.outbound) != 0 || len(c.offline) != 0 {
-					t.Fatal("registration or call sent twice")
+				c.mu.Lock()
+				again := len(c.helloFrames) + len(c.offline) + len(c.functionOrder)
+				c.mu.Unlock()
+				if again != 0 || len(c.observeOut) != 0 || len(c.outbound) != 0 {
+					t.Fatal("registration or call sent twice, or an ordered lane left")
 				}
 			})
 		})
