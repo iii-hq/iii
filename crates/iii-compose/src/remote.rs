@@ -1077,18 +1077,16 @@ async fn dispatch(
         Operation::Status => {
             // Loading can adopt/reap recovered children: do not add a new
             // cancellation point to that lifecycle work. Only snapshot
-            // acquisition below is safe to drop at the existing read deadline.
+            // acquisition below is safe to drop, at its PROJECT_BUSY bound.
             let project = daemon
                 .status(file.as_deref())
                 .await
                 .map_err(|err| compose_error(&err))?;
-            let containers = tokio::time::timeout(
-                std::time::Duration::from_millis(op_metadata("compose::status").0),
-                project.status(),
-            )
-            .await
-            .map_err(read_timeout)?
-            .map_err(|err| compose_error(&err))?;
+            // A project held past the bound answers PROJECT_BUSY, never older rows.
+            let containers = daemon
+                .current_status(&project)
+                .await
+                .map_err(|err| compose_error(&err))?;
             Ok(with_host_targets(json!({
                 "namespace": project.project_namespace,
                 "file": project.file_path(),
@@ -2154,8 +2152,11 @@ fn op_description(function_id: &str) -> &'static str {
              selector as 'requested'. A container declaring a 'restart' policy \
              reports as 'restarting' while it waits for the supervisor's next \
              attempt. A live sealed worker reports its 'boundary', vm or jail. \
-             Waits for a current snapshot; cancellation or the request deadline \
-             returns an error, never persisted fallback state."
+             Waits up to 2 seconds for a current snapshot, never persisted fallback \
+             state. A project that an up, another change or a supervised restart still \
+             holds then answers PROJECT_BUSY: its details name the running function and \
+             operation and each worker's latest phase; call again later. Cancellation \
+             returns an error."
         }
         "compose::ps" => {
             "List the operating-system processes of this daemon's projects, or of \
@@ -2423,7 +2424,7 @@ fn compose_error(error: &ComposeError) -> Error {
         code: error.code().to_string(),
         message: error.to_string(),
         stacktrace: None,
-        details: None,
+        details: error.details().map(Box::new),
     }
 }
 
@@ -2911,6 +2912,58 @@ mod tests {
         insert_host_targets(&mut answer, "unknown", &["unknown"]);
 
         assert_eq!(answer, json!({ "daemon_pid": 1 }));
+    }
+
+    /// F24: during a long `up` the call timed out at its 10 s read deadline, or at a shorter one
+    /// of its caller, and said nothing. It now answers PROJECT_BUSY with details, well before.
+    #[tokio::test]
+    async fn status_answers_project_busy_while_a_lifecycle_operation_holds_the_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("worker-compose.yaml");
+        std::fs::write(
+            &file,
+            "containers:\n  state:\n    worker: path://.\n    scripts: { run: echo ready }\n",
+        )
+        .unwrap();
+        let daemon = selector_daemon();
+        let project = daemon.status(Some(&file)).await.unwrap();
+        let held = project.hold_as_lifecycle().await;
+
+        // The smoke tests and the release proof give one call 5 s.
+        let answer = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            dispatch(
+                Arc::clone(&daemon),
+                Operation::Status,
+                "status".to_string(),
+                ComposeRequest {
+                    file: Some(file.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await
+        .expect("compose::status answers a held project within 5 s");
+        let error = answer
+            .unwrap_err()
+            .invocation_error()
+            .expect("a structured remote error");
+        assert_eq!(error.code, "PROJECT_BUSY", "{error}");
+        assert_eq!(
+            error.details,
+            json!({
+                "file": file.canonicalize().unwrap().display().to_string(),
+                "containers": [],
+            })
+            .as_object()
+            .cloned()
+        );
+        assert_eq!(error.stacktrace, None);
+
+        drop(held);
+        let status = status_of(&daemon, &file).await;
+        assert_eq!(status["containers"][0]["state"], "stopped", "{status}");
+        daemon.shutdown().await;
     }
 
     #[tokio::test]

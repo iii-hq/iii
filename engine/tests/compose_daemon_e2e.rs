@@ -249,13 +249,21 @@ async fn wait_for_attempts(path: &std::path::Path, wanted: usize) {
 async fn wait_for_container_state(port: u16, file: &std::path::Path, key: &str, wanted: &str) {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let status = call(
+            let status = match call(
                 port,
                 "compose::status",
                 json!({ "file": file.to_str().unwrap() }),
             )
             .await
-            .expect("compose::status should answer");
+            {
+                Ok(status) => status,
+                // A supervised restart still holds the project: ask again.
+                Err(error) if error.contains("PROJECT_BUSY") => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                Err(error) => panic!("compose::status should answer: {error}"),
+            };
             let seen = status["containers"]
                 .as_array()
                 .and_then(|containers| {
