@@ -1112,8 +1112,10 @@ class III:
         # of this worker leave the queue (as the Node SDK).
         pending, self._queue = self._queue, []
         held: list[dict[str, Any]] = []
+        tried = 0
         try:
             for queued_msg in pending:
+                tried += 1
                 if queued_msg.get("type") in _OBSERVE_FAMILY:
                     # Sent once `WorkerRegistered` says this engine supports observe.
                     self._held_observe_frames.append(queued_msg)
@@ -1140,8 +1142,9 @@ class III:
                         if pending_call and not pending_call.future.done():
                             pending_call.future.set_exception(error)
         finally:
-            # Older than anything queued during the flush; kept if it failed.
-            self._queue[:0] = held
+            # Older than anything queued during the flush. After a failed
+            # write the frames not tried yet stay too (the failed one does not).
+            self._queue[:0] = held + pending[tried:]
 
         self._receiver_task = asyncio.create_task(self._receive_loop())
         self._set_connection_state("connected")
@@ -1299,28 +1302,27 @@ class III:
                 raise
 
     async def _send(self, msg: Any) -> None:
-        payload = self._prepare_json(msg)
-        data: dict[str, Any] | None = None
-        waited = False
+        data = self._to_dict(msg)
+        payload = self._prepare_json(data)
+        waited_epoch: int | None = None
         while self._ws and self._ws.state.name == "OPEN":
-            if self._registered_on_connection and (waited or not self._frame_sends):
-                await self._send_json(self._ws, payload)
-                return
-            data = data if data is not None else json.loads(payload)
-            if not self._waits_for_hello(data):
+            if not self._waits_for_hello(data) or waited_epoch == self._connection_epoch:
                 await self._send_json(self._ws, payload)
                 return
             if not self._registered_on_connection:
                 break
-            # The registrations scheduled at the hello go out before this call.
-            waited = True
-            await asyncio.wait(list(self._frame_sends))
-        if data is None:
-            data = json.loads(payload)
+            # A call to a function of this worker goes out after the
+            # registration (sent now if only scheduled) and the frames before it.
+            function_id = data.get("function_id")
+            if isinstance(function_id, str) and function_id in self._functions:
+                self._sync_registration(function_id)
+            waited_epoch = self._connection_epoch
+            if self._frame_sends:
+                await asyncio.wait(list(self._frame_sends))
         if len(self._queue) >= MAX_QUEUE_SIZE:
             log.warning("Message queue full, dropping oldest message")
             self._queue.pop(0)
-        self._queue.append(data)
+        self._queue.append(json.loads(payload))
 
     def _waits_for_hello(self, frame: dict[str, Any]) -> bool:
         """Before this connection's ``WorkerRegistered`` only answers and calls

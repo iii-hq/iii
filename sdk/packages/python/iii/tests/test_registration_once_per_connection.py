@@ -11,6 +11,9 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import websockets
+from iii_helpers.observability import ReconnectionConfig
+
 from observe_fake_engine import FakeEngine, loop_barrier, settle, wait_until
 
 PUB = "publication_id"
@@ -148,3 +151,51 @@ def test_call_ready_before_the_hello_step_follows_the_registration(engine_factor
     wait_until(lambda: calls_to(engine, NAME, 0), what="the call")
     registered = engine.frames(0).index(sent(engine, 0)[0])
     assert registered < calls_to(engine, NAME, 0)[0]
+
+
+def test_call_from_the_loop_right_after_register_follows_the_registration(engine_factory, connect) -> None:
+    engine = engine_factory(FEATURES)
+    engine.on_frame = answer_calls
+    client = connect(engine)
+    late = "svc::late"
+
+    async def register_and_call() -> Any:
+        client.register_function(late, lambda _: None)
+        return await client.call_async({"function_id": late, "payload": {}, "timeout_ms": 5000})
+
+    assert client._run_on_loop(register_and_call()) == late
+    frames = engine.frames(0)
+    registered = [i for i, f in enumerate(frames) if f.get("type") == "registerfunction" and f.get("id") == late]
+    assert registered and registered[0] < calls_to(engine, late, 0)[0]
+
+
+def test_failed_connect_flush_keeps_the_frames_not_tried(engine_factory, connect) -> None:
+    # The queued call to another worker fails on the dead socket; the own call after it is kept.
+    engine = engine_factory(FEATURES)
+    engine.on_frame = answer_calls
+    client = connect(engine, reconnection_config=ReconnectionConfig(initial_delay_ms=100, jitter_factor=0.0))
+    client.register_function(NAME, lambda _: None)
+    settle(client, engine)
+    real_send_json = client._send_json
+    failed: list[str] = []
+
+    async def fail_once(ws: Any, payload: str) -> None:
+        if '"other::boom"' in payload and not failed:
+            failed.append(payload)
+            raise websockets.ConnectionClosed(None, None)
+        await real_send_json(ws, payload)
+
+    client._send_json = fail_once  # type: ignore[method-assign]
+    engine.drop()
+    wait_until(lambda: client._ws is None, what="the disconnect")
+    asyncio.run_coroutine_threadsafe(
+        client.call_async({"function_id": "other::boom", "payload": {}, "timeout_ms": 5000}), client._loop
+    )
+    loop_barrier(client)
+    own = asyncio.run_coroutine_threadsafe(
+        client.call_async({"function_id": NAME, "payload": {}, "timeout_ms": 5000}), client._loop
+    )
+    loop_barrier(client)
+    assert [f.get("function_id") for f in client._queue] == ["other::boom", NAME]
+    assert own.result(5) == NAME
+    assert failed
