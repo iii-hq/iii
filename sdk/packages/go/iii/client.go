@@ -1618,14 +1618,16 @@ func (c *Client) onConnect(writerDone <-chan struct{}) {
 		checked, err := prepareFrame(f.data)
 		if err != nil {
 			c.rejectFrame(f.data, err)
+			if f.candidate != nil {
+				c.mu.Lock()
+				c.releaseOrderedInvokeLocked(f.candidate, nil)
+				c.mu.Unlock()
+			}
 		} else {
 			select {
 			// The call goes with its frame: its expiry stays armed in case the
 			// writer holds it for a registration.
 			case c.outbound <- outboundFrame{data: checked, target: f.target, invoke: f.candidate}:
-				if f.candidate != nil {
-					f.candidate.voidPumps = nil
-				}
 			case <-writerDone:
 				c.restoreOfflineFrames(frames[i:])
 				return
@@ -1778,6 +1780,10 @@ func (c *Client) writeLoop(ctx context.Context, conn *websocket.Conn, reply <-ch
 			return true
 		}
 		if !flushHello() {
+			if f.invoke != nil || f.target != "" {
+				// Not tried: teardown returns the call to the offline buffer.
+				c.giveBackHelloFrames(observeFrame{data: f.data, invoke: f.invoke, target: f.target, buffered: true})
+			}
 			return false
 		}
 		c.beginPublication(f.publication)

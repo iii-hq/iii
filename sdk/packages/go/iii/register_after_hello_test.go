@@ -701,3 +701,118 @@ func TestWriterGivesBackUnwrittenHeldCalls(t *testing.T) {
 		t.Fatalf("offline buffer %v, callers waiting %v", got, waiting)
 	}
 }
+
+// A void call held on the function lane, back in the offline buffer at
+// teardown, still expires at its deadline.
+func TestLaneHeldVoidCallExpiresAfterTeardown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New("ws://127.0.0.1:0")
+		t.Cleanup(func() { _ = c.Close() })
+		registerPolicyOrderHost(t, c, "laned")
+		c.mu.Lock()
+		c.epoch, c.state, c.registeredOnConnection = 1, StateConnected, true
+		c.functionOrder["laned"] = 1 // its registration is on the lane
+		c.mu.Unlock()
+		if !c.holdForRegistration(1, staleCall(t, c, "laned", `1`, 30*time.Millisecond)) {
+			t.Fatal("not held")
+		}
+		synctest.Wait()
+		// teardown, as runConnection does it
+		c.observeMu.Lock()
+		c.mu.Lock()
+		c.discardObserveFramesLocked(true)
+		c.registeredOnConnection, c.state = false, StateDisconnected
+		held := len(c.offline)
+		c.mu.Unlock()
+		c.observeMu.Unlock()
+		time.Sleep(50 * time.Millisecond)
+		c.mu.Lock()
+		left := len(c.offline)
+		c.mu.Unlock()
+		if held != 1 || left != 0 {
+			t.Fatalf("%d calls back in the offline buffer, %d left after the deadline", held, left)
+		}
+	})
+}
+
+// A void call sent straight to the writer keeps its stream pumps: when it is
+// held for a registration and expires, they stop.
+func TestHeldStaleVoidCallStopsItsPumps(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New("ws://127.0.0.1:0")
+		t.Cleanup(func() { _ = c.Close() })
+		registerPolicyOrderHost(t, c, "plain")
+		c.mu.Lock()
+		c.epoch, c.state, c.registeredOnConnection = 1, StateConnected, true
+		c.mu.Unlock()
+		pumpCtx, cancel := context.WithCancelCause(context.Background())
+		out := OutputStreamToWriter(nil).inner
+		p := &pumps{sinks: []*pump{{cancel: cancel, out: out}}}
+		callCtx, stop := context.WithTimeout(context.Background(), 30*time.Millisecond)
+		defer stop()
+		if _, err := c.invokeRemote(callCtx, CallRequest{FunctionID: "plain", Action: VoidAction()}, "", nil, policyTarget{}, p); err != nil {
+			t.Fatal(err)
+		}
+		f := <-c.outbound
+		// the writer of the next connection reads it before that connection's hello
+		c.mu.Lock()
+		c.epoch, c.registeredOnConnection = 2, false
+		c.mu.Unlock()
+		if !c.holdForRegistration(2, f) {
+			t.Fatal("not held")
+		}
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		if ended, aborted, _ := out.outcome(); pumpCtx.Err() == nil || !ended || !aborted {
+			t.Fatal("the expired call left its stream pump running")
+		}
+	})
+}
+
+// A call the writer read from the outbound channel and did not try, because a
+// hello frame failed first, returns to the offline buffer at teardown.
+func TestWriterGivesBackUntriedOutboundCall(t *testing.T) {
+	m := newMockEngine(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, m.url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.CloseNow() // every write fails
+	c := New(m.url)
+	t.Cleanup(func() { _ = c.Close() })
+	registerPolicyOrderHost(t, c, "plain")
+	registration, err := prepareJSON(&RegisterFunctionMessage{ID: "plain"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	invocation := uuid.New()
+	f := staleCall(t, c, "plain", `1`, 0)
+	f.invoke.id, f.invoke.ctx, f.origin = invocation, ctx, 1 // sent on this connection
+	c.mu.Lock()
+	c.epoch, c.state, c.registeredOnConnection = 1, StateConnected, true
+	c.pending[invocation] = make(chan invocationOutcome, 1)
+	c.helloFrames = []observeFrame{{data: registration, epoch: 1}}
+	c.helloEpoch = 1
+	c.helloPending.Store(true)
+	c.mu.Unlock()
+	c.outbound <- f // helloReady is not signalled: the writer reads this first
+	done := make(chan struct{})
+	go c.writeLoop(ctx, conn, make(chan []byte), nil, 1, done)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("the writer did not stop")
+	}
+	c.observeMu.Lock()
+	c.mu.Lock()
+	c.discardObserveFramesLocked(true)
+	kept := len(c.offline) == 1 && c.offline[0].candidate == f.invoke
+	waiting := c.pending[invocation] != nil
+	c.mu.Unlock()
+	c.observeMu.Unlock()
+	if !kept || !waiting {
+		t.Fatalf("call back in the offline buffer %v, caller waiting %v", kept, waiting)
+	}
+}
