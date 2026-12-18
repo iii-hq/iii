@@ -41,8 +41,8 @@ concurrency:
 env:
   PROOF_DIR: .github/fx-release-proof
   # The refs of a push run, and its `state` version for C15 (empty: C15 gated, the comparison fails).
-  PUSH_III_REF: feat/effects
-  PUSH_WORKERS_REF: feat/effects
+  PUSH_III_REF: b4fae30028d85b8359d762e58a1b10cc534a2569
+  PUSH_WORKERS_REF: 6690de412aec89ef9d596664db43e81ff1ec1a36
   PUSH_STATE_VERSION: "0.23.6-fx.2"
 
 jobs:
