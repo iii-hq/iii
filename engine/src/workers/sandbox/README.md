@@ -200,6 +200,13 @@ See the [wire fixture](../../../../crates/iii-sandbox-contract/tests/fixtures/wo
 - **Ready line.** After `ready`, Compose prints one line with the receipt's `boundary` and the
   seal's digest (`generation`), never a value of the seal: `<worker>: sealed run ready: boundary
   jail, seal sha256:<hex>`. `compose::status` shows the same `boundary` while the run is live.
+- **Run identity.** `compose::status` shows the receipt's `run` (`{vm_id, instance, seal_id}`) as
+  `sealed_run`: the worker's last run that became ready (after `engine::fx::seal::ready`), while it
+  is live and after it ends or fails to register, until another run of the worker becomes ready
+  (`ChildRecord::last_sealed_run`). With it, the project token (`sandbox_token` in Compose's
+  `state.json`) and the container's `state_key` (hex SHA-256 of the state directory, a NUL, and
+  the container key: `iii_compose::sandbox::state_key`), an operator calls `worker::seal-events` by
+  hand, such as for the final page after a stop.
 - **Budgets.** `worker::start-sealed` gets 45 seconds, so that `ready` arrives before the arm
   deadline (`SEAL_ARM_DEADLINE_MS`, 60 seconds). Every other call gets 10 seconds. A sealed
   `worker::stop` gets the larger of the grace and 15 seconds, plus 10 seconds. The final page gets
