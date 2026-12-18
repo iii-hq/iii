@@ -20,7 +20,7 @@ const LIBRARY: &str = "worker-clients";
 /// The function of a package of the library that gives its calls with one client.
 const WITH: &str = "With";
 /// The package of the SDK, which exports `Fn`.
-const SDK: &str = "github.com/iii-hq/iii/sdk/packages/go/iii";
+pub(super) const SDK: &str = "github.com/iii-hq/iii/sdk/packages/go/iii";
 
 pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
     let mut out = Vec::new();
@@ -82,12 +82,15 @@ pub(super) fn function_name(node: N) -> Option<String> {
 
 /// The names that the file uses as a value (see `Held::values`): each name
 /// but the callee of a call and the name of a `func`.
-pub(super) fn values(root: N, out: &mut HashSet<String>) {
+pub(super) fn values(root: N, handler: &dyn Fn(N) -> bool, out: &mut HashSet<String>) {
     for (node, parent, _) in walk_down(root, &[]) {
         if node.kind() != "identifier"
             || is_field(node, parent, "call_expression", "function")
             || is_field(node, parent, "function_declaration", "name")
         {
+            continue;
+        }
+        if handler(node) {
             continue;
         }
         out.insert(node.text());

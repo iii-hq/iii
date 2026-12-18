@@ -156,7 +156,7 @@ impl<'a> Scanner<'a> {
         // finds (`x.register(..)` of a method, or of a held function) is weak: `x` can be
         // another object. On `self` or `this` it is the method of the object.
         let mut callers: Vec<(usize, N<'a>, bool)> = Vec::new();
-        for key in lang.definition_keys(helper, self.exported[file], &self.held) {
+        for key in lang.definition_keys(helper, file, self.exported[file], &self.held) {
             let member = matches!(key, Key::Member(..) | Key::Method(..));
             for &(f, call) in self.calls_by_key.get(&key).into_iter().flatten() {
                 let weak = member && !self.langs[f].on_self(call);
@@ -350,9 +350,55 @@ pub(crate) fn scan(
         }
     }
     // What lets an object hold a free function: the keys of the definitions need it.
+    // The SDK gets the handler of a registration: no object of the worker holds it. Not
+    // when the worker has its own `register_function` or `fn` (it can keep the handler),
+    // or the receiver is an import of another module (`functions.register_function`).
+    let mut all_sites: Vec<Vec<Site>> = s
+        .roots
+        .iter()
+        .enumerate()
+        .map(|(file, &root)| s.langs[file].registrations(root))
+        .collect();
+    let own_registration = s.roots.iter().enumerate().any(|(file, &root)| {
+        let lang = s.langs[file];
+        root.walk().any(|node| {
+            node.is(lang.function_types())
+                && lang.function_name(node).is_some_and(|name| {
+                    [
+                        "register_function",
+                        "registerFunction",
+                        "RegisterFunction",
+                        "RegisterFunctionTyped",
+                        "fn",
+                        "Fn",
+                    ]
+                    .contains(&name.as_str())
+                })
+        })
+    });
+    if !own_registration {
+        for (file, sites) in all_sites.iter().enumerate() {
+            let lang = s.langs[file];
+            let other = lang.other_imports(s.roots[file]);
+            for site in sites {
+                let to_sdk = site.call.kind() == "decorator"
+                    || lang
+                        .receiver_root(site.call)
+                        .is_none_or(|root| !other.contains(&root));
+                if !to_sdk {
+                    continue;
+                }
+                for node in [site.handler, site.call] {
+                    if node.is(&["identifier", "decorator"]) {
+                        s.held.registered.insert(span_of(file, node));
+                    }
+                }
+            }
+        }
+    }
     for (file, &root) in s.roots.iter().enumerate() {
         let lang = s.langs[file];
-        lang.values(root, &mut s.held.values);
+        lang.values(root, file, &s.held.registered, &mut s.held.values);
         lang.shapes(root, file, &mut s.shapes);
         if lang == Lang::Python {
             s.held.dynamic |= crate::lang::python_imports(root, &mut s.held.imported);
@@ -374,7 +420,7 @@ pub(crate) fn scan(
         }
         for node in root.walk() {
             if node.is(lang.function_types()) && !in_tests(node) {
-                for key in lang.definition_keys(node, s.exported[file], &s.held) {
+                for key in lang.definition_keys(node, file, s.exported[file], &s.held) {
                     s.definitions.entry(key).or_default().push((file, node));
                 }
             }
@@ -397,12 +443,12 @@ pub(crate) fn scan(
     let mut inferred_ids = Vec::new();
     // The function sites with a known id, whose handler types give the schemas: (id, file, handler).
     let mut sites: Vec<(String, usize, N)> = Vec::new();
-    for (file, &root) in s.roots.iter().enumerate() {
+    for file in 0..s.roots.len() {
         for Site {
             call,
             id: id_of,
             handler,
-        } in s.langs[file].registrations(root)
+        } in std::mem::take(&mut all_sites[file])
         {
             // A registration in a Rust `mod tests` is not one of the worker.
             if in_tests(call) {
