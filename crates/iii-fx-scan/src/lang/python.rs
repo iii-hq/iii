@@ -71,10 +71,12 @@ pub(super) fn function_name(node: N) -> Option<String> {
 }
 
 /// The function, lambda or class around a node, or None at the top of the module.
+/// The scope runs the node: it is in the body. A default value, an
+/// annotation or a base class runs in the scope around.
 fn scope_around(node: N) -> Option<N> {
     let mut part = node.parent();
     while let Some(p) = part {
-        if p.is(&["function_definition", "lambda", "class_definition"]) {
+        if p.is(&SCOPE_KINDS) && p.field("body").is_some_and(|body| within(node, body)) {
             return Some(p);
         }
         part = p.parent();
@@ -82,10 +84,41 @@ fn scope_around(node: N) -> Option<N> {
     None
 }
 
-/// The node is in a class body, and in no function of it: a `def` there is a
-/// method, and a name there can be a function of the class.
+const SCOPE_KINDS: [&str; 3] = ["function_definition", "lambda", "class_definition"];
+
+/// The `def` or `lambda` is in a class body, and in no function of it: a method.
 pub(super) fn in_class_body(node: N) -> bool {
     scope_around(node).is_some_and(|scope| scope.kind() == "class_definition")
+}
+
+/// The `def` has a decorator, which gets the function as a value and can put it in an object.
+pub(super) fn decorated(node: N) -> bool {
+    node.parent()
+        .is_some_and(|p| p.kind() == "decorated_definition")
+}
+
+/// The names in a class body, and in no function of it, into `out` as
+/// (file, start, end): a class body reads the functions of the class by
+/// their bare names. Not the name of a `def` or a `class`. One walk per file.
+pub(super) fn class_body_names(root: N, file: usize, out: &mut HashSet<(usize, usize, usize)>) {
+    // (node, in a class body, the name of a `def` or a `class`)
+    let mut todo = vec![(root, false, false)];
+    while let Some((node, in_class, name)) = todo.pop() {
+        if in_class && !name && node.kind() == "identifier" {
+            out.insert((file, node.start(), node.end()));
+        }
+        let scope = node.is(&SCOPE_KINDS);
+        let body = scope.then(|| node.field("body")).flatten();
+        let own_name = scope.then(|| node.field("name")).flatten();
+        for child in node.children() {
+            let in_class = match body {
+                Some(body) if body.same(child) => node.kind() == "class_definition",
+                _ => in_class,
+            };
+            let name = own_name.is_some_and(|n| n.same(child));
+            todo.push((child, in_class, name));
+        }
+    }
 }
 
 /// The node is at the top of its module: in no function and no class.

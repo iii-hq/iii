@@ -74,10 +74,18 @@ pub(crate) struct Held {
     pub(crate) dynamic: bool,
 }
 
-/// The node is the member name of a member access: `save` in `x.save`.
-fn member_of(node: N, access: &str, field: &str) -> bool {
-    node.parent()
-        .is_some_and(|p| p.kind() == access && p.field(field).is_some_and(|f| f.same(node)))
+/// A node by its place: (file, first byte, end byte).
+pub(crate) type Span = (usize, usize, usize);
+
+/// Where the names of the code are, for their keys (see [`Lang::reference_keys`]).
+/// One walk of each file finds them: a walk up from each name that a reach
+/// visits costs too much.
+#[derive(Default)]
+pub(crate) struct Shapes {
+    /// JavaScript, Python, Go: each member name, as `save` in `x.save`.
+    pub(crate) members: HashSet<Span>,
+    /// Python: each name in a class body, and in no function of it.
+    pub(crate) class_body: HashSet<Span>,
 }
 
 /// A thing that the types name: (name, kind, fields, values).
@@ -216,6 +224,7 @@ impl Lang {
         call: N,
         file: usize,
         cache: &BindingsCache,
+        shapes: &Shapes,
         modules: &HashSet<String>,
     ) -> Vec<Key> {
         let Some(mut function) = call.field("function") else {
@@ -237,7 +246,7 @@ impl Lang {
             (Lang::Rust, "scoped_identifier") if !self.foreign(function, modules) => Some(function),
             _ => None,
         };
-        name.map(|name| self.reference_keys(name, file, cache))
+        name.map(|name| self.reference_keys(name, file, cache, shapes))
             .unwrap_or_default()
     }
 
@@ -247,8 +256,9 @@ impl Lang {
     /// which a bare name finds (`save()`). A method, and a free function that
     /// an object can hold, have the key of a member too, which a member access
     /// finds (`x.save()`). An object holds a free function when the code uses
-    /// its name as a value (`held.values`), or when it is in a module that
-    /// another one imports (`exported`, and an `export` in JavaScript).
+    /// its name as a value (`held.values`), when a Python decorator gets it,
+    /// or when it is in a module that another one imports (`exported`, and an
+    /// `export` in JavaScript).
     /// So `Path(p).read_text()` does not find a local `def read_text`.
     pub(crate) fn definition_keys(self, node: N, exported: bool, held: &Held) -> Vec<Key> {
         if self == Lang::Rust {
@@ -261,7 +271,7 @@ impl Lang {
         let (method, in_module) = match self {
             Lang::Python => (
                 python::in_class_body(node),
-                exported && python::at_top(node),
+                (exported && python::at_top(node)) || python::decorated(node),
             ),
             Lang::Go => (
                 node.kind() == "method_declaration",
@@ -288,19 +298,27 @@ impl Lang {
     /// The keys of the functions that a node can name. JavaScript, Python and
     /// Go: a member (`x.save`) finds a method or a held free function, a bare
     /// name (`save`) a free function (see [`Lang::definition_keys`]).
-    pub(crate) fn reference_keys(self, node: N, file: usize, cache: &BindingsCache) -> Vec<Key> {
+    pub(crate) fn reference_keys(
+        self,
+        node: N,
+        file: usize,
+        cache: &BindingsCache,
+        shapes: &Shapes,
+    ) -> Vec<Key> {
         match self {
             Lang::Rust => rust::reference_keys(node, file, cache),
-            _ if node.is(&["identifier", "property_identifier", "field_identifier"]) => {
+            _ if node.is(&[
+                "identifier",
+                "property_identifier",
+                "private_property_identifier",
+                "field_identifier",
+            ]) =>
+            {
                 let name = node.text();
-                let member = match self {
-                    Lang::JavaScript => member_of(node, "member_expression", "property"),
-                    Lang::Python => member_of(node, "attribute", "attribute"),
-                    _ => member_of(node, "selector_expression", "field"),
-                };
-                if member {
+                let at = (file, node.start(), node.end());
+                if shapes.members.contains(&at) {
                     vec![Key::Member(self, name)]
-                } else if self == Lang::Python && python::in_class_body(node) {
+                } else if shapes.class_body.contains(&at) {
                     // A class body reads the functions of the class by their bare names.
                     vec![Key::Name(name.clone()), Key::Member(self, name)]
                 } else {
@@ -308,6 +326,26 @@ impl Lang {
                 }
             }
             _ => vec![],
+        }
+    }
+
+    /// The member names and the class-body names of a file, into `out` (see [`Shapes`]).
+    pub(crate) fn shapes(self, root: N, file: usize, out: &mut Shapes) {
+        let (access, field) = match self {
+            Lang::JavaScript => ("member_expression", "property"),
+            Lang::Python => ("attribute", "attribute"),
+            Lang::Go => ("selector_expression", "field"),
+            Lang::Rust => return,
+        };
+        for node in root.walk() {
+            if node.kind() == access
+                && let Some(member) = node.field(field)
+            {
+                out.members.insert((file, member.start(), member.end()));
+            }
+        }
+        if self == Lang::Python {
+            python::class_body_names(root, file, &mut out.class_body);
         }
     }
 

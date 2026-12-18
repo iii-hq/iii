@@ -43,9 +43,10 @@
 //! A local function is found by how the code calls it. In JavaScript, Python
 //! and Go, a bare name (`save(x)`) finds a free function; a member call
 //! (`x.save()`) finds a method, or a free function that an object can hold:
-//! one whose name the code uses as a value, or one that another module can
-//! import (Python: a module that an import names, Go: an exported function
-//! of a package that is not `main`, JavaScript: an `export`). So
+//! one whose name the code uses as a value, a Python function with a
+//! decorator, or one that another module can import (Python: a module that
+//! an import names, Go: an exported function of a package that is not
+//! `main`, JavaScript: an `export`). So
 //! `Path(p).read_text()` does not reach a local `def read_text`, and
 //! `events.register("a", f)` is not a call of a local helper `register`.
 //! Rust finds a function as rustc does.

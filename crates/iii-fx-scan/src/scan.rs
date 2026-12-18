@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 use anyhow::{Context, Result, anyhow};
 use regex::Regex;
 
-use crate::lang::{BindingsCache, Held, Id, Key, Lang, Site};
+use crate::lang::{BindingsCache, Held, Id, Key, Lang, Shapes, Site, Span};
 use crate::schema::Modules;
 use crate::source::{Source, sources};
 use crate::tree::{N, keyed, last_part, squeeze, text, unquote, within};
@@ -34,8 +34,6 @@ static CRATE_NAME: LazyLock<Regex> = LazyLock::new(|| {
 
 /// A node, and the index of its file.
 type At<'a> = (usize, N<'a>);
-/// A node by its place: (file, first byte, end byte).
-type Span = (usize, usize, usize);
 
 fn span_of(file: usize, node: N) -> Span {
     (file, node.start(), node.end())
@@ -81,6 +79,7 @@ struct Scanner<'a> {
     /// another module can import its free functions (see [`Lang::definition_keys`]).
     held: Held,
     exported: Vec<bool>,
+    shapes: Shapes,
     handlers: BTreeMap<String, Vec<At<'a>>>,
     handler_spans: HashSet<Span>,
     modules: HashSet<String>,
@@ -104,6 +103,7 @@ impl<'a> Scanner<'a> {
             calls_by_key: HashMap::new(),
             held: Held::default(),
             exported: Vec::new(),
+            shapes: Shapes::default(),
             handlers: BTreeMap::new(),
             handler_spans: HashSet::new(),
             modules: HashSet::new(),
@@ -205,7 +205,7 @@ impl<'a> Scanner<'a> {
             {
                 continue;
             }
-            out.extend(lang.reference_keys(current, file, &self.cache));
+            out.extend(lang.reference_keys(current, file, &self.cache, &self.shapes));
             todo.extend(current.children());
         }
         out
@@ -310,20 +310,38 @@ pub(crate) fn scan(
         }
     }
     // A Rust worker with a lib and a bin: `main.rs` names the lib by its crate name, as `iii_state::boot::start`.
-    let cargo = folder.join("Cargo.toml");
-    if cargo.exists() {
+    let crate_names = |cargo: &Path| -> Result<Vec<String>> {
         let manifest =
-            fs::read_to_string(&cargo).with_context(|| format!("read {}", cargo.display()))?;
+            fs::read_to_string(cargo).with_context(|| format!("read {}", cargo.display()))?;
         // Python reads the text with universal newlines.
         let manifest = manifest.replace("\r\n", "\n").replace('\r', "\n");
-        for found in CRATE_NAME.captures_iter(&manifest) {
-            s.modules.insert(found[1].replace('-', "_"));
+        Ok(CRATE_NAME
+            .captures_iter(&manifest)
+            .map(|found| found[1].replace('-', "_"))
+            .collect())
+    };
+    let cargo = folder.join("Cargo.toml");
+    if cargo.exists() {
+        s.modules.extend(crate_names(&cargo)?);
+    }
+    // The callers of a helper also call by path into each crate of a workspace in the
+    // folder (`worker_core::reg::register(..)`): the `Cargo.toml` of each folder of a Rust file.
+    let mut callee_modules = s.modules.clone();
+    let mut manifests = BTreeSet::new();
+    for file in files.iter().filter(|file| file.lang() == Lang::Rust) {
+        let mut dir = folder.join(&file.name);
+        while dir.pop() && dir.starts_with(folder) && dir != folder {
+            manifests.insert(dir.join("Cargo.toml"));
         }
+    }
+    for cargo in manifests.iter().filter(|cargo| cargo.is_file()) {
+        callee_modules.extend(crate_names(cargo)?);
     }
     // What lets an object hold a free function: the keys of the definitions need it.
     for (file, &root) in s.roots.iter().enumerate() {
         let lang = s.langs[file];
         lang.values(root, &mut s.held.values);
+        lang.shapes(root, file, &mut s.shapes);
         if lang == Lang::Python {
             s.held.dynamic |= crate::lang::python_imports(root, &mut s.held.imported);
         }
@@ -350,7 +368,7 @@ pub(crate) fn scan(
             }
             // A call in a Rust `mod tests` is not a caller of a helper.
             if node.is(lang.call_types()) && !in_tests(node) {
-                for key in lang.callee_keys(node, file, &s.cache, &s.modules) {
+                for key in lang.callee_keys(node, file, &s.cache, &s.shapes, &callee_modules) {
                     s.calls_by_key.entry(key).or_default().push((file, node));
                 }
             }

@@ -487,3 +487,249 @@ fn main() {
     assert_eq!(ids, ["probe::subscribe"]);
     assert_eq!(callers(&found, "out::hook"), json!(["probe::subscribe"]));
 }
+
+/// JavaScript: a `#private` method is a registration helper as the old scan
+/// read it: `this.#register(...)` calls it.
+#[test]
+fn javascript_private_method_registration_helper() {
+    let folder = worker(
+        "javascript-private-helper",
+        &[(
+            "worker.js",
+            r#"import { registerWorker } from 'iii-sdk'
+
+const iii = registerWorker(process.env.III_URL)
+
+class Worker {
+  #register(id, handler) {
+    iii.registerFunction(id, handler)
+  }
+
+  start() {
+    this.#register('w::x', async (data) => iii.call({ function_id: 'out::x', payload: data }))
+  }
+}
+
+new Worker().start()
+"#,
+        )],
+    );
+    let found = scan_json(&folder);
+    assert_eq!(callers(&found, "out::x"), json!(["w::x"]));
+}
+
+/// JavaScript: a CommonJS module holds its functions in `module.exports`.
+#[test]
+fn javascript_commonjs_exports_reach() {
+    let folder = worker(
+        "javascript-commonjs",
+        &[
+            (
+                "worker.js",
+                r#"const { registerWorker } = require('iii-sdk')
+const store = require('./store')
+
+const iii = registerWorker(process.env.III_URL)
+
+iii.registerFunction('w::save', async (data) => store.save(data))
+"#,
+            ),
+            (
+                "store.js",
+                r#"const { registerWorker } = require('iii-sdk')
+
+const iii = registerWorker(process.env.III_URL)
+
+function save(data) {
+  return iii.call({ function_id: 'out::store', payload: data })
+}
+
+module.exports = { save }
+"#,
+            ),
+        ],
+    );
+    assert_eq!(
+        callers(&scan_json(&folder), "out::store"),
+        json!(["w::save"])
+    );
+}
+
+/// Python: a module of a package that a relative import names, and a
+/// function that a decorator puts in an object, are reached by a member call.
+/// A default value of a method runs in the class body: it names the function
+/// of the class.
+#[test]
+fn python_package_decorator_and_default_value() {
+    let folder = worker(
+        "python-package-decorator",
+        &[
+            (
+                "app/__init__.py",
+                r#"from iii import register_worker
+
+from . import tools
+from .registry import ops
+from .store import Store
+
+iii = register_worker()
+
+
+def by_package(payload):
+    tools.flush(payload)
+
+
+def by_decorator(payload):
+    ops.publish(payload)
+
+
+def by_default(payload):
+    Store().save(payload)
+
+
+iii.register_function("w::by-package", by_package)
+iii.register_function("w::by-decorator", by_decorator)
+iii.register_function("w::by-default", by_default)
+"#,
+            ),
+            (
+                "app/tools.py",
+                r#"from iii import register_worker
+
+iii = register_worker()
+
+
+def flush(data):
+    iii.call({"function_id": "out::package", "payload": data})
+"#,
+            ),
+            (
+                "app/registry.py",
+                r#"from types import SimpleNamespace
+
+from iii import register_worker
+
+iii = register_worker()
+ops = SimpleNamespace()
+
+
+def op(fn):
+    setattr(ops, fn.__name__, fn)
+    return fn
+
+
+@op
+def publish(data):
+    iii.call({"function_id": "out::decorator", "payload": data})
+"#,
+            ),
+            (
+                "app/store.py",
+                r#"from iii import register_worker
+
+iii = register_worker()
+
+
+class Store:
+    def sink(data):
+        iii.call({"function_id": "out::default", "payload": data})
+
+    def save(self, data, sink=sink):
+        sink(data)
+"#,
+            ),
+        ],
+    );
+    let found = scan_json(&folder);
+    assert_eq!(callers(&found, "out::package"), json!(["w::by-package"]));
+    assert_eq!(
+        callers(&found, "out::decorator"),
+        json!(["start", "w::by-decorator"])
+    );
+    assert_eq!(
+        callers(&found, "out::default"),
+        json!(["start", "w::by-default"])
+    );
+}
+
+/// Go: a function in a field of a struct is called through the field.
+#[test]
+fn go_function_in_a_struct_field() {
+    let folder = worker(
+        "go-struct-field",
+        &[(
+            "main.go",
+            r#"package main
+
+import (
+	"context"
+
+	iii "github.com/iii-hq/iii/sdk/packages/go/iii"
+)
+
+var client = iii.RegisterWorker("ws://localhost:49134")
+
+type hooks struct {
+	notify func(ctx context.Context)
+}
+
+func notify(ctx context.Context) {
+	client.Call(ctx, iii.CallRequest{FunctionID: "out::field"})
+}
+
+var h = hooks{notify: notify}
+
+func run(ctx context.Context, data json.RawMessage) (any, error) {
+	h.notify(ctx)
+	return nil, nil
+}
+
+func main() {
+	client.RegisterFunction("w::run", run)
+}
+"#,
+        )],
+    );
+    assert_eq!(
+        callers(&scan_json(&folder), "out::field"),
+        json!(["w::run"])
+    );
+}
+
+/// Rust: a registration helper in a crate of a workspace in the folder is
+/// called by its path: that call registers `w::a`. (The reach does not follow
+/// a path into another crate, as before.)
+#[test]
+fn rust_helper_in_a_workspace_crate() {
+    let folder = worker(
+        "rust-workspace-helper",
+        &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"core\", \"app\"]\n"),
+            ("core/Cargo.toml", "[package]\nname = \"worker-core\"\n"),
+            (
+                "core/src/lib.rs",
+                r#"pub mod reg {
+    pub fn register(id: &str) {
+        iii().register_function(id, RegisterFunction::new_async(handle));
+    }
+}
+"#,
+            ),
+            ("app/Cargo.toml", "[package]\nname = \"app\"\n"),
+            (
+                "app/src/main.rs",
+                r#"fn main() {
+    worker_core::reg::register("w::a");
+}
+"#,
+            ),
+        ],
+    );
+    let found = scan_json(&folder);
+    let ids: Vec<&String> = found["functions"]
+        .as_object()
+        .expect("the functions")
+        .keys()
+        .collect();
+    assert_eq!(ids, ["w::a"]);
+}
