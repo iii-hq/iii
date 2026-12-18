@@ -71,6 +71,9 @@ mod json_size_tests {
     fn rejected_function_handle_cannot_unregister_an_accepted_owner() {
         let sdk = IIIClient::new("ws://127.0.0.1:0");
         sdk.inner.running.store(true, Ordering::SeqCst);
+        // registrations go out after the engine's hello
+        sdk.handle_message(r#"{"type":"workerregistered","worker_id":"w","features":[]}"#)
+            .unwrap();
         let handler: RemoteFunctionHandlerWithMetadata =
             Arc::new(|_, _| Box::pin(async { Ok(Value::Null) }));
         sdk.register_function_inner(
@@ -913,6 +916,9 @@ const ENGINE_WITH_OBSERVE: u8 = 2;
 /// host runs its functions' match and deliver hooks for them.
 const ENGINE_WITH_OBSERVE_V2: u8 = 3;
 
+/// [`IIIInner::hello_epoch`] before any hello was read.
+const NO_HELLO: u64 = u64::MAX;
+
 /// Observe messages (acks, unobserves) held at most across a reconnect, by
 /// count and by bytes; the rest are dropped. Reports go back in the report
 /// buffer instead, under its own bound.
@@ -1313,6 +1319,8 @@ pub(crate) struct PreparedEnvelope {
     v2_registration: bool,
     /// Identity of the publication, not the current entry for its wire ID.
     registration: Option<RegistrationFrame>,
+    /// The target of an `invokefunction`: see [`IIIClient::waits_for_hello`].
+    call: Option<Box<CallTarget>>,
     /// A write of it failed: it may have reached the peer anyway.
     write_failed: bool,
     // The payload is dropped before its lease; send_ws borrows the envelope
@@ -1330,6 +1338,16 @@ struct PolicyPublication {
 
 struct RegistrationFrame {
     entry: Arc<FunctionEntry>,
+    /// The connection it was made for: on any other it is not written.
+    epoch: u64,
+}
+
+/// Whom an `invokefunction` envelope calls.
+struct CallTarget {
+    function_id: String,
+    namespace: Option<String>,
+    /// Made through an observer.
+    activation: bool,
 }
 
 // Socket-local indexes, retired together on unregister, withdrawal and reconnect.
@@ -1434,6 +1452,7 @@ impl PreparedEnvelope {
             report_lease: None,
             v2_registration: false,
             registration: None,
+            call: None,
             write_failed: false,
             _spare_capacity: lease,
         }
@@ -2312,6 +2331,12 @@ pub(crate) struct IIIInner {
     observers: Mutex<ObserverBook>,
     /// `ENGINE_*` on the current connection: unknown until `WorkerRegistered`.
     engine_features: AtomicU8,
+    /// The connection epoch whose `WorkerRegistered` (the hello) was read, or
+    /// [`NO_HELLO`]: no `registerfunction` goes out on a connection before it.
+    hello_epoch: AtomicU64,
+    /// The registrations the hello sends: the connection loop writes them
+    /// right after it, before anything queued.
+    pub(crate) hello_frames: Mutex<Vec<PreparedEnvelope>>,
     /// The last engine advertised observe: outgoing calls carry `caller`.
     engine_observe_last: AtomicBool,
     /// The legacy `on` deprecation (an engine without `observe.capture`:
@@ -2435,6 +2460,8 @@ impl IIIClient {
             registration_replies: Mutex::new(RegistrationReplies::default()),
             observers: Mutex::new(ObserverBook::default()),
             engine_features: AtomicU8::new(ENGINE_FEATURES_UNKNOWN),
+            hello_epoch: AtomicU64::new(NO_HELLO),
+            hello_frames: Mutex::new(Vec::new()),
             engine_observe_last: AtomicBool::new(false),
             legacy_on_warned: AtomicBool::new(false),
             engine_observe_capture: AtomicBool::new(false),
@@ -2949,7 +2976,7 @@ impl IIIClient {
                 };
             }
         };
-        let state = {
+        let (state, envelope) = {
             // The match and deliver hooks are read and the entry filed under
             // the hook store's lock: a hook set meanwhile reaches the entry.
             let hooks = self.inner.hooks.lock();
@@ -2967,9 +2994,15 @@ impl IIIClient {
                     });
                 }
             }
-            state
+            // Decided under the functions lock: either the hello's replay
+            // (which reads the map under it) finds the entry, or this sees
+            // the hello.
+            let envelope = self.registration_envelope(&state, envelope);
+            (state, envelope)
         };
-        self.send_registration(&state, envelope);
+        if let Some(envelope) = envelope {
+            let _ = self.send_prepared(envelope);
+        }
 
         let iii = self.clone();
         let registered = state.clone();
@@ -3008,32 +3041,46 @@ impl IIIClient {
         }
     }
 
-    /// Sends a function's `registerfunction` on the current connection. One
-    /// that needs `observe.v2` waits for this connection's `workerregistered`
-    /// to advertise it, and stays unregistered on an engine without it.
-    fn send_registration(&self, entry: &Arc<FunctionEntry>, mut envelope: PreparedEnvelope) {
+    /// Sends a function's `registerfunction` on the current connection; see
+    /// [`registration_envelope`](Self::registration_envelope).
+    fn send_registration(&self, entry: &Arc<FunctionEntry>, envelope: PreparedEnvelope) {
+        if let Some(envelope) = self.registration_envelope(entry, envelope) {
+            let _ = self.send_prepared(envelope);
+        }
+    }
+
+    /// The `registerfunction` of `entry` to send now, if any. It goes out
+    /// once per connection and only after that connection's hello: before
+    /// it, the hello's replay sends it. One that needs `observe.v2` stays
+    /// unregistered on an engine without it. A policy-bearing one is
+    /// decided by `send_ws`, once the hello said the engine takes it.
+    fn registration_envelope(
+        &self,
+        entry: &Arc<FunctionEntry>,
+        mut envelope: PreparedEnvelope,
+    ) -> Option<PreparedEnvelope> {
+        let epoch = self.connection_epoch();
         envelope.registration = Some(RegistrationFrame {
             entry: entry.clone(),
+            epoch,
         });
         if entry.function_policy {
-            let _ = self.send_prepared(envelope);
-            return;
+            return Some(envelope);
         }
-        let epoch = self.connection_epoch();
-        if !entry.needs_v2() {
-            entry.mark_sent(epoch);
-            let _ = self.send_prepared(envelope);
-            return;
+        if self.inner.hello_epoch.load(Ordering::SeqCst) != epoch {
+            return None;
         }
         match self.inner.engine_features.load(Ordering::SeqCst) {
-            ENGINE_WITH_OBSERVE_V2 => {
-                if entry.mark_sent(epoch) {
-                    let _ = self.send_prepared(envelope.v2_registration());
-                }
+            // the connection dropped since
+            ENGINE_FEATURES_UNKNOWN => None,
+            ENGINE_WITH_OBSERVE_V2 if entry.needs_v2() => {
+                entry.mark_sent(epoch).then(|| envelope.v2_registration())
             }
-            // sent from this connection's `workerregistered`
-            ENGINE_FEATURES_UNKNOWN => {}
-            _ => self.warn_unsupported(vec![entry.id.clone()]),
+            _ if entry.needs_v2() => {
+                self.warn_unsupported(vec![entry.id.clone()]);
+                None
+            }
+            _ => entry.mark_sent(epoch).then_some(envelope),
         }
     }
 
@@ -3761,8 +3808,21 @@ impl IIIClient {
         let payload = serde_json::to_string(message)?;
         let size = payload.len();
         if size <= MAX_JSON_MESSAGE_BYTES {
-            let envelope =
+            let mut envelope =
                 PreparedEnvelope::from_json(payload, Self::registration_key(message), budget);
+            if let Message::InvokeFunction {
+                function_id,
+                namespace,
+                activation,
+                ..
+            } = message
+            {
+                envelope.call = Some(Box::new(CallTarget {
+                    function_id: function_id.clone(),
+                    namespace: namespace.clone(),
+                    activation: activation.is_some(),
+                }));
+            }
             return Ok(if is_observe_family(message) {
                 envelope.observe_family()
             } else {
@@ -4042,37 +4102,15 @@ impl IIIClient {
                         continue;
                     }
 
-                    queue.extend(self.collect_registrations());
-                    Self::dedupe_registrations(&mut queue);
-                    // Observers are replayed once this engine said it supports
-                    // them (`WorkerRegistered`), not blindly; report frames
-                    // go back in the buffer below, oldest first.
-                    self.hold_observe_frames(&mut queue, &mut reports);
-
-                    // Snapshot the registration keys we're about to send so
-                    // we can drop duplicate copies still pending in `rx`.
-                    // These are leftover from `register_*` calls made by user
-                    // threads before the WS handshake completed: each call
-                    // both inserts into the in-memory map (replayed via
-                    // `collect_registrations`) AND queues into `outbound`.
-                    let snapshot_ids: HashSet<String> = queue
-                        .iter()
-                        .filter_map(|message| message.registration_key.clone())
-                        .collect();
-
-                    if let Err(err) = self.flush_queue(&mut ws_tx, &mut queue).await {
-                        tracing::warn!(error = %err, "failed to flush queue");
-                        sleep(t.retry_delay).await;
-                        continue;
-                    }
-
-                    // Drain pre-connect leftovers from `rx`, dropping
-                    // register duplicates and preserving everything else
-                    // (invocations, results, channel ops, and any
-                    // registrations added after the snapshot was taken).
-                    let shutdown =
-                        Self::drain_pre_connect_duplicates(&mut rx, &mut queue, &snapshot_ids);
-                    if shutdown {
+                    // What was queued while disconnected: the frames a dropped
+                    // connection left, then the channel. No registration goes
+                    // out before this connection's hello (`WorkerRegistered`),
+                    // which replays every function; a frame that depends on
+                    // one waits for it (`waits_for_hello`). Observers are
+                    // replayed once this engine said it supports them; report
+                    // frames go back in their buffer, oldest first.
+                    self.inner.hello_frames.lock_or_recover().clear();
+                    if Self::drain_outbound(&mut rx, &mut queue) {
                         self.inner.running.store(false, Ordering::SeqCst);
                         self.abandon_reports(&mut queue, &mut reports, &mut rx);
                         Self::close_ws(&mut ws_tx).await;
@@ -4080,16 +4118,15 @@ impl IIIClient {
                     }
                     self.hold_observe_frames(&mut queue, &mut reports);
                     self.requeue_reports(&mut reports);
-
-                    if !queue.is_empty() {
-                        if let Err(err) = self.flush_queue(&mut ws_tx, &mut queue).await {
-                            tracing::warn!(
-                                error = %err,
-                                "failed to flush post-drain queue"
-                            );
-                            sleep(t.retry_delay).await;
-                            continue;
-                        }
+                    let (mut held, mut ready): (Vec<_>, Vec<_>) = queue
+                        .drain(..)
+                        .partition(|envelope| self.waits_for_hello(envelope));
+                    if let Err(err) = self.flush_queue(&mut ws_tx, &mut ready).await {
+                        tracing::warn!(error = %err, "failed to flush queue");
+                        held.append(&mut ready);
+                        queue = held;
+                        sleep(t.retry_delay).await;
+                        continue;
                     }
 
                     let mut should_reconnect = false;
@@ -4106,6 +4143,11 @@ impl IIIClient {
                         tokio::select! {
                             outgoing = rx.recv() => {
                                 match outgoing {
+                                    Some(Outbound::Message(message))
+                                        if !self.hello_read() && self.waits_for_hello(&message) =>
+                                    {
+                                        held.push(message);
+                                    }
                                     Some(Outbound::Message(mut message)) => {
                                         if let Err(err) = self.send_ws(&mut ws_tx, &message).await {
                                             tracing::warn!(error = %err, "send failed; reconnecting");
@@ -4114,15 +4156,10 @@ impl IIIClient {
                                             should_reconnect = true;
                                         }
                                     }
-                                    Some(Outbound::Shutdown) => {
+                                    Some(Outbound::Shutdown) | None => {
                                         self.inner.running.store(false, Ordering::SeqCst);
-                                        self.abandon_reports(&mut queue, &mut reports, &mut rx);
-                                        Self::close_ws(&mut ws_tx).await;
-                                        return;
-                                    }
-                                    None => {
-                                        self.inner.running.store(false, Ordering::SeqCst);
-                                        self.abandon_reports(&mut queue, &mut reports, &mut rx);
+                                        held.append(&mut queue);
+                                        self.abandon_reports(&mut held, &mut reports, &mut rx);
                                         Self::close_ws(&mut ws_tx).await;
                                         return;
                                     }
@@ -4134,6 +4171,23 @@ impl IIIClient {
                                         last_rx = Instant::now();
                                         if let Err(err) = self.handle_frame(frame) {
                                             tracing::warn!(error = %err, "failed to handle frame");
+                                        }
+                                        // After the hello: its registrations, then
+                                        // what waited for them.
+                                        if self.hello_read() {
+                                            let mut ready = std::mem::take(
+                                                &mut *self.inner.hello_frames.lock_or_recover(),
+                                            );
+                                            ready.append(&mut held);
+                                            if !ready.is_empty() {
+                                                if let Err(err) =
+                                                    self.flush_queue(&mut ws_tx, &mut ready).await
+                                                {
+                                                    tracing::warn!(error = %err, "send failed; reconnecting");
+                                                    queue.append(&mut ready);
+                                                    should_reconnect = true;
+                                                }
+                                            }
                                         }
                                     }
                                     Some(Err(err)) => {
@@ -4172,6 +4226,9 @@ impl IIIClient {
                         }
                     }
 
+                    // Frames still waiting for a hello wait for the next one.
+                    held.append(&mut queue);
+                    queue = held;
                     if should_reconnect {
                         // The link is gone now, not after the retry delay:
                         // reports wait in their buffer instead of queueing
@@ -4246,50 +4303,34 @@ impl IIIClient {
         self.inner.reporter.close();
     }
 
-    /// Replay ordinary registrations immediately; those requiring `observe.v2`
-    /// or FX function policy wait for the engine's `WorkerRegistered`.
-    fn collect_registrations(&self) -> Vec<PreparedEnvelope> {
-        let epoch = self.connection_epoch();
-        let messages: Vec<_> = self
-            .inner
-            .functions
-            .lock_or_recover()
-            .values()
-            .filter(|function| !function.observe.needs_v2() && !function.observe.function_policy)
-            .map(|function| {
-                function.observe.mark_sent(epoch);
-                (
-                    function.message.to_message(),
-                    RegistrationFrame {
-                        entry: function.observe.clone(),
-                    },
-                )
-            })
-            .collect();
+    /// Whether this connection's hello (`WorkerRegistered`) was read.
+    fn hello_read(&self) -> bool {
+        self.inner.hello_epoch.load(Ordering::SeqCst) == self.connection_epoch()
+    }
 
-        messages
-            .into_iter()
-            .filter_map(
-                |(message, registration)| match Self::prepare_envelope(&message) {
-                    Ok(mut envelope) => {
-                        envelope.registration = Some(registration);
-                        Some(envelope)
-                    }
-                    Err(error) => {
-                        tracing::warn!(error = %error, "registration replay rejected locally");
-                        None
-                    }
-                },
-            )
-            .collect()
+    /// Whether `envelope` waits for this connection's hello (the Node SDK's
+    /// flush rule): a registration made for this connection, and a call that
+    /// may need one of them, to a function of this worker or through an
+    /// observer. Results and the other calls go out before it.
+    fn waits_for_hello(&self, envelope: &PreparedEnvelope) -> bool {
+        if let Some(frame) = &envelope.registration {
+            return frame.epoch == self.connection_epoch();
+        }
+        envelope.call.as_ref().is_some_and(|call| {
+            call.activation || self.owns_function(&call.function_id, call.namespace.as_deref())
+        })
+    }
+
+    /// `function_id` in `namespace` is a function this worker registered.
+    fn owns_function(&self, function_id: &str, namespace: Option<&str>) -> bool {
+        let own = self.namespace();
+        namespace.unwrap_or(crate::protocol::DEFAULT_NAMESPACE)
+            == own.as_deref().unwrap_or(crate::protocol::DEFAULT_NAMESPACE)
+            && self.functions().contains_key(function_id)
     }
 
     /// Returns a stable identity key for a registration message, or `None`
     /// for non-registration messages (invocations, ping/pong, etc.).
-    ///
-    /// Used both to deduplicate within `queue` and to detect leftover
-    /// pre-connect register messages in `rx` whose state has already been
-    /// re-sent via `collect_registrations()`.
     fn registration_key(message: &Message) -> Option<String> {
         match message {
             Message::RegisterFunction { id, .. } => Some(format!("function:{id}")),
@@ -4374,56 +4415,19 @@ impl IIIClient {
         );
     }
 
-    /// Drain everything currently pending in the outbound `rx` channel,
-    /// dropping register messages whose keys are already covered by
-    /// `snapshot_ids` (already sent via `collect_registrations()`),
-    /// and pushing every other message onto `queue` for re-flushing.
-    ///
-    /// Returns `true` if a `Shutdown` signal was observed during the
-    /// drain, the caller should then stop the connection loop.
-    fn drain_pre_connect_duplicates(
+    /// Moves everything pending in the outbound channel onto `queue`, in
+    /// order. Returns `true` once it reads a shutdown: the caller stops.
+    fn drain_outbound(
         rx: &mut mpsc::UnboundedReceiver<Outbound>,
         queue: &mut Vec<PreparedEnvelope>,
-        snapshot_ids: &HashSet<String>,
     ) -> bool {
         loop {
             match rx.try_recv() {
-                Ok(Outbound::Message(msg)) => {
-                    let is_dup = msg
-                        .registration_key
-                        .as_ref()
-                        .map(|k| snapshot_ids.contains(k))
-                        .unwrap_or(false);
-                    if is_dup {
-                        continue;
-                    }
-                    queue.push(msg);
-                }
+                Ok(Outbound::Message(message)) => queue.push(message),
                 Ok(Outbound::Shutdown) => return true,
                 Err(_) => return false,
             }
         }
-    }
-
-    fn dedupe_registrations(queue: &mut Vec<PreparedEnvelope>) {
-        let mut seen = HashSet::new();
-        let mut deduped_rev = Vec::with_capacity(queue.len());
-
-        for message in std::mem::take(queue).into_iter().rev() {
-            match &message.registration_key {
-                Some(key) => {
-                    if seen.insert(key.clone()) {
-                        deduped_rev.push(message);
-                    }
-                }
-                None => {
-                    deduped_rev.push(message);
-                }
-            }
-        }
-
-        deduped_rev.reverse();
-        *queue = deduped_rev;
     }
 
     async fn flush_queue(
@@ -4490,6 +4494,14 @@ impl IIIClient {
             .call_deadline
             .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
         {
+            return Ok(());
+        }
+        if message
+            .registration
+            .as_ref()
+            .is_some_and(|frame| frame.epoch != self.connection_epoch())
+        {
+            // Made for an earlier connection: this one's hello replays it.
             return Ok(());
         }
         let policy = message
@@ -4590,7 +4602,7 @@ impl IIIClient {
         if let Some(id) = void_receipt {
             self.complete_pending_call(id, Ok(Value::Null));
         }
-        if let Some(RegistrationFrame { entry }) = &message.registration {
+        if let Some(RegistrationFrame { entry, .. }) = &message.registration {
             if entry.function_policy {
                 entry.set_policy_reply(None);
                 entry.mark_sent(self.connection_epoch());
@@ -5260,6 +5272,11 @@ impl IIIClient {
         self.inner
             .engine_observe_last
             .store(observe, Ordering::Relaxed);
+        // Before the replay reads the functions: a registration made
+        // meanwhile is either in it or sees the hello (send_registration).
+        self.inner
+            .hello_epoch
+            .store(self.connection_epoch(), Ordering::SeqCst);
         self.register_negotiated_functions(v2);
         let epoch = self.connection_epoch();
         let held = std::mem::take(&mut *self.inner.held_frames.lock_or_recover());
@@ -5335,23 +5352,22 @@ impl IIIClient {
         self.inner.reporter.wake.notify_one();
     }
 
-    /// Recompute registrations that needed to wait for this socket's ack.
+    /// The hello's replay: each function not sent on this connection yet
+    /// goes in [`IIIInner::hello_frames`], for the connection loop to write
+    /// before anything queued. One that needs `observe.v2` stays
+    /// unregistered on an engine without it.
     fn register_negotiated_functions(&self, v2: bool) {
         let epoch = self.connection_epoch();
         let pending: Vec<_> = self
             .functions()
             .values()
-            .filter(|data| {
-                self.inner.engine_publication.load(Ordering::Acquire)
-                    || data.observe.needs_v2()
-                    || data.observe.function_policy
-            })
             .map(|data| (data.observe.clone(), data.message.to_message()))
             .collect();
         if v2 {
             self.inner.warned_unsupported.lock_or_recover().clear();
         }
         let mut unsupported = Vec::new();
+        let mut frames = Vec::new();
         for (entry, message) in pending {
             if entry.needs_v2() && !v2 {
                 if entry.sent_on(epoch) {
@@ -5363,11 +5379,12 @@ impl IIIClient {
                 unsupported.push(entry.id.clone());
             } else {
                 match Self::prepare_envelope(&message) {
-                    Ok(envelope) => self.send_registration(&entry, envelope),
+                    Ok(envelope) => frames.extend(self.registration_envelope(&entry, envelope)),
                     Err(error) => tracing::warn!(error = %error, "registration rejected locally"),
                 }
             }
         }
+        self.inner.hello_frames.lock_or_recover().extend(frames);
         self.warn_unsupported(unsupported);
     }
 
@@ -6264,9 +6281,13 @@ mod tests {
         );
         assert_eq!(funcs["notes::other"].message.effects, None);
         drop(funcs);
-        // A reconnect sends the messages kept in memory: the same list.
+        // The hello of each connection sends the messages kept in memory:
+        // the same list.
+        hello(&iii, false);
         let replay: Vec<Value> = iii
-            .collect_registrations()
+            .inner
+            .hello_frames
+            .lock_or_recover()
             .iter()
             .map(|envelope| serde_json::from_str(envelope.payload.as_str()).unwrap())
             .collect();
@@ -6946,96 +6967,89 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn drain_pre_connect_duplicates_drops_only_known_register_ids() {
+    async fn drain_outbound_keeps_the_order_and_stops_at_shutdown() {
         let (tx, mut rx) = mpsc::unbounded_channel::<Outbound>();
-
-        tx.send(Outbound::Message(
-            IIIClient::prepare_envelope(&make_register_function("dup-fn")).unwrap(),
-        ))
-        .unwrap();
-        tx.send(Outbound::Message(
-            IIIClient::prepare_envelope(&make_invoke("some::fn")).unwrap(),
-        ))
-        .unwrap();
-        tx.send(Outbound::Message(
-            IIIClient::prepare_envelope(&make_register_function("new-fn")).unwrap(),
-        ))
-        .unwrap();
-        tx.send(Outbound::Message(
-            IIIClient::prepare_envelope(&Message::Pong).unwrap(),
-        ))
-        .unwrap();
-        tx.send(Outbound::Message(
-            IIIClient::prepare_envelope(&make_observe("dup-obs")).unwrap(),
-        ))
-        .unwrap();
-        tx.send(Outbound::Message(
-            IIIClient::prepare_envelope(&make_observe("new-obs")).unwrap(),
-        ))
-        .unwrap();
-
-        let snapshot_ids: HashSet<String> = [
-            "function:dup-fn".to_string(),
-            "observer:dup-obs".to_string(),
-        ]
-        .into_iter()
-        .collect();
-
-        let mut queue: Vec<PreparedEnvelope> = Vec::new();
-        let shutdown = IIIClient::drain_pre_connect_duplicates(&mut rx, &mut queue, &snapshot_ids);
-
-        assert!(!shutdown);
-        let kept_keys: Vec<Option<String>> = queue
+        let send = |message: &Message| {
+            tx.send(Outbound::Message(
+                IIIClient::prepare_envelope(message).unwrap(),
+            ))
+            .unwrap()
+        };
+        send(&make_invoke("some::fn"));
+        send(&Message::Pong);
+        let mut queue = Vec::new();
+        assert!(!IIIClient::drain_outbound(&mut rx, &mut queue));
+        let sent: Vec<Value> = queue
             .iter()
-            .map(|message| message.registration_key.clone())
+            .map(|envelope| serde_json::from_str(envelope.payload.as_str()).unwrap())
             .collect();
-        assert_eq!(
-            kept_keys,
-            vec![
-                None,
-                Some("function:new-fn".to_string()),
-                None,
-                Some("observer:new-obs".to_string()),
-            ],
-            "kept queue mismatch: {queue:#?}"
-        );
-    }
+        assert_eq!(sent[0]["function_id"], "some::fn");
+        assert_eq!(sent[1]["type"], "pong");
 
-    #[tokio::test]
-    async fn drain_pre_connect_duplicates_signals_shutdown() {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Outbound>();
-
-        tx.send(Outbound::Message(
-            IIIClient::prepare_envelope(&make_register_function("a")).unwrap(),
-        ))
-        .unwrap();
         tx.send(Outbound::Shutdown).unwrap();
-        tx.send(Outbound::Message(
-            IIIClient::prepare_envelope(&make_register_function("b")).unwrap(),
-        ))
-        .unwrap();
-
-        let snapshot_ids: HashSet<String> = ["function:a".to_string()].into_iter().collect();
-        let mut queue: Vec<PreparedEnvelope> = Vec::new();
-        let shutdown = IIIClient::drain_pre_connect_duplicates(&mut rx, &mut queue, &snapshot_ids);
-
-        assert!(shutdown, "expected shutdown signal to be reported");
-        assert!(
-            queue.is_empty(),
-            "queue must be empty when shutdown short-circuits the drain: {queue:#?}"
-        );
+        send(&make_invoke("after::shutdown"));
+        assert!(IIIClient::drain_outbound(&mut rx, &mut queue));
+        assert_eq!(queue.len(), 2);
     }
 
-    #[tokio::test]
-    async fn drain_pre_connect_duplicates_returns_false_on_empty_channel() {
-        let (_tx, mut rx) = mpsc::unbounded_channel::<Outbound>();
-        let snapshot_ids: HashSet<String> = HashSet::new();
-        let mut queue: Vec<PreparedEnvelope> = Vec::new();
+    /// Before the hello: results and calls to other functions go out; a
+    /// registration made for this connection, a call to a function of this
+    /// worker in its namespace and a call through an observer wait for it.
+    #[test]
+    fn frames_that_wait_for_the_hello() {
+        let iii = IIIClient::new("ws://127.0.0.1:0");
+        iii.set_namespace("team");
+        iii.register_function("own::fn", RegisterFunction::new(Ok::<Value, Error>));
+        let entry = iii.function_entry("own::fn").unwrap();
+        let waits =
+            |message: Message| iii.waits_for_hello(&IIIClient::prepare_envelope(&message).unwrap());
+        let call = |function_id: &str, namespace: Option<&str>, observer: bool| {
+            let mut message = make_invoke(function_id);
+            if let Message::InvokeFunction {
+                namespace: ns,
+                activation,
+                ..
+            } = &mut message
+            {
+                *ns = namespace.map(str::to_string);
+                *activation = observer.then(|| Activation {
+                    observer_id: "o".into(),
+                    activation_id: None,
+                });
+            }
+            message
+        };
+        assert!(waits(call("own::fn", Some("team"), false)));
+        assert!(!waits(call("own::fn", Some("other"), false)));
+        assert!(!waits(call("other::fn", Some("team"), false)));
+        assert!(waits(call("other::fn", Some("team"), true)));
+        assert!(!waits(Message::Pong));
+        assert!(!waits(Message::UnregisterFunction {
+            id: "own::fn".into()
+        }));
+        assert!(!waits(Message::InvocationResult {
+            invocation_id: Uuid::nil(),
+            function_id: "own::fn".into(),
+            result: None,
+            error: None,
+            traceparent: None,
+            baggage: None,
+            matched: None,
+            delivered: false,
+        }));
 
-        let shutdown = IIIClient::drain_pre_connect_duplicates(&mut rx, &mut queue, &snapshot_ids);
-
-        assert!(!shutdown);
-        assert!(queue.is_empty());
+        let registration = |epoch: u64| {
+            let mut envelope =
+                IIIClient::prepare_envelope(&make_register_function("own::fn")).unwrap();
+            envelope.registration = Some(RegistrationFrame {
+                entry: entry.clone(),
+                epoch,
+            });
+            iii.waits_for_hello(&envelope)
+        };
+        assert!(registration(iii.connection_epoch()));
+        // made for an earlier connection: not written (send_ws)
+        assert!(!registration(iii.connection_epoch() + 1));
     }
 
     fn hello(iii: &IIIClient, observe: bool) {
@@ -7631,8 +7645,7 @@ mod held_frames_tests {
 
         // the same steps as a reconnect in `run_connection`
         let mut reports = Vec::new();
-        iii.hold_observe_frames(&mut queue, &mut reports);
-        IIIClient::drain_pre_connect_duplicates(&mut rx, &mut queue, &HashSet::new());
+        assert!(!IIIClient::drain_outbound(&mut rx, &mut queue));
         iii.hold_observe_frames(&mut queue, &mut reports);
         iii.requeue_reports(&mut reports);
 
