@@ -99,6 +99,13 @@ pub enum ComposeError {
     EngineRestartRequired { path: PathBuf },
 
     #[error(
+        "{path}: {change}. compose::up applies an edit worker by worker, and this change is the \
+         whole project's: nothing was stopped. To apply it, restart the whole project with \
+         `iii call compose::restart file={path}`"
+    )]
+    ProjectRestartRequired { path: PathBuf, change: String },
+
+    #[error(
         "{path} declares engine:, but this daemon's engine belongs to {owner}. To act on that \
          project, pass file={owner}. To run {path} as well, start it in its own Compose \
          invocation, or remove its engine: section so it joins this daemon"
@@ -922,6 +929,7 @@ impl ComposeError {
                 "ENGINE_SECTION_REQUIRES_MANAGED_START"
             }
             Self::EngineRestartRequired { .. } => "ENGINE_RESTART_REQUIRED",
+            Self::ProjectRestartRequired { .. } => "PROJECT_RESTART_REQUIRED",
             Self::EngineAlreadyOwned { .. } => "ENGINE_ALREADY_OWNED",
             Self::UnknownDependency { .. } => "UNKNOWN_DEPENDENCY",
             Self::SelfDependency { .. } => "SELF_DEPENDENCY",

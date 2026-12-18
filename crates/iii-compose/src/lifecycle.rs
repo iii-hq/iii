@@ -424,9 +424,45 @@ async fn up_inner(
     operation_id: String,
     shutdown: Option<crate::shutdown::ShutdownSignal>,
 ) -> Option<OpResult> {
+    let skip = std::collections::BTreeSet::new();
     report::in_project_scope(
         &ctx.file.path,
-        up_scoped(ctx, children, records, targets, operation_id, shutdown),
+        up_scoped(
+            ctx,
+            children,
+            records,
+            targets,
+            &skip,
+            operation_id,
+            shutdown,
+        ),
+    )
+    .await
+}
+
+/// [`up_targets_until_shutdown`] of `targets` (or of the whole graph) without the containers of
+/// `skip`: nor is one of `skip` started because a target depends on it. Its dependents start as
+/// after a dependency that failed.
+pub(crate) async fn up_skipping_until_shutdown(
+    ctx: &LifecycleCtx<'_>,
+    children: &mut Children,
+    records: &mut BTreeMap<String, ChildRecord>,
+    targets: Option<&[&str]>,
+    skip: &std::collections::BTreeSet<String>,
+    operation_id: String,
+    shutdown: crate::shutdown::ShutdownSignal,
+) -> Option<OpResult> {
+    report::in_project_scope(
+        &ctx.file.path,
+        up_scoped(
+            ctx,
+            children,
+            records,
+            targets,
+            skip,
+            operation_id,
+            Some(shutdown.or(ctx.shutdown.signal())),
+        ),
     )
     .await
 }
@@ -436,12 +472,16 @@ async fn up_scoped(
     children: &mut Children,
     records: &mut BTreeMap<String, ChildRecord>,
     targets: Option<&[&str]>,
+    skip: &std::collections::BTreeSet<String>,
     operation_id: String,
     shutdown: Option<crate::shutdown::ShutdownSignal>,
 ) -> Option<OpResult> {
     let began = Instant::now();
     let order = match plan_target_set(ctx.file, targets) {
-        Ok(order) => order,
+        Ok(order) => order
+            .into_iter()
+            .filter(|key| !skip.contains(key))
+            .collect::<Vec<_>>(),
         Err(error) => {
             report::summary_failed("up", error.code(), began.elapsed());
             let target = match targets {
