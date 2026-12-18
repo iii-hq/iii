@@ -10,7 +10,7 @@
 import { existsSync, mkdirSync, readdirSync, renameSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { prepareExperiments } from "./experiments"
+import { finalizeExperiments } from "./experiments"
 
 export const DIR_SITES = ["blog", "roadmap"]
 
@@ -50,6 +50,6 @@ if (isMain) {
   const dist = resolve(dirname(fileURLToPath(import.meta.url)), "../dist")
   if (!existsSync(dist)) throw new Error("finalize-dist: dist/ missing — run `next build` first")
   const moved = finalizeDist(dist)
-  prepareExperiments(dist)
+  finalizeExperiments(dist)
   console.log(`finalize-dist: ${moved.length} page(s) moved into directory form`)
 }

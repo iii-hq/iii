@@ -119,10 +119,11 @@
 
     // Only the delivered HTML identifies an exposure. Never trust a previous
     // assignment for attribution, or persist stale properties in PostHog.
-    var marker = document.querySelector('meta[name="iii-experiment"]');
+    var marker = document.querySelector && document.querySelector('meta[name="iii-experiment"]');
     var match = marker && marker.getAttribute('data-path') === window.location.pathname &&
       /^([a-z][a-z0-9-]{0,39}):([a-z][a-z0-9-]{0,39})$/.exec(marker.content);
     if (match) {
+      window.__iiiAwaitExposure = true;
       try {
         document.cookie = '__Host-iii-' + match[1] + '=' + match[2] + '; Path=/; Max-Age=2592000; Secure; SameSite=Lax';
       } catch (_) { /* Storage unavailable: still measure this document. */ }
@@ -144,17 +145,15 @@
         return event;
       },
       loaded: function (ph) {
-        var pending = window.__iiiPendingPH || [];
-        window.__iiiPendingPH = [];
-        if (!accepted()) return;
+        if (!accepted()) {
+          if (window.iiiClearPendingPostHog) window.iiiClearPendingPostHog();
+          window.__iiiAwaitExposure = false;
+          return;
+        }
         if (match && marker.getAttribute('data-path') !== window.location.pathname) match = null;
         if (match) ph.capture('experiment_exposed', { experiment: match[1], variant: match[2] });
-        window.__iiiCapture = function (name, props) {
-          if (accepted()) ph.capture(name, props);
-        };
-        pending.forEach(function (entry) {
-          if (entry[0] === window.location.pathname) window.__iiiCapture(entry[1], entry[2]);
-        });
+        window.__iiiAwaitExposure = false;
+        if (window.iiiFlushPostHog) window.iiiFlushPostHog();
         syncGaIds(ph);
         // A new GA session can start while the page stays open; refresh the IDs when the visitor returns to the tab.
         document.addEventListener('visibilitychange', function () {

@@ -79,7 +79,12 @@ export function UseCases({ copy }: { copy?: typeof pas.useCases }) {
 
   return (
     // biome-ignore lint/correctness/useUniqueElementIds: One stable anchor per section on this page.
-    <Section id="use-cases" eyebrow={useCases.eyebrow} title={copy?.title ?? useCases.title} lede={copy?.subtitle ?? useCases.subtitle}>
+    <Section
+      id="use-cases"
+      eyebrow={useCases.eyebrow}
+      title={copy?.title ?? useCases.title}
+      lede={copy?.subtitle ?? useCases.subtitle}
+    >
       <Reveal delay={0.1} className="mt-10 lg:mt-14">
         <div ref={ref}>
           <div className={styles.grid}>

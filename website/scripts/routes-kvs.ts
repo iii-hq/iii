@@ -134,7 +134,9 @@ export function diff(desired: KvsEntry[], current: KvsEntry[]): KvsOps {
   return {
     Puts: desired.filter((e) => currentByKey.get(e.Key) !== e.Value),
     // Operators own rollout weights and kill switches; deployment owns readiness.
-    Deletes: current.filter((e) => !e.Key.startsWith("experiment:") && !desiredKeys.has(e.Key)).map((e) => ({ Key: e.Key })),
+    Deletes: current
+      .filter((e) => !e.Key.startsWith("experiment:") && !desiredKeys.has(e.Key))
+      .map((e) => ({ Key: e.Key })),
   }
 }
 

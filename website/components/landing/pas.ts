@@ -29,7 +29,8 @@ export const pas = {
   demo: {
     ...demo,
     title: 'One request. Every service. No cruft.',
-    subtitle: 'Follow a request from start to finish. See where it failed without searching through logs from each service.',
+    subtitle:
+      'Follow a request from start to finish. See where it failed without searching through logs from each service.',
   },
   story: {
     ...story,
@@ -38,27 +39,32 @@ export const pas = {
     compose: {
       ...story.compose,
       title: 'Everything composes with everything else.',
-      description: 'Connect an HTTP worker, a database, and your Python code through one engine. No need to write a separate integration for each pair.',
+      description:
+        'Connect an HTTP worker, a database, and your Python code through one engine. No need to write a separate integration for each pair.',
     },
     observe: {
       ...story.observe,
       title: 'Observability from start to finish.',
-      description: 'Take the guesswork out of debugging. Follow each call across workers, with logs attached to the span that produced them.',
+      description:
+        'Take the guesswork out of debugging. Follow each call across workers, with logs attached to the span that produced them.',
     },
     discover: {
       ...story.discover,
       title: 'A system that knows itself.',
-      description: 'Take the manual inventory out of discovery. Ask the running system which functions are available and what inputs they expect.',
+      description:
+        'Take the manual inventory out of discovery. Ask the running system which functions are available and what inputs they expect.',
     },
     extend: {
       ...story.extend,
       title: 'An ever-growing library of services.',
-      description: 'Take the setup out of adding a capability. Choose a worker from the registry and let Compose resolve its dependencies.',
+      description:
+        'Take the setup out of adding a capability. Choose a worker from the registry and let Compose resolve its dependencies.',
     },
     react: {
       ...story.react,
       title: 'Orchestration. Not maintenance.',
-      description: 'Take the polling out of automation. When a pull request opens, observers can start a review, run tests, and notify the team.',
+      description:
+        'Take the polling out of automation. When a pull request opens, observers can start a review, run tests, and notify the team.',
     },
     summary: { ...story.summary, title: 'Five properties. One engine.' },
   },
@@ -66,7 +72,8 @@ export const pas = {
     ...proof,
     title: 'We built a full agent runtime on it.',
     subtitle: 'Harness and ADE run entirely on iii workers.',
-    solution: 'The agent discovers tools, calls models, and runs code in sandboxes. Each capability is a worker you can replace without rebuilding the runtime.',
+    solution:
+      'The agent discovers tools, calls models, and runs code in sandboxes. Each capability is a worker you can replace without rebuilding the runtime.',
   },
   finalCta: {
     title: 'Connect your services. Start building.',

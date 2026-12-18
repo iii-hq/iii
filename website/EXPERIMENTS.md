@@ -1,10 +1,12 @@
 # CloudFront page experiments
 
-**Do not activate yet.** The build registers `home-pas-v1` at `/` with `control` (More application) and `pas` (More backend). Registration is not an enrollment. For local copy previews use `/` and `/variants/home-pas-v1/pas` in Next dev. The latter is intentionally blocked at the edge.
+**Preview only.** Open `/variants/home-pas-v1/pas` on the PR’s authenticated Vercel Preview deployment or in Next dev. Compare with `/` on the same host. Only `VERCEL_ENV=preview` retains the direct route during export. Production and unknown environments remove the entire `variants/` directory (HTML and Next data) before upload. The production registry is empty, so there is no readiness key for `home-pas-v1`. A KVS setting alone cannot enable it. Do not promote a preview artifact to production.
 
 Release blocker: the current workflow deletes HTML before readiness sync. A failed sync or rollback can strand active assignments. Retain previous variant HTML and its referenced assets through deployment and rollback, publish readiness only after upload, then prune in a separate step after disablement and propagation are verified. Do not rely on KVS validation to check object existence. Verify real SDK ordering and hydration at the public URL in staging before any rollout.
 
 Nothing is enrolled by default. Use one experiment per public path (`/` or an extensionless top-level marketing page). Use normal `<a>` navigation: client-side Next transitions and RSC prefetches are not experiment delivery. For a bundle of changes use one named arm; this is not independent per-component flag evaluation.
+The following describes a future rollout, **not** the current preview build. Before registering any production experiment, implement separate private origin delivery for its assets and verify the edge guard and rollback sequence. The current finalizer intentionally removes all treatment assets outside previews.
+
 
 1. Add `{ id: "hero-v1", path: "/", treatments: ["short"] }` to `scripts/experiments.ts`. Use a fresh ID for every experiment. Create `app/(site)/variants/hero-v1/short/page.tsx` as a real Next page with the same public canonical URL and analytics layout as the control. Do not link to internal paths. Test hydration and links through the public URL in staging.
 2. Run `pnpm --filter iii-website build` and `pnpm --filter iii-website test`. Finalization copies control, marks both HTML files before the SDK loads, and leaves the original unchanged. Deploy the Terraform routing change and site through normal review. Check the uploaded HTML and `ready:hero-v1` in the routes KVS before enabling. Never edit `ready:` keys by hand.
