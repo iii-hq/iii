@@ -12,7 +12,7 @@ iii is a software system that eliminates integration complexity. It organizes so
 primitive, the Function, which you call or observe. Workers host functions, so every capability
 (queues, databases, streaming, sandboxing, observability, agents, frontend UIs) can be built and composed
 from the same piece. The rendered documentation site is the canonical reference; this directory
-holds the Mintlify source.
+holds the MDX source, which the Next.js site in `website/` renders at `/docs`.
 
 ## Development
 
@@ -22,13 +22,11 @@ From the repository root:
 pnpm dev:docs
 ```
 
-Or directly from this directory:
+This starts the website dev server; the docs are at `http://localhost:3100/docs`. The navigation and
+redirects are in `docs.json`.
 
-```bash
-npx mint dev
-```
-
-The docs config is in `docs.json`. Local preview is typically available at `http://localhost:3000`.
+Every pull request that changes `docs/` gets a Vercel preview of the site (the `iii-website` project):
+`website` lists `docs` as a workspace dependency, so Vercel counts a docs change as a website change.
 
 ## API Reference
 

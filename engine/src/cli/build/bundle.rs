@@ -32,6 +32,16 @@ pub enum Language {
     Python,
 }
 
+impl Language {
+    /// The manifest's `language`, which iii cloud runs a bundle by.
+    fn name(self) -> &'static str {
+        match self {
+            Language::Node => "node",
+            Language::Python => "python",
+        }
+    }
+}
+
 pub struct Bundle {
     pub bytes: Vec<u8>,
     pub sha256: String,
@@ -59,20 +69,16 @@ pub fn frozen_install(dir: &Path) -> Option<&'static str> {
 }
 
 /// `package.json` is node; `pyproject.toml` and `requirements.txt` are python. A Go or Rust
-/// project ships as a binary, which `iii build` does not do yet.
+/// project ships as a binary (`binary.rs`), which never reaches this.
 pub fn detect_language(dir: &Path) -> Result<Language, CliError> {
     let has = |file: &str| dir.join(file).is_file();
     if has("package.json") {
         Ok(Language::Node)
     } else if has("pyproject.toml") || has("requirements.txt") {
         Ok(Language::Python)
-    } else if has("Cargo.toml") || has("go.mod") {
-        Err(CliError::usage(
-            "ships as a binary, not supported by iii build yet",
-        ))
     } else {
         Err(CliError::usage(
-            "has no package.json, pyproject.toml or requirements.txt, so its language is unknown: add an iii.worker.yaml with `deploy: bundle` and `scripts.start`",
+            "has no package.json, pyproject.toml, requirements.txt, Cargo.toml or go.mod, so its language is unknown: add an iii.worker.yaml with `deploy: bundle` and `scripts.start`",
         ))
     }
 }
@@ -89,7 +95,7 @@ pub fn manifest_for(
     let mut manifest = if own.is_file() {
         let text = std::fs::read_to_string(&own)
             .map_err(|e| CliError::failed(format!("cannot read {}: {e}", own.display())))?;
-        let doc: Value = serde_yaml::from_str(&text).map_err(|e| {
+        let mut doc: Value = serde_yaml::from_str(&text).map_err(|e| {
             CliError::usage(format!(
                 "{} is not valid YAML ({e}): fix it and run `iii build` again",
                 own.display()
@@ -103,6 +109,27 @@ pub fn manifest_for(
                 deploy.unwrap_or("(none)")
             )));
         }
+        // iii cloud refuses to run a bundle whose manifest names no `language` (or a `runtime`
+        // string), so a manifest written for a local `iii` gets the one its folder shows. Only
+        // one: a Python worker with a package.json for its tooling is left for iii cloud to refuse.
+        let named = ["language", "runtime"]
+            .iter()
+            .any(|key| doc.get(*key).and_then(Value::as_str).is_some());
+        let has = |file: &str| dir.join(file).is_file();
+        let shown = match (
+            has("package.json"),
+            has("pyproject.toml") || has("requirements.txt"),
+        ) {
+            (true, false) => Some(Language::Node),
+            (false, true) => Some(Language::Python),
+            _ => None,
+        };
+        if !named
+            && let Some(language) = shown
+            && let Some(doc) = doc.as_mapping_mut()
+        {
+            doc.insert("language".into(), language.name().into());
+        }
         doc
     } else {
         let language = detect_language(dir)?;
@@ -113,14 +140,7 @@ pub fn manifest_for(
         let mut put = |key: &str, value: Value| doc.insert(key.into(), value);
         put("iii", "v1".into());
         put("name", name.into());
-        put(
-            "language",
-            match language {
-                Language::Node => "node",
-                Language::Python => "python",
-            }
-            .into(),
-        );
+        put("language", language.name().into());
         put("deploy", "bundle".into());
         let image = base_image.or((language == Language::Python).then_some(PYTHON_IMAGE));
         if let Some(image) = image {
@@ -481,16 +501,35 @@ mod tests {
     }
 
     #[test]
+    fn an_own_manifest_without_a_language_gets_the_one_its_folder_shows() {
+        let manifest =
+            |files: &[(&str, &str)]| manifest_for(project(files).path(), "@acme/w", None, None);
+        let node = "name: w\ndeploy: bundle\nscripts:\n  start: node a.js\n";
+        let (built, _) = manifest(&[("iii.worker.yaml", node), ("package.json", "{}")]).unwrap();
+        assert_eq!(built["language"], Value::from("node"));
+
+        // A manifest that names one keeps it, even against the folder.
+        let python = "name: w\ndeploy: bundle\nlanguage: python\nruntime:\n  base_image: python:3.12-slim\nscripts:\n  start: python a.py\n";
+        let (built, _) = manifest(&[("iii.worker.yaml", python), ("package.json", "{}")]).unwrap();
+        assert_eq!(built["language"], Value::from("python"));
+
+        // A folder that doesn't tell, or shows two languages, leaves it as it is.
+        let (built, _) = manifest(&[("iii.worker.yaml", node)]).unwrap();
+        assert!(built.get("language").is_none());
+        let both = [
+            ("iii.worker.yaml", node),
+            ("package.json", "{}"),
+            ("requirements.txt", ""),
+        ];
+        let (built, _) = manifest(&both).unwrap();
+        assert!(built.get("language").is_none());
+    }
+
+    #[test]
     fn binaries_and_non_bundles_are_refused() {
-        let go = project(&[("go.mod", "")]);
-        let error = manifest_for(go.path(), "w", Some("./w"), None).unwrap_err();
-        assert!(
-            error
-                .message
-                .contains("ships as a binary, not supported by iii build yet")
-        );
-        let rust = project(&[("Cargo.toml", "")]);
-        assert!(detect_language(rust.path()).is_err());
+        let empty = project(&[]);
+        let error = manifest_for(empty.path(), "w", Some("./w"), None).unwrap_err();
+        assert!(error.message.contains("Cargo.toml or go.mod"));
         let binary = project(&[("iii.worker.yaml", "name: w\ndeploy: binary\n")]);
         assert!(
             manifest_for(binary.path(), "w", None, None)

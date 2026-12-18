@@ -154,7 +154,7 @@ struct UpdateRow {
     finished: Option<Duration>,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum UpdateState {
     Active(String),
     Updated(String),
@@ -350,7 +350,24 @@ impl StartupProgress {
         }
         // Keep the completed startup panel and worker lifecycle rows available
         // for subsequent updates and diagnostics.
+        if std::env::var_os(STATIC_AFTER_STARTUP_ENV).is_some() {
+            // Another process (the `--learn-iii` parent) writes to this
+            // terminal once startup is done, so the panel's cursor offset is
+            // no longer safe: keep it as history and print later changes as
+            // lines, as after a resize.
+            settle_static(&mut state);
+        }
     }
+}
+
+/// Set by a parent process that shares the terminal and writes to it once
+/// startup finishes (`iii project init --learn-iii`): from then on the panel
+/// is left on screen and later changes are printed as lines, never redrawn.
+pub const STATIC_AFTER_STARTUP_ENV: &str = "III_COMPOSE_STATIC_AFTER_STARTUP";
+
+fn settle_static(state: &mut Console) {
+    state.static_output = true;
+    state.drawn = 0;
 }
 
 /// The engine header once connected: the version Compose runs when it manages
@@ -1135,7 +1152,7 @@ pub(crate) fn update_status(project: &Path, operation: &str, worker: &str, what:
         worker,
         if !done {
             UpdateState::Active(what.to_string())
-        } else if what.starts_with("Updated") {
+        } else if what.starts_with("Updated") || what.starts_with("Prepared") {
             UpdateState::Updated(what.to_string())
         } else {
             UpdateState::Unchanged(what.to_string())
@@ -1193,22 +1210,28 @@ pub(crate) fn update_operation_failed(project: &Path, operation: &str, message: 
     }
 }
 
+/// Settles the unfinished rows of a failed update as failed, without its
+/// cause: the caller prints that on a line of its own.
+pub(crate) fn update_operation_failed_quietly(project: &Path, operation: &str) {
+    let mut state = console().lock().unwrap_or_else(|p| p.into_inner());
+    let owner = UpdateOwner {
+        project: canonical_project(project),
+        operation: operation.into(),
+    };
+    if state.fail_unfinished_update(&owner, |_| "Update failed".to_string()) {
+        redraw(&mut state);
+    }
+}
+
 pub(crate) fn update_finish(project: &Path, operation: &str) {
     let mut state = console().lock().unwrap_or_else(|p| p.into_inner());
     let owner = UpdateOwner {
         project: canonical_project(project),
         operation: operation.to_string(),
     };
-    if let Some(rows) = state.updates.get_mut(&owner) {
-        for row in rows.values_mut() {
-            if matches!(row.state, UpdateState::Active(_)) {
-                row.finished = Some(row.began.elapsed());
-                row.state =
-                    UpdateState::Cancelled("Update did not complete (failed or cancelled)".into());
-            }
-        }
+    if state.cancel_unfinished_update(&owner) {
+        redraw(&mut state);
     }
-    redraw(&mut state);
 }
 
 fn set(key: &str, to: RowState) -> bool {
@@ -1242,29 +1265,64 @@ fn set(key: &str, to: RowState) -> bool {
 }
 
 impl Console {
+    /// Settles the rows an update left running as cancelled. False when this
+    /// operation has no rows: it never began (nothing to do, or it failed
+    /// before), or a later update of the same project replaced them.
+    ///
+    /// A settled failure has already marked every row failed, so this only
+    /// cancels what an abandoned update left behind.
+    fn cancel_unfinished_update(&mut self, owner: &UpdateOwner) -> bool {
+        let Some(rows) = self.updates.get_mut(owner) else {
+            return false;
+        };
+        for row in rows.values_mut() {
+            if matches!(row.state, UpdateState::Active(_)) {
+                row.finished = Some(row.began.elapsed());
+                row.state =
+                    UpdateState::Cancelled("Update did not complete (failed or cancelled)".into());
+            }
+        }
+        true
+    }
+
+    /// Marks every row still running failed, with the status `status` gives
+    /// it from the number of such rows. False when this operation has no rows.
+    fn fail_unfinished_update(
+        &mut self,
+        owner: &UpdateOwner,
+        status: impl FnOnce(usize) -> String,
+    ) -> bool {
+        let Some(rows) = self.updates.get_mut(owner) else {
+            return false;
+        };
+        let unfinished: Vec<_> = rows
+            .values_mut()
+            .filter(|row| matches!(row.state, UpdateState::Active(_)))
+            .collect();
+        let status = status(unfinished.len());
+        for row in unfinished {
+            row.finished.get_or_insert_with(|| row.began.elapsed());
+            row.state = UpdateState::Error(status.clone());
+        }
+        true
+    }
+
     /// Settles the unfinished rows of an update that failed as a whole.
     ///
     /// A failure shared by several rows (a rejected plan, for example) is
     /// returned to be printed once; repeating it on every row hides the rows.
     fn fail_update_operation(&mut self, owner: &UpdateOwner, message: &str) -> Option<String> {
-        let rows = self.updates.get_mut(owner)?;
-        let unfinished: Vec<_> = rows
-            .values_mut()
-            .filter(|row| {
-                matches!(
-                    row.state,
-                    UpdateState::Active(_) | UpdateState::Cancelled(_)
-                )
-            })
-            .collect();
-        let shared = unfinished.len() > 1;
-        for row in unfinished {
-            row.finished.get_or_insert_with(|| row.began.elapsed());
-            row.state = UpdateState::Error(if shared {
+        let mut shared = false;
+        let found = self.fail_unfinished_update(owner, |unfinished| {
+            shared = unfinished > 1;
+            if shared {
                 "Update failed".to_string()
             } else {
                 format!("Update failed: {message}")
-            });
+            }
+        });
+        if !found {
+            return None;
         }
         shared.then(|| {
             let cause = format!("{} Update failed: {message}", FAILED.red());
@@ -1624,6 +1682,65 @@ pub fn line(text: &str) {
     let mut stderr = std::io::stderr().lock();
     let _ = write!(stderr, "{out}");
     let _ = stderr.flush();
+}
+
+/// One line on stdout. When stdout and stderr share the terminal, the line is
+/// written under the console lock: the live panel is cleared first and redrawn
+/// below the line, so its cursor bookkeeping stays right. Redirected stdout is
+/// written without the lock by [`stdout_writer`], so a stalled reader never
+/// holds up the panel or the worker's stdout pump.
+pub fn stdout_line(text: &str) {
+    let shares_terminal = std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
+    if !shares_terminal {
+        // Full: the reader is stalled. Drop the CLI copy rather than block
+        // the worker; the line is still in the worker's log.
+        let _ = stdout_writer().try_send(text.to_string());
+        return;
+    }
+    let console = console();
+    let mut state = console
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let size = terminal_size();
+    let redraw_panel = state.drawn > 0;
+    if redraw_panel {
+        state.observe_size(size);
+        let mut cleared = String::new();
+        state.clear_block(&mut cleared);
+        let mut stderr = std::io::stderr().lock();
+        let _ = write!(stderr, "{cleared}");
+        let _ = stderr.flush();
+    }
+    {
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "{text}");
+        let _ = stdout.flush();
+    }
+    if redraw_panel {
+        let out = state.render(size);
+        let mut stderr = std::io::stderr().lock();
+        let _ = write!(stderr, "{out}");
+        let _ = stderr.flush();
+    }
+}
+
+/// Lines for redirected stdout, written by one dedicated thread.
+fn stdout_writer() -> &'static std::sync::mpsc::SyncSender<String> {
+    static WRITER: OnceLock<std::sync::mpsc::SyncSender<String>> = OnceLock::new();
+    WRITER.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<String>(1024);
+        std::thread::Builder::new()
+            .name("iii-compose-stdout".to_string())
+            .spawn(move || {
+                for text in receiver {
+                    let mut stdout = std::io::stdout().lock();
+                    let _ = writeln!(stdout, "{text}");
+                    let _ = stdout.flush();
+                }
+            })
+            .expect("spawn the stdout writer thread");
+        sender
+    })
 }
 
 /// Turns the frame for the whole block. One task, not one per container: the

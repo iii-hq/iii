@@ -7,13 +7,67 @@ type: "reference"
 
 <Visibility for="humans">
 
-<Update label="Unreleased" description="Next release">
+<Update label="0.28.0" description="December 11, 2026">
+  ## Publish and deploy workers from CI
+
+  `iii cloud login` signs in to iii Cloud. Use `iii cloud whoami` to check the account,
+  `iii cloud deploy` to deploy a project, and `iii cloud rollback` to return an environment
+  to an earlier deployment. If an API key grants access to several environments, select one
+  with `--env`. A rollback restores the deployment's code, worker images, and configuration,
+  not its data or secrets.
+
+  For an environment set to **Built by your CI**, run these commands in the directory that
+  contains the compose file:
+
+  ```bash
+  iii build --publish
+  iii cloud deploy --env staging --wait
+  ```
+
+  The first command publishes local `path://` workers as private packages for the team. Use
+  a Cloud login, an API key in `III_TOKEN`, or a GitHub Actions key with OIDC; CI keys need
+  the `publish` permission. No separate registry key is needed when the Cloud server supports
+  publishing. If it returns `503 NOT_CONFIGURED`, the CLI uses a saved registry publish key
+  or fails if none is available. In that case you can set `REGISTRY_API_KEY` and retry.
+
+  The second command uploads only the generated compose file and lock from `.iii/cloud/`, not the source
+  tree. This two-file upload is specific to a prebuilt environment: a Cloud server that does
+  not report the deployment mode still receives the folder, with a warning. See
+  [Managing iii Cloud deployments](../using-iii/cli#managing-iii-cloud-deployments).
+
+  ## Install private workers with Compose
+
+  `iii registry login` saves a download token so Compose can install private workers. In CI,
+  set `III_REGISTRY_TOKEN` on the Compose process to install from the default registry without
+  saving a credential. Workers do not inherit this token. See
+  [Signing in to a worker registry](../using-iii/cli#signing-in-to-a-worker-registry).
+
+  ## Observe calls from the terminal
+
+  `iii observe` streams successful calls as JSON lines. Delivery is best effort: if stdout is
+  slow and the queue fills, observations can be dropped. Use `--filter` to select calls
+  and `--once` to exit after the first match. For example, wait for one change in the `run` scope:
+
+  ```bash
+  iii observe state::on-changed --filter '{"input.scope":{"$eq":"run"}}' --once
+  ```
+
+  ## Worker reconnection and other fixes
+
+  - On reconnect, the Node, browser, Python, Rust, and Go SDKs register workers in their selected
+    namespace before replaying registrations. An explicitly namespaced worker no longer falls
+    back to `default` while it waits for admission. The namespace grace period now applies only
+    to legacy connections that do not declare a namespace. See [Namespaces](../using-iii/namespaces).
+  - An observer waiting for its source function no longer emits a warning while it waits.
+  - Engine telemetry now uses `e.iii.dev` by default and falls back to `us.i.posthog.com` on a
+    transport error. Dependency updates address advisories in `serde_json` and `minimatch`.
+
   ## `compose::*` shows its progress in `iii call`
 
   `iii call compose::up`, `down`, `restart`, `add`, `update`, `remove`, and `build` draw each worker
   they move into the caller's standard error, as a spinner on a terminal and as one line per change
   in a pipe, and answer once the operation finished. `compose::build` also prints its build lines.
-  See [Progress from `iii call`](/next/using-iii/compose#progress-from-iii-call).
+  See [Progress from `iii call`](../using-iii/compose#progress-from-iii-call).
 
   - The call exits with `1` when a required worker failed or the operation was cancelled, and its
     first `Ctrl+C` cancels the operation.
@@ -34,7 +88,7 @@ type: "reference"
   and it is unpacked. While it downloads, `total` is absent when the server sends no length; the
   last event carries the bytes received as both. `current` never goes back, even when a download
   is retried. An artifact already in the package cache sends none. See
-  [Following an operation](/next/using-iii/compose#following-an-operation).
+  [Following an operation](../using-iii/compose#following-an-operation).
 
   ## Compose updates its own engine
 
@@ -46,7 +100,7 @@ type: "reference"
   on it under the same process id. The operation goes on after the restart with `verifying` until
   every worker that was `ready` before connects again, and `compose::operation` answers for it
   across the restart: a client connects again, observes again, and reads it once. See
-  [Updating the engine](/next/using-iii/compose#updating-the-engine).
+  [Updating the engine](../using-iii/compose#updating-the-engine).
 
   - When the new binary does not start, stops, or a worker it waits for fails or does not connect
     within 120 seconds of the project coming up, the daemon puts the old binary,
@@ -108,7 +162,7 @@ type: "reference"
   `all requested workers are ready`. It now starts the named workers that are not running, and
   the dependencies they need, as `compose::up container=<key>` would, and the operation ends with
   how that went. See
-  [How compose::add edits a project](/next/understanding-iii/compose#how-composeadd-edits-a-project).
+  [How compose::add edits a project](../understanding-iii/compose#how-composeadd-edits-a-project).
 
   - An `add`, `update`, or `remove` that changes nothing now ends its operation with the line that
     says so, as `iii call` already showed it:
@@ -117,6 +171,8 @@ type: "reference"
     `no requested worker was declared; nothing changed` for `remove`. Before, a client following
     the operation read the success line, such as `all requested workers are ready`. `up`, `down`,
     and `restart` end as before.
+
+  [Compare 0.27.1 to 0.28.0](https://github.com/iii-hq/iii/compare/iii%2Fv0.27.1...iii%2Fv0.28.0).
 </Update>
 
 <Update label="0.27.1" description="December 2026">

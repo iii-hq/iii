@@ -18,6 +18,8 @@ export type Post = {
   title: string
   /** the `<title>` and share-card title, when it should differ from the heading on the page */
   seoTitle?: string
+  /** where the heading on the page breaks, when balanced wrapping splits a phrase; joined with spaces it is `title` */
+  titleLines?: string[]
   description: string
   /** ISO date */
   date: string
@@ -48,6 +50,13 @@ export function publicImage(src: string) {
   return m ? `/blog/${m[1]}` : src
 }
 
+/** The `titleLines` frontmatter list, kept only when its lines join back into the title so the two never drift. */
+function readTitleLines(value: unknown, title: string): string[] | undefined {
+  if (!Array.isArray(value) || !value.every((line) => typeof line === 'string' && line.trim())) return undefined
+  const lines = value.map((line: string) => line.trim())
+  return lines.join(' ') === title ? lines : undefined
+}
+
 /** The `faq` frontmatter list: each entry needs a non-empty `q` and `a`; anything else is dropped. */
 function readFaq(value: unknown): Faq[] {
   if (!Array.isArray(value)) return []
@@ -63,9 +72,11 @@ function readPost(file: string): Post | null {
   const { data, content } = matter(raw)
   if (data.draft) return null
   const slug = basename(file).replace(/\.mdx?$/, '')
+  const title = String(data.title ?? slug)
   return {
     slug,
-    title: String(data.title ?? slug),
+    title,
+    titleLines: readTitleLines(data.titleLines, title),
     seoTitle: data.seoTitle ? String(data.seoTitle) : undefined,
     description: smartDashes(String(data.description ?? '')),
     date: toIso(data.pubDate),

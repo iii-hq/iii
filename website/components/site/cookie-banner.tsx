@@ -4,21 +4,19 @@ import { AnimatePresence, motion } from 'motion/react'
 import { useEffect, useState } from 'react'
 
 import { Button } from '@/components/ui/button'
-import { type Consent, readConsent, writeConsent } from '@/lib/analytics'
+import { type Consent, watchConsent, writeConsent } from '@/lib/analytics'
 import { duration, easeOut } from '@/lib/motion'
 import { links } from '@/lib/site'
 
 /**
- * Cookie consent: one line with a privacy link and two buttons, bottom centre. Same consent contract as the previous
+ * Cookie consent: a privacy link and two buttons, bottom centre. Same consent contract as the previous
  * site (`iii_cookie_consent` in localStorage), so a visitor who already chose is not asked again.
  */
 export function CookieBanner() {
   const [open, setOpen] = useState(false)
 
   // Consent lives in localStorage, so the banner can only decide after mount.
-  useEffect(() => {
-    if (readConsent() === null) setOpen(true)
-  }, [])
+  useEffect(() => watchConsent((value) => setOpen(value === null)), [])
 
   function choose(value: Consent) {
     writeConsent(value)
@@ -37,9 +35,10 @@ export function CookieBanner() {
           exit={{ opacity: 0, transform: 'translateY(16px)', transition: { duration: duration.base } }}
           transition={{ duration: duration.slow, ease: easeOut }}
         >
-          <div className="flex w-full max-w-[600px] items-center gap-4 rounded-2xl border bg-popover py-3 pr-3 pl-4 text-[13px] text-muted-foreground leading-normal shadow-[0_12px_32px_-12px_oklch(0_0_0/0.6)] max-sm:flex-col max-sm:items-stretch">
+          <div className="flex w-full max-w-3xl items-center gap-5 rounded-2xl border border-line-strong bg-popover p-5 text-base text-muted-foreground leading-normal sm:p-6 shadow-[0_12px_32px_-12px_oklch(0_0_0/0.6)] max-md:flex-col max-md:items-stretch">
             <p className="m-0 flex-1 text-pretty">
-              This site uses cookies to understand how visitors find us.{' '}
+              <strong className="mb-1 block text-lg text-foreground">Cookie preferences</strong>
+              We use cookies to understand how visitors find and use this site.{' '}
               <span className="text-foreground">You can accept or decline non-essential cookies.</span>{' '}
               <a
                 href={links.privacy}
@@ -48,11 +47,11 @@ export function CookieBanner() {
                 Privacy policy
               </a>
             </p>
-            <div className="flex shrink-0 gap-2 max-sm:justify-end">
-              <Button variant="ghost" size="sm" onClick={() => choose('rejected')}>
+            <div className="flex shrink-0 gap-2 max-md:justify-end">
+              <Button variant="outline" size="lg" className="h-11 px-5 max-md:flex-1" onClick={() => choose('rejected')}>
                 Decline
               </Button>
-              <Button size="sm" onClick={() => choose('accepted')}>
+              <Button size="lg" className="h-11 px-5 max-md:flex-1" onClick={() => choose('accepted')}>
                 Accept
               </Button>
             </div>

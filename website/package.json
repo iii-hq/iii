@@ -63,6 +63,7 @@
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",
+    "docs": "workspace:*",
     "@types/mdx": "^2.0.14",
     "@types/node": "^22",
     "@types/react": "^19",

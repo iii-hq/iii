@@ -336,10 +336,17 @@ iii call reports::export report_id=r-42 --no-follow
 - While a stream runs, the result JSON is printed only with `--print-result`, after the streams
   end.
 - The first `Ctrl+C` or `SIGTERM` closes the streams. The function sees its next write fail, stops,
-  and answers, and `iii call` exits with that answer. A second one exits at once.
+  and answers, and `iii call` exits with that answer. A second one exits at once; one within 200 ms
+  of the first is the same one, as some terminals deliver one key press as two signals.
 - `--no-follow` connects no stream and leaves the streams of the result unread. The call only
   runs, and the result JSON is printed with each stream shown as a ref. A function that needs its
   stream answers with an error.
+- When the call binds a stream, a request field whose schema has `"x-iii-terminal": true` is filled
+  with what `iii call` knows of its terminal: `{ stdout, stderr, columns, rows, color }`. `stdout`
+  and `stderr` say whether each is a terminal that redraws a line (not `TERM=dumb`), `columns` and
+  `rows` give its size when known, and `color` is `false` when `NO_COLOR` is set to a non-empty
+  value. A function uses it to draw a spinner on a terminal and plain lines into a pipe. A payload
+  that sets the field keeps its own value.
 
 | Exit code | When                                                                   |
 | --------- | ---------------------------------------------------------------------- |
@@ -372,6 +379,19 @@ iii call reports::export -n orders    # no entry in orders: no report_id
 Only the function the entry names, in the namespace it is written under, receives it. The same
 function id in another namespace is another handler and receives nothing. A value that is not a JSON object fails the call
 with exit code `2`, and the message quotes nothing of the value.
+
+### Observe from the CLI
+
+A shell can also observe a function. `iii observe` prints each successful call of the function to
+standard output as one line of JSON, the [payload](./observers#the-payload) an observer's target
+receives, until `Ctrl+C`. `--filter` selects calls with the same operators as an observer's
+filters, `--once` exits after the first line, and `--timeout-ms` stops after that many
+milliseconds. While no worker hosts the function, the command says so and waits. It removes its
+observer when it exits.
+
+```bash
+iii observe state::on-changed --filter '{"input.scope":{"$eq":"run"}}' --once
+```
 
 ## Common functions
 
