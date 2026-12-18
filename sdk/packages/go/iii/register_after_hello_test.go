@@ -3,6 +3,7 @@ package iii
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -467,5 +468,236 @@ func TestReregisterBeforeHello(t *testing.T) {
 	}
 	if c.functionObservers(again) != second.observe {
 		t.Fatal("the new registration is not the live one")
+	}
+}
+
+// staleCall is the frame sendInvoke gives the shared outbound channel for a call
+// to id on a registered connection, when a later connection's writer reads it.
+func staleCall(t *testing.T, c *Client, id, data string, timeout time.Duration) outboundFrame {
+	t.Helper()
+	frame, err := prepareJSON(&InvokeFunctionMessage{FunctionID: id, Data: json.RawMessage(data), Action: VoidAction()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.callSeq++
+	call := &orderedInvoke{frame: frame, wireID: id, functionID: id, seq: c.callSeq}
+	if timeout > 0 {
+		call.deadline = time.Now().Add(timeout)
+	}
+	return outboundFrame{data: frame, target: id, invoke: call, origin: c.epoch}
+}
+
+// A stale call read after the hello waits for a registration still on the
+// function lane.
+func TestStaleCallWaitsForLaneRegistration(t *testing.T) {
+	g := newHelloGate(t)
+	c := New(g.m.url)
+	t.Cleanup(func() { _ = c.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	const id = "hello::lane"
+	if _, err := c.RegisterFunction(id, echoHandler, RegisterFunctionOptions{Private: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	conn := g.next(t)
+	g.waitOn(t, 0, "worker metadata", func(f []map[string]json.RawMessage) bool { return indexOfFunctionID(f, FnRegisterWorker) >= 0 })
+	resume := parkPolicyOrderPump(t, c)
+	g.hello(t, conn, []string{FeatureObserveV1, FeatureObserveV2})
+	waitUntil(t, "WorkerRegistered applied", c.registeredNow)
+	frame, err := prepareJSON(&InvokeFunctionMessage{FunctionID: id, Data: json.RawMessage(`"stale"`), Action: VoidAction()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.outbound <- outboundFrame{data: frame, target: id}
+	if _, err := c.Call(ctx, CallRequest{FunctionID: "remote::barrier", Action: VoidAction()}); err != nil {
+		t.Fatal(err)
+	}
+	g.waitOn(t, 0, "barrier", func(f []map[string]json.RawMessage) bool { return callsTo(f, "remote::barrier") == 1 })
+	resume()
+	g.waitOn(t, 0, "call", func(f []map[string]json.RawMessage) bool { return callsTo(f, id) == 1 })
+	g.assertOneRegistration(t, 0, false, id)
+}
+
+// A frame without a target, buffered while connected and before the hello,
+// returns to the offline buffer at teardown.
+func TestBufferedFrameWithoutTargetSurvivesTeardown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New("ws://127.0.0.1:0")
+		t.Cleanup(func() { _ = c.Close() })
+		c.mu.Lock()
+		c.epoch, c.state = 1, StateConnected
+		c.mu.Unlock()
+		c.onConnect(nil)
+		frame, err := prepareJSON(&InvokeFunctionMessage{FunctionID: "other::fn", Namespace: "elsewhere", Data: json.RawMessage(`1`), Action: VoidAction()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// as onConnect puts back what its writer did not take
+		c.restoreOfflineFrames([]offlineFrame{{data: frame}})
+		c.onWorkerRegistered(&WorkerRegisteredMessage{})
+		c.observeMu.Lock()
+		c.mu.Lock()
+		c.discardObserveFramesLocked(true)
+		kept := len(c.offline)
+		c.mu.Unlock()
+		c.observeMu.Unlock()
+		if kept != 1 {
+			t.Fatalf("%d frames kept, want 1", kept)
+		}
+	})
+}
+
+// A stale call held for the hello keeps its place before a later call.
+func TestStaleCallKeepsAdmissionOrder(t *testing.T) {
+	g := newHelloGate(t)
+	c := New(g.m.url)
+	t.Cleanup(func() { _ = c.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	const id = "hello::order"
+	if _, err := c.RegisterFunction(id, echoHandler); err != nil {
+		t.Fatal(err)
+	}
+	c.outbound <- staleCall(t, c, id, `"first"`, 0)
+	if _, err := c.Call(ctx, CallRequest{FunctionID: id, Action: VoidAction(), Payload: json.RawMessage(`"second"`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	conn := g.next(t)
+	waitUntil(t, "both held", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.offline) == 2 })
+	g.hello(t, conn, nil)
+	g.waitOn(t, 0, "calls", func(f []map[string]json.RawMessage) bool { return callsTo(f, id) == 2 })
+	var got []string
+	for _, f := range g.m.framesOn(0) {
+		if messageType(f) == string(MsgInvokeFunction) && stringField(f, "function_id") == id {
+			got = append(got, string(f["data"]))
+		}
+	}
+	if !slices.Equal(got, []string{`"first"`, `"second"`}) {
+		t.Fatalf("calls in order %v", got)
+	}
+}
+
+// A stale call held for the hello keeps its timeout: a void one expires, an
+// awaited one leaves with its caller.
+func TestStaleHeldCallKeepsItsTimeout(t *testing.T) {
+	g := newHelloGate(t)
+	c := New(g.m.url)
+	t.Cleanup(func() { _ = c.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	const id = "hello::stale-timeout"
+	if _, err := c.RegisterFunction(id, echoHandler); err != nil {
+		t.Fatal(err)
+	}
+	void := staleCall(t, c, id, `"void"`, 50*time.Millisecond)
+	awaited := staleCall(t, c, id, `"awaited"`, 0)
+	callCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	invocation := uuid.New()
+	awaited.invoke.id, awaited.invoke.ctx = invocation, callCtx
+	c.mu.Lock()
+	c.pending[invocation] = make(chan invocationOutcome, 1)
+	c.mu.Unlock()
+	c.outbound <- void
+	c.outbound <- awaited
+	if err := c.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	conn := g.next(t)
+	// the writer took both stale calls before this one
+	if _, err := c.Call(ctx, CallRequest{FunctionID: "remote::barrier", Action: VoidAction()}); err != nil {
+		t.Fatal(err)
+	}
+	g.waitOn(t, 0, "barrier", func(f []map[string]json.RawMessage) bool { return callsTo(f, "remote::barrier") == 1 })
+	// the caller gives up, as invokeRemote does at its timeout
+	stop()
+	c.clearPending(invocation)
+	waitUntil(t, "both dropped", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.offline) == 0 })
+	g.hello(t, conn, nil)
+	g.waitOn(t, 0, "registration", func(f []map[string]json.RawMessage) bool {
+		return countRegister(f, string(MsgRegisterFunction), id) == 1
+	})
+	if _, err := c.Call(ctx, CallRequest{FunctionID: "remote::barrier", Action: VoidAction()}); err != nil {
+		t.Fatal(err)
+	}
+	g.waitOn(t, 0, "barrier", func(f []map[string]json.RawMessage) bool { return callsTo(f, "remote::barrier") == 2 })
+	if n := callsTo(g.m.framesOn(0), id); n != 0 {
+		t.Fatalf("%d timed out calls sent", n)
+	}
+}
+
+// When a write fails, the held calls the writer took and did not write (from
+// helloFrames and from the function lane) return to the offline buffer at
+// teardown, in admission order, and their callers still wait.
+func TestWriterGivesBackUnwrittenHeldCalls(t *testing.T) {
+	m := newMockEngine(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, m.url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.CloseNow() // every write fails
+	c := New(m.url)
+	t.Cleanup(func() { _ = c.Close() })
+	registerPolicyOrderHost(t, c, "plain")
+	registerPolicyOrderHost(t, c, "laned")
+	held := func(id string) (observeFrame, uuid.UUID) {
+		frame, err := prepareJSON(&InvokeFunctionMessage{FunctionID: id, Data: json.RawMessage(`1`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		invocation := uuid.New()
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.pending[invocation] = make(chan invocationOutcome, 1)
+		c.callSeq++
+		call := &orderedInvoke{frame: frame, wireID: id, functionID: id, id: invocation, ctx: ctx, held: true, seq: c.callSeq}
+		return observeFrame{data: frame, epoch: 1, invoke: call, target: id, buffered: true}, invocation
+	}
+	registration, err := prepareJSON(&RegisterFunctionMessage{ID: "plain"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, plainID := held("plain")
+	laned, lanedID := held("laned")
+	laned.functionID = "laned"
+	c.mu.Lock()
+	c.epoch, c.state, c.registeredOnConnection = 1, StateConnected, true
+	c.functionOrder["laned"] = 1
+	c.helloFrames = []observeFrame{{data: registration, epoch: 1}, plain}
+	c.helloEpoch = 1
+	c.helloPending.Store(true)
+	c.mu.Unlock()
+	// helloReady is not signalled: the writer takes the lane frame first, and the
+	// hello frames fail before it.
+	c.observeOut <- laned
+	done := make(chan struct{})
+	go c.writeLoop(ctx, conn, make(chan []byte), nil, 1, done)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("the writer did not stop")
+	}
+	c.observeMu.Lock()
+	c.mu.Lock()
+	c.discardObserveFramesLocked(true)
+	var got []string
+	for _, f := range c.offline {
+		got = append(got, f.target)
+	}
+	waiting := c.pending[plainID] != nil && c.pending[lanedID] != nil
+	c.mu.Unlock()
+	c.observeMu.Unlock()
+	if !slices.Equal(got, []string{"plain", "laned"}) || !waiting {
+		t.Fatalf("offline buffer %v, callers waiting %v", got, waiting)
 	}
 }

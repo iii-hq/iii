@@ -23,7 +23,9 @@ type outboundFrame struct {
 	data        []byte
 	epoch       uint64
 	publication *functionPublication
-	target      string // a call that may be to this worker's own function
+	target      string         // a call that may be to this worker's own function
+	invoke      *orderedInvoke // that call: its deadline, waiter and admission order
+	origin      uint64         // the registered connection it was sent on, or 0
 }
 
 // publicationFrame is transport-only: neither CallRequest nor registration

@@ -147,6 +147,7 @@ type Client struct {
 	// frames also holds observeMu, which serializes lifecycle changes and replay.
 	heldPolicyInvokes  []*orderedInvoke
 	orderedInvokes     int
+	callSeq            uint64                          // admission order of calls in the namespace
 	functionOrder      map[string]int                  // current epoch; outstanding FIFO frames per ID
 	publishedFunctions map[string]*functionPublication // current queued or sent attempt
 	publicationByToken map[string]*functionPublication // negotiated attempts on this socket
@@ -1619,7 +1620,9 @@ func (c *Client) onConnect(writerDone <-chan struct{}) {
 			c.rejectFrame(f.data, err)
 		} else {
 			select {
-			case c.outbound <- outboundFrame{data: checked, target: f.target}:
+			// The call goes with its frame: its expiry stays armed in case the
+			// writer holds it for a registration.
+			case c.outbound <- outboundFrame{data: checked, target: f.target, invoke: f.candidate}:
 				if f.candidate != nil {
 					f.candidate.voidPumps = nil
 				}
@@ -1630,11 +1633,6 @@ func (c *Client) onConnect(writerDone <-chan struct{}) {
 				c.restoreOfflineFrames(frames[i:])
 				return
 			}
-		}
-		if f.candidate != nil {
-			c.mu.Lock()
-			c.releaseOrderedInvokeLocked(f.candidate, nil)
-			c.mu.Unlock()
 		}
 	}
 }
@@ -1763,31 +1761,35 @@ func (c *Client) writeLoop(ctx context.Context, conn *websocket.Conn, reply <-ch
 			}
 			if !write(f.data) {
 				c.finishObserveFrame(f, ErrNotConnected)
-				c.returnHelloFrames(frames[i+1:])
+				c.giveBackHelloFrames(frames[i+1:]...)
 				return false
 			}
 			c.finishObserveFrame(f, nil)
 		}
 		return true
 	}
-	greeted := false
 	writeOutbound := func(f outboundFrame) bool {
 		if f.epoch != 0 && f.epoch != epoch {
 			return true
 		}
-		// A call to an own function left from an earlier connection waits for
-		// this one's WorkerRegistered.
-		if f.target != "" && !greeted {
-			var held bool
-			if held, greeted = c.holdForHello(epoch, f); held {
-				return true
-			}
+		// A call not sent on this registered connection must not pass the
+		// registration of the own function it calls.
+		if f.target != "" && f.origin != epoch && c.holdForRegistration(epoch, f) {
+			return true
 		}
 		if !flushHello() {
 			return false
 		}
 		c.beginPublication(f.publication)
 		return write(f.data)
+	}
+	// unwritten ends a lane frame the writer took and stops before writing.
+	unwritten := func(f observeFrame) {
+		if f.buffered {
+			c.giveBackHelloFrames(f)
+		} else {
+			c.missedObserveFrame(f)
+		}
 	}
 	for {
 		select {
@@ -1829,7 +1831,7 @@ func (c *Client) writeLoop(ctx context.Context, conn *websocket.Conn, reply <-ch
 					break
 				}
 				if !writeOutbound(frame) {
-					c.missedObserveFrame(f)
+					unwritten(f)
 					return
 				}
 			}
@@ -1838,7 +1840,7 @@ func (c *Client) writeLoop(ctx context.Context, conn *websocket.Conn, reply <-ch
 				continue
 			}
 			if !flushHello() {
-				c.missedObserveFrame(f)
+				unwritten(f)
 				return
 			}
 			if !c.beginFunctionFrame(f) {

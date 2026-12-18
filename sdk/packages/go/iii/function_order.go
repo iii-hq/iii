@@ -1,9 +1,11 @@
 package iii
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -27,7 +29,8 @@ type orderedInvoke struct {
 	epoch       uint64               // zero until associated with a live connection
 	deadline    time.Time            // void calls detach from Call's context, not its deadline
 	expiry      *time.Timer
-	held        bool // an own-function call held for its registration: deadline bounds it
+	held        bool   // an own-function call held for its registration: deadline bounds it
+	seq         uint64 // admission order (callSeq)
 }
 
 type offlineFrame struct {
@@ -145,6 +148,8 @@ func (c *Client) sendInvoke(ctx context.Context, msg *InvokeFunctionMessage, fra
 		err = ErrNotConnected
 	}
 	var target string
+	var call *orderedInvoke
+	var origin uint64
 	if err == nil && msg.Activation == nil && defaultNamespace(msg.Namespace) == defaultNamespace(c.namespace) {
 		fn := c.wireFunctionLocked(msg.FunctionID)
 		id := msg.FunctionID
@@ -161,14 +166,18 @@ func (c *Client) sendInvoke(ctx context.Context, msg *InvokeFunctionMessage, fra
 		// in the offline buffer for the function's registration.
 		offline := epoch == nil && (c.state != StateConnected || (fn.message != nil && !c.registeredOnConnection))
 		target = id
+		c.callSeq++
+		call = &orderedInvoke{frame: frame, wireID: msg.FunctionID, functionID: id, definition: policy.definition, seq: c.callSeq}
+		call.deadline, _ = ctx.Deadline()
+		if msg.InvocationID != nil {
+			call.id, call.ctx = *msg.InvocationID, ctx
+		}
+		if c.registeredOnConnection {
+			origin = c.epoch
+		}
 		if ordered || offline {
-			call := &orderedInvoke{frame: frame, wireID: msg.FunctionID, functionID: id, definition: policy.definition}
 			if msg.InvocationID == nil {
 				call.voidPumps = started
-			}
-			call.deadline, _ = ctx.Deadline()
-			if msg.InvocationID != nil {
-				call.id, call.ctx = *msg.InvocationID, ctx
 			}
 			if ordered {
 				err = c.admitOrderedInvokeLocked(call, fn, epoch != nil)
@@ -205,7 +214,7 @@ func (c *Client) sendInvoke(ctx context.Context, msg *InvokeFunctionMessage, fra
 		return ErrNotConnected
 	}
 	select {
-	case c.outbound <- outboundFrame{data: frame, target: target}:
+	case c.outbound <- outboundFrame{data: frame, target: target, invoke: call, origin: origin}:
 		return nil
 	case <-ctx.Done():
 		return remoteContextError(ctx)
@@ -328,7 +337,7 @@ func (c *Client) queueHeldCallsLocked() {
 			c.releaseOrderedInvokeLocked(call, nil)
 			continue
 		}
-		held := observeFrame{data: f.data, epoch: c.epoch, invoke: f.candidate, target: f.target}
+		held := observeFrame{data: f.data, epoch: c.epoch, invoke: f.candidate, target: f.target, buffered: true}
 		if fn := c.wireFunctionLocked(f.target); fn.message != nil && c.functionOrder[fn.message.ID] != 0 {
 			c.queueFunctionFrameLocked(fn.message.ID, held)
 		} else {
@@ -365,42 +374,72 @@ func (c *Client) takeHelloFrames(epoch uint64) []observeFrame {
 	return frames
 }
 
-// returnHelloFrames: the writer stopped before frames. Held calls return to
-// the offline buffer; registrations are replayed at the next WorkerRegistered.
-func (c *Client) returnHelloFrames(frames []observeFrame) {
+// giveBackHelloFrames: the writer stops with frames it took and did not write.
+// Teardown ends them with the rest (discardObserveFramesLocked).
+func (c *Client) giveBackHelloFrames(frames ...observeFrame) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.returnHeldFramesLocked(frames, !c.terminating && c.fatalErr == nil)
+	c.helloFrames = slices.Concat(frames, c.helloFrames)
 }
 
-// returnHeldFramesLocked ends frames the writer never took. With reconnecting, a
-// buffered call among them stays buffered. The caller holds mu.
+// returnHeldFramesLocked ends frames the writer never wrote. With reconnecting,
+// the buffered ones return to the offline buffer in admission order. The caller
+// holds mu.
 func (c *Client) returnHeldFramesLocked(frames []observeFrame, reconnecting bool) {
 	var unsent []offlineFrame
 	for _, f := range frames {
-		if reconnecting && f.target != "" {
+		if reconnecting && f.buffered {
 			unsent = append(unsent, offlineFrame{data: f.data, candidate: f.invoke, target: f.target})
 			continue
 		}
 		c.finishObserveFrameLocked(f, ErrNotConnected)
 	}
+	slices.SortStableFunc(unsent, func(a, b offlineFrame) int { return cmp.Compare(a.seq(), b.seq()) })
 	c.restoreOfflineFramesLocked(unsent)
 }
 
-// holdForHello moves a call to an own function, written to the shared outbound
-// channel for an earlier connection, back to the offline buffer when connection
-// epoch has not read its WorkerRegistered. greeted reports that it has.
-func (c *Client) holdForHello(epoch uint64, f outboundFrame) (held, greeted bool) {
+func (f offlineFrame) seq() uint64 {
+	if f.candidate == nil {
+		return 0
+	}
+	return f.candidate.seq
+}
+
+// holdForRegistration keeps a call to an own function, read from the shared
+// outbound channel by connection epoch's writer, behind the function's
+// registration: before WorkerRegistered in the offline buffer, after it on the
+// function lane while the registration is there. It reports whether it took f.
+func (c *Client) holdForRegistration(epoch uint64, f outboundFrame) bool {
+	c.observeMu.Lock()
+	defer c.observeMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.registeredLocked(epoch) {
-		return false, true
+	fn := c.wireFunctionLocked(f.target)
+	if c.terminating || c.state != StateConnected || c.epoch != epoch || fn.message == nil {
+		return false
 	}
-	if c.state != StateConnected || c.epoch != epoch || c.wireFunctionLocked(f.target).message == nil {
-		return false, false
+	id := fn.message.ID
+	if c.registeredOnConnection && c.functionOrder[id] == 0 {
+		return false
 	}
-	c.offline = append(c.offline, offlineFrame{data: f.data, target: f.target})
-	return true, false
+	call := f.invoke
+	if call != nil {
+		call.held = true // its deadline bounds it now
+	}
+	if c.registeredOnConnection {
+		c.queueFunctionFrameLocked(id, observeFrame{data: f.data, invoke: call, target: f.target, buffered: true})
+		return true
+	}
+	if call != nil {
+		c.watchHeldVoidLocked(call)
+	}
+	// Before the calls admitted after it.
+	i := len(c.offline)
+	for call != nil && i > 0 && c.offline[i-1].seq() > call.seq {
+		i--
+	}
+	c.offline = slices.Insert(c.offline, i, offlineFrame{data: f.data, candidate: call, target: f.target})
+	return true
 }
 
 func unsupportedPolicyInvoke(id, feature string) error {

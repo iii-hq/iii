@@ -311,6 +311,7 @@ type observeFrame struct {
 	publication *functionPublication
 	withdrawal  bool
 	target      string // a buffered call held for registration: offlineFrame.target
+	buffered    bool   // from the offline buffer: teardown returns it there
 }
 
 // queueObserveFrameLocked hands a frame to the pump. The caller holds observeMu.
@@ -385,7 +386,7 @@ func (c *Client) observePumpStopped() bool {
 func (c *Client) discardObserveFramesLocked(reconnecting bool) {
 	var unsent []observeFrame
 	discard := func(f observeFrame) {
-		if f.target != "" {
+		if f.buffered {
 			unsent = append(unsent, f)
 			return
 		}
