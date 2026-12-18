@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Result, anyhow};
 
-use super::{Lang, Site, TypeDefinition, bound, fn_id};
+use super::{Lang, Site, TypeDefinition, bound, fn_id, is_field, walk_down};
 use crate::Bindings;
 use crate::tree::{N, last_part, strip_chars, text, unquote};
 use crate::value::{dict_set, effect_field, value_of};
@@ -78,6 +78,33 @@ pub(super) fn function_name(node: N) -> Option<String> {
     let parent = parent.filter(|p| p.is(&["short_var_declaration", "assignment_statement"]))?;
     let left = parent.field("left")?;
     left.named().first().map(|first| first.text())
+}
+
+/// The names that the file uses as a value (see `Held::values`): each name
+/// but the callee of a call and the name of a `func`.
+pub(super) fn values(root: N, out: &mut HashSet<String>) {
+    for (node, parent, _) in walk_down(root, &[]) {
+        if node.kind() != "identifier"
+            || is_field(node, parent, "call_expression", "function")
+            || is_field(node, parent, "function_declaration", "name")
+        {
+            continue;
+        }
+        out.insert(node.text());
+    }
+}
+
+/// The name in the `package` clause of the file.
+pub(super) fn package_clause(root: N) -> Option<String> {
+    let clause = root
+        .named()
+        .into_iter()
+        .find(|n| n.kind() == "package_clause")?;
+    clause
+        .named()
+        .into_iter()
+        .find(|n| n.kind() == "package_identifier")
+        .map(|n| n.text())
 }
 
 pub(super) fn params(node: N) -> Vec<String> {

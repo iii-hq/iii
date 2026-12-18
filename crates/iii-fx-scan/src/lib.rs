@@ -40,6 +40,17 @@
 //! call gets the registered function that reaches it: the handler, and the
 //! local functions that the handler calls.
 //!
+//! A local function is found by how the code calls it. In JavaScript, Python
+//! and Go, a bare name (`save(x)`) finds a free function; a member call
+//! (`x.save()`) finds a method, or a free function that an object can hold:
+//! one whose name the code uses as a value, a Python function with a
+//! decorator, or one that another module can import (Python: a module that
+//! an import names, Go: an exported function of a package that is not
+//! `main`, JavaScript: an `export`). So
+//! `Path(p).read_text()` does not reach a local `def read_text`, and
+//! `events.register("a", f)` is not a call of a local helper `register`.
+//! Rust finds a function as rustc does.
+//!
 //! The calls through generated code (see [`Bindings`]): the library
 //! `worker-clients` of `fx::generate`, and the demo module `workers`.
 //!
@@ -86,7 +97,8 @@
 //! This crate is a port of the reference scanner `scan.py` of the effects
 //! study, with the same grammars: for one folder, the two give the same result.
 //! `scan.py` does not read `fn` definitions, and the schemas are not in the
-//! reference.
+//! reference. `scan.py` finds a local function by its bare name, also from a
+//! member call; this crate does not (see above).
 
 mod lang;
 mod scan;

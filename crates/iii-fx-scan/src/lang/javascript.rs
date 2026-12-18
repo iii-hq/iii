@@ -6,13 +6,13 @@
 
 //! JavaScript and TypeScript.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use anyhow::Result;
 use regex::Regex;
 
-use super::{Lang, Site, TypeDefinition, bound, fn_id};
+use super::{Lang, Site, TypeDefinition, bound, fn_id, is_field, walk_down};
 use crate::Bindings;
 use crate::tree::{N, strip_chars, text, unquote, within};
 use crate::value::{effect_kind, value_of};
@@ -71,6 +71,56 @@ pub(super) fn constants(root: N) -> Vec<(String, String)> {
 pub(super) fn function_name(node: N) -> Option<String> {
     let parent = node.parent()?;
     (parent.kind() == "variable_declarator").then(|| text(parent.field("name")))
+}
+
+/// A function declaration, or the value of a `const`, `let` or `var`: a free
+/// function. Another one with a name is a method, or a value that an object
+/// can hold (`Store.prototype.save = function save() {}`).
+pub(super) fn is_declaration(node: N) -> bool {
+    node.is(&["function_declaration", "generator_function_declaration"])
+        || node.parent().is_some_and(|p| {
+            p.kind() == "variable_declarator" && p.field("value").is_some_and(|v| v.same(node))
+        })
+}
+
+/// The node is in an `export`: a namespace import of its module holds it.
+pub(super) fn exported(node: N) -> bool {
+    let mut part = node.parent();
+    while let Some(p) = part {
+        if p.kind() == "export_statement" {
+            return true;
+        }
+        part = p.parent();
+    }
+    false
+}
+
+/// The names that the file uses as a value (see `Held::values`): each name,
+/// and each `{ save }`, but the callee of a call, the name of a function, a
+/// class or a variable, and a name in an import.
+pub(super) fn values(root: N, out: &mut HashSet<String>) {
+    const NAMED: [&str; 8] = [
+        "function_declaration",
+        "generator_function_declaration",
+        "function_expression",
+        "function",
+        "generator_function",
+        "class_declaration",
+        "class",
+        "variable_declarator",
+    ];
+    for (node, parent, import) in walk_down(root, &["import_statement"]) {
+        if !node.is(&["identifier", "shorthand_property_identifier"])
+            || import.is_some()
+            || is_field(node, parent, "call_expression", "function")
+            || NAMED
+                .iter()
+                .any(|kind| is_field(node, parent, kind, "name"))
+        {
+            continue;
+        }
+        out.insert(node.text());
+    }
 }
 
 pub(super) fn params(node: N) -> Vec<String> {
