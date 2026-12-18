@@ -29,6 +29,7 @@ declare global {
       ) => void
     }
     iiiTrack?: (event: string, params?: AnalyticsParams, posthogOnlyParams?: AnalyticsParams) => void
+    iiiClearPendingPostHog?: () => void
     iiiLoadGTM?: () => void
     iiiLoadCommonRoomSignals?: () => void
     __iiiPendingPH?: unknown[]
@@ -46,37 +47,66 @@ export function readConsent(): Consent | null {
   }
 }
 
+// Page-local only: never persist actions while consent is undecided.
+const pending: Array<[string, AnalyticsParams | undefined]> = []
+
+function discardPending() {
+  pending.length = 0
+  window.iiiClearPendingPostHog?.()
+}
+
 export function writeConsent(value: Consent) {
+  // A different tab may have declined before its storage event reaches this page.
+  if (readConsent() === 'rejected') discardPending()
   try {
     localStorage.setItem(CONSENT_KEY, value)
   } catch {
-    // storage unavailable: consent applies for this page view only
+    discardPending()
+    return
   }
-  if (value === 'accepted') {
-    window.iiiLoadGTM?.()
-    window.iiiLoadCommonRoomSignals?.()
-    window.iiiLoadPostHog?.()
-  } else {
-    window.__iiiPendingPH = []
-    try {
-      for (const pair of document.cookie.split(';')) {
-        const name = pair.trim().split('=')[0]
-        if (/^__Host-iii-[a-z][a-z0-9-]{0,39}$/.test(name)) {
-          document.cookie = `${name}=; Path=/; Max-Age=0; Secure; SameSite=Lax`
-        }
-      }
-    } catch {
-      // Cookie storage may be blocked.
-    }
+  if (value === 'accepted') activateAnalytics()
+  else discardPending()
+}
+
+export function watchConsent(onChange: (value: Consent | null) => void) {
+  function sync(event?: StorageEvent) {
+    if (event && event.key !== CONSENT_KEY && event.key !== null) return
+    // Honor a decline even if another tab has already changed the preference again.
+    if (event && event.newValue !== 'accepted') discardPending()
+    const value = readConsent()
+    if (value === 'accepted') activateAnalytics()
+    else if (value === 'rejected') discardPending()
+    onChange(value)
   }
+  window.addEventListener('storage', sync)
+  sync()
+  return () => window.removeEventListener('storage', sync)
+}
+
+function activateAnalytics() {
+  window.iiiLoadGTM?.()
+  window.iiiLoadCommonRoomSignals?.()
+  window.iiiLoadPostHog?.()
+  for (const args of pending.splice(0)) window.iiiTrack?.(...args)
 }
 
 /**
- * Push a named event to GTM/GA4 and PostHog. Safe no-op without consent.
+ * Buffer shared action fields only; never retain PostHog-only details like email before consent.
  * Optional `posthogOnlyParams` are attached solely to `posthog.capture` and never sent to `dataLayer` or GA4.
  */
 export function track(event: string, params?: AnalyticsParams, posthogOnlyParams?: AnalyticsParams) {
   if (typeof window === 'undefined') return
+  const consent = readConsent()
+  if (consent === null) {
+    if (pending.length >= 100) pending.shift()
+    pending.push([event, params ? { ...params } : undefined])
+    return
+  }
+  if (consent === 'rejected') {
+    discardPending()
+    return
+  }
+  if (pending.length) activateAnalytics()
   window.iiiTrack?.(event, params, posthogOnlyParams)
 }
 

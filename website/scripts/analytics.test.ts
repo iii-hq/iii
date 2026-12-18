@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { CONSENT_KEY, detectInstallCommandType, trackEmailSignup } from "../lib/analytics"
+import { CONSENT_KEY, detectInstallCommandType, trackEmailSignup, track, writeConsent } from "../lib/analytics"
 
 test("detectInstallCommandType recognizes the standard curl installer", () => {
   assert.equal(detectInstallCommandType("curl -fsSL https://iii.dev/registry/install/iii/latest.sh | sh"), "curl")
@@ -97,5 +97,41 @@ test("trackEmailSignup keeps email PostHog-only (event property + $set_once) and
   } finally {
     Object.defineProperty(globalThis, "window", { configurable: true, value: origWindow })
     Object.defineProperty(globalThis, "localStorage", { configurable: true, value: origStorage })
+  }
+})
+
+test("pending actions replay once after loaders, without email; decline drops actions", () => {
+  const calls: unknown[] = []
+  let choice: string | null = null
+  const globals = Object.getOwnPropertyDescriptors(globalThis)
+  try {
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+      getItem: () => choice,
+      setItem: (_: string, value: string) => { choice = value },
+    } })
+    Object.defineProperty(globalThis, "window", { configurable: true, value: {
+      iiiLoadPostHog: () => calls.push("load"),
+      iiiTrack: (...args: unknown[]) => calls.push(args),
+    } })
+    track("discard")
+    writeConsent("rejected")
+    track("ignored")
+    choice = null
+    const params = { id: 1 }
+    track("first", params)
+    params.id++
+    trackEmailSignup("footer", "private@example.com")
+    assert.deepEqual(calls, [])
+    writeConsent("accepted")
+    writeConsent("accepted")
+    assert.deepEqual(calls, [
+      "load", ["first", { id: 1 }],
+      ["email_submit", { form_location: "footer", method: "website_email_signup" }], "load",
+    ])
+  } finally {
+    for (const key of ["window", "localStorage"] as const) {
+      if (globals[key]) Object.defineProperty(globalThis, key, globals[key])
+      else Reflect.deleteProperty(globalThis, key)
+    }
   }
 })
