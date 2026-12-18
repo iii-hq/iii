@@ -185,35 +185,52 @@ func TestPublicationOfflineBacklogAdmission(t *testing.T) {
 	}
 }
 
-func TestPublicationReplayAndLiveRegistrationShareOneEnqueue(t *testing.T) {
-	for _, alreadyQueued := range []bool{false, true} {
-		t.Run(fmt.Sprint(alreadyQueued), func(t *testing.T) {
-			c := New("ws://127.0.0.1:0")
-			t.Cleanup(func() { _ = c.Close() })
-			registerPolicyOrderHost(t, c, "plain")
-			voidPolicyOrderCall(t, c, "plain", "", `null`)
-			c.mu.Lock()
-			c.epoch, c.state = 1, StateConnected
-			fn := c.functions["plain"]
-			raw, _ := prepareJSON(fn.message)
-			live, _, _ := c.publishFunctionLocked(fn, raw)
-			c.mu.Unlock()
-			if alreadyQueued {
-				c.sendOrdinaryRegistration(live)
-			}
-			c.onConnect(nil)
-			if !alreadyQueued {
-				c.sendOrdinaryRegistration(live)
-			}
-			if n := len(c.outbound); n != 2 {
-				t.Fatalf("got %d frames, want one registration and one call", n)
-			}
-			for _, typ := range []MessageType{MsgRegisterFunction, MsgInvokeFunction} {
-				d, stamp, err := decodeWireMessage((<-c.outbound).data)
-				if err != nil || d.Type != typ || stamp != "" {
-					t.Fatal("changed legacy replay order or shape")
+// Before WorkerRegistered nothing registers and a call to the function waits.
+// The hello sends the registration once, tagged only when it lists
+// fx.publication.v1, then the call.
+func TestPublicationRegistrationWaitsForHello(t *testing.T) {
+	for _, tagged := range []bool{false, true} {
+		t.Run(fmt.Sprint(tagged), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := New("ws://127.0.0.1:0")
+				t.Cleanup(func() { _ = c.Close() })
+				registerPolicyOrderHost(t, c, "plain")
+				voidPolicyOrderCall(t, c, "plain", "", `null`)
+				c.mu.Lock()
+				c.epoch, c.state = 1, StateConnected
+				fn := c.functions["plain"]
+				raw, _ := prepareJSON(fn.message)
+				live, _, _ := c.publishFunctionLocked(fn, raw)
+				c.mu.Unlock()
+				if live.data != nil {
+					t.Fatal("registration before WorkerRegistered")
 				}
-			}
+				c.onConnect(nil)
+				voidPolicyOrderCall(t, c, "plain", "", `"open"`)
+				if n := len(c.outbound); n != 0 {
+					t.Fatalf("%d frames before WorkerRegistered", n)
+				}
+				var features []string
+				if tagged {
+					features = []string{featureFXPublication}
+				}
+				c.onWorkerRegistered(&WorkerRegisteredMessage{Features: features})
+				synctest.Wait()
+				for i, typ := range []MessageType{MsgRegisterFunction, MsgInvokeFunction, MsgInvokeFunction} {
+					f := takePolicyFrame(t, c, typ)
+					if _, stamp, err := decodeWireMessage(f.data); err != nil || (stamp != "") != (tagged && i == 0) {
+						t.Fatalf("frame %d: publication_id %q", i, stamp)
+					}
+					c.beginFunctionFrame(f)
+					c.finishObserveFrame(f, nil)
+					synctest.Wait()
+				}
+				c.onWorkerRegistered(&WorkerRegisteredMessage{Features: features})
+				synctest.Wait()
+				if len(c.observeOut) != 0 || len(c.outbound) != 0 || len(c.offline) != 0 {
+					t.Fatal("registration or call sent twice")
+				}
+			})
 		})
 	}
 }

@@ -47,8 +47,9 @@ type mockEngine struct {
 	// while holding no locks.
 	onReceive func(conn *websocket.Conn, msg map[string]json.RawMessage)
 
-	// onConnect, if set, runs once per accepted connection before any frame is read,
-	// the way the engine greets a worker with workerregistered.
+	// onConnect, if set, runs once per accepted worker connection before any frame
+	// is read, the way the engine greets a worker with workerregistered. By default
+	// it sends a workerregistered without features (newMockEngine).
 	onConnect func(conn *websocket.Conn)
 
 	// updated under mu; broadcast lets WaitFor wake on every new frame.
@@ -78,6 +79,12 @@ func newMockEngine(t testing.TB) *mockEngine {
 	t.Helper()
 	m := &mockEngine{namespaces: make(map[*websocket.Conn]string)}
 	m.gotMessage = sync.NewCond(&m.mu)
+	// Every engine greets a worker first, and the worker registers nothing before
+	// it. This one is a pre-0.25 engine: no features. Set onConnect to change or
+	// withhold the greeting.
+	m.onConnect = func(conn *websocket.Conn) {
+		_ = m.send(context.Background(), conn, &WorkerRegisteredMessage{WorkerID: "mock-worker"})
+	}
 
 	m.server = httptest.NewServer(http.HandlerFunc(m.handle))
 	// httptest serves http://; the SDK dials ws://. Same host:port, different scheme.
@@ -124,7 +131,8 @@ func (m *mockEngine) handle(w http.ResponseWriter, r *http.Request) {
 	m.namespaces[conn] = defaultNamespace(string(namespace))
 	greet := m.onConnect
 	m.mu.Unlock()
-	if greet != nil {
+	// A stream socket is not a worker connection: the engine does not greet it.
+	if greet != nil && !strings.HasPrefix(r.URL.Path, "/ws/channels/") {
 		greet(conn)
 	}
 
@@ -390,6 +398,7 @@ func TestMockEngineRecordsAndScriptsReplies(t *testing.T) {
 	defer cancel()
 
 	m := newMockEngine(t)
+	m.onConnect = nil // the scripted reply is the first frame
 
 	// Script the engine: when it receives a registerfunction, ack the worker by
 	// sending back a workerregistered frame, the way the real engine greets a worker.
@@ -448,6 +457,7 @@ func TestMockEngineReconnect(t *testing.T) {
 	defer cancel()
 
 	m := newMockEngine(t)
+	m.onConnect = nil // conn1 reads only its close
 
 	conn1 := dialMock(t, ctx, m.url)
 	if err := m.sendRaw(ctx, conn1, mustMarshal(t, &PingMessage{})); err != nil {
