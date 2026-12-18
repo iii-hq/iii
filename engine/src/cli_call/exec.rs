@@ -10,6 +10,7 @@ use std::time::Instant;
 use iii::protocol::DEFAULT_NAMESPACE;
 use iii::workers::telemetry::collector::CLI_WORKER_NAME_PREFIX;
 use iii_sdk::protocol::CallRequest;
+use iii_sdk::runtime::IIIConnectionState;
 use iii_sdk::{Error, IIIClient, InitOptions, WorkerIdentityMode, register_worker};
 use serde_json::{Value, json};
 
@@ -264,8 +265,21 @@ async fn call(
     let value = match result {
         Ok(value) => value,
         Err(error) => {
+            // The SDK times out the same way when the engine was never reached.
+            let engine_reached = matches!(error, Error::Timeout)
+                && iii.get_connection_state() == IIIConnectionState::Connected;
             carried.cancel().await;
             let _ = carried.finish().await;
+            if engine_reached
+                && let Some(limit_ms) = budget
+                    .limit_ms
+                    .or((!takes_stream).then_some(DEFAULT_TIMEOUT_MS))
+            {
+                return Err(CallCliError::Other(anyhow::anyhow!(
+                    "Timed out: {function_path} did not answer within {limit_ms} ms. The engine \
+                     is connected and the function may still be running."
+                )));
+            }
             return Err(report_call_error(error));
         }
     };
