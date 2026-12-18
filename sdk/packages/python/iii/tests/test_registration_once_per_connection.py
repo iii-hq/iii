@@ -1,0 +1,132 @@
+"""An ordinary function goes out once per connection, with its publication id.
+
+The engine sends ``workerregistered`` first on every socket. A registration
+sent before the SDK reads it had no ``publication_id``, so the SDK sent it a
+second time with one: two ``registerfunction`` frames of one id on one socket
+("already registered ... Overwriting" in the engine log).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+from observe_fake_engine import FakeEngine, loop_barrier, settle, wait_until
+
+PUB = "publication_id"
+FEATURES = ["fx.publication.v1", "fx.function-policy.v1", "observe.v1", "observe.v2"]
+NAME = "svc::plain"
+
+
+def sent(engine: FakeEngine, connection: int) -> list[dict[str, Any]]:
+    return [f for f in engine.frames_of("registerfunction", connection) if f["id"] == NAME]
+
+
+def hello(engine: FakeEngine, features: list[str] | None) -> None:
+    frame: dict[str, Any] = {"type": "workerregistered", "worker_id": "w", "reattach_token": "t"}
+    if features is not None:
+        frame["features"] = features
+    engine.deliver(frame)
+
+
+def test_registered_after_connect_before_hello(engine_factory, connect) -> None:
+    # register_worker() returns when the socket is open; the worker registers
+    # its functions before the SDK has read the engine's hello.
+    engine = engine_factory("silent")
+    client = connect(engine, wait_registered=False)
+    client.register_function(NAME, lambda _: None)
+    loop_barrier(client)
+    hello(engine, FEATURES)
+    wait_until(lambda: client._registered_on_connection, what="workerregistered")
+    settle(client, engine)
+    frames = sent(engine, 0)
+    assert len(frames) == 1, frames
+    assert frames[0][PUB]
+
+
+def test_registered_before_connect(engine_factory, connect) -> None:
+    # A function the worker registers before the socket opens (or an `@fn`
+    # definition) is replayed by the connection setup.
+    engine = engine_factory(FEATURES)
+    client = connect(engine)
+    engine.drop()
+    wait_until(lambda: client._ws is None, what="the disconnect")
+    client.register_function(NAME, lambda _: None)
+    wait_until(lambda: len(engine.sockets) == 2 and client._registered_on_connection, what="the reconnect")
+    settle(client, engine)
+    frames = sent(engine, 1)
+    assert len(frames) == 1, frames
+    assert frames[0][PUB]
+
+
+def test_replay_after_reconnect(engine_factory, connect) -> None:
+    engine = engine_factory(FEATURES)
+    client = connect(engine)
+    client.register_function(NAME, lambda _: None)
+    settle(client, engine)
+    assert len(sent(engine, 0)) == 1
+    engine.drop()
+    wait_until(lambda: len(engine.sockets) == 2 and client._registered_on_connection, what="the reconnect")
+    settle(client, engine)
+    frames = sent(engine, 1)
+    assert len(frames) == 1, frames
+    assert frames[0][PUB] and frames[0][PUB] != sent(engine, 0)[0][PUB]
+
+
+def test_engine_without_publication_gets_one_frame_without_id(engine_factory, connect) -> None:
+    # A pre-0.25 engine: its hello has no `features`.
+    engine = engine_factory("legacy")
+    client = connect(engine)
+    client.register_function(NAME, lambda _: None)
+    settle(client, engine)
+    assert sent(engine, 0) == [{"type": "registerfunction", "id": NAME}]
+
+
+def answer_calls(frame: dict[str, Any]) -> list[dict[str, Any]] | None:
+    if frame.get("type") == "invokefunction" and frame.get("invocation_id"):
+        return [{"type": "invocationresult", "invocation_id": frame["invocation_id"], "result": frame["function_id"]}]
+    return None
+
+
+def calls_to(engine: FakeEngine, function_id: str, connection: int) -> list[int]:
+    frames = engine.frames(connection)
+    return [
+        i for i, f in enumerate(frames)
+        if f.get("type") == "invokefunction" and f.get("function_id") == function_id
+    ]
+
+
+def test_own_call_before_hello_follows_the_registration(engine_factory, connect) -> None:
+    engine = engine_factory("silent")
+    engine.on_frame = answer_calls
+    client = connect(engine, wait_registered=False)
+    client.register_function(NAME, lambda _: None)
+    own = asyncio.run_coroutine_threadsafe(
+        client.call_async({"function_id": NAME, "payload": {}, "timeout_ms": 5000}), client._loop
+    )
+    # A call to a function of another worker does not wait for the hello.
+    assert client.call({"function_id": "other::fn", "payload": {}, "timeout_ms": 5000}) == "other::fn"
+    settle(client, engine)
+    assert not calls_to(engine, NAME, 0) and not sent(engine, 0)
+    hello(engine, FEATURES)
+    assert own.result(5) == NAME
+    frames = engine.frames(0)
+    registered = frames.index(sent(engine, 0)[0])
+    assert calls_to(engine, NAME, 0) and registered < calls_to(engine, NAME, 0)[0]
+
+
+def test_call_queued_while_disconnected_follows_the_registration(engine_factory, connect) -> None:
+    engine = engine_factory(FEATURES)
+    engine.on_frame = answer_calls
+    client = connect(engine)
+    client.register_function(NAME, lambda _: None)
+    settle(client, engine)
+    engine.drop()
+    wait_until(lambda: client._ws is None, what="the disconnect")
+    own = asyncio.run_coroutine_threadsafe(
+        client.call_async({"function_id": NAME, "payload": {}, "timeout_ms": 5000}), client._loop
+    )
+    assert own.result(5) == NAME
+    assert len(sent(engine, 1)) == 1
+    registered = engine.frames(1).index(sent(engine, 1)[0])
+    assert registered < calls_to(engine, NAME, 1)[0]

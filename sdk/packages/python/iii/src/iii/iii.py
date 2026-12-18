@@ -1106,28 +1106,19 @@ class III:
         await self._register_worker_metadata(ws, metadata)
         self._socket_namespace = cast(str | None, metadata.get("namespace")) or "default"
         self._ws = ws
-        # Re-register (snapshot to avoid mutation from caller thread). A
-        # function that needs observe.v2 or FX function policy waits for this
-        # connection's `WorkerRegistered` (_on_engine_features).
-        for function_id, function_data in list(self._functions.items()):
-            if self._functions.get(function_id) is not function_data:
-                continue  # taken back or replaced during the replay: not sent stale
-            replayed = cast(FunctionObservers, function_data.observe)
-            if (
-                function_data.needs_fx_function_policy or self._needs_v2(function_id, function_data)
-                or replayed.sent_epoch == self._connection_epoch
-            ):
-                continue
-            replayed.sent_epoch = self._connection_epoch
-            replayed.publication_id = replayed.effective_id = None
-            await self._send(function_data.message)
-
-        # Flush queue (swap to avoid O(n^2) pop(0))
+        # The functions are registered once this connection's `WorkerRegistered`
+        # arrives (_on_engine_features), each once, with the identity it
+        # negotiates. Until then only answers and calls that need no function
+        # of this worker leave the queue (as the Node SDK).
         pending, self._queue = self._queue, []
+        held: list[dict[str, Any]] = []
         for queued_msg in pending:
             if queued_msg.get("type") in _OBSERVE_FAMILY:
                 # Sent once `WorkerRegistered` says this engine supports observe.
                 self._held_observe_frames.append(queued_msg)
+                continue
+            if self._waits_for_hello(queued_msg):
+                held.append(queued_msg)
                 continue
             if self._ws:
                 try:
@@ -1147,6 +1138,8 @@ class III:
                     )
                     if pending_call and not pending_call.future.done():
                         pending_call.future.set_exception(error)
+        # Older than anything queued during the flush.
+        self._queue[:0] = held
 
         self._receiver_task = asyncio.create_task(self._receive_loop())
         self._set_connection_state("connected")
@@ -1306,12 +1299,52 @@ class III:
     async def _send(self, msg: Any) -> None:
         payload = self._prepare_json(msg)
         if self._ws and self._ws.state.name == "OPEN":
-            await self._send_json(self._ws, payload)
+            if self._registered_on_connection:
+                await self._send_json(self._ws, payload)
+                return
+            data = json.loads(payload)
+            if not self._waits_for_hello(data):
+                await self._send_json(self._ws, payload)
+                return
         else:
-            if len(self._queue) >= MAX_QUEUE_SIZE:
-                log.warning("Message queue full, dropping oldest message")
-                self._queue.pop(0)
-            self._queue.append(json.loads(payload))
+            data = json.loads(payload)
+        if len(self._queue) >= MAX_QUEUE_SIZE:
+            log.warning("Message queue full, dropping oldest message")
+            self._queue.pop(0)
+        self._queue.append(data)
+
+    def _waits_for_hello(self, frame: dict[str, Any]) -> bool:
+        """Before this connection's ``WorkerRegistered`` only answers and calls
+        that need no function of this worker go out: a call must not reach the
+        engine before the registration of its target (the Node SDK's rule)."""
+        kind = frame.get("type")
+        if kind == MessageType.INVOCATION_RESULT.value:
+            return False
+        if kind != MessageType.INVOKE_FUNCTION.value or frame.get("activation") is not None:
+            return True
+        function_id = frame.get("function_id")
+        if not isinstance(function_id, str) or (
+            function_id not in self._functions and function_id not in self._effective_functions
+        ):
+            return False
+        return (frame.get("namespace") or "default") == self._socket_namespace
+
+    def _flush_after_hello(self) -> None:
+        """SDK loop: after this connection's registrations, the frames that
+        waited for its ``WorkerRegistered``, in order."""
+        pending, self._queue = self._queue, []
+        for index, frame in enumerate(pending):
+            invocation_id = frame.get("invocation_id")
+            if frame.get("type") in _OBSERVE_FAMILY:
+                self._held_observe_frames.append(frame)
+            elif (
+                frame.get("type") == MessageType.INVOKE_FUNCTION.value
+                and isinstance(invocation_id, str) and invocation_id not in self._pending
+            ):
+                continue  # the caller stopped waiting (timeout, cancel): not sent late
+            elif self._send_frame(self._prepare_json(frame)) is None:
+                self._queue[:0] = pending[index:]  # closed: the next connection sends them
+                return
 
     def _enqueue(self, msg: Any) -> None:
         data = json.loads(self._prepare_json(msg))
@@ -1554,18 +1587,21 @@ class III:
     def _on_engine_features(self, features: list[str]) -> None:
         """``WorkerRegistered`` told this connection what the engine supports.
 
-        With ``observe.v1`` the held observe frames and the observers are
-        sent (after the functions, replayed on connect) and held reports
-        flushed; without it ``observe()`` fails with ``UNSUPPORTED``, observer
-        hooks are inactive, and held observe frames are dropped. With
-        ``observe.v2`` the functions that need it are registered; without it
-        they stay unregistered, each logged ``UNSUPPORTED`` once.
+        The functions are registered now, each once on this connection, then
+        the frames that waited for it go out. With ``observe.v1`` the held
+        observe frames and the observers are sent (after the functions) and
+        held reports flushed; without it ``observe()`` fails with
+        ``UNSUPPORTED``, observer hooks are inactive, and held observe frames
+        are dropped. With ``observe.v2`` the functions that need it are
+        registered; without it they stay unregistered, each logged
+        ``UNSUPPORTED`` once.
         """
         self._engine_features = frozenset(features)
         self._registered_on_connection = True
         self._policy_changed.set()
         for function_id in list(self._functions):
             self._sync_registration(function_id)
+        self._flush_after_hello()
         self._schedule_hook_id_check()
         held, self._held_observe_frames = self._held_observe_frames, []
         if FEATURE_OBSERVE_V1 in self._engine_features:
@@ -1694,15 +1730,19 @@ class III:
         connection when it may go, and keeps a function that needs
         ``observe.v2`` or ``fx.function-policy.v1`` off an engine without
         that capability, released there (no local dispatch, no observers). ``data_of``: the registration that scheduled
-        it; a later one of the same id has its own."""
+        it; a later one of the same id has its own.
+
+        Nothing goes out before this connection's ``WorkerRegistered``: then
+        each function goes out once, with a ``publication_id`` if (and only
+        if) this engine negotiated ``fx.publication.v1``."""
         data = self._functions.get(function_id)
         if data is None or (data_of is not None and data is not data_of) or not self._is_open():
             return  # replayed on the next connection
+        if not self._registered_on_connection:
+            return  # sent from this connection's WorkerRegistered (_on_engine_features)
         state = cast(FunctionObservers, data.observe)
         epoch = self._connection_epoch
         if data.needs_fx_function_policy:
-            if not self._registered_on_connection:
-                return  # a feature from the previous socket is not sufficient
             if state.released_epoch == epoch:
                 return  # A refused publication is not retried on this connection.
             missing = self._missing_policy_feature(function_id, data)
@@ -1716,15 +1756,11 @@ class III:
                     function_id, missing,
                 )
                 return
-        if not self._needs_v2(function_id, data) or (
-            self._registered_on_connection and FEATURE_OBSERVE_V2 in self._engine_features
-        ):
-            negotiated = self._registered_on_connection and FEATURE_FX_PUBLICATION_V1 in self._engine_features
+        if not self._needs_v2(function_id, data) or FEATURE_OBSERVE_V2 in self._engine_features:
+            negotiated = FEATURE_FX_PUBLICATION_V1 in self._engine_features
             if negotiated and state.released_epoch == epoch:
                 return
-            # A plain entry sent before hello kept its legacy shape. Publish it
-            # with an identity now if (and only if) this peer negotiated one.
-            if state.sent_epoch != epoch or (negotiated and state.publication_id is None):
+            if state.sent_epoch != epoch:
                 message = data.message
                 token = str(uuid.uuid4()) if negotiated else None
                 if token is not None:
@@ -1742,8 +1778,6 @@ class III:
                     if token is not None:
                         self._publications[token] = data
             return
-        if not self._registered_on_connection:
-            return  # held until this connection's WorkerRegistered
         if function_id not in self._unsupported_warned:
             self._unsupported_warned.add(function_id)
             log.error(

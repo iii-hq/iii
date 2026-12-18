@@ -923,12 +923,17 @@ async def test_registration_snapshot_survives_caller_mutation_and_replays_follow
 
     await sdk._on_connected(sdk._ws, {})
     await sdk._receiver_task
+    # The registration waits for the engine's hello; the queued answer does not.
+    sdk._registered_on_connection = True
+    sdk._inflight_bytes, sdk._frame_sends, sdk._background = 0, set(), set()
+    sdk._sync_registration("size::echo")
+    await asyncio.gather(*sdk._frame_sends)
 
     frames = [json.loads(call.args[0]) for call in sdk._ws.send.call_args_list]
-    assert frames[0]["request_format"] == {"type": "object", "properties": {"nested": {"type": "string"}}}
-    assert frames[0]["metadata"] == {"tags": ["original"], "nullable": None}
-    assert frames[1]["invocation_id"] == "next"
-    assert frames[1]["result"] == 1
+    assert frames[0]["invocation_id"] == "next"
+    assert frames[0]["result"] == 1
+    assert frames[1]["request_format"] == {"type": "object", "properties": {"nested": {"type": "string"}}}
+    assert frames[1]["metadata"] == {"tags": ["original"], "nullable": None}
     assert sdk._queue == []
     assert sdk._reconnect_attempt == 0
     sdk._receive_loop.assert_awaited_once()

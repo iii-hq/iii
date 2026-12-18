@@ -96,6 +96,8 @@ class _FakeEngine:
         frames: Frames = []
         self.connections.append(frames)
         self._notify()
+        # Like the engine: its hello is the first frame of every connection.
+        await ws.send(json.dumps({"type": "workerregistered", "worker_id": f"worker-{idx}"}))
         reader = asyncio.ensure_future(self._read(ws, frames))
         if idx == 0 and self._on_first is not None:
             await self._on_first(ws, frames)
@@ -352,6 +354,7 @@ class _LiveWs:
         self.state = SimpleNamespace(name="OPEN")
         self.sent: Frames = []
         self._closed = asyncio.Event()
+        self._hello = True
 
     async def send(self, payload: str) -> None:
         self.sent.append(json.loads(payload))
@@ -364,6 +367,9 @@ class _LiveWs:
         return self
 
     async def __anext__(self) -> Any:
+        if self._hello:  # the engine's hello first
+            self._hello = False
+            return json.dumps({"type": "workerregistered", "worker_id": "live"})
         await self._closed.wait()
         raise StopAsyncIteration
 
