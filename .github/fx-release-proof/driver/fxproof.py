@@ -7,13 +7,15 @@
   fxproof.py run     --dry-run --lane L ...           check the plan and every rendered file only
   fxproof.py summary REPORT                           print a Markdown table of one report
 
-`run` changes the host: a dummy network interface, /srv/fxproof, the mode of /dev/kvm, the jail
-root step, systemd units. It refuses to start outside a GitHub-hosted runner.
+`run` changes the host: a dummy network interface, /srv/fxproof, the mode of /dev/kvm, the root
+step (`iii-door install`, with a signing key made for the job), systemd units. It refuses to
+start outside a GitHub-hosted runner.
 Python 3.10+, standard library only. It never prints a token.
 """
 
 import argparse
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -66,6 +68,27 @@ MIXED = DATA / "mixed"
 EXFAT = DATA / "exfat"
 ADAPTER = PROJECT / "adapter" / "sandbox-libkrun"
 STATE_DIR = PROJECT / ".iii" / "compose" / "fxproof"
+# The root step (C2): the door that the adapter writes beside itself, the public key of this
+# job's signing key (S1), what `iii-door install` makes, and the copies of the v1 root step,
+# which it removes.
+SIGN_SH = HERE / "sign.sh"
+DOOR = ADAPTER.parent / "iii-door"
+DOOR_KEY = WORK / "door-key.pub"
+INSTALLED_DOOR = Path("/usr/local/libexec/iii/iii-door")
+DOOR_TRUST = Path("/usr/local/libexec/iii/iii-door.trust")
+DOOR_PROFILE = Path("/etc/apparmor.d/iii-door")
+V1_ROOT_STEP = [Path("/usr/local/libexec/iii/iii-jail"), Path("/usr/local/libexec/iii/iii-sealed-vmm"),
+                Path("/etc/apparmor.d/iii-jail"), Path("/etc/apparmor.d/iii-sealed-vmm")]
+# A payload and its signature file beside the adapter, per role. A release archive has both
+# files on x86_64; the VMM role is x86_64 only (the sealed VMM filter is x86_64 only).
+SIGNED = {"jail": ("adapter/iii-jail.built", "iii-jail.iii-sig"),
+          "vmm": ("adapter/sandbox-libkrun", "sandbox-libkrun.iii-sig")}
+DOOR_ROLES = {"x86_64": ["vmm", "jail"], "aarch64": ["jail"]}
+# `iii-door v1 check`: exit 0 admits, exit 3 refuses with `iii-door: <token>: <text>` on stderr.
+# Another program under the launcher's signature must get `bad-signature`.
+DOOR_CHECK_REFUSED = (3, "iii-door: bad-signature:")
+MFD_EXEC = getattr(os, "MFD_EXEC", 0x0010)
+ABI_RE = re.compile(r"^iii-door 1 rev (\d+) epoch-min (\d+) keys (\S*)$")
 
 ENGINE_PORT = 49934
 ENGINE = f"ws://127.0.0.1:{ENGINE_PORT}"
@@ -85,9 +108,9 @@ FXPROOF_FUNCTIONS = ["fxproof::allowed", "fxproof::whoami", "fxproof::thread", "
                      "fxproof::denied_mount", "fxproof::denied_ops"]
 CONFIRMED = ["fxproof::allowed", "fxproof::whoami"]
 CODE_RE = re.compile(r"\b(FX_[A-Z_]+|FORBIDDEN|S\d{3})\b")
-# The adapter's INFO line when its jail check fails. Expected only for the sibling copy
-# <adapter dir>/iii-jail before the root step: that copy has no AppArmor profile, so with
-# apparmor_restrict_unprivileged_userns=1 its probe cannot write /proc/self/setgroups.
+# The adapter's INFO line when its jail check fails. Expected only before the root step, with a
+# reason that names it (`<adapter dir>/iii-door install`): with
+# apparmor_restrict_unprivileged_userns=1 the jail needs the door.
 JAIL_UNAVAILABLE_RE = re.compile(
     r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)\s+\w+\s+\S+: the jail boundary is not available reason=(.*)$")
 READY_RE = re.compile(r"(\S+): sealed run ready: boundary (\w+), seal (sha256:[0-9a-f]{64})")
@@ -487,9 +510,10 @@ class Proof:
 
     def jail_unavailable_lines(self):
         """Each "jail boundary is not available" line of the adapter logs (the live one and the
-        copies kept at each stop), once. Expected only from the sibling copy before the root step
-        ended: the adapter probes that copy while the driver waits for it, so the two can overlap."""
-        sibling = f"{ADAPTER.parent / 'iii-jail'} probe failed"
+        copies kept at each stop), once. Expected only before the root step ended, with a reason
+        that names it: the adapter checks the door while the driver waits for it, so the two can
+        overlap."""
+        root_step = f"{DOOR} install"
         paths = list(LOGS.rglob("*sandbox-libkrun.log*")) + list((PROJECT / ".iii").rglob("*sandbox-libkrun.log*"))
         seen = {}
         for path in paths:
@@ -505,13 +529,13 @@ class Proof:
         for at, reason in sorted(seen):
             whole, frac = (at[:-1].split(".") + ["0"])[:2]
             when = datetime.fromisoformat(f"{whole}.{frac[:6]:0<6}+00:00")
-            expected = (reason.startswith(sibling) and self.root_step_at is not None
+            expected = (root_step in reason and self.root_step_at is not None
                         and when < self.root_step_at)
             rows.append({"at": at, "reason": reason[:400], "expected": expected})
             if not expected:
                 fails.append(f"{at}: the jail boundary is not available: {reason[:300]}")
         return {"jail_unavailable": rows, "failures": fails,
-                "rule": "expected only from the sibling copy beside the adapter, before the root step ended"}
+                "rule": f"expected only before the root step ended, with a reason that names `{root_step}`"}
 
     def case(self, cid, title, fn, lanes, needs):
         if self.args.only and cid not in self.args.only:
@@ -882,6 +906,8 @@ class Proof:
         for key, env in (("iii", "FXPROOF_III_REF"), ("workers", "FXPROOF_WORKERS_REF")):
             if os.environ.get(env) and build.get(key) != os.environ[env]:
                 fails.append(f"build.json {key} {build.get(key)} is not {os.environ[env]}")
+        if not isinstance(build.get("door_epoch"), int):
+            fails.append("build.json has no door_epoch: the workers commit has no iii-door")
         if not self.report["platform"]["cgroup2"]:
             fails.append("no cgroup v2")
         for name in ("/dev/net/tun", "/dev/fuse"):
@@ -936,6 +962,7 @@ class Proof:
         shutil.copy2(build / "fxproof" / "fxthread", PROJECT / "fxproof" / "fxthread")
         for path in (BIN / "iii", ADAPTER, PROJECT / "fxproof" / "fxthread"):
             os.chmod(path, 0o755)
+        self.report["door"] = self.sign_payloads(build)
         (BIN / "delegate.sh").write_text(DELEGATE_SH)
         wheels = sorted((build / "wheels").glob("*.whl"))
         sdk = next(w for w in wheels if w.name.startswith("iii_sdk-"))
@@ -951,8 +978,32 @@ class Proof:
         self.host.run([VENV / "bin" / "pip", "install", *wheels], timeout=600, check=True)
         self.host.run([VENV / "bin" / "python", "-c", "import iii.fx"], check=True)
         version_out = self.host.run([BIN / "iii", "--version"]).stdout.strip()
-        return {"observed": {"iii": version_out, "sdk": sdk.name, "project_sha256": {
+        return {"observed": {"iii": version_out, "sdk": sdk.name, "door": self.report["door"], "project_sha256": {
             p: sha256_file(PROJECT / p) for p in ("fxproof/main.py", "fxproof/cases.json", "fxmixed/main.py")}}}
+
+    def sign_payloads(self, build):
+        """Sign the payloads of the door as the release does, with a key made here: the release
+        archive has a `.iii-sig` file beside the adapter for each role, signed with the release
+        key that the door has built in. The proof cannot hold that key, so C2 gives the door this
+        public key (`--trust-key`); the rest of the path (the signature files, the role, the arch,
+        the epoch, the Ed25519 check) is the one a release takes. The private key is removed
+        before any worker runs."""
+        arch, epoch = self.lane["arch"], json.loads((build / "build.json").read_text())["door_epoch"]
+        keys = Path(tempfile.mkdtemp(prefix="fxproof-door-key-", dir=os.environ.get("RUNNER_TEMP")))
+        try:
+            key_id = self.host.run(["bash", SIGN_SH, "keygen", keys], check=True).stdout.strip()
+            signed = {}
+            for role in DOOR_ROLES[arch]:
+                payload, name = SIGNED[role]
+                self.host.run(["bash", SIGN_SH, "sign", keys / "key.pem", role, arch, str(epoch),
+                               build / payload, ADAPTER.parent / name], check=True)
+                signed[name] = {"role": role, "payload_sha256": sha256_file(build / payload),
+                                "text": (ADAPTER.parent / name).read_text()}
+            shutil.copy2(keys / "key.pub", DOOR_KEY)
+        finally:
+            shutil.rmtree(keys, ignore_errors=True)
+        return {"key_id": key_id, "public_key": DOOR_KEY.read_text().strip(), "arch": arch, "epoch": epoch,
+                "signed": signed}
 
     def s2_fixtures(self, row):
         self.host.sudo(["ip", "link", "add", IFACE, "type", "dummy"])
@@ -997,14 +1048,24 @@ class Proof:
         kvm = self.kvm(self.lane["kvm"])
         fails = [] if kvm == self.lane["kvm"] else [f"/dev/kvm usable: {kvm}, expected {self.lane['kvm']}"]
         self.up("base")
-        before, _ = self.adapter_info_settled()  # the first jail check writes iii-jail beside the adapter
-        launcher = ADAPTER.parent / "iii-jail"
+        before, _ = self.adapter_info_settled()  # the adapter writes iii-door beside itself
+        restricted = self.report["platform"]["apparmor_restrict_unprivileged_userns"] == "1"
+        if restricted:
+            # One early refusal, the same on vm and jail: no worker.seal, and a reason that names
+            # the root step.
+            if "worker.seal" in (before.get("features") or []):
+                fails.append("before the root step, adapter::info offers worker.seal")
+            if not any(f"{DOOR} install" in line for line in before.get("seal_unavailable") or []):
+                fails.append(f"before the root step, seal_unavailable names no `{DOOR} install`: "
+                             f"{before.get('seal_unavailable')}")
         deadline = time.monotonic() + 60
-        while not launcher.exists() and time.monotonic() < deadline:
+        while not DOOR.exists() and time.monotonic() < deadline:
             time.sleep(2)
-        step = self.host.sudo([launcher, "install"], timeout=120) if launcher.exists() else None
+        step = self.host.sudo([DOOR, "install", "--trust-key", DOOR_KEY], timeout=120) if DOOR.exists() else None
         if step is not None and step.returncode == 0:
             self.root_step_at = datetime.now(timezone.utc)
+        door, door_fails = self.door_installed()
+        fails += door_fails
         time.sleep(11)  # a failed jail check is retried after 10 s
         info, res = self.adapter_info_settled()
         if "jail" not in (info.get("boundaries") or []):
@@ -1015,7 +1076,7 @@ class Proof:
         limits = {"files": None, "folders": None, "mixed": True, "writable_folders": True}
         contract = info.get("contract") or {}
         if step is None or step.returncode != 0:
-            fails.append(f"root step: {'no iii-jail beside the adapter' if step is None else step.stderr[-400:]}")
+            fails.append(f"root step: {'no iii-door beside the adapter' if step is None else step.stderr[-400:]}")
         if info.get("boundaries") != want:
             fails.append(f"boundaries {info.get('boundaries')}, expected {want}")
         if "worker.seal" not in (info.get("features") or []):
@@ -1025,11 +1086,96 @@ class Proof:
         if (contract.get("major"), contract.get("minor", 0) >= 8) != (1, True):
             fails.append(f"contract {contract}")
         return {"expected": {"kvm_usable": self.lane["kvm"], "boundaries": want, "feature": "worker.seal",
-                             "seal_limits": limits, "contract": ">= 1.8"},
+                             "seal_limits": limits, "contract": ">= 1.8",
+                             "before_root_step": "no worker.seal, the root step in seal_unavailable"
+                             if restricted else "not checked: the host does not restrict user namespaces",
+                             "door": {"installed": f"{INSTALLED_DOOR} root 0711", "trust": f"key {self.report['door']['key_id']}",
+                                      "v1_root_step": "removed", "check": "the signed launcher passes, another program is refused"}},
                 "observed": {"kvm_usable": kvm, "before_root_step": before, "root_step": {
                     "rc": step.returncode if step else None, "out": step.stdout[-600:] if step else None},
-                    "info": info, "raw": None if info else res["text"]},
+                    "door": door, "info": info, "raw": None if info else res["text"]},
                 "failures": fails}
+
+    def door_installed(self):
+        """What the root step left: the door (root, 0711) and its profile, a trust file with this
+        job's key, no copy of the v1 root step. Then `iii-door v1 check` with the signed launcher
+        (accepted) and with another program under the same signature (refused for its bytes)."""
+        facts, fails, build = {}, [], Path(self.args.build)
+        try:
+            st = INSTALLED_DOOR.stat()
+            facts["door"] = {"uid": st.st_uid, "gid": st.st_gid, "mode": oct(stat.S_IMODE(st.st_mode))}
+            if (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) != (0, 0, 0o711):
+                fails.append(f"{INSTALLED_DOOR} is {facts['door']}, not root:root 0711")
+        except OSError as error:
+            return {"door": str(error)}, [f"no {INSTALLED_DOOR}: {error}"]
+        # The installed copy is execute-only: the step installed the door beside the adapter, which
+        # must be the one built from the workers commit.
+        built = build / "adapter" / "iii-door.built"
+        facts["sibling_sha256"] = sha256_file(DOOR) if DOOR.is_file() else None
+        if not built.is_file() or facts["sibling_sha256"] != sha256_file(built):
+            fails.append(f"{DOOR} is not the iii-door of the build")
+        facts["profile"] = DOOR_PROFILE.exists()
+        if not facts["profile"]:
+            fails.append(f"no {DOOR_PROFILE}")
+        abi = self.host.run([INSTALLED_DOOR, "--abi"])
+        facts["abi"] = abi.stdout.strip()
+        if abi.returncode != 0 or not ABI_RE.match(facts["abi"]):
+            fails.append(f"iii-door --abi: rc={abi.returncode} {abi.stdout.strip()[:200]!r}")
+        try:
+            facts["trust"] = DOOR_TRUST.read_text()
+        except OSError as error:
+            facts["trust"] = None
+            fails.append(f"no {DOOR_TRUST}: {error}")
+        line = f"key {self.report['door']['key_id']} {self.report['door']['public_key']}"
+        if facts["trust"] is not None and line not in facts["trust"].splitlines():
+            fails.append(f"the trust file has no line `{line}`")
+        facts["v1_left"] = [str(p) for p in V1_ROOT_STEP if p.exists()]
+        if facts["v1_left"]:
+            fails.append(f"the root step left v1 copies: {facts['v1_left']}")
+        sig = ADAPTER.parent / SIGNED["jail"][1]
+        facts["check"] = {
+            "signed": self.door_check("jail", build / SIGNED["jail"][0], sig),
+            "other": self.door_check("jail", build / "fxproof" / "fxthread", sig),
+        }
+        if facts["check"]["signed"]["rc"] != 0:
+            fails.append(f"iii-door check refused the signed launcher: {facts['check']['signed']}")
+        other = facts["check"]["other"]
+        if (other["rc"], other["stderr"][:len(DOOR_CHECK_REFUSED[1])]) != DOOR_CHECK_REFUSED:
+            fails.append(f"iii-door check of another program under the launcher's signature: {other}, "
+                         f"expected exit {DOOR_CHECK_REFUSED[0]} and `{DOOR_CHECK_REFUSED[1]}`")
+        return facts, fails
+
+    def door_check(self, role, payload, sig):
+        """`iii-door v1 check <role> <payload-fd> <sig-fd>` from a caller as the adapter's: the
+        payload in a sealed, executable memfd, no_new_privs, an empty environment. It works only
+        from the installed door (a readable copy is dumpable, and the door refuses that)."""
+        try:
+            memfd = os.memfd_create(payload.name, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING | MFD_EXEC)
+        except OSError as error:  # before Linux 6.3: no MFD_EXEC, and a memfd is executable
+            if error.errno != errno.EINVAL:
+                raise
+            memfd = os.memfd_create(payload.name, os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        try:
+            with open(payload, "rb") as handle:
+                data = handle.read()
+            view = memoryview(data)
+            while view:
+                view = view[os.write(memfd, view):]
+            fcntl.fcntl(memfd, fcntl.F_ADD_SEALS,
+                        fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE)
+            sig_fd = os.open(sig, os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                cmd = ["setpriv", "--no-new-privs", str(INSTALLED_DOOR), "v1", "check", role, str(memfd), str(sig_fd)]
+                self.host.log("$ " + " ".join(cmd))
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env={},
+                                      pass_fds=(memfd, sig_fd))
+            finally:
+                os.close(sig_fd)
+        finally:
+            os.close(memfd)
+        self.host.log(f"  rc={proc.returncode} err={proc.stderr[-300:]!r}")
+        return {"payload": payload.name, "payload_sha256": hashlib.sha256(data).hexdigest(),
+                "rc": proc.returncode, "stderr": proc.stderr.strip()[:300]}
 
     def adapter_info_settled(self, timeout=60):
         """adapter::info once the router has the adapter's own info (it answers `info: null` first)."""
@@ -1788,7 +1934,7 @@ def summary(path):
     log = report.get("adapter_log") or {}
     expected = sum(1 for row in log.get("jail_unavailable") or [] if row.get("expected"))
     if expected:
-        lines += ["", f"Adapter log: {expected} expected jail check failure(s) of the sibling copy before the root step."]
+        lines += ["", f"Adapter log: {expected} expected jail check failure(s) before the root step."]
     for line in log.get("failures") or []:
         lines.append(f"- **adapter log failure:** {line.replace(chr(10), ' ')[:300]}")
     print("\n".join(lines))

@@ -367,11 +367,11 @@ Builds iii and iii-hq/workers at the two refs and runs the release proof of seal
 |-----|--------------|
 | `selftest` | Offline checks of the driver: shell syntax, unit tests, a dry run of each lane |
 | `refs` | Resolves each ref to a commit with `git ls-remote` |
-| `build` | One job per arch (`ubuntu-24.04`, `ubuntu-24.04-arm`): `driver/build.sh` builds the engine, the sandbox adapter (`embed-init,embed-libkrunfw`) and the Python SDK wheels |
+| `build` | One job per arch (`ubuntu-24.04`, `ubuntu-24.04-arm`): `driver/build.sh` builds the engine, the sandbox adapter as a release build (`embed-init,embed-libkrunfw`, `III_RELEASE_BUILD=1`, with `iii-jail` and `iii-door`) and the Python SDK wheels |
 | `proof` | One job per lane: `x86_64-vm` and `x86_64-jail` are the claimed platforms; `aarch64-jail` is extra evidence and does not fail the run. `driver/fxproof.py run` uploads one JSON report and the logs |
 | `compare` | `driver/compare.py`: the claimed lanes must pass, see their own boundary, and agree on the sealed request and the decisions |
 
-The driver changes the runner (sudo, `/srv/fxproof`, the mode of `/dev/kvm`, the jail root step) and refuses to run outside a GitHub-hosted runner. The driver and the test project live in `.github/fx-release-proof/`.
+The driver changes the runner (sudo, `/srv/fxproof`, the mode of `/dev/kvm`, the root step) and refuses to run outside a GitHub-hosted runner. The root step is the one a release user runs, `sudo <adapter folder>/iii-door install`, plus `--trust-key` for a signing key that the proof job makes: `driver/sign.sh` signs the adapter and `iii-jail` with stock `openssl` in the release format (`.iii-sig` files beside the adapter), and the private key is deleted before any worker runs. No secret is involved. The driver and the test project live in `.github/fx-release-proof/`.
 
 ---
 

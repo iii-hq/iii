@@ -1,9 +1,15 @@
 """Offline tests of the pure parts of fxproof.py (run by selftest.sh)."""
 
+import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
+import re
+import shutil
+import stat
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -100,15 +106,15 @@ class ParseTest(unittest.TestCase):
 
 class AdapterLogTest(unittest.TestCase):
     def test_jail_unavailable_lines(self):
-        sibling = f"{fxproof.ADAPTER.parent / 'iii-jail'} probe failed (exit status: 111): iii-jail: write /proc/self/setgroups"
+        door = f"root step needed: sudo {fxproof.DOOR} install"
         line = "stderr\t{at}  INFO sandbox_libkrun::sandbox_daemon::jail: the jail boundary is not available reason={r}\n"
         with tempfile.TemporaryDirectory() as tmp:
             logs, project = Path(tmp) / "logs", Path(tmp) / "project"
             (logs / "u-1-logs").mkdir(parents=True)
             (project / ".iii").mkdir(parents=True)
-            text = (line.format(at="2026-12-17T11:30:10.072810Z", r=sibling)
-                    + line.format(at="2026-12-17T11:31:00.5Z", r=sibling)
-                    + line.format(at="2026-12-17T11:29:00Z", r="/usr/local/libexec/iii/iii-jail probe failed"))
+            text = (line.format(at="2026-12-17T11:30:10.072810Z", r=door)
+                    + line.format(at="2026-12-17T11:31:00.5Z", r=door)
+                    + line.format(at="2026-12-17T11:29:00Z", r="jail probe failed: write /proc/self/setgroups"))
             (logs / "u-1-logs" / "compose_fxproof_logs_sandbox-libkrun.log").write_text(text)
             (project / ".iii" / "sandbox-libkrun.log").write_text(text)  # a copy: counted once
             proof = fxproof.Proof.__new__(fxproof.Proof)
@@ -129,6 +135,88 @@ class AdapterLogTest(unittest.TestCase):
                 self.assertEqual(proof.jail_unavailable_lines()["failures"], [])
             finally:
                 fxproof.LOGS, fxproof.PROJECT = old
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs openssl")
+class SignTest(unittest.TestCase):
+    """sign.sh against the format of the door, rebuilt here byte by byte."""
+
+    LINE = re.compile(r"iii-sig v1\nrole (vmm|jail)\narch (x86_64|aarch64)\nepoch (0|[1-9][0-9]*)\n"
+                      r"key ([0-9a-f]{16})\nsig ([A-Za-z0-9+/]{86}==)\n\Z")
+
+    def sign(self, tmp, role="jail", arch="x86_64", epoch="7", payload=b"payload bytes\n", out="p.iii-sig"):
+        (tmp / "payload").write_bytes(payload)
+        return subprocess.run(["bash", str(fxproof.SIGN_SH), "sign", str(tmp / "key.pem"), role, arch, epoch,
+                               str(tmp / "payload"), str(tmp / out)], capture_output=True, text=True)
+
+    def test_keygen_and_signature_file(self):
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            key_id = subprocess.run(["bash", str(fxproof.SIGN_SH), "keygen", name], capture_output=True,
+                                    text=True, check=True).stdout.strip()
+            self.assertEqual(stat.S_IMODE((tmp / "key.pem").stat().st_mode), 0o600)
+            pub = (tmp / "key.pub").read_text()
+            self.assertRegex(pub, r"\A[0-9a-f]{64}\n\Z")
+            self.assertEqual(key_id, hashlib.sha256(bytes.fromhex(pub)).hexdigest()[:16])
+            res = self.sign(tmp, role="vmm", epoch="4294967295")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            text = (tmp / "p.iii-sig").read_text()
+            m = self.LINE.match(text)
+            self.assertIsNotNone(m, text)
+            self.assertEqual(m.groups()[:4], ("vmm", "x86_64", "4294967295", key_id))
+            self.assertEqual(stat.S_IMODE((tmp / "p.iii-sig").stat().st_mode), 0o644)
+            # The same bytes on a rerun (Ed25519 is deterministic).
+            self.assertEqual(self.sign(tmp, role="vmm", epoch="4294967295", out="q.iii-sig").returncode, 0)
+            self.assertEqual((tmp / "q.iii-sig").read_text(), text)
+
+    def test_signature_covers_the_message_of_the_door(self):
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            subprocess.run(["bash", str(fxproof.SIGN_SH), "keygen", name], capture_output=True, check=True)
+            payload = b"\x7fELF" + bytes(range(256))
+            self.assertEqual(self.sign(tmp, role="jail", arch="aarch64", epoch="258", payload=payload).returncode, 0)
+            sig = base64.b64decode(self.LINE.match((tmp / "p.iii-sig").read_text()).group(5))
+            (tmp / "sig").write_bytes(sig)
+            spki = bytes.fromhex("302a300506032b6570032100") + bytes.fromhex((tmp / "key.pub").read_text())
+            (tmp / "pub.pem").write_text("-----BEGIN PUBLIC KEY-----\n" + base64.b64encode(spki).decode()
+                                         + "\n-----END PUBLIC KEY-----\n")
+
+            def verifies(message):
+                (tmp / "message").write_bytes(message)
+                return subprocess.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey",
+                                       str(tmp / "pub.pem"), "-in", str(tmp / "message"), "-sigfile",
+                                       str(tmp / "sig")], capture_output=True).returncode == 0
+
+            digest = hashlib.sha256(payload).digest()
+            self.assertTrue(verifies(b"iii-door/v1\0jail\0aarch64\0" + (258).to_bytes(4, "big") + digest))
+            self.assertFalse(verifies(b"iii-door/v1\0vmm\0aarch64\0" + (258).to_bytes(4, "big") + digest))
+            self.assertFalse(verifies(b"iii-door/v1\0jail\0x86_64\0" + (258).to_bytes(4, "big") + digest))
+            self.assertFalse(verifies(b"iii-door/v1\0jail\0aarch64\0" + (259).to_bytes(4, "big") + digest))
+
+    def test_the_door_test_vector(self):
+        # sandbox-libkrun/crates/iii-door/tests/vectors/ of iii-hq/workers: a TEST ONLY key that no
+        # door trusts. The door's own tests check that ed25519-dalek makes the same signature.
+        seed = "15ef5081c1f2f2ea8d745ac03d4c48a1538f9af0097a18d30be5dc9f5392f68c"
+        expected = ("iii-sig v1\nrole jail\narch x86_64\nepoch 1\nkey 30e136a4bc5601f4\nsig WZRuCv9iwwZET4K7GbaUtxh5oHqe7Y3t"
+                    "KAIhewkCbJS+p12kYVW9W00m7UiQHbTKC/OTWDTqmcD3y3ik3Y6gDw==\n")
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            der = bytes.fromhex("302e020100300506032b657004220420" + seed)
+            (tmp / "key.pem").write_text("-----BEGIN PRIVATE KEY-----\n" + base64.b64encode(der).decode()
+                                         + "\n-----END PRIVATE KEY-----\n")
+            res = self.sign(tmp, role="jail", arch="x86_64", epoch="1",
+                            payload=b"iii-door test vector payload: not a program\n")
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual((tmp / "p.iii-sig").read_text(), expected)
+
+    def test_bad_arguments_are_refused(self):
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name)
+            subprocess.run(["bash", str(fxproof.SIGN_SH), "keygen", name], capture_output=True, check=True)
+            for kw in ({"role": "jail/x86_64"}, {"arch": "i686"}, {"epoch": "01"}, {"epoch": "4294967296"},
+                       {"epoch": "-1"}, {"epoch": ""}):
+                self.assertEqual(self.sign(tmp, **kw).returncode, 2, kw)
+                self.assertFalse((tmp / "p.iii-sig").exists(), kw)
 
 
 class CliTest(unittest.TestCase):
