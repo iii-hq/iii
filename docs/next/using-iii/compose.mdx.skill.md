@@ -1552,7 +1552,7 @@ last page of the run until the next start of the worker, or for 120 seconds. Aft
 before the 120 seconds end. Read the page soon after the stop. The adapter keeps the page in its own
 process: a `compose::down` of the whole project also stops the adapter, and a restart of the adapter
 removes the page. To read the page after a stop, stop only the worker, such as with
-`iii call compose::down container=orders`.
+`iii call compose::down --namespace dev file=./worker-compose.yaml container=orders`.
 
 ### Worker fields
 

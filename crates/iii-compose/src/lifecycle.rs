@@ -254,7 +254,8 @@ enum StartAttempt {
     },
     /// The error, and iii fx: the run of a sealed start that became ready, then failed.
     Failed(ComposeError, Option<iii_sandbox_contract::SealRun>),
-    Interrupted,
+    /// iii fx: with the run of a sealed start that became ready before the interruption.
+    Interrupted(Option<iii_sandbox_contract::SealRun>),
 }
 
 struct RetryRecovery {
@@ -635,7 +636,10 @@ async fn up_scoped(
                         not_required_failures.push(key.clone());
                     }
                 }
-                StartAttempt::Interrupted => interrupted = true,
+                StartAttempt::Interrupted(run) => {
+                    record_failed_run(records, key, run);
+                    interrupted = true;
+                }
             }
         }
         drop(outcomes);
@@ -806,8 +810,9 @@ fn record_start_failure(
     record.sealed_run = None;
 }
 
-/// iii fx: the record of a failed start whose sealed run became ready names that run, for
-/// `compose::status`: its refusals can still be read. A failure with no run leaves the record's.
+/// iii fx: the record of a failed or interrupted start whose sealed run became ready names that
+/// run, for `compose::status`: its refusals can still be read. A start with no such run leaves the
+/// record's run; a worker with no record yet gets none.
 fn record_failed_run(
     records: &mut BTreeMap<String, ChildRecord>,
     key: &str,
@@ -1130,7 +1135,8 @@ async fn restart_one_scoped(
                 primary_error,
             });
         }
-        StartAttempt::Interrupted => {
+        StartAttempt::Interrupted(run) => {
+            record_failed_run(records, key, run);
             report::plan_done();
             return None;
         }
@@ -1556,7 +1562,9 @@ async fn start_one_with_retries(
                 error = next_error;
                 run = next_run.or(run);
             }
-            StartAttempt::Interrupted => return StartAttempt::Interrupted,
+            StartAttempt::Interrupted(next_run) => {
+                return StartAttempt::Interrupted(next_run.or(run));
+            }
         }
 
         if attempt == restart_config.max_attempts
@@ -1578,7 +1586,7 @@ async fn start_one_with_retries(
                 .await;
         }
         if !wait_for_retry(&mut shutdown, delay).await {
-            return StartAttempt::Interrupted;
+            return StartAttempt::Interrupted(run);
         }
     }
 
@@ -1642,7 +1650,7 @@ async fn start_one_attempt(
             recovery: None,
         },
         Err(StartFailure::Failed(error)) => StartAttempt::Failed(error, run),
-        Err(StartFailure::Interrupted) => StartAttempt::Interrupted,
+        Err(StartFailure::Interrupted) => StartAttempt::Interrupted(run),
     }
 }
 
