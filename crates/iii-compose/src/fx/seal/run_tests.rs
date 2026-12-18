@@ -942,6 +942,10 @@ async fn the_guest_exit_relays_the_final_page_and_revokes_stop() {
         unreachable!()
     };
     assert_eq!(status.code(), Some(3));
+    assert_eq!(
+        run.failure().map(|failure| failure.code),
+        Some(WORKLOAD_EXITED)
+    );
     assert_eq!(revoke_reasons(&fake), [json!("stop")]);
     assert_eq!(fake.count(WORKER_STOP), 0);
     // Catch-up page, revoke, then the one final page.
@@ -958,6 +962,169 @@ async fn the_guest_exit_relays_the_final_page_and_revokes_stop() {
             .count(),
         1
     );
+}
+
+/// What a run whose guest reports `state` with `exit_code` and `signal` from its second status
+/// on ends with, once its pages reached the engine.
+async fn own_end(state: &'static str, exit_code: Value, signal: Value) -> (SealedRun, Arc<Fake>) {
+    let fake = Fake::with(move |name, payload, seen| {
+        (name == WORKER_STATUS && seen >= 1).then(|| {
+            Ok(json!({
+                "vm_id": payload["vm_id"], "instance": payload["instance"], "state": state,
+                "exit_code": exit_code, "signal": signal, "started_at_ms": 1, "ended_at_ms": 2,
+            }))
+        })
+    });
+    let run = started(&fake).await;
+    until(|| matches!(run.poll(), Outcome::Exited(_))).await;
+    (run, fake)
+}
+
+/// Smoke case 46: a workload that ends by itself with a code that is not 0, once the adapter
+/// gave its final page and the engine took every page, fails with its own code, never
+/// `FX_SEAL_LOST`. `restart` applies to it. Exit 0, and a run the adapter stopped, have none.
+#[tokio::test]
+async fn a_workload_that_ends_by_itself_fails_with_its_own_code() {
+    for (exit_code, signal, reason) in [
+        (
+            json!(3),
+            json!(null),
+            "the sealed workload exited with code 3",
+        ),
+        (
+            json!(1),
+            json!(null),
+            "the sealed workload exited with code 1",
+        ),
+        (
+            json!(137),
+            json!(null),
+            "the sealed workload exited with code 137 (128 + signal 9)",
+        ),
+        (
+            json!(134),
+            json!(null),
+            "the sealed workload exited with code 134 (128 + signal 6)",
+        ),
+        (
+            json!(255),
+            json!(null),
+            "the sealed workload exited with code 255",
+        ),
+        (
+            json!(null),
+            json!(9),
+            "the sealed workload was killed by signal 9",
+        ),
+    ] {
+        let (run, fake) = own_end("exited", exit_code.clone(), signal).await;
+        let failure = run
+            .failure()
+            .unwrap_or_else(|| panic!("{exit_code}: no failure"));
+        assert_eq!(
+            (failure.code, failure.reason.as_str()),
+            (WORKLOAD_EXITED, reason)
+        );
+        assert!(!super::super::checks::PERMANENT.contains(&failure.code));
+        let Outcome::Exited(status) = run.poll() else {
+            unreachable!()
+        };
+        assert!(!status.success(), "{exit_code}");
+        // Every page first: the code comes after the final page.
+        assert_eq!(revoke_reasons(&fake), [json!("stop")]);
+        assert!(is_final(fake.payloads(SEAL_EVENTS).last().unwrap()));
+    }
+    let (run, _) = own_end("exited", json!(0), json!(null)).await;
+    assert_eq!(run.failure(), None);
+    // Stopped by the adapter, not the workload's own end: no code of its own.
+    let (run, _) = own_end("stopped", json!(1), json!(null)).await;
+    assert_eq!(run.failure(), None);
+}
+
+/// Smoke case 46 on an adapter that cannot prove the run's last events (no end record, an
+/// expired page, a restart): the page call fails, and the run is `FX_SEAL_LOST`, whatever its
+/// exit code.
+#[tokio::test]
+async fn a_workload_end_without_its_final_page_is_lost() {
+    let ended = Arc::new(AtomicBool::new(false));
+    let fake = Fake::with(move |name, payload, seen| match name {
+        WORKER_SEAL_EVENTS if seen >= 1 => {
+            ended.store(true, Ordering::SeqCst);
+            refused("S300", false)
+        }
+        WORKER_STATUS | WORKER_STOP if ended.load(Ordering::SeqCst) => Some(Ok(json!({
+            "vm_id": payload["vm_id"], "instance": payload["instance"], "state": "exited",
+            "exit_code": 3, "signal": null, "started_at_ms": 1, "ended_at_ms": 2,
+        }))),
+        _ => None,
+    });
+    let run = started(&fake).await;
+    until(|| matches!(run.poll(), Outcome::Exited(_))).await;
+    let failure = run.failure().expect("a failure");
+    assert_eq!(failure.code, LOST, "{failure:?}");
+    assert!(failure.reason.contains("S300"), "{failure:?}");
+    assert_eq!(revoke_reasons(&fake), [json!("lost")]);
+}
+
+/// A refusal in the last pages of a workload that ends by itself reaches the engine before the
+/// run ends: on the page read after the end, or on the final page after the revoke. The code
+/// of the workload never hides the engine's answer: a breach it did not persist wins.
+#[tokio::test]
+async fn a_breach_in_the_last_pages_of_a_workload_end_is_relayed_first() {
+    let event = |sequence: u64| SealEvent {
+        sequence: std::num::NonZeroU64::new(sequence).unwrap(),
+        at_ms: 5,
+        host: SealHost::try_from("blocked.example".to_string()).unwrap(),
+        port: NonZeroU16::new(443).unwrap(),
+    };
+    for (on_final, persisted) in [(false, true), (false, false), (true, true), (true, false)] {
+        let revoked = Arc::new(AtomicBool::new(false));
+        let fake = Fake::with(move |name, payload, seen| match name {
+            // The page read after the end holds the refusal, or only the final page does.
+            WORKER_SEAL_EVENTS
+                if payload["after"] == json!(0)
+                    && seen >= 1
+                    && (!on_final || revoked.load(Ordering::SeqCst)) =>
+            {
+                Some(Ok(json!({
+                    "run": payload["run"], "events": [event(1)], "next": 1, "dropped": 0,
+                })))
+            }
+            WORKER_STATUS if seen >= 1 => Some(Ok(json!({
+                "vm_id": payload["vm_id"], "instance": payload["instance"], "state": "exited",
+                "exit_code": 3, "signal": null, "started_at_ms": 1, "ended_at_ms": 2,
+            }))),
+            SEAL_REVOKE => {
+                revoked.store(true, Ordering::SeqCst);
+                None
+            }
+            SEAL_EVENTS if !persisted && payload["page"]["events"] != json!([]) => {
+                refused(BREACH_NOT_PERSISTED, false)
+            }
+            _ => None,
+        });
+        let run = started(&fake).await;
+        until(|| matches!(run.poll(), Outcome::Exited(_))).await;
+        let case = format!("final {on_final}, persisted {persisted}");
+        let pages = fake.payloads(SEAL_EVENTS);
+        let carried: Vec<_> = pages
+            .iter()
+            .filter(|page| page["page"]["events"] != json!([]))
+            .collect();
+        assert_eq!(carried.len(), 1, "{case}: {pages:?}");
+        assert_eq!(
+            carried[0]["page"]["events"][0]["host"],
+            json!("blocked.example")
+        );
+        assert_eq!(is_final(carried[0]), on_final, "{case}");
+        let failure = run.failure().expect("a failure");
+        let want = if persisted {
+            WORKLOAD_EXITED
+        } else {
+            BREACH_NOT_PERSISTED
+        };
+        assert_eq!(failure.code, want, "{case}: {failure:?}");
+    }
 }
 
 #[tokio::test]

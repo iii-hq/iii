@@ -13,6 +13,7 @@
 //!  start: arm ─► start-sealed ─► receipt check ─► package post == pre ─► ready (Live)
 //!  every tick: seal-events ─► engine events ─► worker::status
 //!  stop:  catch-up page ─► revoke ─► worker::stop ─► final page ("final": true)
+//!  exit:  catch-up page ─► revoke ─► final page ─► a code not 0: FX_SEAL_WORKLOAD_EXITED
 //!  lost:  revoke{lost} ─► worker::stop
 //! ```
 
@@ -41,6 +42,7 @@ use super::CompiledSeal;
 use super::checks::{
     ADAPTER_UNAVAILABLE, ADAPTER_UNSUPPORTED, BREACH_NOT_PERSISTED, CONTROL, EVIDENCE_UNDELIVERED,
     LOST, PACKAGE_CHANGED, PERMANENT, RECEIPT, Refusal, START_REFUSED, STOP_UNCONFIRMED,
+    WORKLOAD_EXITED,
 };
 use crate::process::Outcome;
 use crate::shutdown::ShutdownSignal;
@@ -1111,7 +1113,8 @@ impl Inner {
         let _ = self.exit.send(Some(status));
     }
 
-    /// The guest ended on its own: catch-up page, revoke, final page, its status.
+    /// The guest ended on its own: catch-up page, revoke, final page, its status. Once the
+    /// engine took every page, a code that is not 0 is the workload's own end.
     async fn exited(&self, status: WorkerStatus) {
         let mut live = self.live.lock().await;
         if live.ended {
@@ -1121,7 +1124,9 @@ impl Inner {
         let catch_up = self.catch_up(&mut live).await;
         self.revoke_seal(SealRevokeReason::Stop).await;
         let undelivered = self.final_page(&mut live).await.err();
-        if let Some(failure) = with_undelivered(undelivered, catch_up) {
+        if let Some(failure) =
+            with_undelivered(undelivered, catch_up).or_else(|| workload_end(&status))
+        {
             lock(&self.failure).get_or_insert(failure);
         }
         let _ = self.exit.send(Some(crate::sandbox::vm_exit(
@@ -1129,6 +1134,31 @@ impl Inner {
             status.signal,
         )));
     }
+}
+
+/// [`WORKLOAD_EXITED`] for a guest that ended by itself (`exited`, not a stop of the adapter)
+/// with a code that is not 0; `None` for exit 0. A code above 128 is the one the guest's init
+/// gives for a signal: 128 + the signal.
+fn workload_end(status: &WorkerStatus) -> Option<Refusal> {
+    if !matches!(status.state, State::Exited) {
+        return None;
+    }
+    let how = match (status.exit_code, status.signal) {
+        (Some(0), _) => return None,
+        (Some(code), _) => match code
+            .checked_sub(128)
+            .filter(|signal| (1..=64).contains(signal))
+        {
+            Some(signal) => format!("exited with code {code} (128 + signal {signal})"),
+            None => format!("exited with code {code}"),
+        },
+        (None, Some(signal)) => format!("was killed by signal {signal}"),
+        (None, None) => "ended with no exit code".to_string(),
+    };
+    Some(Refusal::new(
+        WORKLOAD_EXITED,
+        format!("the sealed workload {how}"),
+    ))
 }
 
 /// The failure of a run that ended. The final page's failure wins when no retry changes it

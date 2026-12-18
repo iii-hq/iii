@@ -53,6 +53,9 @@ pub const RECEIPT: &str = "FX_SEAL_RECEIPT";
 pub const PACKAGE_CHANGED: &str = "FX_SEAL_PACKAGE_CHANGED";
 /// The seal evidence of a running worker was lost.
 pub const LOST: &str = "FX_SEAL_LOST";
+/// The sealed workload ended by itself with a code that is not 0, after the adapter gave
+/// every event of the run up to that end. A failed run like any other: `restart:` applies.
+pub const WORKLOAD_EXITED: &str = "FX_SEAL_WORKLOAD_EXITED";
 /// The stop of a sealed run was not confirmed.
 pub const STOP_UNCONFIRMED: &str = "FX_SEAL_STOP_UNCONFIRMED";
 /// An engine seal control call failed with a code Compose does not name.
