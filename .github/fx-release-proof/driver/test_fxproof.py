@@ -11,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -102,6 +103,26 @@ class ParseTest(unittest.TestCase):
             os.link(root / "top.txt", root / "hard.txt")
             manifest = fxproof.tree_manifest(root)
             self.assertEqual(manifest["files"], 3)
+
+
+class EngineAnswersTest(unittest.TestCase):
+    def test_a_busy_project_is_an_answer(self):
+        """compose::status fails with PROJECT_BUSY after 2 s while a change holds the project:
+        the engine answered."""
+        busy = 'Error: {"code":"PROJECT_BUSY","message":"the project is busy: compose::up holds it"}\n'
+        cases = [(0, "", True), (1, busy, True),
+                 (1, 'Error: {"code":"TIMEOUT","message":"no answer"}\n', False),
+                 (1, "Error: engine unreachable\n", False)]
+        for rc, stderr, want in cases:
+            host = types.SimpleNamespace(run=lambda cmd, timeout=None, rc=rc, stderr=stderr:
+                                         subprocess.CompletedProcess(cmd, rc, "{}" if rc == 0 else "", stderr))
+            proof = fxproof.Proof.__new__(fxproof.Proof)
+            proof.iii = fxproof.Iii.__new__(fxproof.Iii)
+            proof.iii.host, proof.iii.bin = host, "iii"
+            proof.port_open = lambda port: True
+            self.assertEqual(proof.engine_answers(), want, stderr)
+        proof.port_open = lambda port: False
+        self.assertFalse(proof.engine_answers())
 
 
 class AdapterLogTest(unittest.TestCase):

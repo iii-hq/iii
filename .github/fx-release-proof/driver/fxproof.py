@@ -695,8 +695,11 @@ class Proof:
             return sock.connect_ex(("127.0.0.1", port)) == 0
 
     def engine_answers(self):
-        return self.port_open(ENGINE_PORT) and self.iii.call("compose::status", {"file": str(COMPOSE)},
-                                                             ns=NS, timeout_ms=5000)["rc"] == 0
+        if not self.port_open(ENGINE_PORT):
+            return False
+        res = self.iii.call("compose::status", {"file": str(COMPOSE)}, ns=NS, timeout_ms=5000)
+        # PROJECT_BUSY (after 2 s, while a change holds the project) is an answer of the engine.
+        return res["rc"] == 0 or res["code"] == "PROJECT_BUSY"
 
     def wait_engine(self, timeout=240):
         deadline = time.monotonic() + timeout
