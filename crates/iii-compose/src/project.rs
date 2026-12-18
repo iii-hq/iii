@@ -2315,6 +2315,7 @@ impl Project {
                     log_path: self.logs.path(key),
                     last_error: record.and_then(|record| record.last_error.clone()),
                     boundary: live.and_then(|child| child.boundary()),
+                    sealed_run: record.and_then(|record| record.last_sealed_run.clone()),
                 }
             })
             .collect();
@@ -2459,6 +2460,13 @@ pub struct ContainerStatus {
     /// states. Absent for an unsealed worker, and when no sealed run is live.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub boundary: Option<iii_sandbox_contract::SealBoundary>,
+    /// iii fx: the run of the worker's last sealed start that became ready (its `sealed run ready`
+    /// line), `{vm_id, instance, seal_id}` as the adapter's receipt names it: the `run` of
+    /// `worker::seal-events`. Present while the run is live, and after it ended or failed to
+    /// register, until another run of the worker becomes ready. Absent when the record of the
+    /// worker names no such run (`ChildRecord::last_sealed_run`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sealed_run: Option<iii_sandbox_contract::SealRun>,
 }
 
 /// How long ago a `started_at` was, in seconds. Saturating, so a clock that
@@ -2851,6 +2859,7 @@ mod sealed_tests {
                 started_at: 0,
                 last_error: None,
                 sealed_run: Some(boot.clone()),
+                last_sealed_run: None,
             },
         );
         StateStore::for_project(&namespace, &file.path)
@@ -3013,6 +3022,75 @@ mod sealed_tests {
         );
     }
 
+    /// A sealed run whose workload exits by itself with code 3 once its second status comes.
+    fn exits_by_itself() -> Arc<crate::fx::seal::run::tests::Fake> {
+        crate::fx::seal::run::tests::Fake::with(|name, payload, seen| {
+            (name == iii_sandbox_contract::WORKER_STATUS && seen >= 1).then(|| {
+                Ok(serde_json::json!({
+                    "vm_id": payload["vm_id"], "instance": payload["instance"],
+                    "state": "exited", "exit_code": 3, "signal": null,
+                    "started_at_ms": 1, "ended_at_ms": 2,
+                }))
+            })
+        })
+    }
+
+    async fn until_ended(project: &Project) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !matches!(
+            project.inner.lock().await.children["api"].poll(),
+            crate::process::Outcome::Exited(_)
+        ) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the run did not end"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// iii fx (smoke case 46): a sealed workload that exits by itself with code 3, after its
+    /// evidence reached the engine, fails with its own code and end, not `FX_SEAL_LOST`.
+    #[tokio::test]
+    async fn a_sealed_workload_that_exits_by_itself_shows_its_own_code() {
+        let fake = exits_by_itself();
+        let (_dir, project) = sealed_project("", &fake).await;
+        until_ended(&project).await;
+        project.reap_unexpected_exits().await;
+        let inner = project.inner.lock().await;
+        let record = &inner.state.containers["api"];
+        assert_eq!(record.status, ChildStatus::Failed, "{record:?}");
+        assert_eq!(
+            record.last_error.as_deref(),
+            Some("ended: FX_SEAL_WORKLOAD_EXITED: the sealed workload exited with code 3"),
+            "{record:?}"
+        );
+    }
+
+    /// iii fx: `restart: on-failure` starts a sealed workload that exited by itself again, as
+    /// any exit that is not 0. Here the new start finds no adapter, so a retry is due.
+    #[tokio::test]
+    async fn a_sealed_workload_that_exits_by_itself_is_restarted() {
+        let fake = exits_by_itself();
+        let (dir, project) = sealed_project(", restart: on-failure", &fake).await;
+        project
+            .engine
+            .set_seal_control(crate::managed_engine::SealControl::for_tests(dir.path()));
+        until_ended(&project).await;
+        project.reap_unexpected_exits().await;
+        let inner = project.inner.lock().await;
+        let record = &inner.state.containers["api"];
+        assert_eq!(record.status, ChildStatus::Restarting, "{record:?}");
+        assert!(
+            inner
+                .restarts
+                .attempts
+                .get("api")
+                .is_some_and(|attempt| attempt.due.is_some()),
+            "no retry is due"
+        );
+    }
+
     /// iii fx: `compose::status` shows the boundary of a live sealed run, as its receipt states.
     /// An unsealed worker has none, and a sealed one has none once its run ended.
     #[tokio::test]
@@ -3040,6 +3118,41 @@ mod sealed_tests {
         let (kept, shown) = boundaries(project.status().await.unwrap());
         assert_eq!(kept, [None, None]);
         assert_eq!(shown, [None, None]);
+    }
+
+    /// iii fx: `compose::status` shows the run of a sealed worker, `{vm_id, instance, seal_id}` as
+    /// the receipt names it, while the run is live and after a confirmed stop, when the adapter
+    /// still answers the run's final page of `worker::seal-events`. An unsealed worker has none.
+    #[tokio::test]
+    async fn status_shows_the_run_of_a_sealed_worker_live_and_after_its_stop() {
+        use crate::fx::seal::run::tests::Fake;
+        let fake = Fake::new();
+        let (_dir, project) =
+            sealed_project_with("", "  web: {worker: path://./web}\n", &fake).await;
+        let runs = |status: &[ContainerStatus]| -> Vec<Option<serde_json::Value>> {
+            serde_json::to_value(status)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry.get("sealed_run").cloned())
+                .collect()
+        };
+        let seal_id = match &project.inner.lock().await.children["api"] {
+            crate::lifecycle::Child::Sealed(run) => run.run().seal_id.clone(),
+            crate::lifecycle::Child::Process(_) => unreachable!(),
+        };
+        let run = serde_json::json!({"vm_id": "vm-1", "instance": 1, "seal_id": seal_id});
+
+        let live = project.status().await.unwrap();
+        assert_eq!(runs(&live), [Some(run.clone()), None]);
+
+        let down = project.down(Some("api"), "down".into()).await;
+        assert_eq!(down.status, crate::lifecycle::OpStatus::Ok, "{down:?}");
+        let stopped = project.status().await.unwrap();
+        assert_eq!(stopped[0].state, ChildStatus::Stopped);
+        assert_eq!(stopped[0].boundary, None);
+        assert_eq!(runs(&stopped), [Some(run), None]);
     }
 
     /// Ends the sealed run of `api` with a confirmed stop, as a run that ends on its own: the
@@ -4725,6 +4838,7 @@ mod adapter_restart_tests {
                 started_at: 0,
                 last_error: None,
                 sealed_run: None,
+                last_sealed_run: None,
             },
         );
         store.save(&state).unwrap();
@@ -4962,6 +5076,7 @@ mod adapter_restart_tests {
                     started_at: 0,
                     last_error: None,
                     sealed_run: None,
+                    last_sealed_run: None,
                 },
             );
             assert_eq!(
@@ -4986,6 +5101,7 @@ mod adapter_restart_tests {
                 started_at: 0,
                 last_error: None,
                 sealed_run: None,
+                last_sealed_run: None,
             },
         );
         let down = project.down(Some("own"), "down".into()).await;

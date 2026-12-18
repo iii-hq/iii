@@ -2152,6 +2152,8 @@ fn op_description(function_id: &str) -> &'static str {
              selector as 'requested'. A container declaring a 'restart' policy \
              reports as 'restarting' while it waits for the supervisor's next \
              attempt. A live sealed worker reports its 'boundary', vm or jail. \
+             A worker that had a sealed run reports its last one that became \
+             ready as 'sealed_run' (vm_id, instance, seal_id), also after it ended. \
              Waits up to 2 seconds for a current snapshot, never persisted fallback \
              state. A project that an up, another change or a supervised restart still \
              holds then answers PROJECT_BUSY: its details name the running function and \
@@ -3026,7 +3028,23 @@ mod tests {
             // iii fx: the boundary of a live sealed run; absent for every other worker.
             assert!(container.contains_key("boundary"));
             assert!(!container_required.contains(&json!("boundary")));
+            // iii fx: the run of the last sealed start; absent for every other worker.
+            assert!(container.contains_key("sealed_run"));
+            assert!(!container_required.contains(&json!("sealed_run")));
         }
+        // A row with a sealed run matches the schema, and one with a run that does not read
+        // does not.
+        let schema = schema_entry("compose::status").2.as_ref().unwrap();
+        let validator = jsonschema::Validator::new(schema).unwrap();
+        let mut sealed = status.clone();
+        sealed["containers"][0]["sealed_run"] = json!({
+            "vm_id": "b6b82929744650a92fefb24c5ba3b94f",
+            "instance": 1,
+            "seal_id": "f788b7d38785c6c81760f4da86a74bfc",
+        });
+        assert!(validator.is_valid(&sealed), "{sealed}");
+        sealed["containers"][0]["sealed_run"]["seal_id"] = json!("not hex");
+        assert!(!validator.is_valid(&sealed), "{sealed}");
     }
 
     #[test]

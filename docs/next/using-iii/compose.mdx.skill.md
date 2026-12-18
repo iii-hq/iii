@@ -852,7 +852,11 @@ Each worker has its `state`, `version` (the locked version, or `local` for a `pa
 `requested` selector, `pid`, `owned`, `log_path`, and `last_error` when there is one. `owned` is
 `false` for a worker the daemon knows about but did not start. A [sealed worker](#a-sealed-worker)
 with a run also has `boundary`: `vm` or `jail`, as the adapter's receipt states, until Compose
-revokes the seal of the run. See
+revokes the seal of the run. A worker that had a sealed run also has `sealed_run`: the
+`{vm_id, instance, seal_id}` of its last run that became ready (the `sealed run ready` line). It
+stays after that run ends or fails to register, until another run of the worker becomes ready, or
+until Compose forgets the worker (`compose::remove`, or a stop of the daemon). See
+[Read the refusals of a run](#read-the-refusals-of-a-run) and
 [What compose::status reports](../understanding-iii/compose#what-composestatus-reports).
 
 ```json
@@ -880,6 +884,19 @@ revokes the seal of the run. See
       "pid": 81240,
       "owned": true,
       "log_path": "/srv/app/.iii/compose/default/logs/api.log"
+    },
+    {
+      "container": "orders",
+      "state": "ready",
+      "version": "local",
+      "owned": true,
+      "log_path": "/srv/app/.iii/compose/default/logs/orders.log",
+      "boundary": "jail",
+      "sealed_run": {
+        "vm_id": "3f1c9a0e5b7d4c2a8e6f0b1d9c7a5e3f",
+        "instance": 1,
+        "seal_id": "9a4e2c7b1f0d8e6a5c3b2a1f0e9d8c7b"
+      }
     }
   ]
 }
@@ -1451,6 +1468,17 @@ does not answer in time is sent again at the next poll. The run ends, and `resta
   that Compose does not know is `FX_SEAL_CONTROL`.
 - The engine takes a page with lost events, which makes the run invalid: `FX_SEAL_INVALID`.
 
+When the worker's program ends by itself after it registered, with a code that is not 0 (a crash,
+`exit 3`, a signal), Compose first sends the last evidence of the run to the engine. Then the
+worker is `failed` with `FX_SEAL_WORKLOAD_EXITED`, and `last_error` gives the code, such as
+`ended: FX_SEAL_WORKLOAD_EXITED: the sealed workload exited with code 3`. A code from 129 to 192
+is 128 plus the signal that ended the program, and the reason names it: `exited with code 137
+(128 + signal 9)`. `restart` applies, as for any exit. The adapter gives that evidence only when
+it can prove that it holds every refusal of the run up to its end. When it cannot, for example
+after the adapter restarted, the code is `FX_SEAL_LOST`, or `FX_SEAL_EVIDENCE_UNDELIVERED` when
+Compose sees the end of the run before the page call that fails. When the evidence says that the
+adapter lost events, the code is `FX_SEAL_INVALID`.
+
 The run also ends when the engine cannot write a breach to disk, for a page that it takes or
 refuses: `FX_BREACH_NOT_PERSISTED`. The engine keeps that breach in memory only, so `restart` does
 not apply: look at the run's log, then start the worker with `compose::restart` or `compose::up`.
@@ -1502,6 +1530,47 @@ fails this way, and no stop or destroy of the worker changes that. A start that 
 the adapter, or an answer that names no run of its seal, keeps its code but runs no `post_run`, as
 the boot may still run. A restart of the adapter, or an edit, stops a worker that starts after such
 a worker, and does not start it again.
+
+##### Read the refusals of a run
+
+To read the refusals of a sealed run as the adapter gives them, call the adapter's
+`worker::seal-events`: `<adapter>::worker::seal-events`, where `<adapter>` is
+`engine.sandbox.adapter`, `sandbox-libkrun` by default. Call it in the project's namespace, the
+`namespace` of the `compose::status` answer.
+
+| Request field | Where to get it                                                                                                                                                                      |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `auth`        | The project token: `sandbox_token` in `<state_dir>/state.json`, a file that only its owner reads. Give it in `III_CALL_DEFAULTS`, never on the command line.                         |
+| `state_key`   | The hex SHA-256 of `state_dir`, a NUL byte, and the worker's key. `state_dir` is in the `compose::status` answer.                                                                    |
+| `run`         | The worker's `sealed_run` in `compose::status`, unchanged: `{vm_id, instance, seal_id}`. `seal_id` is a new value for each start. It identifies the run, and it is not a credential. |
+| `after`       | `0` for the first page, or the `next` of the last page that you read.                                                                                                                |
+
+```bash
+STATUS=$(iii call compose::status --namespace dev file=./worker-compose.yaml)
+NS=$(jq -r .namespace <<<"$STATUS")
+STATE_DIR=$(jq -r .state_dir <<<"$STATUS")
+RUN=$(jq -c '.containers[] | select(.container == "orders") | .sealed_run' <<<"$STATUS")
+STATE_KEY=$(printf '%s\0%s' "$STATE_DIR" orders | sha256sum | cut -d' ' -f1)
+FN=sandbox-libkrun::worker::seal-events
+DEFAULTS=$(jq -c --arg ns "$NS" --arg fn "$FN" '{($ns): {($fn): {auth: .sandbox_token}}}' \
+  "$STATE_DIR/state.json")
+III_CALL_DEFAULTS=$DEFAULTS iii call "$FN" --namespace "$NS" \
+  --json "{\"state_key\": \"$STATE_KEY\", \"run\": $RUN, \"after\": 0}"
+```
+
+The answer is `{run, events, next, dropped}`. Each event has only `sequence`, `at_ms`, `host`, and
+`port`. `dropped` counts the refusals after `after` that the page does not hold. `sandbox-libkrun`
+keeps only the last 128 refusals of a run, so a run with more refusals gives a `dropped` above `0`.
+Compose sends each page to the engine every 2 seconds, and the engine counts each refusal in the
+breach of the worker: see `engine::fx::breaches` in
+[Breaches](../reference/engine-protocol#breaches). After a stop, `sandbox-libkrun` answers with the
+last page of the run until the next start of the worker, or for 120 seconds. After that it answers
+[S300](../creating-workers/sandboxes#S300), and after the next start
+[S503](../creating-workers/sandboxes#S503). When it kept no last page for the run, it answers S300
+before the 120 seconds end. Read the page soon after the stop. The adapter keeps the page in its own
+process: a `compose::down` of the whole project also stops the adapter, and a restart of the adapter
+removes the page. To read the page after a stop, stop only the worker, such as with
+`iii call compose::down --namespace dev file=./worker-compose.yaml container=orders`.
 
 ### Worker fields
 
@@ -1967,14 +2036,14 @@ State is in `<project-dir>/.iii/compose/<namespace>/`, beside the canonical comp
 read-only project directory, set `III_COMPOSE_STATE_DIR` to a writable directory. Add
 `**/.iii/compose/` to `.gitignore`.
 
-| Path                 | Contents                                                      |
-| -------------------- | ------------------------------------------------------------- |
-| `engine.lock`        | Lock for the managed engine in this project and namespace.    |
-| `engine-config.yaml` | Generated engine configuration, removed after clean shutdown. |
-| `engine.log`         | Rotating stdout and stderr for the managed engine.            |
-| `state.json`         | Child process records for the project. Owner-only.            |
-| `config/`            | Resolved worker configuration files.                          |
-| `logs/`              | Rotating stdout and stderr for project workers.               |
+| Path                 | Contents                                                                                    |
+| -------------------- | ------------------------------------------------------------------------------------------- |
+| `engine.lock`        | Lock for the managed engine in this project and namespace.                                  |
+| `engine-config.yaml` | Generated engine configuration, removed after clean shutdown.                               |
+| `engine.log`         | Rotating stdout and stderr for the managed engine.                                          |
+| `state.json`         | Child process records for the project, and the project token (`sandbox_token`). Owner-only. |
+| `config/`            | Resolved worker configuration files.                                                        |
+| `logs/`              | Rotating stdout and stderr for project workers.                                             |
 
 See [Why state belongs to the project](../understanding-iii/compose#why-state-belongs-to-the-project)
 and [The project tree](../reference/vm-workers#the-project-tree).
@@ -2031,7 +2100,7 @@ argument, answers `invocation_failed` with a message that starts `handler error:
 | Managed engine      | `ENGINE_SECTION_REQUIRES_MANAGED_START`, `ENGINE_ALREADY_OWNED`, `ENGINE_RESTART_REQUIRED`, `ENGINE_WORKER_IS_INJECTED`, `UNSUPPORTED_ENGINE_WORKER`, `INVALID_ENGINE_WORKER_CONFIG`, `INVALID_MANAGED_ENGINE_URL`, `MANAGED_ENGINE_ENDPOINT_MISMATCH`, `MANAGED_ENGINE_LISTENER_UNAVAILABLE`, `ENGINE_SPAWN_FAILED`, `ENGINE_STARTUP_TIMEOUT`, `ENGINE_EXITED`                                                                                                                                                                                                                                                                                                                                                                                               |
 | Daemon and project  | `NO_COMPOSE_FILE`, `COMPOSE_FILE_AMBIGUOUS`, `WRONG_DAEMON`, `INVALID_NAMESPACE`, `UNKNOWN_CONTAINER`, `UNKNOWN_PROJECT`, `INVALID_STATE_FILE`, `STATE_DIR_UNAVAILABLE`, `DAEMON_ALREADY_SERVING`, `DAEMON_NAMESPACE_TAKEN`, `PROJECT_BUSY`, `IO_ERROR`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | VM workers          | `VM_SCRIPTS_MISSING`, `SANDBOX_ADAPTER_NOT_DECLARED`, `SANDBOX_ADAPTER_TOO_OLD`, `SANDBOX_BUILD_UNSUPPORTED`, `SANDBOX_BINARY_UNSUPPORTED`, `SANDBOX_RUN_NOT_A_VM_WORKER`, `SANDBOX_BINARY_WITHOUT_BASE_IMAGE`, `SANDBOX_BUILD_WITHOUT_RUN`, `SANDBOX_RUN_WITHOUT_BUILD`, `SANDBOX_WORKER_MISMATCH`, `SANDBOX_UNSUPPORTED_PLATFORM`, `SANDBOX_CONTRACT_UNSUPPORTED`, `BUILD_INPUT_CHANGED`, `BUILD_FAILED`, `OPERATION_CANCELLED`                                                                                                                                                                                                                                                                                                                             |
-| Sealed workers      | `FX_SEALED_NEEDS_VM`, `FX_SEALED_ADAPTER`, `FX_SEALED_RESERVED_ENV`, `FX_SEAL_NEEDS_MANAGED_ENGINE`, `FX_SEAL_ADAPTER_UNSUPPORTED`, `FX_SEAL_ADAPTER_UNAVAILABLE`, `FX_SEAL_NOT_COMPILED`, `FX_SEAL_WRITABLE_FOLDER`, `FX_SEAL_MOUNT_SET`, `FX_SEAL_LIBRARY`, `FX_SEAL_NETWORK_LIMIT`, `FX_SEAL_OPERATOR_PLANE`, `FX_SEAL_PROTECTED`, `FX_SEAL_CONFIG_REFERENCE`, `FX_SEAL_CONFIG_SHARED`, `FX_SEAL_NO_PACKAGE`, `FX_SEAL_START_REFUSED`, `FX_SEAL_RECEIPT`, `FX_SEAL_PACKAGE_CHANGED`, `FX_SEAL_LOST`, `FX_SEAL_STOP_UNCONFIRMED`, `FX_SEAL_EVIDENCE_UNDELIVERED`, `FX_SEAL_CONTROL`; from the engine, unchanged: `FX_SEAL_UNAVAILABLE`, `FX_SEAL_FORBIDDEN`, `FX_SEAL_UNBOUND`, `FX_SEAL_BUSY`, `FX_SEAL_GAP`, `FX_SEAL_INVALID`, `FX_BREACH_NOT_PERSISTED` |
+| Sealed workers      | `FX_SEALED_NEEDS_VM`, `FX_SEALED_ADAPTER`, `FX_SEALED_RESERVED_ENV`, `FX_SEAL_NEEDS_MANAGED_ENGINE`, `FX_SEAL_ADAPTER_UNSUPPORTED`, `FX_SEAL_ADAPTER_UNAVAILABLE`, `FX_SEAL_NOT_COMPILED`, `FX_SEAL_WRITABLE_FOLDER`, `FX_SEAL_MOUNT_SET`, `FX_SEAL_LIBRARY`, `FX_SEAL_NETWORK_LIMIT`, `FX_SEAL_OPERATOR_PLANE`, `FX_SEAL_PROTECTED`, `FX_SEAL_CONFIG_REFERENCE`, `FX_SEAL_CONFIG_SHARED`, `FX_SEAL_NO_PACKAGE`, `FX_SEAL_START_REFUSED`, `FX_SEAL_RECEIPT`, `FX_SEAL_PACKAGE_CHANGED`, `FX_SEAL_LOST`, `FX_SEAL_WORKLOAD_EXITED`, `FX_SEAL_STOP_UNCONFIRMED`, `FX_SEAL_EVIDENCE_UNDELIVERED`, `FX_SEAL_CONTROL`; from the engine, unchanged: `FX_SEAL_UNAVAILABLE`, `FX_SEAL_FORBIDDEN`, `FX_SEAL_UNBOUND`, `FX_SEAL_BUSY`, `FX_SEAL_GAP`, `FX_SEAL_INVALID`, `FX_BREACH_NOT_PERSISTED` |
 | Command line        | `FILE_REQUIRES_UP`, `BUILD_CONFLICTS_WITH_SERVE_OPTIONS`, `BUILD_PLAN_STALE`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 
 These are literal diagnostic identifiers emitted by Compose, not worker categories.

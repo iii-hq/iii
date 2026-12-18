@@ -162,7 +162,10 @@ to `next`; use sequence, not `at_ms`, for ordering. A missing or different run, 
 `dropped > 0` means the evidence is incomplete: fail closed, even if `events` is empty. The notice
 `worker::on-seal-breach` (`{run, event}`) is a hint to read a page sooner; a caller that reads a page
 at a fixed interval needs no subscription. After a confirmed stop (`worker::stop` answers `stopped`
-or `exited`), the adapter answers one more page of the finished run: its final page. A sealed
+or `exited`), the adapter answers one more page of the finished run: its final page. A run that
+ended by itself (`worker::status` answers `exited`) has a final page too, with every refusal up to
+its end, whatever its exit code; an adapter that cannot prove that it holds them all (the
+`sandbox-libkrun` boot owner sends no end record, for example) answers an error instead. A sealed
 `worker::stop` does not use `grace_ms`: it revokes, reaps, and drains, in at most about 15 seconds.
 For a run that ended, `worker::seal-events` waits up to 30 seconds for the reap before it answers.
 
@@ -200,6 +203,13 @@ See the [wire fixture](../../../../crates/iii-sandbox-contract/tests/fixtures/wo
 - **Ready line.** After `ready`, Compose prints one line with the receipt's `boundary` and the
   seal's digest (`generation`), never a value of the seal: `<worker>: sealed run ready: boundary
   jail, seal sha256:<hex>`. `compose::status` shows the same `boundary` while the run is live.
+- **Run identity.** `compose::status` shows the receipt's `run` (`{vm_id, instance, seal_id}`) as
+  `sealed_run`: the worker's last run that became ready (after `engine::fx::seal::ready`), while it
+  is live and after it ends or fails to register, until another run of the worker becomes ready
+  (`ChildRecord::last_sealed_run`). With it, the project token (`sandbox_token` in Compose's
+  `state.json`) and the container's `state_key` (hex SHA-256 of the state directory, a NUL, and
+  the container key: `iii_compose::sandbox::state_key`), an operator calls `worker::seal-events` by
+  hand, such as for the final page after a stop.
 - **Budgets.** `worker::start-sealed` gets 45 seconds, so that `ready` arrives before the arm
   deadline (`SEAL_ARM_DEADLINE_MS`, 60 seconds). Every other call gets 10 seconds. A sealed
   `worker::stop` gets the larger of the grace and 15 seconds, plus 10 seconds. The final page gets
@@ -207,7 +217,11 @@ See the [wire fixture](../../../../crates/iii-sandbox-contract/tests/fixtures/wo
 - **Failures.** A failed start revokes first (`failed`), then stops the boot. When the adapter
   does not confirm the stop of a failed start or of a run, the worker is
   `FX_SEAL_STOP_UNCONFIRMED`, and Compose does not start it again by itself. A page call that does
-  not answer in time is sent again at the next poll, from the same cursor. When the engine answers
+  not answer in time is sent again at the next poll, from the same cursor. A live page call that
+  fails is `FX_SEAL_LOST`; a final page that the engine did not take is
+  `FX_SEAL_EVIDENCE_UNDELIVERED`. A run that ends by itself with a code that is not 0, after its
+  final page reached the engine with no lost event, is `FX_SEAL_WORKLOAD_EXITED` with that code;
+  with lost events (`dropped > 0`), `FX_SEAL_INVALID`. When the engine answers
   a page with `FX_BREACH_NOT_PERSISTED`, it already took the page: the next page starts at that
   page's `next`.
 
