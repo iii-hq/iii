@@ -29,9 +29,9 @@ use super::error::FxError;
 use super::stack::{ADAPTER, ADAPTER_ENV};
 use super::vm::quote;
 
-/// The iii door: on a host that restricts unprivileged user namespaces, the root step
-/// installs it once per machine, and it runs the jail's launcher. The adapter writes it beside
-/// its binary.
+/// The iii door: on a host that restricts unprivileged user namespaces, it runs the jail's
+/// launcher and the VMM of a sealed VM. The adapter writes it beside its binary, and the root
+/// step installs that copy once per machine.
 pub const DOOR: &str = "iii-door";
 /// The first adapter version with a jail (contract 1.7).
 const JAIL_ADAPTER: &str = "0.5.4";
@@ -147,10 +147,10 @@ pub fn host_vm() -> Result<(), String> {
     }
 }
 
-/// The root step of the jail: the command that installs the iii door beside
-/// the adapter binary, with its AppArmor profile. A Linux command: its path is
-/// joined with `/` on each host, and quoted for `sh` when it has a character
-/// out of a plain path.
+/// The root step of the jail: the command that runs the iii door beside the
+/// adapter binary to install it, with its AppArmor profile. A Linux command:
+/// its path is joined with `/` on each host, and quoted for `sh` when it has a
+/// character out of a plain path.
 pub fn root_step(adapter: &Path) -> String {
     let folder = slash_target(adapter.parent().unwrap_or(Path::new("")));
     let folder = if folder.is_empty() { "." } else { &folder };
@@ -222,11 +222,19 @@ fn no_jail(host: &HostProbe, info: &AdapterInfo, adapter: &Path) -> String {
             info.contract.major, info.contract.minor
         )
     } else {
-        format!(
+        // The adapter knows which form of the step its build needs (a dev key, a pin), or
+        // another cause; its reasons follow the plain step.
+        let mut why = format!(
             "{named} offers no jail on this host. On Ubuntu 24.04 and later, a jail needs the \
              iii door, installed once per machine as root: {}",
             root_step(adapter)
-        )
+        );
+        let said = info.seal_unavailable.as_deref().unwrap_or_default();
+        if let Some(said) = super::seal::run::unavailable_reasons(said) {
+            why.push_str("; the adapter says: ");
+            why.push_str(&said);
+        }
+        why
     }
 }
 
@@ -359,6 +367,28 @@ mod tests {
                 asked.as_str()
             );
         }
+    }
+
+    /// The adapter knows why its door cannot run the jail (a dev build whose key the door does
+    /// not trust, a pinned build that differs, ...): its reasons follow the plain root step.
+    #[test]
+    fn no_jail_gives_the_adapter_reasons() {
+        let mut adapter = info(Some(&["vm"]));
+        adapter.seal_unavailable = Some(vec![
+            "root step needed again: the door does not trust this adapter's key: sudo \
+             /pkg/iii-door install --trust-dev-key"
+                .into(),
+            "cgroup: no delegated cgroup v2 parent\nwith cpu".into(),
+        ]);
+        assert_eq!(
+            outcome(SandboxChoice::Jail, &linux(true), &adapter),
+            Err(format!(
+                "sandbox=jail: the sandbox adapter sandbox-libkrun 0.5.4 {ROOT}; the adapter \
+                 says: root step needed again: the door does not trust this adapter's key: sudo \
+                 /pkg/iii-door install --trust-dev-key; cgroup: no delegated cgroup v2 parent \
+                 with cpu"
+            ))
+        );
     }
 
     /// A Mac runs VMs only: no jail, and no root step to name.

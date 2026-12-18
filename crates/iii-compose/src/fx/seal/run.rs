@@ -234,7 +234,7 @@ const MAX_UNAVAILABLE_REASONS: usize = 8;
 const MAX_REASON_CHARS: usize = 200;
 
 /// The adapter's reasons on one line, bounded so it cannot flood the refusal; `None` for none.
-fn unavailable_reasons(reasons: &[String]) -> Option<String> {
+pub(crate) fn unavailable_reasons(reasons: &[String]) -> Option<String> {
     if reasons.is_empty() {
         return None;
     }

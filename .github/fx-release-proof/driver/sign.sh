@@ -53,10 +53,12 @@ sign() {
   openssl pkey -in "$key" -pubout -out "$work/pub.pem"
   openssl pkeyutl -verify -rawin -pubin -inkey "$work/pub.pem" -in "$work/message" \
     -sigfile "$work/sig" >/dev/null || die "the signature does not verify"
-  local id
+  local id b64
   id=$(key_id "$key")
+  b64=$(openssl base64 -A -in "$work/sig")
+  [[ $id =~ ^[0-9a-f]{16}$ && $b64 =~ ^[A-Za-z0-9+/]{86}==$ ]] || die "bad key id or signature text"
   printf 'iii-sig v1\nrole %s\narch %s\nepoch %s\nkey %s\nsig %s\n' \
-    "$role" "$arch" "$epoch" "$id" "$(openssl base64 -A -in "$work/sig")" >"$out"
+    "$role" "$arch" "$epoch" "$id" "$b64" >"$out"
   chmod 0644 "$out"
   echo "$id"
 }

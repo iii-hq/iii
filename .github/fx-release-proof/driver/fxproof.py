@@ -894,6 +894,10 @@ class Proof:
             "devices": {d: dev(d) for d in ("/dev/kvm", "/dev/fuse", "/dev/net/tun")},
             "cgroup2": Path("/sys/fs/cgroup/cgroup.controllers").exists(),
             "apparmor_restrict_unprivileged_userns": read("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"),
+            # What the door's residual and its refusals depend on (recorded, not checked).
+            "door_sysctls": {name: read(f"/proc/sys/{name.replace('.', '/')}") for name in (
+                "kernel.apparmor_restrict_unprivileged_unconfined", "kernel.yama.ptrace_scope",
+                "fs.suid_dumpable", "vm.memfd_noexec")},
             "systemd": (self.host.run(["systemctl", "--version"]).stdout.splitlines() or [None])[0],
             "nproc": os.cpu_count(), "uid": os.getuid(),
         }
@@ -1068,9 +1072,11 @@ class Proof:
         fails += door_fails
         time.sleep(11)  # a failed jail check is retried after 10 s
         info, res = self.adapter_info_settled()
-        if "jail" not in (info.get("boundaries") or []):
+        restarted = "jail" not in (info.get("boundaries") or [])
+        if restarted:
             self.up("base")
             info, res = self.adapter_info_settled()
+        door["restarted_after_root_step"] = restarted
         self.report["adapter_info"] = info
         want = ["vm", "jail"] if self.lane["kvm"] else ["jail"]
         limits = {"files": None, "folders": None, "mixed": True, "writable_folders": True}
@@ -1089,8 +1095,9 @@ class Proof:
                              "seal_limits": limits, "contract": ">= 1.8",
                              "before_root_step": "no worker.seal, the root step in seal_unavailable"
                              if restricted else "not checked: the host does not restrict user namespaces",
-                             "door": {"installed": f"{INSTALLED_DOOR} root 0711", "trust": f"key {self.report['door']['key_id']}",
-                                      "v1_root_step": "removed", "check": "the signed launcher passes, another program is refused"}},
+                             "door": {"installed": f"{INSTALLED_DOOR} root 0711, the built bytes",
+                                      "trust": f"key {self.report['door']['key_id']}", "v1_root_step": "removed",
+                                      "check": "each signed payload passes, another program is refused"}},
                 "observed": {"kvm_usable": kvm, "before_root_step": before, "root_step": {
                     "rc": step.returncode if step else None, "out": step.stdout[-600:] if step else None},
                     "door": door, "info": info, "raw": None if info else res["text"]},
@@ -1110,10 +1117,19 @@ class Proof:
             return {"door": str(error)}, [f"no {INSTALLED_DOOR}: {error}"]
         # The installed copy is execute-only: the step installed the door beside the adapter, which
         # must be the one built from the workers commit.
-        built = build / "adapter" / "iii-door.built"
+        built = sha256_file(build / "adapter" / "iii-door.built") if (build / "adapter" / "iii-door.built").is_file() else None
         facts["sibling_sha256"] = sha256_file(DOOR) if DOOR.is_file() else None
-        if not built.is_file() or facts["sibling_sha256"] != sha256_file(built):
+        if built is None or facts["sibling_sha256"] != built:
             fails.append(f"{DOOR} is not the iii-door of the build")
+        digest = self.host.sudo(["sha256sum", INSTALLED_DOOR])
+        facts["installed_sha256"] = digest.stdout.split()[0] if digest.returncode == 0 and digest.stdout else None
+        if built is None or facts["installed_sha256"] != built:
+            fails.append(f"{INSTALLED_DOOR} is not the iii-door of the build")
+        # The jail payload that S1 signed is the launcher the adapter embeds and writes beside itself.
+        launcher = ADAPTER.parent / "iii-jail"
+        facts["launcher_sha256"] = sha256_file(launcher) if launcher.is_file() else None
+        if facts["launcher_sha256"] != sha256_file(build / SIGNED["jail"][0]):
+            fails.append(f"{launcher} is not the signed {SIGNED['jail'][0]}")
         facts["profile"] = DOOR_PROFILE.exists()
         if not facts["profile"]:
             fails.append(f"no {DOOR_PROFILE}")
@@ -1134,11 +1150,13 @@ class Proof:
             fails.append(f"the root step left v1 copies: {facts['v1_left']}")
         sig = ADAPTER.parent / SIGNED["jail"][1]
         facts["check"] = {
-            "signed": self.door_check("jail", build / SIGNED["jail"][0], sig),
             "other": self.door_check("jail", build / "fxproof" / "fxthread", sig),
         }
-        if facts["check"]["signed"]["rc"] != 0:
-            fails.append(f"iii-door check refused the signed launcher: {facts['check']['signed']}")
+        for role in DOOR_ROLES[self.lane["arch"]]:
+            payload, name = SIGNED[role]
+            facts["check"][role] = self.door_check(role, build / payload, ADAPTER.parent / name)
+            if facts["check"][role]["rc"] != 0:
+                fails.append(f"iii-door check refused the signed {payload}: {facts['check'][role]}")
         other = facts["check"]["other"]
         if (other["rc"], other["stderr"][:len(DOOR_CHECK_REFUSED[1])]) != DOOR_CHECK_REFUSED:
             fails.append(f"iii-door check of another program under the launcher's signature: {other}, "

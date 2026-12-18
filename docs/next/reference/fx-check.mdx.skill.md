@@ -709,14 +709,14 @@ sandbox=auto
 
 On a Linux host that restricts unprivileged user namespaces (Ubuntu 24.04 and later), a jail needs
 the root step: the iii door, installed once per machine, as root. The command is in the
-`FX_NO_SANDBOX` message, with the folder of the adapter:
+`FX_NO_SANDBOX` message, with the folder of the adapter and the adapter's own reasons:
 
 ```bash
 sudo <folder of the adapter>/iii-door install
 ```
 
-An upgrade of the adapter needs no new root step. For a build of the adapter from source, the files
-that the step writes, and what it allows, see
+An upgrade of the adapter needs no new root step, unless the adapter asks for one. For a build of
+the adapter from source, the files that the step writes, and what it allows, see
 [The root step](../creating-workers/sandboxes#the-root-step).
 
 The `interface.json` of a check in a jail has the same bytes as in a VM.
