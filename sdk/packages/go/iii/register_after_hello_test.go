@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/coder/websocket"
@@ -220,7 +221,8 @@ func TestRegistrationsWaitForHello(t *testing.T) {
 }
 
 // A held call the writer never took, when the connection drops, stays buffered: it
-// follows the registration on the next connection.
+// follows the registration on the next connection. The function needs observe.v2, so
+// its registration and the call wait on the function lane, parked here.
 func TestHeldCallSurvivesReconnect(t *testing.T) {
 	g := newHelloGate(t)
 	c := New(g.m.url, WithReconnectConfig(ReconnectConfig{InitialDelay: 5 * time.Millisecond, MaxDelay: 20 * time.Millisecond, BackoffMultiplier: 1, MaxRetries: -1}))
@@ -228,7 +230,8 @@ func TestHeldCallSurvivesReconnect(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	const id = "hello::kept"
-	if _, err := c.RegisterFunction(id, echoHandler); err != nil {
+	features := []string{FeatureObserveV1, FeatureObserveV2}
+	if _, err := c.RegisterFunction(id, echoHandler, RegisterFunctionOptions{Private: true}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.Call(ctx, CallRequest{FunctionID: id, Action: VoidAction(), Payload: json.RawMessage(`"void"`)}); err != nil {
@@ -253,14 +256,14 @@ func TestHeldCallSurvivesReconnect(t *testing.T) {
 	if err := c.Connect(ctx); err != nil {
 		t.Fatal(err)
 	}
-	g.hello(t, g.next(t), nil)
+	g.hello(t, g.next(t), features)
 	waitUntil(t, "registration and calls queued", queued(3))
 
 	g.m.closeActiveConnection()
 	conn := g.next(t)
 	waitUntil(t, "calls buffered again", queued(2))
 	resume()
-	g.hello(t, conn, nil)
+	g.hello(t, conn, features)
 	g.waitOn(t, 1, "registration and calls", func(f []map[string]json.RawMessage) bool { return callsTo(f, id) == 2 })
 	if err := <-awaited; err != nil {
 		t.Fatalf("awaited call: %v", err)
@@ -269,4 +272,200 @@ func TestHeldCallSurvivesReconnect(t *testing.T) {
 		t.Fatalf("%d frames written on the first connection", n)
 	}
 	g.assertOneRegistration(t, 1, false, id)
+}
+
+// The same for an ordinary function, whose registration and held calls the writer
+// takes first: what it did not take returns to the offline buffer at teardown.
+func TestHelloFramesReturnOnTeardown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New("ws://127.0.0.1:0")
+		t.Cleanup(func() { _ = c.Close() })
+		registerPolicyOrderHost(t, c, "plain")
+		voidPolicyOrderCall(t, c, "plain", "", `"void"`)
+		c.mu.Lock()
+		c.epoch, c.state = 1, StateConnected
+		c.mu.Unlock()
+		c.onConnect(nil)
+		c.onWorkerRegistered(&WorkerRegisteredMessage{})
+		c.observeMu.Lock()
+		c.mu.Lock()
+		if len(c.helloFrames) != 2 || !c.helloPending.Load() {
+			t.Fatalf("%d frames at WorkerRegistered, want a registration and a call", len(c.helloFrames))
+		}
+		c.discardObserveFramesLocked(true)
+		kept := len(c.offline) == 1 && c.offline[0].target == "plain" && c.offline[0].candidate != nil
+		left := len(c.helloFrames) != 0 || c.helloPending.Load()
+		c.mu.Unlock()
+		c.observeMu.Unlock()
+		if !kept || left {
+			t.Fatal("the unsent call did not return to the offline buffer")
+		}
+	})
+}
+
+// A fire-and-forget call held for a registration does not outlive its timeout.
+func TestHeldVoidCallExpires(t *testing.T) {
+	g := newHelloGate(t)
+	c := New(g.m.url)
+	t.Cleanup(func() { _ = c.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	const id = "hello::late"
+	if _, err := c.RegisterFunction(id, echoHandler); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	conn := g.next(t)
+	g.waitOn(t, 0, "worker metadata", func(f []map[string]json.RawMessage) bool { return indexOfFunctionID(f, FnRegisterWorker) >= 0 })
+	if _, err := c.Call(ctx, CallRequest{FunctionID: id, Action: VoidAction(), Timeout: 50 * time.Millisecond, Payload: json.RawMessage(`"late"`)}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "expired call dropped", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return len(c.offline) == 0
+	})
+	g.hello(t, conn, nil)
+	g.waitOn(t, 0, "registration", func(f []map[string]json.RawMessage) bool {
+		return countRegister(f, string(MsgRegisterFunction), id) == 1
+	})
+	if _, err := c.Call(ctx, CallRequest{FunctionID: "remote::barrier", Action: VoidAction()}); err != nil {
+		t.Fatal(err)
+	}
+	g.waitOn(t, 0, "barrier", func(f []map[string]json.RawMessage) bool { return callsTo(f, "remote::barrier") == 1 })
+	if n := callsTo(g.m.framesOn(0), id); n != 0 {
+		t.Fatalf("%d expired calls sent", n)
+	}
+}
+
+// After the hello, calls to an ordinary own function take the ordinary lane: no
+// ordered admission, no queue limit, and all after the registration. The function
+// lane is parked: nothing here may wait for it.
+func TestCallsAfterHelloNeedNoOrderedLane(t *testing.T) {
+	g := newHelloGate(t)
+	c := New(g.m.url)
+	t.Cleanup(func() { _ = c.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	const id = "hello::busy"
+	if _, err := c.RegisterFunction(id, echoHandler, RegisterFunctionOptions{LocalDispatch: new(bool)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	resume := parkPolicyOrderPump(t, c)
+	defer time.AfterFunc(time.Second, resume).Stop()
+	g.hello(t, g.next(t), nil)
+	waitUntil(t, "WorkerRegistered applied", c.registeredNow)
+	const n = 2 * maxOrderedInvokes
+	errs := make(chan error, n)
+	for range n {
+		go func() {
+			_, err := c.Call(ctx, CallRequest{FunctionID: id, Payload: json.RawMessage(`1`)})
+			errs <- err
+		}()
+	}
+	for range n {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.mu.Lock()
+	ordered := c.functionOrder[id] + c.orderedInvokes
+	c.mu.Unlock()
+	if ordered != 0 {
+		t.Fatal("ordinary calls took the ordered lane")
+	}
+	g.assertOneRegistration(t, 0, false, id)
+}
+
+// A call to an own function left in the shared outbound channel by an earlier
+// connection waits for the next connection's hello.
+func TestStaleOutboundCallWaitsForHello(t *testing.T) {
+	g := newHelloGate(t)
+	c := New(g.m.url)
+	t.Cleanup(func() { _ = c.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	const id = "hello::stale"
+	if _, err := c.RegisterFunction(id, echoHandler); err != nil {
+		t.Fatal(err)
+	}
+	frame, err := prepareJSON(&InvokeFunctionMessage{FunctionID: id, Data: json.RawMessage(`"stale"`), Action: VoidAction()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.outbound <- outboundFrame{data: frame, target: id}
+	if err := c.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	conn := g.next(t)
+	if _, err := c.Call(ctx, CallRequest{FunctionID: "remote::barrier", Action: VoidAction()}); err != nil {
+		t.Fatal(err)
+	}
+	g.waitOn(t, 0, "barrier", func(f []map[string]json.RawMessage) bool { return callsTo(f, "remote::barrier") == 1 })
+	if n := callsTo(g.m.framesOn(0), id); n != 0 {
+		t.Fatalf("%d calls of an own function before the hello", n)
+	}
+	g.hello(t, conn, nil)
+	g.waitOn(t, 0, "call", func(f []map[string]json.RawMessage) bool { return callsTo(f, id) == 1 })
+	g.assertOneRegistration(t, 0, false, id)
+}
+
+// An unregister, or an unregister and a new registration, of an id before the hello
+// sends nothing then: the hello registers the current definition once.
+func TestReregisterBeforeHello(t *testing.T) {
+	g := newHelloGate(t)
+	c := New(g.m.url)
+	t.Cleanup(func() { _ = c.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	again, gone := "hello::again", "hello::gone"
+	first, err := c.RegisterFunction(again, echoHandler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	conn := g.next(t)
+	g.waitOn(t, 0, "worker metadata", func(f []map[string]json.RawMessage) bool { return indexOfFunctionID(f, FnRegisterWorker) >= 0 })
+	if err := first.Unregister(); err != nil {
+		t.Fatal(err)
+	}
+	second, err := c.RegisterFunction(again, echoHandler, RegisterFunctionOptions{Description: "second"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dropped, err := c.RegisterFunction(gone, echoHandler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dropped.Unregister(); err != nil {
+		t.Fatal(err)
+	}
+	g.hello(t, conn, []string{FeatureObserveV1, featureFXPublication})
+	g.waitOn(t, 0, "registration", func(f []map[string]json.RawMessage) bool {
+		return countRegister(f, string(MsgRegisterFunction), again) == 1
+	})
+	g.assertOneRegistration(t, 0, true, again)
+	frames := g.m.framesOn(0)
+	var last map[string]json.RawMessage
+	for _, f := range frames {
+		if messageID(f) == again {
+			last = f
+		}
+		if messageID(f) == gone {
+			t.Fatalf("%s frame for a function unregistered before the hello", messageType(f))
+		}
+	}
+	if messageType(last) != string(MsgRegisterFunction) || stringField(last, "description") != "second" {
+		t.Fatalf("last frame for %s: %v", again, last)
+	}
+	if c.functionObservers(again) != second.observe {
+		t.Fatal("the new registration is not the live one")
+	}
 }

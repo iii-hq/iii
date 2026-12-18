@@ -135,6 +135,13 @@ type Client struct {
 	// Registration frames are NOT buffered here: they are replayed from the
 	// registries above. Mirrors the Node SDK's messagesToSend.
 	offline []offlineFrame
+	// helloFrames are the ordinary registrations of connection helloEpoch's
+	// WorkerRegistered and the calls held for them, guarded by mu. The writer
+	// writes them before any other frame; helloPending says some are waiting.
+	helloFrames  []observeFrame
+	helloEpoch   uint64
+	helloPending atomic.Bool
+	helloReady   chan struct{} // wakes the writer for helloFrames
 
 	// Policy call admission and pending function changes, guarded by mu. Enqueueing
 	// frames also holds observeMu, which serializes lifecycle changes and replay.
@@ -434,6 +441,7 @@ func New(url string, opts ...Option) *Client {
 		outbound:           make(chan outboundFrame, 64),
 		observeOut:         make(chan observeFrame, 64),
 		observeSpace:       make(chan struct{}, 1),
+		helloReady:         make(chan struct{}, 1),
 		state:              StateDisconnected,
 		functions:          map[string]registeredFunction{},
 		functionOrder:      map[string]int{},
@@ -1611,7 +1619,7 @@ func (c *Client) onConnect(writerDone <-chan struct{}) {
 			c.rejectFrame(f.data, err)
 		} else {
 			select {
-			case c.outbound <- outboundFrame{data: checked}:
+			case c.outbound <- outboundFrame{data: checked, target: f.target}:
 				if f.candidate != nil {
 					f.candidate.voidPumps = nil
 				}
@@ -1742,9 +1750,41 @@ func (c *Client) writeLoop(ctx context.Context, conn *websocket.Conn, reply <-ch
 		}
 		return true
 	}
+	// flushHello writes this connection's WorkerRegistered frames (ordinary
+	// registrations, then the calls held for them) before any other frame.
+	flushHello := func() bool {
+		if !c.helloPending.Load() {
+			return true
+		}
+		frames := c.takeHelloFrames(epoch)
+		for i, f := range frames {
+			if !c.beginFunctionFrame(f) {
+				continue
+			}
+			if !write(f.data) {
+				c.finishObserveFrame(f, ErrNotConnected)
+				c.returnHelloFrames(frames[i+1:])
+				return false
+			}
+			c.finishObserveFrame(f, nil)
+		}
+		return true
+	}
+	greeted := false
 	writeOutbound := func(f outboundFrame) bool {
 		if f.epoch != 0 && f.epoch != epoch {
 			return true
+		}
+		// A call to an own function left from an earlier connection waits for
+		// this one's WorkerRegistered.
+		if f.target != "" && !greeted {
+			var held bool
+			if held, greeted = c.holdForHello(epoch, f); held {
+				return true
+			}
+		}
+		if !flushHello() {
+			return false
 		}
 		c.beginPublication(f.publication)
 		return write(f.data)
@@ -1755,12 +1795,16 @@ func (c *Client) writeLoop(ctx context.Context, conn *websocket.Conn, reply <-ch
 			return
 		case <-c.shutdown:
 			return
+		case <-c.helloReady:
+			if !flushHello() {
+				return
+			}
 		case frame := <-c.outbound:
 			if !writeOutbound(frame) {
 				return
 			}
 		case frame := <-reply:
-			ok := write(frame)
+			ok := flushHello() && write(frame)
 			if queued != nil && bytes.HasPrefix(frame, reportFrameHead) {
 				queued.Add(-int64(len(frame)))
 				c.reporter.written()
@@ -1792,6 +1836,10 @@ func (c *Client) writeLoop(ctx context.Context, conn *websocket.Conn, reply <-ch
 			if f.epoch != epoch {
 				c.missedObserveFrame(f) // meant for a connection that is gone
 				continue
+			}
+			if !flushHello() {
+				c.missedObserveFrame(f)
+				return
 			}
 			if !c.beginFunctionFrame(f) {
 				continue

@@ -23,6 +23,7 @@ type outboundFrame struct {
 	data        []byte
 	epoch       uint64
 	publication *functionPublication
+	target      string // a call that may be to this worker's own function
 }
 
 // publicationFrame is transport-only: neither CallRequest nor registration
