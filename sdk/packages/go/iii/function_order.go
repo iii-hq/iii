@@ -171,14 +171,13 @@ func (c *Client) sendInvoke(ctx context.Context, msg *InvokeFunctionMessage, fra
 		call.deadline, _ = ctx.Deadline()
 		if msg.InvocationID != nil {
 			call.id, call.ctx = *msg.InvocationID, ctx
+		} else {
+			call.voidPumps = started // a written frame is never released
 		}
 		if c.registeredOnConnection {
 			origin = c.epoch
 		}
 		if ordered || offline {
-			if msg.InvocationID == nil {
-				call.voidPumps = started
-			}
 			if ordered {
 				err = c.admitOrderedInvokeLocked(call, fn, epoch != nil)
 			} else if c.state == StateFailed {
@@ -389,6 +388,10 @@ func (c *Client) returnHeldFramesLocked(frames []observeFrame, reconnecting bool
 	var unsent []offlineFrame
 	for _, f := range frames {
 		if reconnecting && f.buffered {
+			if call := f.invoke; call != nil {
+				call.held = true // back in the offline buffer: its deadline bounds it
+				c.watchHeldVoidLocked(call)
+			}
 			unsent = append(unsent, offlineFrame{data: f.data, candidate: f.invoke, target: f.target})
 			continue
 		}
