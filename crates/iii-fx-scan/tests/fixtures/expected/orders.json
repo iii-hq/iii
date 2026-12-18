@@ -473,11 +473,6 @@
     "orders::cache-health": [
       [
         "worker.ts",
-        29,
-        37
-      ],
-      [
-        "worker.ts",
         166,
         176
       ],

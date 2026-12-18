@@ -70,6 +70,132 @@ pub(super) fn function_name(node: N) -> Option<String> {
     (parent.kind() == "assignment").then(|| text(parent.field("left")))
 }
 
+/// The function, lambda or class around a node, or None at the top of the module.
+fn scope_around(node: N) -> Option<N> {
+    let mut part = node.parent();
+    while let Some(p) = part {
+        if p.is(&["function_definition", "lambda", "class_definition"]) {
+            return Some(p);
+        }
+        part = p.parent();
+    }
+    None
+}
+
+/// The node is in a class body, and in no function of it: a `def` there is a
+/// method, and a name there can be a function of the class.
+pub(super) fn in_class_body(node: N) -> bool {
+    scope_around(node).is_some_and(|scope| scope.kind() == "class_definition")
+}
+
+/// The node is at the top of its module: in no function and no class.
+pub(super) fn at_top(node: N) -> bool {
+    scope_around(node).is_none()
+}
+
+/// The import statement around a node, or None.
+fn import_around(node: N) -> Option<N> {
+    let mut part = Some(node);
+    while let Some(p) = part {
+        if p.is(&[
+            "import_statement",
+            "import_from_statement",
+            "future_import_statement",
+        ]) {
+            return Some(p);
+        }
+        part = p.parent();
+    }
+    None
+}
+
+fn in_import(node: N) -> bool {
+    import_around(node).is_some()
+}
+
+/// The names that the file uses as a value (see `Held::values`): each name
+/// but the callee of a call, a member name, the name of a `def`, a `class`, a
+/// keyword argument or of the target of an assignment, and a name in an import.
+pub(super) fn values(root: N, out: &mut HashSet<String>) {
+    let is = |node: N, parent: N, kind: &str, field: &str| {
+        parent.kind() == kind && parent.field(field).is_some_and(|f| f.same(node))
+    };
+    for node in root.walk() {
+        if node.kind() != "identifier" {
+            continue;
+        }
+        let Some(parent) = node.parent() else {
+            continue;
+        };
+        if is(node, parent, "call", "function")
+            || is(node, parent, "attribute", "attribute")
+            || is(node, parent, "function_definition", "name")
+            || is(node, parent, "class_definition", "name")
+            || is(node, parent, "keyword_argument", "name")
+            || is(node, parent, "assignment", "left")
+            || in_import(node)
+        {
+            continue;
+        }
+        out.insert(node.text());
+    }
+}
+
+/// The names in the imports of the file, into `imported`. True when the file
+/// imports a module by a computed name (see `Held::dynamic`).
+pub(crate) fn imports(root: N, imported: &mut HashSet<String>) -> bool {
+    let mut dynamic = false;
+    for node in root.walk() {
+        if node.kind() != "identifier" {
+            continue;
+        }
+        let name = node.text();
+        let import = import_around(node);
+        if import.is_some() {
+            imported.insert(name.clone());
+        }
+        // `sys.modules`, `from sys import modules`.
+        let sys_modules = name == "modules"
+            && (node.parent().is_some_and(|p| {
+                p.kind() == "attribute"
+                    && p.field("attribute").is_some_and(|a| a.same(node))
+                    && text(p.field("object")) == "sys"
+            }) || import.is_some_and(|statement| {
+                statement.kind() == "import_from_statement"
+                    && text(statement.field("module_name")) == "sys"
+            }));
+        dynamic |= sys_modules
+            || [
+                "importlib",
+                "import_module",
+                "__import__",
+                "runpy",
+                "__main__",
+            ]
+            .contains(&name.as_str());
+    }
+    dynamic
+}
+
+/// The names that an import can give the module of the file `name` (a path
+/// from the worker folder): `helpers` for `app/helpers.py`, `app` for
+/// `app/__init__.py`. Empty at the top of the worker: no import names it.
+pub(super) fn module_names(name: &str) -> Vec<String> {
+    let path = std::path::Path::new(name);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    if stem != "__init__" {
+        return vec![stem.to_string()];
+    }
+    path.parent()
+        .and_then(|folder| folder.file_name())
+        .and_then(|folder| folder.to_str())
+        .map(|folder| vec![folder.to_string()])
+        .unwrap_or_default()
+}
+
 /// The parameters of a function, without `self` and `cls`. A parameter after
 /// `*args` or a bare `*` has no place: a caller gives it only by its name. `/`,
 /// `**kwargs` and comments are not parameters that a caller fills by place.

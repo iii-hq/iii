@@ -6,7 +6,10 @@
 
 //! The scan of each demo worker equals the scan of the reference scanner
 //! (scan.py of the effects study). `tests/fixtures/expected/<name>.json` is
-//! its output for `tests/fixtures/workers/<name>`.
+//! its output for `tests/fixtures/workers/<name>`, with one change: in
+//! `orders.json` and `orders-bindings.json`, `orders::cache-health` does not
+//! reach the local `connect` (lines 29 to 37) through `net.connect(...)`, a
+//! member call (see `tests/reach.rs`).
 
 use std::path::{Path, PathBuf};
 

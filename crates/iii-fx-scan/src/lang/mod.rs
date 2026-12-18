@@ -11,6 +11,7 @@ mod javascript;
 mod python;
 
 pub(crate) use javascript::string_value;
+pub(crate) use python::imports as python_imports;
 pub(crate) use python::nfkc as python_name;
 mod rust;
 
@@ -21,7 +22,7 @@ use std::rc::Rc;
 use anyhow::Result;
 
 use crate::Bindings;
-use crate::tree::{N, object_of, strip_chars, text};
+use crate::tree::{N, object_of, starts_upper, strip_chars, text};
 use crate::value::{Dict, Value};
 
 /// A parameter of a function, as a caller fills it.
@@ -35,7 +36,7 @@ pub(crate) struct Param {
     pub(crate) omissible: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Lang {
     /// JavaScript, and TypeScript with its own grammar.
     JavaScript,
@@ -46,14 +47,37 @@ pub(crate) enum Lang {
 
 /// A key that finds a function from a name in the code.
 ///
-/// JavaScript, Python and Go find a function by its name. Rust finds it as
+/// JavaScript, Python and Go find a function by its name, or by a member
+/// access of its language (see [`Lang::definition_keys`]). Rust finds it as
 /// rustc does (see `rust::definition_keys`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Key {
     Name(String),
+    /// JavaScript, Python, Go: `x.save` of that language.
+    Member(Lang, String),
     Fn(String),
     Method(String),
     Path(Option<String>, String),
+}
+
+/// What the code of a worker does that lets an object hold one of its free
+/// functions (see [`Lang::definition_keys`]).
+#[derive(Default)]
+pub(crate) struct Held {
+    /// The names that the code uses as a value, and not only as the name of a
+    /// call, of a definition or of an import: `save` in `SimpleNamespace(save=save)`.
+    pub(crate) values: HashSet<(Lang, String)>,
+    /// Python: each name in an import: `app`, `helpers` and `f` in `from app.helpers import f`.
+    pub(crate) imported: HashSet<String>,
+    /// Python: an import by a computed name (`importlib`, `__import__`,
+    /// `sys.modules`, `__main__`): each module of the worker can be an object.
+    pub(crate) dynamic: bool,
+}
+
+/// The node is the member name of a member access: `save` in `x.save`.
+fn member_of(node: N, access: &str, field: &str) -> bool {
+    node.parent()
+        .is_some_and(|p| p.kind() == access && p.field(field).is_some_and(|f| f.same(node)))
 }
 
 /// A thing that the types name: (name, kind, fields, values).
@@ -184,25 +208,135 @@ impl Lang {
         }
     }
 
-    /// The keys that find a function from a name in the code.
-    pub(crate) fn definition_keys(self, node: N) -> Vec<Key> {
-        match self {
-            Lang::Rust => rust::definition_keys(node),
-            _ => match self.function_name(node) {
-                Some(name) if !name.is_empty() => vec![Key::Name(name)],
-                _ => vec![],
-            },
+    /// The keys of the functions that a call can call: the keys of the name
+    /// it calls (see [`Lang::reference_keys`]).
+    /// A Rust call of a function of another crate (`events::register(..)`) has none.
+    pub(crate) fn callee_keys(
+        self,
+        call: N,
+        file: usize,
+        cache: &BindingsCache,
+        modules: &HashSet<String>,
+    ) -> Vec<Key> {
+        let Some(mut function) = call.field("function") else {
+            return vec![];
+        };
+        if self == Lang::Rust && function.kind() == "generic_function" {
+            match function.field("function") {
+                Some(inner) => function = inner,
+                None => return vec![],
+            }
         }
+        let name = match (self, function.kind()) {
+            (_, "identifier") => Some(function),
+            (Lang::JavaScript, "member_expression") => function.field("property"),
+            (Lang::Python, "attribute") => function.field("attribute"),
+            (Lang::Go, "selector_expression") => function.field("field"),
+            (Lang::Rust, "field_expression") => function.field("field"),
+            // Rust reads the whole path: `Store::save`, `store::save`.
+            (Lang::Rust, "scoped_identifier") if !self.foreign(function, modules) => Some(function),
+            _ => None,
+        };
+        name.map(|name| self.reference_keys(name, file, cache))
+            .unwrap_or_default()
     }
 
-    /// The keys of the functions that a node can name.
+    /// The keys that find a function from a name in the code.
+    ///
+    /// JavaScript, Python and Go: a free function has the key of its name,
+    /// which a bare name finds (`save()`). A method, and a free function that
+    /// an object can hold, have the key of a member too, which a member access
+    /// finds (`x.save()`). An object holds a free function when the code uses
+    /// its name as a value (`held.values`), or when it is in a module that
+    /// another one imports (`exported`, and an `export` in JavaScript).
+    /// So `Path(p).read_text()` does not find a local `def read_text`.
+    pub(crate) fn definition_keys(self, node: N, exported: bool, held: &Held) -> Vec<Key> {
+        if self == Lang::Rust {
+            return rust::definition_keys(node);
+        }
+        let name = match self.function_name(node) {
+            Some(name) if !name.is_empty() => name,
+            _ => return vec![],
+        };
+        let (method, in_module) = match self {
+            Lang::Python => (
+                python::in_class_body(node),
+                exported && python::at_top(node),
+            ),
+            Lang::Go => (
+                node.kind() == "method_declaration",
+                exported && node.kind() == "function_declaration" && starts_upper(&name),
+            ),
+            _ => (
+                !javascript::is_declaration(node),
+                javascript::exported(node),
+            ),
+        };
+        if method {
+            // A method of JavaScript can be a bare name: `const { save } = store`.
+            return match self {
+                Lang::JavaScript => vec![Key::Name(name.clone()), Key::Member(self, name)],
+                _ => vec![Key::Member(self, name)],
+            };
+        }
+        if in_module || held.values.contains(&(self, name.clone())) {
+            return vec![Key::Name(name.clone()), Key::Member(self, name)];
+        }
+        vec![Key::Name(name)]
+    }
+
+    /// The keys of the functions that a node can name. JavaScript, Python and
+    /// Go: a member (`x.save`) finds a method or a held free function, a bare
+    /// name (`save`) a free function (see [`Lang::definition_keys`]).
     pub(crate) fn reference_keys(self, node: N, file: usize, cache: &BindingsCache) -> Vec<Key> {
         match self {
             Lang::Rust => rust::reference_keys(node, file, cache),
             _ if node.is(&["identifier", "property_identifier", "field_identifier"]) => {
-                vec![Key::Name(node.text())]
+                let name = node.text();
+                let member = match self {
+                    Lang::JavaScript => member_of(node, "member_expression", "property"),
+                    Lang::Python => member_of(node, "attribute", "attribute"),
+                    _ => member_of(node, "selector_expression", "field"),
+                };
+                if member {
+                    vec![Key::Member(self, name)]
+                } else if self == Lang::Python && python::in_class_body(node) {
+                    // A class body reads the functions of the class by their bare names.
+                    vec![Key::Name(name.clone()), Key::Member(self, name)]
+                } else {
+                    vec![Key::Name(name)]
+                }
             }
             _ => vec![],
+        }
+    }
+
+    /// The names that the code of a file uses as a value, into `out` (see [`Held`]).
+    pub(crate) fn values(self, root: N, out: &mut HashSet<(Lang, String)>) {
+        let mut names = HashSet::new();
+        match self {
+            Lang::JavaScript => javascript::values(root, &mut names),
+            Lang::Python => python::values(root, &mut names),
+            Lang::Go => go::values(root, &mut names),
+            Lang::Rust => {}
+        }
+        out.extend(names.into_iter().map(|name| (self, name)));
+    }
+
+    /// The free functions at the top of the file `name` are in a module that
+    /// another one can import: Python, a module that an import names (or any
+    /// one, with `held.dynamic`, and the package of the worker folder, whose
+    /// name the scan does not know); Go, a package that is not `main`.
+    pub(crate) fn exported(self, root: N, name: &str, held: &Held) -> bool {
+        match self {
+            Lang::Python => {
+                let names = python::module_names(name);
+                held.dynamic
+                    || names.is_empty()
+                    || names.iter().any(|module| held.imported.contains(module))
+            }
+            Lang::Go => go::package_clause(root).is_none_or(|package| package != "main"),
+            _ => false,
         }
     }
 

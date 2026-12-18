@@ -80,6 +80,39 @@ pub(super) fn function_name(node: N) -> Option<String> {
     left.named().first().map(|first| first.text())
 }
 
+/// The names that the file uses as a value (see `Held::values`): each name
+/// but the callee of a call and the name of a `func`.
+pub(super) fn values(root: N, out: &mut HashSet<String>) {
+    for node in root.walk() {
+        if node.kind() != "identifier" {
+            continue;
+        }
+        let Some(parent) = node.parent() else {
+            continue;
+        };
+        let named = |kind: &str, field: &str| {
+            parent.kind() == kind && parent.field(field).is_some_and(|f| f.same(node))
+        };
+        if named("call_expression", "function") || named("function_declaration", "name") {
+            continue;
+        }
+        out.insert(node.text());
+    }
+}
+
+/// The name in the `package` clause of the file.
+pub(super) fn package_clause(root: N) -> Option<String> {
+    let clause = root
+        .named()
+        .into_iter()
+        .find(|n| n.kind() == "package_clause")?;
+    clause
+        .named()
+        .into_iter()
+        .find(|n| n.kind() == "package_identifier")
+        .map(|n| n.text())
+}
+
 pub(super) fn params(node: N) -> Vec<String> {
     let params = node
         .field("parameters")

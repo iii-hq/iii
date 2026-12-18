@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 use anyhow::{Context, Result, anyhow};
 use regex::Regex;
 
-use crate::lang::{BindingsCache, Id, Key, Lang, Site};
+use crate::lang::{BindingsCache, Held, Id, Key, Lang, Site};
 use crate::schema::Modules;
 use crate::source::{Source, sources};
 use crate::tree::{N, keyed, last_part, squeeze, text, unquote, within};
@@ -75,7 +75,12 @@ struct Scanner<'a> {
     roots: Vec<N<'a>>,
     constants: HashMap<String, String>,
     definitions: HashMap<Key, Vec<At<'a>>>,
-    calls_by_name: HashMap<String, Vec<At<'a>>>,
+    /// The calls by the keys of the name they call (see [`Lang::callee_keys`]).
+    calls_by_key: HashMap<Key, Vec<At<'a>>>,
+    /// What lets an object hold a free function, and for each file, whether
+    /// another module can import its free functions (see [`Lang::definition_keys`]).
+    held: Held,
+    exported: Vec<bool>,
     handlers: BTreeMap<String, Vec<At<'a>>>,
     handler_spans: HashSet<Span>,
     modules: HashSet<String>,
@@ -96,7 +101,9 @@ impl<'a> Scanner<'a> {
                 .collect(),
             constants: HashMap::new(),
             definitions: HashMap::new(),
-            calls_by_name: HashMap::new(),
+            calls_by_key: HashMap::new(),
+            held: Held::default(),
+            exported: Vec::new(),
             handlers: BTreeMap::new(),
             handler_spans: HashSet::new(),
             modules: HashSet::new(),
@@ -141,15 +148,20 @@ impl<'a> Scanner<'a> {
         };
         let name = text(lang.unwrap(expression));
         let params = lang.params(helper);
-        let helper_name = lang.function_name(helper);
         let Some(param) = params.iter().find(|param| param.name == name) else {
             return vec![];
         };
-        let Some(helper_name) = helper_name.filter(|n| !n.is_empty()) else {
-            return vec![];
-        };
+        // The calls that can call the helper: `x.register("a", f)` is not a call of a
+        // free function `register` that nothing holds.
+        let mut callers: Vec<At<'a>> = lang
+            .definition_keys(helper, self.exported[file], &self.held)
+            .iter()
+            .flat_map(|key| self.calls_by_key.get(key).into_iter().flatten().copied())
+            .collect();
+        callers.sort_by_key(|&(f, call)| (f, call.start(), std::cmp::Reverse(call.end())));
+        callers.dedup_by_key(|&mut (f, call)| span_of(f, call));
         let mut out = Vec::new();
-        for &(caller_file, caller) in self.calls_by_name.get(&helper_name).into_iter().flatten() {
+        for (caller_file, caller) in callers {
             let caller_lang = self.langs[caller_file];
             let args = caller_lang.call_args(caller);
             // By its place, or by its name: Python `send(id="state::get")`.
@@ -289,6 +301,37 @@ pub(crate) fn scan(
     // The constants with two values or more: the scan keeps one of them.
     let mut ambiguous = HashSet::new();
 
+    // The modules of the worker: a name of one of them can be a local function.
+    for &root in &s.roots {
+        for node in root.walk() {
+            if node.kind() == "mod_item" {
+                s.modules.insert(text(node.field("name")));
+            }
+        }
+    }
+    // A Rust worker with a lib and a bin: `main.rs` names the lib by its crate name, as `iii_state::boot::start`.
+    let cargo = folder.join("Cargo.toml");
+    if cargo.exists() {
+        let manifest =
+            fs::read_to_string(&cargo).with_context(|| format!("read {}", cargo.display()))?;
+        // Python reads the text with universal newlines.
+        let manifest = manifest.replace("\r\n", "\n").replace('\r', "\n");
+        for found in CRATE_NAME.captures_iter(&manifest) {
+            s.modules.insert(found[1].replace('-', "_"));
+        }
+    }
+    // What lets an object hold a free function: the keys of the definitions need it.
+    for (file, &root) in s.roots.iter().enumerate() {
+        let lang = s.langs[file];
+        lang.values(root, &mut s.held.values);
+        if lang == Lang::Python {
+            s.held.dynamic |= crate::lang::python_imports(root, &mut s.held.imported);
+        }
+    }
+    s.exported = (0..files.len())
+        .map(|file| s.langs[file].exported(s.roots[file], s.name(file), &s.held))
+        .collect();
+
     for (file, &root) in s.roots.clone().iter().enumerate() {
         let lang = s.langs[file];
         for (name, value) in lang.constants(root) {
@@ -301,16 +344,15 @@ pub(crate) fn scan(
         }
         for node in root.walk() {
             if node.is(lang.function_types()) && !in_tests(node) {
-                for key in lang.definition_keys(node) {
+                for key in lang.definition_keys(node, s.exported[file], &s.held) {
                     s.definitions.entry(key).or_default().push((file, node));
                 }
             }
             // A call in a Rust `mod tests` is not a caller of a helper.
-            if node.is(lang.call_types())
-                && !in_tests(node)
-                && let Some(name) = lang.callee_name(node).filter(|n| !n.is_empty())
-            {
-                s.calls_by_name.entry(name).or_default().push((file, node));
+            if node.is(lang.call_types()) && !in_tests(node) {
+                for key in lang.callee_keys(node, file, &s.cache, &s.modules) {
+                    s.calls_by_key.entry(key).or_default().push((file, node));
+                }
             }
         }
     }
@@ -403,25 +445,6 @@ pub(crate) fn scan(
         .map(|&(file, node)| span_of(file, node))
         .collect();
 
-    // The modules of the worker: a name of one of them can be a local function.
-    for &root in &s.roots {
-        for node in root.walk() {
-            if node.kind() == "mod_item" {
-                s.modules.insert(text(node.field("name")));
-            }
-        }
-    }
-    // A Rust worker with a lib and a bin: `main.rs` names the lib by its crate name, as `iii_state::boot::start`.
-    let cargo = folder.join("Cargo.toml");
-    if cargo.exists() {
-        let manifest =
-            fs::read_to_string(&cargo).with_context(|| format!("read {}", cargo.display()))?;
-        // Python reads the text with universal newlines.
-        let manifest = manifest.replace("\r\n", "\n").replace('\r', "\n");
-        for found in CRATE_NAME.captures_iter(&manifest) {
-            s.modules.insert(found[1].replace('-', "_"));
-        }
-    }
     // The calls through a generated binding. The name in one of them, as the `get`
     // of `notes.get(...)`, is a function of another worker, and not a local one.
     let empty = Bindings::default();
