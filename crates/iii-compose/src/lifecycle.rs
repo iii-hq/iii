@@ -426,9 +426,45 @@ async fn up_inner(
     operation_id: String,
     shutdown: Option<crate::shutdown::ShutdownSignal>,
 ) -> Option<OpResult> {
+    let skip = std::collections::BTreeSet::new();
     report::in_project_scope(
         &ctx.file.path,
-        up_scoped(ctx, children, records, targets, operation_id, shutdown),
+        up_scoped(
+            ctx,
+            children,
+            records,
+            targets,
+            &skip,
+            operation_id,
+            shutdown,
+        ),
+    )
+    .await
+}
+
+/// [`up_targets_until_shutdown`] of `targets` (or of the whole graph) without the containers of
+/// `skip`: nor is one of `skip` started because a target depends on it. Its dependents start as
+/// after a dependency that failed.
+pub(crate) async fn up_skipping_until_shutdown(
+    ctx: &LifecycleCtx<'_>,
+    children: &mut Children,
+    records: &mut BTreeMap<String, ChildRecord>,
+    targets: Option<&[&str]>,
+    skip: &std::collections::BTreeSet<String>,
+    operation_id: String,
+    shutdown: crate::shutdown::ShutdownSignal,
+) -> Option<OpResult> {
+    report::in_project_scope(
+        &ctx.file.path,
+        up_scoped(
+            ctx,
+            children,
+            records,
+            targets,
+            skip,
+            operation_id,
+            Some(shutdown.or(ctx.shutdown.signal())),
+        ),
     )
     .await
 }
@@ -438,12 +474,16 @@ async fn up_scoped(
     children: &mut Children,
     records: &mut BTreeMap<String, ChildRecord>,
     targets: Option<&[&str]>,
+    skip: &std::collections::BTreeSet<String>,
     operation_id: String,
     shutdown: Option<crate::shutdown::ShutdownSignal>,
 ) -> Option<OpResult> {
     let began = Instant::now();
     let order = match plan_target_set(ctx.file, targets) {
-        Ok(order) => order,
+        Ok(order) => order
+            .into_iter()
+            .filter(|key| !skip.contains(key))
+            .collect::<Vec<_>>(),
         Err(error) => {
             report::summary_failed("up", error.code(), began.elapsed());
             let target = match targets {
@@ -2629,6 +2669,29 @@ pub(crate) async fn stop_for_up(
     let stop = stop_one(ctx, children, records, key).await;
     if !matches!(stop, Stop::Unconfirmed(_)) {
         let _ = await_name_release(ctx, key).await;
+    }
+    stop.into_error(key)
+}
+
+/// Stops `key` and the VM it runs in, against `ctx`, the declaration it ran: for an edit that
+/// moves it out of its VM, whose next start does not look for that VM. A sealed run is revoked as
+/// reconfigured.
+pub(crate) async fn stop_leaving_vm(
+    ctx: &LifecycleCtx<'_>,
+    children: &mut Children,
+    records: &mut BTreeMap<String, ChildRecord>,
+    key: &str,
+) -> Option<ComposeError> {
+    let stop = stop_one_for(
+        ctx,
+        children,
+        records,
+        key,
+        iii_sandbox_contract::SealRevokeReason::Reconfigure,
+    )
+    .await;
+    if !matches!(stop, Stop::Unconfirmed(_)) {
+        crate::sandbox::stop_own_vm(ctx, key).await;
     }
     stop.into_error(key)
 }

@@ -2130,7 +2130,10 @@ fn op_description(function_id: &str) -> &'static str {
     match function_id {
         "compose::up" => {
             "Start a compose project, or one container and its dependencies. \
-             Repeated calls leave ready containers running. A container whose \
+             Reads the compose file again first and applies its edit: a container \
+             whose declaration changed restarts, a new one starts, and one the file \
+             no longer declares is removed. Repeated calls leave ready containers \
+             that did not change running. A container whose \
              effective required value is false is named in \
              not_required_failures when it fails, and the operation still \
              returns ok. Frozen mode requires the selected compose file's lock to match and \
