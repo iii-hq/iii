@@ -1003,6 +1003,13 @@ but only to the programs that it runs. A plain program cannot use the door: the 
 program that does not match a signature by a trusted key or a pin, and on such a host a jail refuses
 new namespaces (`unshare`, `clone` with a new namespace, `setns`) to the commands in it.
 
+The door protects the host from the workload: the code in a jail or a sealed worker, which runs
+under seccomp filters that refuse those namespace calls. It gives no protection against other
+programs of the same user. Any of them can join, with `setns`, a user namespace that the user owns,
+for example one that a jail, a browser sandbox or rootlesskit made, and it has all capabilities in
+that namespace. With `ptrace` or a seccomp supervisor, such a program can also drive the door
+itself.
+
 A local user who sets out to get user namespaces through the door can still do it:
 
 - **A tracer or a seccomp supervisor.** A user who starts the door can prepare its process before
