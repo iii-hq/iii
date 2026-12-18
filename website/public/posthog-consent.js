@@ -17,7 +17,12 @@
   var GA_LINK_EVENT = 'ga_ids_linked';
   var GA_LINK_KEY = 'iii_ga_ids_linked';
 
+  function accepted() {
+    try { return localStorage.getItem(STORAGE_KEY) === 'accepted'; } catch (_) { return false; }
+  }
+
   function syncGaIds(ph) {
+    if (!accepted()) return;
     if (typeof window.gtag !== 'function') return;
     var fields = { client_id: 'ga_client_id', session_id: 'ga_session_id' };
     var names = Object.keys(fields);
@@ -26,6 +31,7 @@
     names.forEach(function (field) {
       try {
         window.gtag('get', GA_MEASUREMENT_ID, field, function (value) {
+          if (!accepted()) return;
           if (value !== undefined && value !== null && value !== '') {
             ids[fields[field]] = String(value);
             var props = {};
@@ -62,12 +68,7 @@
   }
 
   window.iiiLoadPostHog = function () {
-    if (window.__iiiPostHogLoaded) return;
-    try {
-      if (localStorage.getItem(STORAGE_KEY) !== 'accepted') return;
-    } catch (_) {
-      return;
-    }
+    if (window.__iiiPostHogLoaded || !accepted()) return;
     window.__iiiPostHogLoaded = true;
 
     !(function (t, e) {
@@ -116,13 +117,44 @@
         (e.__SV = 1));
     })(document, window.posthog || []);
 
+    // Only the delivered HTML identifies an exposure. Never trust a previous
+    // assignment for attribution, or persist stale properties in PostHog.
+    var marker = document.querySelector('meta[name="iii-experiment"]');
+    var match = marker && marker.getAttribute('data-path') === window.location.pathname &&
+      /^([a-z][a-z0-9-]{0,39}):([a-z][a-z0-9-]{0,39})$/.exec(marker.content);
+    if (match) {
+      try {
+        document.cookie = '__Host-iii-' + match[1] + '=' + match[2] + '; Path=/; Max-Age=2592000; Secure; SameSite=Lax';
+      } catch (_) { /* Storage unavailable: still measure this document. */ }
+    }
+
     posthog.init(POSTHOG_KEY, {
       api_host: POSTHOG_HOST,
       ui_host: POSTHOG_UI_HOST,
       person_profiles: 'identified_only',
       capture_pageview: true,
       capture_pageleave: true,
+      // Covers the automatic first pageview and later conversions on this page.
+      before_send: function (event) {
+        if (!accepted()) return null;
+        if (event && match && marker.getAttribute('data-path') === window.location.pathname) {
+          event.properties = event.properties || {};
+          event.properties['experiment_' + match[1]] = match[2];
+        }
+        return event;
+      },
       loaded: function (ph) {
+        var pending = window.__iiiPendingPH || [];
+        window.__iiiPendingPH = [];
+        if (!accepted()) return;
+        if (match && marker.getAttribute('data-path') !== window.location.pathname) match = null;
+        if (match) ph.capture('experiment_exposed', { experiment: match[1], variant: match[2] });
+        window.__iiiCapture = function (name, props) {
+          if (accepted()) ph.capture(name, props);
+        };
+        pending.forEach(function (entry) {
+          if (entry[0] === window.location.pathname) window.__iiiCapture(entry[1], entry[2]);
+        });
         syncGaIds(ph);
         // A new GA session can start while the page stays open; refresh the IDs when the visitor returns to the tab.
         document.addEventListener('visibilitychange', function () {

@@ -31,6 +31,7 @@ declare global {
     iiiTrack?: (event: string, params?: AnalyticsParams, posthogOnlyParams?: AnalyticsParams) => void
     iiiLoadGTM?: () => void
     iiiLoadCommonRoomSignals?: () => void
+    __iiiPendingPH?: unknown[]
     iiiLoadPostHog?: () => void
     iiiNotifyCommonRoomEmail?: (email: string) => void
   }
@@ -55,6 +56,18 @@ export function writeConsent(value: Consent) {
     window.iiiLoadGTM?.()
     window.iiiLoadCommonRoomSignals?.()
     window.iiiLoadPostHog?.()
+  } else {
+    window.__iiiPendingPH = []
+    try {
+      for (const pair of document.cookie.split(';')) {
+        const name = pair.trim().split('=')[0]
+        if (/^__Host-iii-[a-z][a-z0-9-]{0,39}$/.test(name)) {
+          document.cookie = `${name}=; Path=/; Max-Age=0; Secure; SameSite=Lax`
+        }
+      }
+    } catch {
+      // Cookie storage may be blocked.
+    }
   }
 }
 
