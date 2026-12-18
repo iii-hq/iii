@@ -3006,12 +3006,9 @@ mod sealed_tests {
         );
     }
 
-    /// iii fx (smoke case 46): a sealed workload that ends by itself with code 3, after its
-    /// evidence reached the engine, fails with its own code and end, not `FX_SEAL_LOST`.
-    #[tokio::test]
-    async fn a_sealed_workload_that_exits_by_itself_shows_its_own_code() {
-        use crate::fx::seal::run::tests::Fake;
-        let fake = Fake::with(|name, payload, seen| {
+    /// A sealed run whose workload exits by itself with code 3 once its second status comes.
+    fn exits_by_itself() -> Arc<crate::fx::seal::run::tests::Fake> {
+        crate::fx::seal::run::tests::Fake::with(|name, payload, seen| {
             (name == iii_sandbox_contract::WORKER_STATUS && seen >= 1).then(|| {
                 Ok(serde_json::json!({
                     "vm_id": payload["vm_id"], "instance": payload["instance"],
@@ -3019,23 +3016,27 @@ mod sealed_tests {
                     "started_at_ms": 1, "ended_at_ms": 2,
                 }))
             })
-        });
-        let (_dir, project) = sealed_project("", &fake).await;
+        })
+    }
+
+    async fn until_ended(project: &Project) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let ended = matches!(
-                project.inner.lock().await.children["api"].poll(),
-                crate::process::Outcome::Exited(_)
-            );
-            if ended {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the run did not end"
-            );
+        while !matches!(
+            project.inner.lock().await.children["api"].poll(),
+            crate::process::Outcome::Exited(_)
+        ) {
+            assert!(tokio::time::Instant::now() < deadline, "the run did not end");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// iii fx (smoke case 46): a sealed workload that exits by itself with code 3, after its
+    /// evidence reached the engine, fails with its own code and end, not `FX_SEAL_LOST`.
+    #[tokio::test]
+    async fn a_sealed_workload_that_exits_by_itself_shows_its_own_code() {
+        let fake = exits_by_itself();
+        let (_dir, project) = sealed_project("", &fake).await;
+        until_ended(&project).await;
         project.reap_unexpected_exits().await;
         let inner = project.inner.lock().await;
         let record = &inner.state.containers["api"];
@@ -3044,6 +3045,30 @@ mod sealed_tests {
             record.last_error.as_deref(),
             Some("ended: FX_SEAL_WORKLOAD_EXITED: the sealed workload exited with code 3"),
             "{record:?}"
+        );
+    }
+
+    /// iii fx: `restart: on-failure` starts a sealed workload that exited by itself again, as
+    /// any exit that is not 0. Here the new start finds no adapter, so a retry is due.
+    #[tokio::test]
+    async fn a_sealed_workload_that_exits_by_itself_is_restarted() {
+        let fake = exits_by_itself();
+        let (dir, project) = sealed_project(", restart: on-failure", &fake).await;
+        project
+            .engine
+            .set_seal_control(crate::managed_engine::SealControl::for_tests(dir.path()));
+        until_ended(&project).await;
+        project.reap_unexpected_exits().await;
+        let inner = project.inner.lock().await;
+        let record = &inner.state.containers["api"];
+        assert_eq!(record.status, ChildStatus::Restarting, "{record:?}");
+        assert!(
+            inner
+                .restarts
+                .attempts
+                .get("api")
+                .is_some_and(|attempt| attempt.due.is_some()),
+            "no retry is due"
         );
     }
 

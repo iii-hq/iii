@@ -210,9 +210,11 @@ See the [wire fixture](../../../../crates/iii-sandbox-contract/tests/fixtures/wo
 - **Failures.** A failed start revokes first (`failed`), then stops the boot. When the adapter
   does not confirm the stop of a failed start or of a run, the worker is
   `FX_SEAL_STOP_UNCONFIRMED`, and Compose does not start it again by itself. A page call that does
-  not answer in time is sent again at the next poll, from the same cursor. A page call that fails
-  is `FX_SEAL_LOST`. A run that ends by itself with a code that is not 0, after its final page
-  reached the engine, is `FX_SEAL_WORKLOAD_EXITED` with that code. When the engine answers
+  not answer in time is sent again at the next poll, from the same cursor. A live page call that
+  fails is `FX_SEAL_LOST`; a final page that the engine did not take is
+  `FX_SEAL_EVIDENCE_UNDELIVERED`. A run that ends by itself with a code that is not 0, after its
+  final page reached the engine with no lost event, is `FX_SEAL_WORKLOAD_EXITED` with that code;
+  with lost events (`dropped > 0`), `FX_SEAL_INVALID`. When the engine answers
   a page with `FX_BREACH_NOT_PERSISTED`, it already took the page: the next page starts at that
   page's `next`.
 

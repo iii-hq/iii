@@ -1402,14 +1402,16 @@ does not answer in time is sent again at the next poll. The run ends, and `resta
   that Compose does not know is `FX_SEAL_CONTROL`.
 - The engine takes a page with lost events, which makes the run invalid: `FX_SEAL_INVALID`.
 
-When the worker's program ends by itself with a code that is not 0 (a crash, `exit 3`, a signal),
-Compose first sends the last evidence of the run to the engine. Then the worker is `failed` with
-`FX_SEAL_WORKLOAD_EXITED`, and `last_error` gives the code, such as
-`ended: FX_SEAL_WORKLOAD_EXITED: the sealed workload exited with code 3`. A code above 128 is 128
-plus the signal that ended the program, and the reason names it: `exited with code 137 (128 +
-signal 9)`. `restart` applies, as for any exit. The adapter gives that evidence only when it can
-prove that it holds every refusal of the run up to its end. When it cannot, for example after the
-adapter restarted, the code is `FX_SEAL_LOST`.
+When the worker's program ends by itself after it registered, with a code that is not 0 (a crash,
+`exit 3`, a signal), Compose first sends the last evidence of the run to the engine. Then the
+worker is `failed` with `FX_SEAL_WORKLOAD_EXITED`, and `last_error` gives the code, such as
+`ended: FX_SEAL_WORKLOAD_EXITED: the sealed workload exited with code 3`. A code from 129 to 192
+is 128 plus the signal that ended the program, and the reason names it: `exited with code 137
+(128 + signal 9)`. `restart` applies, as for any exit. The adapter gives that evidence only when
+it can prove that it holds every refusal of the run up to its end. When it cannot, for example
+after the adapter restarted, the code is `FX_SEAL_LOST`, or `FX_SEAL_EVIDENCE_UNDELIVERED` when
+Compose sees the end of the run before the page call that fails. When the evidence says that the
+adapter lost events, the code is `FX_SEAL_INVALID`.
 
 The run also ends when the engine cannot write a breach to disk, for a page that it takes or
 refuses: `FX_BREACH_NOT_PERSISTED`. The engine keeps that breach in memory only, so `restart` does

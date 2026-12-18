@@ -561,7 +561,7 @@ struct Inner {
     stop_unconfirmed: AtomicBool,
     /// The engine took the revoke of the seal: the run has no boundary any more.
     revoked: AtomicBool,
-    /// Why the run ended on its own, when it was not a stop or the guest's exit.
+    /// Why the run ended on its own, when it was not a stop or the guest's exit 0.
     failure: StdMutex<Option<Refusal>>,
 }
 
@@ -571,6 +571,9 @@ struct Live {
     /// A poll's failure, kept under the lock: a stop that takes the lock before the poll ends
     /// the run still reports it.
     failed: Option<Refusal>,
+    /// A page the engine took said the adapter lost events (`dropped`): the evidence of the
+    /// run is not whole.
+    dropped: bool,
 }
 
 impl SealedRun {
@@ -814,6 +817,7 @@ impl SealedRun {
                 cursor: 0,
                 ended: false,
                 failed: None,
+                dropped: false,
             }),
             exit,
             reestablish: AtomicBool::new(false),
@@ -856,7 +860,7 @@ impl SealedRun {
         }
     }
 
-    /// Why the run ended on its own, when it was not the guest's exit.
+    /// Why the run ended on its own, when it was not a stop or the guest's exit 0.
     pub fn failure(&self) -> Option<Refusal> {
         lock(&self.inner.failure).clone()
     }
@@ -965,6 +969,7 @@ impl Inner {
             return Ok(false);
         };
         let next = page.next;
+        let dropped = page.dropped > 0;
         let relayed = engine_call(
             transport,
             SEAL_EVENTS,
@@ -981,6 +986,7 @@ impl Inner {
         match relayed {
             Ok(answer) => {
                 live.cursor = answer.cursor.unwrap_or(next);
+                live.dropped |= dropped;
                 // Lost events: the engine holds the run invalid, so it ends now.
                 if !last && answer.state == SealState::Invalid {
                     return Err(Refusal::new(
@@ -1114,7 +1120,8 @@ impl Inner {
     }
 
     /// The guest ended on its own: catch-up page, revoke, final page, its status. Once the
-    /// engine took every page, a code that is not 0 is the workload's own end.
+    /// engine took every page, with no lost event, a code that is not 0 is the workload's own
+    /// end.
     async fn exited(&self, status: WorkerStatus) {
         let mut live = self.live.lock().await;
         if live.ended {
@@ -1125,7 +1132,7 @@ impl Inner {
         self.revoke_seal(SealRevokeReason::Stop).await;
         let undelivered = self.final_page(&mut live).await.err();
         if let Some(failure) =
-            with_undelivered(undelivered, catch_up).or_else(|| workload_end(&status))
+            with_undelivered(undelivered, catch_up).or_else(|| workload_end(&status, live.dropped))
         {
             lock(&self.failure).get_or_insert(failure);
         }
@@ -1137,28 +1144,41 @@ impl Inner {
 }
 
 /// [`WORKLOAD_EXITED`] for a guest that ended by itself (`exited`, not a stop of the adapter)
-/// with a code that is not 0; `None` for exit 0. A code above 128 is the one the guest's init
-/// gives for a signal: 128 + the signal.
-fn workload_end(status: &WorkerStatus) -> Option<Refusal> {
+/// with a code that is not 0; `None` for exit 0. The code is the one of its exit status
+/// ([`crate::sandbox::vm_exit`]). One from 129 to 192 is the one the guest's init gives for a
+/// signal: 128 + the signal. With events the adapter lost (`dropped`), the run is
+/// [`SEAL_INVALID`] instead: its evidence is not whole.
+fn workload_end(status: &WorkerStatus, dropped: bool) -> Option<Refusal> {
     if !matches!(status.state, State::Exited) {
         return None;
     }
-    let how = match (status.exit_code, status.signal) {
+    let end = match (status.exit_code.map(|code| code & 0xff), status.signal) {
         (Some(0), _) => return None,
         (Some(code), _) => match code
             .checked_sub(128)
             .filter(|signal| (1..=64).contains(signal))
         {
-            Some(signal) => format!("exited with code {code} (128 + signal {signal})"),
-            None => format!("exited with code {code}"),
+            Some(signal) => {
+                format!("the sealed workload exited with code {code} (128 + signal {signal})")
+            }
+            None => format!("the sealed workload exited with code {code}"),
         },
-        (None, Some(signal)) => format!("was killed by signal {signal}"),
-        (None, None) => "ended with no exit code".to_string(),
+        (None, Some(signal)) if (1..=64).contains(&signal) => {
+            format!("the sealed run was ended by signal {signal}")
+        }
+        (None, _) => "the sealed run ended with no exit code".to_string(),
     };
-    Some(Refusal::new(
-        WORKLOAD_EXITED,
-        format!("the sealed workload {how}"),
-    ))
+    Some(if dropped {
+        Refusal::new(
+            SEAL_INVALID,
+            format!(
+                "the adapter lost events of the run: the engine holds its evidence incomplete; \
+                 {end}"
+            ),
+        )
+    } else {
+        Refusal::new(WORKLOAD_EXITED, end)
+    })
 }
 
 /// The failure of a run that ended. The final page's failure wins when no retry changes it

@@ -985,36 +985,28 @@ async fn own_end(state: &'static str, exit_code: Value, signal: Value) -> (Seale
 /// `FX_SEAL_LOST`. `restart` applies to it. Exit 0, and a run the adapter stopped, have none.
 #[tokio::test]
 async fn a_workload_that_ends_by_itself_fails_with_its_own_code() {
-    for (exit_code, signal, reason) in [
+    let code = |code: i64| (json!(code), json!(null));
+    let signal = |signal: i64| (json!(null), json!(signal));
+    for ((exit_code, signal), reason) in [
+        (code(3), "the sealed workload exited with code 3"),
+        (code(1), "the sealed workload exited with code 1"),
         (
-            json!(3),
-            json!(null),
-            "the sealed workload exited with code 3",
-        ),
-        (
-            json!(1),
-            json!(null),
-            "the sealed workload exited with code 1",
-        ),
-        (
-            json!(137),
-            json!(null),
+            code(137),
             "the sealed workload exited with code 137 (128 + signal 9)",
         ),
         (
-            json!(134),
-            json!(null),
+            code(134),
             "the sealed workload exited with code 134 (128 + signal 6)",
         ),
+        (code(255), "the sealed workload exited with code 255"),
+        // The code of its exit status, as `vm_exit` keeps it.
+        (code(-1), "the sealed workload exited with code 255"),
+        (code(259), "the sealed workload exited with code 3"),
+        (signal(9), "the sealed run was ended by signal 9"),
+        (signal(200), "the sealed run ended with no exit code"),
         (
-            json!(255),
-            json!(null),
-            "the sealed workload exited with code 255",
-        ),
-        (
-            json!(null),
-            json!(9),
-            "the sealed workload was killed by signal 9",
+            (json!(null), json!(null)),
+            "the sealed run ended with no exit code",
         ),
     ] {
         let (run, fake) = own_end("exited", exit_code.clone(), signal).await;
@@ -1034,8 +1026,14 @@ async fn a_workload_that_ends_by_itself_fails_with_its_own_code() {
         assert_eq!(revoke_reasons(&fake), [json!("stop")]);
         assert!(is_final(fake.payloads(SEAL_EVENTS).last().unwrap()));
     }
-    let (run, _) = own_end("exited", json!(0), json!(null)).await;
-    assert_eq!(run.failure(), None);
+    for exit_code in [json!(0), json!(256)] {
+        let (run, _) = own_end("exited", exit_code, json!(null)).await;
+        assert_eq!(run.failure(), None);
+        let Outcome::Exited(status) = run.poll() else {
+            unreachable!()
+        };
+        assert!(status.success());
+    }
     // Stopped by the adapter, not the workload's own end: no code of its own.
     let (run, _) = own_end("stopped", json!(1), json!(null)).await;
     assert_eq!(run.failure(), None);
@@ -1067,8 +1065,8 @@ async fn a_workload_end_without_its_final_page_is_lost() {
 }
 
 /// A refusal in the last pages of a workload that ends by itself reaches the engine before the
-/// run ends: on the page read after the end, or on the final page after the revoke. The code
-/// of the workload never hides the engine's answer: a breach it did not persist wins.
+/// run ends: on the catch-up page read after its end, or on the final page after the revoke.
+/// The code of the workload never hides the engine's answer: a breach it did not persist wins.
 #[tokio::test]
 async fn a_breach_in_the_last_pages_of_a_workload_end_is_relayed_first() {
     let event = |sequence: u64| SealEvent {
@@ -1078,22 +1076,27 @@ async fn a_breach_in_the_last_pages_of_a_workload_end_is_relayed_first() {
         port: NonZeroU16::new(443).unwrap(),
     };
     for (on_final, persisted) in [(false, true), (false, false), (true, true), (true, false)] {
+        let exited = Arc::new(AtomicBool::new(false));
         let revoked = Arc::new(AtomicBool::new(false));
+        let (status_seen, revoke_seen) = (exited.clone(), revoked.clone());
         let fake = Fake::with(move |name, payload, seen| match name {
-            // The page read after the end holds the refusal, or only the final page does.
+            // The refusal is on the catch-up page, or only on the final page.
             WORKER_SEAL_EVENTS
                 if payload["after"] == json!(0)
-                    && seen >= 1
-                    && (!on_final || revoked.load(Ordering::SeqCst)) =>
+                    && status_seen.load(Ordering::SeqCst)
+                    && on_final == revoke_seen.load(Ordering::SeqCst) =>
             {
                 Some(Ok(json!({
                     "run": payload["run"], "events": [event(1)], "next": 1, "dropped": 0,
                 })))
             }
-            WORKER_STATUS if seen >= 1 => Some(Ok(json!({
-                "vm_id": payload["vm_id"], "instance": payload["instance"], "state": "exited",
-                "exit_code": 3, "signal": null, "started_at_ms": 1, "ended_at_ms": 2,
-            }))),
+            WORKER_STATUS if seen >= 1 => {
+                exited.store(true, Ordering::SeqCst);
+                Some(Ok(json!({
+                    "vm_id": payload["vm_id"], "instance": payload["instance"], "state": "exited",
+                    "exit_code": 3, "signal": null, "started_at_ms": 1, "ended_at_ms": 2,
+                })))
+            }
             SEAL_REVOKE => {
                 revoked.store(true, Ordering::SeqCst);
                 None
@@ -1117,6 +1120,9 @@ async fn a_breach_in_the_last_pages_of_a_workload_end_is_relayed_first() {
             json!("blocked.example")
         );
         assert_eq!(is_final(carried[0]), on_final, "{case}");
+        // The run's own end: nothing stopped it, and its revoke is a stop.
+        assert_eq!(fake.count(WORKER_STOP), 0, "{case}");
+        assert_eq!(revoke_reasons(&fake), [json!("stop")], "{case}");
         let failure = run.failure().expect("a failure");
         let want = if persisted {
             WORKLOAD_EXITED
@@ -1125,6 +1131,59 @@ async fn a_breach_in_the_last_pages_of_a_workload_end_is_relayed_first() {
         };
         assert_eq!(failure.code, want, "{case}: {failure:?}");
     }
+}
+
+/// A last page that says the adapter lost events of the run (`dropped`), here the final page
+/// after a catch-up page with no answer in time, leaves its evidence incomplete: the run is
+/// `FX_SEAL_INVALID`, with the workload's code in its reason, never `FX_SEAL_WORKLOAD_EXITED`.
+#[tokio::test]
+async fn a_workload_end_with_lost_events_is_invalid() {
+    let exited = Arc::new(AtomicBool::new(false));
+    let revoked = Arc::new(AtomicBool::new(false));
+    let (status_seen, revoke_seen) = (exited.clone(), revoked.clone());
+    let fake = Fake::with(move |name, payload, seen| match name {
+        // The catch-up page gets no answer; the final page holds the loss.
+        WORKER_SEAL_EVENTS if status_seen.load(Ordering::SeqCst) => {
+            Some(if revoke_seen.load(Ordering::SeqCst) {
+                Ok(json!({"run": payload["run"], "events": [], "next": 1, "dropped": 1}))
+            } else {
+                Err(CallError {
+                    code: None,
+                    message: "timed out".into(),
+                    transient: true,
+                })
+            })
+        }
+        WORKER_STATUS if seen >= 1 => {
+            exited.store(true, Ordering::SeqCst);
+            Some(Ok(json!({
+                "vm_id": payload["vm_id"], "instance": payload["instance"], "state": "exited",
+                "exit_code": 3, "signal": null, "started_at_ms": 1, "ended_at_ms": 2,
+            })))
+        }
+        SEAL_REVOKE => {
+            revoked.store(true, Ordering::SeqCst);
+            None
+        }
+        _ => None,
+    });
+    let run = started(&fake).await;
+    until(|| matches!(run.poll(), Outcome::Exited(_))).await;
+    let pages = fake.payloads(SEAL_EVENTS);
+    assert!(
+        pages
+            .iter()
+            .any(|page| is_final(page) && page["page"]["dropped"] == json!(1)),
+        "{pages:?}"
+    );
+    let failure = run.failure().expect("a failure");
+    assert_eq!(failure.code, "FX_SEAL_INVALID", "{failure:?}");
+    assert!(
+        failure
+            .reason
+            .ends_with("the sealed workload exited with code 3"),
+        "{failure:?}"
+    );
 }
 
 #[tokio::test]
