@@ -950,12 +950,14 @@ A build of `sandbox-libkrun` from source has no signature files. Use one of thes
   `.config/iii/dev-key` in the home folder of your user account, or the file that
   `III_DEV_SIGNING_KEY` names (then only that file). After a rebuild, it runs with no `sudo`. The
   adapter never makes a key. `--trust-dev-key` trusts only the default file: for a key in another
-  file, give its public key file to `--trust-key`. A release build (`III_RELEASE_BUILD=1`) never
-  signs itself: without good signature files, it refuses to run a sealed worker or a jail.
+  file, give its public key file to `--trust-key`.
 
 - **A pin**, with no key on the machine:
   `sudo <folder of your build>/iii-door install --trust-build <folder of your build>`. Each rebuild
   needs this step again.
+
+A release build (`III_RELEASE_BUILD=1`) does neither: it never signs itself, and it does not use a
+pin. Without good signature files, it refuses to run a sealed worker or a jail.
 
 A trusted dev key lets each program of that user sign programs for the door: see
 [What the root step allows](#what-the-root-step-allows).

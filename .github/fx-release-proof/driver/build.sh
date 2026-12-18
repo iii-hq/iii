@@ -66,8 +66,7 @@ install -m 0755 "$target/$dir/sandbox-libkrun" "$out/adapter/sandbox-libkrun"
 # door: this copy is the payload that the proof signs (role jail), and the build record.
 install -m 0644 "$target/$arch-unknown-linux-musl/release/iii-jail" "$out/adapter/iii-jail.built"
 # The door that the adapter embeds and writes beside itself (the root step installs it): a record.
-door="$target/$arch-unknown-linux-musl/release/iii-door"
-[[ ! -f $door ]] || install -m 0644 "$door" "$out/adapter/iii-door.built"
+install -m 0644 "$target/$arch-unknown-linux-musl/release/iii-door" "$out/adapter/iii-door.built"
 echo "::endgroup::"
 
 echo "::group::fxthread (static musl, one thread)"

@@ -125,6 +125,26 @@ class EngineAnswersTest(unittest.TestCase):
         self.assertFalse(proof.engine_answers())
 
 
+class V1RootStepTest(unittest.TestCase):
+    def test_the_planted_profile_is_the_v1_text(self):
+        """The text of workers iii-init jail/install.rs (v1), byte for byte."""
+        jail = fxproof.V1_PROFILE.format(what=fxproof.V1_COPIES["iii-jail"], name="iii-jail",
+                                         installed="/usr/local/libexec/iii/iii-jail")
+        self.assertEqual(jail, "# Written by `iii-jail install`. Lets the iii sandbox launcher create a\n"
+                               "# user namespace and keep its capabilities there.\n"
+                               "abi <abi/4.0>,\ninclude <tunables/global>\n\n"
+                               "profile iii-jail /usr/local/libexec/iii/iii-jail flags=(unconfined) {\n"
+                               "  userns,\n\n  include if exists <local/iii-jail>\n}\n")
+
+    def test_loaded_v1_profiles(self):
+        listing = "iii-door (unconfined)\niii-sealed-vmm (unconfined)\nfirefox (unconfined)\niii-jail (unconfined)\n"
+        proof = fxproof.Proof.__new__(fxproof.Proof)
+        proof.host = types.SimpleNamespace(sudo=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, listing, ""))
+        self.assertEqual(proof.v1_profiles_loaded(), ["iii-jail", "iii-sealed-vmm"])
+        proof.host = types.SimpleNamespace(sudo=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "denied"))
+        self.assertEqual(proof.v1_profiles_loaded(), [])
+
+
 class AdapterLogTest(unittest.TestCase):
     def test_jail_unavailable_lines(self):
         door = f"root step needed: sudo {fxproof.DOOR} install"

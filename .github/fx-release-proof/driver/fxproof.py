@@ -79,6 +79,21 @@ DOOR_TRUST = Path("/usr/local/libexec/iii/iii-door.trust")
 DOOR_PROFILE = Path("/etc/apparmor.d/iii-door")
 V1_ROOT_STEP = [Path("/usr/local/libexec/iii/iii-jail"), Path("/usr/local/libexec/iii/iii-sealed-vmm"),
                 Path("/etc/apparmor.d/iii-jail"), Path("/etc/apparmor.d/iii-sealed-vmm")]
+# The profile text of the v1 root step (`iii-jail install`, workers `iii-init` jail/install.rs):
+# C2 plants it so that the door's install proves it unloads and removes it.
+V1_PROFILE = """# Written by `iii-jail install`. Lets {what} and keep its capabilities there.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile {name} {installed} flags=(unconfined) {{
+  userns,
+
+  include if exists <local/{name}>
+}}
+"""
+V1_COPIES = {"iii-jail": "the iii sandbox launcher create a\n# user namespace",
+             "iii-sealed-vmm": "the iii sealed VMM helper create the\n# VMM's user namespace"}
+APPARMOR_PARSER = "/usr/sbin/apparmor_parser"
 # A payload and its signature file beside the adapter, per role. A release archive has both
 # files on x86_64; the VMM role is x86_64 only (the sealed VMM filter is x86_64 only).
 SIGNED = {"jail": ("adapter/iii-jail.built", "iii-jail.iii-sig"),
@@ -1054,17 +1069,23 @@ class Proof:
         # The lane's KVM mode holds from here on: a jail lane closes KVM before the first build.
         kvm = self.kvm(self.lane["kvm"])
         fails = [] if kvm == self.lane["kvm"] else [f"/dev/kvm usable: {kvm}, expected {self.lane['kvm']}"]
+        restricted = self.report["platform"]["apparmor_restrict_unprivileged_userns"] == "1"
+        # A machine that ran the v1 root step: the door's install must retire it.
+        v1 = self.plant_v1_root_step() if restricted else {"planted": False, "why": "no restriction"}
+        if restricted and not v1["planted"]:
+            fails.append(f"could not plant the v1 root step: {v1.get('why')}")
         self.up("base")
         before, _ = self.adapter_info_settled()  # the adapter writes iii-door beside itself
-        restricted = self.report["platform"]["apparmor_restrict_unprivileged_userns"] == "1"
         if restricted:
             # One early refusal, the same on vm and jail: no worker.seal, and a reason that names
-            # the root step.
+            # the root step (the v1 copies first: the adapter refuses while they are there).
+            said = before.get("seal_unavailable") or []
             if "worker.seal" in (before.get("features") or []):
                 fails.append("before the root step, adapter::info offers worker.seal")
-            if not any(f"{DOOR} install" in line for line in before.get("seal_unavailable") or []):
-                fails.append(f"before the root step, seal_unavailable names no `{DOOR} install`: "
-                             f"{before.get('seal_unavailable')}")
+            if not any(f"{DOOR} install" in line for line in said):
+                fails.append(f"before the root step, seal_unavailable names no `{DOOR} install`: {said}")
+            if v1["planted"] and not any("the v1 root step is installed" in line for line in said):
+                fails.append(f"with the v1 root step planted, seal_unavailable does not say so: {said}")
         deadline = time.monotonic() + 60
         while not DOOR.exists() and time.monotonic() < deadline:
             time.sleep(2)
@@ -1072,14 +1093,24 @@ class Proof:
         if step is not None and step.returncode == 0:
             self.root_step_at = datetime.now(timezone.utc)
         door, door_fails = self.door_installed()
+        door["v1_planted"] = v1
         fails += door_fails
-        time.sleep(11)  # a failed jail check is retried after 10 s
-        info, res = self.adapter_info_settled()
-        restarted = "jail" not in (info.get("boundaries") or [])
-        if restarted:
-            self.up("base")
+        # The running adapter takes the step with no restart: a failed check is retried after 10 s,
+        # and the jail probe through the door can take up to 10 s more.
+        deadline = time.monotonic() + 45
+        time.sleep(11)
+        while True:
             info, res = self.adapter_info_settled()
-        door["restarted_after_root_step"] = restarted
+            adopted = "jail" in (info.get("boundaries") or [])
+            if adopted or time.monotonic() > deadline:
+                break
+            time.sleep(5)
+        door["adopted_without_restart"] = adopted
+        if not adopted:
+            if step is not None and step.returncode == 0:
+                fails.append("the running adapter did not take the root step within 45 s")
+            self.up("base")  # so that the later cases still run
+            info, res = self.adapter_info_settled()
         self.report["adapter_info"] = info
         want = ["vm", "jail"] if self.lane["kvm"] else ["jail"]
         limits = {"files": None, "folders": None, "mixed": True, "writable_folders": True}
@@ -1099,7 +1130,10 @@ class Proof:
                              "before_root_step": "no worker.seal, the root step in seal_unavailable"
                              if restricted else "not checked: the host does not restrict user namespaces",
                              "door": {"installed": f"{INSTALLED_DOOR} root 0711, the built bytes",
-                                      "trust": f"key {self.report['door']['key_id']}", "v1_root_step": "removed",
+                                      "trust": f"key {self.report['door']['key_id']}",
+                                      "v1_root_step": "planted, then unloaded and removed by the step"
+                                      if restricted else "absent",
+                                      "adopted_without_restart": True,
                                       "check": "each signed payload passes, another program is refused"}},
                 "observed": {"kvm_usable": kvm, "before_root_step": before, "root_step": {
                     "rc": step.returncode if step else None, "out": step.stdout[-600:] if step else None},
@@ -1151,6 +1185,9 @@ class Proof:
         facts["v1_left"] = [str(p) for p in V1_ROOT_STEP if p.exists()]
         if facts["v1_left"]:
             fails.append(f"the root step left v1 copies: {facts['v1_left']}")
+        facts["v1_loaded"] = self.v1_profiles_loaded()
+        if facts["v1_loaded"]:
+            fails.append(f"the root step left v1 profiles loaded: {facts['v1_loaded']}")
         sig = ADAPTER.parent / SIGNED["jail"][1]
         facts["check"] = {
             "other": self.door_check("jail", build / "fxproof" / "fxthread", sig),
@@ -1165,6 +1202,37 @@ class Proof:
             fails.append(f"iii-door check of another program under the launcher's signature: {other}, "
                          f"expected exit {DOOR_CHECK_REFUSED[0]} and `{DOOR_CHECK_REFUSED[1]}`")
         return facts, fails
+
+    def plant_v1_root_step(self):
+        """What `iii-jail install` (v1) left on a machine: the two copies (here /bin/true) and their
+        unconfined `userns` profiles, loaded."""
+        if not Path("/sys/kernel/security/apparmor").is_dir():
+            return {"planted": False, "why": "AppArmor is off"}
+        work = Path(tempfile.mkdtemp(prefix="fxproof-v1-", dir=os.environ.get("RUNNER_TEMP")))
+        try:
+            steps = [["install", "-d", "-o", "root", "-g", "root", "-m", "0755", "/usr/local/libexec/iii"]]
+            for name, what in V1_COPIES.items():
+                installed, profile = f"/usr/local/libexec/iii/{name}", work / name
+                profile.write_text(V1_PROFILE.format(what=what, name=name, installed=installed))
+                steps += [["install", "-o", "root", "-g", "root", "-m", "0755", "/bin/true", installed],
+                          ["install", "-o", "root", "-g", "root", "-m", "0644", profile, f"/etc/apparmor.d/{name}"],
+                          [APPARMOR_PARSER, "-r", f"/etc/apparmor.d/{name}"]]
+            for cmd in steps:
+                proc = self.host.sudo(cmd)
+                if proc.returncode != 0:
+                    return {"planted": False, "why": f"{' '.join(map(str, cmd))}: {proc.stderr.strip()[-300:]}"}
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        loaded = self.v1_profiles_loaded()
+        if loaded != sorted(V1_COPIES):
+            return {"planted": False, "why": f"loaded v1 profiles: {loaded}"}
+        return {"planted": True, "loaded": loaded}
+
+    def v1_profiles_loaded(self):
+        """The v1 profiles that the kernel has loaded (`<name> (<mode>)` lines)."""
+        proc = self.host.sudo(["cat", "/sys/kernel/security/apparmor/profiles"])
+        names = {line.rsplit(" (", 1)[0] for line in proc.stdout.splitlines()}
+        return sorted(name for name in V1_COPIES if name in names)
 
     def door_check(self, role, payload, sig):
         """`iii-door v1 check <role> <payload-fd> <sig-fd>` from a caller as the adapter's: the
