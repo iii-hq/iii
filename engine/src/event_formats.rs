@@ -100,18 +100,31 @@ pub struct LogEvent {
     pub body: String,
     /// Log attributes
     pub attributes: Value,
-    /// Trace ID
-    pub trace_id: String,
-    /// Span ID
-    pub span_id: String,
+    /// Trace ID, or null when the record has none
+    #[schemars(schema_with = "required_nullable_string")]
+    pub trace_id: Option<String>,
+    /// Span ID, or null when the record has none
+    #[schemars(schema_with = "required_nullable_string")]
+    pub span_id: Option<String>,
     /// OpenTelemetry resource
     pub resource: Value,
     /// Service name
     pub service_name: String,
-    /// Instrumentation scope name
-    pub instrumentation_scope_name: String,
-    /// Instrumentation scope version
-    pub instrumentation_scope_version: String,
+    /// Instrumentation scope name, or null when the sender gave none
+    #[schemars(schema_with = "required_nullable_string")]
+    pub instrumentation_scope_name: Option<String>,
+    /// Instrumentation scope version, or null when the sender gave none
+    #[schemars(schema_with = "required_nullable_string")]
+    pub instrumentation_scope_version: Option<String>,
+}
+
+/// The schema of a string field the engine always sends but may send as
+/// `null`: `Option<String>`'s nullable schema, kept in `required` (schemars
+/// leaves an `Option` field out of it).
+fn required_nullable_string(
+    generator: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    <Option<String>>::json_schema(generator)
 }
 
 // ── Span (observability) ────────────────────────────────────────────────

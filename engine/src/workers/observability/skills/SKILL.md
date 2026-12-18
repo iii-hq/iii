@@ -60,7 +60,10 @@ credentials in environment variables or a secret manager, not in config files.
 - `engine::log::info`, `engine::log::warn`, `engine::log::error`, `engine::log::debug`,
   `engine::log::trace` — emit a log entry at the named severity; same input shape, only the level
   differs.
-- `engine::logs::list` — read stored OTel logs, filtered by time, trace correlation, or severity.
+- `engine::logs::list` — read stored OTel logs, filtered by time, trace correlation, severity,
+  service name, or attributes (`[key, value]` pairs; a key that names no attribute exactly is a
+  filter path without a root, so `log\.data.order_id` (in JSON, `"log\\.data.order_id"`) reaches
+  into `Logger` data).
 - `engine::logs::clear` — wipe the in-memory log store.
 - `engine::traces::list` — list compact trace summaries with aggregate status/counts and optional
   attribute projection.

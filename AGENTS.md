@@ -29,7 +29,7 @@ cargo clippy --workspace          # lint Rust
 
 # Run
 cargo run --release               # start engine (reads engine/config.yaml)
-pnpm dev:docs                     # docs dev server (Mintlify)
+pnpm dev:docs                     # website dev server, docs at localhost:3100/docs
 pnpm dev:website                  # website dev server
 
 # Cloud
@@ -38,7 +38,8 @@ iii cloud login                   # sign in to iii cloud (device code; in CI set
 iii cloud whoami [--json]         # who is signed in and their teams; with III_TOKEN, what the key is for
 iii cloud logout                  # forget the saved session (~/.iii/cloud.toml)
 iii build [-f <compose>] [--publish]
-                                  # pack path:// containers as bundles; --publish: private registry workers
+                                  # pack path:// containers as bundles (Node, Python) or binaries (Rust, Go; --target <triple>);
+                                  # --publish: private registry workers
                                   # + .iii/cloud/worker-compose.yaml and .lock
 iii cloud deploy [--env <name>] [--dir <path> | --commit <sha>] [--wait [--timeout <dur>]] [--confirm] [--json]
                                   # sends the folder's code (uploads.create; .gitignore/.iiicloudignore, 100 MB,
@@ -64,7 +65,7 @@ sdk/packages/python/iii/         Python SDK (PyPI: iii-sdk)
 sdk/packages/rust/iii/           Rust SDK (crates.io: iii-sdk)
 sdk/packages/go/iii/             Go SDK (github.com/iii-hq/iii/sdk/packages/go/iii)
 skills/                          8 agent skills (auto-discovered by SkillKit)
-docs/                            Documentation site (Mintlify/MDX)
+docs/                            Documentation source (MDX), rendered by website/ at /docs
 website/                         iii.dev website
 website/roadmap/                 Tech-spec roadmap: spec pages and decks (iii.dev/roadmap/) — SOP in its README
 tech-specs/                      Markdown-only specs; frontmatter in each README.md lists it on the site

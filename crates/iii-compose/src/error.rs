@@ -122,8 +122,18 @@ pub enum ComposeError {
     )]
     StopTakesNoContainer { container: String },
 
-    #[error("dependency cycle: {path}")]
-    DependencyCycle { path: String },
+    #[error("dependency cycle: {path}{}", crate::dag::describe_cycle_edges(edges))]
+    #[non_exhaustive]
+    DependencyCycle {
+        /// What the message names: the cycle, or the containers left
+        /// unordered when no single cycle is known.
+        path: String,
+        /// The cycle, closed (`[a, b, a]`); empty when `path` is not one.
+        cycle: Vec<String>,
+        /// Where each edge of `cycle` came from, when every one is known: a
+        /// cycle an edit created by merging registry dependencies.
+        edges: Vec<crate::dag::CycleEdge>,
+    },
 
     #[error(
         "container '{container}': unsupported worker source '{source_uri}'. v1 supports \
@@ -891,6 +901,18 @@ pub enum ComposeError {
 }
 
 impl ComposeError {
+    /// A dependency cycle, closed (`[a, b, a]`), with no origins known yet.
+    ///
+    /// [`ComposeError::DependencyCycle`] is `#[non_exhaustive]`: code outside
+    /// this crate builds it here and matches it with `..`.
+    pub fn dependency_cycle(cycle: Vec<String>) -> Self {
+        Self::DependencyCycle {
+            path: cycle.join(" -> "),
+            cycle,
+            edges: Vec::new(),
+        }
+    }
+
     /// Stable machine-readable code. Operator tooling and `compose::*` callers
     /// match on this; the human message may be reworded freely.
     pub fn code(&self) -> &'static str {

@@ -460,12 +460,11 @@
   font-size: 14px;
   line-height: 1.8;
 }
-/* Long-form code stays black and white: the shared theme's hues drop to greys of the same weight. */
+/* Long-form code uses the site's shared Shiki pair (Vesper on dark), the same as the docs and code samples. */
 .prose pre code {
   font-size: inherit;
   padding: 0;
   background: none;
-  filter: grayscale(1);
 }
 /* Tables scroll inside their own box on narrow screens (the renderer wraps each one). */
 .prose .table-scroll {

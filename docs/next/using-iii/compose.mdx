@@ -85,6 +85,24 @@ Each line starts with the worker name. The files are in `logs/` of the
 [state directory](#where-compose-keeps-state), and the managed engine writes `engine.log` there. See
 [Log files](../understanding-iii/compose#log-files).
 
+### Worker lines on the terminal
+
+`iii compose --up` also prints a worker's stdout line on its own stdout when the line starts with
+exactly `[stdout]`:
+
+- The tag must be the first bytes of the line. A tag later in the line, `[STDOUT]`, or a tag on
+  stderr is not matched.
+- The tag and one space after it are removed. The line is shown as `[namespace/worker] message`.
+- The original line, tag included, is still written to the worker's log.
+
+To keep some workers' tagged lines off the terminal, set `III_COMPOSE_MUTE_STDOUT` to a
+comma-separated list of container names. In a name, write `%` as `%25`, `,` as `%2C`, and
+surrounding whitespace as its percent-encoded UTF-8 bytes, for example a space as `%20`.
+
+```bash
+III_COMPOSE_MUTE_STDOUT=ade,web iii compose --up
+```
+
 ### Running it in the background
 
 Compose does not daemonize itself. Use shell backgrounding:
