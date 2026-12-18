@@ -88,6 +88,29 @@ pub(crate) struct Shapes {
     pub(crate) class_body: HashSet<Span>,
 }
 
+/// Each node under `root`, with its parent and the nearest node of the kinds
+/// `inside` that holds it (or None): one walk down, and no walk up from each node.
+pub(super) fn walk_down<'a>(
+    root: N<'a>,
+    inside: &[&str],
+) -> Vec<(N<'a>, Option<N<'a>>, Option<N<'a>>)> {
+    let mut out = Vec::new();
+    let mut todo = vec![(root, None, None)];
+    while let Some((node, parent, held)) = todo.pop() {
+        let held_by = if node.is(inside) { Some(node) } else { held };
+        for child in node.children() {
+            todo.push((child, Some(node), held_by));
+        }
+        out.push((node, parent, held));
+    }
+    out
+}
+
+/// `node` is the field `field` of `parent`, of the kind `kind`.
+pub(super) fn is_field(node: N, parent: Option<N>, kind: &str, field: &str) -> bool {
+    parent.is_some_and(|p| p.kind() == kind && p.field(field).is_some_and(|f| f.same(node)))
+}
+
 /// A thing that the types name: (name, kind, fields, values).
 pub(crate) type TypeDefinition = (String, String, Dict, Vec<Option<Value>>);
 

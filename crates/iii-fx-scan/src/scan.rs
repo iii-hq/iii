@@ -141,7 +141,7 @@ impl<'a> Scanner<'a> {
         file: usize,
         node: N,
         expression: Option<N>,
-    ) -> Vec<(usize, N<'a>, Option<N<'a>>)> {
+    ) -> Vec<(usize, N<'a>, Option<N<'a>>, bool)> {
         let lang = self.langs[file];
         let Some(helper) = enclosing_function(node, lang) else {
             return vec![];
@@ -152,16 +152,22 @@ impl<'a> Scanner<'a> {
             return vec![];
         };
         // The calls that can call the helper: `x.register("a", f)` is not a call of a
-        // free function `register` that nothing holds.
-        let mut callers: Vec<At<'a>> = lang
-            .definition_keys(helper, self.exported[file], &self.held)
-            .iter()
-            .flat_map(|key| self.calls_by_key.get(key).into_iter().flatten().copied())
-            .collect();
-        callers.sort_by_key(|&(f, call)| (f, call.start(), std::cmp::Reverse(call.end())));
-        callers.dedup_by_key(|&mut (f, call)| span_of(f, call));
+        // free function `register` that nothing holds. A call that only a member key
+        // finds (`x.register(..)` of a method, or of a held function) is weak: `x` can be
+        // another object.
+        let mut callers: Vec<(usize, N<'a>, bool)> = Vec::new();
+        for key in lang.definition_keys(helper, self.exported[file], &self.held) {
+            let weak = matches!(key, Key::Member(..));
+            for &(f, call) in self.calls_by_key.get(&key).into_iter().flatten() {
+                callers.push((f, call, weak));
+            }
+        }
+        callers
+            .sort_by_key(|&(f, call, weak)| (f, call.start(), std::cmp::Reverse(call.end()), weak));
+        // A call found by a strong key and a weak one is strong: it sorts first.
+        callers.dedup_by_key(|&mut (f, call, _)| span_of(f, call));
         let mut out = Vec::new();
-        for (caller_file, caller) in callers {
+        for (caller_file, caller, weak) in callers {
             let caller_lang = self.langs[caller_file];
             let args = caller_lang.call_args(caller);
             // By its place, or by its name: Python `send(id="state::get")`.
@@ -172,8 +178,8 @@ impl<'a> Scanner<'a> {
             };
             let argument = param.at.and_then(|at| args.get(at).copied());
             match argument.or_else(by_name) {
-                Some(argument) => out.push((caller_file, caller, Some(argument))),
-                None if param.omissible => out.push((caller_file, caller, None)),
+                Some(argument) => out.push((caller_file, caller, Some(argument), weak)),
+                None if param.omissible => out.push((caller_file, caller, None, weak)),
                 None => {}
             }
         }
@@ -232,7 +238,11 @@ impl<'a> Scanner<'a> {
     fn handler_around(&self, file: usize, node: N) -> Option<N<'a>> {
         let mut around: Option<N<'a>> = None;
         for &(s, h) in self.handlers.values().flatten() {
-            if s == file && within(node, h) && around.is_none_or(|a| within(h, a)) {
+            if s == file
+                && self.handler_spans.contains(&span_of(s, h))
+                && within(node, h)
+                && around.is_none_or(|a| within(h, a))
+            {
                 around = Some(h);
             }
         }
@@ -324,9 +334,8 @@ pub(crate) fn scan(
     if cargo.exists() {
         s.modules.extend(crate_names(&cargo)?);
     }
-    // The callers of a helper also call by path into each crate of a workspace in the
-    // folder (`worker_core::reg::register(..)`): the `Cargo.toml` of each folder of a Rust file.
-    let mut callee_modules = s.modules.clone();
+    // A crate of a workspace in the folder is the worker's too (`worker_core::reg::register(..)`):
+    // the `Cargo.toml` of each folder of a Rust file. One that cannot be read names none.
     let mut manifests = BTreeSet::new();
     for file in files.iter().filter(|file| file.lang() == Lang::Rust) {
         let mut dir = folder.join(&file.name);
@@ -335,7 +344,9 @@ pub(crate) fn scan(
         }
     }
     for cargo in manifests.iter().filter(|cargo| cargo.is_file()) {
-        callee_modules.extend(crate_names(cargo)?);
+        if let Ok(names) = crate_names(cargo) {
+            s.modules.extend(names);
+        }
     }
     // What lets an object hold a free function: the keys of the definitions need it.
     for (file, &root) in s.roots.iter().enumerate() {
@@ -368,7 +379,7 @@ pub(crate) fn scan(
             }
             // A call in a Rust `mod tests` is not a caller of a helper.
             if node.is(lang.call_types()) && !in_tests(node) {
-                for key in lang.callee_keys(node, file, &s.cache, &s.shapes, &callee_modules) {
+                for key in lang.callee_keys(node, file, &s.cache, &s.shapes, &s.modules) {
                     s.calls_by_key.entry(key).or_default().push((file, node));
                 }
             }
@@ -379,6 +390,9 @@ pub(crate) fn scan(
     // function is one that only its worker can call; other workers observe it.
     let mut private = BTreeSet::new();
     let mut registrations: Vec<(usize, N, Option<String>)> = Vec::new();
+    // The handlers that a helper caller gives, by how a key found the caller (see `one_step`).
+    let mut weak_handlers: HashSet<Span> = HashSet::new();
+    let mut strong_handlers: HashSet<Span> = HashSet::new();
     let mut inferred_ids = Vec::new();
     // The function sites with a known id, whose handler types give the schemas: (id, file, handler).
     let mut sites: Vec<(String, usize, N)> = Vec::new();
@@ -429,7 +443,9 @@ pub(crate) fn scan(
                 let mut ids = BTreeSet::new();
                 let mut all_known = true;
                 // A caller without the argument gives an id that is not known.
-                for (caller_file, caller, argument) in s.one_step(file, call, Some(expression)) {
+                for (caller_file, caller, argument, weak) in
+                    s.one_step(file, call, Some(expression))
+                {
                     let (caller_id, _) = match argument {
                         Some(argument) => s.resolve(caller_file, Some(argument)),
                         None => (None, "not known"),
@@ -440,6 +456,12 @@ pub(crate) fn scan(
                                 .entry(id.clone())
                                 .or_default()
                                 .push((caller_file, caller));
+                            let span = span_of(caller_file, caller);
+                            if weak {
+                                weak_handlers.insert(span);
+                            } else {
+                                strong_handlers.insert(span);
+                            }
                             ids.insert(id);
                         }
                         None => all_known = false,
@@ -456,11 +478,17 @@ pub(crate) fn scan(
             }
         }
     }
+    // A weak handler (see `one_step`) is the start of its function, and not a
+    // handler that stops the reach of another function or owns its lines: if
+    // `x` of `x.register("a", f)` is another object, the call stays in the
+    // function around it.
+    weak_handlers.retain(|span| !strong_handlers.contains(span));
     s.handler_spans = s
         .handlers
         .values()
         .flatten()
         .map(|&(file, node)| span_of(file, node))
+        .filter(|span| !weak_handlers.contains(span))
         .collect();
 
     // The calls through a generated binding. The name in one of them, as the `get`
@@ -535,7 +563,7 @@ pub(crate) fn scan(
                 continue;
             }
             let steps = s.one_step(file, call, expression);
-            for &(caller_file, caller, argument) in &steps {
+            for &(caller_file, caller, argument, _) in &steps {
                 // A caller without the argument: the id is not known, and the text is empty.
                 let (target, written) = match argument {
                     Some(argument) => (s.resolve(caller_file, Some(argument)).0, argument.text()),

@@ -489,7 +489,8 @@ fn main() {
 }
 
 /// JavaScript: a `#private` method is a registration helper as the old scan
-/// read it: `this.#register(...)` calls it.
+/// read it: `this.#register(...)` calls it. A member key finds that call, so it
+/// is weak: the start, which runs it, reaches the handler too.
 #[test]
 fn javascript_private_method_registration_helper() {
     let folder = worker(
@@ -515,7 +516,7 @@ new Worker().start()
         )],
     );
     let found = scan_json(&folder);
-    assert_eq!(callers(&found, "out::x"), json!(["w::x"]));
+    assert_eq!(callers(&found, "out::x"), json!(["start", "w::x"]));
 }
 
 /// JavaScript: a CommonJS module holds its functions in `module.exports`.
@@ -697,8 +698,8 @@ func main() {
 }
 
 /// Rust: a registration helper in a crate of a workspace in the folder is
-/// called by its path: that call registers `w::a`. (The reach does not follow
-/// a path into another crate, as before.)
+/// called by its path: that call registers `w::a`, and its reach goes into
+/// the helper and its handler.
 #[test]
 fn rust_helper_in_a_workspace_crate() {
     let folder = worker(
@@ -711,6 +712,10 @@ fn rust_helper_in_a_workspace_crate() {
                 r#"pub mod reg {
     pub fn register(id: &str) {
         iii().register_function(id, RegisterFunction::new_async(handle));
+    }
+
+    async fn handle(input: Value) -> Value {
+        iii().call(CallRequest::new("out::workspace", input)).await
     }
 }
 "#,
@@ -732,4 +737,88 @@ fn rust_helper_in_a_workspace_crate() {
         .keys()
         .collect();
     assert_eq!(ids, ["w::a"]);
+    assert_eq!(callers(&found, "out::workspace"), json!(["w::a"]));
+}
+
+/// A call that only a member key finds is a weak caller of a helper: it can
+/// be a call of another object. It gives its function, but it does not stop
+/// the reach of the function around it. Python: a helper with a decorator,
+/// which an object can hold.
+#[test]
+fn python_weak_caller_does_not_stop_the_reach() {
+    let folder = worker(
+        "python-weak-caller",
+        &[(
+            "main.py",
+            r#"import functools
+
+import events
+from iii import register_worker
+
+iii = register_worker()
+
+
+@functools.lru_cache
+def register(function_id, handler):
+    iii.register_function(function_id, handler)
+
+
+def write_out(event):
+    iii.call({"function_id": "out::hook", "payload": event})
+
+
+def subscribe(payload):
+    events.register("probe::hook", lambda event: write_out(event))
+    return {}
+
+
+register("probe::subscribe", subscribe)
+"#,
+        )],
+    );
+    let found = scan_json(&folder);
+    let owners = callers(&found, "out::hook");
+    assert!(
+        owners
+            .as_array()
+            .expect("owners")
+            .contains(&json!("probe::subscribe")),
+        "{owners}"
+    );
+}
+
+/// JavaScript: a method helper, and a call of a method of the same name of
+/// another object in the handler of its function.
+#[test]
+fn javascript_weak_caller_does_not_stop_the_reach() {
+    let folder = worker(
+        "javascript-weak-caller",
+        &[(
+            "worker.js",
+            r#"import { registerWorker } from 'iii-sdk'
+
+const iii = registerWorker(process.env.III_URL)
+
+class Registry {
+  register(id, handler) {
+    iii.registerFunction(id, handler)
+  }
+}
+
+const reg = new Registry()
+reg.register('w::main', async (data) => {
+  bus.register('topic', async () => iii.call({ function_id: 'out::z', payload: data }))
+})
+"#,
+        )],
+    );
+    let found = scan_json(&folder);
+    let owners = callers(&found, "out::z");
+    assert!(
+        owners
+            .as_array()
+            .expect("owners")
+            .contains(&json!("w::main")),
+        "{owners}"
+    );
 }

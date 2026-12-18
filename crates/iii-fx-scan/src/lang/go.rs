@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Result, anyhow};
 
-use super::{Lang, Site, TypeDefinition, bound, fn_id};
+use super::{Lang, Site, TypeDefinition, bound, fn_id, is_field, walk_down};
 use crate::Bindings;
 use crate::tree::{N, last_part, strip_chars, text, unquote};
 use crate::value::{dict_set, effect_field, value_of};
@@ -83,17 +83,11 @@ pub(super) fn function_name(node: N) -> Option<String> {
 /// The names that the file uses as a value (see `Held::values`): each name
 /// but the callee of a call and the name of a `func`.
 pub(super) fn values(root: N, out: &mut HashSet<String>) {
-    for node in root.walk() {
-        if node.kind() != "identifier" {
-            continue;
-        }
-        let Some(parent) = node.parent() else {
-            continue;
-        };
-        let named = |kind: &str, field: &str| {
-            parent.kind() == kind && parent.field(field).is_some_and(|f| f.same(node))
-        };
-        if named("call_expression", "function") || named("function_declaration", "name") {
+    for (node, parent, _) in walk_down(root, &[]) {
+        if node.kind() != "identifier"
+            || is_field(node, parent, "call_expression", "function")
+            || is_field(node, parent, "function_declaration", "name")
+        {
             continue;
         }
         out.insert(node.text());

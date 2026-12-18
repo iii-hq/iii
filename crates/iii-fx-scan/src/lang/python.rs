@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Result, anyhow};
 
-use super::{Id, Lang, Param, Site, TypeDefinition, bound};
+use super::{Id, Lang, Param, Site, TypeDefinition, bound, is_field, walk_down};
 use crate::Bindings;
 use crate::tree::{N, last_part, text, unquote, within};
 use crate::value::{dict_set, effect_field, effect_kind, value_of};
@@ -126,47 +126,19 @@ pub(super) fn at_top(node: N) -> bool {
     scope_around(node).is_none()
 }
 
-/// The import statement around a node, or None.
-fn import_around(node: N) -> Option<N> {
-    let mut part = Some(node);
-    while let Some(p) = part {
-        if p.is(&[
-            "import_statement",
-            "import_from_statement",
-            "future_import_statement",
-        ]) {
-            return Some(p);
-        }
-        part = p.parent();
-    }
-    None
-}
-
-fn in_import(node: N) -> bool {
-    import_around(node).is_some()
-}
-
 /// The names that the file uses as a value (see `Held::values`): each name
 /// but the callee of a call, a member name, the name of a `def`, a `class`, a
 /// keyword argument or of the target of an assignment, and a name in an import.
 pub(super) fn values(root: N, out: &mut HashSet<String>) {
-    let is = |node: N, parent: N, kind: &str, field: &str| {
-        parent.kind() == kind && parent.field(field).is_some_and(|f| f.same(node))
-    };
-    for node in root.walk() {
-        if node.kind() != "identifier" {
-            continue;
-        }
-        let Some(parent) = node.parent() else {
-            continue;
-        };
-        if is(node, parent, "call", "function")
-            || is(node, parent, "attribute", "attribute")
-            || is(node, parent, "function_definition", "name")
-            || is(node, parent, "class_definition", "name")
-            || is(node, parent, "keyword_argument", "name")
-            || is(node, parent, "assignment", "left")
-            || in_import(node)
+    for (node, parent, import) in walk_down(root, &IMPORTS) {
+        if node.kind() != "identifier"
+            || import.is_some()
+            || is_field(node, parent, "call", "function")
+            || is_field(node, parent, "attribute", "attribute")
+            || is_field(node, parent, "function_definition", "name")
+            || is_field(node, parent, "class_definition", "name")
+            || is_field(node, parent, "keyword_argument", "name")
+            || is_field(node, parent, "assignment", "left")
         {
             continue;
         }
@@ -174,29 +146,32 @@ pub(super) fn values(root: N, out: &mut HashSet<String>) {
     }
 }
 
+const IMPORTS: [&str; 3] = [
+    "import_statement",
+    "import_from_statement",
+    "future_import_statement",
+];
+
 /// The names in the imports of the file, into `imported`. True when the file
 /// imports a module by a computed name (see `Held::dynamic`).
 pub(crate) fn imports(root: N, imported: &mut HashSet<String>) -> bool {
     let mut dynamic = false;
-    for node in root.walk() {
+    for (node, parent, import) in walk_down(root, &IMPORTS) {
         if node.kind() != "identifier" {
             continue;
         }
         let name = node.text();
-        let import = import_around(node);
         if import.is_some() {
             imported.insert(name.clone());
         }
         // `sys.modules`, `from sys import modules`.
         let sys_modules = name == "modules"
-            && (node.parent().is_some_and(|p| {
-                p.kind() == "attribute"
-                    && p.field("attribute").is_some_and(|a| a.same(node))
-                    && text(p.field("object")) == "sys"
-            }) || import.is_some_and(|statement| {
-                statement.kind() == "import_from_statement"
-                    && text(statement.field("module_name")) == "sys"
-            }));
+            && ((is_field(node, parent, "attribute", "attribute")
+                && parent.is_some_and(|p| text(p.field("object")) == "sys"))
+                || import.is_some_and(|statement| {
+                    statement.kind() == "import_from_statement"
+                        && text(statement.field("module_name")) == "sys"
+                }));
         dynamic |= sys_modules
             || [
                 "importlib",

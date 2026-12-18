@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 use anyhow::Result;
 use regex::Regex;
 
-use super::{Lang, Site, TypeDefinition, bound, fn_id};
+use super::{Lang, Site, TypeDefinition, bound, fn_id, is_field, walk_down};
 use crate::Bindings;
 use crate::tree::{N, strip_chars, text, unquote, within};
 use crate::value::{effect_kind, value_of};
@@ -99,47 +99,28 @@ pub(super) fn exported(node: N) -> bool {
 /// and each `{ save }`, but the callee of a call, the name of a function, a
 /// class or a variable, and a name in an import.
 pub(super) fn values(root: N, out: &mut HashSet<String>) {
-    for node in root.walk() {
-        if !node.is(&["identifier", "shorthand_property_identifier"]) {
-            continue;
-        }
-        let Some(parent) = node.parent() else {
-            continue;
-        };
-        let named = |kinds: &[&str], field: &str| {
-            parent.is(kinds) && parent.field(field).is_some_and(|f| f.same(node))
-        };
-        if named(&["call_expression"], "function")
-            || named(
-                &[
-                    "function_declaration",
-                    "generator_function_declaration",
-                    "function_expression",
-                    "function",
-                    "generator_function",
-                    "class_declaration",
-                    "class",
-                    "variable_declarator",
-                ],
-                "name",
-            )
-            || in_import(node)
+    const NAMED: [&str; 8] = [
+        "function_declaration",
+        "generator_function_declaration",
+        "function_expression",
+        "function",
+        "generator_function",
+        "class_declaration",
+        "class",
+        "variable_declarator",
+    ];
+    for (node, parent, import) in walk_down(root, &["import_statement"]) {
+        if !node.is(&["identifier", "shorthand_property_identifier"])
+            || import.is_some()
+            || is_field(node, parent, "call_expression", "function")
+            || NAMED
+                .iter()
+                .any(|kind| is_field(node, parent, kind, "name"))
         {
             continue;
         }
         out.insert(node.text());
     }
-}
-
-fn in_import(node: N) -> bool {
-    let mut part = Some(node);
-    while let Some(p) = part {
-        if p.kind() == "import_statement" {
-            return true;
-        }
-        part = p.parent();
-    }
-    false
 }
 
 pub(super) fn params(node: N) -> Vec<String> {
