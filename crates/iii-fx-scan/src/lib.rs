@@ -46,7 +46,9 @@
 //! one whose name the code uses as a value, a Python function with a
 //! decorator, or one that another module can import (Python: a module that
 //! an import names, Go: an exported function of a package that is not
-//! `main`, JavaScript: an `export`). So
+//! `main`, JavaScript: an `export`). The handler of a registration, and of
+//! the `fn` decorator, is not such a value: the SDK gets it, and `os.environ`
+//! is not the handler `environ`. So
 //! `Path(p).read_text()` does not reach a local `def read_text`, and
 //! `events.register("a", f)` is not a call of a local helper `register`.
 //! Rust finds a function as rustc does.

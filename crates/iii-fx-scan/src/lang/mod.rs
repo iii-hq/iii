@@ -22,7 +22,7 @@ use std::rc::Rc;
 use anyhow::Result;
 
 use crate::Bindings;
-use crate::tree::{N, object_of, starts_upper, strip_chars, text};
+use crate::tree::{N, object_of, starts_upper, strip_chars, text, unquote};
 use crate::value::{Dict, Value};
 
 /// A parameter of a function, as a caller fills it.
@@ -72,6 +72,11 @@ pub(crate) struct Held {
     /// Python: an import by a computed name (`importlib`, `__import__`,
     /// `sys.modules`, `__main__`): each module of the worker can be an object.
     pub(crate) dynamic: bool,
+    /// The handlers of the registrations (`iii.register_function("a::b", save)`)
+    /// and the decorators of the `fn` definitions (`@fn`): there the SDK gets
+    /// the function, and no object of the worker holds it by its name. So a
+    /// handler named `environ` is not `os.environ`.
+    pub(crate) registered: HashSet<Span>,
 }
 
 /// A node by its place: (file, first byte, end byte).
@@ -309,7 +314,13 @@ impl Lang {
     /// or when it is in a module that another one imports (`exported`, and an
     /// `export` in JavaScript).
     /// So `Path(p).read_text()` does not find a local `def read_text`.
-    pub(crate) fn definition_keys(self, node: N, exported: bool, held: &Held) -> Vec<Key> {
+    pub(crate) fn definition_keys(
+        self,
+        node: N,
+        file: usize,
+        exported: bool,
+        held: &Held,
+    ) -> Vec<Key> {
         if self == Lang::Rust {
             return rust::definition_keys(node);
         }
@@ -320,7 +331,11 @@ impl Lang {
         let (method, in_module) = match self {
             Lang::Python => (
                 python::in_class_body(node),
-                (exported && python::at_top(node)) || python::decorated(node),
+                (exported && python::at_top(node))
+                    || python::decorated(node, |decorator| {
+                        held.registered
+                            .contains(&(file, decorator.start(), decorator.end()))
+                    }),
             ),
             Lang::Go => (
                 node.kind() == "method_declaration",
@@ -398,13 +413,127 @@ impl Lang {
         }
     }
 
-    /// The names that the code of a file uses as a value, into `out` (see [`Held`]).
-    pub(crate) fn values(self, root: N, out: &mut HashSet<(Lang, String)>) {
+    /// The names that the imports of a file bind to a module that is not the
+    /// SDK: a registration on one of them (`functions.register_function(..)`
+    /// of SQLAlchemy) does not give its handler to the SDK.
+    pub(crate) fn other_imports(self, root: N) -> HashSet<String> {
+        let mut out = HashSet::new();
+        for node in root.walk() {
+            match (self, node.kind()) {
+                (Lang::Python, "import_statement") => {
+                    for part in node.named() {
+                        let (module, bound) = match part.kind() {
+                            "aliased_import" => {
+                                (text(part.field("name")), text(part.field("alias")))
+                            }
+                            _ => {
+                                let module = part.text();
+                                let first =
+                                    module.split('.').next().unwrap_or_default().to_string();
+                                (module, first)
+                            }
+                        };
+                        if module.split('.').next() != Some(python::SDK) {
+                            out.insert(bound);
+                        }
+                    }
+                }
+                (Lang::Python, "import_from_statement") => {
+                    let module = text(node.field("module_name"));
+                    if module.split('.').next() == Some(python::SDK) {
+                        continue;
+                    }
+                    for part in node.named().into_iter().skip(1) {
+                        match part.kind() {
+                            "aliased_import" => out.insert(text(part.field("alias"))),
+                            "dotted_name" => out.insert(part.text()),
+                            _ => continue,
+                        };
+                    }
+                }
+                (Lang::JavaScript, "import_statement") => {
+                    if unquote(node.field("source")).as_deref() == Some(javascript::SDK) {
+                        continue;
+                    }
+                    for clause in node
+                        .named()
+                        .into_iter()
+                        .filter(|n| n.kind() == "import_clause")
+                    {
+                        for part in clause.walk() {
+                            if part.kind() == "identifier" {
+                                out.insert(part.text());
+                            }
+                        }
+                    }
+                }
+                (Lang::JavaScript, "variable_declarator") => {
+                    let Some(value) = node.field("value") else {
+                        continue;
+                    };
+                    let required = value.kind() == "call_expression"
+                        && text(value.field("function")) == "require";
+                    let source = value
+                        .field("arguments")
+                        .and_then(|args| args.named().first().copied())
+                        .and_then(|first| unquote(Some(first)));
+                    if !required || source.as_deref() == Some(javascript::SDK) {
+                        continue;
+                    }
+                    for part in node.field("name").map(N::walk).into_iter().flatten() {
+                        if part.is(&["identifier", "shorthand_property_identifier_pattern"]) {
+                            out.insert(part.text());
+                        }
+                    }
+                }
+                (Lang::Go, "import_spec") => {
+                    let path = unquote(node.field("path")).unwrap_or_default();
+                    if path == go::SDK {
+                        continue;
+                    }
+                    let bound = match node.field("name") {
+                        Some(alias) => alias.text(),
+                        None => path.rsplit('/').next().unwrap_or_default().to_string(),
+                    };
+                    out.insert(bound);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The name at the start of the receiver of a call: `iii` of
+    /// `iii.register_function(..)`, `self` of `self.client.registerFunction(..)`.
+    pub(crate) fn receiver_root(self, call: N) -> Option<String> {
+        let mut part = call.field("function")?;
+        loop {
+            let object = match (self, part.kind()) {
+                (Lang::Python, "attribute") => part.field("object"),
+                (Lang::JavaScript, "member_expression") => part.field("object"),
+                (Lang::Go, "selector_expression") => part.field("operand"),
+                (Lang::Rust, "field_expression") => part.field("value"),
+                _ => return part.is(&["identifier", "this"]).then(|| part.text()),
+            };
+            part = object?;
+        }
+    }
+
+    /// The names that the code of a file uses as a value, into `out` (see
+    /// [`Held`]); not the handler of a registration (`held.registered`).
+    pub(crate) fn values(
+        self,
+        root: N,
+        file: usize,
+        registered: &HashSet<Span>,
+        out: &mut HashSet<(Lang, String)>,
+    ) {
         let mut names = HashSet::new();
+        let handler = |node: N| registered.contains(&(file, node.start(), node.end()));
         match self {
-            Lang::JavaScript => javascript::values(root, &mut names),
-            Lang::Python => python::values(root, &mut names),
-            Lang::Go => go::values(root, &mut names),
+            Lang::JavaScript => javascript::values(root, &handler, &mut names),
+            Lang::Python => python::values(root, &handler, &mut names),
+            Lang::Go => go::values(root, &handler, &mut names),
             Lang::Rust => {}
         }
         out.extend(names.into_iter().map(|name| (self, name)));

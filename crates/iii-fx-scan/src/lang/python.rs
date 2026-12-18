@@ -18,7 +18,7 @@ use crate::value::{dict_set, effect_field, effect_kind, value_of};
 /// The package of the library of `fx::generate`.
 const LIBRARY: &str = "worker_clients";
 /// The package of the SDK, which exports `fn`.
-const SDK: &str = "iii";
+pub(super) const SDK: &str = "iii";
 
 pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
     let mut out = Vec::new();
@@ -91,10 +91,15 @@ pub(super) fn in_class_body(node: N) -> bool {
     scope_around(node).is_some_and(|scope| scope.kind() == "class_definition")
 }
 
-/// The `def` has a decorator, which gets the function as a value and can put it in an object.
-pub(super) fn decorated(node: N) -> bool {
-    node.parent()
-        .is_some_and(|p| p.kind() == "decorated_definition")
+/// The `def` has a decorator, which gets the function as a value and can put
+/// it in an object; not the `fn` decorator of the SDK (`sdk`).
+pub(super) fn decorated(node: N, sdk: impl Fn(N) -> bool) -> bool {
+    node.parent().is_some_and(|p| {
+        p.kind() == "decorated_definition"
+            && p.named()
+                .into_iter()
+                .any(|d| d.kind() == "decorator" && !sdk(d))
+    })
 }
 
 /// The names in a class body, and in no function of it, into `out` as
@@ -129,7 +134,7 @@ pub(super) fn at_top(node: N) -> bool {
 /// The names that the file uses as a value (see `Held::values`): each name
 /// but the callee of a call, a member name, the name of a `def`, a `class`, a
 /// keyword argument or of the target of an assignment, and a name in an import.
-pub(super) fn values(root: N, out: &mut HashSet<String>) {
+pub(super) fn values(root: N, handler: &dyn Fn(N) -> bool, out: &mut HashSet<String>) {
     for (node, parent, import) in walk_down(root, &IMPORTS) {
         if node.kind() != "identifier"
             || import.is_some()
@@ -140,6 +145,9 @@ pub(super) fn values(root: N, out: &mut HashSet<String>) {
             || is_field(node, parent, "keyword_argument", "name")
             || is_field(node, parent, "assignment", "left")
         {
+            continue;
+        }
+        if handler(node) {
             continue;
         }
         out.insert(node.text());

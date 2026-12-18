@@ -20,7 +20,7 @@ use crate::value::{effect_kind, value_of};
 /// The package of the library of `fx::generate`.
 const LIBRARY: &str = "worker-clients";
 /// The package of the SDK, which exports `fn`.
-const SDK: &str = "iii-sdk";
+pub(super) const SDK: &str = "iii-sdk";
 
 // The demo module of the bindings: `./workers.ts`. Python's `$` also matches before a last newline.
 static WORKERS_MODULE: LazyLock<Regex> =
@@ -98,7 +98,7 @@ pub(super) fn exported(node: N) -> bool {
 /// The names that the file uses as a value (see `Held::values`): each name,
 /// and each `{ save }`, but the callee of a call, the name of a function, a
 /// class or a variable, and a name in an import.
-pub(super) fn values(root: N, out: &mut HashSet<String>) {
+pub(super) fn values(root: N, handler: &dyn Fn(N) -> bool, out: &mut HashSet<String>) {
     const NAMED: [&str; 8] = [
         "function_declaration",
         "generator_function_declaration",
@@ -117,6 +117,9 @@ pub(super) fn values(root: N, out: &mut HashSet<String>) {
                 .iter()
                 .any(|kind| is_field(node, parent, kind, "name"))
         {
+            continue;
+        }
+        if handler(node) {
             continue;
         }
         out.insert(node.text());

@@ -864,3 +864,652 @@ fn main() {
         "{owners}"
     );
 }
+
+/// A registered handler is not a function that an object holds: the SDK gets
+/// it, and no object of the worker has it by its name. So `os.environ` is not
+/// the handler `environ`. The smoke worker `fxnames`: `whoami` does not reach
+/// `environ` or `read_text`.
+#[test]
+fn python_registered_handler_is_not_a_member() {
+    let folder = worker(
+        "python-outside-module",
+        &[(
+            "main.py",
+            r#"import os
+import platform
+from pathlib import Path
+
+from iii import register_worker
+
+worker = register_worker()
+
+
+def read_text(path):
+    with open(path) as handle:
+        return handle.read(10)
+
+
+def environ(payload):
+    return {"names": sorted(os.environ)}
+
+
+def whoami(payload):
+    return {
+        "kernel": platform.release(),
+        "proc_version": Path("/proc/version").read_text().strip() if os.path.exists("/proc/version") else None,
+        "worker": os.environ.get("III_WORKER_NAME"),
+    }
+
+
+def proc(payload):
+    base = "/proc"
+    return {"exists": os.path.exists(os.path.join(base, "version"))}
+
+
+worker.register_function("fxnames::whoami", whoami)
+worker.register_function("fxnames::environ", environ)
+worker.register_function("fxnames::proc", proc)
+"#,
+        )],
+    );
+    let found = scan_json(&folder);
+    assert_eq!(
+        found["functions"]["fxnames::whoami"],
+        json!([["main.py", 19, 24], ["main.py", 32, 32]])
+    );
+}
+
+/// What a member of a module still reaches: a local function that the worker
+/// puts in that module (in another file, through another name, a name that
+/// two imports bind, or a subscript), passes to a call of it, or that a
+/// decorator of it gets; a member of a member, or of what a call returns; and
+/// a module of the worker that has the name of an outside one.
+#[test]
+fn python_member_that_holds_a_local_function() {
+    let folder = worker(
+        "python-outside-module-held",
+        &[
+            (
+                "main.py",
+                r#"import json as js
+import json
+import requests
+import simplejson
+import threading
+import registry_lib
+import plugin_lib
+import urllib3
+import lib_ns
+
+import helpers
+from iii import register_worker
+
+iii = register_worker()
+
+
+def post(data):
+    iii.call({"function_id": "out::other-file", "payload": data})
+
+
+def dumps(data):
+    iii.call({"function_id": "out::alias", "payload": data})
+
+
+def loads(data):
+    iii.call({"function_id": "out::two-imports", "payload": data})
+
+
+def request(data):
+    iii.call({"function_id": "out::subscript", "payload": data})
+
+
+def save(data):
+    iii.call({"function_id": "out::passed", "payload": data})
+
+
+@plugin_lib.register
+def flush(data):
+    iii.call({"function_id": "out::decorator", "payload": data})
+
+
+def deep(data):
+    iii.call({"function_id": "out::deep", "payload": data})
+
+
+class Job(threading.Thread):
+    def report(self, data):
+        iii.call({"function_id": "out::returned", "payload": data})
+
+
+js.dumps = dumps
+urllib3.__dict__["request"] = request
+registry_lib.register(save)
+ns = lib_ns.registry
+ns.deep = deep
+
+
+def handler(payload):
+    requests.post(payload)
+    json.dumps(payload)
+    simplejson.loads(payload)
+    urllib3.request(payload)
+    registry_lib.save(payload)
+    plugin_lib.flush(payload)
+    lib_ns.registry.deep(payload)
+    threading.current_thread().report(payload)
+    helpers.environ(payload)
+
+
+iii.register_function("w::handler", handler)
+"#,
+            ),
+            (
+                "patch.py",
+                r#"import requests
+
+from main import loads, post
+
+try:
+    import ujson as fastjson
+except ImportError:
+    import simplejson as fastjson
+
+requests.post = post
+fastjson.loads = loads
+"#,
+            ),
+            (
+                "helpers.py",
+                r#"from iii import register_worker
+
+iii = register_worker()
+
+
+def environ(data):
+    iii.call({"function_id": "out::own", "payload": data})
+"#,
+            ),
+        ],
+    );
+    let found = scan_json(&folder);
+    for target in [
+        "out::other-file",
+        "out::alias",
+        "out::two-imports",
+        "out::subscript",
+        "out::passed",
+        "out::decorator",
+        "out::deep",
+        "out::returned",
+        "out::own",
+    ] {
+        let owners = callers(&found, target);
+        assert!(
+            owners
+                .as_array()
+                .expect("owners")
+                .contains(&json!("w::handler")),
+            "{target}: {owners}"
+        );
+    }
+}
+
+/// Python: a module that the code imports by a computed name can be any module
+/// of the worker: a member call reaches each free function of its name.
+#[test]
+fn python_dynamic_import_reaches_each_free_function() {
+    let folder = worker(
+        "python-outside-dynamic",
+        &[
+            (
+                "main.py",
+                r#"import importlib
+import os
+
+from iii import register_worker
+
+iii = register_worker()
+
+
+def handler(payload):
+    importlib.import_module("plugins").plug(payload)
+    os.plug(payload)
+
+
+iii.register_function("w::handler", handler)
+"#,
+            ),
+            (
+                "plugins.py",
+                r#"from iii import register_worker
+
+iii = register_worker()
+
+
+def plug(data):
+    iii.call({"function_id": "out::dynamic", "payload": data})
+"#,
+            ),
+        ],
+    );
+    let owners = callers(&scan_json(&folder), "out::dynamic");
+    assert!(
+        owners
+            .as_array()
+            .expect("owners")
+            .contains(&json!("w::handler")),
+        "{owners}"
+    );
+}
+
+/// JavaScript: `os.platform()` of `import * as os from 'os'` is not the
+/// registered handler `platform`; the same for `path.join` of `node:path` and
+/// `fs.readFileSync` of `require('fs')`.
+#[test]
+fn javascript_registered_handler_is_not_a_member() {
+    let folder = worker(
+        "javascript-outside-module",
+        &[(
+            "worker.js",
+            r#"import * as os from 'os'
+import * as path from 'node:path'
+const fs = require('fs')
+import { registerWorker } from 'iii-sdk'
+
+const iii = registerWorker(process.env.III_URL)
+
+function platform() {
+  return iii.call({ function_id: 'out::platform', payload: {} })
+}
+
+function join() {
+  return iii.call({ function_id: 'out::join', payload: {} })
+}
+
+function readFileSync() {
+  return iii.call({ function_id: 'out::read', payload: {} })
+}
+
+iii.registerFunction('w::whoami', async () => [os.platform(), path.join('/a', 'b'), fs.readFileSync('/proc/version')])
+iii.registerFunction('w::platform', platform)
+iii.registerFunction('w::join', join)
+iii.registerFunction('w::read', readFileSync)
+"#,
+        )],
+    );
+    let found = scan_json(&folder);
+    for target in ["out::platform", "out::join", "out::read"] {
+        let owners = callers(&found, target);
+        assert!(
+            !owners
+                .as_array()
+                .expect("owners")
+                .contains(&json!("w::whoami")),
+            "{target}: {owners}"
+        );
+    }
+}
+
+/// Go: `os.Getenv` is not the registered handler `Getenv` of package main.
+#[test]
+fn go_registered_handler_is_not_a_member() {
+    let folder = worker(
+        "go-outside-package",
+        &[
+            ("go.mod", "module example.com/w\n\ngo 1.22\n"),
+            (
+                "main.go",
+                r#"package main
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+
+	iii "github.com/iii-hq/iii/sdk/packages/go/iii"
+)
+
+var client = iii.RegisterWorker("ws://localhost:49134")
+
+func Getenv(ctx context.Context, data json.RawMessage) (any, error) {
+	client.Call(ctx, iii.CallRequest{FunctionID: "out::getenv"})
+	return nil, nil
+}
+
+func whoami(ctx context.Context, data json.RawMessage) (any, error) {
+	return os.Getenv("III_WORKER_NAME"), nil
+}
+
+func main() {
+	client.RegisterFunction("w::whoami", whoami)
+	client.RegisterFunction("w::getenv", Getenv)
+}
+"#,
+            ),
+        ],
+    );
+    let owners = callers(&scan_json(&folder), "out::getenv");
+    assert!(
+        !owners
+            .as_array()
+            .expect("owners")
+            .contains(&json!("w::whoami")),
+        "{owners}"
+    );
+}
+
+/// JavaScript: what a member of a module still reaches: a function that
+/// another file puts in it (also through a `require` with no name or a
+/// subscript), a module that a path alias names, a global of Node, and a name
+/// that a parameter takes again.
+#[test]
+fn javascript_member_that_holds_a_local_function() {
+    let folder = worker(
+        "javascript-outside-module-held",
+        &[
+            (
+                "package.json",
+                r#"{"name": "w", "dependencies": {"axios": "^1", "some-store": "^1"}}"#,
+            ),
+            (
+                "worker.js",
+                r#"import axios from 'axios'
+import * as store from 'some-store'
+import * as lib from '@lib/store'
+import * as zlib from 'zlib'
+import * as dns from 'dns'
+import process from 'node:process'
+import { registerWorker } from 'iii-sdk'
+
+const iii = registerWorker(process.env.III_URL)
+
+export function post(data) {
+  return iii.call({ function_id: 'out::other-file', payload: data })
+}
+
+export function gzip(data) {
+  return iii.call({ function_id: 'out::loose-require', payload: data })
+}
+
+export function lookup(data) {
+  return iii.call({ function_id: 'out::subscript', payload: data })
+}
+
+export function hook(data) {
+  return iii.call({ function_id: 'out::global', payload: data })
+}
+
+class Store {
+  save(data) {
+    return iii.call({ function_id: 'out::shadow', payload: data })
+  }
+}
+
+function handler({ store }, data) {
+  axios.post(data)
+  lib.keep(data)
+  zlib.gzip(data)
+  dns.lookup(data)
+  process.hook(data)
+  return store.save(data)
+}
+
+iii.registerFunction('w::handler', async (data) => handler({ store: new Store() }, data))
+"#,
+            ),
+            (
+                "patch.js",
+                "import axios from 'axios'
+import * as dns from 'dns'
+import { post, gzip, lookup, hook } from './worker.js'
+
+axios.post = post
+require('zlib').gzip = gzip
+dns['lookup'] = lookup
+process.hook = hook
+",
+            ),
+            (
+                "src/lib/store.js",
+                r#"import { registerWorker } from 'iii-sdk'
+
+const iii = registerWorker(process.env.III_URL)
+
+export function keep(data) {
+  return iii.call({ function_id: 'out::alias', payload: data })
+}
+"#,
+            ),
+        ],
+    );
+    let found = scan_json(&folder);
+    for target in [
+        "out::other-file",
+        "out::shadow",
+        "out::alias",
+        "out::loose-require",
+        "out::subscript",
+        "out::global",
+    ] {
+        let owners = callers(&found, target);
+        assert!(
+            owners
+                .as_array()
+                .expect("owners")
+                .contains(&json!("w::handler")),
+            "{target}: {owners}"
+        );
+    }
+}
+
+/// Go: what a member of a package still reaches: an object that a call
+/// returns, and a package of the worker whose `go.mod` is above the folder.
+#[test]
+fn go_member_that_holds_a_local_object() {
+    let root = worker(
+        "go-outside-package-held",
+        &[
+            ("go.mod", "module myworker\n\ngo 1.22\n"),
+            (
+                "svc/main.go",
+                r#"package main
+
+import (
+	"context"
+	"encoding/json"
+
+	"github.com/samber/lo"
+	"myworker/svc/helpers"
+	iii "github.com/iii-hq/iii/sdk/packages/go/iii"
+)
+
+var client = iii.RegisterWorker("ws://localhost:49134")
+
+type store struct{}
+
+func (s store) Save(ctx context.Context) {
+	client.Call(ctx, iii.CallRequest{FunctionID: "out::returned"})
+}
+
+func newStore() (store, error) { return store{}, nil }
+
+func run(ctx context.Context, data json.RawMessage) (any, error) {
+	lo.Must(newStore()).Save(ctx)
+	helpers.Flush(ctx)
+	return nil, nil
+}
+
+func main() {
+	client.RegisterFunction("w::run", run)
+}
+"#,
+            ),
+            (
+                "svc/helpers/helpers.go",
+                r#"package helpers
+
+import (
+	"context"
+
+	iii "github.com/iii-hq/iii/sdk/packages/go/iii"
+)
+
+var client = iii.RegisterWorker("ws://localhost:49134")
+
+func Flush(ctx context.Context) {
+	client.Call(ctx, iii.CallRequest{FunctionID: "out::own"})
+}
+"#,
+            ),
+        ],
+    );
+    let found = scan_json(&root.join("svc"));
+    for target in ["out::returned", "out::own"] {
+        let owners = callers(&found, target);
+        assert!(
+            owners
+                .as_array()
+                .expect("owners")
+                .contains(&json!("w::run")),
+            "{target}: {owners}"
+        );
+    }
+}
+
+/// Python: a handler of the `fn` decorator of the SDK is not held either; a
+/// handler that the worker also puts in an object is.
+#[test]
+fn python_fn_handler_is_not_a_member() {
+    let folder = worker(
+        "python-fn-handler",
+        &[(
+            "main.py",
+            r#"import os
+import types
+
+from iii import fn, register_worker
+
+iii = register_worker()
+
+
+@fn
+def environ(payload):
+    iii.call({"function_id": "out::environ", "payload": payload})
+
+
+def getcwd(payload):
+    iii.call({"function_id": "out::getcwd", "payload": payload})
+
+
+holder = types.SimpleNamespace(getcwd=getcwd)
+
+
+def whoami(payload):
+    return [os.environ.get("HOME"), holder.getcwd(payload)]
+
+
+iii.register_function("w::whoami", whoami)
+iii.register_function("w::getcwd", getcwd)
+"#,
+        )],
+    );
+    let found = scan_json(&folder);
+    let environ = callers(&found, "out::environ");
+    assert!(
+        !environ
+            .as_array()
+            .expect("owners")
+            .contains(&json!("w::whoami")),
+        "{environ}"
+    );
+    let getcwd = callers(&found, "out::getcwd");
+    assert!(
+        getcwd
+            .as_array()
+            .expect("owners")
+            .contains(&json!("w::whoami")),
+        "{getcwd}"
+    );
+}
+
+/// A `register_function` that is not the SDK's can keep its handler by its
+/// name: a registration on an import of another module
+/// (`functions.register_function` of SQLAlchemy), and a worker that defines
+/// its own `register_function` (a wrapper). The handler stays held.
+#[test]
+fn python_registration_that_is_not_the_sdk_holds_its_handler() {
+    let other_module = worker(
+        "python-registration-other-module",
+        &[(
+            "main.py",
+            r#"from sqlalchemy.sql import func, functions
+
+from iii import register_worker
+
+iii = register_worker()
+
+
+def environ(payload):
+    iii.call({"function_id": "out::sql", "payload": payload})
+
+
+functions.register_function("environ", environ)
+
+
+def whoami(payload):
+    return func.environ(payload)
+
+
+iii.register_function("w::whoami", whoami)
+"#,
+        )],
+    );
+    let owners = callers(&scan_json(&other_module), "out::sql");
+    assert!(
+        owners
+            .as_array()
+            .expect("owners")
+            .contains(&json!("w::whoami")),
+        "{owners}"
+    );
+    let wrapper = worker(
+        "python-registration-wrapper",
+        &[(
+            "main.py",
+            r#"from iii import register_worker
+
+
+class App:
+    def __init__(self):
+        self.client = register_worker()
+
+    def register_function(self, function_id, handler):
+        setattr(self, handler.__name__, handler)
+        self.client.register_function(function_id, handler)
+
+
+app = App()
+
+
+def environ(payload):
+    app.client.call({"function_id": "out::wrapper", "payload": payload})
+
+
+def whoami(payload):
+    return app.environ(payload)
+
+
+app.register_function("w::environ", environ)
+app.register_function("w::whoami", whoami)
+"#,
+        )],
+    );
+    let owners = callers(&scan_json(&wrapper), "out::wrapper");
+    assert!(
+        owners
+            .as_array()
+            .expect("owners")
+            .contains(&json!("w::whoami")),
+        "{owners}"
+    );
+}
