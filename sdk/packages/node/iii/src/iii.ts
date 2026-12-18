@@ -52,6 +52,7 @@ const MAX_JSON_MESSAGE_BYTES = 64 * 1024 * 1024
 
 import type { HttpInvocationConfig } from '@iii-dev/helpers/http'
 import {
+  currentSpanIsRecording,
   extractContext,
   getLogger,
   initOtel,
@@ -147,6 +148,7 @@ import {
   mapStreams,
   wireRef,
 } from './stream-walk'
+import { recordsPayloads, tracePayloadsEnabled, tracePayloadsRule } from './trace-payloads'
 import type {
   FunctionRef,
   HandlerOutcome,
@@ -601,9 +603,9 @@ class Sdk implements IIIClient {
       throw new Error(`function id already registered: ${functionId}`)
     }
 
-    // `localDispatch` is this SDK's alone; `private: false` and
-    // `observable: true` are the defaults and are not sent.
-    const { localDispatch, private: isPrivate, observable, ...wireOptions } = options ?? {}
+    // `localDispatch` and `tracePayloads` are this SDK's alone; `private: false`
+    // and `observable: true` are the defaults and are not sent.
+    const { localDispatch, tracePayloads, private: isPrivate, observable, ...wireOptions } = options ?? {}
     const registration = {
       ...wireOptions,
       ...(isPrivate === true ? { private: true } : {}),
@@ -634,7 +636,7 @@ class Sdk implements IIIClient {
     const observe = new FunctionObservers(functionId, localDispatch !== false, isHandler, this.observeHost)
     const fn: RemoteFunctionData = { message: fullMessage, observe }
     if (isHandler) {
-      fn.handler = this.wrapHandler(functionId, handlerOrInvocation as RemoteFunctionHandler)
+      fn.handler = this.wrapHandler(functionId, handlerOrInvocation as RemoteFunctionHandler, tracePayloads)
     }
     this.functions.set(functionId, fn)
     if (this.mayRegister(functionId, fn)) {
@@ -684,17 +686,20 @@ class Sdk implements IIIClient {
 
   /**
    * The user handler wrapped for the SDK: its `execute <fn>` span, the payload
-   * events, and `settle`, which runs inside them (the call's delivery).
+   * events, and `settle`, which runs inside them (the call's delivery). The
+   * call's input and output are recorded on the span unless the process or the
+   * function's `tracePayloads` says no.
    */
-  private wrapHandler(functionId: string, handler: RemoteFunctionHandler): RemoteFunctionData['handler'] {
+  private wrapHandler(
+    functionId: string,
+    handler: RemoteFunctionHandler,
+    tracePayloadsOption: RegisterFunctionOptions['tracePayloads'],
+  ): RemoteFunctionData['handler'] {
+    const rule = tracePayloadsRule(tracePayloadsOption)
     return async (input, metadata, traceparent, baggage, settle) => {
-      const tracePayloads = !(
-        process.env.III_DISABLE_TRACE_PAYLOADS === '1' ||
-        process.env.III_DISABLE_TRACE_PAYLOADS?.toLowerCase() === 'true'
-      )
-      const payloadMaxBytes = resolveMaxBytesFromEnv()
-
       const runHandler = async () => {
+        const tracePayloads = recordsPayloads(currentSpanIsRecording(), tracePayloadsEnabled(), rule, input)
+        const payloadMaxBytes = tracePayloads ? resolveMaxBytesFromEnv() : 0
         if (tracePayloads) {
           const { json, truncated } = redactAndTruncate(input, payloadMaxBytes)
           recordSpanEvent('iii.invocation.input', {
