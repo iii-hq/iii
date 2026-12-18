@@ -173,7 +173,7 @@ def test_failed_connect_flush_keeps_the_frames_not_tried(engine_factory, connect
     # The queued call to another worker fails on the dead socket; the own call after it is kept.
     engine = engine_factory(FEATURES)
     engine.on_frame = answer_calls
-    client = connect(engine, reconnection_config=ReconnectionConfig(initial_delay_ms=100, jitter_factor=0.0))
+    client = connect(engine, reconnection_config=ReconnectionConfig(initial_delay_ms=1000, max_delay_ms=1000, jitter_factor=0.0))
     client.register_function(NAME, lambda _: None)
     settle(client, engine)
     real_send_json = client._send_json
@@ -199,3 +199,25 @@ def test_failed_connect_flush_keeps_the_frames_not_tried(engine_factory, connect
     assert [f.get("function_id") for f in client._queue] == ["other::boom", NAME]
     assert own.result(5) == NAME
     assert failed
+
+
+def test_refused_registration_is_not_sent_again_by_a_call(engine_factory, connect) -> None:
+    # An engine without fx.publication.v1 refuses the function (another worker owns the id).
+    engine = engine_factory(["observe.v1", "observe.v2"])
+
+    def refuse(frame: dict[str, Any]) -> list[dict[str, Any]] | None:
+        if frame.get("type") == "registerfunction" and frame.get("id") == NAME:
+            return [{
+                "type": "registrationrejected", "code": "FUNCTION_NAMESPACE_CONFLICT",
+                "namespace": "default", "function_id": NAME, "owner_worker_id": "other",
+            }]
+        return answer_calls(frame)
+
+    engine.on_frame = refuse
+    client = connect(engine)
+    client.register_function(NAME, lambda _: None)
+    settle(client, engine)
+    for _ in range(3):
+        assert client.call({"function_id": NAME, "payload": {}, "timeout_ms": 5000}) == NAME
+    settle(client, engine)
+    assert len(sent(engine, 0)) == 1

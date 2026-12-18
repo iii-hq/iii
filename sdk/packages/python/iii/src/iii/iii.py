@@ -1314,8 +1314,11 @@ class III:
             # A call to a function of this worker goes out after the
             # registration (sent now if only scheduled) and the frames before it.
             function_id = data.get("function_id")
-            if isinstance(function_id, str) and function_id in self._functions:
-                self._sync_registration(function_id)
+            target = self._functions.get(function_id) if isinstance(function_id, str) else None
+            if target is not None:
+                state = cast(FunctionObservers, target.observe)
+                if self._connection_epoch not in (state.sent_epoch, state.released_epoch):
+                    self._sync_registration(cast(str, function_id))
             waited_epoch = self._connection_epoch
             if self._frame_sends:
                 await asyncio.wait(list(self._frame_sends))
