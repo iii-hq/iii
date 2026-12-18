@@ -101,6 +101,26 @@ pub struct ChildRecord {
     /// for any other child, and in state written before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed_run: Option<VmRecord>,
+    /// iii fx: the run of the last sealed start that became ready (its `sealed run ready` line),
+    /// as the adapter's receipt names it, whether the worker then registered or not. Kept after
+    /// the run ends, until another run of the worker becomes ready, for `compose::status`. Unlike
+    /// [`Self::sealed_run`], a confirmed stop does not clear it. A value that no longer reads is
+    /// dropped, so that it never fails the load of the state.
+    #[serde(
+        default,
+        deserialize_with = "lenient_seal_run",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_sealed_run: Option<iii_sandbox_contract::SealRun>,
+}
+
+/// iii fx: [`ChildRecord::last_sealed_run`], or `None` when the stored value does not read, as
+/// after a change of `SealRun`: it is shown only, and the state must still load.
+fn lenient_seal_run<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<iii_sandbox_contract::SealRun>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
 }
 
 /// One boot of a VM container: `instance` names it, so a call about an older
@@ -124,6 +144,7 @@ impl ChildRecord {
             started_at: now_unix(),
             last_error: None,
             sealed_run: None,
+            last_sealed_run: None,
         }
     }
 
@@ -136,7 +157,7 @@ impl ChildRecord {
             crate::lifecycle::Child::Process(process) => Self::from_supervised(process, status),
             // A sealed run has no local process; a new daemon never adopts it. Its boot is the
             // lifecycle's to add, which knows the adapter.
-            crate::lifecycle::Child::Sealed(_) => Self {
+            crate::lifecycle::Child::Sealed(run) => Self {
                 pid: None,
                 birth: None,
                 vm: None,
@@ -144,6 +165,7 @@ impl ChildRecord {
                 started_at: now_unix(),
                 last_error: None,
                 sealed_run: None,
+                last_sealed_run: Some(run.run().clone()),
             },
         }
     }
@@ -475,6 +497,7 @@ mod reconcile_tests {
             started_at: 1,
             last_error: Some("container 'mailer' was not ready after 2s".into()),
             sealed_run: None,
+            last_sealed_run: None,
         };
         assert_eq!(reconcile(&never_ran), Reconciliation::Stopped);
         // A restart that failed reuses the stopped record, dead pid and all.
@@ -537,6 +560,34 @@ mod reconcile_tests {
         assert_eq!(back.containers["api"].sealed_run, Some(boot));
     }
 
+    /// iii fx: the run of the last sealed start is an optional field. A state written before it
+    /// loads without it and writes none back; a record with it round-trips.
+    #[test]
+    fn the_last_sealed_run_is_optional_in_state_json() {
+        let old = r#"{"compose_path": "/srv/app/worker-compose.yaml", "namespace": "app", "containers": {"api": {"status": "stopped", "started_at": 1}}}"#;
+        let state: super::DaemonState = serde_json::from_str(old).unwrap();
+        assert_eq!(state.containers["api"].last_sealed_run, None);
+        let text = serde_json::to_string(&state).unwrap();
+        assert!(!text.contains("last_sealed_run"), "{text}");
+
+        let mut state = state;
+        let run: iii_sandbox_contract::SealRun = serde_json::from_value(serde_json::json!({
+            "vm_id": "vm-1", "instance": 3, "seal_id": "0123456789abcdef0123456789abcdef",
+        }))
+        .unwrap();
+        state.containers.get_mut("api").unwrap().last_sealed_run = Some(run.clone());
+        let text = serde_json::to_string(&state).unwrap();
+        let back: super::DaemonState = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, state);
+        assert_eq!(back.containers["api"].last_sealed_run, Some(run));
+
+        // A run that no longer reads is dropped; the state still loads.
+        let changed = text.replace("\"seal_id\"", "\"seal\"");
+        let back: super::DaemonState = serde_json::from_str(&changed).unwrap();
+        assert_eq!(back.containers["api"].last_sealed_run, None);
+        assert_eq!(back.containers["api"].status, ChildStatus::Stopped);
+    }
+
     #[test]
     fn a_vm_record_round_trips_and_reconciles_as_gone() {
         let record = ChildRecord {
@@ -552,6 +603,7 @@ mod reconcile_tests {
             started_at: 1,
             last_error: None,
             sealed_run: None,
+            last_sealed_run: None,
         };
         let text = serde_json::to_string(&record).unwrap();
         assert_eq!(serde_json::from_str::<ChildRecord>(&text).unwrap(), record);

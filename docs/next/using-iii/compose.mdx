@@ -858,7 +858,11 @@ Each worker has its `state`, `version` (the locked version, or `local` for a `pa
 `requested` selector, `pid`, `owned`, `log_path`, and `last_error` when there is one. `owned` is
 `false` for a worker the daemon knows about but did not start. A [sealed worker](#a-sealed-worker)
 with a run also has `boundary`: `vm` or `jail`, as the adapter's receipt states, until Compose
-revokes the seal of the run. See
+revokes the seal of the run. A worker that had a sealed run also has `sealed_run`: the
+`{vm_id, instance, seal_id}` of its last run that became ready (the `sealed run ready` line). It
+stays after that run ends or fails to register, until another run of the worker becomes ready, or
+until Compose forgets the worker (`compose::remove`, or a stop of the daemon). See
+[Read the refusals of a run](#read-the-refusals-of-a-run) and
 [What compose::status reports](../understanding-iii/compose#what-composestatus-reports).
 
 ```json
@@ -886,6 +890,19 @@ revokes the seal of the run. See
       "pid": 81240,
       "owned": true,
       "log_path": "/srv/app/.iii/compose/default/logs/api.log"
+    },
+    {
+      "container": "orders",
+      "state": "ready",
+      "version": "local",
+      "owned": true,
+      "log_path": "/srv/app/.iii/compose/default/logs/orders.log",
+      "boundary": "jail",
+      "sealed_run": {
+        "vm_id": "3f1c9a0e5b7d4c2a8e6f0b1d9c7a5e3f",
+        "instance": 1,
+        "seal_id": "9a4e2c7b1f0d8e6a5c3b2a1f0e9d8c7b"
+      }
     }
   ]
 }
@@ -1502,6 +1519,47 @@ the adapter, or an answer that names no run of its seal, keeps its code but runs
 the boot may still run. A restart of the adapter, or an edit, stops a worker that starts after such
 a worker, and does not start it again.
 
+##### Read the refusals of a run
+
+To read the refusals of a sealed run as the adapter gives them, call the adapter's
+`worker::seal-events`: `<adapter>::worker::seal-events`, where `<adapter>` is
+`engine.sandbox.adapter`, `sandbox-libkrun` by default. Call it in the project's namespace, the
+`namespace` of the `compose::status` answer.
+
+| Request field | Where to get it                                                                                                                                                                      |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `auth`        | The project token: `sandbox_token` in `<state_dir>/state.json`, a file that only its owner reads. Give it in `III_CALL_DEFAULTS`, never on the command line.                         |
+| `state_key`   | The hex SHA-256 of `state_dir`, a NUL byte, and the worker's key. `state_dir` is in the `compose::status` answer.                                                                    |
+| `run`         | The worker's `sealed_run` in `compose::status`, unchanged: `{vm_id, instance, seal_id}`. `seal_id` is a new value for each start. It identifies the run, and it is not a credential. |
+| `after`       | `0` for the first page, or the `next` of the last page that you read.                                                                                                                |
+
+```bash
+STATUS=$(iii call compose::status --namespace dev file=./worker-compose.yaml)
+NS=$(jq -r .namespace <<<"$STATUS")
+STATE_DIR=$(jq -r .state_dir <<<"$STATUS")
+RUN=$(jq -c '.containers[] | select(.container == "orders") | .sealed_run' <<<"$STATUS")
+STATE_KEY=$(printf '%s\0%s' "$STATE_DIR" orders | sha256sum | cut -d' ' -f1)
+FN=sandbox-libkrun::worker::seal-events
+DEFAULTS=$(jq -c --arg ns "$NS" --arg fn "$FN" '{($ns): {($fn): {auth: .sandbox_token}}}' \
+  "$STATE_DIR/state.json")
+III_CALL_DEFAULTS=$DEFAULTS iii call "$FN" --namespace "$NS" \
+  --json "{\"state_key\": \"$STATE_KEY\", \"run\": $RUN, \"after\": 0}"
+```
+
+The answer is `{run, events, next, dropped}`. Each event has only `sequence`, `at_ms`, `host`, and
+`port`. `dropped` counts the refusals after `after` that the page does not hold. `sandbox-libkrun`
+keeps only the last 128 refusals of a run, so a run with more refusals gives a `dropped` above `0`.
+Compose sends each page to the engine every 2 seconds, and the engine counts each refusal in the
+breach of the worker: see `engine::fx::breaches` in
+[Breaches](../reference/engine-protocol#breaches). After a stop, `sandbox-libkrun` answers with the
+last page of the run until the next start of the worker, or for 120 seconds. After that it answers
+[S300](../creating-workers/sandboxes#S300), and after the next start
+[S503](../creating-workers/sandboxes#S503). When it kept no last page for the run, it answers S300
+before the 120 seconds end. Read the page soon after the stop. The adapter keeps the page in its own
+process: a `compose::down` of the whole project also stops the adapter, and a restart of the adapter
+removes the page. To read the page after a stop, stop only the worker, such as with
+`iii call compose::down --namespace dev file=./worker-compose.yaml container=orders`.
+
 ### Worker fields
 
 Each key under `containers` is the name the worker registers under. It also names the container's
@@ -1966,14 +2024,14 @@ State is in `<project-dir>/.iii/compose/<namespace>/`, beside the canonical comp
 read-only project directory, set `III_COMPOSE_STATE_DIR` to a writable directory. Add
 `**/.iii/compose/` to `.gitignore`.
 
-| Path                 | Contents                                                      |
-| -------------------- | ------------------------------------------------------------- |
-| `engine.lock`        | Lock for the managed engine in this project and namespace.    |
-| `engine-config.yaml` | Generated engine configuration, removed after clean shutdown. |
-| `engine.log`         | Rotating stdout and stderr for the managed engine.            |
-| `state.json`         | Child process records for the project. Owner-only.            |
-| `config/`            | Resolved worker configuration files.                          |
-| `logs/`              | Rotating stdout and stderr for project workers.               |
+| Path                 | Contents                                                                                    |
+| -------------------- | ------------------------------------------------------------------------------------------- |
+| `engine.lock`        | Lock for the managed engine in this project and namespace.                                  |
+| `engine-config.yaml` | Generated engine configuration, removed after clean shutdown.                               |
+| `engine.log`         | Rotating stdout and stderr for the managed engine.                                          |
+| `state.json`         | Child process records for the project, and the project token (`sandbox_token`). Owner-only. |
+| `config/`            | Resolved worker configuration files.                                                        |
+| `logs/`              | Rotating stdout and stderr for project workers.                                             |
 
 See [Why state belongs to the project](../understanding-iii/compose#why-state-belongs-to-the-project)
 and [The project tree](../reference/vm-workers#the-project-tree).
