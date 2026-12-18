@@ -1185,8 +1185,11 @@ class Proof:
         facts["v1_left"] = [str(p) for p in V1_ROOT_STEP if p.exists()]
         if facts["v1_left"]:
             fails.append(f"the root step left v1 copies: {facts['v1_left']}")
-        facts["v1_loaded"] = self.v1_profiles_loaded()
-        if facts["v1_loaded"]:
+        apparmor = Path("/sys/kernel/security/apparmor").is_dir()
+        facts["v1_loaded"] = self.v1_profiles_loaded() if apparmor else []
+        if facts["v1_loaded"] is None:
+            fails.append("cannot read the loaded AppArmor profiles after the root step")
+        elif facts["v1_loaded"]:
             fails.append(f"the root step left v1 profiles loaded: {facts['v1_loaded']}")
         sig = ADAPTER.parent / SIGNED["jail"][1]
         facts["check"] = {
@@ -1229,8 +1232,11 @@ class Proof:
         return {"planted": True, "loaded": loaded}
 
     def v1_profiles_loaded(self):
-        """The v1 profiles that the kernel has loaded (`<name> (<mode>)` lines)."""
+        """The v1 profiles that the kernel has loaded (`<name> (<mode>)` lines); `None` when the
+        list cannot be read."""
         proc = self.host.sudo(["cat", "/sys/kernel/security/apparmor/profiles"])
+        if proc.returncode != 0:
+            return None
         names = {line.rsplit(" (", 1)[0] for line in proc.stdout.splitlines()}
         return sorted(name for name in V1_COPIES if name in names)
 

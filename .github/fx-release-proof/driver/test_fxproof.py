@@ -142,7 +142,7 @@ class V1RootStepTest(unittest.TestCase):
         proof.host = types.SimpleNamespace(sudo=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, listing, ""))
         self.assertEqual(proof.v1_profiles_loaded(), ["iii-jail", "iii-sealed-vmm"])
         proof.host = types.SimpleNamespace(sudo=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "denied"))
-        self.assertEqual(proof.v1_profiles_loaded(), [])
+        self.assertIsNone(proof.v1_profiles_loaded())  # unknown, not "none loaded"
 
 
 class AdapterLogTest(unittest.TestCase):

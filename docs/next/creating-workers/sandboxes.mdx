@@ -936,6 +936,9 @@ to use the door while they are there. On each machine that ran the first root st
 | `iii-door install --trust-build <folder>` | Also trust, by their SHA-256 and with no signature, `<folder>/sandbox-libkrun` (role `vmm`, x86_64 only) and `<folder>/iii-jail` (role `jail`). The adapter writes `iii-jail` beside itself when it starts. Without `SUDO_USER`, root reads the files only when they and their folders are owned by root. |
 | `iii-door uninstall`                      | Remove the door, its trust file and its profile, and the files of the first root step.                                                                                                                                                                                                                    |
 
+For the accounts and the files that these options accept, see
+[Limits](../reference/fx-check#limits).
+
 #### A build of your own
 
 A build of `sandbox-libkrun` from source has no signature files. Use one of these:
