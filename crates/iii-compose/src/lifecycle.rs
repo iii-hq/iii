@@ -1868,6 +1868,11 @@ async fn start_one_until_shutdown(
     let child = if let Some(limits) = seal_limits {
         // iii fx: compiled now, as the build or `pre_run` can write `interface.json`.
         report::starting(key, "starting sealed");
+        if let Some(operation) = operation_id.and_then(crate::operation::active) {
+            operation
+                .emit(Some(key), "sealing", "starting the sealed run")
+                .await;
+        }
         match start_sealed(
             ctx,
             key,

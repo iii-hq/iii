@@ -302,6 +302,17 @@ fn keep(trail: &mut std::collections::VecDeque<ProgressEvent>, event: &ProgressE
     }
 }
 
+/// Keeps `event` as its worker's latest phase: the trail drops old events, and this never does.
+/// A warning is no phase of the worker, and an event of the whole operation names none.
+fn note_latest(latest: &mut BTreeMap<String, ProgressEvent>, event: &ProgressEvent) {
+    if event.phase == "warning" {
+        return;
+    }
+    if let Some(container) = &event.container {
+        latest.insert(container.clone(), event.clone());
+    }
+}
+
 fn active_operations() -> &'static Mutex<BTreeMap<String, Weak<Operation>>> {
     static ACTIVE: OnceLock<Mutex<BTreeMap<String, Weak<Operation>>>> = OnceLock::new();
     ACTIVE.get_or_init(|| Mutex::new(BTreeMap::new()))
@@ -334,6 +345,8 @@ struct State {
     last_event: Option<ProgressEvent>,
     /// The events so far, for `compose::operation` with `events: true` ([`keep`]).
     trail: std::collections::VecDeque<ProgressEvent>,
+    /// Each worker's latest event, for a `PROJECT_BUSY` answer ([`note_latest`]).
+    latest: BTreeMap<String, ProgressEvent>,
     warnings: BTreeSet<String>,
     results: Option<serde_json::Value>,
 }
@@ -391,12 +404,14 @@ impl Operation {
         let now = Instant::now();
         // An event past `last_sequence` is sent again, under its own sequence.
         let mut trail = std::collections::VecDeque::new();
+        let mut latest = BTreeMap::new();
         for event in from
             .events
             .iter()
             .filter(|event| event.sequence <= from.last_sequence)
         {
             keep(&mut trail, event);
+            note_latest(&mut latest, event);
         }
         Arc::new(Self {
             id,
@@ -410,6 +425,7 @@ impl Operation {
                 sequence: from.last_sequence,
                 last_event: from.last_event,
                 trail,
+                latest,
                 warnings: BTreeSet::new(),
                 results: None,
             }),
@@ -557,6 +573,7 @@ impl Operation {
                 results: None,
             };
             keep(&mut state.trail, &event);
+            note_latest(&mut state.latest, &event);
             state.last_event = Some(event.clone());
             self.deliver(&event);
             event
@@ -704,6 +721,11 @@ impl Operation {
     /// The events so far, oldest first ([`TRAIL_LIMIT`]).
     pub async fn events(&self) -> Vec<ProgressEvent> {
         self.state.read().await.trail.iter().cloned().collect()
+    }
+
+    /// Each worker's latest event, by worker key: what each one does now, or where it ended.
+    pub async fn latest_by_container(&self) -> Vec<ProgressEvent> {
+        self.state.read().await.latest.values().cloned().collect()
     }
 }
 
@@ -967,6 +989,93 @@ mod tests {
                 (4, "downloading".to_string()),
                 (5, "warning".to_string()),
                 (6, "verifying".to_string()),
+            ]
+        );
+        client.shutdown_async().await;
+    }
+
+    #[tokio::test]
+    async fn each_worker_keeps_its_latest_phase_past_the_trail_and_its_warnings() {
+        let client = IIIClient::new("ws://127.0.0.1:1/ws");
+        let manager = OperationManager::new(&client);
+        let operation = manager.create(1).await;
+        operation
+            .emit(Some("fxbare"), "starting", "starting worker")
+            .await;
+        operation
+            .emit(Some("fxbare"), "sealing", "starting the sealed run")
+            .await;
+        operation
+            .emit(Some("fxbare"), "ready", "registered with engine")
+            .await;
+        operation
+            .emit(
+                Some("state"),
+                "building",
+                "no build yet; running scripts.build",
+            )
+            .await;
+        // A warning is no phase: the worker still builds.
+        operation
+            .emit(Some("state"), "warning", "state is an alias")
+            .await;
+        operation.emit(None, "resolving", "resolving").await;
+        // The trail drops the oldest events; the latest phase of a worker stays.
+        for index in 0..TRAIL_LIMIT {
+            operation
+                .emit_download("api", index as u64, Some(TRAIL_LIMIT as u64))
+                .await;
+            operation.emit(Some("other"), "waiting", "for api").await;
+        }
+        assert!(
+            !operation
+                .events()
+                .await
+                .iter()
+                .any(|event| event.container.as_deref() == Some("fxbare")),
+            "the trail no longer holds fxbare"
+        );
+
+        let latest = operation
+            .latest_by_container()
+            .await
+            .into_iter()
+            .map(|event| {
+                (
+                    event.container.unwrap(),
+                    event.phase,
+                    event.detail,
+                    event.current,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            latest,
+            [
+                (
+                    "api".to_string(),
+                    DOWNLOADING_PHASE.to_string(),
+                    "Downloading api".to_string(),
+                    Some(TRAIL_LIMIT as u64 - 1),
+                ),
+                (
+                    "fxbare".to_string(),
+                    "ready".to_string(),
+                    "registered with engine".to_string(),
+                    None,
+                ),
+                (
+                    "other".to_string(),
+                    "waiting".to_string(),
+                    "for api".to_string(),
+                    None,
+                ),
+                (
+                    "state".to_string(),
+                    "building".to_string(),
+                    "no build yet; running scripts.build".to_string(),
+                    None,
+                ),
             ]
         );
         client.shutdown_async().await;
