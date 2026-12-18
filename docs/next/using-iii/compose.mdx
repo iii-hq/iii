@@ -1243,6 +1243,13 @@ lists them, for example `cgroup: no delegated cgroup v2 parent with cpu memory p
 shows at most 8 reasons, each one cut to 200 characters. `iii call sandbox::adapter::info` shows
 them in `info.seal_unavailable` before any start.
 
+On a Linux host that restricts unprivileged user namespaces (Ubuntu 24.04 and later), both sealed
+boundaries also need the root step, once per machine:
+`sudo <folder of the adapter>/iii-door install`. Without it, the adapter does not offer
+`worker.seal`, its reason in `seal_unavailable` gives that command, and the sealed worker fails with
+`FX_SEAL_ADAPTER_UNSUPPORTED` before its build. See
+[The root step](../creating-workers/sandboxes#the-root-step).
+
 At each start, after the build, `pre_run`, and the compare, Compose makes the seal from
 `interface.json`, the worker's variables, and its configuration:
 

@@ -29,8 +29,10 @@ use super::error::FxError;
 use super::stack::{ADAPTER, ADAPTER_ENV};
 use super::vm::quote;
 
-/// The launcher of the jail, in the adapter's package beside its binary.
-pub const JAIL_LAUNCHER: &str = "iii-jail";
+/// The iii door: on a host that restricts unprivileged user namespaces, the root step
+/// installs it once per machine, and it runs the jail's launcher. The adapter writes it beside
+/// its binary.
+pub const DOOR: &str = "iii-door";
 /// The first adapter version with a jail (contract 1.7).
 const JAIL_ADAPTER: &str = "0.5.4";
 
@@ -145,19 +147,19 @@ pub fn host_vm() -> Result<(), String> {
     }
 }
 
-/// The root step of the jail: the command that installs its launcher, beside
+/// The root step of the jail: the command that installs the iii door beside
 /// the adapter binary, with its AppArmor profile. A Linux command: its path is
 /// joined with `/` on each host, and quoted for `sh` when it has a character
 /// out of a plain path.
 pub fn root_step(adapter: &Path) -> String {
     let folder = slash_target(adapter.parent().unwrap_or(Path::new("")));
     let folder = if folder.is_empty() { "." } else { &folder };
-    let launcher = format!("{folder}/{JAIL_LAUNCHER}");
-    let plain = launcher
+    let door = format!("{folder}/{DOOR}");
+    let plain = door
         .bytes()
         .all(|byte| byte.is_ascii_alphanumeric() || b"/._-+,:@%=".contains(&byte));
-    let launcher = if plain { launcher } else { quote(&launcher) };
-    format!("sudo {launcher} install")
+    let door = if plain { door } else { quote(&door) };
+    format!("sudo {door} install")
 }
 
 /// The boundary of a check: what the request asks, against the host and the
@@ -221,8 +223,8 @@ fn no_jail(host: &HostProbe, info: &AdapterInfo, adapter: &Path) -> String {
         )
     } else {
         format!(
-            "{named} offers no jail on this host. On Ubuntu 24.04 and later, a jail needs its \
-             launcher, installed once as root: {}",
+            "{named} offers no jail on this host. On Ubuntu 24.04 and later, a jail needs the \
+             iii door, installed once per machine as root: {}",
             root_step(adapter)
         )
     }
@@ -251,8 +253,8 @@ mod tests {
     use serde_json::json;
 
     const KVM: &str = "this host has no KVM for the VMs of the check (/dev/kvm: No such file)";
-    const ROOT: &str = "offers no jail on this host. On Ubuntu 24.04 and later, a jail needs its \
-                        launcher, installed once as root: sudo /pkg/iii-jail install";
+    const ROOT: &str = "offers no jail on this host. On Ubuntu 24.04 and later, a jail needs the \
+                        iii door, installed once per machine as root: sudo /pkg/iii-door install";
     const OLD: &str = "(contract 1.6) makes no jail: a jail needs sandbox-libkrun 0.5.4 or later; \
                        set III_FX_SANDBOX_ADAPTER to such a build.";
     const NO_VM: &str = "the sandbox adapter sandbox-libkrun 0.5.4 makes no VM on this host";
@@ -422,20 +424,20 @@ mod tests {
     }
 
     #[test]
-    fn the_root_step_names_the_launcher_beside_the_adapter() {
+    fn the_root_step_names_the_door_beside_the_adapter() {
         assert_eq!(
             root_step(Path::new(
                 "/home/u/.iii/cache/sandbox-libkrun/0.5.4/sandbox-libkrun"
             )),
-            "sudo /home/u/.iii/cache/sandbox-libkrun/0.5.4/iii-jail install"
+            "sudo /home/u/.iii/cache/sandbox-libkrun/0.5.4/iii-door install"
         );
         assert_eq!(
             root_step(Path::new("target/release/sandbox-libkrun")),
-            "sudo target/release/iii-jail install"
+            "sudo target/release/iii-door install"
         );
         assert_eq!(
             root_step(Path::new("sandbox-libkrun")),
-            "sudo ./iii-jail install"
+            "sudo ./iii-door install"
         );
     }
 
@@ -444,7 +446,7 @@ mod tests {
     #[test]
     fn the_root_step_quotes_a_path_that_needs_it() {
         let step = root_step(Path::new("/tmp/my adapter/it's/sandbox-libkrun"));
-        assert_eq!(step, r"sudo '/tmp/my adapter/it'\''s/iii-jail' install");
+        assert_eq!(step, r"sudo '/tmp/my adapter/it'\''s/iii-door' install");
         #[cfg(unix)]
         {
             let words = step.replacen("sudo", "printf '%s\\n'", 1);
@@ -454,7 +456,7 @@ mod tests {
                 .expect("sh");
             assert_eq!(
                 String::from_utf8_lossy(&out.stdout),
-                "/tmp/my adapter/it's/iii-jail\ninstall\n"
+                "/tmp/my adapter/it's/iii-door\ninstall\n"
             );
         }
     }

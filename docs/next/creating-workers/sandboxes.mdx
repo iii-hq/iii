@@ -889,6 +889,133 @@ iii call sandbox::stop sandbox_id=$SB
   ignores `boundary`, and its replies have no `boundary`. Read a missing `boundary` as `vm`, and
   check `info.contract` before you ask for a jail.
 
+### The root step
+
+A Linux host that restricts unprivileged user namespaces does not let a plain user make the
+namespaces of a jail, or of the VMM of a sealed worker. Ubuntu 24.04 and later do this with
+`kernel.apparmor_restrict_unprivileged_userns=1`. On such a host, install the iii door once per
+machine, as root:
+
+```bash
+sudo <folder of the adapter>/iii-door install
+```
+
+The adapter writes `iii-door` beside its own binary when it starts, and its `adapter::info` gives
+this command with the folder (see [Without the door](#without-the-door)). A host that does not
+restrict user namespaces, and a Mac, need no root step.
+
+The door runs only two programs, and only when their bytes match a signature by a key that it
+trusts, or a pin:
+
+- the adapter, for the VMM of a sealed VM (role `vmm`, x86_64 only);
+- the jail launcher `iii-jail` that the adapter carries (role `jail`, x86_64 and aarch64).
+
+A release of `sandbox-libkrun` has a signature file beside its binary for each role,
+`sandbox-libkrun.iii-sig` and `iii-jail.iii-sig`, made with the release key that is built into the
+door. So an upgrade of the adapter needs no new root step. Run the step again only when the adapter
+asks for it, for example when the installed door is too old for this adapter.
+
+| Path                                    | What the root step writes                                                                                                                                                                         |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/usr/local/libexec/iii/iii-door`       | The door, owned by root, mode `0711`.                                                                                                                                                             |
+| `/usr/local/libexec/iii/iii-door.trust` | The keys and pins that the door trusts besides the release key, owned by root, mode `0644`. Each `install` writes the file again from its own options only, and prints the lines that it removed. |
+| `/etc/apparmor.d/iii-door`              | The AppArmor profile `iii-door`, which lets the door make user namespaces. The step loads it.                                                                                                     |
+
+The step also removes the files of the first root step of the jail when they are there:
+`/usr/local/libexec/iii/iii-jail`, `/usr/local/libexec/iii/iii-sealed-vmm`, and their AppArmor
+profiles. The adapter refuses to use the door while those files are there.
+
+| Command (with `sudo`)                     | Effect                                                                                                                                                                                                                                                                       |
+| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `iii-door install`                        | Trust the release key only.                                                                                                                                                                                                                                                  |
+| `iii-door install --trust-key <file>`     | Also trust the Ed25519 public key in `<file>`: 64 lowercase hex digits and a line feed. Give the option once for each key.                                                                                                                                                   |
+| `iii-door install --trust-dev-key`        | Also trust the dev key of the user who runs `sudo` (`SUDO_USER`): `.config/iii/dev-key.pub` in the home folder of that user account. A process of that user, not root, reads the key, and makes the key pair when it is missing. Without `SUDO_USER`, or as `root`, refused. |
+| `iii-door install --trust-build <folder>` | Also trust, by their SHA-256 and with no signature, `<folder>/sandbox-libkrun` (role `vmm`, x86_64 only) and `<folder>/iii-jail` (role `jail`). The adapter writes `iii-jail` beside itself when it starts.                                                                  |
+| `iii-door uninstall`                      | Remove the door, its trust file and its profile, and the files of the first root step.                                                                                                                                                                                       |
+
+#### A build of your own
+
+A build of `sandbox-libkrun` from source has no signature files. Use one of these:
+
+- **Dev mode**, on a machine where you develop iii. Run this once per machine:
+
+  ```bash
+  sudo <folder of your build>/iii-door install --trust-dev-key
+  ```
+
+  Each build then signs its two programs when it starts, in memory, with your private key:
+  `.config/iii/dev-key` in the home folder of your user account, or the file that
+  `III_DEV_SIGNING_KEY` names (then only that file). After a rebuild, it runs with no `sudo`. The
+  adapter never makes a key. A release build (`III_RELEASE_BUILD=1`) never signs itself: without
+  good signature files, it refuses to run a sealed worker or a jail.
+
+- **A pin**, with no key on the machine:
+  `sudo <folder of your build>/iii-door install --trust-build <folder of your build>`. Each rebuild
+  needs this step again.
+
+A trusted dev key lets each program of that user sign programs for the door: see
+[What the root step allows](#what-the-root-step-allows).
+
+#### Without the door
+
+On a host that restricts user namespaces, when the door is missing or cannot run this adapter's
+programs, the adapter refuses early, in the same way for `vm` and `jail`:
+
+- `info.boundaries` has no `jail`. `sandbox::create` with `boundary=jail` gets [S305](#S305), and
+  `fx::check` fails with `FX_NO_SANDBOX`, which gives the command. A VM that is not sealed needs no
+  door: `vm` stays in the list when the host has KVM.
+- `info.features` has no `worker.seal`, and `info.seal_unavailable` gives the reason. A sealed
+  worker fails before its build with `FX_SEAL_ADAPTER_UNSUPPORTED` and that reason (see
+  [A sealed worker](../using-iii/compose#a-sealed-worker)).
+
+| The reason starts with                                                        | Fix                                                                                                |
+| ----------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `root step needed: sudo <folder>/iii-door install`                            | Run that command.                                                                                  |
+| `root step needed again: the installed door is too old`                       | Run the command that the reason gives. This adapter needs a newer door.                            |
+| `root step needed again: the v1 root step is installed`                       | Run the command that the reason gives. It removes the files of the first root step.                |
+| `root step needed again: the installed door is not root-owned or is writable` | Run the command that the reason gives.                                                             |
+| `root step needed again: the door does not trust this adapter's key`          | Run the command that the reason gives. For a build of your own, see [above](#a-build-of-your-own). |
+| `root step needed again: the pinned build differs`                            | Run the command that the reason gives after each rebuild, or use dev mode.                         |
+| `the installed door no longer accepts this adapter version`                   | Upgrade the adapter.                                                                               |
+| `the adapter's signature is missing or bad`                                   | Install the adapter again.                                                                         |
+| `vm.memfd_noexec=2 forbids the door's memfd exec`                             | Set `vm.memfd_noexec` to `0` or `1`.                                                               |
+| `fs.suid_dumpable=1 makes the door refuse`                                    | Set `fs.suid_dumpable` to `0` or `2`.                                                              |
+| `the adapter runs under a seccomp filter`                                     | Run the adapter with no seccomp filter (systemd `SystemCallFilter=`, a container).                 |
+| `this build has no embedded iii-door`                                         | Build the adapter on Linux with the feature `embed-init`.                                          |
+| `the installed door refused: <token>`                                         | The token is the door's own reason.                                                                |
+
+The adapter checks the door again 10 s after a failed check, so the root step takes effect with no
+restart of the adapter.
+
+#### What the root step allows
+
+The restriction keeps unprivileged programs out of user namespaces, where a process holds root
+capabilities over its own namespaces and reaches more of the kernel. The door gives that right back,
+but only to the programs that it runs. A plain program cannot use the door: the door refuses a
+program that does not match a signature by a trusted key or a pin, and on such a host a jail refuses
+new namespaces (`unshare`, `clone` with a new namespace, `setns`) to the commands in it.
+
+A local user who sets out to get user namespaces through the door can still do it:
+
+- **A tracer or a seccomp supervisor.** A user who starts the door can attach to it before it runs
+  its program: with `ptrace`, or with a seccomp filter that sends the door's system calls to a
+  supervisor process (seccomp user notification). Either one can take control of the door and run
+  other code with its right to make user namespaces. No program that a user starts can prevent this.
+  The programs that Ubuntu ships with an AppArmor profile that allows user namespaces have the same
+  weakness.
+- **Short windows in the programs.** The process that started the door, or a parent of it, can trace
+  a program of the door for a short time: the VMM of a sealed VM at its start, and each program
+  while it makes its user namespace. After that, the program makes itself not traceable.
+- **A dev key.** When the door trusts a dev key, each program that runs as that user can read the
+  key and sign a program for the door. Trust a dev key on a development machine only.
+- **`kernel.apparmor_restrict_unprivileged_unconfined=0`.** On a host with this setting, any program
+  can take the profile `iii-door` without the door, for example with `aa-exec -p iii-door`. The
+  adapter says so in its `adapter::info`.
+
+So on a machine with the root step, the restriction still stops programs that do not try, but not a
+local user who writes such code. Install the door where you trust the local users as you trust them
+with the other programs that have an AppArmor `userns` profile.
+
 ## VM workers
 
 A Compose container runs in a VM when its compose file says so:
