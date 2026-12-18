@@ -1152,7 +1152,8 @@ fn workload_end(status: &WorkerStatus, dropped: bool) -> Option<Refusal> {
     if !matches!(status.state, State::Exited) {
         return None;
     }
-    let end = match (status.exit_code.map(|code| code & 0xff), status.signal) {
+    let exit = crate::sandbox::vm_exit(status.exit_code, status.signal);
+    let end = match (status.exit_code.and(exit.code()), status.signal) {
         (Some(0), _) => return None,
         (Some(code), _) => match code
             .checked_sub(128)

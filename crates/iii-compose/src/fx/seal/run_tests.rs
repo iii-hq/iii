@@ -1000,7 +1000,9 @@ async fn a_workload_that_ends_by_itself_fails_with_its_own_code() {
         ),
         (code(255), "the sealed workload exited with code 255"),
         // The code of its exit status, as `vm_exit` keeps it.
+        #[cfg(unix)]
         (code(-1), "the sealed workload exited with code 255"),
+        #[cfg(unix)]
         (code(259), "the sealed workload exited with code 3"),
         (signal(9), "the sealed run was ended by signal 9"),
         (signal(200), "the sealed run ended with no exit code"),
@@ -1026,7 +1028,11 @@ async fn a_workload_that_ends_by_itself_fails_with_its_own_code() {
         assert_eq!(revoke_reasons(&fake), [json!("stop")]);
         assert!(is_final(fake.payloads(SEAL_EVENTS).last().unwrap()));
     }
-    for exit_code in [json!(0), json!(256)] {
+    #[cfg(unix)]
+    let success = [json!(0), json!(256)];
+    #[cfg(not(unix))]
+    let success = [json!(0)];
+    for exit_code in success {
         let (run, _) = own_end("exited", exit_code, json!(null)).await;
         assert_eq!(run.failure(), None);
         let Outcome::Exited(status) = run.poll() else {

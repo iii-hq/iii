@@ -3025,7 +3025,10 @@ mod sealed_tests {
             project.inner.lock().await.children["api"].poll(),
             crate::process::Outcome::Exited(_)
         ) {
-            assert!(tokio::time::Instant::now() < deadline, "the run did not end");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the run did not end"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
