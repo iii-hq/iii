@@ -763,6 +763,21 @@ mod tests {
     }
 
     #[test]
+    fn a_sealed_start_shows_on_its_row_until_the_worker_registers() {
+        let now = Instant::now();
+        let mut rows = Rows::default();
+        rows.apply("state", "building", "running scripts.build", now);
+        let sealing = rows
+            .apply("state", "sealing", "starting the sealed run", now)
+            .unwrap();
+        assert_eq!(
+            sealing.state,
+            RowState::Working("starting the sealed run".into())
+        );
+        assert_eq!(sealing.took, None);
+    }
+
+    #[test]
     fn a_row_that_works_again_times_its_new_work() {
         let now = Instant::now();
         let mut rows = Rows::default();

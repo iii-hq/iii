@@ -1075,7 +1075,7 @@ async fn a_worker_that_fails_on_the_new_build_rolls_the_update_back() {
     let restart = case.call_registered("compose::restart", json!({ "container": "api" }));
     let refused = async {
         // Once `api` waits on its restart, the restart holds the project's mutation lock until
-        // it connects. (`compose::status` waits for the restart too, so it cannot tell.)
+        // it connects. (`compose::status` answers PROJECT_BUSY only after 2 s of it.)
         let deadline = Instant::now() + Duration::from_secs(30);
         while !waiting.exists() {
             assert!(
