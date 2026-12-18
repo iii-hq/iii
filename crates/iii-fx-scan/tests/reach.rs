@@ -489,8 +489,8 @@ fn main() {
 }
 
 /// JavaScript: a `#private` method is a registration helper as the old scan
-/// read it: `this.#register(...)` calls it. A member key finds that call, so it
-/// is weak: the start, which runs it, reaches the handler too.
+/// read it: `this.#register(...)` calls it. A call on `this` is a call of the
+/// method of the object: it is not weak.
 #[test]
 fn javascript_private_method_registration_helper() {
     let folder = worker(
@@ -516,7 +516,7 @@ new Worker().start()
         )],
     );
     let found = scan_json(&folder);
-    assert_eq!(callers(&found, "out::x"), json!(["start", "w::x"]));
+    assert_eq!(callers(&found, "out::x"), json!(["w::x"]));
 }
 
 /// JavaScript: a CommonJS module holds its functions in `module.exports`.
@@ -819,6 +819,48 @@ reg.register('w::main', async (data) => {
             .as_array()
             .expect("owners")
             .contains(&json!("w::main")),
+        "{owners}"
+    );
+}
+
+/// Rust: a method call of another object with the name of a method helper is
+/// weak too: it does not stop the reach of the function around it.
+#[test]
+fn rust_weak_caller_does_not_stop_the_reach() {
+    let folder = worker(
+        "rust-weak-caller",
+        &[(
+            "src/main.rs",
+            r#"struct Registry;
+
+impl Registry {
+    fn register(&self, id: &str, handler: Handler) {
+        iii().register_function(id, RegisterFunction::new_async(handler));
+    }
+}
+
+async fn subscribe(input: Value) -> Value {
+    events.register("probe::hook", |event| write_out(event));
+    json!({})
+}
+
+fn write_out(event: Value) {
+    iii().call(CallRequest::new("out::hook", event));
+}
+
+fn main() {
+    Registry.register("probe::subscribe", subscribe);
+}
+"#,
+        )],
+    );
+    let found = scan_json(&folder);
+    let owners = callers(&found, "out::hook");
+    assert!(
+        owners
+            .as_array()
+            .expect("owners")
+            .contains(&json!("probe::subscribe")),
         "{owners}"
     );
 }

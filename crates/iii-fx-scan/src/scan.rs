@@ -154,11 +154,12 @@ impl<'a> Scanner<'a> {
         // The calls that can call the helper: `x.register("a", f)` is not a call of a
         // free function `register` that nothing holds. A call that only a member key
         // finds (`x.register(..)` of a method, or of a held function) is weak: `x` can be
-        // another object.
+        // another object. On `self` or `this` it is the method of the object.
         let mut callers: Vec<(usize, N<'a>, bool)> = Vec::new();
         for key in lang.definition_keys(helper, self.exported[file], &self.held) {
-            let weak = matches!(key, Key::Member(..));
+            let member = matches!(key, Key::Member(..) | Key::Method(..));
             for &(f, call) in self.calls_by_key.get(&key).into_iter().flatten() {
+                let weak = member && !self.langs[f].on_self(call);
                 callers.push((f, call, weak));
             }
         }
@@ -425,6 +426,7 @@ pub(crate) fn scan(
                     .entry(id.clone())
                     .or_default()
                     .push((file, handler));
+                strong_handlers.insert(span_of(file, handler));
                 // The id of a constant with two values can be the other one: no schemas.
                 // A fixed text has its quotes: it is not the name of a constant.
                 let ambiguous_id = match id_of {

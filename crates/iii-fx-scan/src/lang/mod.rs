@@ -273,6 +273,32 @@ impl Lang {
             .unwrap_or_default()
     }
 
+    /// The call is a member call on the object itself: `this.f()`, `self.f()`, `cls.f()`.
+    pub(crate) fn on_self(self, call: N) -> bool {
+        let Some(mut function) = call.field("function") else {
+            return false;
+        };
+        if self == Lang::Rust && function.kind() == "generic_function" {
+            match function.field("function") {
+                Some(inner) => function = inner,
+                None => return false,
+            }
+        }
+        let object = match (self, function.kind()) {
+            (Lang::JavaScript, "member_expression") => function.field("object"),
+            (Lang::Python, "attribute") => function.field("object"),
+            (Lang::Rust, "field_expression") => function.field("value"),
+            _ => None,
+        };
+        let receivers: &[&str] = match self {
+            Lang::JavaScript => &["this"],
+            Lang::Python => &["self", "cls"],
+            Lang::Rust => &["self"],
+            Lang::Go => &[],
+        };
+        object.is_some_and(|object| receivers.contains(&object.text().as_str()))
+    }
+
     /// The keys that find a function from a name in the code.
     ///
     /// JavaScript, Python and Go: a free function has the key of its name,
