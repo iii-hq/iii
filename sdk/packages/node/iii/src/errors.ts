@@ -91,15 +91,22 @@ export class RegistrationRejectedError extends Error {
   }
 }
 
-/** The error a handler's failure becomes, the same on the local and the remote path. */
+/**
+ * The error a handler's failure becomes, the same on the local and the remote
+ * path: an {@link InvocationError} (thrown by the handler, or a call it made
+ * that failed, rethrown) keeps its code, message, stacktrace and details;
+ * anything else is `invocation_failed`. The Go and Rust SDKs do the same. A
+ * code or message that is not a string is not kept, nor details that are not
+ * an object: the engine could not decode the answer.
+ */
 export function handlerErrorBody(error: unknown): ErrorBody {
-  if (error instanceof InvocationError) {
+  if (error instanceof InvocationError && typeof error.code === 'string' && typeof error.message === 'string') {
     const prefix = `${error.code}: `
     return {
       code: error.code,
       message: error.message.startsWith(prefix) ? error.message.slice(prefix.length) : error.message,
-      stacktrace: error.stacktrace,
-      ...(error.details === undefined ? {} : { details: error.details }),
+      stacktrace: typeof error.stacktrace === 'string' ? error.stacktrace : undefined,
+      ...(isDetails(error.details) ? { details: error.details } : {}),
     }
   }
   const isError = error instanceof Error
@@ -110,7 +117,16 @@ export function handlerErrorBody(error: unknown): ErrorBody {
   }
 }
 
-/** A deliver hook may also reject an observation with its own code. */
+/** Details the engine can decode: a JSON object. */
+function isDetails(value: unknown): value is NonNullable<ErrorBody['details']> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
+ * The error a deliver hook's failure becomes: an {@link ObserveRejection}
+ * keeps its code and message; anything else is a handler failure
+ * ({@link handlerErrorBody}).
+ */
 export function deliverErrorBody(error: unknown): ErrorBody {
   if (error instanceof ObserveRejection) return { code: error.code, message: error.message }
   return handlerErrorBody(error)

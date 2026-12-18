@@ -359,10 +359,18 @@ with that handler's trace. Each call stores one record (instrumentation scope `i
 
 ### Logs API
 
-| Function              | Description                                                                                                                             |
-| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `engine::logs::list`  | Query stored log entries. Filters: `start_time`, `end_time`, `trace_id`, `span_id`, `severity_min`, `severity_text`, `offset`, `limit`. |
-| `engine::logs::clear` | Clear all stored log entries from memory.                                                                                               |
+| Function              | Description                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `engine::logs::list`  | Query stored log entries. Filters: `start_time`, `end_time`, `trace_id`, `span_id`, `severity_min`, `severity_text`, `service_name` (case-insensitive substring of the record's service name), `attributes` (`[key, value]` pairs, all must match; a key that names no attribute exactly is a path, as in filters, so `log\.data.order_id` reaches into the `log.data` object), `exclude_attributes` (any match leaves the entry out), `offset`, `limit`. |
+| `engine::logs::clear` | Clear all stored log entries from memory.                                                                                                                                                                                                                                                                                                                                                                                                                 |
+
+Each `engine::logs::list` answer also reports what the store has dropped since the engine started:
+`evicted` counts the records `logs_max_count` and `logs_retention_seconds` evicted and
+`engine::logs::clear` removed, and `newest_evicted_unix_nano` is the newest `timestamp_unix_nano`
+among them (`null` when none had one). An answer with `start_time * 1_000_000 >
+newest_evicted_unix_nano` lost nothing the store received, whatever order records arrived in; one
+that reaches back to it may be missing records. Records the engine never stored (sampled out, or
+below `level`) are not counted. A restart empties the store and starts both again from zero.
 
 ### Traces API
 
@@ -458,6 +466,9 @@ iii.observe(
 Log record fields: `timestamp_unix_nano`, `observed_timestamp_unix_nano`, `severity_number`,
 `severity_text`, `body`, `attributes`, `trace_id`, `span_id`, `resource`, `service_name`,
 `instrumentation_scope_name`, `instrumentation_scope_version`.
+`trace_id` and `span_id` are each `null` when the record has none, as on records logged outside a trace.
+`instrumentation_scope_name` and `instrumentation_scope_version` are each `null` when the sender
+left them empty; the engine's own `tracing` lines have the scope name `tracing` and no version.
 
 Records logged in the trace of an `observability::on-log` activation are its targets' own activity
 and do not call it again, so a target that logs does not feed itself.

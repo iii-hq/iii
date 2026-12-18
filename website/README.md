@@ -71,6 +71,10 @@ Optional SEO fields: `seoTitle` replaces the `<title>` and share-card title when
 heading (the heading stays `title`); `faq` is a list of `{ q, a }` entries emitted as FAQPage JSON-LD next to the
 BlogPosting entry, so keep the answers plain text and in sync with the section they summarise.
 
+`titleLines` sets where the heading on the page breaks, for a title that balanced wrapping splits mid-phrase. It is a
+list of strings that joins with spaces into exactly `title` (otherwise it is ignored), and only the on-page heading
+uses it; `<title>`, RSS, `llms.txt` and the `.md` export keep the plain `title`.
+
 Images: put the files in `public/blog/<slug>/` and reference them as `../../assets/blog/<slug>/<file>` in the
 markdown (the historical path, rewritten at render time and in the `.md` export).
 
@@ -82,7 +86,7 @@ Blocks a post can opt into, all plain HTML around ordinary markdown (blank lines
 pick); and `<div class="compare">` around a GFM table to render it as a matrix, with the last column (iii, by
 convention) emphasized and its header shown as the iii logo. `data-highlight` on a `.facts` div or a `<figure>` gives
 it the same neutral-800 frame as the highlighted verdict card, whose name is also shown as the logo alone. Long-form
-pages are black and white only: no accent colour, no glow, and code blocks render in greys. `####`
+pages are black and white only (no accent colour, no glow); code blocks use the site's Vesper theme. `####`
 headings are label-style (small caps) and stay out of the contents list. See
 `content/blog/opencode-vs-claude-code-vs-iii.md`.
 

@@ -251,6 +251,18 @@ pub struct LogsListResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub query: Option<LogsListQuery>,
     pub timestamp: i64,
+    /// Records the store has evicted since the engine started, by
+    /// `logs_max_count` or `logs_retention_seconds`, or removed by
+    /// `engine::logs::clear`. Records it never stored (sampling, `level`)
+    /// are not counted.
+    pub evicted: u64,
+    /// The newest `timestamp_unix_nano` among those records. An answer with
+    /// `start_time * 1_000_000 > newest_evicted_unix_nano` lost nothing the
+    /// store received; one reaching back to it may be missing records. Null
+    /// when none had a timestamp: with `evicted` above 0, only records
+    /// without a timestamp are gone, which a `start_time` above 0 never
+    /// returns.
+    pub newest_evicted_unix_nano: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -261,6 +273,12 @@ pub struct LogsListQuery {
     pub severity_text: Option<String>,
     pub start_time: Option<u64>,
     pub end_time: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<Vec<Vec<String>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclude_attributes: Option<Vec<Vec<String>>>,
     pub offset: Option<usize>,
     pub limit: Option<usize>,
 }
@@ -456,6 +474,21 @@ pub struct LogsListInput {
     pub severity_min: Option<i32>,
     /// Filter by severity text (e.g., "ERROR", "WARN", "INFO")
     pub severity_text: Option<String>,
+    /// Filter by service name (case-insensitive substring match)
+    #[serde(default)]
+    pub service_name: Option<String>,
+    /// Filter by log attributes (array of [key, value] pairs, AND logic,
+    /// exact match). A non-string attribute matches its JSON text, e.g.
+    /// `["status", "200"]` or `["retry", "true"]`. A key that names no
+    /// attribute exactly is a path, as in iii's filters: `.` splits
+    /// segments, `\.` is a dot inside one, and an index steps into an array.
+    /// In JSON, `["log\\.data.order_id", "42"]` matches `Logger` data.
+    #[serde(default)]
+    pub attributes: Option<Vec<Vec<String>>>,
+    /// Exclude logs whose attributes match ANY [key, value] pair (OR logic,
+    /// exact match; keys as in `attributes`)
+    #[serde(default)]
+    pub exclude_attributes: Option<Vec<Vec<String>>>,
     /// Pagination offset (default: 0)
     pub offset: Option<usize>,
     /// Maximum number of logs to return
@@ -3429,7 +3462,7 @@ impl ObservabilityWorker {
 
     #[function(
         id = "engine::logs::list",
-        description = "List stored OTEL logs filtered by trace/span id, severity, and time range, with pagination and a total count. Returns an empty result when logs_enabled is false (no log storage)."
+        description = "List stored OTEL logs filtered by trace/span id, severity, time range, service name, and attributes, with pagination and a total count. Returns an empty result when logs_enabled is false (no log storage)."
     )]
     pub async fn list_logs(
         &self,
@@ -3437,22 +3470,28 @@ impl ObservabilityWorker {
     ) -> FunctionResult<LogsListResult, ErrorBody> {
         match otel::get_log_storage() {
             Some(storage) => {
-                let (total, logs) = storage.get_logs_filtered(
-                    input.trace_id.as_deref(),
-                    input.span_id.as_deref(),
-                    input.severity_min,
-                    input.severity_text.as_deref(),
-                    input.start_time,
-                    input.end_time,
+                let page = storage.get_logs_page(
+                    &otel::LogsFilter {
+                        trace_id: input.trace_id.as_deref(),
+                        span_id: input.span_id.as_deref(),
+                        severity_min: input.severity_min,
+                        severity_text: input.severity_text.as_deref(),
+                        start_time: input.start_time,
+                        end_time: input.end_time,
+                        service_name: input.service_name.as_deref(),
+                        attributes: input.attributes.as_deref(),
+                        exclude_attributes: input.exclude_attributes.as_deref(),
+                    },
                     input.offset,
                     input.limit,
                 );
                 FunctionResult::Success(LogsListResult {
-                    logs: logs
+                    logs: page
+                        .logs
                         .into_iter()
                         .map(|l| serde_json::to_value(l).unwrap_or(Value::Null))
                         .collect(),
-                    total,
+                    total: page.total,
                     query: Some(LogsListQuery {
                         trace_id: input.trace_id,
                         span_id: input.span_id,
@@ -3460,10 +3499,15 @@ impl ObservabilityWorker {
                         severity_text: input.severity_text,
                         start_time: input.start_time,
                         end_time: input.end_time,
+                        service_name: input.service_name,
+                        attributes: input.attributes,
+                        exclude_attributes: input.exclude_attributes,
                         offset: input.offset,
                         limit: input.limit,
                     }),
                     timestamp: jiff::Timestamp::now().as_millisecond(),
+                    evicted: page.evicted,
+                    newest_evicted_unix_nano: page.newest_evicted,
                 })
             }
             None => {
@@ -3480,6 +3524,8 @@ impl ObservabilityWorker {
                     total: 0,
                     query: None,
                     timestamp: jiff::Timestamp::now().as_millisecond(),
+                    evicted: 0,
+                    newest_evicted_unix_nano: None,
                 })
             }
         }
@@ -5295,6 +5341,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn on_log_event_without_trace_or_scope_matches_its_schema() {
+        let mut schema =
+            serde_json::to_value(schemars::schema_for!(crate::event_formats::LogEvent))
+                .expect("schema serializes");
+        // Closed, as `observer::events` registers it.
+        schema["additionalProperties"] = Value::Bool(false);
+        let validator = jsonschema::Validator::new(&schema).expect("schema compiles");
+        for log in [
+            make_log(None, None, "INFO", 9, "outside a trace", "svc", 1),
+            make_log(Some("t1"), Some("s1"), "INFO", 9, "in a trace", "svc", 2),
+        ] {
+            let event = log_event(&log);
+            let errors: Vec<String> = validator
+                .iter_errors(&event)
+                .map(|e| e.to_string())
+                .collect();
+            assert!(errors.is_empty(), "{event}: {errors:?}");
+        }
+        // The engine always sends these keys, `null` or not: an event
+        // without one is not what it sends, and does not validate.
+        let event = log_event(&make_log(None, None, "INFO", 9, "b", "svc", 3));
+        for key in [
+            "trace_id",
+            "span_id",
+            "instrumentation_scope_name",
+            "instrumentation_scope_version",
+        ] {
+            let mut missing = event.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(!validator.is_valid(&missing), "{key} must be required");
+        }
+    }
+
     fn make_test_module(engine: Arc<Engine>) -> ObservabilityWorker {
         let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         ObservabilityWorker {
@@ -6022,6 +6102,432 @@ mod tests {
 
         let s2_logs = storage.get_logs_by_span_id("span2");
         assert_eq!(s2_logs.len(), 1);
+    }
+
+    // =========================================================================
+    // get_logs_where: service name and attribute filters
+    // =========================================================================
+
+    fn make_log_with_attributes(
+        body: &str,
+        service_name: &str,
+        timestamp_ns: u64,
+        attributes: &[(&str, Value)],
+    ) -> otel::StoredLog {
+        let mut log = make_log(None, None, "INFO", 9, body, service_name, timestamp_ns);
+        log.attributes = attributes
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        log
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<Vec<String>> {
+        list.iter()
+            .map(|(k, v)| vec![k.to_string(), v.to_string()])
+            .collect()
+    }
+
+    fn bodies(logs: &[otel::StoredLog]) -> Vec<&str> {
+        logs.iter().map(|l| l.body.as_str()).collect()
+    }
+
+    fn attribute_test_storage() -> otel::InMemoryLogStorage {
+        let storage = otel::InMemoryLogStorage::new(100);
+        storage.add_logs(vec![
+            make_log_with_attributes(
+                "a",
+                "orders-worker",
+                1000,
+                &[
+                    ("order_id", serde_json::json!("42")),
+                    ("status", serde_json::json!(200)),
+                ],
+            ),
+            make_log_with_attributes(
+                "b",
+                "orders-worker",
+                2000,
+                &[
+                    ("order_id", serde_json::json!("43")),
+                    ("status", serde_json::json!(500)),
+                ],
+            ),
+            make_log_with_attributes(
+                "c",
+                "billing",
+                3000,
+                &[
+                    ("order_id", serde_json::json!("42")),
+                    ("retry", serde_json::json!(true)),
+                ],
+            ),
+        ]);
+        storage
+    }
+
+    #[test]
+    fn test_log_storage_where_attributes_match_all_pairs() {
+        let storage = attribute_test_storage();
+        let attrs = pairs(&[("order_id", "42")]);
+        let (total, logs) = storage.get_logs_where(
+            &otel::LogsFilter {
+                attributes: Some(&attrs),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        assert_eq!(total, 2);
+        assert_eq!(bodies(&logs), ["c", "a"]);
+
+        let attrs = pairs(&[("order_id", "42"), ("status", "200")]);
+        let (total, logs) = storage.get_logs_where(
+            &otel::LogsFilter {
+                attributes: Some(&attrs),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        assert_eq!(total, 1);
+        assert_eq!(bodies(&logs), ["a"]);
+    }
+
+    #[test]
+    fn test_log_storage_where_non_string_attribute_matches_its_json_text() {
+        let storage = attribute_test_storage();
+        for (key, value, expected) in [("status", "500", "b"), ("retry", "true", "c")] {
+            let attrs = pairs(&[(key, value)]);
+            let (_, logs) = storage.get_logs_where(
+                &otel::LogsFilter {
+                    attributes: Some(&attrs),
+                    ..Default::default()
+                },
+                None,
+                None,
+            );
+            assert_eq!(bodies(&logs), [expected], "{key}={value}");
+        }
+        // A string attribute does not match its quoted JSON form.
+        let attrs = pairs(&[("order_id", "\"42\"")]);
+        let (total, _) = storage.get_logs_where(
+            &otel::LogsFilter {
+                attributes: Some(&attrs),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        assert_eq!(total, 0);
+    }
+
+    fn attribute_bodies(storage: &otel::InMemoryLogStorage, key: &str, value: &str) -> Vec<String> {
+        let attrs = pairs(&[(key, value)]);
+        let (_, logs) = storage.get_logs_where(
+            &otel::LogsFilter {
+                attributes: Some(&attrs),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        logs.into_iter().map(|l| l.body).collect()
+    }
+
+    #[test]
+    fn test_log_storage_where_escaped_path_reaches_into_an_object_attribute() {
+        // `Logger` in every SDK sends its data as one `log.data` attribute.
+        let storage = otel::InMemoryLogStorage::new(100);
+        storage.add_logs(vec![make_log_with_attributes(
+            "from logger",
+            "svc",
+            1000,
+            &[
+                (
+                    "log.data",
+                    serde_json::json!({
+                        "order": {"id": "42"},
+                        "status": 200,
+                        "a.b": "dotted",
+                        "a\\b": "slashed",
+                        "tags": ["x", "y"]
+                    }),
+                ),
+                ("http", serde_json::json!({"status": 200})),
+            ],
+        )]);
+        for (key, value, expected) in [
+            (r"log\.data.order.id", "42", vec!["from logger"]),
+            (r"log\.data.status", "200", vec!["from logger"]),
+            (r"log\.data.a\.b", "dotted", vec!["from logger"]),
+            (r"log\.data.a\\b", "slashed", vec!["from logger"]),
+            (r"log\.data.tags.1", "y", vec!["from logger"]),
+            // Not an index: a leading zero, as in filter paths.
+            (r"log\.data.tags.01", "y", vec![]),
+            (r"log\.data.missing", "42", vec![]),
+            // With no attribute named `log.data.status`, it is a path that
+            // steps into an attribute `log`, which this record lacks...
+            ("log.data.status", "200", vec![]),
+            // ...and an unescaped key steps into an attribute it does name.
+            ("http.status", "200", vec!["from logger"]),
+        ] {
+            assert_eq!(
+                attribute_bodies(&storage, key, value),
+                expected,
+                "{key}={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_log_storage_where_exact_name_wins_over_a_path_in_one_record() {
+        let storage = otel::InMemoryLogStorage::new(100);
+        storage.add_logs(vec![make_log_with_attributes(
+            "both",
+            "svc",
+            1000,
+            &[
+                ("log.data.status", serde_json::json!("flat")),
+                ("log.data", serde_json::json!({"status": 200})),
+                // What the unescaped key would reach if read as a path.
+                ("log", serde_json::json!({"data": {"status": "nested"}})),
+            ],
+        )]);
+        for (key, value, expected) in [
+            // The flat attribute is named exactly by the key, so the key is
+            // not read as a path into `log`.
+            ("log.data.status", "flat", vec!["both"]),
+            ("log.data.status", "nested", vec![]),
+            ("log.data.status", "200", vec![]),
+            // The escaped path steps into the `log.data` object.
+            (r"log\.data.status", "200", vec!["both"]),
+            (r"log\.data.status", "flat", vec![]),
+        ] {
+            assert_eq!(
+                attribute_bodies(&storage, key, value),
+                expected,
+                "{key}={value}"
+            );
+        }
+        // A path in `exclude_attributes` leaves the record out the same way.
+        let excl = pairs(&[(r"log\.data.status", "200")]);
+        let (total, _) = storage.get_logs_where(
+            &otel::LogsFilter {
+                exclude_attributes: Some(&excl),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        assert_eq!(total, 0);
+    }
+
+    #[test]
+    fn test_log_storage_where_invalid_path_matches_only_by_exact_name() {
+        let storage = otel::InMemoryLogStorage::new(100);
+        storage.add_logs(vec![make_log_with_attributes(
+            "odd",
+            "svc",
+            1000,
+            &[
+                ("a..b", serde_json::json!("exact")),
+                ("log.data", serde_json::json!({"x": "1"})),
+            ],
+        )]);
+        for (key, value, expected) in [
+            ("a..b", "exact", vec!["odd"]),
+            (r"log\.data.x\", "1", vec![]),
+            // A lenient parser would read this as `x` inside `log.data`.
+            (r"log\.dat\a.x", "1", vec![]),
+            (r"log\.data..x", "1", vec![]),
+            (r".log\.data.x", "1", vec![]),
+        ] {
+            assert_eq!(
+                attribute_bodies(&storage, key, value),
+                expected,
+                "{key}={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_log_storage_where_exclude_attributes_drops_any_match() {
+        let storage = attribute_test_storage();
+        let excl = pairs(&[("status", "500"), ("retry", "true")]);
+        let (total, logs) = storage.get_logs_where(
+            &otel::LogsFilter {
+                exclude_attributes: Some(&excl),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        assert_eq!(total, 1);
+        assert_eq!(bodies(&logs), ["a"]);
+    }
+
+    #[test]
+    fn test_log_storage_where_service_name_is_case_insensitive_substring() {
+        let storage = attribute_test_storage();
+        let (total, logs) = storage.get_logs_where(
+            &otel::LogsFilter {
+                service_name: Some("ORDERS"),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        assert_eq!(total, 2);
+        assert_eq!(bodies(&logs), ["b", "a"]);
+    }
+
+    #[test]
+    fn test_log_storage_where_malformed_pairs_match_nothing() {
+        // As on traces: a malformed pair in `attributes` matches no record,
+        // and one in `exclude_attributes` excludes none.
+        let storage = attribute_test_storage();
+        let malformed = vec![vec!["order_id".to_string()], vec![]];
+        let (total, _) = storage.get_logs_where(
+            &otel::LogsFilter {
+                attributes: Some(&malformed),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        assert_eq!(total, 0);
+        let (total, _) = storage.get_logs_where(
+            &otel::LogsFilter {
+                exclude_attributes: Some(&malformed),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        assert_eq!(total, 3);
+    }
+
+    // =========================================================================
+    // InMemoryLogStorage: what it has evicted
+    // =========================================================================
+
+    #[test]
+    fn test_log_storage_newest_evicted_covers_late_arrivals() {
+        let storage = otel::InMemoryLogStorage::new(2);
+        for t in [100, 200, 300] {
+            storage.store(make_log(None, None, "INFO", 9, "s", "svc", t));
+        }
+        assert_eq!(
+            (storage.evicted(), storage.newest_evicted()),
+            (1, Some(100))
+        );
+        // A late record with an old timestamp pushes out a newer one. The
+        // store's oldest record is now 50, yet 200 is gone: `newest_evicted`
+        // says so.
+        storage.add_logs(vec![make_log(None, None, "INFO", 9, "late", "svc", 50)]);
+        assert_eq!(
+            (storage.evicted(), storage.newest_evicted()),
+            (2, Some(200))
+        );
+        // A runtime shrink drops the front record (300), arrival order.
+        storage.set_max_logs(1);
+        assert_eq!(
+            (storage.evicted(), storage.newest_evicted()),
+            (3, Some(300))
+        );
+        // It keeps the newest of them, not the last: evicting 50 now leaves it
+        // at 300.
+        storage.store(make_log(None, None, "INFO", 9, "s", "svc", 400));
+        assert_eq!(
+            (storage.evicted(), storage.newest_evicted()),
+            (4, Some(300))
+        );
+    }
+
+    #[test]
+    fn test_log_storage_start_time_after_newest_evicted_misses_nothing() {
+        // Records at 1, 2 and 3 ms (1 ms is evicted by 3 ms), then a late one
+        // at 0.5 ms that evicts the 2 ms record. The oldest record held is
+        // now the late one, which would hide that 2 ms is gone.
+        let ms = 1_000_000u64;
+        let storage = otel::InMemoryLogStorage::new(2);
+        for (body, t) in [
+            ("1ms", ms),
+            ("2ms", 2 * ms),
+            ("3ms", 3 * ms),
+            ("late", ms / 2),
+        ] {
+            storage.store(make_log(None, None, "INFO", 9, body, "svc", t));
+        }
+        let until = storage.newest_evicted().unwrap();
+        assert_eq!(until, 2 * ms);
+        assert_eq!(storage.get_logs()[1].timestamp_unix_nano, ms / 2);
+        // start_time 3 ms: after `until`, so the answer is complete.
+        assert!(3 * ms > until);
+        let (total, logs) =
+            storage.get_logs_filtered(None, None, None, None, Some(3), None, None, None);
+        assert_eq!((total, logs[0].body.as_str()), (1, "3ms"));
+        // start_time 2 ms: not after `until`, and the 2 ms record is gone.
+        assert!(2 * ms <= until);
+        let (total, _) =
+            storage.get_logs_filtered(None, None, None, None, Some(2), None, None, None);
+        assert_eq!(total, 1);
+    }
+
+    #[test]
+    fn test_log_storage_page_carries_evictions_with_the_records() {
+        let storage = otel::InMemoryLogStorage::new(1);
+        storage.store(make_log(None, None, "INFO", 9, "first", "svc", 100));
+        storage.store(make_log(None, None, "INFO", 9, "second", "svc", 200));
+        let page = storage.get_logs_page(&otel::LogsFilter::default(), None, None);
+        assert_eq!(
+            (page.total, page.evicted, page.newest_evicted),
+            (1, 1, Some(100))
+        );
+        assert_eq!(page.logs[0].body, "second");
+        // A filter that can match nothing still reports the evictions.
+        let overflow = otel::LogsFilter {
+            start_time: Some(u64::MAX),
+            ..Default::default()
+        };
+        let page = storage.get_logs_page(&overflow, None, None);
+        assert_eq!(
+            (page.total, page.evicted, page.newest_evicted),
+            (0, 1, Some(100))
+        );
+    }
+
+    #[test]
+    fn test_log_storage_counts_retention_and_clear() {
+        let storage = otel::InMemoryLogStorage::new(100);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos() as u64;
+        let old = now - 7_200_000_000_000;
+        storage.add_logs(vec![
+            make_log(None, None, "INFO", 9, "old", "svc", old),
+            make_log(None, None, "INFO", 9, "new", "svc", now),
+        ]);
+        storage.apply_retention(3_600_000_000_000);
+        assert_eq!(
+            (storage.evicted(), storage.newest_evicted()),
+            (1, Some(old))
+        );
+        storage.clear();
+        assert_eq!(
+            (storage.evicted(), storage.newest_evicted()),
+            (2, Some(now))
+        );
+    }
+
+    #[test]
+    fn test_log_storage_evicted_record_without_timestamp_is_counted_only() {
+        let storage = otel::InMemoryLogStorage::new(1);
+        storage.store(make_log(None, None, "INFO", 9, "no time", "svc", 0));
+        storage.store(make_log(None, None, "INFO", 9, "next", "svc", 10));
+        assert_eq!((storage.evicted(), storage.newest_evicted()), (1, None));
     }
 
     // =========================================================================
@@ -8367,6 +8873,7 @@ mod tests {
             2_000_000_000,
         ));
 
+        let evicted_before = log_storage.evicted();
         let logs_result = module
             .list_logs(LogsListInput {
                 start_time: Some(1500),
@@ -8377,6 +8884,7 @@ mod tests {
                 severity_text: Some("error".to_string()),
                 offset: Some(0),
                 limit: Some(10),
+                ..Default::default()
             })
             .await;
         match logs_result {
@@ -8384,6 +8892,28 @@ mod tests {
                 let value = serde_json::to_value(&value).unwrap();
                 assert_eq!(value["total"], 1);
                 assert_eq!(value["logs"].as_array().unwrap().len(), 1);
+                assert!(value["evicted"].as_u64().unwrap() >= evicted_before);
+                assert!(value.get("newest_evicted_unix_nano").is_some());
+            }
+            _ => panic!("expected list_logs success"),
+        }
+
+        let mut tagged = make_log(None, None, "INFO", 9, "tagged", "orders", 2_000_000_000);
+        tagged
+            .attributes
+            .insert("order_id".to_string(), Value::String("42".to_string()));
+        log_storage.store(tagged);
+        let by_attribute: LogsListInput = serde_json::from_value(serde_json::json!({
+            "attributes": [["order_id", "42"]],
+            "service_name": "ORD",
+        }))
+        .unwrap();
+        match module.list_logs(by_attribute).await {
+            FunctionResult::Success(value) => {
+                let value = serde_json::to_value(&value).unwrap();
+                assert_eq!(value["total"], 1);
+                assert_eq!(value["logs"][0]["body"], "tagged");
+                assert_eq!(value["query"]["attributes"][0][1], "42");
             }
             _ => panic!("expected list_logs success"),
         }
@@ -8391,6 +8921,15 @@ mod tests {
         let clear_logs_result = module.clear_logs(LogsClearInput {}).await;
         assert!(matches!(clear_logs_result, FunctionResult::Success(_)));
         assert_eq!(log_storage.len(), 0);
+        // The cleared record counts. Other tests share the global store, so
+        // only a lower bound is certain.
+        match module.list_logs(LogsListInput::default()).await {
+            FunctionResult::Success(value) => {
+                let value = serde_json::to_value(&value).unwrap();
+                assert!(value["evicted"].as_u64().unwrap() > evicted_before);
+            }
+            _ => panic!("expected list_logs success"),
+        }
 
         let rollups_result = module
             .list_rollups(RollupsListInput {

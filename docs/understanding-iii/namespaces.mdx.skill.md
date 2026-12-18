@@ -90,20 +90,24 @@ reclaim the same worker name.
 
 ## How a connection gets its namespace
 
-A worker declares its namespace in the `engine::workers::register` call. The engine starts a
-namespace timer when the WebSocket connection opens. The default timeout is `5000 ms`.
+A worker can declare its namespace when it opens the WebSocket: native SDKs use the
+`x-iii-worker-namespace` header, and browser workers use the `iii_worker_namespace` query parameter.
+The declaration does not grant access. Registrations wait until `engine::workers::register` confirms
+the same authorized namespace and the engine admits the worker name. There is no timer fallback.
 
 A client can send registration messages before `engine::workers::register`. The engine holds
 `RegisterFunction`, `UnregisterFunction`, `RegisterService`, `Observe`, and `Unobserve` messages
 until it knows the namespace. It does not register them in `default` and move them later.
 
-If `engine::workers::register` arrives first, the engine sets the declared namespace. An absent
-value selects `default`. The engine then processes the held messages in arrival order.
+On a legacy connection without either declaration, the engine starts a timer (default `5000 ms`). If
+`engine::workers::register` arrives first, the engine sets the declared namespace. An absent value
+selects `default`. The engine then processes the held messages in arrival order.
 
 If the timer expires first, the engine sets the connection namespace to `default` and processes the
-held messages. A later worker registration cannot change that namespace.
+held messages. A later announcement of a different namespace closes the connection and removes its
+registrations.
 
-To change the timeout, use `registration_namespace_grace_ms` or `III_NAMESPACE_GRACE_MS`. See
+To change the legacy timeout, use `registration_namespace_grace_ms` or `III_NAMESPACE_GRACE_MS`. See
 [Registration namespace timeout](../using-iii/configuration#registration-namespace-timeout).
 
 ## Use namespaces
