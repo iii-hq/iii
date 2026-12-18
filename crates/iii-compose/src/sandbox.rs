@@ -1465,7 +1465,7 @@ pub(crate) fn derives_vm_ids(adapter: &str) -> bool {
 }
 
 /// How long a registered adapter may take to register `adapter::info`; short under test.
-const INFO_RETRY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+pub(crate) const INFO_RETRY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// How long an adapter call waits for the engine to reconnect; short under test.
 const RECONNECT_GRACE: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 10 });
 /// `worker::destroy` removes a VM's whole state, rootfs included.

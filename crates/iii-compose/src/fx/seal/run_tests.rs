@@ -356,6 +356,69 @@ async fn an_adapter_that_does_not_answer_is_unavailable_not_unsupported() {
     }
 }
 
+/// A sealed start can ask an adapter that is up but has not registered `adapter::info` yet: the
+/// engine answers `function_not_found` until it does. The start waits for that registration.
+#[tokio::test]
+async fn a_sealed_start_waits_for_an_adapter_that_registers_adapter_info_late() {
+    let late = || {
+        Fake::with(|name, _, seen| {
+            if name == "adapter::info" && seen < 3 {
+                refused("function_not_found", false)
+            } else {
+                None
+            }
+        })
+    };
+    let fake = late();
+    let (limits, adapter) = check_adapter_registered(fake.as_ref(), Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        (limits, adapter.as_str()),
+        (SealLimits::FIRST_RELEASE, "sandbox-libkrun")
+    );
+    assert_eq!(fake.count("adapter::info"), 4);
+    // No wait: the first answer is final.
+    let refusal = check_adapter_named(late().as_ref()).await.unwrap_err();
+    assert_eq!(refusal.code, ADAPTER_UNAVAILABLE);
+}
+
+/// The wait is bounded: an adapter that never registers `adapter::info` is refused as one that
+/// does not answer. No other answer is asked again.
+#[tokio::test]
+async fn a_sealed_start_waits_only_a_bounded_time_and_only_for_function_not_found() {
+    let absent = Fake::with(|_, _, _| refused("function_not_found", false));
+    let refusal = check_adapter_registered(absent.as_ref(), Duration::from_millis(100))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refusal,
+        check_adapter_named(Fake::with(|_, _, _| refused("function_not_found", false)).as_ref())
+            .await
+            .unwrap_err()
+    );
+    assert!(absent.count("adapter::info") > 1);
+
+    let unsupported = Ok(json!({
+        "adapter": "sandbox-libkrun", "adapter_version": "0.5.0",
+        "contract": {"major": 1, "minor": 7}, "features": [],
+    }));
+    for (answer, code) in [
+        (refused("timeout", true), ADAPTER_UNAVAILABLE),
+        (refused("invocation_failed", false), ADAPTER_UNAVAILABLE),
+        (Some(unsupported), ADAPTER_UNSUPPORTED),
+    ] {
+        let fake = Fake::with(move |name, _, _| {
+            (name == "adapter::info").then(|| answer.clone()).flatten()
+        });
+        let refusal = check_adapter_registered(fake.as_ref(), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert_eq!(refusal.code, code, "{refusal:?}");
+        assert_eq!(fake.count("adapter::info"), 1, "{refusal:?}");
+    }
+}
+
 #[tokio::test]
 async fn order_is_arm_then_start_sealed_then_ready() {
     let fake = Fake::new();

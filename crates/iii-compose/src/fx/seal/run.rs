@@ -166,19 +166,47 @@ pub async fn check_adapter(transport: &dyn SealTransport) -> Result<SealLimits, 
 pub async fn check_adapter_named(
     transport: &dyn SealTransport,
 ) -> Result<(SealLimits, String), Refusal> {
+    check_adapter_registered(transport, Duration::ZERO).await
+}
+
+/// The pause between asks of an adapter that has not registered `adapter::info` yet.
+const REGISTER_POLL: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 200 });
+
+/// [`check_adapter_named`] for a sealed start. An adapter that is up but has not registered
+/// `adapter::info` yet, which the engine answers `function_not_found`, is asked again for up to
+/// `registering` from the first such answer. The engine answers the same when no adapter runs,
+/// so that refusal comes after the wait too. Every other answer, and one still not found after
+/// the wait, gives what [`check_adapter_named`] gives.
+pub async fn check_adapter_registered(
+    transport: &dyn SealTransport,
+    registering: Duration,
+) -> Result<(SealLimits, String), Refusal> {
     let payload = serde_json::to_value(AdapterInfoRequest {}).expect("an empty request");
-    let answer = transport
-        .adapter(ADAPTER_INFO_SUFFIX, payload, CALL_TIMEOUT)
-        .await
-        .map_err(|error| {
-            Refusal::new(
-                ADAPTER_UNAVAILABLE,
-                format!(
-                    "the sandbox adapter does not answer adapter::info ({}); start or install it",
-                    error.message
-                ),
-            )
-        })?;
+    let mut missing_since = None;
+    let answer = loop {
+        let answer = transport
+            .adapter(ADAPTER_INFO_SUFFIX, payload.clone(), CALL_TIMEOUT)
+            .await;
+        let now = tokio::time::Instant::now();
+        match answer {
+            Err(error)
+                if error.is("function_not_found")
+                    && now < *missing_since.get_or_insert(now) + registering =>
+            {
+                tokio::time::sleep(REGISTER_POLL).await;
+            }
+            answer => break answer,
+        }
+    };
+    let answer = answer.map_err(|error| {
+        Refusal::new(
+            ADAPTER_UNAVAILABLE,
+            format!(
+                "the sandbox adapter does not answer adapter::info ({}); start or install it",
+                error.message
+            ),
+        )
+    })?;
     let info: AdapterInfo = serde_json::from_value(answer).map_err(|error| {
         Refusal::new(
             ADAPTER_UNSUPPORTED,
