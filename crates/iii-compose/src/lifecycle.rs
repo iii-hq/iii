@@ -252,8 +252,10 @@ enum StartAttempt {
         child: Box<Child>,
         recovery: Option<RetryRecovery>,
     },
-    Failed(ComposeError),
-    Interrupted,
+    /// The error, and iii fx: the run of a sealed start that became ready, then failed.
+    Failed(ComposeError, Option<iii_sandbox_contract::SealRun>),
+    /// iii fx: with the run of a sealed start that became ready before the interruption.
+    Interrupted(Option<iii_sandbox_contract::SealRun>),
 }
 
 struct RetryRecovery {
@@ -548,7 +550,12 @@ async fn up_scoped(
                         settle_unconfirmed_stop(ctx, &key, boot.as_ref()).await
                 {
                     let error = sealed_refusal(&key, failure);
-                    return (key, began.elapsed(), StartAttempt::Failed(error), true);
+                    return (
+                        key,
+                        began.elapsed(),
+                        StartAttempt::Failed(error, None),
+                        true,
+                    );
                 }
                 let outcome =
                     start_one_with_retries(ctx, &key, shutdown, Some(&start_operation_id)).await;
@@ -595,7 +602,7 @@ async fn up_scoped(
                         error: None,
                     });
                 }
-                StartAttempt::Failed(error) => {
+                StartAttempt::Failed(error, run) => {
                     report::failed(
                         key,
                         error.code(),
@@ -606,6 +613,7 @@ async fn up_scoped(
                     } else {
                         record_start_failure(ctx, records, key, &error);
                     }
+                    record_failed_run(records, key, run);
                     results.push(ContainerResult {
                         container: key.clone(),
                         state: ChildStatus::Failed,
@@ -628,7 +636,10 @@ async fn up_scoped(
                         not_required_failures.push(key.clone());
                     }
                 }
-                StartAttempt::Interrupted => interrupted = true,
+                StartAttempt::Interrupted(run) => {
+                    record_failed_run(records, key, run);
+                    interrupted = true;
+                }
             }
         }
         drop(outcomes);
@@ -734,6 +745,7 @@ fn record_unconfirmed(
             started_at: crate::state::now_unix(),
             last_error: None,
             sealed_run: None,
+            last_sealed_run: None,
         });
     record.status = ChildStatus::Failed;
     record.last_error = Some(error.to_string());
@@ -788,6 +800,7 @@ fn record_start_failure(
             started_at: crate::state::now_unix(),
             last_error: None,
             sealed_run: None,
+            last_sealed_run: None,
         });
     record.status = ChildStatus::Failed;
     record.last_error = Some(error.to_string());
@@ -795,6 +808,19 @@ fn record_start_failure(
     record.vm = ctx.legacy_vm(key);
     // iii fx: the boot of an earlier run does not stand for this start.
     record.sealed_run = None;
+}
+
+/// iii fx: the record of a failed or interrupted start whose sealed run became ready names that
+/// run, for `compose::status`: its refusals can still be read. A start with no such run leaves the
+/// record's run; a worker with no record yet gets none.
+fn record_failed_run(
+    records: &mut BTreeMap<String, ChildRecord>,
+    key: &str,
+    run: Option<iii_sandbox_contract::SealRun>,
+) {
+    if let (Some(run), Some(record)) = (run, records.get_mut(key)) {
+        record.last_sealed_run = Some(run);
+    }
 }
 
 /// Stops one container and starts it again, touching nothing else.
@@ -996,7 +1022,7 @@ async fn restart_one_scoped(
     };
     let held = unresolved.is_some();
     let (outcome, took) = if let Some(error) = unresolved {
-        (StartAttempt::Failed(error), Duration::ZERO)
+        (StartAttempt::Failed(error, None), Duration::ZERO)
     } else {
         // The child is gone, but the engine learns that from a socket closing and
         // not from us. Starting into that window makes the replacement collide
@@ -1067,7 +1093,7 @@ async fn restart_one_scoped(
                 error: None,
             }
         }
-        StartAttempt::Failed(error) => {
+        StartAttempt::Failed(error, run) => {
             report::failed(
                 key,
                 error.code(),
@@ -1081,6 +1107,7 @@ async fn restart_one_scoped(
             } else {
                 record_start_failure(ctx, records, key, &error);
             }
+            record_failed_run(records, key, run);
             report::plan_done();
             let required = fails_operation(ctx.file, key, &error);
             if required {
@@ -1108,7 +1135,8 @@ async fn restart_one_scoped(
                 primary_error,
             });
         }
-        StartAttempt::Interrupted => {
+        StartAttempt::Interrupted(run) => {
+            record_failed_run(records, key, run);
             report::plan_done();
             return None;
         }
@@ -1487,12 +1515,15 @@ async fn start_one_with_retries(
         .get(key)
         .map(|container| container.restart.clone())
         .unwrap_or_default();
-    let mut error = match start_one_attempt(ctx, key, shutdown.clone(), operation_id).await {
-        StartAttempt::Failed(error) if retries_start_failure(restart_config.condition, &error) => {
-            error
-        }
-        settled => return settled,
-    };
+    let (mut error, mut run) =
+        match start_one_attempt(ctx, key, shutdown.clone(), operation_id).await {
+            StartAttempt::Failed(error, run)
+                if retries_start_failure(restart_config.condition, &error) =>
+            {
+                (error, run)
+            }
+            settled => return settled,
+        };
 
     for attempt in 1..=restart_config.max_attempts {
         report::retry_starting(key, attempt, restart_config.max_attempts);
@@ -1526,8 +1557,14 @@ async fn start_one_with_retries(
                     }),
                 };
             }
-            StartAttempt::Failed(next_error) => error = next_error,
-            StartAttempt::Interrupted => return StartAttempt::Interrupted,
+            // iii fx: the run of the latest attempt that had one.
+            StartAttempt::Failed(next_error, next_run) => {
+                error = next_error;
+                run = next_run.or(run);
+            }
+            StartAttempt::Interrupted(next_run) => {
+                return StartAttempt::Interrupted(next_run.or(run));
+            }
         }
 
         if attempt == restart_config.max_attempts
@@ -1549,11 +1586,11 @@ async fn start_one_with_retries(
                 .await;
         }
         if !wait_for_retry(&mut shutdown, delay).await {
-            return StartAttempt::Interrupted;
+            return StartAttempt::Interrupted(run);
         }
     }
 
-    StartAttempt::Failed(error)
+    StartAttempt::Failed(error, run)
 }
 
 /// The wait before attempt `next_attempt` of `total`, with why the last attempt failed.
@@ -1605,22 +1642,26 @@ async fn start_one_attempt(
     shutdown: Option<crate::shutdown::ShutdownSignal>,
     operation_id: Option<&str>,
 ) -> StartAttempt {
-    match start_one_until_shutdown(ctx, key, shutdown, operation_id).await {
+    let mut run = None;
+    match start_one_until_shutdown(ctx, key, shutdown, operation_id, &mut run).await {
         Ok((record, child)) => StartAttempt::Ready {
             record,
             child: Box::new(child),
             recovery: None,
         },
-        Err(StartFailure::Failed(error)) => StartAttempt::Failed(error),
-        Err(StartFailure::Interrupted) => StartAttempt::Interrupted,
+        Err(StartFailure::Failed(error)) => StartAttempt::Failed(error, run),
+        Err(StartFailure::Interrupted) => StartAttempt::Interrupted(run),
     }
 }
 
+/// iii fx: `run` is set to the run of a sealed start once it is ready, so that a start that fails
+/// after it still names its run.
 async fn start_one_until_shutdown(
     ctx: &LifecycleCtx<'_>,
     key: &str,
     mut shutdown: Option<crate::shutdown::ShutdownSignal>,
     operation_id: Option<&str>,
+    run: &mut Option<iii_sandbox_contract::SealRun>,
 ) -> std::result::Result<(ChildRecord, Child), StartFailure> {
     macro_rules! wait_or_interrupt {
         ($future:expr) => {{
@@ -1868,6 +1909,11 @@ async fn start_one_until_shutdown(
     let child = if let Some(limits) = seal_limits {
         // iii fx: compiled now, as the build or `pre_run` can write `interface.json`.
         report::starting(key, "starting sealed");
+        if let Some(operation) = operation_id.and_then(crate::operation::active) {
+            operation
+                .emit(Some(key), "sealing", "starting the sealed run")
+                .await;
+        }
         match start_sealed(
             ctx,
             key,
@@ -1879,7 +1925,10 @@ async fn start_one_until_shutdown(
         )
         .await
         {
-            Ok(run) => Child::Sealed(run),
+            Ok(sealed) => {
+                *run = Some(sealed.run().clone());
+                Child::Sealed(sealed)
+            }
             Err(failure) => {
                 return Err(after_failed_sealed_start(ctx, &spawn_ctx, container, failure).await);
             }
@@ -3583,6 +3632,42 @@ containers:
         assert_eq!(result.primary_error.as_ref().unwrap().code, unconfirmed);
     }
 
+    /// iii fx: a failed start whose sealed run became ready names that run in the record, in place
+    /// of the earlier one, for `compose::status`. A failed start with no ready run keeps the
+    /// earlier one.
+    #[tokio::test]
+    async fn a_failed_start_names_its_ready_sealed_run() {
+        use crate::fx::seal::run::tests::{Fake, started};
+        let parts = SealedParts::new().await;
+        let ctx = parts.ctx();
+        let child = Child::Sealed(started(&Fake::new()).await);
+        let mut records = BTreeMap::from([(
+            "api".to_string(),
+            record_of(&ctx, &child, ChildStatus::Stopped),
+        )]);
+        let earlier = records["api"].last_sealed_run.clone();
+        assert!(earlier.is_some());
+        child.stop(Duration::ZERO).await;
+        let error = ComposeError::SpawnFailed {
+            container: "api".into(),
+            message: "no".into(),
+        };
+
+        record_start_failure(&ctx, &mut records, "api", &error);
+        record_failed_run(&mut records, "api", None);
+        assert_eq!(records["api"].last_sealed_run, earlier);
+
+        let failed: iii_sandbox_contract::SealRun = serde_json::from_value(serde_json::json!({
+            "vm_id": "vm-1", "instance": 2, "seal_id": "b".repeat(32),
+        }))
+        .unwrap();
+        record_start_failure(&ctx, &mut records, "api", &error);
+        record_failed_run(&mut records, "api", Some(failed.clone()));
+        assert_eq!(records["api"].status, ChildStatus::Failed);
+        assert_eq!(records["api"].sealed_run, None);
+        assert_eq!(records["api"].last_sealed_run, Some(failed));
+    }
+
     /// iii fx: the record of a sealed run holds its exact boot, at the project's adapter.
     #[tokio::test]
     async fn the_record_of_a_sealed_run_holds_its_exact_boot() {
@@ -3694,6 +3779,7 @@ containers:
                     started_at: 0,
                     last_error: Some(format!("{STOP_UNCONFIRMED}: the stop was not confirmed")),
                     sealed_run: Some(exact_boot()),
+                    last_sealed_run: None,
                 },
             )])
         };
@@ -3814,6 +3900,7 @@ containers:
             started_at: 0,
             last_error: None,
             sealed_run: None,
+            last_sealed_run: None,
         };
         let failed = |code| sealed_refusal("api", Refusal::new(code, "the attempt failed"));
 
