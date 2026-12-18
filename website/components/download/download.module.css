@@ -1,0 +1,126 @@
+/*
+ * /download is driven by three attributes on the page root, set before first paint by `detectScript` and later by
+ * the platform picker: data-dl-device (desktop | mobile), data-dl-pick (mac | ios | android) and data-dl-os.
+ * Every visibility rule lives here so the server-rendered page and the detected one never disagree.
+ */
+
+/* Phones and tablets never see the desktop build; desktops never see the phone-only buttons. */
+.root[data-dl-device='mobile'] .desktopOnly,
+.root[data-dl-device='desktop'] .mobileOnly {
+  display: none;
+}
+
+/* ---- Platform picker: a segmented control whose thumb is placed from the picked index ---- */
+
+.root {
+  --dl-count: 3;
+  --dl-index: 0;
+  /* The thumb's slide; reduced motion zeroes it. */
+  --dl-thumb: 280ms;
+}
+.root[data-dl-device='mobile'] {
+  --dl-count: 2;
+}
+.root[data-dl-pick='ios'] {
+  --dl-index: 1;
+}
+.root[data-dl-pick='android'] {
+  --dl-index: 2;
+}
+/* The Mac segment is gone on a phone, so every index shifts down by one. */
+.root[data-dl-device='mobile'][data-dl-pick='ios'] {
+  --dl-index: 0;
+}
+.root[data-dl-device='mobile'][data-dl-pick='android'] {
+  --dl-index: 1;
+}
+
+.thumb {
+  width: calc((100% - 8px) / var(--dl-count));
+  translate: calc(var(--dl-index) * 100%) 0;
+  transition: translate var(--dl-thumb) var(--motion-ease-out);
+}
+
+.option {
+  color: color-mix(in oklch, var(--foreground) 62%, transparent);
+}
+.root[data-dl-pick='mac'] .option[data-platform='mac'],
+.root[data-dl-pick='ios'] .option[data-platform='ios'],
+.root[data-dl-pick='android'] .option[data-platform='android'] {
+  color: var(--foreground);
+}
+@media (hover: hover) {
+  .option:hover {
+    color: var(--foreground);
+  }
+}
+
+/* ---- Platform cards: three on a desktop, two on a phone; the picked one is marked ---- */
+
+@media (min-width: 640px) {
+  .root[data-dl-device='mobile'] .cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (min-width: 900px) {
+  .root[data-dl-device='desktop'] .cards {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.card {
+  transition: border-color var(--motion-slow) var(--motion-ease-out);
+}
+.root[data-dl-pick='mac'] .card[data-platform='mac'],
+.root[data-dl-pick='ios'] .card[data-platform='ios'],
+.root[data-dl-pick='android'] .card[data-platform='android'] {
+  border-color: var(--line-strong);
+}
+
+/* The picked card's button is the filled one; the others stay outlined. */
+.action {
+  border-color: var(--input);
+  background: transparent;
+  color: var(--foreground);
+}
+@media (hover: hover) {
+  .action:hover {
+    background: var(--faint);
+  }
+}
+.root[data-dl-pick='mac'] .card[data-platform='mac'] .action,
+.root[data-dl-pick='ios'] .card[data-platform='ios'] .action,
+.root[data-dl-pick='android'] .card[data-platform='android'] .action {
+  border-color: transparent;
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+
+/* Badge: "For this device" when the picked platform is this device's own, "Picked" when the visitor chose another,
+   nothing when we picked a default that is not this device (the Mac card on Windows). */
+.badge,
+.badgeDetected,
+.badgePicked {
+  display: none;
+}
+.root[data-dl-pick='mac'] .card[data-platform='mac'] .badge,
+.root[data-dl-pick='ios'] .card[data-platform='ios'] .badge,
+.root[data-dl-pick='android'] .card[data-platform='android'] .badge {
+  display: inline-flex;
+}
+.root[data-dl-match='no'][data-dl-choice='auto'] .badge {
+  display: none;
+}
+.root[data-dl-match='yes'] .badgeDetected,
+.root[data-dl-match='no'] .badgePicked {
+  display: inline;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .root {
+    --dl-thumb: 0ms;
+  }
+  .card {
+    transition: none;
+  }
+}

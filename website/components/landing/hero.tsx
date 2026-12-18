@@ -1,7 +1,10 @@
+import { ArrowRightIcon } from 'lucide-react'
+
 import { EmailSignup } from '@/components/site/email-signup'
 import { PixelHeading } from '@/components/site/pixel-heading'
 import { Reveal } from '@/components/site/reveal'
 import { tokenize } from '@/lib/highlight'
+import { links } from '@/lib/site'
 
 import { hero } from './content'
 import { InstallCommand, type InstallTab } from './install-command'
@@ -33,6 +36,23 @@ export async function Hero() {
             paragraph and install card all share one centre line. The install card and the email row stay 680px
             everywhere (2026-10-09: narrower on desktop); the `ci` command wraps onto a second line there. */}
         <div className="flex w-full max-w-[680px] flex-col items-center text-center lg:max-w-[840px]">
+          {/* The app announcement: a quiet pill above the headline, so it never competes with the install block.
+              A link, not a <p>: the llms.txt extractor reads the hero's first paragraph as its copy. */}
+          <Reveal className="mb-7 sm:mb-8">
+            <a
+              href={links.download}
+              className="group inline-flex h-8 items-center gap-2 rounded-full border bg-faint pr-3 pl-1 text-[13px] text-foreground/80 transition-colors hover:border-line-strong hover:text-foreground focus-visible:outline-2 focus-visible:outline-foreground focus-visible:outline-offset-2"
+            >
+              <span className="rounded-full bg-foreground px-2 py-0.5 font-medium text-[11px] text-background">
+                New
+              </span>
+              The iii app is here
+              <ArrowRightIcon
+                aria-hidden
+                className="size-3.5 opacity-60 transition-transform duration-150 group-hover:translate-x-0.5 motion-reduce:transition-none"
+              />
+            </a>
+          </Reveal>
           <Reveal className="w-full">
             {/* biome-ignore lint/correctness/useUniqueElementIds: The page has one primary heading. */}
             <PixelHeading
