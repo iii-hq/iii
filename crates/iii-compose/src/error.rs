@@ -871,6 +871,11 @@ pub enum ComposeError {
         holder: Option<MutationHolder>,
     },
 
+    /// `compose::status` waited for a current snapshot of the project, and a change or a
+    /// supervised restart still held it: names what holds it, as far as that is known.
+    #[error("{0}")]
+    ProjectBusy(Box<BusyProject>),
+
     /// An engine update runs in this daemon: names its operation once it has one.
     #[error(
         "an engine update is running{}; try again once it finished",
@@ -1040,6 +1045,7 @@ impl ComposeError {
             Self::EngineReleaseUnavailable { .. } => "ENGINE_RELEASE_UNAVAILABLE",
             Self::EngineVersionUnsupported { .. } => "ENGINE_VERSION_UNSUPPORTED",
             Self::MutationInProgress { .. } => "MUTATION_IN_PROGRESS",
+            Self::ProjectBusy(_) => "PROJECT_BUSY",
             Self::EngineUpdateRunning { .. } | Self::EngineUpdateInProgress { .. } => {
                 "ENGINE_UPDATE_RUNNING"
             }
@@ -1047,9 +1053,86 @@ impl ComposeError {
             Self::EngineUpdateWorkersRefused { .. } => "INVALID_WORKER_SPEC",
         }
     }
+
+    /// The structured `details` of the error a `compose::*` call answers, for the errors that
+    /// carry more than their message.
+    pub fn details(&self) -> Option<serde_json::Map<String, serde_json::Value>> {
+        match self {
+            Self::ProjectBusy(busy) => match serde_json::to_value(busy) {
+                Ok(serde_json::Value::Object(details)) => Some(details),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, ComposeError>;
+
+/// What holds a project that `compose::status` could not read in time (`PROJECT_BUSY`), as its
+/// `details` show it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BusyProject {
+    /// The project's compose file.
+    pub file: PathBuf,
+    /// The change that runs on the project (the holder of its mutation lock), such as
+    /// `compose::up`. Absent when none does: a supervised restart holds the project, say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function: Option<&'static str>,
+    /// Its operation, when a client can follow it with `compose::operation`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    /// How long that operation has run, in milliseconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    /// Each worker's latest phase in that operation, by worker key. Empty without one.
+    pub containers: Vec<BusyContainer>,
+}
+
+/// One worker's latest progress event in the operation that holds the project.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BusyContainer {
+    pub container: String,
+    /// What the worker does, or where it ended: a phase of the progress events.
+    pub phase: String,
+    pub detail: String,
+    /// When the worker's latest event was sent, in milliseconds after the operation began.
+    pub elapsed_ms: u64,
+    /// For `downloading`, the bytes received and the artifact's length.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+}
+
+impl std::fmt::Display for BusyProject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let file = self.file.display();
+        match self.function {
+            Some(function) => write!(
+                f,
+                "{function} is running on {file}{}",
+                named_operation(self.operation_id.as_deref())
+            )?,
+            None => write!(
+                f,
+                "a task of this daemon holds {file}, such as a restart after a worker exited"
+            )?,
+        }
+        for (index, container) in self.containers.iter().enumerate() {
+            let lead = if index == 0 { ": " } else { ", " };
+            write!(f, "{lead}{} {}", container.container, container.phase)?;
+        }
+        if self.operation_id.is_some() {
+            write!(
+                f,
+                "; call compose::status again, or follow the operation with compose::operation"
+            )
+        } else {
+            write!(f, "; call compose::status again")
+        }
+    }
+}
 
 /// What holds a project's mutation lock, as a `MUTATION_IN_PROGRESS` refusal names it.
 #[derive(Debug, Clone, PartialEq, Eq)]

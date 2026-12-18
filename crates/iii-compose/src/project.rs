@@ -2327,6 +2327,13 @@ impl Project {
         Ok(statuses)
     }
 
+    /// Holds the project as a lifecycle operation does (an `up` holds it to its end), until the
+    /// returned guard drops.
+    #[cfg(test)]
+    pub(crate) async fn hold_as_lifecycle(&self) -> impl Drop + '_ {
+        self.inner.lock().await
+    }
+
     /// Reads retained stdout and stderr without exposing arbitrary host paths.
     pub async fn logs(
         &self,

@@ -152,7 +152,7 @@ iii call compose::stop    --namespace dev
 | ------------------------ | ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | `compose::up`            | `file`, `container`, `frozen`, `stderr`                                                   | An operation result; with `stderr`, its progress first.                                         |
 | `compose::down`          | `file`, `container`, `stderr`                                                             | An operation result; with `stderr`, its progress first.                                         |
-| `compose::status`        | `file`                                                                                    | Namespace, file, state directory, daemon pid, host targets, worker states.                      |
+| `compose::status`        | `file`                                                                                    | Namespace, file, state directory, daemon pid, host targets, worker states; or `PROJECT_BUSY`.   |
 | `compose::ps`            | `file`                                                                                    | The daemon pid and the operating-system processes of its projects.                              |
 | `compose::logs`          | `file`, `container`, `cursors`, `tail`, `stream`, `wait_ms`, `follow`, `stdout`, `stderr` | Bounded stdout/stderr entries and one cursor per worker; with streams, the lines as text.       |
 | `compose::list`          | nothing                                                                                   | The daemon name, namespace, pid, host targets, and every project it holds.                      |
@@ -232,6 +232,7 @@ their latest count. A client that was away reads there what it missed, warnings 
 | `waiting`                                                                      | A worker the operation will start, before anything moves.                                                                                                                                                                                                                                                                 |
 | `downloading`                                                                  | A registry artifact is arriving: `current` of `total` bytes. Sent when the download starts, then at most every 250 ms, and once more with `current` equal to `total` once its digest matched and it is unpacked. `current` never goes back, even when a download is retried. An artifact in the package cache sends none. |
 | `updating`, `installing`, `configuring`, `building`, `registering`, `starting` | A worker on its way: moving to its new version, installing, reading its configuration, building, waiting for its registration, starting.                                                                                                                                                                                  |
+| `sealing`                                                                      | A sealed worker whose run starts: the adapter prepares and boots it.                                                                                                                                                                                                                                                      |
 | `stopping`, `removing`                                                         | A worker on its way out.                                                                                                                                                                                                                                                                                                  |
 | `ready`, `updated`, `unchanged`, `built`, `skipped`, `stopped`, `removed`      | Where a worker ended.                                                                                                                                                                                                                                                                                                     |
 | `failed`, `rolled_back`                                                        | A worker failed, or was put back as it was.                                                                                                                                                                                                                                                                               |
@@ -901,6 +902,53 @@ revokes the seal of the run. See
   ]
 }
 ```
+
+#### While a change holds the project
+
+An `up`, another change, or a supervised restart holds the project until it ends, through the
+builds, image pulls, and starts of its workers. That can take minutes. `compose::status` waits up to
+2 seconds for a current snapshot. When the project is still held, the call fails with `PROJECT_BUSY`
+and gives no rows that are older than a current snapshot. The `details` of the error say what holds
+the project:
+
+| Field          | Description                                                                                                                                                                                                                                |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `file`         | The project's compose file.                                                                                                                                                                                                                |
+| `function`     | The change that runs on the project, such as `compose::up`. Absent when none runs, as in a supervised restart.                                                                                                                             |
+| `operation_id` | Its operation, when a client can follow it. An `up`, `down`, or `restart` called without a progress stream has none.                                                                                                                       |
+| `elapsed_ms`   | How long the operation has run. Present with `operation_id`.                                                                                                                                                                               |
+| `containers`   | Each worker's latest progress event in the operation: `container`, `phase` (see [Following an operation](#following-an-operation)), `detail`, `elapsed_ms` (when its latest event was sent), and `current` and `total` while it downloads. |
+
+```json
+{
+  "code": "PROJECT_BUSY",
+  "message": "compose::up is running on /srv/app/worker-compose.yaml (operation compose:7f1c): api ready, state building; call compose::status again, or follow the operation with compose::operation",
+  "details": {
+    "file": "/srv/app/worker-compose.yaml",
+    "function": "compose::up",
+    "operation_id": "compose:7f1c",
+    "elapsed_ms": 312480,
+    "containers": [
+      {
+        "container": "api",
+        "phase": "ready",
+        "detail": "registered with engine",
+        "elapsed_ms": 5610
+      },
+      {
+        "container": "state",
+        "phase": "building",
+        "detail": "no build yet; running scripts.build",
+        "elapsed_ms": 110
+      }
+    ]
+  }
+}
+```
+
+Call `compose::status` again: it answers with rows once the change ends. To see each step while it
+happens, follow the operation with `compose::operation operation_id=<id> events=true` or observe
+`compose::on-operation-progress`.
 
 #### Worker states
 
@@ -1992,7 +2040,7 @@ argument, answers `invocation_failed` with a message that starts `handler error:
 | Packages            | `REGISTRY_UNREACHABLE`, `PACKAGE_NOT_RESOLVED`, `PACKAGE_NOT_INSTALLED`, `PACKAGE_DOWNLOAD_FAILED`, `PACKAGE_DIGEST_MISMATCH`, `PACKAGE_ARTIFACT_EMPTY`, `REGISTRY_NAME_REFUSED`, `REGISTRY_AUTH_FAILED`, `REGISTRY_CREDENTIALS_INVALID`, `UNSUPPORTED_PACKAGE_KIND`, `UNSUPPORTED_PLATFORM`, `BUNDLE_NEEDS_A_VM`                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Start and readiness | `SPAWN_FAILED`, `HOOK_SPAWN_FAILED`, `HOOK_FAILED`, `HOOK_TIMEOUT`, `STARTUP_TIMEOUT`, `CHILD_EXITED_BEFORE_REGISTRATION`, `WORKER_IGNORED_NAMESPACE`, `WORKER_NAME_MISMATCH`, `FUNCTIONS_IN_WRONG_NAMESPACE`, `CONTAINER_NAME_TAKEN`, `CONFIG_FETCH_FAILED`, `CONFIG_PUBLISH_FAILED`, `ENGINE_CALL_FAILED`, `PROJECT_DID_NOT_START`, `INTERFACE_STALE`                                                                                                                                                                                                                                                                                                                                                                                                       |
 | Managed engine      | `ENGINE_SECTION_REQUIRES_MANAGED_START`, `ENGINE_ALREADY_OWNED`, `ENGINE_RESTART_REQUIRED`, `ENGINE_WORKER_IS_INJECTED`, `UNSUPPORTED_ENGINE_WORKER`, `INVALID_ENGINE_WORKER_CONFIG`, `INVALID_MANAGED_ENGINE_URL`, `MANAGED_ENGINE_ENDPOINT_MISMATCH`, `MANAGED_ENGINE_LISTENER_UNAVAILABLE`, `ENGINE_SPAWN_FAILED`, `ENGINE_STARTUP_TIMEOUT`, `ENGINE_EXITED`                                                                                                                                                                                                                                                                                                                                                                                               |
-| Daemon and project  | `NO_COMPOSE_FILE`, `COMPOSE_FILE_AMBIGUOUS`, `WRONG_DAEMON`, `INVALID_NAMESPACE`, `UNKNOWN_CONTAINER`, `UNKNOWN_PROJECT`, `INVALID_STATE_FILE`, `STATE_DIR_UNAVAILABLE`, `DAEMON_ALREADY_SERVING`, `DAEMON_NAMESPACE_TAKEN`, `IO_ERROR`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Daemon and project  | `NO_COMPOSE_FILE`, `COMPOSE_FILE_AMBIGUOUS`, `WRONG_DAEMON`, `INVALID_NAMESPACE`, `UNKNOWN_CONTAINER`, `UNKNOWN_PROJECT`, `INVALID_STATE_FILE`, `STATE_DIR_UNAVAILABLE`, `DAEMON_ALREADY_SERVING`, `DAEMON_NAMESPACE_TAKEN`, `PROJECT_BUSY`, `IO_ERROR`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | VM workers          | `VM_SCRIPTS_MISSING`, `SANDBOX_ADAPTER_NOT_DECLARED`, `SANDBOX_ADAPTER_TOO_OLD`, `SANDBOX_BUILD_UNSUPPORTED`, `SANDBOX_BINARY_UNSUPPORTED`, `SANDBOX_RUN_NOT_A_VM_WORKER`, `SANDBOX_BINARY_WITHOUT_BASE_IMAGE`, `SANDBOX_BUILD_WITHOUT_RUN`, `SANDBOX_RUN_WITHOUT_BUILD`, `SANDBOX_WORKER_MISMATCH`, `SANDBOX_UNSUPPORTED_PLATFORM`, `SANDBOX_CONTRACT_UNSUPPORTED`, `BUILD_INPUT_CHANGED`, `BUILD_FAILED`, `OPERATION_CANCELLED`                                                                                                                                                                                                                                                                                                                             |
 | Sealed workers      | `FX_SEALED_NEEDS_VM`, `FX_SEALED_ADAPTER`, `FX_SEALED_RESERVED_ENV`, `FX_SEAL_NEEDS_MANAGED_ENGINE`, `FX_SEAL_ADAPTER_UNSUPPORTED`, `FX_SEAL_ADAPTER_UNAVAILABLE`, `FX_SEAL_NOT_COMPILED`, `FX_SEAL_WRITABLE_FOLDER`, `FX_SEAL_MOUNT_SET`, `FX_SEAL_LIBRARY`, `FX_SEAL_NETWORK_LIMIT`, `FX_SEAL_OPERATOR_PLANE`, `FX_SEAL_PROTECTED`, `FX_SEAL_CONFIG_REFERENCE`, `FX_SEAL_CONFIG_SHARED`, `FX_SEAL_NO_PACKAGE`, `FX_SEAL_START_REFUSED`, `FX_SEAL_RECEIPT`, `FX_SEAL_PACKAGE_CHANGED`, `FX_SEAL_LOST`, `FX_SEAL_STOP_UNCONFIRMED`, `FX_SEAL_EVIDENCE_UNDELIVERED`, `FX_SEAL_CONTROL`; from the engine, unchanged: `FX_SEAL_UNAVAILABLE`, `FX_SEAL_FORBIDDEN`, `FX_SEAL_UNBOUND`, `FX_SEAL_BUSY`, `FX_SEAL_GAP`, `FX_SEAL_INVALID`, `FX_BREACH_NOT_PERSISTED` |
 | Command line        | `FILE_REQUIRES_UP`, `BUILD_CONFLICTS_WITH_SERVE_OPTIONS`, `BUILD_PLAN_STALE`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |

@@ -740,6 +740,14 @@ struct MutationLock {
     holder: std::sync::Mutex<Option<(&'static str, String)>>,
 }
 
+/// How long `compose::status` waits for a current snapshot of a project before it answers
+/// `PROJECT_BUSY` ([`Daemon::current_status`]). A snapshot normally waits only for a commit, which
+/// takes milliseconds; an `up` or a change holds the project for as long as its builds, image
+/// pulls and starts take. Well below the 10 s read timeout of `compose::status`, and below the
+/// 5 s that polling clients (such as the release proof and the smoke tests) give one call, so
+/// the busy answer reaches them before they give up on the call.
+pub(crate) const STATUS_BUSY_AFTER: Duration = Duration::from_secs(2);
+
 /// A held mutation lock. It forgets its holder before it lets go, so a holder named is one
 /// that holds the lock.
 pub(crate) struct MutationGuard {
@@ -3221,6 +3229,80 @@ impl Daemon {
         self.project(path).await
     }
 
+    /// The current state of every declared container of `project`, for `compose::status`.
+    ///
+    /// Waits [`STATUS_BUSY_AFTER`] at most for a current snapshot, never for persisted state:
+    /// an `up`, a change or a supervised restart can hold the project for minutes (a build, an
+    /// image pull). Past it, the answer is `PROJECT_BUSY`, which names what holds the project and
+    /// where each worker of its operation is, so the caller sees what the project waits on.
+    pub(crate) async fn current_status(
+        &self,
+        project: &Project,
+    ) -> Result<Vec<crate::project::ContainerStatus>> {
+        if let Ok(statuses) = tokio::time::timeout(STATUS_BUSY_AFTER, project.status()).await {
+            return statuses;
+        }
+        let busy = self.busy(project.file_path()).await;
+        // What held the project may have let go while `busy` looked: then the snapshot is
+        // there, and it is the answer.
+        if let Some(statuses) = futures::FutureExt::now_or_never(project.status()) {
+            return statuses;
+        }
+        Err(ComposeError::ProjectBusy(Box::new(busy)))
+    }
+
+    /// What holds `file`'s project, as far as this daemon knows: the change that holds its
+    /// mutation lock, with each worker's latest phase when a client can follow its operation.
+    async fn busy(&self, file: &Path) -> crate::error::BusyProject {
+        let key = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        // Looked up, not created: a project nothing changed has no mutation lock yet.
+        let entry = self.mutations.lock().await.get(&key).cloned();
+        let holder = match &entry {
+            Some(entry) => self.mutation_holder(entry).await,
+            None => None,
+        };
+        let operation = match holder
+            .as_ref()
+            .and_then(|holder| holder.operation_id.as_deref())
+        {
+            Some(id) => self.operations.get(id).await,
+            None => None,
+        };
+        let (elapsed_ms, containers) = match &operation {
+            Some(operation) => (
+                Some(u64::try_from(operation.elapsed().as_millis()).unwrap_or(u64::MAX)),
+                operation
+                    .latest_by_container()
+                    .await
+                    .into_iter()
+                    .filter_map(|event| {
+                        // Only a download's counts are bytes: a `waiting` event's `total` is its
+                        // depth in the plan.
+                        let bytes = event.phase == crate::operation::DOWNLOADING_PHASE;
+                        Some(crate::error::BusyContainer {
+                            container: event.container?,
+                            elapsed_ms: event.elapsed_ms,
+                            current: event.current.filter(|_| bytes),
+                            total: event.total.filter(|_| bytes),
+                            phase: event.phase,
+                            detail: event.detail,
+                        })
+                    })
+                    .collect(),
+            ),
+            None => (None, Vec::new()),
+        };
+        crate::error::BusyProject {
+            file: key,
+            function: holder.as_ref().map(|holder| holder.kind),
+            operation_id: operation
+                .as_ref()
+                .map(|operation| operation.id().to_string()),
+            elapsed_ms,
+            containers,
+        }
+    }
+
     pub async fn logs(
         &self,
         file: Option<&Path>,
@@ -4325,6 +4407,142 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), "OPERATION_CANCELLED");
+        daemon.shutdown().await;
+    }
+
+    /// F24: a first `--up` held the project for minutes (a stalled image pull), and every
+    /// `compose::status` timed out without saying what the start waited on.
+    #[tokio::test]
+    async fn status_answers_project_busy_naming_what_holds_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        std::fs::write(
+            &path,
+            "containers:\n  state:\n    worker: path://.\n    scripts: { run: echo ready }\n  \
+             fxbare:\n    worker: path://.\n    scripts: { run: echo ready }\n",
+        )
+        .unwrap();
+        let daemon = Daemon::start(
+            "ws://127.0.0.1:1/ws".to_string(),
+            format!("busy-status-{}", uuid::Uuid::new_v4()),
+            None,
+            EnginePolicy::External,
+        );
+        let project = daemon.status(Some(&path)).await.unwrap();
+        assert_eq!(daemon.current_status(&project).await.unwrap().len(), 2);
+
+        // The first `--up` holds the project through a long build, under its operation.
+        let operation = daemon.operations.create(1).await;
+        // A `waiting` event's `total` is its depth in the plan, never bytes.
+        operation
+            .emit_tree("api", 2, "waiting for dependencies")
+            .await;
+        operation.emit_download("cache", 10, Some(40)).await;
+        operation
+            .emit(Some("fxbare"), "ready", "registered with engine")
+            .await;
+        operation
+            .emit(
+                Some("state"),
+                "building",
+                "no build yet; running scripts.build",
+            )
+            .await;
+        let mutation = daemon
+            .lock_mutation(&path, "compose::up", operation.id())
+            .await;
+        let held = project.hold_as_lifecycle().await;
+
+        let busy = || async {
+            let began = std::time::Instant::now();
+            let error = tokio::time::timeout(
+                STATUS_BUSY_AFTER + Duration::from_secs(3),
+                daemon.current_status(&project),
+            )
+            .await
+            .expect("a held project answers within the bound")
+            .unwrap_err();
+            // It waited for a current snapshot first: no rows older than one.
+            assert!(began.elapsed() >= STATUS_BUSY_AFTER, "{error}");
+            assert_eq!(error.code(), "PROJECT_BUSY", "{error}");
+            (
+                error.to_string(),
+                serde_json::Value::Object(error.details().expect("PROJECT_BUSY has details")),
+            )
+        };
+
+        let (message, details) = busy().await;
+        let file = path.canonicalize().unwrap();
+        assert_eq!(details["file"], file.display().to_string());
+        assert_eq!(details["function"], "compose::up");
+        assert_eq!(details["operation_id"], operation.id());
+        assert!(details["elapsed_ms"].is_u64(), "{details}");
+        let phases = details["containers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                assert!(row["elapsed_ms"].is_u64(), "{row}");
+                (
+                    row["container"].as_str().unwrap(),
+                    row["phase"].as_str().unwrap(),
+                    row["detail"].as_str().unwrap(),
+                    row.get("current").cloned(),
+                    row.get("total").cloned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            phases,
+            [
+                ("api", "waiting", "waiting for dependencies", None, None),
+                (
+                    "cache",
+                    "downloading",
+                    "Downloading cache",
+                    Some(serde_json::json!(10)),
+                    Some(serde_json::json!(40))
+                ),
+                ("fxbare", "ready", "registered with engine", None, None),
+                (
+                    "state",
+                    "building",
+                    "no build yet; running scripts.build",
+                    None,
+                    None
+                ),
+            ]
+        );
+        assert_eq!(
+            message,
+            format!(
+                "compose::up is running on {} (operation {}): api waiting, cache downloading, \
+                 fxbare ready, state building; call compose::status again, or follow the \
+                 operation with compose::operation",
+                file.display(),
+                operation.id()
+            )
+        );
+
+        // A supervised restart holds the project with no change running: nothing to name.
+        drop(mutation);
+        let (message, details) = busy().await;
+        assert_eq!(
+            details,
+            serde_json::json!({ "file": file.display().to_string(), "containers": [] })
+        );
+        assert_eq!(
+            message,
+            format!(
+                "a task of this daemon holds {}, such as a restart after a worker exited; call \
+                 compose::status again",
+                file.display()
+            )
+        );
+
+        // Let go, the current snapshot answers again.
+        drop(held);
+        assert_eq!(daemon.current_status(&project).await.unwrap().len(), 2);
         daemon.shutdown().await;
     }
 
