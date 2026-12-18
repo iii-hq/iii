@@ -127,6 +127,10 @@ mod json_size_tests {
     async fn a_published_policy_call_cannot_enter_the_queue_after_shutdown() {
         let sdk = IIIClient::new("ws://127.0.0.1:0");
         sdk.inner.running.store(true, Ordering::SeqCst);
+        // this connection's hello was read: the registration is queued
+        sdk.inner
+            .hello_epoch
+            .store(sdk.connection_epoch(), Ordering::SeqCst);
         let registration = sdk.register_function(
             "size::echo",
             RegisterFunction::new(|input: Value| Ok(input)).bound("read-only"),
@@ -271,6 +275,9 @@ mod json_size_tests {
                 .engine_function_policy
                 .store(true, Ordering::Release);
             sdk.set_connection_state(IIIConnectionState::Connected);
+            sdk.inner
+                .hello_epoch
+                .store(sdk.connection_epoch(), Ordering::SeqCst);
             let registration = sdk.register_function(
                 "size::echo",
                 RegisterFunction::new(Ok::<Value, Error>).bound("read-only"),
@@ -1303,6 +1310,8 @@ impl std::fmt::Debug for PreparedEnvelope {
     }
 }
 pub(crate) struct PreparedEnvelope {
+    /// Written only on connection `.0`: a restricted call (`.1`, failed on
+    /// another one) or an `unregisterfunction`.
     restricted: Option<(u64, Option<Uuid>)>,
     call_deadline: Option<tokio::time::Instant>,
     required_policy: Option<Box<PolicyPublication>>,
@@ -3019,10 +3028,13 @@ impl IIIClient {
                 .lock_or_recover()
                 .retire(&registered);
             let removed = functions.remove(&registered.id);
-            // Queue removal before a replacement can register under the same id.
-            let _ = iii.send_message(Message::UnregisterFunction {
-                id: registered.id.clone(),
-            });
+            // Only the connection its registration went out on has it. Under
+            // the functions lock, as `send_ws` decides that write: it went
+            // out before this, or it never does. Queued before a replacement.
+            let epoch = iii.connection_epoch();
+            if registered.sent_on(epoch) {
+                iii.send_unregistration(&registered.id, epoch);
+            }
             drop(functions);
             iii.inner.registration_changed.notify_waiters();
             registered.release();
@@ -3053,22 +3065,22 @@ impl IIIClient {
     /// once per connection and only after that connection's hello: before
     /// it, the hello's replay sends it. One that needs `observe.v2` stays
     /// unregistered on an engine without it. A policy-bearing one is
-    /// decided by `send_ws`, once the hello said the engine takes it.
+    /// decided by `send_ws`, by what the hello said the engine takes.
     fn registration_envelope(
         &self,
         entry: &Arc<FunctionEntry>,
         mut envelope: PreparedEnvelope,
     ) -> Option<PreparedEnvelope> {
         let epoch = self.connection_epoch();
+        if self.inner.hello_epoch.load(Ordering::SeqCst) != epoch {
+            return None;
+        }
         envelope.registration = Some(RegistrationFrame {
             entry: entry.clone(),
             epoch,
         });
         if entry.function_policy {
             return Some(envelope);
-        }
-        if self.inner.hello_epoch.load(Ordering::SeqCst) != epoch {
-            return None;
         }
         match self.inner.engine_features.load(Ordering::SeqCst) {
             // the connection dropped since
@@ -4309,13 +4321,11 @@ impl IIIClient {
     }
 
     /// Whether `envelope` waits for this connection's hello (the Node SDK's
-    /// flush rule): a registration made for this connection, and a call that
-    /// may need one of them, to a function of this worker or through an
-    /// observer. Results and the other calls go out before it.
+    /// flush rule): a call that may need a registration of this worker, to
+    /// one of its functions or through an observer. Results and the other
+    /// calls go out before it. No registration is made for a connection
+    /// before its hello, which replays them all.
     fn waits_for_hello(&self, envelope: &PreparedEnvelope) -> bool {
-        if let Some(frame) = &envelope.registration {
-            return frame.epoch == self.connection_epoch();
-        }
         envelope.call.as_ref().is_some_and(|call| {
             call.activation || self.owns_function(&call.function_id, call.namespace.as_deref())
         })
@@ -4542,7 +4552,7 @@ impl IIIClient {
             else {
                 return Ok(());
             };
-            if self.inner.engine_publication.load(Ordering::Acquire) {
+            let stamped = if self.inner.engine_publication.load(Ordering::Acquire) {
                 let mut replies = self.inner.registration_replies.lock_or_recover();
                 if replies.submitted.contains_key(&frame.entry.id) {
                     return Ok(());
@@ -4568,7 +4578,14 @@ impl IIIClient {
                 Some(envelope)
             } else {
                 None
+            };
+            if frame.entry.function_policy {
+                // Marked before the write, under the functions lock that an
+                // unregistration takes: it sees this write, or stops it.
+                frame.entry.set_policy_reply(None);
+                frame.entry.mark_sent(self.connection_epoch());
             }
+            stamped
         } else {
             None
         };
@@ -4601,12 +4618,6 @@ impl IIIClient {
         }
         if let Some(id) = void_receipt {
             self.complete_pending_call(id, Ok(Value::Null));
-        }
-        if let Some(RegistrationFrame { entry, .. }) = &message.registration {
-            if entry.function_policy {
-                entry.set_policy_reply(None);
-                entry.mark_sent(self.connection_epoch());
-            }
         }
         Ok(())
     }
@@ -5399,10 +5410,21 @@ impl IIIClient {
         entry.unmark_sent();
         entry.set_policy_reply(None);
         self.inner.registration_changed.notify_waiters();
-        let _ = self.send_message(Message::UnregisterFunction {
-            id: entry.id.clone(),
-        });
+        self.send_unregistration(&entry.id, self.connection_epoch());
         self.release_function(entry);
+    }
+
+    /// Queues the `unregisterfunction` of `id` for connection `epoch`. It is
+    /// not written on a later one: that engine has nothing of it.
+    fn send_unregistration(&self, id: &str, epoch: u64) {
+        let message = Message::UnregisterFunction { id: id.to_owned() };
+        match Self::prepare_envelope(&message) {
+            Ok(mut envelope) => {
+                envelope.restricted = Some((epoch, None));
+                let _ = self.send_prepared(envelope);
+            }
+            Err(error) => tracing::warn!(error = %error, "unregistration rejected locally"),
+        }
     }
 
     /// Warns, once per function, that the engine lacks `observe.v2`, which
@@ -6993,14 +7015,13 @@ mod tests {
     }
 
     /// Before the hello: results and calls to other functions go out; a
-    /// registration made for this connection, a call to a function of this
-    /// worker in its namespace and a call through an observer wait for it.
+    /// call to a function of this worker in its namespace and a call
+    /// through an observer wait for it.
     #[test]
     fn frames_that_wait_for_the_hello() {
         let iii = IIIClient::new("ws://127.0.0.1:0");
         iii.set_namespace("team");
         iii.register_function("own::fn", RegisterFunction::new(Ok::<Value, Error>));
-        let entry = iii.function_entry("own::fn").unwrap();
         let waits =
             |message: Message| iii.waits_for_hello(&IIIClient::prepare_envelope(&message).unwrap());
         let call = |function_id: &str, namespace: Option<&str>, observer: bool| {
@@ -7037,19 +7058,60 @@ mod tests {
             matched: None,
             delivered: false,
         }));
+    }
 
-        let registration = |epoch: u64| {
-            let mut envelope =
-                IIIClient::prepare_envelope(&make_register_function("own::fn")).unwrap();
-            envelope.registration = Some(RegistrationFrame {
-                entry: entry.clone(),
-                epoch,
-            });
-            iii.waits_for_hello(&envelope)
+    /// Before its hello a connection gets neither a registration nor an
+    /// unregistration: the hello replays what is registered then. After it,
+    /// a function is unregistered on the connection it went out on only.
+    #[test]
+    fn nothing_of_a_function_goes_out_before_the_hello() {
+        let iii = IIIClient::new("ws://127.0.0.1:0");
+        iii.inner.running.store(true, Ordering::SeqCst);
+        let mut rx = iii.inner.receiver.lock_or_recover().take().unwrap();
+        let echo = || RegisterFunction::new(Ok::<Value, Error>);
+        let kinds = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<Outbound>| {
+            let mut kinds = Vec::new();
+            while let Ok(Outbound::Message(envelope)) = rx.try_recv() {
+                let frame: Value = serde_json::from_str(envelope.payload.as_str()).unwrap();
+                kinds.push(format!("{} {}", frame["type"], frame["id"]));
+            }
+            kinds
         };
-        assert!(registration(iii.connection_epoch()));
-        // made for an earlier connection: not written (send_ws)
-        assert!(!registration(iii.connection_epoch() + 1));
+
+        let gone = iii.register_function("t::gone", echo());
+        let plain = iii.register_function("t::plain", echo());
+        let policy = iii.register_function("t::policy", echo().bound("read-only"));
+        gone.unregister();
+        assert_eq!(kinds(&mut rx), Vec::<String>::new());
+
+        hello(&iii, false);
+        let mut replayed: Vec<String> =
+            std::mem::take(&mut *iii.inner.hello_frames.lock_or_recover())
+                .iter()
+                .map(|envelope| {
+                    let frame: Value = serde_json::from_str(envelope.payload.as_str()).unwrap();
+                    frame["id"].to_string()
+                })
+                .collect();
+        replayed.sort();
+        assert_eq!(replayed, [r#""t::plain""#, r#""t::policy""#]);
+
+        let late = iii.register_function("t::late", echo());
+        late.unregister();
+        assert_eq!(
+            kinds(&mut rx),
+            [
+                r#""registerfunction" "t::late""#,
+                r#""unregisterfunction" "t::late""#
+            ]
+        );
+
+        // `t::policy` was never written (`send_ws` marks it), and the next
+        // connection's engine has nothing of `t::plain`.
+        policy.unregister();
+        iii.next_connection_epoch(None);
+        plain.unregister();
+        assert_eq!(kinds(&mut rx), Vec::<String>::new());
     }
 
     fn hello(iii: &IIIClient, observe: bool) {
