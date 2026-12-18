@@ -516,3 +516,62 @@ async fn own_function_calls_follow_their_registration() {
     }
     shutdown(&iii).await;
 }
+
+/// The frames of `id` the engine got, in order: its registrations and
+/// unregistrations.
+fn frames_of<'a>(msgs: &'a [Value], id: &str) -> Vec<&'a str> {
+    msgs.iter()
+        .filter(|m| m["id"] == id)
+        .filter_map(|m| m["type"].as_str())
+        .collect()
+}
+
+/// Answers a call of the engine to `id` and returns the worker's result.
+async fn invoke(mock: &MockEngine, id: &str, data: Value) -> Value {
+    let invocation_id = "00000000-0000-4000-8000-000000000042";
+    mock.send_to_client(json!({
+        "type": "invokefunction", "invocation_id": invocation_id,
+        "function_id": id, "data": data
+    }));
+    let is_result =
+        |m: &Value| m["type"] == "invocationresult" && m["invocation_id"] == invocation_id;
+    let msgs = mock
+        .wait_for(|msgs| msgs.iter().any(is_result), Duration::from_secs(5))
+        .await;
+    let result = msgs.iter().find(|m| is_result(m));
+    result
+        .unwrap_or_else(|| panic!("no result of {id}: {msgs:#?}"))
+        .clone()
+}
+
+/// A function unregistered and registered again before the hello: the
+/// engine has nothing of it from this connection, so it gets no
+/// `unregisterfunction`, then one `registerfunction` from the hello, and
+/// the new handler answers.
+#[tokio::test]
+async fn unregistered_and_registered_again_before_the_hello_stays_registered() {
+    const ID: &str = "again::f";
+    let mock = MockEngine::start().await;
+    let iii = register_worker(mock.url(), InitOptions::default());
+    let first = iii.register_function(ID, RegisterFunction::new(greet));
+    wait_for_announcement(&mock).await;
+    first.unregister();
+    iii.register_function(ID, RegisterFunction::new(echo));
+    hello_with(&mock, Some(PUBLICATION_ENGINE));
+    let msgs = assert_stable(
+        &mock,
+        |msgs| count_register(msgs, "registerfunction", ID) >= 1,
+        Duration::from_millis(400),
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(
+        frames_of(&msgs, ID),
+        ["registerfunction"],
+        "one registration, no unregistration: {msgs:#?}"
+    );
+    let result = invoke(&mock, ID, json!({ "payload": 7 })).await;
+    assert_eq!(result["result"], 7, "the new handler answers: {result:#?}");
+
+    shutdown(&iii).await;
+}
