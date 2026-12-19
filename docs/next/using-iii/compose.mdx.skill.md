@@ -1420,9 +1420,10 @@ each one cut to 200 characters. `iii call sandbox::adapter::info` shows them in
 
 On a Mac with Apple Silicon, a sealed worker runs in a VM on Hypervisor.framework. A Mac has no
 jail, and needs no cgroup and no root step. Without Hypervisor.framework (`sysctl kern.hv_support`
-is not `1`, as in a macOS VM), the adapter does not offer `worker.seal`, and its reasons start with
-`vm: `. An Intel Mac gives `vm: needs Apple Silicon`. What a sealed VM on macOS does differently is
-in [Sealed workers on macOS](../creating-workers/sandboxes#sealed-workers-on-macos).
+is not `1`, as in a macOS VM), the adapter does not offer `worker.seal`, and its first reason is a
+`vm: ` line. An Intel Mac has no adapter build: Compose fails with `UNSUPPORTED_PLATFORM`. What a
+sealed VM on macOS does differently is in
+[Sealed workers on macOS](../creating-workers/sandboxes#sealed-workers-on-macos).
 
 On a Linux host that restricts unprivileged user namespaces (Ubuntu 24.04 and later), both sealed
 boundaries also need the root step, once per machine:
