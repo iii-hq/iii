@@ -44,3 +44,8 @@ pub const RUST_COVERAGE_C: &str = include_str!("../shims/coverage.c");
 /// The `RUSTC_WORKSPACE_WRAPPER` of a Rust build: it adds
 /// `-C instrument-coverage` to the crates of the worker's workspace only.
 pub const RUSTC_COVERAGE_WRAPPER: &str = include_str!("../shims/rustc-coverage.sh");
+
+/// The `RUSTC_WRAPPER` of a Rust build whose worker has path dependencies out
+/// of its workspace: it adds `-C instrument-coverage` to a crate whose real
+/// manifest folder is a line of `III_FX_COVERAGE_CRATES`, and to no other.
+pub const RUSTC_COVERAGE_PATHS_WRAPPER: &str = include_str!("../shims/rustc-coverage-paths.sh");

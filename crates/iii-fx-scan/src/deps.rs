@@ -23,7 +23,7 @@
 //! A worker in no repository reads no dependency. Code that the scan does not
 //! read stays out of the scan: the check gives no grade from it.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -54,6 +54,10 @@ pub(crate) struct Dependency {
     pub not_lib: Vec<String>,
     /// The real folder of the repository of the worker.
     pub repository: PathBuf,
+    /// The real folders of its own path dependencies, also the ones that the
+    /// scan does not read: the crates whose code its code can name. None when
+    /// the walk stopped (at [`MOST_DEPENDENCIES`]) before its Cargo.toml.
+    pub uses: Option<Vec<PathBuf>>,
 }
 
 /// The repository of `folder` (a real path): the nearest folder at or above it
@@ -194,6 +198,23 @@ fn tables(manifest: &toml::Table) -> Vec<&toml::Table> {
 /// turn, each once, in the order that they are found. A Cargo.toml that is
 /// not TOML is an error, as a file that the scan cannot read.
 pub(crate) fn path_dependencies(folder: &Path) -> Result<Vec<Dependency>> {
+    walk(folder, &mut Vec::new())
+}
+
+/// The real folders of the path dependencies of the Rust worker in `folder`
+/// that the scan reads, in the worker folder or out of it: the crates whose
+/// code the coverage of the worker must also measure. The same bounds as the
+/// scan: no registry or git crate, no SDK, nothing out of the repository.
+pub fn path_dependency_folders(folder: &Path) -> Result<Vec<PathBuf>> {
+    let mut inner = Vec::new();
+    let out = walk(folder, &mut inner)?;
+    inner.extend(out.into_iter().map(|dependency| dependency.folder));
+    Ok(inner)
+}
+
+/// [`path_dependencies`]; `inner` gets the real folders of the dependencies
+/// in the worker folder.
+fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Vec<Dependency>> {
     if !folder.join("Cargo.toml").is_file() {
         return Ok(Vec::new());
     }
@@ -203,9 +224,12 @@ pub(crate) fn path_dependencies(folder: &Path) -> Result<Vec<Dependency>> {
         return Ok(Vec::new());
     };
     let mut seen = BTreeSet::from([worker.clone()]);
+    let mut uses: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     let mut out = Vec::new();
     let mut todo = VecDeque::from([worker.clone()]);
     while let Some(dir) = todo.pop_front() {
+        // Its edges are known, also with none.
+        uses.entry(dir.clone()).or_default();
         let Some(manifest) = manifest_in(&dir, &repository) else {
             continue; // the worker's own Cargo.toml links out of the repository
         };
@@ -242,6 +266,8 @@ pub(crate) fn path_dependencies(folder: &Path) -> Result<Vec<Dependency>> {
             let Ok(real) = fs::canonicalize(join(&from, &declared)) else {
                 continue;
             };
+            // Each edge, also to a crate that the scan does not read.
+            uses.entry(dir.clone()).or_default().push(real.clone());
             // A folder that the scan skips in a worker, on the way from the worker:
             // `vendor/`, `examples/`, a hidden folder.
             let prefix = relative(&worker, &real);
@@ -265,7 +291,7 @@ pub(crate) fn path_dependencies(folder: &Path) -> Result<Vec<Dependency>> {
             }
             // The worker is in `seen`: at most MOST_DEPENDENCIES folders more, before a read.
             if seen.len() > MOST_DEPENDENCIES {
-                return Ok(out);
+                return Ok(with_uses(out, uses));
             }
             seen.insert(real.clone());
             let bytes =
@@ -283,6 +309,7 @@ pub(crate) fn path_dependencies(folder: &Path) -> Result<Vec<Dependency>> {
             }
             if real.starts_with(&worker) {
                 // In the worker folder: the scan reads its code with the worker's.
+                inner.push(real.clone());
                 todo.push_back(real);
                 continue;
             }
@@ -319,9 +346,20 @@ pub(crate) fn path_dependencies(folder: &Path) -> Result<Vec<Dependency>> {
                 names,
                 not_lib,
                 repository: repository.clone(),
+                uses: None,
             });
             todo.push_back(real);
         }
     }
-    Ok(out)
+    Ok(with_uses(out, uses))
+}
+
+fn with_uses(
+    mut out: Vec<Dependency>,
+    mut uses: BTreeMap<PathBuf, Vec<PathBuf>>,
+) -> Vec<Dependency> {
+    for dependency in &mut out {
+        dependency.uses = uses.remove(&dependency.folder);
+    }
+    out
 }

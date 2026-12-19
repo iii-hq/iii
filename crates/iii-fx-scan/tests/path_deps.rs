@@ -937,3 +937,320 @@ impl Ui {
     assert_eq!(unread_lines(&found), [14, 35], "{found:#}");
     assert_eq!(found["private"], json!(["a::save", "b::save"]), "{found:#}");
 }
+
+/// The folders that the coverage instruments are the ones that the scan reads:
+/// a dependency in the worker folder and one out of it; not the SDK, not a
+/// vendored one, not a registry crate.
+#[test]
+fn the_folders_to_instrument_are_the_ones_that_the_scan_reads() {
+    let base = base();
+    let root = repository(
+        &base,
+        "folders",
+        &[
+            (".git/", ""),
+            (
+                "w/Cargo.toml",
+                "[package]\nname = \"w\"\n\n[dependencies]\ninner = { path = \"crates/inner\" }\nui = { path = \"../crates/ui\" }\nvend = { path = \"../vendor/vend\" }\niii-sdk = { path = \"../sdk/rust\" }\nserde = \"1\"\n",
+            ),
+            ("w/src/main.rs", "fn main() {}\n"),
+            ("w/crates/inner/Cargo.toml", "[package]\nname = \"inner\"\n"),
+            ("crates/ui/Cargo.toml", UI_TOML),
+            ("vendor/vend/Cargo.toml", "[package]\nname = \"vend\"\n"),
+            ("sdk/rust/Cargo.toml", "[package]\nname = \"iii-sdk\"\n"),
+        ],
+    );
+    let folders = iii_fx_scan::path_dependency_folders(&root.join("w")).expect("the folders");
+    assert_eq!(
+        folders,
+        [root.join("w/crates/inner"), root.join("crates/ui")]
+    );
+}
+
+/// Code of a path dependency cannot name the worker's code: its `guard.get(..)`
+/// is not the worker's `get`. A method of an `impl` of a trait that the
+/// dependency can see (its own, or one of `std`) can still run from it.
+#[test]
+fn a_dependency_does_not_reach_the_worker_code() {
+    let base = base();
+    let root = repository(
+        &base,
+        "sees",
+        &[
+            (".git/", ""),
+            ("w/Cargo.toml", WORKER_TOML),
+            (
+                "w/src/main.rs",
+                r#"fn main() {
+    my_ui::register(&iii);
+}
+
+trait Adapter {
+    fn get(&self, key: &str) -> Out;
+}
+
+impl Adapter for Kv {
+    fn get(&self, key: &str) -> Out {
+        iii.call(CallRequest::new("redis::get", key))
+    }
+}
+
+impl my_ui::Render for Kv {
+    fn render(&self) -> Out {
+        iii.call(CallRequest::new("render::draw", x))
+    }
+}
+
+impl std::fmt::Display for Kv {
+    fn fmt(&self, f: &mut Formatter) -> Out {
+        iii.call(CallRequest::new("fmt::write", x))
+    }
+}
+
+fn helper() -> Out {
+    iii.call(CallRequest::new("helper::run", x))
+}
+"#,
+            ),
+            ("crates/ui/Cargo.toml", UI_TOML),
+            (
+                "crates/ui/src/lib.rs",
+                r#"pub trait Render {
+    fn render(&self) -> Out;
+}
+
+pub fn register(iii: &IIIClient) {
+    iii.register_function("w::ui-content", RegisterFunction::new(content));
+}
+
+fn content(input: In) -> Out {
+    let guard = map.read();
+    guard.get(input.path);
+    view.render();
+    value.fmt(f);
+    helper();
+}
+"#,
+            ),
+        ],
+    );
+    let found = scan_json(&root.join("w"));
+    assert_eq!(callers(&found, "redis::get"), Some(json!([])), "{found:#}");
+    assert_eq!(callers(&found, "helper::run"), Some(json!([])), "{found:#}");
+    assert_eq!(
+        callers(&found, "render::draw"),
+        Some(json!(["w::ui-content"])),
+        "{found:#}"
+    );
+    assert_eq!(
+        callers(&found, "fmt::write"),
+        Some(json!(["w::ui-content"])),
+        "{found:#}"
+    );
+}
+
+/// An impl of a trait by a path out of its crate (`tower::Service`,
+/// `my_ui::UiStore`) can be of another trait than the worker's own trait of
+/// the same name: a dependency still reaches it. A dependency that uses a
+/// crate that the scan does not read (`vendor/`) can name any code.
+#[test]
+fn a_trait_of_the_same_name_or_an_unread_crate_keeps_the_reach() {
+    let base = base();
+    let worker = r#"fn main() {
+    my_ui::register(&iii);
+}
+
+trait Service {
+    fn other(&self);
+}
+
+trait UiStore {
+    fn other(&self);
+}
+
+impl tower::Service<Req> for Api {
+    fn call(&self, req: Req) -> Out {
+        iii.call(CallRequest::new("api::call", req))
+    }
+}
+
+impl my_ui::UiStore for Kv {
+    fn load(&self) -> Out {
+        iii.call(CallRequest::new("kv::load", x))
+    }
+}
+
+fn helper() -> Out {
+    iii.call(CallRequest::new("helper::run", x))
+}
+"#;
+    let ui = r#"pub use core::Store as UiStore;
+
+pub fn register(iii: &IIIClient) {
+    iii.register_function("w::ui-content", RegisterFunction::new(content));
+}
+
+fn content(input: In) -> Out {
+    svc.call(input);
+    store.load();
+    helper();
+}
+"#;
+    let root = repository(
+        &base,
+        "same-name",
+        &[
+            (".git/", ""),
+            ("w/Cargo.toml", WORKER_TOML),
+            ("w/src/main.rs", worker),
+            ("crates/ui/Cargo.toml", UI_TOML),
+            ("crates/ui/src/lib.rs", ui),
+        ],
+    );
+    let found = scan_json(&root.join("w"));
+    assert_eq!(
+        callers(&found, "api::call"),
+        Some(json!(["w::ui-content"])),
+        "{found:#}"
+    );
+    assert_eq!(
+        callers(&found, "kv::load"),
+        Some(json!(["w::ui-content"])),
+        "{found:#}"
+    );
+    assert_eq!(callers(&found, "helper::run"), Some(json!([])), "{found:#}");
+
+    let unread = repository(
+        &base,
+        "unread-edge",
+        &[
+            (".git/", ""),
+            ("w/Cargo.toml", WORKER_TOML),
+            ("w/src/main.rs", worker),
+            (
+                "crates/ui/Cargo.toml",
+                "[package]\nname = \"my-ui\"\n\n[dependencies]\nv = { path = \"../../vendor/v\" }\n",
+            ),
+            ("crates/ui/src/lib.rs", ui),
+            ("vendor/v/Cargo.toml", "[package]\nname = \"v\"\n"),
+        ],
+    );
+    let found = scan_json(&unread.join("w"));
+    assert_eq!(
+        callers(&found, "helper::run"),
+        Some(json!(["w::ui-content"])),
+        "{found:#}"
+    );
+}
+
+/// A worker that imports a dependency's trait under another name, and also has
+/// its own trait of that name in another module: the impl can be of the
+/// dependency's trait, and stays in the dependency's reach.
+#[test]
+fn an_imported_trait_alias_keeps_the_reach() {
+    let base = base();
+    let root = repository(
+        &base,
+        "alias",
+        &[
+            (".git/", ""),
+            ("w/Cargo.toml", WORKER_TOML),
+            (
+                "w/src/main.rs",
+                r#"use my_ui::Render as Adapter;
+
+mod other {
+    pub trait Adapter {
+        fn x(&self);
+    }
+}
+
+fn main() {
+    my_ui::register(&iii);
+}
+
+impl Adapter for Kv {
+    fn render(&self) -> Out {
+        iii.call(CallRequest::new("render::draw", x))
+    }
+}
+"#,
+            ),
+            ("crates/ui/Cargo.toml", UI_TOML),
+            (
+                "crates/ui/src/lib.rs",
+                r#"pub trait Render {
+    fn render(&self) -> Out;
+}
+
+pub fn register(iii: &IIIClient) {
+    iii.register_function("w::ui-content", RegisterFunction::new(content));
+}
+
+fn content(input: In) -> Out {
+    view.render();
+}
+"#,
+            ),
+        ],
+    );
+    let found = scan_json(&root.join("w"));
+    assert_eq!(
+        callers(&found, "render::draw"),
+        Some(json!(["w::ui-content"])),
+        "{found:#}"
+    );
+}
+
+/// When the walk stops at the most dependencies, a dependency whose
+/// Cargo.toml it did not read has edges that are not known: it can name any
+/// code.
+#[test]
+fn a_dependency_past_the_limit_can_name_any_code() {
+    let base = base();
+    let mut files: Vec<(String, String)> = vec![
+        (".git/".into(), String::new()),
+        (
+            "w/src/main.rs".into(),
+            "fn main() {\n    d00::register(&iii);\n}\n".into(),
+        ),
+    ];
+    let mut worker = String::from("[package]\nname = \"w\"\n\n[dependencies]\n");
+    for i in 0..iii_fx_scan::MOST_DEPENDENCIES {
+        worker.push_str(&format!("d{i:02} = {{ path = \"../crates/d{i:02}\" }}\n"));
+    }
+    files.push(("w/Cargo.toml".into(), worker));
+    for i in 0..iii_fx_scan::MOST_DEPENDENCIES {
+        let mut toml = format!("[package]\nname = \"d{i:02}\"\n");
+        let mut lib = String::new();
+        if i == 0 {
+            // d00 adds one crate more: the walk stops in d00, before d01's Cargo.toml.
+            toml.push_str("\n[dependencies]\nextra = { path = \"../extra\" }\n");
+            lib.push_str("pub fn register(iii: &IIIClient) {\n    iii.register_function(\"w::d\", RegisterFunction::new(content));\n}\n\nfn content(input: In) -> Out {\n    d01::go(input)\n}\n");
+        }
+        if i == 1 {
+            toml.push_str("\n[dependencies]\nd02 = { path = \"../d02\" }\n");
+            lib.push_str("pub fn go(input: In) -> Out {\n    d02::far(input)\n}\n");
+        }
+        if i == 2 {
+            lib.push_str("pub fn far(input: In) -> Out {\n    iii.call(CallRequest::new(\"far::call\", input))\n}\n");
+        }
+        files.push((format!("crates/d{i:02}/Cargo.toml"), toml));
+        files.push((format!("crates/d{i:02}/src/lib.rs"), lib));
+    }
+    files.push((
+        "crates/extra/Cargo.toml".into(),
+        "[package]\nname = \"extra\"\n".into(),
+    ));
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let root = repository(&base, "limit", &refs);
+    let found = scan_json(&root.join("w"));
+    assert_eq!(
+        callers(&found, "far::call"),
+        Some(json!(["w::d"])),
+        "{found:#}"
+    );
+}
