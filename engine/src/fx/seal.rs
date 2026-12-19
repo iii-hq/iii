@@ -415,6 +415,16 @@ impl SealRegistry {
             .map(binding::Replaced::packages)
     }
 
+    /// The (namespace, worker) of a run, of any state, whose configuration name is `name`.
+    fn owners_of_entry(&self, name: &str) -> Vec<(String, String)> {
+        self.lock()
+            .by_worker
+            .values()
+            .filter(|binding| binding.bond.config_name.as_deref() == Some(name))
+            .map(|binding| (binding.bond.namespace.clone(), binding.bond.worker.clone()))
+            .collect()
+    }
+
     fn bond_of(&self, namespace: &str, worker: &str) -> Option<Arc<SealBond>> {
         self.lock()
             .by_worker
@@ -670,17 +680,25 @@ pub(crate) fn unlisted_write_refusal(
 /// and `iii-observability` seed theirs), or an id that an in-process listener applies. A sealed
 /// run never gets one as its own entry: it could read and write the engine's configuration.
 fn is_engine_configuration(engine: &Engine, name: &str) -> bool {
-    inventory::iter::<crate::workers::registry::WorkerRegistration>
-        .into_iter()
-        .any(|registration| registration.name == name)
+    name == crate::workers::configuration::SEALED_ENTRIES
+        || inventory::iter::<crate::workers::registry::WorkerRegistration>
+            .into_iter()
+            .any(|registration| registration.name == name)
         || engine.configuration_listeners.listens_to(name)
+}
+
+/// The caller of a configuration call: the (namespace, worker) it registered, and its seal.
+pub(crate) struct ConfigurationCaller {
+    pub namespace: String,
+    pub worker: Option<String>,
+    pub bond: Option<Arc<SealBond>>,
 }
 
 /// Whether a sealed connection's call of `function_id` would write its entry through a queue:
 /// the queue's consumer runs it later, maybe after the run ends, with no caller the
 /// configuration worker can check. The seal opens a write by a call only.
 pub(crate) fn queues_own_write(function_id: &str, queued: bool) -> bool {
-    queued && function_id == CONFIGURATION_SET
+    queued && (function_id == CONFIGURATION_SET || function_id == CONFIGURATION_ENSURE)
 }
 
 impl Engine {
@@ -896,6 +914,60 @@ impl Engine {
             "configuration reference",
         );
         Some(unlisted_write_refusal(&unlisted))
+    }
+
+    /// The caller of a configuration call, from the engine-injected `_caller_worker_id`: the
+    /// namespace and worker of its seal, or the ones it registered. `None` with no such id, or
+    /// for a connection that is gone.
+    pub(crate) fn configuration_caller(
+        &self,
+        caller_worker_id: Option<&str>,
+    ) -> Option<ConfigurationCaller> {
+        let caller = caller_worker_id.and_then(|id| Uuid::parse_str(id).ok())?;
+        let connection = self.worker_registry.get_worker(&caller)?;
+        Some(match connection.fx_seal {
+            Some(bond) => ConfigurationCaller {
+                namespace: bond.namespace.clone(),
+                worker: Some(bond.worker.clone()),
+                bond: Some(bond),
+            },
+            None => ConfigurationCaller {
+                namespace: self.worker_registry.get_namespace(&caller),
+                worker: connection.name,
+                bond: None,
+            },
+        })
+    }
+
+    /// The (namespace, worker) of each sealed run, of any state the engine still holds, whose
+    /// configuration name is `name`: the owners a write of a caller that is gone may be of.
+    pub(crate) fn sealed_owners_of_entry(&self, name: &str) -> Vec<(String, String)> {
+        self.fx_seal.owners_of_entry(name)
+    }
+
+    /// A connected worker other than `worker` in `namespace` whose default configuration name
+    /// is `name`, as (namespace, worker).
+    pub(crate) fn default_name_holder(
+        &self,
+        name: &str,
+        namespace: &str,
+        worker: &str,
+    ) -> Option<(String, String)> {
+        self.worker_registry
+            .list_workers()
+            .into_iter()
+            .find_map(|connection| {
+                let (other_namespace, other) = match &connection.fx_seal {
+                    Some(bond) => (bond.namespace.clone(), bond.worker.clone()),
+                    None => (
+                        self.worker_registry.get_namespace(&connection.id),
+                        connection.name.clone()?,
+                    ),
+                };
+                ((other_namespace != namespace || other != worker)
+                    && iii_sandbox_contract::default_config_name(&other_namespace, &other) == name)
+                    .then_some((other_namespace, other))
+            })
     }
 
     /// The connection that registered `function_id` in `namespace`: the owner the fx

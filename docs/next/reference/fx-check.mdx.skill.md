@@ -470,7 +470,8 @@ The own entry is `III_CONFIG_NAME` of the worker in the run: the `env` of `cases
 The check does not read the value or the action of a call: a `configuration::ensure` of the own
 entry whose `initial_value` holds a `${VAR}` reference, a `configuration::set` of the own entry
 whose `value` holds a reference that `config_override` does not hold, and a `configuration::set`
-of the own entry through a queue get no warning, and the engine refuses each of them.
+or `configuration::ensure` of the own entry through a queue get no warning, and the engine refuses
+each of them.
 
 ```text
 orders::create calls configuration::register: a sealed worker cannot call it (FORBIDDEN at run time).

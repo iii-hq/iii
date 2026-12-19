@@ -47,6 +47,8 @@ pub struct ConfigurationWorker {
     /// Holds the watcher loop handle so destroy() can stop external-edit
     /// fan-out before the adapter is torn down.
     watch_task: Arc<TokioMutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// One claim of a sealed run's entry at a time (see `sealed_entries`).
+    pub(crate) claiming: Arc<TokioMutex<()>>,
 }
 
 #[async_trait::async_trait]
@@ -156,6 +158,7 @@ impl ConfigurableWorker for ConfigurationWorker {
             store: Arc::new(ConfigurationStore::new(adapter)),
             engine,
             watch_task: Arc::new(TokioMutex::new(None)),
+            claiming: Arc::new(TokioMutex::new(())),
         }
     }
 
@@ -179,6 +182,7 @@ impl ConfigurationWorker {
             store: Arc::new(ConfigurationStore::new(adapter)),
             engine,
             watch_task: Arc::new(TokioMutex::new(None)),
+            claiming: Arc::new(TokioMutex::new(())),
         }
     }
 
@@ -342,6 +346,17 @@ impl ConfigurationWorker {
         &self,
         input: ConfigurationMigrateInput,
     ) -> FunctionResult<ConfigurationMigrateResult, ErrorBody> {
+        if let Some(refused) = self
+            .sealed_entry_refusal(
+                input.caller_worker_id.as_deref(),
+                "configuration::migrate",
+                &[&input.from_id, &input.to_id],
+                true,
+            )
+            .await
+        {
+            return FunctionResult::Failure(refused);
+        }
         let outcome = match self
             .store
             .migrate_with_active(&input.from_id, &input.to_id)
@@ -374,6 +389,17 @@ impl ConfigurationWorker {
         &self,
         input: ConfigurationRegisterInput,
     ) -> FunctionResult<ConfigurationEntry, ErrorBody> {
+        if let Some(refused) = self
+            .sealed_entry_refusal(
+                input.caller_worker_id.as_deref(),
+                "configuration::register",
+                &[&input.id],
+                true,
+            )
+            .await
+        {
+            return FunctionResult::Failure(refused);
+        }
         let outcome = match self
             .store
             .register(
@@ -411,6 +437,17 @@ impl ConfigurationWorker {
         &self,
         input: ConfigurationEnsureInput,
     ) -> FunctionResult<ConfigurationEnsureResult, ErrorBody> {
+        if let Some(refused) = self
+            .sealed_entry_refusal(
+                input.caller_worker_id.as_deref(),
+                "configuration::ensure",
+                &[&input.id],
+                true,
+            )
+            .await
+        {
+            return FunctionResult::Failure(refused);
+        }
         let outcome = match self
             .store
             .ensure(
@@ -464,6 +501,27 @@ impl ConfigurationWorker {
         ) {
             return FunctionResult::Failure(refused);
         }
+        if let Some(refused) = self
+            .sealed_entry_refusal(
+                input.caller_worker_id.as_deref(),
+                "configuration::set",
+                &[&input.id],
+                true,
+            )
+            .await
+        {
+            return FunctionResult::Failure(refused);
+        }
+        // A write of the claims waits for a claim in flight, and needs the entry's schema.
+        let _claiming = if input.id == super::SEALED_ENTRIES {
+            let claiming = self.claiming.clone().lock_owned().await;
+            if let Err(err) = self.ensure_claims_entry().await {
+                return FunctionResult::Failure(store_error_to_failure(err));
+            }
+            Some(claiming)
+        } else {
+            None
+        };
         let result = if input.flush {
             self.store.set(&input.id, input.value).await
         } else {
@@ -491,6 +549,17 @@ impl ConfigurationWorker {
         &self,
         input: ConfigurationGetInput,
     ) -> FunctionResult<ConfigurationGetResult, ErrorBody> {
+        if let Some(refused) = self
+            .sealed_entry_refusal(
+                input.caller_worker_id.as_deref(),
+                "configuration::get",
+                &[&input.id],
+                false,
+            )
+            .await
+        {
+            return FunctionResult::Failure(refused);
+        }
         match self.store.get_active(&input.id).await {
             Some(entry) => {
                 if input.raw {
@@ -628,6 +697,7 @@ mod tests {
 
     fn register_input(id: &str, initial: Option<Value>) -> ConfigurationRegisterInput {
         ConfigurationRegisterInput {
+            caller_worker_id: None,
             id: id.into(),
             name: format!("{} display", id),
             description: "test".into(),
@@ -928,6 +998,7 @@ mod tests {
         assert!(!dir.path().join("iii-stream.yaml").exists());
         worker
             .ensure_fn(ConfigurationEnsureInput {
+                caller_worker_id: None,
                 id: "iii-stream".into(),
                 name: "Stream".into(),
                 description: "test".into(),
@@ -1023,6 +1094,7 @@ mod tests {
         // its worker re-registers); no initial_value is validated.
         worker
             .register_fn(ConfigurationRegisterInput {
+                caller_worker_id: None,
                 id: "iii-stream".into(),
                 name: "iii-stream display".into(),
                 description: "test".into(),
@@ -1485,6 +1557,7 @@ mod tests {
         let (_engine, worker, _dir) = setup().await;
         let result = worker
             .ensure_fn(ConfigurationEnsureInput {
+                caller_worker_id: None,
                 id: "iii-stream".into(),
                 name: "Stream".into(),
                 description: "test".into(),
@@ -1512,6 +1585,7 @@ mod tests {
 
         let result = worker
             .ensure_fn(ConfigurationEnsureInput {
+                caller_worker_id: None,
                 id: "iii-stream".into(),
                 name: "Stream".into(),
                 description: "changed".into(),
@@ -1538,6 +1612,7 @@ mod tests {
         let (_engine, worker, _dir) = setup().await;
         let result = worker
             .ensure_fn(ConfigurationEnsureInput {
+                caller_worker_id: None,
                 id: "iii-stream".into(),
                 name: "Stream".into(),
                 description: "test".into(),

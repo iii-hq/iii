@@ -274,12 +274,21 @@ Compose ── one engine::fx::seal::events {"final": true} after revoke ──�
   `FX_SEAL_CONFIG_REFERENCE`, by path and variable names only, before the store expands the value
   for its schema check (`SealBond::sets_unlisted_reference`); the configuration worker checks the
   id and the references again from the engine-injected `_caller_worker_id`
-  (`Engine::sealed_write_refusal`). A `configuration::set` through a queue (`Enqueue`) is refused:
+  (`Engine::sealed_write_refusal`). A `configuration::set` or `configuration::ensure` through a queue (`Enqueue`) is refused:
   its consumer runs it later, with no caller to check. `configuration::register` and
   `configuration::migrate` stay closed. The arm refuses a `config_name` that is the name of an
   engine module or an id an in-process configuration listener applies, or that a live sealed run
   of another worker holds (`FX_SEAL_INVALID`). `engine::fx::check` previews a call with no action,
-  so it can allow a `configuration::set` that the same call through a queue is refused.
+  so it can allow a `configuration::set` or `ensure` that the same call through a queue is refused.
+- The first own-entry `ensure` or `set` of a bound connection claims the entry for its
+  (namespace, worker) in the store entry `iii-fx-sealed-entries`
+  (`workers/configuration/sealed_entries.rs`). The claim is refused while another connected worker
+  has the name as its default name (`iii_sandbox_contract::default_config_name`), or another
+  (namespace, worker) holds it. A worker whose default name is a claimed entry of another
+  (namespace, worker) gets `FORBIDDEN` on each configuration call of it, connected or not when the
+  guest wrote it; such a call waits up to 3 s for its caller's worker name, which
+  `engine::workers::register` brings. A `migrate` from a claimed entry is refused for every
+  caller. The operator removes a claim with a `configuration::set` of that entry.
 - A bound connection's `configuration::get` (not `raw`) expands only the references of the
   operator's `config_override`: the arm's `config_references`, each a string at its path
   (`iii_sandbox_contract::ConfigReference`). When the active value holds any other `${VAR}`

@@ -1,0 +1,277 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! iii fx: the configuration entries that sealed runs write.
+//!
+//! Two containers of two namespaces can have one default configuration name: `a-b` + `c` and
+//! `a` + `b-c` both give `a-b-c`. A sealed run writes its own entry, and the other worker must
+//! never read what the guest wrote. So the first write of a sealed run (`ensure` or `set`)
+//! claims its entry in [`SEALED_ENTRIES`], an entry that the store keeps across engine starts:
+//!
+//! ```text
+//! sealed write of C by (N, W) ──► claim C for (N, W)
+//!   C claimed for another (namespace, worker) ............ FORBIDDEN
+//!   a connected worker other than (N, W) has default name C  FORBIDDEN
+//!   the claim is not stored .............................. FORBIDDEN
+//! any call of C by (N', W'), default name C, not (N, W) ... FORBIDDEN
+//! ```
+//!
+//! A worker that names its entry with an explicit `config_name` is not seen: the operator
+//! chose that name. The operator removes a claim with a `configuration::set` of
+//! [`SEALED_ENTRIES`] without it.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::configuration::ConfigurationWorker;
+use super::store::StoreError;
+use crate::protocol::{ErrorBody, FORBIDDEN};
+
+/// The entry that holds the claims: `{ "<config name>": { "namespace", "worker" } }`.
+pub const SEALED_ENTRIES: &str = "iii-fx-sealed-entries";
+
+const MIGRATE: &str = "configuration::migrate";
+/// How long a call of a claimed entry waits for its caller's worker name.
+const NAME_WAIT: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct EntryOwner {
+    pub namespace: String,
+    pub worker: String,
+}
+
+pub(crate) type Claims = BTreeMap<String, EntryOwner>;
+
+/// The claims in `value`; an item that does not parse is no claim.
+pub(crate) fn claims_of(value: &Value) -> Claims {
+    value
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, owner)| {
+            Some((name.clone(), serde_json::from_value(owner.clone()).ok()?))
+        })
+        .collect()
+}
+
+impl ConfigurationWorker {
+    async fn claims(&self) -> Claims {
+        self.store
+            .get_active(SEALED_ENTRIES)
+            .await
+            .map(|entry| claims_of(&entry.value))
+            .unwrap_or_default()
+    }
+
+    /// The refusal of a configuration call of `ids` by `caller_worker_id` (the engine-injected
+    /// `_caller_worker_id`), under the claims of sealed runs. A sealed run's `ensure` or `set`
+    /// of its own entry claims it first. `None` for a call with no such caller.
+    pub(crate) async fn sealed_entry_refusal(
+        &self,
+        caller_worker_id: Option<&str>,
+        function_id: &str,
+        ids: &[&str],
+        writes: bool,
+    ) -> Option<ErrorBody> {
+        // A claimed entry moves nowhere: its values are the guest's.
+        if function_id == MIGRATE
+            && let Some(from) = ids.first()
+            && let Some(owner) = self.claims().await.remove(*from)
+        {
+            return Some(ErrorBody::new(
+                FORBIDDEN,
+                format!(
+                    "function '{function_id}' not allowed (the configuration entry {} holds \
+                     values that the sealed run of {} in {} wrote; remove the claim from the \
+                     entry {SEALED_ENTRIES} first)",
+                    from, owner.worker, owner.namespace
+                ),
+            ));
+        }
+        let Some(caller) = self.engine.configuration_caller(caller_worker_id) else {
+            // A write whose caller is gone may be a sealed run's: it claims the entry for the
+            // run that the engine holds under that name, and two such runs refuse it.
+            let gone = caller_worker_id.is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+            let [id] = ids else { return None };
+            if !gone || !writes {
+                return None;
+            }
+            return match self.engine.sealed_owners_of_entry(id).as_slice() {
+                [] => None,
+                [(namespace, worker)] => {
+                    let owner = EntryOwner {
+                        namespace: namespace.clone(),
+                        worker: worker.clone(),
+                    };
+                    self.claim(function_id, id, owner).await
+                }
+                _ => Some(ErrorBody::new(
+                    FORBIDDEN,
+                    format!(
+                        "function '{function_id}' not allowed (the calling connection is no \
+                         longer connected, and sealed runs of two workers have the \
+                         configuration name {id})"
+                    ),
+                )),
+            };
+        };
+        if let Some(bond) = &caller.bond
+            && writes
+            && let [id] = ids
+            && bond.config_name.as_deref() == Some(*id)
+        {
+            let owner = EntryOwner {
+                namespace: bond.namespace.clone(),
+                worker: bond.worker.clone(),
+            };
+            return self.claim(function_id, id, owner).await;
+        }
+        let mut claims = self.claims().await;
+        if !ids.iter().any(|id| claims.contains_key(*id)) {
+            return None;
+        }
+        // The worker name comes with `engine::workers::register`, which the engine may apply
+        // after this call: wait for it. A connection that never names a worker (a client such
+        // as `iii call`) is no Compose worker, and keeps the entry.
+        let (namespace, worker) = match caller.worker {
+            Some(worker) => (caller.namespace, worker),
+            None => self.named_caller(caller_worker_id).await?,
+        };
+        let default_name = iii_sandbox_contract::default_config_name(&namespace, &worker);
+        let id = ids.iter().find(|id| **id == default_name)?;
+        let owner = claims.remove(*id)?;
+        if owner.namespace == namespace && owner.worker == worker {
+            return None;
+        }
+        tracing::warn!(
+            entry = %id,
+            namespace = %namespace,
+            worker = %worker,
+            sealed_namespace = %owner.namespace,
+            sealed_worker = %owner.worker,
+            "configuration call refused: a sealed run of another namespace wrote this entry"
+        );
+        Some(ErrorBody::new(
+            FORBIDDEN,
+            format!(
+                "function '{function_id}' not allowed (the configuration entry {id} holds values \
+                 that the sealed run of {} in {} wrote, and {id} is also the default \
+                 configuration name of {worker} in {}; give one of the containers a \
+                 config_name, or remove the claim from the entry {SEALED_ENTRIES})",
+                owner.worker, owner.namespace, namespace
+            ),
+        ))
+    }
+
+    /// The (namespace, worker) of a connection once it registered its name; `None` when it
+    /// does not within [`NAME_WAIT`], or is gone.
+    async fn named_caller(&self, caller_worker_id: Option<&str>) -> Option<(String, String)> {
+        let deadline = tokio::time::Instant::now() + NAME_WAIT;
+        loop {
+            let caller = self.engine.configuration_caller(caller_worker_id)?;
+            if let Some(worker) = caller.worker {
+                return Some((caller.namespace, worker));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Registers [`SEALED_ENTRIES`] with its schema: the store keeps no schema across engine
+    /// starts, and a saved set needs one.
+    pub(crate) async fn ensure_claims_entry(&self) -> Result<(), StoreError> {
+        self.store
+            .ensure(
+                SEALED_ENTRIES.to_owned(),
+                "iii fx sealed entries".to_owned(),
+                "The configuration entries that sealed runs write, with their namespace and \
+                 worker."
+                    .to_owned(),
+                json!({ "type": "object" }),
+                Some(json!({})),
+                None,
+            )
+            .await
+            .map(|_| ())
+    }
+
+    /// Claims `id` for `owner`, or refuses the write.
+    async fn claim(&self, function_id: &str, id: &str, owner: EntryOwner) -> Option<ErrorBody> {
+        let _claiming = self.claiming.lock().await;
+        let mut claims = self.claims().await;
+        let refused = |reason: String| {
+            Some(ErrorBody::new(
+                FORBIDDEN,
+                format!(
+                    "function '{function_id}' not allowed (the fx seal of this sealed run writes \
+                     its own configuration entry {id} only while {reason}; give one of the \
+                     containers a config_name)"
+                ),
+            ))
+        };
+        match claims.get(id) {
+            Some(held) if *held == owner => return None,
+            Some(held) => {
+                return refused(format!(
+                    "no sealed run of another worker wrote it, and the sealed run of {} in {} \
+                     did (or remove the claim from the entry {SEALED_ENTRIES})",
+                    held.worker, held.namespace
+                ));
+            }
+            None => {}
+        }
+        if let Some((namespace, worker)) =
+            self.engine
+                .default_name_holder(id, &owner.namespace, &owner.worker)
+        {
+            return refused(format!(
+                "no other connected worker has it as its default configuration name, and \
+                 {worker} in {namespace} has"
+            ));
+        }
+        claims.insert(id.to_owned(), owner);
+        let value = serde_json::to_value(&claims).unwrap_or_else(|_| json!({}));
+        let stored = match self.ensure_claims_entry().await {
+            Ok(_) => self.store.set(SEALED_ENTRIES, value).await.map(|_| ()),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = stored {
+            tracing::error!(entry = %id, %error, "the claim of a sealed run's entry is not stored");
+            return refused("the engine stores its claim, and the store refused it".to_owned());
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_claim_that_does_not_parse_is_no_claim() {
+        let claims = claims_of(&json!({
+            "a-b-c": { "namespace": "a-b", "worker": "c" },
+            "bad": "text",
+            "half": { "namespace": "a" },
+        }));
+        assert_eq!(
+            claims,
+            Claims::from([(
+                "a-b-c".to_owned(),
+                EntryOwner {
+                    namespace: "a-b".into(),
+                    worker: "c".into()
+                }
+            )])
+        );
+        assert!(claims_of(&json!([1])).is_empty());
+    }
+}

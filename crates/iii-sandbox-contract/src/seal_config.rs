@@ -17,6 +17,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// The configuration name Compose gives a container with no `config_name`:
+/// `{namespace}-{container}`. Two namespaces can give one name (`a-b` + `c` and `a` + `b-c`),
+/// so the engine keeps an entry that a sealed run writes from the other worker.
+pub fn default_config_name(namespace: &str, container: &str) -> String {
+    format!("{namespace}-{container}")
+}
+
 /// The reference grammar of the engine's configuration store (`ENV_VAR_RE` in
 /// `engine/src/workers/configuration/store.rs`): `${NAME}` or `${NAME:default}`, also as a
 /// part of a string. The store fills every match, and nothing escapes it.

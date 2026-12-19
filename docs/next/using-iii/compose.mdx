@@ -1491,8 +1491,10 @@ The seal opens only these functions to the worker:
   the engine checks the value against the schema. The message gives the path and the variable
   names, never a value. So a worker that reads its value with `raw: true` and writes it back, as
   `storage::saveBucket` does, keeps the operator's references and adds none.
-  `configuration::register` and `configuration::migrate` stay closed: a worker seeds its entry with
-  `configuration::ensure`, and Compose migrates the entry before the start.
+  A `configuration::ensure` or `configuration::set` of the entry through a queue (`Enqueue`) is
+  refused: the queue runs it later, with no caller to check. `configuration::register` and
+  `configuration::migrate` stay closed: a worker seeds its entry with `configuration::ensure`, and
+  Compose migrates the entry before the start.
 - `configuration::on-updated`, only as the source of an observer, never as a call. The engine
   narrows the observer to the events of the `III_CONFIG_NAME` entry, whatever filters it gives.
 
@@ -1524,7 +1526,10 @@ escapes it.
   the package default token references ${GH_TOKEN}; to pass it, write token: ${GH_TOKEN} in config_override
   ```
 
-  For a stored reference, the reason also says how to drop it: set the entry without it with
+  So a reference that the worker wrote back (the operator's `${SECRET}` at its path, in a
+  read-modify-write) expands only while `config_override` holds it at that path: when the operator
+  removes it or moves it, the next start is refused, and a read of it in a run is refused (see
+  below). For a stored reference, the reason also says how to drop it: set the entry without it with
   `configuration::set`. A saved set needs the schema that the worker registers after each engine
   start, and is refused with `SCHEMA_UNAVAILABLE` before that. A set with `flush: false` needs no
   schema, and holds until the engine stops or the saved entry changes. An engine restart drops only
@@ -1541,10 +1546,24 @@ escapes it.
   `configuration`, with `FX_SEAL_INVALID`: the worker would read and write the engine's
   configuration. The default name of container `stream` in namespace `iii` is one. Give the
   container another `config_name`. Any other name gives the worker that entry: never give a sealed
-  worker the name of an entry that another worker reads, in this project or in another. Default
-  names of two projects can be equal: container `c` in namespace `a-b` and container `b-c` in
-  namespace `a` both get `a-b-c`. The engine refuses a second live sealed run with the same name
-  (`FX_SEAL_INVALID`), but not a worker that is not sealed; give such containers a `config_name`.
+  worker the name of an entry that another worker reads, in this project or in another. The
+  engine refuses a second live sealed run with the same name (`FX_SEAL_INVALID`).
+- Default names of two namespaces can be equal: container `c` in namespace `a-b` and container
+  `b-c` in namespace `a` both get `a-b-c`. The first `configuration::ensure` or
+  `configuration::set` of a sealed run claims its entry for its namespace and worker, in the
+  engine entry `iii-fx-sealed-entries`, which a store that saves its entries keeps across engine
+  starts. The engine
+  refuses that write with `FORBIDDEN` while another connected worker has the name as its default
+  name, or while the entry is claimed for another namespace and worker. Once claimed, each `get`
+  (a raw read too), `ensure`, `set`, `register`, and `migrate` of the entry by a worker whose
+  default name it is, and that is not the claim's namespace and worker, gets `FORBIDDEN`, also
+  after the sealed run ends: that worker never reads what the guest wrote. A `migrate` from a
+  claimed entry is refused for every caller. Other callers, such as the operator, keep the entry.
+  The claim stays when the write that made it fails. Give one of the containers a
+  `config_name`. To give the entry back, remove its claim with a `configuration::set` of
+  `iii-fx-sealed-entries` without it. A worker that has the name by an explicit `config_name` is
+  not seen: never give it the name of a sealed worker's entry. The other direction stays: the
+  sealed worker reads what the other worker, or its Compose start, writes to the entry.
 
 A value that the entry stores never gives the seal a grant. The worker may write its own entry, so
 at each start Compose makes the seal from the configuration without the stored value: the package
@@ -1956,7 +1975,8 @@ Compose: an absent `configuration::migrate` or unsupported adapter fails with
 Within one project, a generated name colliding with another container's explicit name is rejected
 before startup. Sharing is allowed only when both names are explicit. Across namespaces, `a-b` / `c`
 and `a` / `b-c` both produce `a-b-c`; choose unambiguous namespaces or distinct explicit
-`config_name` values. Readable names do not claim cross-project ownership.
+`config_name` values. Readable names do not claim cross-project ownership, except the entry that a
+sealed run writes (see [A sealed worker](#a-sealed-worker)).
 
 ## The worker environment
 

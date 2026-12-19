@@ -683,6 +683,10 @@ async fn a_sealed_call_sets_its_own_entry_with_only_the_operators_references() {
         refusal.message
     );
     assert!(sets.try_recv().is_err(), "no refused set reached the store");
+    // A queued seed writes too; a queued read does not.
+    assert!(queues_own_write("configuration::ensure", true));
+    assert!(!queues_own_write("configuration::get", true));
+    assert!(!queues_own_write("configuration::ensure", false));
     let logged = refusals(&logs);
     assert!(
         logged.iter().all(|line| !line.contains(&home)),
@@ -1621,6 +1625,266 @@ async fn a_sealed_worker_observes_no_other_source() {
         assert!(refused(id), "{id}");
     }
     drop((guest_rx, host_rx, nameless_rx));
+}
+
+/// iii fx: two namespaces give one default configuration name (`a-b` + `c`, `a` + `b-c`). A
+/// sealed run's write claims its entry, and is refused while the other worker is connected.
+/// Once claimed, each call of the entry by the other worker is refused, a raw read too, also
+/// after the sealed run ends; other callers keep it, and the operator removes the claim.
+#[tokio::test]
+async fn a_sealed_run_never_writes_an_entry_that_another_namespace_reads_by_default() {
+    use crate::workers::configuration::SEALED_ENTRIES;
+    use crate::workers::configuration::structs::{
+        ConfigurationEnsureInput, ConfigurationGetInput, ConfigurationMigrateInput,
+        ConfigurationSetInput,
+    };
+    ensure_default_meter();
+    let engine = Engine::new();
+    testing::enable(&engine);
+    let seal = testing::new_seal("a-b", "c", None);
+    testing::rearm(&engine, &seal).expect("arm");
+    let (guest, _rx) = testing::connect(&engine, &seal).await;
+    let (worker, _dir) = configuration_worker(&engine).await;
+    worker
+        .store
+        .register(
+            "a-b-c".into(),
+            "a-b-c".into(),
+            String::new(),
+            json!({"type": "object"}),
+            Some(json!({"port": 1})),
+            None,
+        )
+        .await
+        .expect("register");
+    let plain = |namespace: &str, name: &str| {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let mut connection = crate::worker_connections::WorkerConnection::new(tx);
+        connection.name = Some(name.into());
+        connection.namespace = Some(namespace.into());
+        engine.worker_registry.register_worker(connection.clone());
+        (connection.id, rx)
+    };
+    let set = |id: &str, value: Value, caller: Option<Uuid>| {
+        worker.set_fn(ConfigurationSetInput {
+            id: id.into(),
+            value,
+            flush: true,
+            caller_worker_id: caller.map(|id| id.to_string()),
+        })
+    };
+    let get = |caller: Option<Uuid>| {
+        worker.get_fn(ConfigurationGetInput {
+            id: "a-b-c".into(),
+            raw: true,
+            caller_worker_id: caller.map(|id| id.to_string()),
+        })
+    };
+    let refusal = |answer: Option<ErrorBody>| answer.expect("a refusal");
+
+    // The other worker is connected: the sealed write is refused, and nothing is claimed.
+    let (other, _other_rx) = plain("a", "b-c");
+    let FunctionResult::Failure(error) = set("a-b-c", json!({"port": 2}), Some(guest.id)).await
+    else {
+        panic!("a write of a name that another connected worker has by default");
+    };
+    assert_eq!(error.code, crate::protocol::FORBIDDEN);
+    assert!(error.message.contains("b-c in a has"), "{}", error.message);
+    assert!(worker.store.get_active(SEALED_ENTRIES).await.is_none());
+    assert!(matches!(get(Some(other)).await, FunctionResult::Success(_)));
+    // The operator writes the claims before any claim registered their schema.
+    assert!(matches!(
+        set(SEALED_ENTRIES, json!({}), None).await,
+        FunctionResult::Success(_)
+    ));
+    engine.worker_registry.unregister_worker(&other);
+
+    // Gone: the sealed write claims the entry, and the claim is stored.
+    assert!(matches!(
+        set("a-b-c", json!({"port": 2}), Some(guest.id)).await,
+        FunctionResult::Success(_)
+    ));
+    let claims = worker
+        .store
+        .get_active(SEALED_ENTRIES)
+        .await
+        .expect("stored");
+    assert_eq!(
+        claims.value,
+        json!({"a-b-c": {"namespace": "a-b", "worker": "c"}})
+    );
+
+    // The other worker comes back, after the sealed run too: each of its calls is refused.
+    engine.worker_registry.unregister_worker(&guest.id);
+    let (other, _other_rx) = plain("a", "b-c");
+    let FunctionResult::Failure(error) = get(Some(other)).await else {
+        panic!("a raw read of what the guest wrote");
+    };
+    assert_eq!(error.code, crate::protocol::FORBIDDEN);
+    assert!(
+        error.message.contains("the sealed run of c in a-b wrote")
+            && error
+                .message
+                .contains("default configuration name of b-c in a"),
+        "{}",
+        error.message
+    );
+    assert!(!error.message.contains("port"), "{}", error.message);
+    // A worker whose name comes after its first call: the call waits for the name.
+    let (tx, _late_rx) = tokio::sync::mpsc::channel(8);
+    let mut connection = crate::worker_connections::WorkerConnection::new(tx);
+    connection.namespace = Some("a".into());
+    let late = connection.id;
+    engine.worker_registry.register_worker(connection);
+    let naming = {
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            engine.worker_registry.update_worker_metadata(
+                &late,
+                "node".into(),
+                None,
+                Some("b-c".into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("a".into()),
+            );
+        })
+    };
+    let FunctionResult::Failure(error) = get(Some(late)).await else {
+        panic!("a read before the name came");
+    };
+    assert!(error.message.contains("b-c in a"), "{}", error.message);
+    naming.await.unwrap();
+    engine.worker_registry.unregister_worker(&late);
+    let caller = Some(other.to_string());
+    for (function_id, ids) in [
+        ("configuration::set", vec!["a-b-c"]),
+        ("configuration::ensure", vec!["a-b-c"]),
+        ("configuration::migrate", vec!["legacy", "a-b-c"]),
+    ] {
+        let error = refusal(
+            worker
+                .sealed_entry_refusal(caller.as_deref(), function_id, &ids, true)
+                .await,
+        );
+        assert!(error.message.contains(function_id), "{}", error.message);
+    }
+    let FunctionResult::Failure(_) = worker
+        .ensure_fn(ConfigurationEnsureInput {
+            id: "a-b-c".into(),
+            name: "a-b-c".into(),
+            description: String::new(),
+            schema: json!({"type": "object"}),
+            initial_value: None,
+            metadata: None,
+            caller_worker_id: caller.clone(),
+        })
+        .await
+    else {
+        panic!("an ensure of the claimed entry");
+    };
+    let FunctionResult::Failure(_) = worker
+        .migrate_fn(ConfigurationMigrateInput {
+            from_id: "a-b-c".into(),
+            to_id: "elsewhere".into(),
+            caller_worker_id: caller.clone(),
+        })
+        .await
+    else {
+        panic!("a migration of the claimed entry");
+    };
+
+    // A claimed entry moves nowhere, whoever migrates it; another entry moves into it.
+    for caller in [None, Some(guest.id.to_string())] {
+        let error = refusal(
+            worker
+                .sealed_entry_refusal(
+                    caller.as_deref(),
+                    "configuration::migrate",
+                    &["a-b-c", "default-a-b-c"],
+                    true,
+                )
+                .await,
+        );
+        assert!(
+            error.message.contains("remove the claim"),
+            "{}",
+            error.message
+        );
+    }
+    assert!(
+        worker
+            .sealed_entry_refusal(None, "configuration::migrate", &["legacy", "a-b-c"], true)
+            .await
+            .is_none()
+    );
+
+    // Callers whose default name is another keep the entry: the operator, the owner unsealed.
+    let (operator, _operator_rx) = plain("a", "ops");
+    let (owner, _owner_rx) = plain("a-b", "c");
+    for caller in [None, Some(operator), Some(owner)] {
+        assert!(matches!(get(caller).await, FunctionResult::Success(_)));
+    }
+
+    // A sealed run of the other worker with the same name cannot claim it.
+    let mut taken = testing::new_seal("a", "b-c", None);
+    taken.config_name = Some("a-b-c".into());
+    testing::revoke(&engine, &seal, SealRevokeReason::Stop);
+    testing::rearm(&engine, &taken).expect("the first run ended");
+    let (second, _second_rx) = testing::connect(&engine, &taken).await;
+    engine.worker_registry.unregister_worker(&other);
+    let FunctionResult::Failure(error) = set("a-b-c", json!({"port": 3}), Some(second.id)).await
+    else {
+        panic!("a claim of another sealed run");
+    };
+    assert!(
+        error.message.contains("the sealed run of c in a-b did"),
+        "{}",
+        error.message
+    );
+
+    // The operator removes the claim: the other worker reads its entry again.
+    assert!(matches!(
+        set(SEALED_ENTRIES, json!({}), None).await,
+        FunctionResult::Success(_)
+    ));
+    let (other, _other_rx) = plain("a", "b-c");
+    assert!(matches!(get(Some(other)).await, FunctionResult::Success(_)));
+
+    // A write whose caller is gone, of a name that two runs hold, is refused.
+    let FunctionResult::Failure(error) = set("a-b-c", json!({"port": 4}), Some(guest.id)).await
+    else {
+        panic!("a write of a gone caller, two runs with the name");
+    };
+    assert!(
+        error.message.contains("no longer connected"),
+        "{}",
+        error.message
+    );
+    // With one run holding it, the write claims the entry for that run.
+    testing::revoke(&engine, &taken, SealRevokeReason::Stop);
+    let mut renamed = testing::new_seal("a", "b-c", None);
+    renamed.config_name = Some("a-renamed".into());
+    testing::rearm(&engine, &renamed).expect("a run with another name replaces it");
+    engine.worker_registry.unregister_worker(&other);
+    engine.worker_registry.unregister_worker(&second.id);
+    assert!(matches!(
+        set("a-b-c", json!({"port": 4}), Some(guest.id)).await,
+        FunctionResult::Success(_)
+    ));
+    let claims = worker
+        .store
+        .get_active(SEALED_ENTRIES)
+        .await
+        .expect("stored");
+    assert_eq!(
+        claims.value,
+        json!({"a-b-c": {"namespace": "a-b", "worker": "c"}})
+    );
 }
 
 /// A configuration worker on `engine`, on files in a new folder.
