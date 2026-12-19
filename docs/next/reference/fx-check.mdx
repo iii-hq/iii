@@ -409,6 +409,47 @@ the file of each called function.
 A file with `by` items, the format before `from`, gives one warning. The check reads its other
 items.
 
+## Calls that a seal refuses
+
+A sealed worker can call only the functions that its seal opens. See
+[A sealed worker](../using-iii/compose#a-sealed-worker). The check gives one warning for each
+function of the worker under test and each function of the engine that it calls and that the seal
+does not open. A function of the engine is one that no worker of the run registered and that
+`engine::functions::info` has.
+
+| Source                                                                                                 | What the check reads                                            |
+| ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------- |
+| An own `call` item of a function in the `interface.json` that the check writes                         | The called function. An item has no namespace and no `id`.      |
+| The record of the run: a call of the worker under test, not through an observer, that no mock answered | The called function, its namespace, and the `id` of the payload |
+
+| Called function                                                                                     | Warning                                                                                           |
+| --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| A function that the seal opens in `default`, such as `engine::workers::list` or `engine::log::info` | None.                                                                                             |
+| A function that the seal opens for the own entry only, such as `configuration::get`, in `default`   | From the record of the run, when the `id` of the payload is not the own entry. None from an item. |
+| A function of the engine in another namespace                                                       | One warning.                                                                                      |
+| Any other function of the engine, such as `configuration::register` or `configuration::list`        | One warning.                                                                                      |
+
+The check and the engine read one list of the functions that the seal opens: a change to the seal
+changes the warnings. A call outside a handler has no function: the warning names the worker.
+
+The own entry is `III_CONFIG_NAME` of the worker in the run: the `env` of `cases.json`, else
+`config_name` of the compose entry, else the container key. See [The compose run](#the-compose-run).
+The check does not read the value of a call: a `configuration::ensure` of the own entry whose
+`initial_value` holds a `${VAR}` reference gets no warning, and the engine refuses it.
+
+```text
+orders::create calls configuration::register: a sealed worker cannot call it (FORBIDDEN at run time).
+orders::create calls configuration::get with the id `billing`: a sealed worker can call it only with its own configuration id `orders` (FORBIDDEN at run time).
+orders (outside a function) calls configuration::list: a sealed worker cannot call it (FORBIDDEN at run time).
+```
+
+The warning changes no grade and no byte of `interface.json`. The record of the run makes no item
+for a function of the engine. The check asks the engine only about the functions that the seal
+refuses. When the engine does not answer about a function of the run only, the check gives a warning
+that says so, in place of the warnings of that function. With `verify`, the relink gives no such
+warning: with no engine, it cannot tell a function of the engine from a function of a worker whose
+`interface.json` it did not read.
+
 ## The compose run
 
 The container whose `path://` is the worker folder is the worker under test. Two containers with

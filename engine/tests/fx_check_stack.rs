@@ -30,6 +30,7 @@ use iii_compose::fx::{
     json::Obj,
     mocks::FunctionMocks,
     run::Delivered,
+    sealed_calls::{self, EngineCall},
     stack::{
         ADAPTER_ENV, CLIENT_NAME, CallsReader, NetworkReader, Options, Sandbox, Stack, calls_of,
         flows_of, set_mocks,
@@ -152,7 +153,7 @@ fn the_stack_records_calls_mocks_and_deliveries() {
             }),
         );
         // The target: it calls a worker, a function only a mock answers, and
-        // a function the engine hosts.
+        // two functions the engine hosts: one the seal opens, one it never opens.
         let probe = worker(&url, "probe");
         let inner = probe.clone();
         probe.register_function(
@@ -166,6 +167,13 @@ fn the_stack_records_calls_mocks_and_deliveries() {
                         .await?;
                     iii.call(CallRequest::new("engine::workers::list", json!({})))
                         .await?;
+                    // Its answer does not matter: the record has the call.
+                    let _ = iii
+                        .call(CallRequest::new(
+                            "configuration::register",
+                            json!({ "id": "probe", "name": "probe" }),
+                        ))
+                        .await;
                     Ok::<_, iii_sdk::Error>(json!({ "stored": stored, "reserved": reserved }))
                 }
             }),
@@ -262,6 +270,55 @@ fn the_stack_records_calls_mocks_and_deliveries() {
             && call.function_id == "engine::workers::list"
             && call.caller.function_id.as_deref() == Some("probe::save")));
         assert!(reader.read(&client).await.expect("the record").is_empty());
+        // `calls_of` keeps the engine calls for the seal warning, with the `id` of a
+        // configuration call.
+        let of_save: Vec<&EngineCall> = parts
+            .engine
+            .iter()
+            .filter(|call| call.caller_function.as_deref() == Some("probe::save"))
+            .collect();
+        assert_eq!(
+            of_save,
+            [
+                &EngineCall {
+                    function_id: "engine::workers::list".into(),
+                    namespace: "default".into(),
+                    caller_function: Some("probe::save".into()),
+                    id: None,
+                },
+                &EngineCall {
+                    function_id: "configuration::register".into(),
+                    namespace: "default".into(),
+                    caller_function: Some("probe::save".into()),
+                    id: Some("probe".into()),
+                },
+            ]
+        );
+        // As the check does: the engine tells which of the refused calls it hosts.
+        let mut hosted = BTreeSet::new();
+        for function_id in sealed_calls::refused_functions(&parts.engine, "probe") {
+            let info = stack
+                .call(
+                    "engine::functions::info",
+                    json!({ "function_id": function_id }),
+                    WAIT,
+                )
+                .await;
+            if info.is_ok() {
+                hosted.insert(function_id);
+            }
+        }
+        assert!(hosted.contains("configuration::register"), "{hosted:?}");
+        let probe_interface: Obj =
+            serde_json::from_value(json!({ "worker": "probe", "functions": [] }))
+                .expect("an interface");
+        assert!(
+            sealed_calls::warnings(&probe_interface, &hosted, &parts.engine, "probe").contains(
+                &"probe::save calls configuration::register: a sealed worker cannot call it \
+                  (FORBIDDEN at run time)."
+                    .to_string()
+            )
+        );
 
         // No mock: nobody answers `stock::reserve`.
         set_mocks(&client, &FunctionMocks::default())

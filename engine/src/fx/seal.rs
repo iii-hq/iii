@@ -78,34 +78,13 @@ pub(crate) fn sealed_may_register(function_id: &str) -> bool {
         .is_some_and(|(_, rest)| rest.starts_with("adapter::") || rest.starts_with("worker::"))
 }
 
-/// The functions in `default` that a sealed connection may call: what an SDK needs to
-/// register, stream, log, and read the function and worker lists. Everything else in
-/// `default` and every other namespace stays closed; see [`Engine::sealed_allows`].
-///
-/// `engine::workers::list` is a read: a sealed worker sees the connected workers, as any
-/// worker does. Its own configuration entry is opened apart, per call
-/// ([`SealBond::calls_own_configuration`]) and per observer
-/// ([`Engine::sealed_observes_own_configuration`]).
-pub(crate) const SEALED_ENGINE_FUNCTIONS: [&str; 14] = [
-    "engine::workers::register",
-    "engine::workers::list",
-    "engine::channels::create",
-    "engine::functions::list",
-    "engine::functions::info",
-    "engine::fx::check",
-    "engine::log::info",
-    "engine::log::warn",
-    "engine::log::error",
-    "engine::log::debug",
-    "engine::log::trace",
-    "engine::baggage::get",
-    "engine::baggage::set",
-    "engine::baggage::get_all",
-];
-
-/// The configuration calls a bound connection may make, of its own entry only: read it,
-/// and seed its default.
-const OWN_CONFIGURATION_CALLS: [&str; 2] = ["configuration::get", CONFIGURATION_ENSURE];
+// The functions in `default` that a sealed connection may call (see
+// `Engine::sealed_allows`), and the configuration calls of its own entry only: one list in
+// the contract crate, which `fx::check` reads too. The own entry is opened apart, per call
+// (`SealBond::calls_own_configuration`) and per observer
+// (`Engine::sealed_observes_own_configuration`).
+pub(crate) use iii_sandbox_contract::SEALED_ENGINE_FUNCTIONS;
+use iii_sandbox_contract::SEALED_OWN_CONFIGURATION_CALLS as OWN_CONFIGURATION_CALLS;
 const CONFIGURATION_ENSURE: &str = "configuration::ensure";
 
 /// What a bound connection carries: the run it belongs to and the operator's fx.

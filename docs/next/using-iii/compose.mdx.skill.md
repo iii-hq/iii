@@ -1447,6 +1447,10 @@ each refusal at warn with the worker, the function id, and its namespace, once p
 namespace, and function each minute. A run logs at most 32 such lines in a minute, whatever its
 connections. Then one more line says that the rest are not logged for a minute.
 
+`fx::check` gives a warning before the run for each function of the worker that calls an engine
+function that the seal does not open. See
+[Calls that a seal refuses](../reference/fx-check#calls-that-a-seal-refuses).
+
 A sealed worker observes only the functions that the seal opens. So when ADE runs in another
 namespace, the seal refuses the worker's observer of `ade::ui::asset`, and the worker has no ADE
 panel.

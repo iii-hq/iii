@@ -431,3 +431,97 @@ fn a_call_type_of_another_function_makes_the_callers_unknown() {
     }
     assert_eq!(changed, ["stock::reserve"]);
 }
+
+/// The recorded run of `state`, with a call to `configuration::register` in the code of
+/// `state::set` (an item) and a read of another entry in the run of `state::get` (the
+/// run record): the seal opens neither one. Each is a warning, and the file has the
+/// same format: the item is an own `call` item with no `from`.
+#[test]
+fn a_call_that_the_seal_never_opens_is_a_warning() {
+    use iii_compose::fx::sealed_calls::EngineCall;
+
+    let fixture = Fixture::new("state");
+    let mut observed: Observed = fixture.json("observed.json");
+    let mut scan: Scan = fixture.json("scan.json");
+    scan.calls.push(iii_fx_scan::Call {
+        file: "src/adapters.rs".into(),
+        line: 1,
+        target: Some("configuration::register".into()),
+        how: "fixed text".into(),
+        text: "\"configuration::register\"".into(),
+        functions: vec!["state::set".into()],
+    });
+    observed.hosted.insert("configuration::register".into());
+    let run = observed
+        .runs
+        .iter_mut()
+        .find(|run| run.function == "state::get")
+        .expect("a run of state::get");
+    run.step.engine = vec![
+        // Its own entry (`III_CONFIG_NAME` of the fixture): open.
+        EngineCall {
+            function_id: "configuration::get".into(),
+            namespace: "default".into(),
+            caller_function: Some("state::get".into()),
+            id: Some("state".into()),
+        },
+        EngineCall {
+            function_id: "configuration::get".into(),
+            namespace: "default".into(),
+            caller_function: Some("state::get".into()),
+            id: Some("secrets".into()),
+        },
+    ];
+    // The own entry is `III_CONFIG_NAME`: the compose env gives it, the env of `cases.json` wins.
+    let mut renamed = observed.clone();
+    renamed.compose.env = serde_json::from_str(r#"{"III_CONFIG_NAME": "store"}"#).expect("env");
+    assert_eq!(
+        fixture.plan_with(&renamed, Some(scan.clone())).config_name,
+        "store"
+    );
+    renamed.test.env = serde_json::from_str(r#"{"III_CONFIG_NAME": "vault"}"#).expect("env");
+    assert_eq!(
+        fixture.plan_with(&renamed, Some(scan.clone())).config_name,
+        "vault"
+    );
+    let plan = fixture.plan_with(&observed, Some(scan));
+    assert_eq!(plan.config_name, "state");
+    let mut driver = Replay::new(observed);
+    let checked = futures::executor::block_on(check(&plan, &mut driver)).expect("the replay");
+    let sealed: Vec<&String> = checked
+        .warnings
+        .iter()
+        .filter(|w| w.contains("FORBIDDEN"))
+        .collect();
+    assert_eq!(
+        sealed,
+        [
+            "state::get calls configuration::get with the id `secrets`: a sealed worker can call it only with its own configuration id `state` (FORBIDDEN at run time).",
+            "state::set calls configuration::register: a sealed worker cannot call it (FORBIDDEN at run time).",
+        ],
+        "{:?}",
+        checked.warnings
+    );
+    let set = checked
+        .interface
+        .get("functions")
+        .and_then(Json::as_array)
+        .expect("functions")
+        .iter()
+        .filter_map(Json::as_obj)
+        .find(|entry| entry.get("id").and_then(Json::as_str) == Some("state::set"))
+        .expect("state::set");
+    let items: Vec<&iii_compose::fx::json::Obj> = set
+        .get("effects")
+        .and_then(Json::as_array)
+        .expect("effects")
+        .iter()
+        .filter_map(Json::as_obj)
+        .filter(|item| {
+            item.get("function").and_then(Json::as_str) == Some("configuration::register")
+        })
+        .collect();
+    assert_eq!(items.len(), 1, "{set:?}");
+    assert_eq!(items[0].get("kind").and_then(Json::as_str), Some("call"));
+    assert!(!items[0].contains_key("from"), "{:?}", items[0]);
+}

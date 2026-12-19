@@ -39,6 +39,36 @@ pub const FX_BREACHES: &str = "engine::fx::breaches";
 /// Event source: one event per refused connection of a sealed run, or one for lost events.
 pub const ON_FX_BREACH: &str = "engine::on-fx-breach";
 
+/// The functions in `default` that a sealed connection may call: what an SDK needs to
+/// register, stream, log, and read the function and worker lists. Everything else in
+/// `default` and every other namespace stays closed, except the functions that workers
+/// registered in the run's namespace and [`SEALED_OWN_CONFIGURATION_CALLS`]. The engine
+/// enforces this list; `fx::check` warns from it.
+///
+/// `engine::workers::list` is a read: a sealed worker sees the connected workers, as any
+/// worker does.
+pub const SEALED_ENGINE_FUNCTIONS: [&str; 14] = [
+    "engine::workers::register",
+    "engine::workers::list",
+    "engine::channels::create",
+    "engine::functions::list",
+    "engine::functions::info",
+    "engine::fx::check",
+    "engine::log::info",
+    "engine::log::warn",
+    "engine::log::error",
+    "engine::log::debug",
+    "engine::log::trace",
+    "engine::baggage::get",
+    "engine::baggage::set",
+    "engine::baggage::get_all",
+];
+
+/// The configuration calls a sealed connection may make, in `default` and of its own entry
+/// only (`id` = `III_CONFIG_NAME`): read it, and seed its default.
+pub const SEALED_OWN_CONFIGURATION_CALLS: [&str; 2] =
+    ["configuration::get", "configuration::ensure"];
+
 /// A live binding needs a continuous [`SEAL_EVENTS`] page at least this often.
 pub const SEAL_LEASE_MS: u64 = 10_000;
 /// An armed binding with no [`SEAL_READY`] by then is revoked.

@@ -802,6 +802,7 @@ impl Live {
                     files,
                     calls: parts.calls,
                     delivered: parts.delivered,
+                    engine: parts.engine,
                     snapshot,
                     ..Step::default()
                 },
@@ -929,6 +930,7 @@ impl Live {
             mocked: parts.mocked,
             used: used.into_iter().collect(),
             snapshot,
+            engine: parts.engine,
         })
     }
 
