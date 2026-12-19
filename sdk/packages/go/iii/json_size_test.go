@@ -251,6 +251,8 @@ func TestJSONReplayWriterAndReattachGuards(t *testing.T) {
 	clear(c.publicationByID)
 	c.mu.Unlock()
 	c.onConnect(nil)
+	// The registrations go out again at the connection's WorkerRegistered.
+	c.onWorkerRegistered(&WorkerRegisteredMessage{WorkerID: "mock-worker"})
 	select {
 	case out := <-pending:
 		var ie *InvocationError
@@ -272,7 +274,10 @@ func TestJSONReplayWriterAndReattachGuards(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("writer did not continue after permanent rejection within 30 seconds")
 	}
-	msgs := m.receivedMessages()
+	// The replayed registration takes the function lane, which the pong can pass.
+	msgs := m.waitFor(func(msgs []map[string]json.RawMessage) bool {
+		return countRegister(msgs, "registerfunction", "retained") == 2
+	}, 3*time.Second)
 	if firstWhere(msgs, func(msg map[string]json.RawMessage) bool {
 		return stringField(msg, "invocation_id") == id.String()
 	}) != nil || countType(msgs, "pong") != 1 {

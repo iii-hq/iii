@@ -64,12 +64,12 @@ async def test_worker_upgrade_and_reconnect_order(monkeypatch):
                 announcement = await frame()
                 assert announcement["function_id"] == "engine::workers::register"
                 assert announcement["data"].get("namespace") == (None if reconnect else "🿿")
+                # Registrations wait for the engine's hello.
+                hello = {"type": "workerregistered", "worker_id": "new" if reconnect else "old"}
+                await ws.send(json.dumps({**hello, "reattach_token": "secret"}))
                 registration = await frame()
                 assert (registration["type"], registration["id"]) == ("registerfunction", "demo::fn")
                 if not reconnect:
-                    await ws.send(
-                        json.dumps({"type": "workerregistered", "worker_id": "old", "reattach_token": "secret"})
-                    )
                     await ws.close()
             assert headers == {"X-III-Worker-Namespace": "spoof", "x-custom": "keep"}
         finally:

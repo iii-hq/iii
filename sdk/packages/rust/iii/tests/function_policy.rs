@@ -134,7 +134,8 @@ fn assert_negotiated_set(messages: &[Value], expected: &[&str]) {
         .filter(|f| f["type"] == "registerfunction")
         .cloned()
         .partition(|f| f.get("publication_id").is_some());
-    assert_registration_set(&untagged, &[LEGACY]);
+    // One tagged frame per function after the ack: no legacy frame first.
+    assert_registration_set(&untagged, &[]);
     assert_registration_set(&tagged, expected);
     let tokens: std::collections::HashSet<_> =
         expected.iter().map(|id| publication(&tagged, id)).collect();
@@ -180,7 +181,7 @@ async fn reconnect(mock: &MockEngine) {
     mock.clear();
     mock.close_active_connection();
     wait_for_announcement(mock).await;
-    assert_registration_set(&barrier(mock).await, &[LEGACY]);
+    assert_registration_set(&barrier(mock).await, &[]);
 }
 
 fn client_for(mock: &MockEngine) -> iii_sdk::IIIClient {
@@ -207,7 +208,7 @@ fn client_in_namespace(mock: &MockEngine, namespace: &str) -> iii_sdk::IIIClient
 }
 
 #[tokio::test]
-async fn policy_waits_for_each_socket_ack_while_ordinary_registration_does_not() {
+async fn every_registration_waits_for_each_socket_ack() {
     let mock = MockEngine::start().await;
     let client = client_for(&mock);
     let echo = || RegisterFunction::new(|input: Value| Ok(input));
@@ -220,9 +221,7 @@ async fn policy_waits_for_each_socket_ack_while_ordinary_registration_does_not()
     client.register_function(NAMED, echo().bound("read-only"));
     client.register_function(BAD, echo().bound(json!({"effects":{}})));
     wait_for_announcement(&mock).await;
-    let before = barrier(&mock).await;
-    assert_registration_set(&before, &[LEGACY]);
-    assert!(before.iter().all(|f| f.get("publication_id").is_none()));
+    assert_registration_set(&barrier(&mock).await, &[]);
 
     ack(&mock, true);
     let messages = barrier(&mock).await;
@@ -586,7 +585,8 @@ async fn removing_an_owned_policy_releases_its_dependents_without_retargeting() 
         .wait_for(|frames| frames.iter().any(is_new), WAIT)
         .await;
     assert!(frames.iter().any(is_new));
-    assert_eq!(count_register(&frames, "unregisterfunction", NAMED), 1);
+    // Removed before the ack: this socket's engine never had the old one.
+    assert_eq!(count_register(&frames, "unregisterfunction", NAMED), 0);
     assert_eq!(count_register(&frames, "registerfunction", NAMED), 1);
     assert!(
         !frames
@@ -901,7 +901,8 @@ async fn unacknowledged_http_can_be_replaced_by_a_bound_socket_handler_without_r
             .any(|f| f["id"] == NAMED && f["invocation"].is_object())
     );
     let http_policy_token = publication(&frames, NAMED);
-    let http_token = publication(&wait_for_registration(&mock, LEGACY, 2).await, LEGACY);
+    // One tagged frame after the ack, no legacy frame before it.
+    let http_token = publication(&wait_for_registration(&mock, LEGACY, 1).await, LEGACY);
     void_call(&client, LEGACY, "ordinary http", WAIT)
         .await
         .unwrap();
@@ -950,6 +951,36 @@ async fn unacknowledged_http_can_be_replaced_by_a_bound_socket_handler_without_r
         delivery_result(&mock, delivered).await["result"],
         "socket handler"
     );
+    client.shutdown_async().await;
+}
+
+/// A policy-bearing function unregistered and registered again before the
+/// ack: the engine has nothing of it from this socket, so it gets no
+/// `unregisterfunction`, then one tagged registration, and the new handler
+/// answers a call bound to it.
+#[tokio::test]
+async fn a_policy_function_registered_again_before_the_ack_stays_registered() {
+    let mock = MockEngine::start().await;
+    let client = client_for(&mock);
+    let answer = |text: &'static str| RegisterFunction::new(move |_: Value| Ok(json!(text)));
+    let first = client.register_function(NAMED, answer("first").bound("read-only"));
+    wait_for_announcement(&mock).await;
+    first.unregister();
+    client.register_function(NAMED, answer("second").bound("read-only"));
+    ack(&mock, true);
+    wait_for_registration(&mock, NAMED, 1).await;
+    let frames = barrier(&mock).await;
+    let of_named: Vec<_> = frames
+        .iter()
+        .filter(|f| f["id"] == NAMED)
+        .map(|f| f["type"].clone())
+        .collect();
+    assert_eq!(of_named, [json!("registerfunction")], "{frames:#?}");
+    let token = publication(&frames, NAMED);
+    registered(&mock, NAMED, "mock-ns", token);
+    let call = json!({"type":"invokefunction", "function_id":NAMED, "data":"x",
+        "invocation_id":Uuid::new_v4(), "publication_id":token});
+    assert_eq!(delivery_result(&mock, call).await["result"], "second");
     client.shutdown_async().await;
 }
 

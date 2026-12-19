@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use common::mock_engine::{MockEngine, message_type};
+use common::mock_engine::{MockEngine, legacy_hello, message_type};
 use iii_sdk::{Error, InitOptions, RegisterFunction, register_worker};
 
 /// Recurses `depth` times with 64 KiB of stack per level.
@@ -26,7 +26,7 @@ fn deep(depth: u32) -> u64 {
 
 #[tokio::test]
 async fn a_handler_has_the_main_threads_stack() {
-    let mock = MockEngine::start().await;
+    let mock = MockEngine::start_with_hello(legacy_hello()).await;
     let iii = register_worker(mock.url(), InitOptions::default());
     // 48 levels of 64 KiB: 3 MiB, more than a spawned thread's default 2 MiB.
     iii.register_function(

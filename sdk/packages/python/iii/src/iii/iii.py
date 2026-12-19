@@ -170,6 +170,8 @@ _MAX_JSON_FRAME_BYTES = 16 * 1024 * 1024
 # Outbound and inbound JSON message limit (67,108,864 bytes).
 _MAX_JSON_OUTBOUND_BYTES = 64 * 1024 * 1024
 _MAX_JSON_MESSAGE_BYTES = 64 * 1024 * 1024
+# A publication_id of the length of every one: a registration must fit with it.
+_PUBLICATION_ID_SIZE_PROBE = "00000000-0000-0000-0000-000000000000"
 # Python websockets takes strings per fragment, so boundaries are UTF-8 safe.
 _JSON_FRAGMENT_BYTES = 1024 * 1024
 
@@ -766,6 +768,9 @@ class III:
         # Bytes of frames handed to the socket and not written yet, and their writes.
         self._inflight_bytes = 0
         self._frame_sends: set[asyncio.Future[Any]] = set()
+        # The writes of calls held for a WorkerRegistered, by invocation id: the
+        # caller that stops waiting cancels its write if still pending.
+        self._held_sends: dict[str, asyncio.Future[None]] = {}
         # User callbacks that must not run on the event loop (observer state
         # listeners): one thread, so they run in order.
         self._callbacks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="iii-callbacks")
@@ -1017,7 +1022,7 @@ class III:
             if ws is not None:
                 # The socket failed after the handshake, before the receive
                 # loop started (e.g. a proxy reload closed it while the
-                # registrations were replayed). Keeping it in `_ws` would end
+                # queued frames were flushed). Keeping it in `_ws` would end
                 # the reconnect loop (`while not self._ws`) with no receiver:
                 # the same zombie as iii-hq/iii#2180.
                 if self._ws is ws:
@@ -1111,47 +1116,47 @@ class III:
         await self._register_worker_metadata(ws, metadata)
         self._socket_namespace = cast(str | None, metadata.get("namespace")) or "default"
         self._ws = ws
-        # Re-register (snapshot to avoid mutation from caller thread). A
-        # function that needs observe.v2 or FX function policy waits for this
-        # connection's `WorkerRegistered` (_on_engine_features).
-        for function_id, function_data in list(self._functions.items()):
-            if self._functions.get(function_id) is not function_data:
-                continue  # taken back or replaced during the replay: not sent stale
-            replayed = cast(FunctionObservers, function_data.observe)
-            if (
-                function_data.needs_fx_function_policy or self._needs_v2(function_id, function_data)
-                or replayed.sent_epoch == self._connection_epoch
-            ):
-                continue
-            replayed.sent_epoch = self._connection_epoch
-            replayed.publication_id = replayed.effective_id = None
-            await self._send(function_data.message)
-
-        # Flush queue (swap to avoid O(n^2) pop(0))
+        # The functions are registered once this connection's `WorkerRegistered`
+        # arrives (_on_engine_features), each once, with the identity it
+        # negotiates. Until then only answers and calls that need no function
+        # of this worker leave the queue (as the Node SDK).
         pending, self._queue = self._queue, []
-        for queued_msg in pending:
-            if queued_msg.get("type") in _OBSERVE_FAMILY:
-                # Sent once `WorkerRegistered` says this engine supports observe.
-                self._held_observe_frames.append(queued_msg)
-                continue
-            if self._ws:
-                try:
-                    # Replay must surface a dead transport to _do_connect;
-                    # _send would requeue on a non-OPEN socket and let setup
-                    # falsely succeed, resetting the retry budget forever.
-                    await self._send_json(self._ws, self._prepare_json(queued_msg))
-                except InvocationError as error:
-                    if error.code != "payload_too_large":
-                        raise
-                    log.warning("Queued JSON rejected: %s", error)
-                    invocation_id = queued_msg.get("invocation_id")
-                    pending_call = (
-                        self._pending.pop(invocation_id, None)
-                        if isinstance(invocation_id, str)
-                        else None
-                    )
-                    if pending_call and not pending_call.future.done():
-                        pending_call.future.set_exception(error)
+        held: list[dict[str, Any]] = []
+        tried = 0
+        try:
+            for queued_msg in pending:
+                tried += 1
+                if queued_msg.get("type") in _OBSERVE_FAMILY:
+                    # Sent once `WorkerRegistered` says this engine supports observe.
+                    self._held_observe_frames.append(queued_msg)
+                    continue
+                if self._waits_for_hello(queued_msg):
+                    held.append(queued_msg)
+                    continue
+                if self._caller_gone(queued_msg):
+                    continue
+                if self._ws:
+                    try:
+                        # Replay must surface a dead transport to _do_connect;
+                        # _send would requeue on a non-OPEN socket and let setup
+                        # falsely succeed, resetting the retry budget forever.
+                        await self._send_json(self._ws, self._prepare_json(queued_msg))
+                    except InvocationError as error:
+                        if error.code != "payload_too_large":
+                            raise
+                        log.warning("Queued JSON rejected: %s", error)
+                        invocation_id = queued_msg.get("invocation_id")
+                        pending_call = (
+                            self._pending.pop(invocation_id, None)
+                            if isinstance(invocation_id, str)
+                            else None
+                        )
+                        if pending_call and not pending_call.future.done():
+                            pending_call.future.set_exception(error)
+        finally:
+            # Older than anything queued during the flush. After a failed
+            # write the frames not tried yet stay too (the failed one does not).
+            self._queue[:0] = held + pending[tried:]
 
         self._receiver_task = asyncio.create_task(self._receive_loop())
         self._set_connection_state("connected")
@@ -1309,14 +1314,92 @@ class III:
                 raise
 
     async def _send(self, msg: Any) -> None:
-        payload = self._prepare_json(msg)
-        if self._ws and self._ws.state.name == "OPEN":
-            await self._send_json(self._ws, payload)
-        else:
-            if len(self._queue) >= MAX_QUEUE_SIZE:
-                log.warning("Message queue full, dropping oldest message")
-                self._queue.pop(0)
-            self._queue.append(json.loads(payload))
+        data = self._to_dict(msg)
+        payload = self._prepare_json(data)
+        waited_epoch: int | None = None
+        while self._ws and self._ws.state.name == "OPEN":
+            if not self._waits_for_hello(data) or waited_epoch == self._connection_epoch:
+                await self._send_json(self._ws, payload)
+                return
+            if not self._registered_on_connection:
+                break
+            # A call to a function of this worker goes out after the
+            # registration (sent now if only scheduled) and the frames before it.
+            function_id = data.get("function_id")
+            target = self._functions.get(function_id) if isinstance(function_id, str) else None
+            if target is not None:
+                state = cast(FunctionObservers, target.observe)
+                if self._connection_epoch not in (state.sent_epoch, state.released_epoch):
+                    self._sync_registration(cast(str, function_id))
+            waited_epoch = self._connection_epoch
+            if self._frame_sends:
+                await asyncio.wait(list(self._frame_sends))
+        if len(self._queue) >= MAX_QUEUE_SIZE:
+            log.warning("Message queue full, dropping oldest message")
+            self._queue.pop(0)
+        self._queue.append(json.loads(payload))
+
+    def _waits_for_hello(self, frame: dict[str, Any]) -> bool:
+        """Before this connection's ``WorkerRegistered`` only answers and calls
+        that need no function of this worker go out: a call must not reach the
+        engine before the registration of its target (the Node SDK's rule)."""
+        kind = frame.get("type")
+        if kind == MessageType.INVOCATION_RESULT.value:
+            return False
+        if kind != MessageType.INVOKE_FUNCTION.value or frame.get("activation") is not None:
+            return True
+        function_id = frame.get("function_id")
+        if not isinstance(function_id, str) or (
+            function_id not in self._functions and function_id not in self._effective_functions
+        ):
+            return False
+        return (frame.get("namespace") or "default") == self._socket_namespace
+
+    def _flush_after_hello(self) -> None:
+        """SDK loop: after this connection's registrations, the frames that
+        waited for its ``WorkerRegistered``, in order."""
+        pending, self._queue = self._queue, []
+        for index, frame in enumerate(pending):
+            invocation_id = frame.get("invocation_id")
+            if frame.get("type") in _OBSERVE_FAMILY:
+                self._held_observe_frames.append(frame)
+            elif self._caller_gone(frame):
+                continue
+            elif (send := self._send_frame(self._prepare_json(frame), self._held_frame_failed(frame))) is None:
+                self._queue[:0] = pending[index:]  # closed: the next connection sends them
+                return
+            elif frame.get("type") == MessageType.INVOKE_FUNCTION.value and isinstance(invocation_id, str):
+                self._track_held_send(invocation_id, send)
+
+    def _track_held_send(self, invocation_id: str, send: asyncio.Future[None]) -> None:
+        self._held_sends[invocation_id] = send
+
+        def done(_: asyncio.Future[None]) -> None:
+            if self._held_sends.get(invocation_id) is send:
+                del self._held_sends[invocation_id]
+
+        send.add_done_callback(done)
+
+    def _caller_gone(self, frame: dict[str, Any]) -> bool:
+        """A queued call whose caller stopped waiting (timeout, cancel): it is
+        not sent late."""
+        invocation_id = frame.get("invocation_id")
+        return (
+            frame.get("type") == MessageType.INVOKE_FUNCTION.value
+            and isinstance(invocation_id, str) and invocation_id not in self._pending
+        )
+
+    def _held_frame_failed(self, frame: dict[str, Any]) -> Callable[[BaseException], None]:
+        def failed(error: BaseException) -> None:
+            if isinstance(error, websockets.ConnectionClosed):
+                self._queue.append(frame)  # the next connection sends it after its hello
+                return
+            invocation_id = frame.get("invocation_id")
+            pending_call = self._pending.pop(invocation_id, None) if isinstance(invocation_id, str) else None
+            if pending_call and not pending_call.future.done():
+                pending_call.future.set_exception(error)
+
+        return failed
 
     def _enqueue(self, msg: Any) -> None:
         data = json.loads(self._prepare_json(msg))
@@ -1559,18 +1642,21 @@ class III:
     def _on_engine_features(self, features: list[str]) -> None:
         """``WorkerRegistered`` told this connection what the engine supports.
 
-        With ``observe.v1`` the held observe frames and the observers are
-        sent (after the functions, replayed on connect) and held reports
-        flushed; without it ``observe()`` fails with ``UNSUPPORTED``, observer
-        hooks are inactive, and held observe frames are dropped. With
-        ``observe.v2`` the functions that need it are registered; without it
-        they stay unregistered, each logged ``UNSUPPORTED`` once.
+        The functions are registered now, each once on this connection, then
+        the frames that waited for it go out. With ``observe.v1`` the held
+        observe frames and the observers are sent (after the functions) and
+        held reports flushed; without it ``observe()`` fails with
+        ``UNSUPPORTED``, observer hooks are inactive, and held observe frames
+        are dropped. With ``observe.v2`` the functions that need it are
+        registered; without it they stay unregistered, each logged
+        ``UNSUPPORTED`` once.
         """
         self._engine_features = frozenset(features)
         self._registered_on_connection = True
         self._policy_changed.set()
         for function_id in list(self._functions):
             self._sync_registration(function_id)
+        self._flush_after_hello()
         self._schedule_hook_id_check()
         held, self._held_observe_frames = self._held_observe_frames, []
         if FEATURE_OBSERVE_V1 in self._engine_features:
@@ -1699,15 +1785,19 @@ class III:
         connection when it may go, and keeps a function that needs
         ``observe.v2`` or ``fx.function-policy.v1`` off an engine without
         that capability, released there (no local dispatch, no observers). ``data_of``: the registration that scheduled
-        it; a later one of the same id has its own."""
+        it; a later one of the same id has its own.
+
+        Nothing goes out before this connection's ``WorkerRegistered``: then
+        each function goes out once, with a ``publication_id`` if (and only
+        if) this engine negotiated ``fx.publication.v1``."""
         data = self._functions.get(function_id)
         if data is None or (data_of is not None and data is not data_of) or not self._is_open():
             return  # replayed on the next connection
+        if not self._registered_on_connection:
+            return  # sent from this connection's WorkerRegistered (_on_engine_features)
         state = cast(FunctionObservers, data.observe)
         epoch = self._connection_epoch
         if data.needs_fx_function_policy:
-            if not self._registered_on_connection:
-                return  # a feature from the previous socket is not sufficient
             if state.released_epoch == epoch:
                 return  # A refused publication is not retried on this connection.
             missing = self._missing_policy_feature(function_id, data)
@@ -1721,15 +1811,11 @@ class III:
                     function_id, missing,
                 )
                 return
-        if not self._needs_v2(function_id, data) or (
-            self._registered_on_connection and FEATURE_OBSERVE_V2 in self._engine_features
-        ):
-            negotiated = self._registered_on_connection and FEATURE_FX_PUBLICATION_V1 in self._engine_features
+        if not self._needs_v2(function_id, data) or FEATURE_OBSERVE_V2 in self._engine_features:
+            negotiated = FEATURE_FX_PUBLICATION_V1 in self._engine_features
             if negotiated and state.released_epoch == epoch:
                 return
-            # A plain entry sent before hello kept its legacy shape. Publish it
-            # with an identity now if (and only if) this peer negotiated one.
-            if state.sent_epoch != epoch or (negotiated and state.publication_id is None):
+            if state.sent_epoch != epoch:
                 message = data.message
                 token = str(uuid.uuid4()) if negotiated else None
                 if token is not None:
@@ -1747,8 +1833,6 @@ class III:
                     if token is not None:
                         self._publications[token] = data
             return
-        if not self._registered_on_connection:
-            return  # held until this connection's WorkerRegistered
         if function_id not in self._unsupported_warned:
             self._unsupported_warned.add(function_id)
             log.error(
@@ -1950,8 +2034,11 @@ class III:
             return None
         size = len(data.encode("utf-8", "surrogatepass"))
         self._inflight_bytes += size
+        started = False
 
         async def send() -> None:
+            nonlocal started
+            started = True
             try:
                 await self._send_json(ws, data)
             except Exception as error:
@@ -1963,8 +2050,13 @@ class III:
             if on_sent is not None:
                 on_sent()
 
+        def cancelled_before_it_ran(_: asyncio.Future[None]) -> None:
+            if not started:  # send() never ran, nor its finally
+                self._inflight_bytes -= size
+
         task = asyncio.ensure_future(send())
         self._frame_sends.add(task)
+        task.add_done_callback(cancelled_before_it_ran)
         task.add_done_callback(self._frame_sends.discard)
         task.add_done_callback(self._background_done)
         return task
@@ -2820,7 +2912,9 @@ class III:
         )
         # Isolate retained JSON fields from later caller mutations.
         msg = msg.model_copy(deep=True)
-        self._prepare_json(msg)
+        # After the hello of an engine with fx.publication.v1 it goes out only
+        # with a publication_id: it must fit with one.
+        self._prepare_json(msg.model_copy(update={"publication_id": _PUBLICATION_ID_SIZE_PROBE}))
         needs_v2 = resolved_args_format is not None or private or not observable
         # Inspect JSON arrays and aliases as the engine receives them. A Python
         # tuple under a schema applicator has the same wire form as a list.
@@ -3797,6 +3891,9 @@ class III:
             # (e.g. an outer asyncio.wait_for shorter than this timeout), so a
             # late result finds nothing left to settle.
             self._pending.pop(invocation_id, None)
+            held_send = self._held_sends.pop(invocation_id, None)
+            if held_send is not None and not held_send.done():
+                held_send.cancel()  # a held write still waiting: not sent late
             if not future.done():
                 future.cancel()
             elif not future.cancelled():
@@ -4563,7 +4660,7 @@ def register_worker(address: str | None = None, options: InitOptions | None = No
     Blocks up to 30 seconds for the WebSocket connection to be established.
     If the engine is not reachable in time, a warning is logged and the
     client is returned anyway; it keeps retrying in the background and
-    flushes registrations once connected. Use
+    flushes registrations once the engine accepted the connection. Use
     ``add_connection_state_listener`` to observe the actual transition.
 
     iii compose can set ``III_FX`` with a ``ceiling``, ``tiers``, or both.

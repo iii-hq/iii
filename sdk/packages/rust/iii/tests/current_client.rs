@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use common::mock_engine::{MockEngine, message_type};
+use common::mock_engine::{MockEngine, legacy_hello, message_type};
 use iii_helpers::observability::OtelConfig;
 use iii_sdk::runtime::WorkerMetadata;
 use iii_sdk::{
@@ -30,7 +30,12 @@ struct Made {
 }
 
 async fn make(name: &str) -> Made {
-    let engine = MockEngine::start().await;
+    make_with(name, legacy_hello()).await
+}
+
+/// [`make`], with the engine saying `hello` first on each connection.
+async fn make_with(name: &str, hello: Value) -> Made {
+    let engine = MockEngine::start_with_hello(hello).await;
     let client = register_worker(
         engine.url(),
         InitOptions {
@@ -196,20 +201,11 @@ async fn a_task_spawned_with_scope_keeps_the_client_of_the_handler() {
 #[tokio::test]
 async fn a_local_call_runs_its_handler_on_the_client_that_hosts_it() {
     let _one = ONE_AT_A_TIME.lock().await;
-    let (a, b) = (make("a").await, make("b").await);
-    b.engine
-        .wait_for(
-            |m| {
-                m.iter()
-                    .any(|f| f["function_id"] == "engine::workers::register")
-            },
-            WAIT,
-        )
-        .await;
-    b.engine.send_to_client(json!({
+    let hello = json!({
         "type": "workerregistered", "worker_id": "w-b",
         "features": ["observe.v1", "observe.v2", "local-dispatch.v1"]
-    }));
+    });
+    let (a, b) = (make("a").await, make_with("b", hello).await);
     let function = b.client.register_function(
         "b::where",
         RegisterFunction::new(|_: Value| Ok::<_, Error>(answer())),
