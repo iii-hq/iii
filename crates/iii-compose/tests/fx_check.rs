@@ -20,6 +20,7 @@ use iii_compose::fx::json::{Json, Obj};
 use iii_compose::fx::list::Checked;
 use iii_compose::fx::report::Progress;
 use iii_compose::fx::run::{FileChange, Observed, Replay, RunError, check};
+use iii_compose::fx::sealed_calls::EngineCall;
 use iii_compose::fx::stack::Registered;
 use iii_compose::fx::{Bench, CheckRequest, Place, check_request};
 use serde_json::Value;
@@ -96,6 +97,33 @@ fn untyped_write(observed: &mut Observed) {
 /// The engine refused a second client of the worker.
 fn refused(observed: &mut Observed) {
     observed.refused = true;
+}
+
+/// The engine calls of the run that a sealed `state` could not make: at its start a
+/// `configuration::register`, and in `state::get` a read of another entry.
+fn closed_engine_calls(observed: &mut Observed) {
+    let call = |function_id: &str, caller: Option<&str>, id: &str| EngineCall {
+        function_id: function_id.into(),
+        namespace: "default".into(),
+        caller_function: caller.map(String::from),
+        id: Some(id.into()),
+    };
+    observed.hosted.insert("configuration::register".into());
+    observed
+        .start
+        .step
+        .engine
+        .push(call("configuration::register", None, "state"));
+    observed
+        .runs
+        .iter_mut()
+        .find(|run| run.function == "state::get")
+        .expect("a run of state::get")
+        .step
+        .engine = vec![
+        call("configuration::get", Some("state::get"), "state"),
+        call("configuration::get", Some("state::get"), "secrets"),
+    ];
 }
 
 /// A bench that fails with the error it makes.
@@ -570,6 +598,34 @@ async fn an_error_makes_its_function_unknown_and_the_file_is_written() {
             "effects"
         ]
     );
+}
+
+/// A call that the seal never opens is a warning of the result. It changes no byte of
+/// `interface.json`: the run record makes no item for an engine function.
+#[tokio::test]
+async fn an_engine_call_that_the_seal_never_opens_is_a_warning() {
+    let root = tempfile::tempdir().expect("root");
+    let folder = copy("state", root.path());
+    let result = run(
+        &Changed(closed_engine_calls),
+        &request("state"),
+        &place(root.path()),
+    )
+    .await
+    .expect("a result");
+    let check: Value = Fixture::new("state").json("check.json");
+    let mut wanted: Vec<Value> = check["warnings"].as_array().expect("warnings").clone();
+    wanted.extend([
+        "state (outside a function) calls configuration::register: a sealed worker cannot call it (FORBIDDEN at run time).".into(),
+        "state::get calls configuration::get with the id `secrets`: a sealed worker can call it only with its own configuration id `state` (FORBIDDEN at run time).".into(),
+    ]);
+    assert_eq!(result["warnings"], Value::Array(wanted));
+    assert_eq!(result["errors"], serde_json::json!([]));
+    let written = std::fs::read_to_string(folder.join("interface.json")).expect("written");
+    let golden = Fixture::new("state")
+        .text("interface.json")
+        .expect("fixture");
+    assert_eq!(written, golden, "the bytes of interface.json");
 }
 
 #[tokio::test]

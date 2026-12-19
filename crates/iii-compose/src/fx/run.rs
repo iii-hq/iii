@@ -37,6 +37,7 @@ use super::judge::{
 };
 use super::list::{Checked, Fault, build_list, called, interface_of};
 use super::places::{Given, resolve_addresses, resolve_paths};
+use super::sealed_calls::{self, EngineCall};
 use super::stack::{CallsReader, Registered};
 use super::tiers::bound::Bound;
 
@@ -117,6 +118,10 @@ pub struct Step {
     pub used: Vec<usize>,
     /// The coverage since the last step, without the effect types and the bindings.
     pub snapshot: Option<Snapshot>,
+    /// The calls of the target to a function that no worker registered (R3): for the
+    /// warning of the seal, not for the list.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub engine: Vec<EngineCall>,
 }
 
 /// The start of the target.
@@ -189,6 +194,12 @@ pub trait Driver {
     /// True when the engine refused a second client of the target.
     fn refused(&mut self) -> impl Future<Output = Result<bool, RunError>> + Send;
 
+    /// The engine calls of the target that no step took: after the start when no case
+    /// runs, and after the last case. Read after [`Driver::refused`]; for the seal warning.
+    fn engine_left(&mut self) -> Vec<EngineCall> {
+        Vec::new()
+    }
+
     /// Of `functions`, the ones that the engine hosts (`configuration::get`,
     /// `engine::*`): it has them, and no worker of the run registered them.
     /// The engine records no call to them, and they have no `interface.json`.
@@ -234,6 +245,9 @@ pub struct Observed {
     pub catalog: IndexMap<String, Json>,
     pub runs: Vec<Recorded>,
     pub refused: bool,
+    /// The engine calls of the target that no step took (see [`Driver::engine_left`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub engine_left: Vec<EngineCall>,
     /// The functions that the engine of the run hosts (see [`Driver::hosted`]).
     pub hosted: BTreeSet<String>,
     /// Each function that a worker of the run registered, with the worker.
@@ -330,6 +344,10 @@ impl Driver for Replay {
 
     async fn refused(&mut self) -> Result<bool, RunError> {
         Ok(self.observed.refused)
+    }
+
+    fn engine_left(&mut self) -> Vec<EngineCall> {
+        std::mem::take(&mut self.observed.engine_left)
     }
 
     async fn hosted(&mut self, functions: &BTreeSet<String>) -> Result<BTreeSet<String>, RunError> {
@@ -443,6 +461,9 @@ pub struct Plan {
     /// The schemas that the TypeScript types of the target's handlers give:
     /// a function that registered no schema in the run gets them.
     pub schemas: BTreeMap<String, Schemas>,
+    /// The configuration entry of the target (`III_CONFIG_NAME`): the one entry that
+    /// the seal opens to it.
+    pub config_name: String,
 }
 
 impl Plan {
@@ -478,6 +499,7 @@ impl Plan {
             .collect();
         let mut plan = Plan {
             name: name.to_string(),
+            config_name: name.to_string(),
             tool,
             cases,
             private: read
@@ -489,6 +511,19 @@ impl Plan {
             ..Plan::default()
         };
         if let Some(at) = read.iter().position(|worker| worker.name == name) {
+            // As the VM gets it: the env of `cases.json` after the one of compose.
+            let env_name = |given: &Given| {
+                given
+                    .env
+                    .as_obj()
+                    .and_then(|env| env.get("III_CONFIG_NAME"))
+                    .map(py_str)
+            };
+            if let Some(config_name) =
+                env_name(&read[at].test).or_else(|| env_name(&read[at].compose))
+            {
+                plan.config_name = config_name;
+            }
             let scan = &read[at].scan;
             plan.types = resolved[at].clone();
             plan.sites = scan.calls.clone();
@@ -558,6 +593,9 @@ pub struct RunResult {
     pub coverage: Option<Coverage>,
     pub mine: BTreeSet<String>,
     pub catalog: IndexMap<String, Json>,
+    /// The engine calls of each step (see [`Step::engine`]), then the ones that no step
+    /// took ([`Driver::engine_left`]), each once, in order.
+    pub engine: Vec<EngineCall>,
 }
 
 /// The cases by function id, in the order of the file.
@@ -604,6 +642,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
         refused: false,
     };
     let catalog = driver.catalog(&mine).await?;
+    let mut engine = started.step.engine.clone();
 
     let mut functions: IndexMap<String, Function> = IndexMap::new();
     let mut lines_of: BTreeMap<String, BTreeMap<String, BTreeSet<u32>>> = BTreeMap::new();
@@ -653,6 +692,11 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                     && (step.found.iter().any(|f| f.action == "refused")
                         || step.requests.iter().any(|r| r.mock.is_none()));
                 data.stopped |= ended;
+                for call in &step.engine {
+                    if !engine.contains(call) {
+                        engine.push(call.clone());
+                    }
+                }
                 let seen = seen_of(&step, &is_mine);
                 let ran = step.snapshot.as_ref().map(|s| s.last.clone());
                 if let Some(snapshot) = &step.snapshot {
@@ -718,6 +762,11 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
     }
     // At the end, so a client that the worker made at a call counts too.
     start.refused = driver.refused().await?;
+    for call in driver.engine_left() {
+        if !engine.contains(&call) {
+            engine.push(call);
+        }
+    }
     let coverage = match (plan.tool, total) {
         (Some(tool), Some(files)) if !files.is_empty() => Some(Coverage { tool, files }),
         _ => None,
@@ -728,6 +777,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
         coverage,
         mine,
         catalog,
+        engine,
     })
 }
 
@@ -907,7 +957,7 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
     }
     warnings.extend(plan.warnings.iter().cloned());
     warnings.extend(renamed(&plan.inferred, &run.mine));
-    let (owners, hosted) = if plan.has_source() {
+    let (owners, mut hosted) = if plan.has_source() {
         let owners = driver.registered().await?;
         let called = called(&list, &run.catalog, &plan.files, &owners);
         (owners, driver.hosted(&called).await?)
@@ -916,6 +966,33 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
     };
     let (interface, more) = interface_of(plan, &list, &run.catalog, &errors, &hosted, &owners);
     warnings.extend(more);
+    // The seal warning asks the engine about the refused calls of the run too. An error
+    // there loses only that warning.
+    let extra: BTreeSet<String> = sealed_calls::refused_functions(&run.engine, &plan.config_name)
+        .difference(&hosted)
+        .cloned()
+        .collect();
+    let mut unanswered = Vec::new();
+    for function_id in extra {
+        // One at a time: an error loses only its own function.
+        match driver.hosted(&BTreeSet::from([function_id.clone()])).await {
+            Ok(more) => hosted.extend(more),
+            Err(error) => unanswered.push(error.to_string()),
+        }
+    }
+    if !unanswered.is_empty() {
+        // The error names the function: "the engine did not describe `F` ...".
+        warnings.push(format!(
+            "the calls that a seal refuses: {}",
+            unanswered.join("; ")
+        ));
+    }
+    warnings.extend(sealed_calls::warnings(
+        &interface,
+        &hosted,
+        &run.engine,
+        &plan.config_name,
+    ));
     Ok(Checked {
         run,
         list,
