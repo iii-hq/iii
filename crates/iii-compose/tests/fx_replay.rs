@@ -9,15 +9,18 @@
 
 mod fx_fixture;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
 use fx_fixture::{CheckFile, Fixture, Resolved};
 use iii_compose::fx::json::{Json, to_json};
 use iii_compose::fx::list::{Checked, Fault};
-use iii_compose::fx::run::{Observed, Plan, Replay, check};
+use iii_compose::fx::run::{Driver, Observed, Plan, Replay, Run, RunError, Started, Step, check};
+use iii_compose::fx::sealed_calls::EngineCall;
 use iii_compose::fx::target::read_target;
 use iii_fx_scan::Scan;
+use indexmap::IndexMap;
 
 fn replay(worker: &str) {
     let fixture = Fixture::new(worker);
@@ -433,13 +436,12 @@ fn a_call_type_of_another_function_makes_the_callers_unknown() {
 }
 
 /// The recorded run of `state`, with a call to `configuration::register` in the code of
-/// `state::set` (an item) and a read of another entry in the run of `state::get` (the
-/// run record): the seal opens neither one. Each is a warning, and the file has the
-/// same format: the item is an own `call` item with no `from`.
+/// `state::set` (an item), a read of another entry in the run of `state::get` (the run
+/// record), and a `configuration::list` after the last case: the seal opens none of them.
+/// Each is a warning, and the file has the same format: the item is an own `call` item
+/// with no `from`.
 #[test]
 fn a_call_that_the_seal_never_opens_is_a_warning() {
-    use iii_compose::fx::sealed_calls::EngineCall;
-
     let fixture = Fixture::new("state");
     let mut observed: Observed = fixture.json("observed.json");
     let mut scan: Scan = fixture.json("scan.json");
@@ -452,6 +454,14 @@ fn a_call_that_the_seal_never_opens_is_a_warning() {
         functions: vec!["state::set".into()],
     });
     observed.hosted.insert("configuration::register".into());
+    // After the last case: no step took it.
+    observed.hosted.insert("configuration::list".into());
+    observed.engine_left = vec![EngineCall {
+        function_id: "configuration::list".into(),
+        namespace: "default".into(),
+        caller_function: None,
+        id: None,
+    }];
     let run = observed
         .runs
         .iter_mut()
@@ -496,6 +506,7 @@ fn a_call_that_the_seal_never_opens_is_a_warning() {
     assert_eq!(
         sealed,
         [
+            "state (outside a function) calls configuration::list: a sealed worker cannot call it (FORBIDDEN at run time).",
             "state::get calls configuration::get with the id `secrets`: a sealed worker can call it only with its own configuration id `state` (FORBIDDEN at run time).",
             "state::set calls configuration::register: a sealed worker cannot call it (FORBIDDEN at run time).",
         ],
@@ -524,4 +535,93 @@ fn a_call_that_the_seal_never_opens_is_a_warning() {
     assert_eq!(items.len(), 1, "{set:?}");
     assert_eq!(items[0].get("kind").and_then(Json::as_str), Some("call"));
     assert!(!items[0].contains_key("from"), "{:?}", items[0]);
+}
+
+/// A replay whose engine does not describe one function.
+struct Undescribed {
+    replay: Replay,
+    function: &'static str,
+}
+
+impl Driver for Undescribed {
+    async fn start(&mut self) -> Result<Started, RunError> {
+        self.replay.start().await
+    }
+
+    async fn catalog(
+        &mut self,
+        functions: &BTreeSet<String>,
+    ) -> Result<IndexMap<String, Json>, RunError> {
+        self.replay.catalog(functions).await
+    }
+
+    async fn call(&mut self, run: Run<'_>) -> Result<Step, RunError> {
+        self.replay.call(run).await
+    }
+
+    async fn clear_mocks(&mut self) -> Result<(), RunError> {
+        self.replay.clear_mocks().await
+    }
+
+    async fn refused(&mut self) -> Result<bool, RunError> {
+        self.replay.refused().await
+    }
+
+    fn engine_left(&mut self) -> Vec<EngineCall> {
+        self.replay.engine_left()
+    }
+
+    async fn hosted(&mut self, functions: &BTreeSet<String>) -> Result<BTreeSet<String>, RunError> {
+        if functions.contains(self.function) {
+            return Err(RunError::Driver(format!(
+                "the engine did not describe `{}`",
+                self.function
+            )));
+        }
+        self.replay.hosted(functions).await
+    }
+
+    async fn registered(&mut self) -> Result<IndexMap<String, String>, RunError> {
+        self.replay.registered().await
+    }
+}
+
+/// The engine does not describe one function of the run: one warning names it, and the
+/// other function still gets its seal warning. The check does not stop.
+#[test]
+fn an_engine_function_with_no_description_loses_only_its_own_warning() {
+    let fixture = Fixture::new("state");
+    let mut observed: Observed = fixture.json("observed.json");
+    for function_id in ["configuration::list", "configuration::register"] {
+        observed.hosted.insert(function_id.into());
+    }
+    observed.engine_left = ["configuration::list", "configuration::register"]
+        .into_iter()
+        .map(|function_id| EngineCall {
+            function_id: function_id.into(),
+            namespace: "default".into(),
+            caller_function: None,
+            id: None,
+        })
+        .collect();
+    let plan = fixture.plan(&observed);
+    let mut driver = Undescribed {
+        replay: Replay::new(observed),
+        function: "configuration::list",
+    };
+    let checked = futures::executor::block_on(check(&plan, &mut driver)).expect("the replay");
+    let seal: Vec<&String> = checked
+        .warnings
+        .iter()
+        .filter(|w| w.contains("configuration::"))
+        .collect();
+    assert_eq!(
+        seal,
+        [
+            "the calls that a seal refuses: the engine did not describe `configuration::list`",
+            "state (outside a function) calls configuration::register: a sealed worker cannot call it (FORBIDDEN at run time).",
+        ],
+        "{:?}",
+        checked.warnings
+    );
 }

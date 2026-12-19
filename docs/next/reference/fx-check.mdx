@@ -430,7 +430,10 @@ does not open. A function of the engine is one that no worker of the run registe
 | Any other function of the engine, such as `configuration::register` or `configuration::list`        | One warning.                                                                                      |
 
 The check and the engine read one list of the functions that the seal opens: a change to the seal
-changes the warnings. A call outside a handler has no function: the warning names the worker.
+changes the warnings. A call outside a handler has no function: the warning names the worker. The
+calls of one function of the worker to one function of the engine give one warning. It names each
+other entry and each other namespace of these calls, and gives the rule of the function in
+`default`. A function that the seal does not open in `default` gets the short text.
 
 The own entry is `III_CONFIG_NAME` of the worker in the run: the `env` of `cases.json`, else
 `config_name` of the compose entry, else the container key. See [The compose run](#the-compose-run).
@@ -445,10 +448,10 @@ orders (outside a function) calls configuration::list: a sealed worker cannot ca
 
 The warning changes no grade and no byte of `interface.json`. The record of the run makes no item
 for a function of the engine. The check asks the engine only about the functions that the seal
-refuses. When the engine does not answer about a function of the run only, the check gives a warning
-that says so, in place of the warnings of that function. With `verify`, the relink gives no such
-warning: with no engine, it cannot tell a function of the engine from a function of a worker whose
-`interface.json` it did not read.
+refuses, one function at a time. When the engine does not describe a function of the run only, the
+check gives one warning that names it, in place of the warnings of that function. With `verify`, the
+relink gives no such warning: with no engine, it cannot tell a function of the engine from a
+function of a worker whose `interface.json` it did not read.
 
 ## The compose run
 

@@ -43,6 +43,7 @@ use super::report::Progress;
 use super::run::{
     self, Driver, Run as CaseRun, RunError, Started, Step, publication_detail, recorded_identity,
 };
+use super::sealed_calls::EngineCall;
 use super::stack::{
     self, CallsReader, IMAGES, Options, RecordedCall, Sandbox, Stack, WORKER_UP, calls_of,
     set_mocks,
@@ -1076,6 +1077,17 @@ impl Driver for Live {
         self.pending.extend(calls);
         self.progress.done(&self.target, "checked").await;
         Ok(self.calls.refused(&self.target))
+    }
+
+    fn engine_left(&mut self) -> Vec<EngineCall> {
+        let calls = std::mem::take(&mut self.pending);
+        calls_of(
+            &self.target,
+            &calls,
+            |id| self.calls.is_worker_function(id),
+            &FunctionMocks::default(),
+        )
+        .engine
     }
 
     async fn hosted(&mut self, functions: &BTreeSet<String>) -> Result<BTreeSet<String>, RunError> {

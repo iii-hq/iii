@@ -17,7 +17,7 @@
 //! An item does not say the `id` of a configuration call: only the run tells if the worker
 //! reads another entry. The lists are the engine's, from the contract crate.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use iii_sandbox_contract::{SEALED_ENGINE_FUNCTIONS, SEALED_OWN_CONFIGURATION_CALLS};
 use serde::{Deserialize, Serialize};
@@ -93,14 +93,70 @@ pub fn refused_functions(run: &[EngineCall], own_entry: &str) -> BTreeSet<String
 
 const FORBIDDEN: &str = "(FORBIDDEN at run time)";
 
-fn closed(caller: &str, called: &str) -> String {
-    format!("{caller} calls {called}: a sealed worker cannot call it {FORBIDDEN}.")
+/// Why the seal refuses the calls of one function of the worker to one engine function.
+#[derive(Default)]
+struct Refusal {
+    /// The other entries that it names (own-entry functions only).
+    ids: BTreeSet<String>,
+    /// A call with no text `id` (own-entry functions only).
+    no_id: bool,
+    /// The other namespaces of its calls.
+    namespaces: BTreeSet<String>,
 }
 
-/// One warning per function of the worker and engine function that the seal never opens to
-/// it: from the own `call` items of `interface`, and from `run`, the engine calls that the
-/// run recorded. `hosted`: the functions that the engine hosts. `own_entry`: the
-/// configuration entry of the worker (`III_CONFIG_NAME`). Sorted, each text once.
+fn listed(one: &str, many: &str, items: &BTreeSet<String>) -> String {
+    let names: Vec<String> = items.iter().map(|item| format!("`{item}`")).collect();
+    let noun = if names.len() == 1 { one } else { many };
+    format!("{noun} {}", names.join(", "))
+}
+
+impl Refusal {
+    /// The text: the rule is the one of `called` in `default`.
+    fn text(&self, caller: &str, called: &str, own_entry: &str) -> String {
+        let rule = match open(DEFAULT_NAMESPACE, called) {
+            Open::Never => {
+                return format!(
+                    "{caller} calls {called}: a sealed worker cannot call it {FORBIDDEN}."
+                );
+            }
+            Open::Always => format!("can call it only in `{DEFAULT_NAMESPACE}`"),
+            Open::OwnEntry if self.namespaces.is_empty() => {
+                format!("can call it only with its own configuration id `{own_entry}`")
+            }
+            Open::OwnEntry => format!(
+                "can call it only in `{DEFAULT_NAMESPACE}` with its own configuration id \
+                 `{own_entry}`"
+            ),
+        };
+        let mut with = Vec::new();
+        if !self.ids.is_empty() {
+            with.push(listed("the id", "the ids", &self.ids));
+        }
+        if self.no_id {
+            with.push("no text `id`".to_string());
+        }
+        let mut how = Vec::new();
+        if !with.is_empty() {
+            how.push(format!("with {}", with.join(" and ")));
+        }
+        if !self.namespaces.is_empty() {
+            how.push(format!(
+                "in {}",
+                listed("the namespace", "the namespaces", &self.namespaces)
+            ));
+        }
+        format!(
+            "{caller} calls {called} {}: a sealed worker {rule} {FORBIDDEN}.",
+            how.join(", and ")
+        )
+    }
+}
+
+/// One warning per function of the worker and engine function that the seal refuses to it:
+/// from the own `call` items of `interface`, and from `run`, the engine calls that the run
+/// recorded. The warning names each other entry and namespace of these calls. `hosted`: the
+/// functions that the engine hosts. `own_entry`: the configuration entry of the worker
+/// (`III_CONFIG_NAME`). Sorted.
 pub fn warnings(
     interface: &Obj,
     hosted: &BTreeSet<String>,
@@ -111,7 +167,7 @@ pub fn warnings(
         .get("worker")
         .and_then(Json::as_str)
         .unwrap_or_default();
-    let mut out = BTreeSet::new();
+    let mut refusals: BTreeMap<(String, String), Refusal> = BTreeMap::new();
     let functions = interface
         .get("functions")
         .and_then(Json::as_array)
@@ -133,7 +189,9 @@ pub fn warnings(
             if let Some(called) = called.filter(|called| own && hosted.contains(*called))
                 && open(DEFAULT_NAMESPACE, called) == Open::Never
             {
-                out.insert(closed(id, called));
+                refusals
+                    .entry((id.to_string(), called.to_string()))
+                    .or_default();
             }
         }
     }
@@ -145,31 +203,30 @@ pub fn warnings(
             Some(function) => function.clone(),
             None => format!("{worker} (outside a function)"),
         };
-        let called = &call.function_id;
         let namespace = call.namespace();
-        match open(namespace, called) {
-            Open::Always => {}
-            Open::OwnEntry => {
-                let id = match &call.id {
-                    Some(id) => format!("the id `{id}`"),
-                    None => "no text `id`".to_string(),
-                };
-                out.insert(format!(
-                    "{caller} calls {called} with {id}: a sealed worker can call it only with \
-                     its own configuration id `{own_entry}` {FORBIDDEN}."
-                ));
-            }
-            Open::Never if namespace != DEFAULT_NAMESPACE => {
-                out.insert(format!(
-                    "{caller} calls {called} in the namespace `{namespace}`: a sealed worker \
-                     cannot call it {FORBIDDEN}."
-                ));
-            }
-            Open::Never => {
-                out.insert(closed(&caller, called));
+        let open = open(namespace, &call.function_id);
+        if open == Open::Always {
+            continue;
+        }
+        let refusal = refusals
+            .entry((caller, call.function_id.clone()))
+            .or_default();
+        // Closed in `default` (`Open::Never`): the text names no entry and no namespace.
+        if namespace != DEFAULT_NAMESPACE {
+            refusal.namespaces.insert(namespace.to_string());
+        } else if open == Open::OwnEntry {
+            match &call.id {
+                Some(id) => {
+                    refusal.ids.insert(id.clone());
+                }
+                None => refusal.no_id = true,
             }
         }
     }
+    let out: BTreeSet<String> = refusals
+        .iter()
+        .map(|((caller, called), refusal)| refusal.text(caller, called, own_entry))
+        .collect();
     out.into_iter().collect()
 }
 
@@ -278,7 +335,7 @@ mod tests {
             [
                 "storage (outside a function) calls configuration::ensure with no text `id`: a sealed worker can call it only with its own configuration id `storage` (FORBIDDEN at run time).",
                 "storage (outside a function) calls configuration::register: a sealed worker cannot call it (FORBIDDEN at run time).",
-                "storage::claim calls engine::workers::list in the namespace `other`: a sealed worker cannot call it (FORBIDDEN at run time).",
+                "storage::claim calls engine::workers::list in the namespace `other`: a sealed worker can call it only in `default` (FORBIDDEN at run time).",
                 "storage::putObject calls configuration::get with the id `secrets`: a sealed worker can call it only with its own configuration id `storage` (FORBIDDEN at run time).",
                 "storage::saveBucket calls configuration::register: a sealed worker cannot call it (FORBIDDEN at run time).",
             ]
@@ -331,6 +388,51 @@ mod tests {
         assert!(warnings(&empty, &all, &run, "w").is_empty());
         // Nothing to ask the engine about.
         assert!(refused_functions(&run, "w").is_empty());
+    }
+
+    /// One warning per function of the worker and engine function: it names each other entry
+    /// and namespace. The rule is the one of `default`: a function that it closes needs no
+    /// more words.
+    #[test]
+    fn one_warning_names_each_entry_and_namespace_of_a_pair() {
+        let in_ns = |function_id: &str, namespace: &str| EngineCall {
+            namespace: namespace.into(),
+            ..call(function_id, Some("w::f"), Some("w"))
+        };
+        let run = [
+            call("configuration::get", Some("w::f"), Some("secrets")),
+            call("configuration::get", Some("w::f"), Some("billing")),
+            call("configuration::get", Some("w::f"), None),
+            in_ns("configuration::get", "ops"),
+            in_ns("configuration::get", "audit"),
+            call("configuration::get", Some("w::g"), Some("billing")),
+            call("configuration::get", Some("w::g"), Some("billing")),
+            in_ns("configuration::register", "ops"),
+            // Only in another namespace: the rule is the one of `default`.
+            EngineCall {
+                namespace: "ops".into(),
+                ..call("configuration::register", Some("w::h"), None)
+            },
+            EngineCall {
+                namespace: "ops".into(),
+                ..call("configuration::get", Some("w::k"), Some("w"))
+            },
+        ];
+        let item = interface(
+            r#"{ "worker": "w", "functions": [ { "id": "w::f",
+                 "effects": [ { "kind": "call", "function": "configuration::register" } ] } ] }"#,
+        );
+        let all = hosted(&["configuration::get", "configuration::register"]);
+        assert_eq!(
+            warnings(&item, &all, &run, "w"),
+            [
+                "w::f calls configuration::get with the ids `billing`, `secrets` and no text `id`, and in the namespaces `audit`, `ops`: a sealed worker can call it only in `default` with its own configuration id `w` (FORBIDDEN at run time).",
+                "w::f calls configuration::register: a sealed worker cannot call it (FORBIDDEN at run time).",
+                "w::g calls configuration::get with the id `billing`: a sealed worker can call it only with its own configuration id `w` (FORBIDDEN at run time).",
+                "w::h calls configuration::register: a sealed worker cannot call it (FORBIDDEN at run time).",
+                "w::k calls configuration::get in the namespace `ops`: a sealed worker can call it only in `default` with its own configuration id `w` (FORBIDDEN at run time).",
+            ]
+        );
     }
 
     /// The engine is asked only about the calls that the seal refuses.
