@@ -186,7 +186,7 @@ The orchestrator starts when the release trigger fires, either from a cron check
 
 Each task description needs to be specific. [Anthropic's research on their multi-agent system](https://www.anthropic.com/engineering/multi-agent-research-system) found that vague task descriptions were a leading cause of duplicate or missing work in sub-agent setups. A prompt that tells the marketing sub-agent "summarize the release" produces something different from one that specifies "for each item in the approved-notes list, write one sentence suitable for a public changelog, referencing the pull request number where available."
 
-In harness 1.8.61, a leaf sub-agent (one spawned without orchestrator permissions) can arm its own timer or completion wake using `observe` but cannot unregister observers, spawn additional agents, or send messages to other sessions. This lets a leaf signal that it has finished.
+In harness 1.8.61, a leaf sub-agent (one spawned without orchestrator permissions) can observe its own timer or completion with `harness::observe` but cannot unregister observers, spawn additional agents, or send messages to other sessions. This lets a leaf signal that it has finished.
 
 Orchestration state for each release lives in its own scope. Draft and approved content are accessed through functions with separate permissions. To wait for multiple sub-agents, use a `state::barrier` completion wake. The orchestrator registers a state observer that fires when all required results arrive, instead of polling. A timer deadline wake runs if nothing arrives by the configured cutoff.
 
@@ -303,7 +303,7 @@ iii.registerFunction('marketing::publish', async (payload: unknown) => {
 
 | Failure | What happens | What handles it in this design |
 | --- | --- | --- |
-| A worker drops mid-run | A result may not arrive before the configured deadline | A deadline wake prompts the orchestrator to inspect the incomplete step and choose a retry or escalation. Check side effects before retrying. |
+| A worker drops mid-run | A result may not arrive before the configured deadline | A deadline notification prompts the orchestrator to inspect the incomplete step and choose a retry or escalation. Check side effects before retrying. |
 | A queued GitHub step fails | If the subscribed function throws or nacks, its queued delivery retries with backoff for up to 3 attempts by default, then dead-letters. Direct GitHub calls don't get automatic retries. | Diagnose and fix the underlying error, then redrive the dead-lettered message. Make the operation safe to retry. |
 | Inaccurate draft | Engineering's accuracy check rejects the item | Marketing's agent revises it, with a cap on round trips |
 | Duplicate release event | Two changelogs could publish | An idempotent publish function keyed by release version |
