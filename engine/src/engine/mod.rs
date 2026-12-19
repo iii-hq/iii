@@ -1591,26 +1591,36 @@ impl Engine {
         .unwrap_or_else(|_| check(None))
     }
 
+    /// `queued`: the call goes through a queue (`Enqueue`), and its consumer runs it later.
     fn check_invoke_permission(
         &self,
         session: &Session,
         namespace: Option<&str>,
         function_id: &str,
         data: &Value,
+        queued: bool,
     ) -> Result<(), ErrorBody> {
+        let queues_own_write = crate::fx::seal::queues_own_write(function_id, queued);
         if session.fx_seal.as_ref().is_some_and(|bond| {
-            self.sealed_calls_own_configuration(bond, namespace, function_id, data)
+            !queues_own_write
+                && self.sealed_calls_own_configuration(bond, namespace, function_id, data)
         }) || self.is_function_allowed(session, namespace, function_id)
         {
             return Ok(());
         }
         // A sealed session reaches only what its seal opens: no RBAC grant changes that.
         if let Some(bond) = &session.fx_seal {
-            let refused = if bond.calls_own_configuration(namespace, function_id, data)
-                && crate::fx::seal::SealBond::seeds_placeholder(function_id, data)
+            let own = bond.calls_own_configuration(namespace, function_id, data);
+            if own && let Some(unlisted) = bond.sets_unlisted_reference(function_id, data) {
+                return Err(crate::fx::seal::unlisted_write_refusal(&unlisted));
+            }
+            let refused = if own && crate::fx::seal::SealBond::seeds_placeholder(function_id, data)
             {
                 "the fx seal of this sealed run does not open a ${VAR} reference in \
                  initial_value"
+            } else if own && queues_own_write {
+                "the fx seal of this sealed run writes its own configuration entry by a call, \
+                 not through a queue"
             } else {
                 "the fx seal of this sealed run does not open it"
             };
@@ -2606,6 +2616,7 @@ impl Engine {
                         namespace.as_deref(),
                         function_id,
                         data,
+                        matches!(action, Some(crate::protocol::CallAction::Enqueue { .. })),
                     ) {
                         if let Some(bond) = &session.fx_seal {
                             self.log_sealed_refusal(

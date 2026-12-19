@@ -106,6 +106,7 @@ async fn register_set_get_round_trip_with_env_var_expansion() {
 
     let registered = worker
         .register_fn(ConfigurationRegisterInput {
+            caller_worker_id: None,
             id: "iii-stream".into(),
             name: "Stream".into(),
             description: "Connection settings".into(),
@@ -151,6 +152,7 @@ async fn register_set_get_round_trip_with_env_var_expansion() {
             flush: true,
             id: "iii-stream".into(),
             value: json!({ "host": "${CFG_E2E_HOST:fallback}", "port": 4242 }),
+            caller_worker_id: None,
         })
         .await;
     assert!(matches!(set, FunctionResult::Success(_)));
@@ -222,6 +224,7 @@ async fn an_observer_target_runs_in_the_namespace_it_names() {
 
     worker
         .register_fn(ConfigurationRegisterInput {
+            caller_worker_id: None,
             id: "iii-stream".into(),
             name: "Stream".into(),
             description: "...".into(),
@@ -256,6 +259,7 @@ async fn observers_get_events_without_values() {
 
     worker
         .register_fn(ConfigurationRegisterInput {
+            caller_worker_id: None,
             id: "iii-stream".into(),
             name: "Stream".into(),
             description: "...".into(),
@@ -283,6 +287,7 @@ async fn observers_get_events_without_values() {
             flush: true,
             id: "iii-stream".into(),
             value: json!({ "host": "set.local" }),
+            caller_worker_id: None,
         })
         .await;
     let payload = tokio::time::timeout(Duration::from_secs(2), events.recv())
@@ -353,6 +358,7 @@ async fn ensure_seeds_once_then_preserves_and_fires_registered_event() {
     // First ensure: no stored value -> seeds and fires configuration:registered.
     let seeded = worker
         .ensure_fn(ConfigurationEnsureInput {
+            caller_worker_id: None,
             id: "iii-stream".into(),
             name: "Stream".into(),
             description: "first".into(),
@@ -375,6 +381,7 @@ async fn ensure_seeds_once_then_preserves_and_fires_registered_event() {
     // Second ensure with a DIFFERENT seed: the stored value must be preserved.
     worker
         .ensure_fn(ConfigurationEnsureInput {
+            caller_worker_id: None,
             id: "iii-stream".into(),
             name: "Stream".into(),
             description: "second".into(),
@@ -402,6 +409,7 @@ async fn ensure_seeds_once_then_preserves_and_fires_registered_event() {
             flush: true,
             id: "iii-stream".into(),
             value: json!({ "port": 4242 }),
+            caller_worker_id: None,
         })
         .await;
     assert!(matches!(set, FunctionResult::Success(_)));
@@ -429,6 +437,7 @@ async fn migration_events_and_restart_preserve_the_entry() {
     assert!(matches!(
         worker
             .register_fn(ConfigurationRegisterInput {
+                caller_worker_id: None,
                 id: "default-harness-a14f3656efb8d5ea".into(),
                 name: "Manual name".into(),
                 description: "Manual description".into(),
@@ -450,6 +459,7 @@ async fn migration_events_and_restart_preserve_the_entry() {
                     id: id.into(),
                     value,
                     flush: false,
+                    caller_worker_id: None,
                 })
                 .await,
             FunctionResult::Success(_)
@@ -458,6 +468,7 @@ async fn migration_events_and_restart_preserve_the_entry() {
     let mut events = install_event_capture(&engine, "test::migration_events");
     observe_updates(&engine, (DEFAULT_NAMESPACE, "test::migration_events"), None);
     let input = ConfigurationMigrateInput {
+        caller_worker_id: None,
         from_id: "default-harness-a14f3656efb8d5ea".into(),
         to_id: "default-harness".into(),
     };

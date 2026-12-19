@@ -60,6 +60,9 @@ pub enum DiagnosticCode {
     ValueEmpty,
     /// The value of the configuration key is not a text.
     ValueNotText,
+    /// The stored configuration entry changes the value of the key: a value that only the
+    /// entry holds (the sealed worker may write it) places no grant.
+    StoredValue,
     /// The value is not a URL or `host:port`.
     NotAnAddress,
     /// The value names no port, and its scheme has no default one.
@@ -165,6 +168,12 @@ impl fmt::Display for SealDiagnostic {
             }
             DiagnosticCode::ValueEmpty => write!(f, "the value of {key} is empty"),
             DiagnosticCode::ValueNotText => write!(f, "{key} does not hold a text"),
+            DiagnosticCode::StoredValue => write!(
+                f,
+                "the stored configuration entry changes {key}, and a value that only the entry \
+                 holds (written at run time, or left by an earlier start) places no grant; \
+                 write {key} in config_override, or set the entry without it"
+            ),
             DiagnosticCode::NotAnAddress => write!(f, "{key} does not hold a URL or host:port"),
             DiagnosticCode::NoPort => write!(
                 f,

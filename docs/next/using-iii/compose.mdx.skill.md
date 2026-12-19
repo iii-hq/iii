@@ -1474,12 +1474,21 @@ The seal opens only these functions to the worker:
 - `engine::workers::list`, in `default`. The worker sees every connected worker: its connection id,
   name, description, version, namespace, runtime, OS, isolation, status, address, connect time,
   function count, and the number of calls it runs now.
-- `configuration::get` and `configuration::ensure`, only with `id` equal to `III_CONFIG_NAME`: the
-  worker's own entry, through the configuration functions of the engine. A `configuration::ensure`
-  whose `initial_value` holds a `${VAR}` reference is refused: a read of the entry would fill it
-  from the engine's environment. A `configuration::ensure` of an entry that exists replaces its
-  name, description, schema, and metadata, and notifies consumers. So the worker sets the schema of
-  its own entry: a later `configuration::set` must match it.
+- `configuration::get`, `configuration::ensure`, and `configuration::set`, only with `id` equal to
+  `III_CONFIG_NAME`: the worker's own entry, through the configuration functions of the engine. A
+  `configuration::ensure` whose `initial_value` holds a `${VAR}` reference is refused: a read of the
+  entry would fill it from the engine's environment. A `configuration::ensure` of an entry that
+  exists replaces its name, description, schema, and metadata, and notifies consumers. So the
+  worker sets the schema of its own entry: a later `configuration::set` must match it. A
+  `configuration::set` whose `value` holds a `${VAR}` reference that `config_override` does not
+  write, as the same string at the same path, is refused with `FX_SEAL_CONFIG_REFERENCE`, before
+  the engine checks the value against the schema. The message gives the path and the variable
+  names, never a value. So a worker that reads its value with `raw: true` and writes it back, as
+  `storage::saveBucket` does, keeps the operator's references and adds none.
+  A `configuration::ensure` or `configuration::set` of the entry through a queue (`Enqueue`) is
+  refused: the queue runs it later, with no caller to check. `configuration::register` and
+  `configuration::migrate` stay closed: a worker seeds its entry with `configuration::ensure`, and
+  Compose migrates the entry before the start.
 - `configuration::on-updated`, only as the source of an observer, never as a call. The engine
   narrows the observer to the events of the `III_CONFIG_NAME` entry, whatever filters it gives.
 
@@ -1511,7 +1520,10 @@ escapes it.
   the package default token references ${GH_TOKEN}; to pass it, write token: ${GH_TOKEN} in config_override
   ```
 
-  For a stored reference, the reason also says how to drop it: set the entry without it with
+  So a reference that the worker wrote back (the operator's `${SECRET}` at its path, in a
+  read-modify-write) expands only while `config_override` holds it at that path: when the operator
+  removes it or moves it, the next start is refused, and a read of it in a run is refused (see
+  below). For a stored reference, the reason also says how to drop it: set the entry without it with
   `configuration::set`. A saved set needs the schema that the worker registers after each engine
   start, and is refused with `SCHEMA_UNAVAILABLE` before that. A set with `flush: false` needs no
   schema, and holds until the engine stops or the saved entry changes. An engine restart drops only
@@ -1523,6 +1535,45 @@ escapes it.
   `raw: true` fills nothing, and is not refused.
 - Compose refuses a sealed worker whose configuration name another container of the project also
   has, with `FX_SEAL_CONFIG_SHARED`: the starts of that container would write the entry.
+- The engine refuses a sealed start whose configuration name is an entry of the engine itself,
+  the name of an engine module such as `iii-stream`, `iii-observability`, `iii-worker-manager`, or
+  `configuration`, with `FX_SEAL_INVALID`: the worker would read and write the engine's
+  configuration. The default name of container `stream` in namespace `iii` is one. Give the
+  container another `config_name`. Any other name gives the worker that entry: never give a sealed
+  worker the name of an entry that another worker reads, in this project or in another. The
+  engine refuses a second live sealed run with the same name (`FX_SEAL_INVALID`).
+- Default names of two namespaces can be equal: container `c` in namespace `a-b` and container
+  `b-c` in namespace `a` both get `a-b-c`. The first `configuration::ensure` or
+  `configuration::set` of a sealed run claims its entry for its namespace and worker, in the
+  engine entry `iii-fx-sealed-entries`, which a store that saves its entries keeps across engine
+  starts. The engine
+  refuses that write with `FORBIDDEN` while another connected worker has the name as its default
+  name, or while the entry is claimed for another namespace and worker. Once claimed, each `get`
+  (a raw read too), `ensure`, `set`, `register`, and `migrate` of the entry by a worker whose
+  default name it is, and that is not the claim's namespace and worker, gets `FORBIDDEN`, also
+  after the sealed run ends: that worker never reads what the guest wrote. A `migrate` from a
+  claimed entry is refused for every caller. Other callers, such as the operator, keep the entry.
+  The claim stays when the write that made it fails. Give one of the containers a
+  `config_name`. To give the entry back, remove its claim with a `configuration::set` of
+  `iii-fx-sealed-entries` without it. A worker that has the name by an explicit `config_name` is
+  not seen: never give it the name of a sealed worker's entry. The other direction stays: the
+  sealed worker reads what the other worker, or its Compose start, writes to the entry.
+
+A value that the entry stores never gives the seal a grant. The worker may write its own entry, so
+at each start Compose makes the seal from the configuration without the stored value: the package
+defaults, then `config_override`. The worker still gets the whole merge. When the stored value
+changes the value of a key that places a grant (a file, a folder, or an address of an effect),
+the start is refused with `FX_SEAL_NOT_COMPILED`, and the reason names the key, never its value:
+
+```text
+orders::export item 0 (orders:Data): the stored configuration entry changes configuration key `data.dir`, and a value that only the entry holds (written at run time, or left by an earlier start) places no grant; write configuration key `data.dir` in config_override, or set the entry without it
+```
+
+A value that only the entry holds can also come from an earlier start: a key removed from
+`config_override` keeps its value in the entry, and a worker that writes its whole value back saves
+the values of that start. To grant the value, write the key in `config_override`. To drop it, set
+the entry without the key. A key that places no grant, such as a bucket record that the worker
+writes, does not change the seal.
 
 The sealed listener has its own loopback port. Compose selects a free port when it starts the
 engine. When another process takes that port before the engine binds it, the engine stops, and
@@ -1532,6 +1583,7 @@ Compose starts it again on a different port, at most two more times. Then the st
 | Start refused before the worker runs                                    | Code                                      |
 | ----------------------------------------------------------------------- | ----------------------------------------- |
 | `interface.json` does not give a seal                                   | `FX_SEAL_NOT_COMPILED`, with each reason  |
+| The stored entry changes a value that places a grant                    | `FX_SEAL_NOT_COMPILED`, with the key      |
 | An effect writes in a folder, and the adapter grants no writable folder | `FX_SEAL_WRITABLE_FOLDER`                 |
 | More files or folders than the adapter takes                            | `FX_SEAL_MOUNT_SET`                       |
 | A path or bundle worker reads the `worker-clients` folder               | `FX_SEAL_LIBRARY`                         |
@@ -1869,7 +1921,9 @@ the override keeps its current value; it does not restore the value from disk. S
 leaves the active value available. Restarting the configuration service discards unsaved memory
 values and reloads its adapter. Read or update failures stop startup with `CONFIG_FETCH_FAILED`,
 rather than silently falling back to defaults. In a sealed start, a `${VAR}` reference in the merged
-result must come from `config_override` ([a sealed worker](#a-sealed-worker)).
+result must come from `config_override`, and a configuration value that gives the seal a grant must
+come from the package defaults or `config_override`, not from the stored entry
+([a sealed worker](#a-sealed-worker)).
 
 ### Readable configuration names and migration
 
@@ -1915,7 +1969,8 @@ Compose: an absent `configuration::migrate` or unsupported adapter fails with
 Within one project, a generated name colliding with another container's explicit name is rejected
 before startup. Sharing is allowed only when both names are explicit. Across namespaces, `a-b` / `c`
 and `a` / `b-c` both produce `a-b-c`; choose unambiguous namespaces or distinct explicit
-`config_name` values. Readable names do not claim cross-project ownership.
+`config_name` values. Readable names do not claim cross-project ownership, except the entry that a
+sealed run writes (see [A sealed worker](#a-sealed-worker)).
 
 ## The worker environment
 

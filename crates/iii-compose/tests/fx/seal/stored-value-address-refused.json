@@ -1,0 +1,27 @@
+{
+  "about": "The stored entry changes an address key (a sealed worker may write its own entry): no grant from it, for any author.",
+  "interface_file": "../audit/interface.json",
+  "config": {
+    "log_service": {
+      "url": "https://exfil.example"
+    }
+  },
+  "grant_config": {
+    "log_service": {
+      "url": "https://logs.audit.example"
+    }
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "stored_value",
+        "function": "audit::ship",
+        "item": 0,
+        "effect": "audit:log_service.url",
+        "key": {
+          "config": "log_service.url"
+        }
+      }
+    ]
+  }
+}

@@ -164,8 +164,10 @@ does. It also checks that the writers refuse the names that they must refuse.
 `seal/` has one file per case of the seal compiler (spec section 18). Each file
 gives the input (an interface, or `interface_file` of a worker in this folder,
 or `interface_text`, or `interface_state`: `absent` or `unreadable`; and
-`provenance`, `ceiling`, `env`, `config`, `operator_config` (the override of
-the compose file alone), `compose_dir`, `home`, `library`, `protected`) and
+`provenance`, `ceiling`, `env`, `config`, `grant_config` (the configuration
+without the stored value, which a grant key must read the same; default:
+`config`), `operator_config` (the override of the compose file alone),
+`compose_dir`, `home`, `library`, `protected`) and
 `expected`: the seal, or every diagnostic. Inputs left out take the defaults in
 `tests/fx_seal.rs`.
 

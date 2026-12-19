@@ -62,6 +62,12 @@ impl From<&ConfigurationEntry> for ConfigurationSchemaView {
 pub struct ConfigurationMigrateInput {
     pub from_id: String,
     pub to_id: String,
+    /// Engine-injected id of the calling worker connection: a call of an entry that a sealed
+    /// run of another namespace wrote is refused (iii fx). Never serialized, and skipped in the
+    /// published request format.
+    #[serde(default, rename = "_caller_worker_id", skip_serializing)]
+    #[schemars(skip)]
+    pub caller_worker_id: Option<String>,
 }
 
 /// Migration never treats an existing null value as absence.
@@ -97,6 +103,12 @@ pub struct ConfigurationRegisterInput {
     pub initial_value: Option<Value>,
     /// Optional opaque metadata stored alongside the entry.
     pub metadata: Option<Value>,
+    /// Engine-injected id of the calling worker connection: a call of an entry that a sealed
+    /// run of another namespace wrote is refused (iii fx). Never serialized, and skipped in the
+    /// published request format.
+    #[serde(default, rename = "_caller_worker_id", skip_serializing)]
+    #[schemars(skip)]
+    pub caller_worker_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -119,6 +131,12 @@ pub struct ConfigurationEnsureInput {
     pub initial_value: Option<Value>,
     /// Optional opaque metadata stored alongside the entry.
     pub metadata: Option<Value>,
+    /// Engine-injected id of the calling worker connection: a call of an entry that a sealed
+    /// run of another namespace wrote is refused (iii fx). Never serialized, and skipped in the
+    /// published request format.
+    #[serde(default, rename = "_caller_worker_id", skip_serializing)]
+    #[schemars(skip)]
+    pub caller_worker_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -130,6 +148,12 @@ pub struct ConfigurationSetInput {
     /// and permits delivery before the owning worker registers its schema.
     #[serde(default = "default_flush")]
     pub flush: bool,
+    /// Engine-injected id of the calling worker connection: a sealed run writes only its own
+    /// entry, with only the references of its operator (iii fx). Never serialized, and
+    /// skipped in the published request format.
+    #[serde(default, rename = "_caller_worker_id", skip_serializing)]
+    #[schemars(skip)]
+    pub caller_worker_id: Option<String>,
 }
 
 fn default_flush() -> bool {

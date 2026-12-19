@@ -104,6 +104,7 @@ async fn set_value(harness: &Harness, value: Value) {
             flush: true,
             id: "iii-observability".to_string(),
             value,
+            caller_worker_id: None,
         })
         .await;
     match result {
@@ -120,6 +121,7 @@ async fn set_value_expect_rejection(harness: &Harness, value: Value) {
             flush: true,
             id: "iii-observability".to_string(),
             value: value.clone(),
+            caller_worker_id: None,
         })
         .await;
     match result {

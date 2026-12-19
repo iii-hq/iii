@@ -2475,11 +2475,14 @@ async fn start_sealed_inner(
     let own_env = crate::vm_call::worker_env(user_env);
     let library = crate::vm_call::mounts(user_env, key)
         .map_err(|reason| refused(Refusal::new(START_REFUSED, reason)))?;
-    let config_value = config
-        .value
-        .as_ref()
-        .and_then(|value| serde_json::to_value(value).ok())
-        .unwrap_or(serde_json::Value::Null);
+    let json = |value: &Option<serde_yaml::Value>| {
+        value
+            .as_ref()
+            .and_then(|value| serde_json::to_value(value).ok())
+            .unwrap_or(serde_json::Value::Null)
+    };
+    let config_value = json(&config.value);
+    let grant_value = json(&config.grant_value);
     let home = user_env
         .get("HOME")
         .cloned()
@@ -2492,6 +2495,7 @@ async fn start_sealed_inner(
         user_env: &own_env,
         home: home.as_deref(),
         config: &config_value,
+        grant_config: &grant_value,
         package: &package,
         sealed_port: port,
         listener_ports: &listener_ports,
@@ -3110,6 +3114,9 @@ pub struct ResolvedConfig {
     pub name: String,
     /// What the start injects: defaults, the active value, then the override. `None` for none.
     pub value: Option<serde_yaml::Value>,
+    /// iii fx, a sealed start only: the same without the active value (defaults, then the
+    /// override), the one a grant of the seal may come from. `None` for none.
+    pub grant_value: Option<serde_yaml::Value>,
 }
 
 fn resolve_config_value(
@@ -3193,6 +3200,19 @@ async fn resolve_config(
     // NOT_FOUND contributes nothing; transport/service failures still fail boot.
     let fetched = ctx.engine.fetch_config(&name).await?;
     let sealed_shipped = container.fx.sealed.then(|| shipped.clone()).flatten();
+    // iii fx: a sealed worker may write its own entry, so the active value never places a
+    // grant of its next seal (`SealInput::grant_config`).
+    let grant_value = container
+        .fx
+        .sealed
+        .then(|| {
+            execution_value(resolve_config_value(
+                sealed_shipped.clone(),
+                None,
+                container.config_override.clone(),
+            ))
+        })
+        .flatten();
     let value = resolve_config_value(shipped, fetched, container.config_override.clone());
 
     // GET supplies the current active value, not a forced reload from disk.
@@ -3213,7 +3233,11 @@ async fn resolve_config(
     if let Some(value) = &value {
         ctx.engine.set_config(&name, value.clone()).await?;
     }
-    Ok(ResolvedConfig { name, value })
+    Ok(ResolvedConfig {
+        name,
+        value,
+        grant_value,
+    })
 }
 
 /// What to inject as the execution value. A null delivers nothing: the active
@@ -4997,6 +5021,140 @@ containers:
         let (resolved, sets) = start(true, None, Some("token: ${GH_TOKEN}"), operator).await;
         resolved.expect("the operator passes the package's reference");
         assert_eq!(sets, [serde_json::json!({ "token": "${GH_TOKEN}" })]);
+    }
+
+    /// iii fx: a sealed worker may write its own entry, so the value a grant of its seal may
+    /// come from leaves the stored value out: the package defaults, then `config_override`.
+    /// The worker still gets the whole merge. An unsealed start has no such value.
+    #[tokio::test]
+    async fn a_sealed_start_takes_grants_only_from_defaults_and_the_override() {
+        use crate::sandbox::tests::{answered, not_found};
+        async fn start(sealed: bool) -> ResolvedConfig {
+            let stored = serde_json::json!({
+                "data": { "dir": "/home/op" },
+                "buckets": { "b1": { "provider": "local" } },
+                "port": 9,
+            });
+            let mut parts = SealedParts::with_engine(move |function, _| match function {
+                "configuration::get" => answered(serde_json::json!({ "value": stored })),
+                "configuration::set" => answered(serde_json::json!({})),
+                _ => not_found(),
+            })
+            .await;
+            parts.file = ComposeFile::parse(
+                &format!(
+                    "containers:\n  api:\n    worker: path://./api\n    config_name: api\n    \
+                     fx: {{sealed: {sealed}}}\n    config_override:\n      port: 2\n"
+                ),
+                parts.dir.path().join("worker-compose.yaml"),
+            )
+            .unwrap();
+            let container = parts.file.containers["api"].clone();
+            resolve_config(
+                &parts.ctx(),
+                &container,
+                "api",
+                Some(yaml("log: info\nport: 1")),
+            )
+            .await
+            .expect("resolved")
+        }
+        let sealed = start(true).await;
+        assert_eq!(
+            sealed.grant_value,
+            Some(yaml("log: info\nport: 2")),
+            "no stored key"
+        );
+        assert_eq!(
+            sealed.value,
+            Some(yaml(
+                "log: info\nport: 2\ndata:\n  dir: /home/op\nbuckets:\n  b1:\n    provider: local"
+            )),
+            "the worker gets the whole merge"
+        );
+        assert_eq!(start(false).await.grant_value, None);
+    }
+
+    /// iii fx: a sealed start compiles its grants from `grant_value`, not from the value the
+    /// worker reads: a folder that only the stored value names refuses the start before any
+    /// adapter call; the same folder in both is not refused for that. Unix only: the seal
+    /// compiles only an absolute POSIX compose folder.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sealed_start_compiles_its_grants_from_the_grant_value() {
+        use crate::fx::seal::checks::NOT_COMPILED;
+        let parts = SealedParts::new().await;
+        parts
+            .engine
+            .set_seal_control(crate::managed_engine::SealControl::for_tests(
+                parts.dir.path(),
+            ));
+        let api = parts.dir.path().join("api");
+        std::fs::create_dir_all(api.join("data")).unwrap();
+        std::fs::create_dir_all(parts.dir.path().join("data")).unwrap();
+        let interface = serde_json::json!({
+            "worker": "api",
+            "functions": [{
+                "id": "api::save", "grade": "confirmed", "laws": [],
+                "effects": [{
+                    "kind": "write", "name": "api:Data",
+                    "place": {"folder": "/srv/recorded", "config": "data.dir", "default": "data"},
+                    "grade": "seen",
+                }],
+            }],
+        });
+        std::fs::write(api.join("interface.json"), interface.to_string()).unwrap();
+        let container = parts.file.containers["api"].clone();
+        let limits = iii_sandbox_contract::SealLimits {
+            files: None,
+            folders: None,
+            mixed: true,
+            writable_folders: true,
+        };
+        let start = |value: &str, grant: &str| {
+            let config = ResolvedConfig {
+                name: "shop-api".into(),
+                value: Some(yaml(value)),
+                grant_value: Some(yaml(grant)),
+            };
+            let ctx = parts.ctx();
+            let container = container.clone();
+            async move {
+                match start_sealed_inner(
+                    &ctx,
+                    "api",
+                    &container,
+                    &BTreeMap::new(),
+                    &config,
+                    limits,
+                    None,
+                )
+                .await
+                {
+                    Ok(_) => panic!("no adapter: the start cannot finish"),
+                    Err(failure) => match *failure.failure {
+                        StartFailure::Failed(error) => error,
+                        StartFailure::Interrupted => panic!("not interrupted"),
+                    },
+                }
+            }
+        };
+        let error = start("data: {dir: /home/op}", "{}").await;
+        assert_eq!(error.code(), NOT_COMPILED, "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("the stored configuration entry changes configuration key `data.dir`"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("/home/op"), "{error}");
+        // The same value in both: no such refusal (the test folder may refuse it for another
+        // reason, such as a path under /tmp).
+        let error = start("data: {dir: data}", "{}").await;
+        assert!(
+            !error.to_string().contains("stored configuration entry"),
+            "{error}"
+        );
     }
 
     /// iii fx: a sealed container's configuration entry is its own. A start of another

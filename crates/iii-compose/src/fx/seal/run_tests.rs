@@ -185,6 +185,7 @@ pub(crate) fn sealed_start() -> SealedStart {
         ceiling: Ceiling::Confirmed,
         env: &empty,
         config: &Value::Null,
+        grant_config: &Value::Null,
         operator_config: &Value::Null,
         paths: PathBase {
             compose_dir: "/srv/app",

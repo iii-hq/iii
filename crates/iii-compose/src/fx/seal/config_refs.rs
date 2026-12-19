@@ -209,6 +209,37 @@ mod tests {
     }
 
     #[test]
+    fn a_reference_the_worker_wrote_back_needs_the_override_still() {
+        let shipped = "port: 1";
+        let fetched = yaml("port: 2\napi_key: ${SECRET}");
+        // (1) and (2): the override holds it, and the worker wrote it back: it passes.
+        let overrides = "api_key: ${SECRET}";
+        let merged = crate::configuration::merge(fetched.clone(), yaml(overrides));
+        assert_eq!(
+            operator_only(&merged, Some(&yaml(shipped)), Some(&yaml(overrides))),
+            Ok(())
+        );
+        // (3) and (4): the operator removes it, or moves it: the start is refused.
+        for overrides in [None, Some("port: 3"), Some("other: ${SECRET}")] {
+            let overrides = overrides.map(yaml);
+            let merged = match &overrides {
+                Some(overrides) => crate::configuration::merge(fetched.clone(), overrides.clone()),
+                None => fetched.clone(),
+            };
+            let refusal = operator_only(&merged, Some(&yaml(shipped)), overrides.as_ref())
+                .expect_err("a stored reference with no override at its path");
+            assert_eq!(refusal.code, CONFIG_REFERENCE);
+            assert!(
+                refusal
+                    .reason
+                    .starts_with("the stored configuration api_key references ${SECRET}"),
+                "{}",
+                refusal.reason
+            );
+        }
+    }
+
+    #[test]
     fn a_reference_in_an_array_or_part_of_a_string_is_found() {
         let reason = refused(
             "servers:\n  - url: https://x\n  - url: Bearer ${GH_TOKEN}-${GH_TOKEN} ${ORG:acme}",
