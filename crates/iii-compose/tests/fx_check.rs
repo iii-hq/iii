@@ -630,7 +630,8 @@ async fn an_engine_call_that_the_seal_never_opens_is_a_warning() {
         "state::get calls configuration::get with the id `secrets`: a sealed worker can call it only with its own configuration id `state` (FORBIDDEN at run time).".into(),
     ]);
     assert_eq!(result["warnings"], Value::Array(wanted));
-    assert_eq!(result["errors"], serde_json::json!([]));
+    // The warnings add no ERROR: the ERRORs of the fixture stay.
+    assert_eq!(result["errors"], check["errors"]);
     let written = std::fs::read_to_string(folder.join("interface.json")).expect("written");
     let golden = Fixture::new("state")
         .text("interface.json")
