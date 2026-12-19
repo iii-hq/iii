@@ -69,6 +69,25 @@ class RenderTest(unittest.TestCase):
     def test_c11_marker_is_in_main(self):
         self.assertIn("PROOF_REVISION = 1 ", (fxproof.PROJECT_SRC / "fxproof" / "main.py").read_text())
 
+    def test_each_function_with_no_case_has_a_grade(self):
+        self.assertEqual(set(fxproof.NO_CASE_GRADES), set(fxproof.FXPROOF_FUNCTIONS) - set(fxproof.CONFIRMED))
+
+
+class CheckErrorsTest(unittest.TestCase):
+    TAIL = ", and the check found no effect in its code: the check cannot read what its code does"
+
+    def test_the_errors_of_the_functions_with_no_case(self):
+        errors = [f"fxproof::thread: no case calls it (main.py:152 did not run){self.TAIL}",
+                  f"fxproof::start_info: no case calls it{self.TAIL}"]
+        self.assertEqual(fxproof.unread_of("fxproof", errors), (["fxproof::thread", "fxproof::start_info"], []))
+
+    def test_other_errors_stay(self):
+        errors = [f"fxproof::allowed: no case calls it{self.TAIL}",
+                  "fxproof::thread: write of the file /x: seen, no type on a line that ran",
+                  f"fxmixed::run: no case calls it{self.TAIL}"]
+        self.assertEqual(fxproof.unread_of("fxproof", errors[:2]), ([], errors[:2]))
+        self.assertEqual(fxproof.unread_of("fxmixed", errors[2:]), ([], errors[2:]))
+
 
 class ParseTest(unittest.TestCase):
     def test_error_line_of_iii_call(self):

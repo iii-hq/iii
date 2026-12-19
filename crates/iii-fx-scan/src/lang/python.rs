@@ -55,7 +55,11 @@ pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
         } else if first.kind() == "call"
             && last_part(&text(first.field("function")), ".") == "CallRequest"
         {
-            out.push((node, keyword_argument(first, "function_id")));
+            // `CallRequest(observer=o, ...)` runs the target of the observer: no id here.
+            let id = keyword_argument(first, "function_id");
+            if id.is_some() || keyword_argument(first, "observer").is_none() {
+                out.push((node, id));
+            }
         }
     }
     out

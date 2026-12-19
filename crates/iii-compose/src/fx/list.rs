@@ -860,11 +860,15 @@ fn first_unrun(
             return Some(format!("{file} is not in the coverage"));
         };
         let in_span = |n: &u32| (*first..=*last).contains(&(*n as usize));
+        // The `}` that ends a Rust function is no code line of the coverage,
+        // and a case that returns early with `?` does not run it.
+        let closing = |n: &u32| file.ends_with(".rs") && last > first && *n as usize == *last;
+        let other_cases = elsewhere.get(file.as_str()).into_iter().flatten();
         total
             .not_run
             .iter()
             .map(|(n, _)| *n)
-            .chain(elsewhere.get(file.as_str()).into_iter().flatten().copied())
+            .chain(other_cases.copied().filter(|n| !closing(n)))
             .filter(in_span)
             .min()
             .map(|n| format!("{file}:{n} did not run"))
@@ -1936,6 +1940,73 @@ mod tests {
             [
                 "src/a.rs:2: Write<E>: the test cannot read it: no such thing",
                 "w::lost2: the check found no registration of it in the code that the scan reads: a build tool renamed the function of `fn` at worker.js:4",
+            ]
+        );
+    }
+
+    /// A Rust helper whose last `?` returns early in the case of `w::err`: its
+    /// closing `}` (line 4) ran only in the case of `w::ok`, and is no line that
+    /// did not run. In Python the last line of a function is code.
+    #[test]
+    fn the_closing_bracket_of_a_rust_function_is_no_line_that_did_not_run() {
+        use iii_fx_coverage::{FileTotal, Tool};
+        let span = |file: &str, last| vec![(file.to_string(), 1, last)];
+        let plan = Plan {
+            name: "w".into(),
+            handlers: Some(
+                [
+                    ("w::err", span("src/h.rs", 4)),
+                    ("w::ok", span("src/h.rs", 4)),
+                    ("w::py", span("h.py", 3)),
+                    ("w::py-all", span("h.py", 3)),
+                ]
+                .into_iter()
+                .map(|(id, lines)| (id.to_string(), lines))
+                .collect(),
+            ),
+            ..Plan::default()
+        };
+        let ran = |file: &str, lines: &str| super::super::run::Function {
+            cases: 1,
+            lines: [(file.to_string(), lines.to_string())].into(),
+            ..Default::default()
+        };
+        let total = |lines| FileTotal {
+            lines,
+            ran: lines,
+            partly: vec![],
+            not_run: vec![],
+        };
+        let run = RunResult {
+            functions: [
+                ("w::err", ran("src/h.rs", "1-3")),
+                ("w::ok", ran("src/h.rs", "1-4")),
+                ("w::py", ran("h.py", "1-2")),
+                ("w::py-all", ran("h.py", "1-3")),
+            ]
+            .into_iter()
+            .map(|(id, function)| (id.to_string(), function))
+            .collect(),
+            coverage: Some(Coverage {
+                tool: Tool::Llvm,
+                files: [
+                    ("src/h.rs".to_string(), total(3)),
+                    ("h.py".to_string(), total(3)),
+                ]
+                .into(),
+            }),
+            catalog: ["w::err", "w::ok", "w::py", "w::py-all"]
+                .into_iter()
+                .map(|id| (id.to_string(), Json::Object(Obj::new())))
+                .collect(),
+            ..RunResult::default()
+        };
+        let (_, errors, _) = build_list(&plan, &run);
+        let texts: Vec<&str> = errors.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "w::py: h.py:3 did not run, and the worker states no effect type: the check cannot read what its code does"
             ]
         );
     }

@@ -218,15 +218,19 @@ impl<'a> Scanner<'a> {
     /// its own function, up to [`HELPER_STEPS`] helpers: `register(ctx, "a::b", f)`
     /// calls `register_with(ctx, id, f)`, which registers `id`. A caller is weak
     /// when one step of its path is weak. A helper that passes the parameter to
-    /// itself adds no caller.
+    /// itself adds no caller. A caller is one per argument: `relay(a, b)` that
+    /// sends `a` or `b` gives both arguments of a call of `relay`.
     fn helper_steps(
         &self,
         file: usize,
         node: N<'a>,
         expression: Option<N<'a>>,
     ) -> Vec<(usize, N<'a>, Option<N<'a>>, bool)> {
+        let key = |file, node, argument: Option<N>| {
+            (span_of(file, node), argument.map(|a| (a.start(), a.end())))
+        };
         let mut out = Vec::new();
-        let mut seen = HashSet::from([span_of(file, node)]);
+        let mut seen = HashSet::from([key(file, node, expression)]);
         let mut todo = vec![(file, node, expression, false, 1)];
         while let Some((file, node, expression, weak, depth)) = todo.pop() {
             for (caller_file, caller, argument, caller_weak) in
@@ -238,16 +242,23 @@ impl<'a> Scanner<'a> {
                     && !self.one_step(caller_file, caller, argument).is_empty();
                 if !passed_on {
                     out.push((caller_file, caller, argument, weak));
-                } else if seen.insert(span_of(caller_file, caller)) {
+                } else if seen.insert(key(caller_file, caller, argument)) {
                     todo.push((caller_file, caller, argument, weak, depth + 1));
                 }
             }
         }
         // As `one_step`: a caller found strong and weak is strong.
-        out.sort_by_key(|&(f, call, _, weak)| {
-            (f, call.start(), std::cmp::Reverse(call.end()), weak)
+        out.sort_by_key(|&(f, call, argument, weak)| {
+            let argument = argument.map(|a| (a.start(), a.end()));
+            (
+                f,
+                call.start(),
+                std::cmp::Reverse(call.end()),
+                argument,
+                weak,
+            )
         });
-        out.dedup_by_key(|&mut (f, call, _, _)| span_of(f, call));
+        out.dedup_by_key(|&mut (f, call, argument, _)| key(f, call, argument));
         out
     }
 

@@ -367,6 +367,59 @@ fn main() {
     assert_eq!(found["unread"], Value::Null, "{found:#}");
 }
 
+/// Two parameters of one helper reach one caller: each argument is a call.
+/// `relay` sends `a` or `b`, and `outer` passes both on: the scan keeps
+/// `state::set` and `state::get` of the one call of `outer`.
+#[test]
+fn rust_two_parameters_reach_one_caller() {
+    let folder = worker(
+        "rust-two-parameters",
+        &[(
+            "src/main.rs",
+            r#"use iii_sdk::{CallRequest, RegisterFunction, register_worker};
+
+fn send(id: &str) {
+    iii().call(CallRequest::new(id, json!({})));
+}
+
+fn relay(a: &str, b: &str, write: bool) {
+    if write { send(a) } else { send(b) }
+}
+
+fn outer(x: &str, y: &str, write: bool) {
+    relay(x, y, write)
+}
+
+async fn handle(input: Value) -> Value {
+    outer("state::set", "state::get", input["write"] == true);
+    input
+}
+
+fn main() {
+    let iii = register_worker("ws://localhost:49134");
+    iii.register_function("w::h", RegisterFunction::new_async(handle));
+}
+"#,
+        )],
+    );
+    let found = scan_json(&folder);
+    let at = |call: Value| {
+        (
+            call["line"].clone(),
+            call["how"].clone(),
+            call["functions"].clone(),
+        )
+    };
+    let want = (json!(16), json!("helper"), json!(["w::h"]));
+    assert_eq!(at(call(&found, "state::set")), want, "{found:#}");
+    assert_eq!(at(call(&found, "state::get")), want, "{found:#}");
+    assert_eq!(
+        found["calls"].as_array().map(Vec::len),
+        Some(2),
+        "{found:#}"
+    );
+}
+
 /// The registrations whose code the scan cannot read: a handler that is no
 /// function of the worker, and an id that it cannot read. A handler that the
 /// worker defines, and a closure, are read.
@@ -584,7 +637,8 @@ fn main() {
     assert_eq!(call(&found, "x::saved")["functions"], json!(["start"]));
 }
 
-/// Python: `call_async`, `trigger_async`, and a `CallRequest` with `function_id`.
+/// Python: `call_async`, `trigger_async`, and a `CallRequest` with `function_id`;
+/// a `CallRequest` with `observer` is no call with an id.
 #[test]
 fn python_async_calls_and_a_call_request() {
     let folder = worker(
@@ -604,6 +658,7 @@ async def review(data):
 
 def audit(data):
     iii.call(request=CallRequest(function_id="audit::keyed", payload=data))
+    iii.call(CallRequest(observer=OBSERVER, payload=data))
     return iii.call(CallRequest(function_id="audit::write", payload=data))
 
 
@@ -628,6 +683,12 @@ iii.register_function("w::audit", audit)
     assert_eq!(
         call(&found, "audit::keyed")["functions"],
         json!(["w::audit"])
+    );
+    // A call through an observer names no function: the observer's target runs.
+    assert_eq!(
+        found["calls"].as_array().map(Vec::len),
+        Some(4),
+        "{found:#}"
     );
 }
 

@@ -122,6 +122,14 @@ FXPROOF_FUNCTIONS = ["fxproof::allowed", "fxproof::whoami", "fxproof::thread", "
                      "fxproof::config", "fxproof::denied_net",
                      "fxproof::denied_mount", "fxproof::denied_ops"]
 CONFIRMED = ["fxproof::allowed", "fxproof::whoami"]
+# No case and no effect in their code: fx::check cannot read what they do. Each has one ERROR,
+# and `unknown` in interface.json and in the engine. fxproof::config calls configuration::get.
+UNREAD = ["fxproof::thread", "fxproof::start_info", "fxproof::denied_net", "fxproof::denied_mount",
+          "fxproof::denied_ops"]
+UNREAD_RE = re.compile(r"^(fxproof::\w+): no case calls it(?: \([^()]*\))?, and the check found no effect "
+                       r"in its code: the check cannot read what its code does$")
+# The grade of each function with no case, in interface.json and in the engine.
+NO_CASE_GRADES = {**{f: "unknown" for f in UNREAD}, "fxproof::config": "declared"}
 CODE_RE = re.compile(r"\b(FX_[A-Z_]+|FORBIDDEN|S\d{3})\b")
 # The adapter's INFO line when its jail check fails. Expected only before the root step, with a
 # reason that names it (`<adapter dir>/iii-door install`): with
@@ -316,6 +324,18 @@ def walk_dicts(value):
     elif isinstance(value, list):
         for item in value:
             yield from walk_dicts(item)
+
+
+def unread_of(worker, errors):
+    """The ERRORs of fx::check of `worker`: (the UNREAD ids that have their ERROR, the other ERRORs)."""
+    ids, other = [], []
+    for error in errors or []:
+        match = UNREAD_RE.match(error) if worker == "fxproof" else None
+        if match and match.group(1) in UNREAD:
+            ids.append(match.group(1))
+        else:
+            other.append(error)
+    return ids, other
 
 
 def codes_in(value):
@@ -1296,18 +1316,22 @@ class Proof:
             grades = {f["id"]: f["grade"] for f in res.get("functions", [])}
             out[worker] = {"boundary": res.get("boundary"), "errors": res.get("errors"), "warnings": res.get("warnings"),
                            "grades": grades, "functions": res.get("functions"), "interface_sha256": sha256_file(PROJECT / worker / "interface.json")}
-            if res.get("errors"):
-                fails.append(f"{worker}: check errors {res['errors']}")
+            unread, other = unread_of(worker, res.get("errors"))
+            if other:
+                fails.append(f"{worker}: check errors {other}")
+            if worker == "fxproof" and sorted(unread) != sorted(UNREAD):
+                fails.append(f"fxproof: one ERROR for each of {UNREAD} expected, found {unread}")
             if res.get("boundary") != self.lane["seal"]:
                 fails.append(f"{worker}: check boundary {res.get('boundary')}, expected {self.lane['seal']}")
         # fx::check lists the functions with a case, and a function with an effect in code
         # (fxproof::config calls configuration::get); interface.json has every function.
         want = {"fxproof::allowed": "confirmed", "fxproof::whoami": "confirmed"}
-        if out["fxproof"]["grades"] != dict(want, **{"fxproof::config": "declared"}):
+        listed = {f: g for f, g in out["fxproof"]["grades"].items() if not (f in UNREAD and g == "unknown")}
+        if listed != dict(want, **{"fxproof::config": "declared"}):
             fails.append(f"fxproof grades {out['fxproof']['grades']}")
         rows = json.loads((PROJECT / "fxproof" / "interface.json").read_text()).get("functions") or []
         in_file = {r.get("id"): r.get("grade") for r in rows}
-        file_want = dict(want, **{f: "declared" for f in set(FXPROOF_FUNCTIONS) - set(CONFIRMED)})
+        file_want = dict(want, **NO_CASE_GRADES)
         out["fxproof"]["interface_grades"] = in_file
         if in_file != file_want:
             fails.append(f"interface.json grades {in_file}, expected {file_want}")
@@ -1440,9 +1464,9 @@ class Proof:
         for fid in CONFIRMED:
             if grades.get(fid) != "enforced":
                 fails.append(f"{fid} grade {grades.get(fid)}")
-        for fid in set(FXPROOF_FUNCTIONS) - set(CONFIRMED):
-            if grades.get(fid) != "declared":
-                fails.append(f"{fid} grade {grades.get(fid)}")
+        for fid, grade in NO_CASE_GRADES.items():
+            if grades.get(fid) != grade:
+                fails.append(f"{fid} grade {grades.get(fid)}, expected {grade}")
         if not tier.get("ok"):
             fails.append(f"tier enforced refused the call: {tier}")
         if decisions != [True]:
@@ -1619,7 +1643,7 @@ class Proof:
             fails.append(f"clears: {clears}")
         if any(grades.get(f) != "enforced" for f in CONFIRMED):
             fails.append(f"grades: {grades}")
-        if any(grades.get(f) != "declared" for f in set(FXPROOF_FUNCTIONS) - set(CONFIRMED)):
+        if any(grades.get(f) != g for f, g in NO_CASE_GRADES.items()):
             fails.append(f"grades of the functions with no case: {grades}")
         if not tier.get("ok"):
             fails.append(f"tier: {tier}")
