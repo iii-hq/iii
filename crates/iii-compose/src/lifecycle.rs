@@ -5077,7 +5077,9 @@ containers:
 
     /// iii fx: a sealed start compiles its grants from `grant_value`, not from the value the
     /// worker reads: a folder that only the stored value names refuses the start before any
-    /// adapter call; the same folder in both is not refused for that.
+    /// adapter call; the same folder in both is not refused for that. Unix only: the seal
+    /// compiles only an absolute POSIX compose folder.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_sealed_start_compiles_its_grants_from_the_grant_value() {
         use crate::fx::seal::checks::NOT_COMPILED;
