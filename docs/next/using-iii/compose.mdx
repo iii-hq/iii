@@ -935,10 +935,13 @@ Each worker has its `state`, `version` (the locked version, or `local` for a `pa
 `requested` selector, `pid`, `owned`, `log_path`, and `last_error` when there is one. `owned` is
 `false` for a worker the daemon knows about but did not start. A [sealed worker](#a-sealed-worker)
 with a run also has `boundary`: `vm` or `jail`, as the adapter's receipt states, until Compose
-revokes the seal of the run. A worker that had a sealed run also has `sealed_run`: the
-`{vm_id, instance, seal_id}` of its last run that became ready (the `sealed run ready` line). It
-stays after that run ends or fails to register, until another run of the worker becomes ready, or
-until Compose forgets the worker (`compose::remove`, or a stop of the daemon). See
+revokes the seal of the run. With `boundary: jail`, it also has `vm_unavailable`: why the run is
+not in a VM, as the adapter said after the run became ready (see
+[In a jail and not in a VM](#in-a-jail-and-not-in-a-vm)). A worker that had a sealed run also has
+`sealed_run`: the `{vm_id, instance, seal_id}` of its last run that became ready (the
+`sealed run ready` line). It stays after that run ends or fails to register, until another run of
+the worker becomes ready, or until Compose forgets the worker (`compose::remove`, or a stop of the
+daemon). See
 [Read the refusals of a run](#read-the-refusals-of-a-run) and
 [What compose::status reports](../understanding-iii/compose#what-composestatus-reports).
 
@@ -975,6 +978,7 @@ until Compose forgets the worker (`compose::remove`, or a stop of the daemon). S
       "owned": true,
       "log_path": "/srv/app/.iii/compose/default/logs/orders.log",
       "boundary": "jail",
+      "vm_unavailable": "missing KVM device",
       "sealed_run": {
         "vm_id": "3f1c9a0e5b7d4c2a8e6f0b1d9c7a5e3f",
         "instance": 1,
@@ -1547,7 +1551,8 @@ When the run is ready, Compose prints one line, such as
 `orders: sealed run ready: boundary jail, seal sha256:<hex>`. The boundary is `vm` or `jail`, as the
 adapter's receipt states. The digest is the sha256 of the seal: the same seal gives the same digest.
 The line shows no value of the seal: no address and no path. `compose::status` shows the same
-`boundary` until Compose revokes the seal of the run.
+`boundary` until Compose revokes the seal of the run. A run in a jail on a host with KVM also gets
+a warning: see [In a jail and not in a VM](#in-a-jail-and-not-in-a-vm).
 
 While the worker runs, Compose sends the seal's evidence to the engine every 2 seconds. A call that
 does not answer in time is sent again at the next poll. The run ends, and `restart` applies, when:
@@ -1622,6 +1627,35 @@ fails this way, and no stop or destroy of the worker changes that. A start that 
 the adapter, or an answer that names no run of its seal, keeps its code but runs no `post_run`, as
 the boot may still run. A restart of the adapter, or an edit, stops a worker that starts after such
 a worker, and does not start it again.
+
+##### In a jail and not in a VM
+
+A sealed start does not choose its boundary. The adapter uses a VM when it can run one, else a jail.
+A jail shares the host's kernel, so its boundary is weaker than the boundary of a VM. On a host with
+no KVM, a jail is the expected boundary. On a host with KVM, the adapter can also use a jail, for
+example:
+
+- The host is `aarch64`. The adapter has no sealed VM there.
+- The signed door runs the jail but not the VMM: the door does not trust the signature of the
+  adapter's role `vmm`, or the adapter's file is over the door's 256 MiB payload limit.
+
+When the run is in a jail, Compose asks the adapter why it is not in a VM, after the ready line:
+`seal_vm_unavailable` of the adapter's `adapter::info`. The adapter answers for the host as it is
+when Compose asks, not for the start itself. The run does not wait for that answer.
+`compose::status` shows the reason as `vm_unavailable` from the answer on, while the run's
+`boundary` shows. When the adapter gives no reason (an adapter older than this field), or does not
+answer within 30 seconds, `vm_unavailable` says so.
+
+When Compose can open `/dev/kvm` on the host, it also prints a warning with that reason, such as the
+line below. When the run stops before the adapter answers, the warning comes with the stop, and its
+reason is `the run stopped before the adapter said why`.
+
+```text
+orders: sealed run in a jail, not in a VM, on a host that runs VMs: root step needed again: the door does not trust this adapter's key: sudo /opt/iii/iii-door install; a jail shares the host's kernel, a weaker boundary than a VM
+```
+
+The run continues in the jail. To get a VM, remove the cause that the reason names. For the
+reasons of the signed door, see [Without the door](../creating-workers/sandboxes#without-the-door).
 
 ##### Read the refusals of a run
 

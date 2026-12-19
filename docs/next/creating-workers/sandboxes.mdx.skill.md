@@ -977,6 +977,11 @@ programs, the adapter refuses early, in the same way for `vm` and `jail`:
   worker fails before its build with `FX_SEAL_ADAPTER_UNSUPPORTED` and that reason (see
   [A sealed worker](../using-iii/compose#a-sealed-worker)).
 
+When the door runs the jail but not the VMM, the adapter still offers `worker.seal`, and a sealed
+start uses the jail. `info.seal_vm_unavailable` then gives the reason for the VM, with no `vm: `
+in front. Compose shows it for each sealed worker in a jail (see
+[In a jail and not in a VM](../using-iii/compose#in-a-jail-and-not-in-a-vm)).
+
 A door reason in `seal_unavailable` starts with its boundary (`vm: ` or `jail: `):
 
 | The reason starts with                                                        | Fix                                                                                                                     |

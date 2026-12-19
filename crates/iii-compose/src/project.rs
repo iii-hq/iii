@@ -2833,6 +2833,7 @@ impl Project {
                     log_path: self.logs.path(key),
                     last_error: record.and_then(|record| record.last_error.clone()),
                     boundary: live.and_then(|child| child.boundary()),
+                    vm_unavailable: live.and_then(|child| child.vm_unavailable()),
                     sealed_run: record.and_then(|record| record.last_sealed_run.clone()),
                 }
             })
@@ -2978,6 +2979,12 @@ pub struct ContainerStatus {
     /// states. Absent for an unsealed worker, and when no sealed run is live.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub boundary: Option<iii_sandbox_contract::SealBoundary>,
+    /// iii fx: with `boundary: jail`, why the run is not in a VM: the adapter's reason
+    /// (`seal_vm_unavailable` of its `adapter::info`, asked after the run became ready), or a note
+    /// that it gave none. Absent until that answer, with `boundary: vm`, and when `boundary` is
+    /// absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vm_unavailable: Option<String>,
     /// iii fx: the run of the worker's last sealed start that became ready (its `sealed run ready`
     /// line), `{vm_id, instance, seal_id}` as the adapter's receipt names it: the `run` of
     /// `worker::seal-events`. Present while the run is live, and after it ended or failed to
@@ -3843,6 +3850,53 @@ mod sealed_tests {
         let (kept, shown) = boundaries(project.status().await.unwrap());
         assert_eq!(kept, [None, None]);
         assert_eq!(shown, [None, None]);
+    }
+
+    /// iii fx (owner decision B): `compose::status` shows why a live sealed run in a jail is
+    /// not in a VM, as the adapter said when the run became ready. An unsealed worker has none,
+    /// and a sealed one has none once its run ended.
+    #[tokio::test]
+    async fn status_shows_why_a_sealed_run_in_a_jail_is_not_in_a_vm() {
+        use crate::fx::seal::run::tests::Fake;
+        const WHY: &str = "no sealed VMM syscall profile for this Linux ABI";
+        let fake = Fake::with(|name, _, _| {
+            (name == "adapter::info").then(|| {
+                Ok(serde_json::json!({
+                    "adapter": "sandbox-libkrun", "adapter_version": "0.6.0",
+                    "contract": {"major": 1, "minor": 8},
+                    "features": [iii_sandbox_contract::FEATURE_WORKER_SEAL],
+                    "seal_vm_unavailable": WHY,
+                }))
+            })
+        });
+        let (_dir, project) =
+            sealed_project_with("", "  web: {worker: path://./web}\n", &fake).await;
+        let shown = |status: Vec<ContainerStatus>| -> Vec<Option<serde_json::Value>> {
+            serde_json::to_value(&status)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry.get("vm_unavailable").cloned())
+                .collect()
+        };
+        // Compose asks the adapter beside the run, so the reason comes a moment after `ready`.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let live = loop {
+            let live = project.status().await.unwrap();
+            if live[0].vm_unavailable.is_some() || tokio::time::Instant::now() > deadline {
+                break live;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(
+            live[0].boundary,
+            Some(iii_sandbox_contract::SealBoundary::Jail)
+        );
+        assert_eq!(shown(live), [Some(serde_json::json!(WHY)), None]);
+
+        end_sealed_run(&project).await;
+        assert_eq!(shown(project.status().await.unwrap()), [None, None]);
     }
 
     /// iii fx: `compose::status` shows the run of a sealed worker, `{vm_id, instance, seal_id}` as

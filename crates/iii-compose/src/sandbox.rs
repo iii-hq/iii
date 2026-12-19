@@ -4240,6 +4240,7 @@ pub(crate) mod tests {
                     boundaries: None,
                     seal_limits: None,
                     seal_unavailable: None,
+                    seal_vm_unavailable: None,
                 }),
                 "sandbox-libkrun::worker::destroy" => answered(serde_json::json!({
                     "destroyed": true,
