@@ -464,9 +464,8 @@ fn main() {
         found["functions"],
         json!({
             "state::configuration-id": [
-                ["../crates/console-ui/src/lib.rs", 3, 8],
-                ["../crates/console-ui/src/lib.rs", 10, 12],
-                ["src/main.rs", 6, 6]
+                ["../crates/console-ui/src/lib.rs", 6, 6],
+                ["../crates/console-ui/src/lib.rs", 10, 12]
             ],
             "state::ui-content": [
                 ["../crates/console-ui/src/lib.rs", 40, 40],
@@ -627,7 +626,7 @@ fn a_format_helper_with_two_registrations_keeps_each_handler() {
 
 fn register_all(iii: &IIIClient, worker: &str) {
     iii.register_function(format!("{worker}::a"), RegisterFunction::new(handle_a));
-    iii.register_function(format!("{worker}::b"), RegisterFunction::new(handle_b));
+    iii.register_function(format!("{worker}::b"), RegisterFunction::new(move |x| handle_b(iii, x)));
 }
 
 fn handle_a(x: In) -> Out {
@@ -666,6 +665,7 @@ fn a_rebound_parameter_is_not_known() {
             r#"fn main() {
     reg(&iii, "w");
     keep(&iii, "w");
+    set(&iii, "w");
 }
 
 fn reg(iii: &IIIClient, worker: &str) {
@@ -677,12 +677,17 @@ fn keep(iii: &IIIClient, worker: &str) {
     let worker: String = worker.into();
     iii.register_function(format!("{worker}::b"), RegisterFunction::new(|x| x));
 }
+
+fn set(iii: &IIIClient, mut worker: String) {
+    worker = format!("{worker}-y");
+    iii.register_function(format!("{worker}::c"), RegisterFunction::new(|x| x));
+}
 "#,
         )],
     );
     let found = scan_json(&root.join("w"));
     assert_eq!(ids(&found), ["w::b"], "{found:#}");
-    assert_eq!(unread_lines(&found), [8], "{found:#}");
+    assert_eq!(unread_lines(&found), [9, 19], "{found:#}");
 }
 
 /// A path dependency in the worker folder is read once, with the worker; one

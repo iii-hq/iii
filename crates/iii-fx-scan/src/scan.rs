@@ -84,11 +84,33 @@ fn in_tests(node: N) -> bool {
     false
 }
 
+/// The name that a Rust handler is, when it is one: `save`, or the argument of
+/// `RegisterFunction::new(save)` (also `new_async`, with a path).
+fn handler_parameter(handler: N, lang: Lang) -> Option<String> {
+    let mut node = lang.unwrap(Some(handler))?;
+    if node.kind() == "call_expression"
+        && node
+            .field("function")
+            .is_some_and(|f| last_part(&f.text(), "::").starts_with("new"))
+        && let [argument] = lang.call_args(node).as_slice()
+    {
+        node = lang.unwrap(Some(*argument))?;
+    }
+    (node.kind() == "identifier").then(|| node.text())
+}
+
 /// A `let` of `function` before `at` binds `name` to another value than the
-/// parameter itself (`let worker = format!("{worker}-x")`). A conversion of
-/// the parameter, `let worker = worker.into()`, keeps it.
+/// parameter itself (`let worker = format!("{worker}-x")`), or an assignment
+/// changes it. A conversion of the parameter, `let worker = worker.into()`, keeps it.
 fn rebound(function: N, at: N, name: &str, lang: Lang) -> bool {
     function.walk().any(|node| {
+        // `worker = format!(..)`, `worker += ..`: a `mut` parameter changes too.
+        if node.is(&["assignment_expression", "compound_assignment_expr"])
+            && node.start() < at.start()
+            && node.field("left").is_some_and(|left| left.text() == name)
+        {
+            return true;
+        }
         node.kind() == "let_declaration"
             && node.start() < at.start()
             && node.field("pattern").is_some_and(|pattern| {
@@ -326,7 +348,7 @@ impl<'a> Scanner<'a> {
     /// ```text
     /// format!("{worker}::configuration-id")   a `format!` of fixed texts, constants, and at most one
     ///                                         parameter of its function: one id for each caller of
-    ///                                         the function; a handler that names a parameter of the
+    ///                                         the function; a handler that is a parameter of the
     ///                                         function is the caller's call, as a helper's
     /// self.id, let Self { id, .. } = self     a field of `self`: each value that the code gives the
     ///                                         field of that type (see `field_values`), each one read
@@ -354,9 +376,8 @@ impl<'a> Scanner<'a> {
             let params: Vec<String> = enclosing_function(call, lang)
                 .map(|function| lang.params(function).into_iter().map(|p| p.name).collect())
                 .unwrap_or_default();
-            let from_caller = handler
-                .walk()
-                .any(|node| node.kind() == "identifier" && params.contains(&node.text()));
+            let from_caller =
+                handler_parameter(handler, lang).is_some_and(|name| params.contains(&name));
             return Some(self.rust_values(file, value, from_caller));
         }
         let (owner, field) = crate::lang::self_field(value)?;

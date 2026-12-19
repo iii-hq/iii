@@ -1067,23 +1067,18 @@ fn export_lines(json: &Value, bounds: &Bounds, ends: &mut Ends) -> Result<Lines>
     Ok(out)
 }
 
-/// A name of an LLVM export out of `folder` that is a file of the build
-/// (`outside`), as cargo names a file of a path dependency:
+/// A name of an LLVM export out of `folder` that is the exact real path of a
+/// Rust file of the build (`outside`), as cargo names a file of a path dependency:
 /// `/w/crates/x/src/lib.rs` for the worker `/w/state`. Its name is the path of
 /// its real file from the real folder, `../crates/x/src/lib.rs`, as the scan
 /// names it. None for another name: the export leaves it out.
 fn build_file(folder: &Path, name: &str, outside: &BTreeSet<PathBuf>) -> Option<String> {
+    // The exact name of a Rust file of the build: the host resolves no name of the VM here.
     let path = Path::new(name);
-    if outside.is_empty() || !path.is_absolute() || name.contains('\0') {
+    if !path.is_absolute() || !name.ends_with(".rs") || !outside.contains(path) {
         return None;
     }
-    let real = if outside.contains(path) {
-        path.to_path_buf()
-    } else {
-        fs::canonicalize(path)
-            .ok()
-            .filter(|real| outside.contains(real))?
-    };
+    let real = path.to_path_buf();
     let root = fs::canonicalize(folder).ok()?;
     let from: Vec<_> = root.components().collect();
     let to: Vec<_> = real.components().collect();
@@ -1703,9 +1698,9 @@ mod tests {
     }
 
     /// cargo names a file of a path dependency by its own path, out of the
-    /// worker folder: `/w/crates/x/src/lib.rs`. A file of the build keeps its
-    /// lines, named from the real folder as the scan names it; another file out
-    /// of the folder is left out, with no error.
+    /// worker folder: `/w/crates/x/src/lib.rs`. A Rust file of the build, by
+    /// its exact path, keeps its lines, named from the real folder as the scan
+    /// names it; another name out of the folder is left out, with no error.
     #[test]
     fn llvm_reads_a_path_dependency_by_its_own_path() {
         let work = tempfile::tempdir().unwrap();
@@ -1716,19 +1711,28 @@ mod tests {
         fs::create_dir_all(root.join("crates/x/src")).unwrap();
         fs::write(root.join("crates/x/src/lib.rs"), "pub fn x() {}\n").unwrap();
         fs::write(root.join("secret.rs"), "pub fn s() {}\n").unwrap();
+        fs::write(root.join("crates/x/Cargo.toml"), "token = 1\n").unwrap();
         let zero = "[[1,1,0,true,true,false],[1,9,0,false,false,false]]";
         let dependency = root.join("crates/x/src/lib.rs").display().to_string();
         let secret = root.join("secret.rs").display().to_string();
+        let manifest = root.join("crates/x/Cargo.toml").display().to_string();
+        let spelled = format!("{}/../x/src/lib.rs", root.join("crates/x").display());
         let json = export(&[
             (&named(&folder, "src/main.rs"), zero),
             (&dependency, zero),
             (&secret, zero),
+            // A file of the build that is not Rust, and a name that the host would resolve.
+            (&manifest, zero),
+            (&spelled, zero),
         ]);
         let archive = exports(1, &[("./last.json", &json), ("./total.json", &json)]);
         let data = root.join("data");
         let mut host = HostCoverage::new(Tool::Llvm, &folder, &data)
             .unwrap()
-            .with_build_files([root.join("crates/x/src/lib.rs")]);
+            .with_build_files([
+                root.join("crates/x/src/lib.rs"),
+                root.join("crates/x/Cargo.toml"),
+            ]);
         let snapshot = host
             .add(&[archive])
             .unwrap_or_else(|| panic!("{:?}", host.note()));
