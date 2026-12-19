@@ -149,20 +149,45 @@ pub enum AddressFrom {
 
 impl fmt::Display for AddressFrom {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let key = |key: &KeyRef| match key {
+            KeyRef::Env(name) => format!("env {}", shown(name)),
+            KeyRef::Config(dotted) if plain(dotted) => format!("configuration key `{dotted}`"),
+            KeyRef::Config(dotted) => format!("configuration key {dotted:?}"),
+        };
         match self {
-            AddressFrom::Key(key) => write!(f, "{key}"),
+            AddressFrom::Key(name) => f.write_str(&key(name)),
             AddressFrom::Default {
-                key,
+                key: name,
                 function,
                 item,
             } => write!(
                 f,
-                "the default of {key} (not set) in interface.json, {function} item {item}"
+                "the default of {} (not set) in interface.json, {} item {item}",
+                key(name),
+                shown(function)
             ),
             AddressFrom::Fixed { function, item } => {
-                write!(f, "interface.json, {function} item {item}")
+                write!(f, "interface.json, {} item {item}", shown(function))
             }
         }
+    }
+}
+
+/// A name of letters, digits, `_`, `-`, `.` and `:` only.
+fn plain(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+}
+
+/// A name of the env, the configuration or `interface.json` in a refusal: as it is when it is
+/// plain, else quoted and escaped, so that it cannot read as more of the refusal.
+fn shown(name: &str) -> String {
+    if plain(name) {
+        name.to_string()
+    } else {
+        format!("{name:?}")
     }
 }
 

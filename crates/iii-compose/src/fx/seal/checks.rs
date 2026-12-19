@@ -508,6 +508,29 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_is_not_plain_is_quoted_in_the_refusal() {
+        let engine = sealed_engine_destination(NonZeroU16::new(50_001).unwrap());
+        let function = "api::f; 127.0.0.1:80 (the host's loopback)".to_string();
+        let sources = AddressSources::from([(
+            ("localhost".to_string(), 80),
+            [
+                AddressFrom::Fixed { function, item: 0 },
+                AddressFrom::Key(KeyRef::Config("a` b".into())),
+            ]
+            .into(),
+        )]);
+        let network = [engine.clone(), to("localhost", 80)];
+        let error = operator_plane(&network, &sources, &engine, &[]).unwrap_err();
+        assert!(
+            error.reason.contains(
+                "localhost:80 from configuration key \"a` b\", interface.json, \
+                 \"api::f; 127.0.0.1:80 (the host's loopback)\" item 0 (the host's loopback)."
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn a_refused_destination_names_four_sources_and_counts_the_rest() {
         let engine = sealed_engine_destination(NonZeroU16::new(50_001).unwrap());
         let from = (0..6)
