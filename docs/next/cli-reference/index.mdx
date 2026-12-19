@@ -66,6 +66,8 @@ When the function's request schema has a stream field named `stdout` or `stderr`
 
 While streams run, the first Ctrl+C or SIGTERM (Ctrl+Break on Windows) asks the function to stop and waits for its answer; a second one exits at once.
 
+A function's error is printed to stderr as JSON, and the call exits with 1. For `WORKER_EXITED`, the error of a VM that `sandbox::start` follows, it exits with the VM's own code, or with 128 plus the number of the signal that ended it (1 when the VM gave neither).
+
 III_CALL_DEFAULTS holds a JSON object keyed by namespace, each holding entries keyed by function id: the entry of the called function in the namespace the call resolves in (`default` without `-n`) is the base payload, and `--json` and key=value override its keys. A parent process uses it to hand a call fields that must not appear in its arguments.
 
 Alias: `trigger`, `t`

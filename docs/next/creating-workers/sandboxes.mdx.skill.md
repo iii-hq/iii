@@ -1194,9 +1194,11 @@ output to its `stdout` and `stderr` streams, which Compose writes into the conta
   `stderr`, so a crash costs the `restart` policy one attempt.
 - **The VM exits by itself.** With code `0`, the call succeeds. Any other end fails it with
   `WORKER_EXITED`, the code or the signal in the message
-  (`<container>: VM <vm_id> instance <n> exited with code 3`), and `iii call` exits with `1`.
-  Compose's `restart` policy only tells zero from non-zero, and the VM's own code is in the
-  container's logs.
+  (`<container>: VM <vm_id> instance <n> exited with code 3`) and in `details`
+  (`{ "exit_code": 3 }`, or `{ "signal": 9 }`). `iii call` exits with the VM's code, or with 128
+  plus the signal's number (`1` when the VM gave neither), so the container's `last_error` in
+  Compose shows the VM's own end: `exited unexpectedly (exit status: 3)`. Compose's `restart`
+  policy only tells zero from non-zero.
 - **The image changed.** A `build_id` that does not match `image.id` fails the start with
   [S508](#S508), and the message asks for `iii call compose::build worker=<container>`.
 
@@ -1301,7 +1303,7 @@ builds its image, get the container's `environment` and `env_file` variables and
 ### VM worker errors
 
 `sandbox::build` and `sandbox::start` fail with these codes, and `iii call` prints them on its
-`Error:` line and exits with `1`:
+`Error:` line and exits with `1`, or with the VM's own code for `WORKER_EXITED`:
 
 | Code                           | When                                                                                                                                                                                                                                          |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1313,7 +1315,7 @@ builds its image, get the container's `environment` and `env_file` variables and
 | `ENGINE_CALL_FAILED`           | The adapter was not reached, or did not answer as it should.                                                                                                                                                                                  |
 | `TIMED_OUT`                    | A build ran past its `timeout_ms`. The previous image stays.                                                                                                                                                                                  |
 | `OPERATION_CANCELLED`          | A build's caller left before it ended. The previous image stays.                                                                                                                                                                              |
-| `WORKER_EXITED`                | The VM that `sandbox::start` follows exited with another code than `0`, or on a signal.                                                                                                                                                       |
+| `WORKER_EXITED`                | The VM that `sandbox::start` follows exited with another code than `0`, or on a signal. `details` holds its `exit_code` or `signal`.                                                                                                          |
 | S-codes                        | The adapter refused, such as [S501](#S501), [S505](#S505), [S507](#S507), [S508](#S508), or [S509](#S509). The S-code is the error's code.                                                                                                    |
 
 Compose refuses a file before any call: `SANDBOX_WORKER_MISMATCH` for a `worker=` that is not the
