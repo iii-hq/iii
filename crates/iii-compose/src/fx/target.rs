@@ -1149,6 +1149,7 @@ impl Target {
                     .map_err(|error| bad(format!("the scan of `{}`: {error:#}", member.name)))?;
             out.push(Read {
                 name: member.name.clone(),
+                no_code: super::run::no_code_lines(folder, &scan.functions),
                 scan,
                 compose: member.compose(),
                 test: if is_target {

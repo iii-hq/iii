@@ -2,10 +2,11 @@
 
 `fxproof::allowed` and `fxproof::whoami` have a case in cases.json, so fx::check grades them
 `confirmed`; under a live seal the engine counts them `enforced`. The `denied_*` functions have
-no case and no effect type: their lines never run in the check, so they stay `declared` and the
-check records no ERROR. They do what the seal must refuse. `fxproof::thread` and `fxproof::start_info` have
-no case either (`declared`): the first runs `fxthread`, a static musl program that build.sh
-builds beside main.py; the second returns how Python was started.
+no case and no effect type: their lines never run in the check, so the check cannot read what they
+do, and gives each an ERROR and `unknown`. They do what the seal must refuse. `fxproof::thread` and
+`fxproof::start_info` have no case either (`unknown`): the first runs `fxthread`, a static musl
+program that build.sh builds beside main.py; the second returns how Python was started.
+`fxproof::config` has no case, and calls configuration::get: `declared`.
 """
 
 import __main__
@@ -145,7 +146,7 @@ def whoami(payload):
 
 def thread(payload):
     # A static musl program that starts and joins one thread: musl's pthread_create clones with
-    # CLONE_DETACHED, which the boundary's syscall filter must allow. No case: graded declared.
+    # CLONE_DETACHED, which the boundary's syscall filter must allow. No case: graded unknown.
     # CPython deletes __main__.__file__ when the script body returns, before the handlers run;
     # the code object still names this file.
     try:
@@ -157,7 +158,7 @@ def thread(payload):
 
 
 def start_info(payload):
-    # No case: graded declared. START is from before the SDK import; `now` is at this call.
+    # No case: graded unknown. START is from before the SDK import; `now` is at this call.
     return {"start": START, "now": start_facts()}
 
 

@@ -1,7 +1,8 @@
 """fxmixed: one sealed run with a RO folder, a RW folder, an exact RO file and an exact RW file.
 
-`fxmixed::run` has a case, so fx::check grades it `confirmed`. `fxmixed::denied` has no case:
-it tries what the seal must refuse on the same mounts.
+`fxmixed::run` has a case, so fx::check grades it `confirmed`. `fxmixed::denied` has no case and
+no effect type, so the check cannot read what it does: an ERROR, and `unknown`. It tries what the
+seal must refuse on the same mounts.
 """
 
 import hashlib

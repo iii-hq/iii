@@ -312,7 +312,10 @@
       "why": ""
     }
   ],
-  "errors": [],
+  "errors": [
+    "state::on-changed: no case calls it, and the check found no effect in its code: the check cannot read what its code does",
+    "state::ui-content: the check found no registration of it in the code that the scan reads"
+  ],
   "warnings": [
     "start: Call<ConfigurationRegister>, src/configuration.rs:100: its line ran, the test did not see it",
     "start: Call<ConfigurationGet>, src/configuration.rs:99: its line ran, the test did not see it",

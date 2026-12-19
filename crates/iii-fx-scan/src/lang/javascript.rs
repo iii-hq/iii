@@ -132,7 +132,7 @@ pub(super) fn params(node: N) -> Vec<String> {
     }
     let params = node
         .field("parameters")
-        .map(|p| p.named())
+        .map(|p| p.named_without(&["comment"]))
         .unwrap_or_default();
     params
         .into_iter()
@@ -152,7 +152,7 @@ pub(super) fn omissible(node: N) -> Vec<bool> {
     }
     let params = node
         .field("parameters")
-        .map(|p| p.named())
+        .map(|p| p.named_without(&["comment"]))
         .unwrap_or_default();
     params
         .into_iter()
@@ -682,13 +682,13 @@ pub(super) fn markers<'a>(root: N<'a>) -> Vec<(N<'a>, N<'a>)> {
         if node.kind() != "satisfies_expression" {
             continue;
         }
-        let Some(&kind) = node.named().last() else {
+        let Some(&kind) = node.named_without(&["comment"]).last() else {
             continue;
         };
         if kind.kind() == "generic_type"
             && text(kind.field("name")) == "Fx"
             && let Some(args) = kind.field("type_arguments")
-            && let Some(&first) = args.named().first()
+            && let Some(&first) = args.named_without(&["comment"]).first()
         {
             out.push((node, first));
         }
