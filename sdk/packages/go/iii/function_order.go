@@ -183,9 +183,13 @@ func (c *Client) sendInvoke(ctx context.Context, msg *InvokeFunctionMessage, fra
 			} else if c.state == StateFailed {
 				err = ErrNotConnected
 			} else {
-				call.held = true
+				// Only a call to an own function waits for a registration, which
+				// its deadline bounds; other calls wait for the connection.
+				call.held = fn.message != nil
 				c.offline = append(c.offline, offlineFrame{data: frame, candidate: call, target: id})
-				c.watchHeldVoidLocked(call)
+				if call.held {
+					c.watchHeldVoidLocked(call)
+				}
 			}
 			c.mu.Unlock()
 			c.observeMu.Unlock()
@@ -388,7 +392,7 @@ func (c *Client) returnHeldFramesLocked(frames []observeFrame, reconnecting bool
 	var unsent []offlineFrame
 	for _, f := range frames {
 		if reconnecting && f.buffered {
-			if call := f.invoke; call != nil {
+			if call := f.invoke; call != nil && c.waitsForRegistrationLocked(offlineFrame{target: f.target}) {
 				call.held = true // back in the offline buffer: its deadline bounds it
 				c.watchHeldVoidLocked(call)
 			}

@@ -847,3 +847,38 @@ func TestRegistrationLeavesRoomForThePublicationID(t *testing.T) {
 		t.Fatal("the refused registration was kept")
 	}
 }
+
+// Only a call held for a registration of this worker expires at its timeout. A
+// fire-and-forget call to another worker's function waits for the next
+// connection, also when the writer gives it back at teardown.
+func TestOfflineRemoteVoidCallOutlivesItsTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New("ws://127.0.0.1:0")
+		t.Cleanup(func() { _ = c.Close() })
+		if _, err := c.Call(context.Background(), CallRequest{FunctionID: "remote::fn", Action: VoidAction(), Timeout: 30 * time.Millisecond}); err != nil {
+			t.Fatal(err)
+		}
+		c.mu.Lock()
+		c.epoch, c.state = 1, StateConnected
+		c.mu.Unlock()
+		given := staleCall(t, c, "remote::given", `1`, 30*time.Millisecond)
+		c.giveBackHelloFrames(observeFrame{data: given.data, invoke: given.invoke, target: given.target, buffered: true})
+		c.observeMu.Lock()
+		c.mu.Lock()
+		c.discardObserveFramesLocked(true)
+		c.state = StateDisconnected
+		c.mu.Unlock()
+		c.observeMu.Unlock()
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		c.mu.Lock()
+		var kept []string
+		for _, f := range c.offline {
+			kept = append(kept, f.target)
+		}
+		c.mu.Unlock()
+		if !slices.Equal(kept, []string{"remote::given", "remote::fn"}) {
+			t.Fatalf("offline buffer after the timeout %v, want both calls", kept)
+		}
+	})
+}
