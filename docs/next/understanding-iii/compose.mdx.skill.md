@@ -250,9 +250,11 @@ After a worker is ready, the daemon checks it every 250 ms. Its restart policy d
 happens after it exits: an eligible retry keeps its dependents running and reports `restarting`
 between attempts, a successful exit without an eligible retry is recorded as `stopped`, and an
 unsuccessful exit without one, or one that exhausts its retries, is recorded as `failed`. When no
-retry remains, its transitive dependents stop. When the engine connection drops and comes back,
-every running worker gets its `startup_timeout` to register again. Which workers a failure takes
-down depends on when it happens; see
+retry remains, its transitive dependents stop, and a dependent that has already failed stays
+`failed`. A worker that fails at run time shows `failed` and its `last_error` at once, never
+`stopped` first. When the engine connection drops and comes back, every running worker gets its
+`startup_timeout` to register again. Which workers a failure takes down depends on when it happens;
+see
 [The blast radius depends on the clock](#the-blast-radius-depends-on-the-clock).
 
 ## What compose::status reports
