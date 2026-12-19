@@ -224,6 +224,7 @@ impl Lang {
     pub(crate) fn call_args(self, call: N) -> Vec<N> {
         let skip: &[&str] = match self {
             Lang::Python => &["comment", "keyword_argument"],
+            // `comment` also skips `line_comment` and `block_comment` (see `named_without`).
             Lang::Rust => &["comment", "attribute_item"],
             _ => &["comment"],
         };

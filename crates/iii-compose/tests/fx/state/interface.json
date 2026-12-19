@@ -793,7 +793,10 @@
         "title": "UiContentResult",
         "type": "object"
       },
-      "grade": "declared",
+      "grade": "unknown",
+      "errors": [
+        "state::ui-content: the check found no registration of it in the source: the worker registers it from code that the scan does not read, as a path dependency"
+      ],
       "laws": [],
       "effects": []
     },

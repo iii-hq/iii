@@ -703,6 +703,89 @@ fn coverage_json(coverage: Option<&Coverage>) -> Json {
     Json::Object(fx_obj! { "tool" => coverage.tool.as_str(), "files" => files })
 }
 
+/// The ERRORs of the functions of the worker whose code the check could not
+/// read, so that none of them is `declared` with items that miss what it does.
+/// A function that an ERROR names already is unknown: it gets no other one.
+///
+/// ```text
+/// no code   the scan found no registration of the function, or its handler is no
+///           function of the worker (`other_crate::handle`)
+/// no type   a line of the function did not run, and the worker states no effect
+///           type: nothing says what that line does
+/// ```
+fn unread_faults(plan: &Plan, run: &RunResult, errors: &[Fault]) -> Vec<Fault> {
+    let Some(handlers) = &plan.handlers else {
+        return vec![]; // no source: each function is unknown
+    };
+    let unknown_ids: Vec<String> = plan
+        .unread
+        .iter()
+        .filter(|unread| unread.id.is_none())
+        .map(|unread| format!("{}:{}", unread.file, unread.line))
+        .collect();
+    let mut out = Vec::new();
+    for function_id in run.catalog.keys() {
+        if !errors_of(errors, function_id).is_empty() {
+            continue;
+        }
+        let lines = handlers
+            .get(function_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let unread = plan
+            .unread
+            .iter()
+            .find(|unread| unread.id.as_deref() == Some(function_id.as_str()));
+        let text = if let Some(unread) = unread {
+            format!(
+                "{function_id}: {}:{}: the check cannot read its code: {}",
+                unread.file, unread.line, unread.why
+            )
+        } else if lines.is_empty() {
+            let sites = if unknown_ids.is_empty() {
+                "the worker registers it from code that the scan does not read, as a path dependency"
+                    .to_string()
+            } else {
+                format!(
+                    "the registrations whose id the scan cannot read: {}",
+                    some_of(&unknown_ids)
+                )
+            };
+            format!("{function_id}: the check found no registration of it in the source: {sites}")
+        } else if plan.types.is_empty() {
+            let called = run.functions.contains_key(function_id);
+            let missing = not_reached(lines, run.coverage.as_ref());
+            let first = missing.first().map(|(file, spans)| {
+                let line = spans.split([',', '-']).next().unwrap_or_default();
+                format!("{file}:{line} did not run")
+            });
+            let why = match (called, run.coverage.is_some(), first) {
+                (true, true, None) => continue, // each line ran: confirmed
+                (_, false, _) => "the run measured no coverage of it".to_string(),
+                (true, true, Some(first)) => first,
+                (false, true, Some(first)) => format!("no case calls it ({first})"),
+                (false, true, None) => "no case calls it".to_string(),
+            };
+            format!(
+                "{function_id}: {why}, and the worker states no effect type: the check cannot read what its code does"
+            )
+        } else {
+            continue;
+        };
+        out.push(Fault::of(text, std::slice::from_ref(function_id)));
+    }
+    out
+}
+
+/// At most five texts, joined: `a, b, c, d, e and 2 more`.
+fn some_of(texts: &[String]) -> String {
+    let shown = texts.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+    match texts.len().saturating_sub(5) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
+
 /// The list of the worker: what each function does, from its types and from what
 /// the test saw. Returns the list, the errors (each with the functions that it
 /// makes `unknown` in the interface) and the warnings.
@@ -713,7 +796,8 @@ fn coverage_json(coverage: Option<&Coverage>) -> Json {
 /// needs no type: the function gets what the called function does (`by`). An
 /// observer reads the event of its source (see [`reads_of`]). A function is
 /// `confirmed` when the cases ran each line of it, else `declared`; `laws` are
-/// stated by the author, and no test proves them.
+/// stated by the author, and no test proves them. A function whose code the
+/// check could not read has an error (see [`unread_faults`]).
 pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>) {
     let types = &plan.types;
     let mut errors = Vec::new();
@@ -1025,6 +1109,9 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             errors.push(Fault::of(text, &site.functions));
         }
     }
+
+    let unread = unread_faults(plan, run, &errors);
+    errors.extend(unread);
 
     let list = fx_obj! {
         "worker" => plan.name.as_str(),
@@ -1549,6 +1636,126 @@ mod tests {
             !warnings
                 .iter()
                 .any(|w| w.contains("a::h has no request schema"))
+        );
+    }
+
+    /// The check grades only code that it read. A function that the scan did
+    /// not find, one whose handler is no function of the worker, and, in a
+    /// worker that states no effect type, one with a line that did not run are
+    /// unknown, each with an ERROR that says where. A worker with a type keeps
+    /// `declared` for a line that did not run: its types state its effects.
+    #[test]
+    fn a_function_whose_code_the_check_did_not_read_is_unknown() {
+        use iii_fx_coverage::{FileTotal, Tool};
+        use iii_fx_scan::Unread;
+        let lines = |file: &str, first, last| vec![(file.to_string(), first, last)];
+        let mut plan = Plan {
+            name: "w".into(),
+            handlers: Some(
+                [
+                    ("w::ran", lines("src/a.rs", 1, 3)),
+                    ("w::part", lines("src/a.rs", 5, 9)),
+                    ("w::idle", lines("src/a.rs", 11, 12)),
+                    ("w::foreign", lines("src/main.rs", 20, 20)),
+                    ("w::failed", lines("src/a.rs", 14, 15)),
+                ]
+                .into_iter()
+                .map(|(id, lines)| (id.to_string(), lines))
+                .collect(),
+            ),
+            unread: vec![
+                Unread {
+                    file: "src/main.rs".into(),
+                    line: 20,
+                    id: Some("w::foreign".into()),
+                    why: "its handler `x::h` is no function of the worker".into(),
+                },
+                Unread {
+                    file: "src/main.rs".into(),
+                    line: 30,
+                    id: None,
+                    why: "the scan cannot read its id".into(),
+                },
+            ],
+            ..Plan::default()
+        };
+        let not_run = [7, 11, 12, 15].map(|n| (n, String::new())).to_vec();
+        let total = FileTotal {
+            lines: 15,
+            ran: 11,
+            partly: vec![],
+            not_run,
+        };
+        let case = || super::super::run::Function {
+            cases: 1,
+            ..Default::default()
+        };
+        let run = RunResult {
+            functions: ["w::ran", "w::part", "w::foreign", "w::failed"]
+                .into_iter()
+                .map(|id| (id.to_string(), case()))
+                .collect(),
+            coverage: Some(Coverage {
+                tool: Tool::Llvm,
+                files: [("src/a.rs".to_string(), total)].into(),
+            }),
+            catalog: [
+                "w::ran",
+                "w::part",
+                "w::idle",
+                "w::foreign",
+                "w::lost",
+                "w::failed",
+            ]
+            .into_iter()
+            .map(|id| (id.to_string(), Json::Object(Obj::new())))
+            .collect(),
+            ..RunResult::default()
+        };
+        let mut seen = run.clone();
+        seen.functions["w::failed"].seen.insert(
+            Thing::File {
+                access: "write".into(),
+                path: "/work/x".into(),
+            },
+            vec![],
+        );
+        let (_, errors, _) = build_list(&plan, &seen);
+        let texts: Vec<&str> = errors.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "w::failed: write of the file /work/x: seen, no type on a line that ran",
+                "w::part: src/a.rs:7 did not run, and the worker states no effect type: the check cannot read what its code does",
+                "w::idle: no case calls it (src/a.rs:11 did not run), and the worker states no effect type: the check cannot read what its code does",
+                "w::foreign: src/main.rs:20: the check cannot read its code: its handler `x::h` is no function of the worker",
+                "w::lost: the check found no registration of it in the source: the registrations whose id the scan cannot read: src/main.rs:30",
+            ]
+        );
+        for fault in &errors[1..] {
+            assert_eq!(fault.functions.as_ref().map(Vec::len), Some(1), "{fault:?}");
+        }
+        assert!(errors_of(&errors, "w::ran").is_empty());
+
+        plan.types = vec![Found {
+            file: "src/a.rs".into(),
+            line: 2,
+            lines: (2, 2),
+            text: "Write<E>".into(),
+            effect: None,
+            why: "no such thing".into(),
+            functions: vec!["w::ran".into()],
+        }];
+        plan.unread.pop();
+        let (_, errors, _) = build_list(&plan, &run);
+        let texts: Vec<&str> = errors.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "src/a.rs:2: Write<E>: the test cannot read it: no such thing",
+                "w::foreign: src/main.rs:20: the check cannot read its code: its handler `x::h` is no function of the worker",
+                "w::lost: the check found no registration of it in the source: the worker registers it from code that the scan does not read, as a path dependency",
+            ]
         );
     }
 

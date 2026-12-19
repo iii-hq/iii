@@ -312,7 +312,9 @@
       "why": ""
     }
   ],
-  "errors": [],
+  "errors": [
+    "state::ui-content: the check found no registration of it in the source: the worker registers it from code that the scan does not read, as a path dependency"
+  ],
   "warnings": [
     "start: Call<ConfigurationRegister>, src/configuration.rs:100: its line ran, the test did not see it",
     "start: Call<ConfigurationGet>, src/configuration.rs:99: its line ran, the test did not see it",

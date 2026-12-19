@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
 use iii_fx_coverage::{FileTotal, Snapshot, Tool};
-use iii_fx_scan::{Call, Inferred, Observer, START, Scan, Schemas};
+use iii_fx_scan::{Call, Inferred, Observer, START, Scan, Schemas, Unread};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -464,6 +464,8 @@ pub struct Plan {
     /// The configuration entry of the target (`III_CONFIG_NAME`): the one entry that
     /// the seal opens to it.
     pub config_name: String,
+    /// The registrations of the target whose code the scan cannot read.
+    pub unread: Vec<Unread>,
 }
 
 impl Plan {
@@ -532,6 +534,7 @@ impl Plan {
             plan.laws = scan.laws.clone();
             plan.inferred = scan.inferred.clone();
             plan.schemas = scan.schemas.clone();
+            plan.unread = scan.unread.clone();
         }
         plan
     }

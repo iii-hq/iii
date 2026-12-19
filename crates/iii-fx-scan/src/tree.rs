@@ -61,9 +61,15 @@ impl<'a> N<'a> {
             .collect()
     }
 
-    /// The named children, without the ones of a kind in `skip`.
+    /// The named children, without the ones of a kind in `skip`. With
+    /// `comment` in `skip`, also without the comments of Rust (`line_comment`,
+    /// `block_comment`): a comment between two arguments is not an argument.
     pub(crate) fn named_without(self, skip: &[&str]) -> Vec<Self> {
-        self.named().into_iter().filter(|c| !c.is(skip)).collect()
+        let comments = skip.contains(&"comment");
+        self.named()
+            .into_iter()
+            .filter(|c| !c.is(skip) && !(comments && c.is(&["line_comment", "block_comment"])))
+            .collect()
     }
 
     pub(crate) fn parent(self) -> Option<Self> {

@@ -20,7 +20,7 @@ use crate::schema::Modules;
 use crate::source::{Source, sources};
 use crate::tree::{N, keyed, last_part, squeeze, text, unquote, within};
 use crate::value::{Defined, Definition, read_laws, read_type, statement};
-use crate::{Bindings, Call, Inferred, Observer, START, Scan, Type};
+use crate::{Bindings, Call, HELPER_STEPS, Inferred, Observer, START, Scan, Type, Unread};
 
 // A private function is one that only its worker can call. Python's `\s` also has U+001C to U+001F.
 static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
@@ -187,6 +187,43 @@ impl<'a> Scanner<'a> {
         out
     }
 
+    /// [`Self::one_step`], and again from each caller that passes a parameter of
+    /// its own function, up to [`HELPER_STEPS`] helpers: `register(ctx, "a::b", f)`
+    /// calls `register_with(ctx, id, f)`, which registers `id`. A caller is weak
+    /// when one step of its path is weak. A helper that passes the parameter to
+    /// itself adds no caller.
+    fn helper_steps(
+        &self,
+        file: usize,
+        node: N<'a>,
+        expression: Option<N<'a>>,
+    ) -> Vec<(usize, N<'a>, Option<N<'a>>, bool)> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::from([span_of(file, node)]);
+        let mut todo = vec![(file, node, expression, false, 1)];
+        while let Some((file, node, expression, weak, depth)) = todo.pop() {
+            for (caller_file, caller, argument, caller_weak) in
+                self.one_step(file, node, expression)
+            {
+                let weak = weak || caller_weak;
+                let passed_on = depth < HELPER_STEPS
+                    && argument.is_some_and(|a| self.resolve(caller_file, Some(a)).0.is_none())
+                    && !self.one_step(caller_file, caller, argument).is_empty();
+                if !passed_on {
+                    out.push((caller_file, caller, argument, weak));
+                } else if seen.insert(span_of(caller_file, caller)) {
+                    todo.push((caller_file, caller, argument, weak, depth + 1));
+                }
+            }
+        }
+        // As `one_step`: a caller found strong and weak is strong.
+        out.sort_by_key(|&(f, call, _, weak)| {
+            (f, call.start(), std::cmp::Reverse(call.end()), weak)
+        });
+        out.dedup_by_key(|&mut (f, call, _, _)| span_of(f, call));
+        out
+    }
+
     fn is_handler(&self, file: usize, node: N) -> bool {
         self.handler_spans.contains(&span_of(file, node))
     }
@@ -283,6 +320,24 @@ impl<'a> Scanner<'a> {
             vec![]
         }
     }
+}
+
+/// A registration at `call` whose id the scan cannot read.
+fn unread_id(file: &str, call: N) -> Unread {
+    Unread {
+        file: file.to_string(),
+        line: call.first_line(),
+        id: None,
+        why: "the scan cannot read its id".to_string(),
+    }
+}
+
+/// A text of at most 80 characters, for a message.
+fn shortened(text: &str) -> String {
+    if text.chars().count() <= 80 {
+        return text.to_string();
+    }
+    text.chars().take(77).chain("...".chars()).collect()
 }
 
 /// The id that `fn` infers: `<worker>::<handler>`, each part `[A-Za-z0-9_-]+`, as
@@ -443,6 +498,8 @@ pub(crate) fn scan(
     let mut inferred_ids = Vec::new();
     // The function sites with a known id, whose handler types give the schemas: (id, file, handler).
     let mut sites: Vec<(String, usize, N)> = Vec::new();
+    // The registrations whose code the scan cannot read.
+    let mut unread: Vec<Unread> = Vec::new();
     for file in 0..s.roots.len() {
         for Site {
             call,
@@ -490,10 +547,12 @@ pub(crate) fn scan(
                 // A registration helper: the id and the handler come from its callers.
                 let mut ids = BTreeSet::new();
                 let mut all_known = true;
+                let steps = s.helper_steps(file, call, Some(expression));
+                if steps.is_empty() {
+                    unread.push(unread_id(s.name(file), call));
+                }
                 // A caller without the argument gives an id that is not known.
-                for (caller_file, caller, argument, weak) in
-                    s.one_step(file, call, Some(expression))
-                {
+                for (caller_file, caller, argument, weak) in steps {
                     let (caller_id, _) = match argument {
                         Some(argument) => s.resolve(caller_file, Some(argument)),
                         None => (None, "not known"),
@@ -512,13 +571,22 @@ pub(crate) fn scan(
                             }
                             ids.insert(id);
                         }
-                        None => all_known = false,
+                        None => {
+                            all_known = false;
+                            // A weak caller can be a call of another object: no function of its own.
+                            if !weak {
+                                unread.push(unread_id(s.name(caller_file), caller));
+                            }
+                        }
                     }
                 }
                 // One id for each caller: it is the id of the registration, for `private` and for the laws.
                 if all_known && ids.len() == 1 {
                     function_id = ids.pop_first();
                 }
+            } else {
+                // An `fn` definition whose id the scan cannot know.
+                unread.push(unread_id(s.name(file), call));
             }
             registrations.push((file, call, function_id.clone()));
             if truthy(&function_id) && PRIVATE.is_match(&call.text()) {
@@ -591,6 +659,31 @@ pub(crate) fn scan(
     s.function_reach = function_reach;
     s.start_reach = start_reach;
 
+    // A function whose reach holds no function of the worker: its handler is code that
+    // the scan does not read, as `other_crate::handle`. A closure is code of the worker.
+    for (id, handlers) in &s.handlers {
+        let code = s.function_reach[id].iter().any(|&(file, node)| {
+            let kinds = s.langs[file].function_types();
+            node.is(kinds) || node.walk().any(|inner| inner.is(kinds))
+        });
+        if code {
+            continue;
+        }
+        for &(file, handler) in handlers {
+            unread.push(Unread {
+                file: s.name(file).to_string(),
+                line: handler.first_line(),
+                id: Some(id.clone()),
+                why: format!(
+                    "its handler `{}` is no function of the worker",
+                    shortened(&squeeze(&handler.text()))
+                ),
+            });
+        }
+    }
+    unread.sort_by(|a, b| (&a.file, a.line, &a.id).cmp(&(&b.file, b.line, &b.id)));
+    unread.dedup();
+
     let mut found = Vec::new();
     for (file, &root) in s.roots.iter().enumerate() {
         let lang = s.langs[file];
@@ -610,7 +703,7 @@ pub(crate) fn scan(
                 });
                 continue;
             }
-            let steps = s.one_step(file, call, expression);
+            let steps = s.helper_steps(file, call, expression);
             for &(caller_file, caller, argument, _) in &steps {
                 // A caller without the argument: the id is not known, and the text is empty.
                 let (target, written) = match argument {
@@ -807,5 +900,6 @@ pub(crate) fn scan(
         laws,
         inferred: inferred_ids,
         schemas: Modules::new(&files).schemas(&sites),
+        unread,
     })
 }

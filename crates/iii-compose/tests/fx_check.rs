@@ -403,7 +403,7 @@ async fn each_fixture_through_the_function_writes_the_interface_of_the_demo() {
         assert_eq!(result["list"], list, "{worker}: the list");
         let check: Value = fixture.json("check.json");
         assert_eq!(result["warnings"], check["warnings"], "{worker}: warnings");
-        assert_eq!(result["errors"], serde_json::json!([]), "{worker}: errors");
+        assert_eq!(result["errors"], check["errors"], "{worker}: errors");
         assert_eq!(
             result["boundary"],
             Value::Null,
@@ -541,7 +541,10 @@ async fn an_error_makes_its_function_unknown_and_the_file_is_written() {
     .await
     .expect("a result, not an error");
     let error = "state::set: write of the file /work/x.log: seen, no type on a line that ran";
-    assert_eq!(result["errors"], serde_json::json!([error]));
+    // `state::ui-content` is registered by the path crate `console-ui`, whose code the scan does not read.
+    let unread = "state::ui-content: the check found no registration of it in the source: the worker \
+                  registers it from code that the scan does not read, as a path dependency";
+    assert_eq!(result["errors"], serde_json::json!([error, unread]));
     assert_eq!(result["changed"], true);
 
     let wanted = entries(
@@ -827,7 +830,7 @@ async fn a_relative_path_starts_at_the_folder_of_the_file_a_link_names() {
 // ---------------------------------------------------------------------------
 
 /// The SHA-256 of the golden `interface.json` of `state`: no test changes it.
-const STATE_GOLDEN: &str = "16affcb1d483bc3a689fdc4168fd6c87e0152149d777fa1c8ab4d66b19eae528";
+const STATE_GOLDEN: &str = "b378b4ceb993d6b40e6975c886cd50c37cf3cfa18b22791af7eaba6504811385";
 
 /// A bench that must not run: a relinked check runs no case and starts no VM.
 struct NoRun;
@@ -910,7 +913,10 @@ async fn verify_of_the_same_bytes_passes_and_writes_nothing() {
     assert_eq!(result["changed"], false);
     // The fixture folder has no source: its `source` is not the folder's, and the cases ran.
     assert_eq!(result["relinked"], false);
-    assert_eq!(result["errors"], serde_json::json!([]));
+    assert_eq!(
+        result["errors"],
+        Fixture::new("state").json::<Value>("check.json")["errors"]
+    );
     let after = std::fs::read(folder.join("interface.json")).expect("the file");
     assert_eq!(sha256(&after), STATE_GOLDEN);
 }
