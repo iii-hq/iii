@@ -720,9 +720,10 @@ the root step: the iii door, installed once per machine, as root. The command is
 sudo <folder of the adapter>/iii-door install
 ```
 
-An upgrade of the adapter needs no new root step, unless the adapter asks for one. For a build of
-the adapter from source, the files that the step writes, and what it allows, see
-[The root step](../creating-workers/sandboxes#the-root-step).
+Each `install` replaces the door's trust file, which other adapters on the host may need: the
+message says to repeat the `--trust-*` options in use. An upgrade of the adapter needs no new root
+step, unless the adapter asks for one. For a build of the adapter from source, the files that the
+step writes, and what it allows, see [The root step](../creating-workers/sandboxes#the-root-step).
 
 The `interface.json` of a check in a jail has the same bytes as in a VM.
 

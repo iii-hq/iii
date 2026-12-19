@@ -1097,16 +1097,17 @@ class Proof:
         step = self.host.sudo([DOOR, "install", "--trust-key", DOOR_KEY], timeout=120) if DOOR.exists() else None
         if step is not None and step.returncode == 0:
             self.root_step_at = datetime.now(timezone.utc)
+        step_done = time.monotonic()
         door, door_fails = self.door_installed()
         door["v1_planted"] = v1
         fails += door_fails
-        # The running adapter takes the step with no restart: a failed check is retried after 10 s,
-        # and the jail probe through the door can take up to 10 s more.
-        deadline = time.monotonic() + 45
-        time.sleep(11)
+        # The running adapter takes the step with no restart, within 45 s of it: a failed check
+        # is retried after 10 s, and the jail probe through the door can take up to 10 s more.
+        deadline = step_done + 45
+        time.sleep(max(0.0, step_done + 11 - time.monotonic()))
         while True:
             info, res = self.adapter_info_settled()
-            adopted = "jail" in (info.get("boundaries") or [])
+            adopted = "jail" in (info.get("boundaries") or []) and time.monotonic() <= deadline
             if adopted or time.monotonic() > deadline:
                 break
             time.sleep(5)
