@@ -589,6 +589,8 @@ pub struct SealedRun {
     inner: Arc<Inner>,
     exit: watch::Receiver<Option<ExitStatus>>,
     tasks: StdMutex<Vec<JoinHandle<()>>>,
+    /// A run in a jail: the ask for why it is not in a VM. A stop ends it first.
+    reason: Option<tokio::task::AbortHandle>,
 }
 
 struct Inner {
@@ -880,20 +882,21 @@ impl SealedRun {
             let inner = inner.clone();
             async move { follow_logs(inner).await }
         });
-        let mut tasks = vec![supervisor, logs];
         // A run in a jail: why not in a VM, beside the run, so a slow adapter never holds it.
-        if inner.ready.receipt.boundary == SealBoundary::Jail {
+        let reason = (inner.ready.receipt.boundary == SealBoundary::Jail).then(|| {
             let inner = inner.clone();
             let host_runs_vms = start.host_runs_vms;
-            tasks.push(tokio::spawn(async move {
+            tokio::spawn(async move {
                 let why = why_not_vm(inner.transport.as_ref(), &inner.worker, host_runs_vms).await;
                 let _ = inner.vm_unavailable.set(why);
-            }));
-        }
+            })
+            .abort_handle()
+        });
         Ok(SealedRun {
             inner,
             exit: exit_rx,
-            tasks: StdMutex::new(tasks),
+            tasks: StdMutex::new(vec![supervisor, logs]),
+            reason,
         })
     }
 
@@ -943,6 +946,10 @@ impl SealedRun {
     /// process child does not hold its frame.
     pub fn stop(&self, reason: SealRevokeReason, grace: Duration) -> BoxFuture<'_, ()> {
         Box::pin(async move {
+            // Once the seal is revoked the reason is not shown: no ask in the stop's way.
+            if let Some(ask) = &self.reason {
+                ask.abort();
+            }
             self.inner.end(reason, grace, None).await;
             self.halt_tasks().await;
         })
@@ -967,6 +974,9 @@ impl Drop for SealedRun {
     fn drop(&mut self) {
         for task in lock(&self.tasks).drain(..) {
             task.abort();
+        }
+        if let Some(ask) = &self.reason {
+            ask.abort();
         }
     }
 }
