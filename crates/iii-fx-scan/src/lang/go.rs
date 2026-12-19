@@ -521,10 +521,10 @@ pub(super) fn markers<'a>(root: N<'a>) -> Vec<(N<'a>, N<'a>)> {
         if !["Do", "Do2"].contains(&last_part(&text(base), ".")) {
             continue;
         }
-        let Some(effect) = args.and_then(|a| a.named().first().copied()) else {
+        let Some(effect) = args.and_then(|a| a.named_without(&["comment"]).first().copied()) else {
             continue;
         };
-        let inner = effect.named().first().copied();
+        let inner = effect.named_without(&["comment"]).first().copied();
         out.push((
             marked,
             match inner {

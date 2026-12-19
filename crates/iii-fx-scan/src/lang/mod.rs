@@ -476,7 +476,7 @@ impl Lang {
                         && text(value.field("function")) == "require";
                     let source = value
                         .field("arguments")
-                        .and_then(|args| args.named().first().copied())
+                        .and_then(|args| args.named_without(&["comment"]).first().copied())
                         .and_then(|first| unquote(Some(first)));
                     if !required || source.as_deref() == Some(javascript::SDK) {
                         continue;

@@ -420,6 +420,62 @@ fn main() {
     );
 }
 
+/// A comment in the type arguments of a marker is not its type: TypeScript
+/// `satisfies Fx</* .. */ Idempotent>`, Go `fx.Do[/* .. */ fx.Call[Log]]`.
+#[test]
+fn a_comment_in_a_marker_is_not_its_type() {
+    let ts = worker(
+        "ts-marker-comment",
+        &[(
+            "worker.ts",
+            r#"import { registerWorker } from 'iii-sdk'
+const iii = registerWorker(process.env.III_URL!)
+
+iii.registerFunction('w::save', async (input) => {
+  return input
+}) satisfies Fx</* a law */ Idempotent>
+"#,
+        )],
+    );
+    let found = scan_json(&ts);
+    assert_eq!(
+        found["laws"],
+        json!({"w::save": ["idempotent"]}),
+        "{found:#}"
+    );
+
+    let go = worker(
+        "go-marker-comment",
+        &[(
+            "main.go",
+            r#"package main
+
+import "stock/fx"
+
+type Log struct{}
+
+func (Log) ID() string { return "audit::log" }
+
+func main() {
+	fx.Do[/* the log */ fx.Call[Log]](log())
+}
+"#,
+        )],
+    );
+    let found = scan_json(&go);
+    let effects: Vec<Value> = found["types"]
+        .as_array()
+        .expect("the types")
+        .iter()
+        .map(|t| t["effect"].clone())
+        .collect();
+    assert_eq!(
+        effects,
+        [json!({"kind": "call", "function": "audit::log"})],
+        "{found:#}"
+    );
+}
+
 /// The registrations whose code the scan cannot read: a handler that is no
 /// function of the worker, and an id that it cannot read. A handler that the
 /// worker defines, and a closure, are read.
