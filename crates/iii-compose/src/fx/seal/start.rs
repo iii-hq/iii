@@ -120,7 +120,7 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
     .map_err(compile_refusal)?;
     checks::mount_set(&seal.mounts, &input.limits)?;
     checks::network_limits(&seal.network)?;
-    checks::operator_plane(&seal.network, &engine, input.listener_ports)?;
+    checks::operator_plane(&seal.network, &seal.sources, &engine, input.listener_ports)?;
     protect::check_grants(&seal.mounts, &protected)?;
     Ok(seal)
 }
@@ -273,6 +273,55 @@ mod tests {
         assert!(hosts.contains(&("cache.internal".to_string(), 6379)));
     }
 
+    /// An untyped worker gets each address of its env: one on the host's loopback is refused,
+    /// and the refusal names the variable, the host and port, and the remedy.
+    #[test]
+    fn an_untyped_worker_with_a_loopback_url_in_its_env_is_refused_by_name() {
+        let project = setup(None, "{worker: path://./api, fx: {sealed: true}}");
+        let env = [
+            ("RW_LOOP_URL", "http://127.0.0.1:18104/allowloop"),
+            ("CACHE", "redis://cache.internal:6379"),
+            ("SAME", "127.0.0.1:18104"),
+        ];
+        let refused = seal(&project, &env, &[]).unwrap_err();
+        assert_eq!(refused.code, OPERATOR_PLANE);
+        assert_eq!(
+            refused.reason,
+            "1 destination(s) of the seal reach the engine or the host's loopback: \
+             127.0.0.1:18104 from env RW_LOOP_URL, env SAME (the host's loopback). A sealed \
+             worker reaches the engine through its sealed listener only: give each variable or \
+             key above an address that is not of this host or of the engine, remove the \
+             variable from the container's environment, or run the worker without fx.sealed"
+        );
+        assert!(!refused.reason.contains("allowloop"), "{refused:?}");
+    }
+
+    /// A typed worker: a key that is not set takes the default of its type, and the refusal
+    /// says so.
+    #[test]
+    fn a_loopback_default_of_an_unset_key_is_refused_by_name() {
+        let interface = effects(json!([{
+            "kind": "connect",
+            "name": "api:upstream",
+            "place": {"env": "UPSTREAM", "default": "http://localhost:8080"}
+        }]));
+        let project = setup(
+            Some(interface),
+            "{worker: path://./api, fx: {sealed: true, stale: ignore}}",
+        );
+        let refused = seal(&project, &[], &[]).unwrap_err();
+        assert_eq!(refused.code, OPERATOR_PLANE, "{refused:?}");
+        assert!(
+            refused.reason.contains(
+                "localhost:8080 from the default of env UPSTREAM (not set) in interface.json, \
+                 api::f item 0 (the host's loopback)"
+            ),
+            "{refused:?}"
+        );
+        // Set to an address off the host, the key gives a seal.
+        seal(&project, &[("UPSTREAM", "http://api.example.com")], &[]).unwrap();
+    }
+
     #[test]
     fn operator_config_is_only_the_config_override() {
         // An untrusted author's own default cannot place a path; the operator's override can.
@@ -359,6 +408,12 @@ mod tests {
         );
         let refused = seal(&project, &[("ENGINE", "ws://localhost:49134")], &[]).unwrap_err();
         assert_eq!(refused.code, OPERATOR_PLANE);
+        assert!(
+            refused
+                .reason
+                .contains("localhost:49134 from env ENGINE (the host's loopback)"),
+            "{refused:?}"
+        );
 
         let unset = effects(
             json!([{"kind": "connect", "name": "api:missing", "place": {"env": "MISSING"}}]),
@@ -421,7 +476,7 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_and_logs_never_hold_values_or_the_seal_json() {
+    fn diagnostics_and_logs_hold_no_secret_part_of_a_value_or_the_seal_json() {
         let interface = effects(json!([
             {"kind": "connect", "name": "api:db", "place": {"env": "DB"}},
             {"kind": "read", "name": "api:a", "place": {"folder": "/check/a", "env": "A"}},
@@ -458,10 +513,14 @@ mod tests {
                 ],
                 open,
             ),
-            // Operator plane: the engine's main listener.
+            // Operator plane: the engine's main listener. The refusal names the host and port,
+            // never the user, password, path or query.
             (
                 &[
-                    ("DB", "ws://CANARY.localhost:49134"),
+                    (
+                        "DB",
+                        "ws://u:CANARY@db.localhost:49134/CANARY?k=CANARY#CANARY",
+                    ),
                     folders[0],
                     folders[1],
                 ],
@@ -490,6 +549,12 @@ mod tests {
         for (env, limits) in cases {
             let refused = seal_with(&project, env, &[], limits).unwrap_err();
             codes.push(refused.code);
+            if refused.code == OPERATOR_PLANE {
+                assert!(
+                    refused.reason.contains("db.localhost:49134 from env DB"),
+                    "{refused:?}"
+                );
+            }
             // What the daemon logs and the operation answers: the refusal as an error.
             let logged = crate::error::ComposeError::SealRefused {
                 container: "api".into(),

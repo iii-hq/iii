@@ -54,17 +54,20 @@ impl<'a> Values<'a> {
     pub fn get(&self, source: &Source<String>) -> Result<(String, Origin), DiagnosticCode> {
         match source {
             Source::Fixed(value) => Ok((value.clone(), Origin::Fixed)),
-            Source::Keyed { key, default } => self.value(key, default.as_deref()),
+            Source::Keyed { key, default } => self
+                .value(key, default.as_deref())
+                .map(|(value, origin, _)| (value, origin)),
         }
     }
 
-    /// The value of `key`, else `default`. An env name that compose reserves is refused: compose
-    /// sets it, so neither the user env nor the default gives its value.
+    /// The value of `key`, else `default`, and whether it is the default. An env name that
+    /// compose reserves is refused: compose sets it, so neither the user env nor the default
+    /// gives its value.
     fn value(
         &self,
         key: &KeyRef,
         default: Option<&str>,
-    ) -> Result<(String, Origin), DiagnosticCode> {
+    ) -> Result<(String, Origin, bool), DiagnosticCode> {
         let found = match key {
             KeyRef::Env(name) if reserved(name) => return Err(DiagnosticCode::KeyReserved),
             KeyRef::Env(name) => self
@@ -87,30 +90,33 @@ impl<'a> Values<'a> {
         // An empty value exists: the worker reads it, so the default does not apply.
         match (found, default) {
             (Some((value, _)), _) if value.is_empty() => Err(DiagnosticCode::ValueEmpty),
-            (Some(found), _) => Ok(found),
+            (Some((value, origin)), _) => Ok((value, origin, false)),
             (None, Some("")) => Err(DiagnosticCode::ValueEmpty),
-            (None, Some(default)) => Ok((default.to_string(), Origin::Default)),
+            (None, Some(default)) => Ok((default.to_string(), Origin::Default, true)),
             (None, None) => Err(DiagnosticCode::KeyUnset),
         }
     }
 
-    /// The destination of an address. A fixed host is lowercased; a key's value is a URL or
-    /// `host:port`, read as the check reads it ([`places::address_parts`]).
+    /// The destination of an address, and whether the type's default of its key gave it. A
+    /// fixed host is lowercased; a key's value is a URL or `host:port`, read as the check reads
+    /// it ([`places::address_parts`]).
     pub fn destination(
         &self,
         source: &Source<(String, u16)>,
-    ) -> Result<SealDestination, DiagnosticCode> {
-        let (host, port) = match source {
-            Source::Fixed((host, port)) => (host.to_ascii_lowercase(), *port),
+    ) -> Result<(SealDestination, bool), DiagnosticCode> {
+        let (host, port, defaulted) = match source {
+            Source::Fixed((host, port)) => (host.to_ascii_lowercase(), *port, false),
             Source::Keyed { key, default } => {
-                let (value, _) = self.value(key, default.as_deref())?;
-                places::address_parts(&value).map_err(|problem| match problem {
-                    AddressProblem::NotAnAddress => DiagnosticCode::NotAnAddress,
-                    AddressProblem::NoPort => DiagnosticCode::NoPort,
-                })?
+                let (value, _, defaulted) = self.value(key, default.as_deref())?;
+                let (host, port) =
+                    places::address_parts(&value).map_err(|problem| match problem {
+                        AddressProblem::NotAnAddress => DiagnosticCode::NotAnAddress,
+                        AddressProblem::NoPort => DiagnosticCode::NoPort,
+                    })?;
+                (host, port, defaulted)
             }
         };
-        sealable(host, port)
+        Ok((sealable(host, port)?, defaulted))
     }
 }
 

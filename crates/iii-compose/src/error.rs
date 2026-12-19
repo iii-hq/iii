@@ -264,7 +264,8 @@ pub enum ComposeError {
     FxSealedReservedEnv { container: String, name: String },
 
     /// iii fx: a sealed start does not go on, or a sealed run ended. `code` is an `FX_SEAL_*`
-    /// code of Compose or of the engine; `reason` holds no value of the seal.
+    /// code of Compose or of the engine; `reason` holds no value of the seal, but the host and
+    /// port of each destination of an `FX_SEAL_OPERATOR_PLANE` refusal.
     #[error("container '{container}': sealed start: {code}: {reason}")]
     SealRefused {
         container: String,
