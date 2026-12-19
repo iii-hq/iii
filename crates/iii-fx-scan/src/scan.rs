@@ -285,7 +285,7 @@ impl<'a> Scanner<'a> {
                 .get(&name)
                 .is_some_and(|crates| crates.contains(c))
         };
-        let surely_unseen = local && defined(&owner) && !sees.iter().any(|c| defined(c));
+        let surely_unseen = local && defined(&owner) && !sees.iter().any(defined);
         !surely_unseen
     }
 
