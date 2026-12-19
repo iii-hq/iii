@@ -152,9 +152,9 @@ enum Commands {
     /// at once.
     ///
     /// A function's error is printed to stderr as JSON, and the call exits
-    /// with 1. For `WORKER_EXITED`, the error of a VM that `sandbox::start`
-    /// follows, it exits with the VM's own code, or with 128 plus the number
-    /// of the signal that ended it (1 when the VM gave neither).
+    /// with 1. An error with the code `WORKER_EXITED`, which `sandbox::start`
+    /// gives when its VM ends, exits with the `exit_code` in its `details`, or
+    /// with 128 plus its `signal` (1 when it has neither).
     ///
     /// III_CALL_DEFAULTS holds a JSON object keyed by namespace, each holding
     /// entries keyed by function id: the entry of the called function in the

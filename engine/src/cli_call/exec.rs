@@ -415,9 +415,10 @@ fn after_failed_lookup(error: Error) -> Result<(), Error> {
     }
 }
 
-/// The exit code of a call that the function failed: 1. For `WORKER_EXITED` (the VM that
-/// `sandbox::start` follows ended), the VM's own code from `details`, else 128 plus its signal,
-/// as a shell gives for a process.
+/// The exit code of a call that the function failed: 1. For an error with the code
+/// `WORKER_EXITED` (what `sandbox::start` gives when its VM ends), the `exit_code` in `details`,
+/// else 128 plus its `signal`, as a shell gives for a process. The rule reads the error, not the
+/// function's name.
 fn remote_exit_code(code: &str, details: Option<&serde_json::Map<String, Value>>) -> i32 {
     let field = |key: &str| {
         details
