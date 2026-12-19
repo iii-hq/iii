@@ -31,6 +31,8 @@ enum Sdk {
 }
 
 struct Fixture {
+    /// First, so it drops first: it reads the pid file before `dir` deletes it.
+    _cleanup: crate::daemon::findings_lifecycle_tests::ProcessCleanup,
     dir: tempfile::TempDir,
     project: Arc<Project>,
     called: tokio::sync::mpsc::UnboundedReceiver<(String, Value)>,
@@ -38,7 +40,6 @@ struct Fixture {
     starts: PathBuf,
     /// Whether the worker's SDK is [`Sdk::Fx`]: a test can change it between two starts.
     fx_sdk: Arc<AtomicBool>,
-    _cleanup: crate::daemon::findings_lifecycle_tests::ProcessCleanup,
 }
 
 impl Fixture {
