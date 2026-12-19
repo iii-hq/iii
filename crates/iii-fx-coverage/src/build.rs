@@ -96,6 +96,12 @@ impl RustBuild {
     /// `-C instrument-coverage` to those crates only; no registry or git crate.
     /// With no folder, the build is the same.
     pub fn with_path_dependencies(mut self, build: &Path, folders: &[String]) -> Self {
+        // One folder on each line: a folder with a newline in its name is not instrumented.
+        let folders: Vec<&str> = folders
+            .iter()
+            .map(String::as_str)
+            .filter(|folder| !folder.is_empty() && !folder.contains('\n'))
+            .collect();
         if folders.is_empty() {
             return self;
         }
@@ -228,6 +234,12 @@ mod tests {
             rust.clone().with_path_dependencies(Path::new("/b"), &[]),
             rust
         );
+        // A folder with a newline would be two lines of the list: not instrumented.
+        assert_eq!(
+            rust.clone()
+                .with_path_dependencies(Path::new("/b"), &["/r/x\n/r/sdk".to_string()]),
+            rust
+        );
         let more = rust.with_path_dependencies(
             Path::new("/b"),
             &["/r/crates/a".to_string(), "/r/crates/b".to_string()],
@@ -322,6 +334,13 @@ mod tests {
         std::fs::create_dir_all(&split).unwrap();
         assert_eq!(
             run_in(Some(split), &crate_args),
+            "--crate-name x src/lib.rs"
+        );
+        // A real folder whose name ends with a newline is not the listed folder.
+        let trailing = root.join("listed\n");
+        std::fs::create_dir_all(&trailing).unwrap();
+        assert_eq!(
+            run_in(Some(trailing), &crate_args),
             "--crate-name x src/lib.rs"
         );
     }

@@ -1142,3 +1142,115 @@ fn content(input: In) -> Out {
         "{found:#}"
     );
 }
+
+/// A worker that imports a dependency's trait under another name, and also has
+/// its own trait of that name in another module: the impl can be of the
+/// dependency's trait, and stays in the dependency's reach.
+#[test]
+fn an_imported_trait_alias_keeps_the_reach() {
+    let base = base();
+    let root = repository(
+        &base,
+        "alias",
+        &[
+            (".git/", ""),
+            ("w/Cargo.toml", WORKER_TOML),
+            (
+                "w/src/main.rs",
+                r#"use my_ui::Render as Adapter;
+
+mod other {
+    pub trait Adapter {
+        fn x(&self);
+    }
+}
+
+fn main() {
+    my_ui::register(&iii);
+}
+
+impl Adapter for Kv {
+    fn render(&self) -> Out {
+        iii.call(CallRequest::new("render::draw", x))
+    }
+}
+"#,
+            ),
+            ("crates/ui/Cargo.toml", UI_TOML),
+            (
+                "crates/ui/src/lib.rs",
+                r#"pub trait Render {
+    fn render(&self) -> Out;
+}
+
+pub fn register(iii: &IIIClient) {
+    iii.register_function("w::ui-content", RegisterFunction::new(content));
+}
+
+fn content(input: In) -> Out {
+    view.render();
+}
+"#,
+            ),
+        ],
+    );
+    let found = scan_json(&root.join("w"));
+    assert_eq!(
+        callers(&found, "render::draw"),
+        Some(json!(["w::ui-content"])),
+        "{found:#}"
+    );
+}
+
+/// When the walk stops at the most dependencies, a dependency whose
+/// Cargo.toml it did not read has edges that are not known: it can name any
+/// code.
+#[test]
+fn a_dependency_past_the_limit_can_name_any_code() {
+    let base = base();
+    let mut files: Vec<(String, String)> = vec![
+        (".git/".into(), String::new()),
+        (
+            "w/src/main.rs".into(),
+            "fn main() {\n    d00::register(&iii);\n}\n".into(),
+        ),
+    ];
+    let mut worker = String::from("[package]\nname = \"w\"\n\n[dependencies]\n");
+    for i in 0..iii_fx_scan::MOST_DEPENDENCIES {
+        worker.push_str(&format!("d{i:02} = {{ path = \"../crates/d{i:02}\" }}\n"));
+    }
+    files.push(("w/Cargo.toml".into(), worker));
+    for i in 0..iii_fx_scan::MOST_DEPENDENCIES {
+        let mut toml = format!("[package]\nname = \"d{i:02}\"\n");
+        let mut lib = String::new();
+        if i == 0 {
+            // d00 adds one crate more: the walk stops in d00, before d01's Cargo.toml.
+            toml.push_str("\n[dependencies]\nextra = { path = \"../extra\" }\n");
+            lib.push_str("pub fn register(iii: &IIIClient) {\n    iii.register_function(\"w::d\", RegisterFunction::new(content));\n}\n\nfn content(input: In) -> Out {\n    d01::go(input)\n}\n");
+        }
+        if i == 1 {
+            toml.push_str("\n[dependencies]\nd02 = { path = \"../d02\" }\n");
+            lib.push_str("pub fn go(input: In) -> Out {\n    d02::far(input)\n}\n");
+        }
+        if i == 2 {
+            lib.push_str("pub fn far(input: In) -> Out {\n    iii.call(CallRequest::new(\"far::call\", input))\n}\n");
+        }
+        files.push((format!("crates/d{i:02}/Cargo.toml"), toml));
+        files.push((format!("crates/d{i:02}/src/lib.rs"), lib));
+    }
+    files.push((
+        "crates/extra/Cargo.toml".into(),
+        "[package]\nname = \"extra\"\n".into(),
+    ));
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let root = repository(&base, "limit", &refs);
+    let found = scan_json(&root.join("w"));
+    assert_eq!(
+        callers(&found, "far::call"),
+        Some(json!(["w::d"])),
+        "{found:#}"
+    );
+}

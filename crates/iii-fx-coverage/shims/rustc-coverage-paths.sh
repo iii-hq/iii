@@ -7,7 +7,10 @@ nl='
 case " $* " in *" --crate-name "*)
   dir=
   if [ -n "${CARGO_MANIFEST_DIR-}" ]; then
-    dir=$(cd "$CARGO_MANIFEST_DIR" 2>/dev/null && pwd -P) || dir=
+    # The `x` keeps a newline at the end of the real path.
+    dir=$(cd "$CARGO_MANIFEST_DIR" 2>/dev/null && pwd -P && printf x) || dir=
+    dir=${dir%x}
+    dir=${dir%"$nl"}
   fi
   case "$dir" in *"$nl"*) dir= ;; esac
   if [ -n "$dir" ] && printf '%s\n' "$III_FX_COVERAGE_CRATES" | grep -qxF -e "$dir"; then

@@ -55,8 +55,9 @@ pub(crate) struct Dependency {
     /// The real folder of the repository of the worker.
     pub repository: PathBuf,
     /// The real folders of its own path dependencies, also the ones that the
-    /// scan does not read: the crates whose code its code can name.
-    pub uses: Vec<PathBuf>,
+    /// scan does not read: the crates whose code its code can name. None when
+    /// the walk stopped (at [`MOST_DEPENDENCIES`]) before its Cargo.toml.
+    pub uses: Option<Vec<PathBuf>>,
 }
 
 /// The repository of `folder` (a real path): the nearest folder at or above it
@@ -227,6 +228,8 @@ fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Vec<Dependency>> {
     let mut out = Vec::new();
     let mut todo = VecDeque::from([worker.clone()]);
     while let Some(dir) = todo.pop_front() {
+        // Its edges are known, also with none.
+        uses.entry(dir.clone()).or_default();
         let Some(manifest) = manifest_in(&dir, &repository) else {
             continue; // the worker's own Cargo.toml links out of the repository
         };
@@ -343,7 +346,7 @@ fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Vec<Dependency>> {
                 names,
                 not_lib,
                 repository: repository.clone(),
-                uses: Vec::new(),
+                uses: None,
             });
             todo.push_back(real);
         }
@@ -356,7 +359,7 @@ fn with_uses(
     mut uses: BTreeMap<PathBuf, Vec<PathBuf>>,
 ) -> Vec<Dependency> {
     for dependency in &mut out {
-        dependency.uses = uses.remove(&dependency.folder).unwrap_or_default();
+        dependency.uses = uses.remove(&dependency.folder);
     }
     out
 }

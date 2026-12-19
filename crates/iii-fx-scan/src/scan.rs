@@ -153,7 +153,12 @@ fn crate_sees(folder: &Path, dependencies: &[crate::deps::Dependency]) -> Vec<Ha
                 seen.extend(0..=dependencies.len());
                 break;
             }
-            for used in &dependencies[current - 1].uses {
+            // Edges not known (the walk stopped before it): no limit.
+            let Some(uses) = &dependencies[current - 1].uses else {
+                seen.extend(0..=dependencies.len());
+                break;
+            };
+            for used in uses {
                 match crate_of(used) {
                     Some(next) => {
                         if seen.insert(next) {
@@ -285,8 +290,34 @@ impl<'a> Scanner<'a> {
                 .get(&name)
                 .is_some_and(|crates| crates.contains(c))
         };
-        let surely_unseen = local && defined(&owner) && !sees.iter().any(defined);
+        let surely_unseen = local
+            && defined(&owner)
+            && !sees.iter().any(defined)
+            && !self.imports_from_out(to, &name);
         !surely_unseen
+    }
+
+    /// Whether a `use` of `file` can bring the name `name` from out of its
+    /// crate: `use my_ui::Render as Adapter`, `use my_ui::*`. A `use crate::..`,
+    /// `self::..` or `super::..` cannot.
+    fn imports_from_out(&self, file: usize, name: &str) -> bool {
+        self.roots[file].walk().any(|node| {
+            if node.kind() != "use_declaration" {
+                return false;
+            }
+            let Some(argument) = node.field("argument") else {
+                return true;
+            };
+            let path = argument.text();
+            let local = ["crate::", "self::", "super::"]
+                .iter()
+                .any(|prefix| path.starts_with(prefix));
+            let names = path.contains('*')
+                || path
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .any(|word| word == name);
+            names && !local
+        })
     }
 
     /// The value of the constant `name` for code in `file`: the one of its own
