@@ -984,10 +984,24 @@ pub(crate) fn read_project_packages(compose_dir: &Path) -> Result<Option<Project
 /// The lock file in `.iii/workers/` that one materialization holds at a time.
 const WORKERS_LOCK_FILE: &str = ".lock";
 
+/// A lock held on `.iii/workers/.lock`, released when dropped.
+///
+/// Closing the file is not enough: a child that another thread forks holds a
+/// copy of the descriptor until its exec, and the lock lasts while any copy is
+/// open. Unlocking ends it for every copy, as `fslock::LockFile` does on drop.
+#[derive(Debug)]
+pub(crate) struct WorkersLock(File);
+
+impl Drop for WorkersLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Takes a nonblocking shared lock on the existing project lock file. Only the
 /// materializer may create it. `fslock::LockFile::open` opens writable and creates
 /// missing files, so both project paths use `File`'s locks on the same file.
-pub(crate) fn try_read_project_workers_lock(compose_dir: &Path) -> Result<File> {
+pub(crate) fn try_read_project_workers_lock(compose_dir: &Path) -> Result<WorkersLock> {
     let path = crate::build_record::workers_root(compose_dir).join(WORKERS_LOCK_FILE);
     let mut options = File::options();
     options.read(true);
@@ -1006,11 +1020,11 @@ pub(crate) fn try_read_project_workers_lock(compose_dir: &Path) -> Result<File> 
     }
     file.try_lock_shared()
         .map_err(|error| io_error(&path)(error.into()))?;
-    Ok(file)
+    Ok(WorkersLock(file))
 }
 
 /// The materializer creates this lock if necessary, then waits for exclusive access.
-async fn lock_project_workers(workers: &Path) -> Result<File> {
+async fn lock_project_workers(workers: &Path) -> Result<WorkersLock> {
     let path = workers.join(WORKERS_LOCK_FILE);
     let file = File::options()
         .read(true)
@@ -1021,7 +1035,7 @@ async fn lock_project_workers(workers: &Path) -> Result<File> {
         .map_err(io_error(&path))?;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(WorkersLock(file)),
             Err(TryLockError::WouldBlock) => tokio::time::sleep(Duration::from_millis(50)).await,
             Err(TryLockError::Error(source)) => return Err(io_error(&path)(source)),
         }
@@ -1265,7 +1279,7 @@ async fn copy_package(
     platform: Platform,
     cache_root: &Path,
     workers: &Path,
-    guard: &std::sync::Arc<File>,
+    guard: &std::sync::Arc<WorkersLock>,
 ) -> Result<()> {
     // Verifies the entry, and downloads it again when it is missing or damaged.
     install_resolved_on(container, resolved, platform, cache_root).await?;
@@ -5546,6 +5560,29 @@ mod tests {
             }),
             built_at: "2026-11-10T14:03:22Z".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_workers_lock_ends_with_its_guard_while_a_copy_of_its_descriptor_is_open() {
+        let project = tempfile::tempdir().unwrap();
+        let workers = crate::build_record::workers_root(project.path());
+        std::fs::create_dir_all(&workers).unwrap();
+        let path = workers.join(WORKERS_LOCK_FILE);
+
+        // `try_clone` stands for the copy that a child forked by another thread
+        // holds until its exec.
+        let materializer = lock_project_workers(&workers).await.unwrap();
+        let copy = materializer.0.try_clone().unwrap();
+        drop(materializer);
+        let reader = try_read_project_workers_lock(project.path())
+            .expect("the materializer's lock ends with its guard");
+        let shared_copy = reader.0.try_clone().unwrap();
+        drop(reader);
+        File::open(&path)
+            .unwrap()
+            .try_lock()
+            .expect("a reader's lock ends with its guard");
+        drop((copy, shared_copy));
     }
 
     #[tokio::test]
