@@ -676,10 +676,30 @@ async fn a_sealed_write_never_reaches_a_worker_of_another_namespace_with_the_sam
     };
     let entry = json!({"id": "a-b-c", "name": "a-b-c", "description": "",
                        "schema": {"type": "object"}, "initial_value": {"port": 1}});
+    // Whether a worker named b-c is connected, by its registered name.
+    let named = || async {
+        let listed = call(&control, "engine::workers::list", json!({}))
+            .await
+            .unwrap();
+        listed["workers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|worker| worker["name"] == "b-c")
+    };
     let other = plain(&engine.main, "b-c", "a");
     call(&other, "configuration::ensure", entry.clone())
         .await
         .expect("no sealed run wrote it");
+    let mut listed = false;
+    for _ in 0..100 {
+        if named().await {
+            listed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(listed, "the other worker registered its name");
 
     let start = Start::new("a-b", "c");
     start.arm(&control, None).await.unwrap();
@@ -698,15 +718,7 @@ async fn a_sealed_write_never_reaches_a_worker_of_another_namespace_with_the_sam
     other.shutdown_async().await;
     let mut gone = false;
     for _ in 0..100 {
-        let listed = call(&control, "engine::workers::list", json!({}))
-            .await
-            .unwrap();
-        if !listed["workers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|worker| worker["name"] == "b-c")
-        {
+        if !named().await {
             gone = true;
             break;
         }

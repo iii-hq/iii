@@ -1822,6 +1822,12 @@ async fn a_sealed_run_never_writes_an_entry_that_another_namespace_reads_by_defa
             .await
             .is_none()
     );
+    let error = refusal(
+        worker
+            .sealed_entry_refusal(None, "configuration::migrate", &[SEALED_ENTRIES, "x"], true)
+            .await,
+    );
+    assert!(error.message.contains("and stays"), "{}", error.message);
 
     // Callers whose default name is another keep the entry: the operator, the owner unsealed.
     let (operator, _operator_rx) = plain("a", "ops");

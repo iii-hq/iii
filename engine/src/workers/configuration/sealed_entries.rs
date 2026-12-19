@@ -79,7 +79,16 @@ impl ConfigurationWorker {
         ids: &[&str],
         writes: bool,
     ) -> Option<ErrorBody> {
-        // A claimed entry moves nowhere: its values are the guest's.
+        // A claimed entry moves nowhere: its values are the guest's. Nor do the claims.
+        if function_id == MIGRATE && ids.first() == Some(&SEALED_ENTRIES) {
+            return Some(ErrorBody::new(
+                FORBIDDEN,
+                format!(
+                    "function '{function_id}' not allowed (the entry {SEALED_ENTRIES} holds \
+                         the claims of sealed runs, and stays)"
+                ),
+            ));
+        }
         if function_id == MIGRATE
             && let Some(from) = ids.first()
             && let Some(owner) = self.claims().await.remove(*from)
@@ -212,8 +221,8 @@ impl ConfigurationWorker {
                 FORBIDDEN,
                 format!(
                     "function '{function_id}' not allowed (the fx seal of this sealed run writes \
-                     its own configuration entry {id} only while {reason}; give one of the \
-                     containers a config_name)"
+                     its own configuration entry {id} only while {reason}; give the sealed \
+                     container a config_name)"
                 ),
             ))
         };
