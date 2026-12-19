@@ -224,9 +224,11 @@ fn no_jail(host: &HostProbe, info: &AdapterInfo, adapter: &Path) -> String {
     } else {
         // The adapter knows which form of the step its build needs (a dev key, a pin), or
         // another cause; its reasons follow the plain step.
+        // `install` replaces the door's trust file, which other adapters on the host may need.
         let mut why = format!(
             "{named} offers no jail on this host. On Ubuntu 24.04 and later, a jail needs the \
-             iii door, installed once per machine as root: {}",
+             iii door, installed once per machine as root: {} (it replaces the door's trust \
+             file: repeat the --trust-* options in use)",
             root_step(adapter)
         );
         let said = info.seal_unavailable.as_deref().unwrap_or_default();
@@ -262,7 +264,8 @@ mod tests {
 
     const KVM: &str = "this host has no KVM for the VMs of the check (/dev/kvm: No such file)";
     const ROOT: &str = "offers no jail on this host. On Ubuntu 24.04 and later, a jail needs the \
-                        iii door, installed once per machine as root: sudo /pkg/iii-door install";
+                        iii door, installed once per machine as root: sudo /pkg/iii-door install \
+                        (it replaces the door's trust file: repeat the --trust-* options in use)";
     const OLD: &str = "(contract 1.6) makes no jail: a jail needs sandbox-libkrun 0.5.4 or later; \
                        set III_FX_SANDBOX_ADAPTER to such a build.";
     const NO_VM: &str = "the sandbox adapter sandbox-libkrun 0.5.4 makes no VM on this host";
