@@ -2,7 +2,15 @@ import { ArrowUpRightIcon } from 'lucide-react'
 import type { ComponentType } from 'react'
 
 import { assistantIcons } from '@/components/icons/assistants'
-import { IconAndroid, IconApple, IconDiscord, IconGitHub, IconLinkedIn, IconX } from '@/components/icons/iconly'
+import {
+  IconAndroid,
+  IconApple,
+  IconDiscord,
+  IconGitHub,
+  IconLinkedIn,
+  IconTerminal,
+  IconX,
+} from '@/components/icons/iconly'
 import { downloads, type Platform } from '@/lib/download'
 import { askAbout, links } from '@/lib/site'
 import { cn } from '@/lib/utils'
@@ -15,7 +23,7 @@ type Item = {
   href: string
   icon?: Icon
   external?: boolean
-  /** An app download: tracked as download_click from the footer. */
+  /** A way to get iii: tracked as download_click from the footer. */
   platform?: Platform
 }
 
@@ -44,6 +52,7 @@ export function Footer({ container }: { container?: string } = {}) {
     {
       title: 'Download',
       items: [
+        { label: 'CLI', href: links.install, icon: IconTerminal, platform: 'cli' },
         { label: 'macOS', href: downloads.mac.href, icon: IconApple, platform: 'mac' },
         { label: 'iOS', href: downloads.ios.href, icon: IconApple, external: true, platform: 'ios' },
         { label: 'Android', href: downloads.android.href, icon: IconAndroid, external: true, platform: 'android' },
@@ -92,10 +101,13 @@ export function Footer({ container }: { container?: string } = {}) {
                 </h3>
                 <ul className="flex flex-col">
                   {column.items.map((item) => (
-                    // The Mac app is never offered on a phone or tablet: a coarse pointer that can't hover.
+                    // The CLI and the Mac app are never offered on a phone or tablet: a coarse pointer that can't hover.
                     <li
                       key={item.label}
-                      className={cn(item.platform === 'mac' && '[@media(hover:none)_and_(pointer:coarse)]:hidden')}
+                      className={cn(
+                        (item.platform === 'mac' || item.platform === 'cli') &&
+                          '[@media(hover:none)_and_(pointer:coarse)]:hidden',
+                      )}
                     >
                       <FooterLink item={item} />
                     </li>

@@ -1,7 +1,7 @@
 'use client'
 
 import { NavigationMenu } from '@base-ui/react/navigation-menu'
-import { ArrowRightIcon, ArrowUpRightIcon } from 'lucide-react'
+import { ArrowUpRightIcon } from 'lucide-react'
 import { AnimatePresence, motion, useMotionValueEvent, useScroll } from 'motion/react'
 import { useEffect, useState } from 'react'
 
@@ -11,7 +11,6 @@ import {
   IconDiscord,
   IconDiscovery,
   IconDocument,
-  IconDownload,
   IconGitHub,
   IconLinkedIn,
   IconPackage,
@@ -26,6 +25,7 @@ import { duration, easeOut, spring, stagger } from '@/lib/motion'
 import { links } from '@/lib/site'
 import { cn } from '@/lib/utils'
 import { CountUp } from './count-up'
+import { DownloadCta, DownloadGlyph } from './download-cta'
 import { NavLogo } from './nav-graphics'
 
 type Icon = React.ComponentType<{ className?: string }>
@@ -42,13 +42,12 @@ export function communityLinks(stats: CommunityStats): MenuLink[] {
 }
 
 /** Same destinations, in the same order, as the current iii.dev header. */
-const plainLinks = [
+const plainLinks: { label: string; href: string; icon: Icon; external: boolean }[] = [
   { label: 'Manifesto', href: links.manifesto, icon: IconBookmark, external: false },
   { label: 'Docs', href: links.docs, icon: IconDocument, external: false },
   { label: 'Blog', href: links.blog, icon: IconPaper, external: false },
   { label: 'Roadmap', href: links.roadmap, icon: IconDiscovery, external: false },
   { label: 'Worker registry', href: links.registry, icon: IconPackage, external: false },
-  { label: 'Download', href: links.download, icon: IconDownload, external: false },
 ]
 
 const focusRing = 'outline-none focus-visible:outline-2 focus-visible:outline-foreground focus-visible:outline-offset-2'
@@ -143,16 +142,7 @@ export function Header({ stats: buildStats }: { stats: CommunityStats }) {
                 delay={0.45}
                 icon={IconDiscord}
               />
-              <a
-                href={links.install}
-                className={cn(
-                  buttonVariants(),
-                  'group ml-1.5 hidden h-8 rounded-xl pr-2.5 pl-3 text-[13px] xl:inline-flex',
-                )}
-              >
-                Install iii
-                <ArrowRightIcon className="size-3.5 transition-transform duration-150 group-hover:translate-x-0.5" />
-              </a>
+              <DownloadCta className="ml-1.5 hidden lg:inline-flex" />
               <MenuButton open={mobileOpen} onToggle={() => setMobileOpen((o) => !o)} />
             </div>
           </div>
@@ -441,8 +431,9 @@ function MobilePanel({ community, onNavigate }: { community: MenuLink[]; onNavig
           transition={{ duration: 0.35, delay: 0.1 + stagger * 0.7 * index, ease: easeOut }}
           className="flex items-center gap-2 px-1 pt-2"
         >
-          <a href={links.install} className={cn(buttonVariants(), 'h-10 flex-1')}>
-            Install iii
+          <a href={links.download} className={cn(buttonVariants(), 'h-10 flex-1 gap-2')}>
+            <DownloadGlyph className="size-4" />
+            Download
           </a>
         </motion.div>
       </div>

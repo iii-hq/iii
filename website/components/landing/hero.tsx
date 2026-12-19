@@ -1,33 +1,16 @@
 import { ArrowRightIcon } from 'lucide-react'
 
+import { cliTabs } from '@/components/download/cli-tabs'
+import { DownloadPanel, DownloadRoot } from '@/components/download/download-panel'
 import { EmailSignup } from '@/components/site/email-signup'
 import { PixelHeading } from '@/components/site/pixel-heading'
 import { Reveal } from '@/components/site/reveal'
-import { tokenize } from '@/lib/highlight'
 import { links } from '@/lib/site'
 
 import { hero } from './content'
-import { InstallCommand, type InstallTab } from './install-command'
-
-/** The install paths from the content file, each command tokenized once on the server for the card. */
-async function installTabs(): Promise<InstallTab[]> {
-  return Promise.all(
-    hero.install.tabs.map(async (tab) => {
-      const commands = tab.steps.flatMap((step) => ('command' in step ? [step.command] : []))
-      const lang = 'lang' in tab ? tab.lang : 'bash'
-      const tokens = await Promise.all(commands.map((command) => tokenize(command, lang)))
-      return {
-        id: tab.id,
-        label: tab.label,
-        prompt: 'prompt' in tab ? tab.prompt : '$',
-        commands: commands.map((command, i) => ({ command, tokens: tokens[i].flat() })),
-      }
-    }),
-  )
-}
 
 export async function Hero() {
-  const tabs = await installTabs()
+  const cli = await cliTabs()
   return (
     // biome-ignore lint/correctness/useUniqueElementIds: The page has one hero and this is its public anchor.
     <section id="hero" aria-labelledby="hero-title" className="relative overflow-hidden">
@@ -36,7 +19,7 @@ export async function Hero() {
             paragraph and install card all share one centre line. The install card and the email row stay 680px
             everywhere (2026-10-09: narrower on desktop); the `ci` command wraps onto a second line there. */}
         <div className="flex w-full max-w-[680px] flex-col items-center text-center lg:max-w-[840px]">
-          {/* The app announcement: a quiet pill above the headline, so it never competes with the install block.
+          {/* The app announcement: a quiet pill above the headline, so it never competes with the download card.
               A link, not a <p>: the llms.txt extractor reads the hero's first paragraph as its copy. */}
           <Reveal className="mb-7 sm:mb-8">
             <a
@@ -75,15 +58,19 @@ export async function Hero() {
               <span className="text-foreground">{hero.subtitle}</span> {hero.copy}
             </p>
           </Reveal>
-          {/* The install block is the hero's only call to action: one command, nothing to click through. */}
+          {/* The hero's one call to action: a tab per way to get iii (CLI first), set to what this device runs:
+              the CLI's install command on Windows and Linux, the app on a Mac, the store on a phone. */}
           <Reveal delay={0.15} className="mt-8 flex w-full max-w-[680px] sm:mt-9">
-            <InstallCommand tabs={tabs} />
+            <DownloadRoot className="w-full">
+              {/* biome-ignore lint/correctness/useUniqueElementIds: One switcher per page; it prefixes its tab and panel ids. */}
+              <DownloadPanel id="hero-get" location="hero" cli={cli} />
+            </DownloadRoot>
           </Reveal>
         </div>
-        {/* Anthony: an email capture near the top, kept quiet so it doesn't compete with the install block. */}
+        {/* Anthony: an email capture near the top, kept quiet so it doesn't compete with the download card. */}
         <Reveal
           delay={0.2}
-          className="mt-6 flex w-full max-w-[680px] flex-col items-start gap-3 px-1 sm:flex-row sm:items-center sm:justify-between"
+          className="mt-10 flex w-full max-w-[680px] flex-col items-start gap-3 px-1 sm:flex-row sm:items-center sm:justify-between"
         >
           <p className="font-sans text-[13px] text-muted-foreground">{hero.updates}</p>
           <EmailSignup className="sm:max-w-[340px]" />

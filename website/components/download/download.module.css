@@ -1,33 +1,43 @@
 /*
- * /download is driven by three attributes on the page root, set before first paint by `detectScript` and later by
- * the platform picker: data-dl-device (desktop | mobile), data-dl-pick (mac | ios | android) and data-dl-os.
- * Every visibility rule lives here so the server-rendered page and the detected one never disagree.
+ * The download switcher (landing hero and /download) is driven by attributes on its root, set before first paint by
+ * `detectScript` and later by the switcher: data-dl-device (desktop | mobile), data-dl-pick (cli | mac | ios |
+ * android), data-dl-cli (curl | powershell | ci) and data-dl-os. Every visibility rule lives here, so the
+ * server-rendered markup and the detected one never disagree.
  */
 
-/* Phones and tablets never see the desktop build; desktops never see the phone-only buttons. */
+.root {
+  --dl-count: 4;
+  --dl-index: 0;
+  /* A strong ease-out: movement starts at once and settles softly. */
+  --dl-ease: cubic-bezier(0.23, 1, 0.32, 1);
+  --dl-thumb: 260ms;
+  --dl-enter: 220ms;
+  --dl-exit: 150ms;
+  --dl-rise: 4px;
+  --dl-blur: 2px;
+}
+
+/* Phones and tablets never see a desktop option; desktops never see the phone-only bits. */
 .root[data-dl-device='mobile'] .desktopOnly,
 .root[data-dl-device='desktop'] .mobileOnly {
   display: none;
 }
 
-/* ---- Platform picker: a segmented control whose thumb is placed from the picked index ---- */
+/* ---- What to get: a segmented control whose thumb is placed from the picked index ---- */
 
-.root {
-  --dl-count: 3;
-  --dl-index: 0;
-  /* The thumb's slide; reduced motion zeroes it. */
-  --dl-thumb: 280ms;
+.root[data-dl-pick='mac'] {
+  --dl-index: 1;
 }
+.root[data-dl-pick='ios'] {
+  --dl-index: 2;
+}
+.root[data-dl-pick='android'] {
+  --dl-index: 3;
+}
+/* The CLI and Mac segments are gone on a phone: two remain, and every index shifts down by two. */
 .root[data-dl-device='mobile'] {
   --dl-count: 2;
 }
-.root[data-dl-pick='ios'] {
-  --dl-index: 1;
-}
-.root[data-dl-pick='android'] {
-  --dl-index: 2;
-}
-/* The Mac segment is gone on a phone, so every index shifts down by one. */
 .root[data-dl-device='mobile'][data-dl-pick='ios'] {
   --dl-index: 0;
 }
@@ -38,89 +48,101 @@
 .thumb {
   width: calc((100% - 8px) / var(--dl-count));
   translate: calc(var(--dl-index) * 100%) 0;
-  transition: translate var(--dl-thumb) var(--motion-ease-out);
+  transition: translate var(--dl-thumb) var(--dl-ease);
 }
 
-.option {
-  color: color-mix(in oklch, var(--foreground) 62%, transparent);
+.tab {
+  color: color-mix(in oklch, var(--foreground) 60%, transparent);
+  transition: color var(--motion-fast) ease;
 }
-.root[data-dl-pick='mac'] .option[data-platform='mac'],
-.root[data-dl-pick='ios'] .option[data-platform='ios'],
-.root[data-dl-pick='android'] .option[data-platform='android'] {
+.root[data-dl-pick='cli'] .tab[data-platform='cli'],
+.root[data-dl-pick='mac'] .tab[data-platform='mac'],
+.root[data-dl-pick='ios'] .tab[data-platform='ios'],
+.root[data-dl-pick='android'] .tab[data-platform='android'] {
   color: var(--foreground);
 }
-@media (hover: hover) {
-  .option:hover {
+@media (hover: hover) and (pointer: fine) {
+  .tab:hover {
     color: var(--foreground);
   }
 }
 
-/* ---- Platform cards: three on a desktop, two on a phone; the picked one is marked ---- */
+/* ---- Panels: stacked in one grid cell, so the area keeps the tallest panel's height and the page never jumps ---- */
 
-@media (min-width: 640px) {
-  .root[data-dl-device='mobile'] .cards {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+.panels {
+  display: grid;
 }
-@media (min-width: 900px) {
-  .root[data-dl-device='desktop'] .cards {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
+.panel {
+  grid-area: 1 / 1;
+  min-width: 0;
+  visibility: hidden;
+  opacity: 0;
+  translate: 0 var(--dl-rise);
+  filter: blur(var(--dl-blur));
+  /* Leaving is quicker than arriving; then it drops out of the accessibility tree and the tab order. */
+  transition:
+    opacity var(--dl-exit) var(--dl-ease),
+    translate var(--dl-exit) var(--dl-ease),
+    filter var(--dl-exit) var(--dl-ease),
+    visibility 0s linear var(--dl-exit);
+}
+.root[data-dl-pick='cli'] .panel[data-panel='cli'],
+.root[data-dl-pick='mac'] .panel[data-panel='mac'],
+.root[data-dl-pick='ios'] .panel[data-panel='ios'],
+.root[data-dl-pick='android'] .panel[data-panel='android'] {
+  visibility: visible;
+  opacity: 1;
+  translate: 0 0;
+  filter: blur(0);
+  transition:
+    opacity var(--dl-enter) var(--dl-ease) 40ms,
+    translate var(--dl-enter) var(--dl-ease) 40ms,
+    filter var(--dl-enter) var(--dl-ease) 40ms,
+    visibility 0s;
 }
 
-.card {
-  transition: border-color var(--motion-slow) var(--motion-ease-out);
+/* ---- CLI: one command (and its note) at a time, picked in the terminal's header ---- */
+
+.cliLine {
+  display: none;
 }
-.root[data-dl-pick='mac'] .card[data-platform='mac'],
-.root[data-dl-pick='ios'] .card[data-platform='ios'],
-.root[data-dl-pick='android'] .card[data-platform='android'] {
-  border-color: var(--line-strong);
+.root[data-dl-cli='curl'] .cliLine[data-cli='curl'],
+.root[data-dl-cli='powershell'] .cliLine[data-cli='powershell'],
+.root[data-dl-cli='ci'] .cliLine[data-cli='ci'] {
+  display: flex;
+}
+.root[data-dl-cli='curl'] p.cliLine[data-cli='curl'],
+.root[data-dl-cli='powershell'] p.cliLine[data-cli='powershell'],
+.root[data-dl-cli='ci'] p.cliLine[data-cli='ci'] {
+  display: block;
 }
 
-/* The picked card's button is the filled one; the others stay outlined. */
-.action {
-  border-color: var(--input);
-  background: transparent;
+.shell {
+  border-color: transparent;
+  color: var(--muted-foreground);
+  transition:
+    color var(--motion-fast) ease,
+    background-color var(--motion-fast) ease,
+    border-color var(--motion-fast) ease;
+}
+.root[data-dl-cli='curl'] .shell[data-cli='curl'],
+.root[data-dl-cli='powershell'] .shell[data-cli='powershell'],
+.root[data-dl-cli='ci'] .shell[data-cli='ci'] {
+  border-color: var(--border);
+  background: var(--background);
   color: var(--foreground);
 }
-@media (hover: hover) {
-  .action:hover {
-    background: var(--faint);
+@media (hover: hover) and (pointer: fine) {
+  .shell:hover {
+    color: var(--foreground);
   }
 }
-.root[data-dl-pick='mac'] .card[data-platform='mac'] .action,
-.root[data-dl-pick='ios'] .card[data-platform='ios'] .action,
-.root[data-dl-pick='android'] .card[data-platform='android'] .action {
-  border-color: transparent;
-  background: var(--primary);
-  color: var(--primary-foreground);
-}
 
-/* Badge: "For this device" when the picked platform is this device's own, "Picked" when the visitor chose another,
-   nothing when we picked a default that is not this device (the Mac card on Windows). */
-.badge,
-.badgeDetected,
-.badgePicked {
-  display: none;
-}
-.root[data-dl-pick='mac'] .card[data-platform='mac'] .badge,
-.root[data-dl-pick='ios'] .card[data-platform='ios'] .badge,
-.root[data-dl-pick='android'] .card[data-platform='android'] .badge {
-  display: inline-flex;
-}
-.root[data-dl-match='no'][data-dl-choice='auto'] .badge {
-  display: none;
-}
-.root[data-dl-match='yes'] .badgeDetected,
-.root[data-dl-match='no'] .badgePicked {
-  display: inline;
-}
-
+/* Reduced motion: no slide, rise or blur; the cross-fade stays so the change is still visible. */
 @media (prefers-reduced-motion: reduce) {
   .root {
     --dl-thumb: 0ms;
-  }
-  .card {
-    transition: none;
+    --dl-rise: 0px;
+    --dl-blur: 0px;
   }
 }
