@@ -80,7 +80,7 @@ effect.
 
 | Limit | Effect |
 |---|---|
-| A grant on vfat, msdos, exFAT, cifs/smb/smb2, ntfs/ntfs3 or any FUSE file system | Refused, read-only too: `S305` that names the file system type. |
+| A grant on vfat, msdos, exFAT, cifs/smb/smb2, ntfs/ntfs3 or any file system that runs in user space | Refused, read-only too: `S305` that names the file system type. |
 | A grant on overlayfs | Refused. |
 | Two grants on different devices | Counted as disjoint. A file system that shows one object under two devices (NFS mounted twice with `nosharecache`, 9p, ecryptfs, aufs) can hide an overlap. |
 | Live sealed runs with a writable grant | At most 128 per adapter (and 128 build writers). Further sealed starts are refused until runs end. |
