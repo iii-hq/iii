@@ -289,9 +289,10 @@ mod tests {
             refused.reason,
             "1 destination(s) of the seal reach the engine or the host's loopback: \
              127.0.0.1:18104 from env RW_LOOP_URL, env SAME (the host's loopback). A sealed \
-             worker reaches the engine through its sealed listener only: give each variable or \
-             key above an address that is not of this host or of the engine, remove the \
-             variable from the container's environment, or run the worker without fx.sealed"
+             worker reaches the engine through its sealed listener only: set each variable or key \
+             above to an address off this host whose port is not a listener port of the engine, \
+             remove the variable from the container's environment, or run the worker without \
+             fx.sealed"
         );
         assert!(!refused.reason.contains("allowloop"), "{refused:?}");
     }
@@ -320,6 +321,32 @@ mod tests {
         );
         // Set to an address off the host, the key gives a seal.
         seal(&project, &[("UPSTREAM", "http://api.example.com")], &[]).unwrap();
+    }
+
+    /// A typed worker: a host and port written in `interface.json`, and a configuration key that
+    /// the operator sets, are named as such.
+    #[test]
+    fn a_fixed_address_and_a_configuration_key_are_refused_by_name() {
+        let interface = effects(json!([
+            {"kind": "connect", "name": "api:pg", "place": {"host": "localhost", "port": 5432}},
+            {"kind": "get", "name": "api:up", "place": {"config": "upstream.url"}}
+        ]));
+        let project = setup(
+            Some(interface),
+            "{worker: path://./api, fx: {sealed: true, stale: ignore}, \
+             config_override: {upstream: {url: 'http://u:pw@127.0.0.1:9000/x'}}}",
+        );
+        let refused = seal(&project, &[], &[]).unwrap_err();
+        assert_eq!(refused.code, OPERATOR_PLANE, "{refused:?}");
+        assert!(
+            refused.reason.starts_with(
+                "2 destination(s) of the seal reach the engine or the host's loopback: \
+                 127.0.0.1:9000 from configuration key `upstream.url` (the host's loopback); \
+                 localhost:5432 from interface.json, api::f item 0 (the host's loopback). "
+            ),
+            "{refused:?}"
+        );
+        assert!(!refused.reason.contains("pw"), "{refused:?}");
     }
 
     #[test]

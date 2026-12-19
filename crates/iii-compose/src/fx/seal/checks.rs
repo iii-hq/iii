@@ -9,7 +9,7 @@
 //! the seal can come from a secret: a refusal names no path, and no host or port, except the
 //! operator plane refusal. That one names the host and port of each destination it refuses,
 //! and the env name or configuration key it comes from, so the operator can find it; never the
-//! rest of the value (scheme, user, password, path, query).
+//! rest of the value (scheme, user, password, path, query, fragment).
 
 use std::net::{IpAddr, Ipv6Addr};
 
@@ -177,6 +177,8 @@ pub fn network_limits(network: &[SealDestination]) -> Result<(), Refusal> {
 
 /// Most refused destinations that an operator plane refusal lists; it counts the others.
 const MAX_LISTED: usize = 8;
+/// Most sources of one refused destination that the refusal names; it counts the others.
+const MAX_SOURCES: usize = 4;
 
 /// Why a destination reaches the engine or the host's loopback, or `None`.
 fn plane_reason(destination: &SealDestination, listener_ports: &[u16]) -> Option<&'static str> {
@@ -224,7 +226,14 @@ pub fn operator_plane(
                 .get(&(host.to_string(), port))
                 .filter(|from| !from.is_empty())
                 .map(|from| {
-                    let names: Vec<String> = from.iter().map(ToString::to_string).collect();
+                    let mut names: Vec<String> = from
+                        .iter()
+                        .take(MAX_SOURCES)
+                        .map(ToString::to_string)
+                        .collect();
+                    if from.len() > MAX_SOURCES {
+                        names.push(format!("{} more", from.len() - MAX_SOURCES));
+                    }
                     format!(" from {}", names.join(", "))
                 })
                 .unwrap_or_default();
@@ -242,9 +251,10 @@ pub fn operator_plane(
         OPERATOR_PLANE,
         format!(
             "{} destination(s) of the seal reach the engine or the host's loopback: {listed}. \
-             A sealed worker reaches the engine through its sealed listener only: give each \
-             variable or key above an address that is not of this host or of the engine, remove \
-             the variable from the container's environment, or run the worker without fx.sealed",
+             A sealed worker reaches the engine through its sealed listener only: set each \
+             variable or key above to an address off this host whose port is not a listener port \
+             of the engine, remove the variable from the container's environment, or run the \
+             worker without fx.sealed",
             reserved.len()
         ),
     ))
@@ -478,9 +488,9 @@ mod tests {
              127.0.0.1:18104 from env RW_LOOP_URL, configuration key `upstream.url` \
              (the host's loopback); db.internal:49134 from the default of env DB (not set) in \
              interface.json, api::f item 2 (a listener port of the engine). A sealed worker \
-             reaches the engine through its sealed listener only: give each variable or key \
-             above an address that is not of this host or of the engine, remove the variable \
-             from the container's environment, or run the worker without fx.sealed"
+             reaches the engine through its sealed listener only: set each variable or key above \
+             to an address off this host whose port is not a listener port of the engine, remove \
+             the variable from the container's environment, or run the worker without fx.sealed"
         );
         assert!(!error.reason.contains("api.example.com"), "{error:?}");
     }
@@ -495,5 +505,27 @@ mod tests {
         assert!(error.reason.contains("127.0.0.1:9008 "), "{error:?}");
         assert!(!error.reason.contains("127.0.0.1:9009"), "{error:?}");
         assert!(error.reason.contains("; and 2 more."), "{error:?}");
+    }
+
+    #[test]
+    fn a_refused_destination_names_four_sources_and_counts_the_rest() {
+        let engine = sealed_engine_destination(NonZeroU16::new(50_001).unwrap());
+        let from = (0..6)
+            .map(|item| AddressFrom::Fixed {
+                function: "api::f".into(),
+                item,
+            })
+            .collect();
+        let sources = AddressSources::from([(("localhost".to_string(), 80), from)]);
+        let network = [engine.clone(), to("localhost", 80)];
+        let error = operator_plane(&network, &sources, &engine, &[]).unwrap_err();
+        assert!(
+            error.reason.contains(
+                "localhost:80 from interface.json, api::f item 0, interface.json, api::f item 1, \
+                 interface.json, api::f item 2, interface.json, api::f item 3, 2 more \
+                 (the host's loopback)"
+            ),
+            "{error:?}"
+        );
     }
 }
