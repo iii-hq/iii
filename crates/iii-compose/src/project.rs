@@ -503,6 +503,13 @@ impl Project {
         };
 
         for (key, budget) in running {
+            // A worker that the `down` of an earlier one took with it is not lost: its record
+            // stays as that stop wrote it.
+            match shutdown.run(self.inner.lock()).await {
+                Some(inner) if inner.children.contains_key(&key) => {}
+                Some(_) => continue,
+                None => return,
+            }
             match self.wait_for_reregistration(&key, budget).await {
                 Some(true) => continue,
                 Some(false) => {}
@@ -512,22 +519,25 @@ impl Project {
                 return;
             }
 
+            // The stop and the failure are one change under one lock: a `compose::status`
+            // between them would read a clean stop.
+            let mut inner = self.inner.lock().await;
+            // Stopped during the wait, by the `down` of what it depends on or by the operator.
+            if !inner.children.contains_key(&key) {
+                continue;
+            }
             daemon_line(
                 &self.project_namespace,
                 &format!("{key} did not register again after the reconnect"),
                 Tone::Warn,
             );
-            self.down(Some(&key), format!("reconnect:{key}")).await;
-
-            let Some(mut inner) = shutdown.run(self.inner.lock()).await else {
-                return;
-            };
-            if shutdown.requested() {
-                return;
-            }
+            self.stop_with_dependents(&mut inner, &key, format!("reconnect:{key}"))
+                .await;
+            let cancelled = shutdown.requested();
             // iii fx: an error of the `down` that no retry changes stays, such as a sealed stop
             // it did not confirm, which holds the worker until the adapter says the run ended.
-            if let Some(entry) = inner.state.containers.get_mut(&key)
+            if !cancelled
+                && let Some(entry) = inner.state.containers.get_mut(&key)
                 && !lifecycle::holds_permanent_error(Some(entry))
             {
                 entry.status = ChildStatus::Failed;
@@ -537,6 +547,9 @@ impl Project {
             let snapshot = inner.state.clone();
             drop(inner);
             let _ = self.store.save(&snapshot);
+            if cancelled {
+                return;
+            }
         }
     }
 
@@ -583,7 +596,7 @@ impl Project {
 
     async fn reap_scoped(&self) {
         type Dead = (String, ExitStatus, Option<crate::fx::seal::checks::Refusal>);
-        let dead: Vec<Dead> = {
+        let mut dead: Vec<Dead> = {
             let inner = self.inner.lock().await;
             inner
                 .children
@@ -597,21 +610,30 @@ impl Project {
                 })
                 .collect()
         };
+        // Dependencies first, as `up` starts them: a dependency restarts or cascades before what
+        // depends on it, and its cascade records why a dependent that died with it exited.
+        if let Ok(order) = crate::dag::topo_order(&*self.file.read().await) {
+            dead.sort_by_key(|(key, ..)| order.iter().position(|k| k == key));
+        }
 
         for (key, status, seal_failure) in dead {
-            let clean_exit = status.success() && seal_failure.is_none();
-            let mut reason = if clean_exit {
-                format!("exited successfully ({status})")
-            } else {
-                format!("exited unexpectedly ({status})")
-            };
-            // iii fx: why a sealed run ended. One whose stop the adapter did not confirm is never
-            // started again by a restart policy.
-            let mut restartable = true;
-            if let Some(failure) = &seal_failure {
-                reason = format!("ended: {}: {}", failure.code, failure.reason);
-                restartable = !crate::fx::seal::checks::PERMANENT.contains(&failure.code);
+            // The cascade of an earlier one stopped it, or the operator started it again.
+            if !self
+                .inner
+                .lock()
+                .await
+                .children
+                .get(&key)
+                .is_some_and(|child| matches!(child.poll(), crate::process::Outcome::Exited(_)))
+            {
+                continue;
             }
+            let (clean_exit, reason) = Self::exit_reason(status, seal_failure.as_ref());
+            // iii fx: a sealed run whose stop the adapter did not confirm is never started again by
+            // a restart policy.
+            let restartable = seal_failure
+                .as_ref()
+                .is_none_or(|failure| !crate::fx::seal::checks::PERMANENT.contains(&failure.code));
             daemon_line(
                 &self.project_namespace,
                 &format!("{key} {reason}"),
@@ -640,6 +662,21 @@ impl Project {
                 self.cascade_failure(&key, reason).await;
             }
         }
+    }
+
+    /// Whether a child that exited with `status` ended cleanly, and why it ended. iii fx: a sealed
+    /// run gives the code and reason of its end.
+    fn exit_reason(
+        status: ExitStatus,
+        seal_failure: Option<&crate::fx::seal::checks::Refusal>,
+    ) -> (bool, String) {
+        let clean = status.success() && seal_failure.is_none();
+        let reason = match seal_failure {
+            Some(failure) => format!("ended: {}: {}", failure.code, failure.reason),
+            None if clean => format!("exited successfully ({status})"),
+            None => format!("exited unexpectedly ({status})"),
+        };
+        (clean, reason)
     }
 
     /// Takes the attempts that came due since the last tick.
@@ -847,30 +884,49 @@ impl Project {
         if let Some((next_attempt, delay)) = next_retry {
             crate::report::retry_waiting(key, next_attempt, restart_config.max_attempts, delay);
         }
+        // The cascade runs under the lock of the attempt: a `compose::status` between them would
+        // read the attempt's failure, then a clean stop, before the reason it gave up.
+        match (next_retry, permanent) {
+            (Some(_), _) => {}
+            (None, Some(error)) => {
+                self.cascade_failure_locked(&mut inner, key, error.message)
+                    .await;
+            }
+            (None, None) => {
+                self.report_gave_up(key, restart_config.max_attempts).await;
+                self.cascade_failure_locked(
+                    &mut inner,
+                    key,
+                    Self::exhausted_reason(restart_config.max_attempts),
+                )
+                .await;
+            }
+        }
         let snapshot = inner.state.clone();
         drop(inner);
         let _ = self.store.save(&snapshot);
-
-        match (next_retry, permanent) {
-            (Some(_), _) => {}
-            (None, Some(error)) => self.cascade_failure(key, error.message).await,
-            (None, None) => {
-                self.report_gave_up(key, restart_config.max_attempts).await;
-                self.cascade_failure(key, Self::exhausted_reason(restart_config.max_attempts))
-                    .await;
-            }
-        }
     }
 
     /// Fails the container and takes its transitive dependents with it: what
     /// compose did for every unexpected exit before there was a policy, and
     /// what it still does once one has run out of attempts.
     async fn cascade_failure(&self, key: &str, reason: String) {
-        self.stop_with_dependents(key).await;
+        let mut inner = self.inner.lock().await;
+        self.cascade_failure_locked(&mut inner, key, reason).await;
+        let snapshot = inner.state.clone();
+        drop(inner);
+        let _ = self.store.save(&snapshot);
+    }
+
+    /// [`Self::cascade_failure`] under the held lock. The stop and the failure are one change: a
+    /// `compose::status` between them would read a clean stop of a container that failed.
+    async fn cascade_failure_locked(&self, inner: &mut Inner, key: &str, reason: String) {
+        inner.restarts.remove(key);
+        self.stop_with_dependents(inner, key, format!("supervisor:{key}"))
+            .await;
 
         // After the cascade, so `down` marking everything Stopped does not
         // erase why this one went.
-        let mut inner = self.inner.lock().await;
         if let Some(entry) = inner.state.containers.get_mut(key) {
             // iii fx: the error of a sealed stop that the cascade's `down` left (a stop the
             // adapter did not confirm, or a run whose final evidence was not delivered) stays.
@@ -879,20 +935,28 @@ impl Project {
             }
             entry.status = ChildStatus::Failed;
         }
+    }
+
+    /// Records a successful exit that its policy does not restart as stopped.
+    async fn cascade_stop(&self, key: &str) {
+        let mut inner = self.inner.lock().await;
+        inner.restarts.remove(key);
+        self.stop_with_dependents(&mut inner, key, format!("supervisor:{key}"))
+            .await;
+        if let Some(entry) = inner.state.containers.get_mut(key) {
+            entry.status = ChildStatus::Stopped;
+            entry.last_error = None;
+        }
         let snapshot = inner.state.clone();
         drop(inner);
         let _ = self.store.save(&snapshot);
     }
 
-    /// Records a successful exit that its policy does not restart as stopped.
-    async fn cascade_stop(&self, key: &str) {
-        self.stop_with_dependents(key).await;
-        self.mark(key, ChildStatus::Stopped, None).await;
-    }
-
-    async fn stop_with_dependents(&self, key: &str) {
-        self.inner.lock().await.restarts.remove(key);
-
+    /// The supervisor's `down` of `key` and its dependents, under the held lock. A dependent that
+    /// failed stays `failed`: the stop of what it depends on does not turn its failure into a clean
+    /// stop. One that had already failed keeps its error, and one that exited unsuccessfully and is
+    /// not reaped yet gets the reason of its own exit.
+    async fn stop_with_dependents(&self, inner: &mut Inner, key: &str, operation_id: String) {
         // Cascade through the same path a targeted `down` takes: it stops
         // the dependents first and ends on the dead container itself, which
         // fires its `post_run` and drops it from the map. Leaving dependents
@@ -907,7 +971,37 @@ impl Project {
                 Tone::Warn,
             );
         }
-        self.down(Some(key), format!("supervisor:{key}")).await;
+        // (dependent, the reason of its own exit if it is not reaped yet)
+        let failed: Vec<(String, Option<String>)> = dependents
+            .into_iter()
+            .filter_map(|dependent| match inner.children.get(&dependent) {
+                Some(child) => match child.poll() {
+                    crate::process::Outcome::Exited(status) => {
+                        let (clean, reason) =
+                            Self::exit_reason(status, child.seal_failure().as_ref());
+                        (!clean).then_some((dependent, Some(reason)))
+                    }
+                    crate::process::Outcome::Running | crate::process::Outcome::Unknown => None,
+                },
+                None => inner
+                    .state
+                    .containers
+                    .get(&dependent)
+                    .is_some_and(|record| record.status == ChildStatus::Failed)
+                    .then_some((dependent, None)),
+            })
+            .collect();
+        self.down_locked(inner, Some(key), operation_id).await;
+        for (dependent, reason) in failed {
+            if let Some(record) = inner.state.containers.get_mut(&dependent) {
+                if let Some(reason) = reason
+                    && !lifecycle::holds_permanent_error(Some(record))
+                {
+                    record.last_error = Some(reason);
+                }
+                record.status = ChildStatus::Failed;
+            }
+        }
     }
 
     /// This container's declared answer to exiting after it was ready. A
@@ -933,19 +1027,6 @@ impl Project {
             &format!("{key} {}: giving up", Self::exhausted_reason(max_attempts)),
             Tone::Warn,
         );
-    }
-
-    /// Writes a container's status and persists it on the same path, which is
-    /// the rule the whole module is built on.
-    async fn mark(&self, key: &str, status: ChildStatus, last_error: Option<String>) {
-        let mut inner = self.inner.lock().await;
-        if let Some(entry) = inner.state.containers.get_mut(key) {
-            entry.status = status;
-            entry.last_error = last_error;
-        }
-        let snapshot = inner.state.clone();
-        drop(inner);
-        let _ = self.store.save(&snapshot);
     }
 
     /// Fatal registration rejection, if the engine refused this daemon —
@@ -2665,13 +2746,28 @@ impl Project {
     }
 
     pub async fn down(&self, target: Option<&str>, operation_id: String) -> OpResult {
+        let mut inner = self.inner.lock().await;
+        let result = self.down_locked(&mut inner, target, operation_id).await;
+        let snapshot = inner.state.clone();
+        drop(inner);
+        let _ = self.store.save(&snapshot);
+        result
+    }
+
+    /// [`Self::down`] under the held lock. The caller saves the state, after any change that must
+    /// come with the stop.
+    async fn down_locked(
+        &self,
+        inner: &mut Inner,
+        target: Option<&str>,
+        operation_id: String,
+    ) -> OpResult {
         let package_cache = self.package_cache();
         let empty_env_diagnostics = crate::config::EmptyEnvDiagnostics::default();
-        let mut inner = self.inner.lock().await;
         inner.restarts.operator_took_control(target);
         let Inner {
             children, state, ..
-        } = &mut *inner;
+        } = inner;
         let file = self.file.read().await;
 
         let ctx = LifecycleCtx {
@@ -2690,13 +2786,7 @@ impl Project {
             legacy_vms: &self.legacy_vms,
         };
 
-        let result =
-            lifecycle::down(&ctx, children, &mut state.containers, target, operation_id).await;
-
-        let snapshot = state.clone();
-        drop(inner);
-        let _ = self.store.save(&snapshot);
-        result
+        lifecycle::down(&ctx, children, &mut state.containers, target, operation_id).await
     }
 
     /// Current state of every declared container, for `compose::status`.
@@ -3464,9 +3554,13 @@ mod sealed_tests {
     }
 
     async fn until_ended(project: &Project) {
+        until_key_ended(project, "api").await;
+    }
+
+    async fn until_key_ended(project: &Project, key: &str) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while !matches!(
-            project.inner.lock().await.children["api"].poll(),
+            project.inner.lock().await.children[key].poll(),
             crate::process::Outcome::Exited(_)
         ) {
             assert!(
@@ -3516,6 +3610,209 @@ mod sealed_tests {
                 .get("api")
                 .is_some_and(|attempt| attempt.due.is_some()),
             "no retry is due"
+        );
+    }
+
+    type Seen = BTreeMap<String, Vec<(ChildStatus, Option<String>)>>;
+
+    /// Each state and `last_error` of `keys` that `compose::status` shows while `work` runs,
+    /// once per change. The reader asks again as soon as the lock is free.
+    async fn states_seen_during(
+        project: &Arc<Project>,
+        keys: &[&str],
+        work: impl std::future::Future<Output = ()>,
+    ) -> Seen {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let done = Arc::new(AtomicBool::new(false));
+        let reader = tokio::spawn({
+            let (project, done) = (project.clone(), done.clone());
+            let keys: Vec<String> = keys.iter().map(|key| key.to_string()).collect();
+            async move {
+                let mut seen = Seen::new();
+                loop {
+                    let last = done.load(Ordering::SeqCst);
+                    for status in project.status().await.unwrap() {
+                        if keys.contains(&status.container) {
+                            let states = seen.entry(status.container).or_default();
+                            let now = (status.state, status.last_error);
+                            if states.last() != Some(&now) {
+                                states.push(now);
+                            }
+                        }
+                    }
+                    if last {
+                        return seen;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        tokio::task::yield_now().await;
+        work.await;
+        done.store(true, Ordering::SeqCst);
+        reader.await.unwrap()
+    }
+
+    /// Whether the first final state in `states` is the last one seen: no `stopped` or `failed`
+    /// that a later state or error replaces.
+    fn settles_once(states: &[(ChildStatus, Option<String>)]) -> bool {
+        states
+            .iter()
+            .position(|(state, _)| matches!(state, ChildStatus::Stopped | ChildStatus::Failed))
+            .is_some_and(|at| at + 1 == states.len())
+    }
+
+    /// Soak test S2: a sealed workload that exits with code 3 shows `failed` with its code to
+    /// every `compose::status` reader, never a clean `stopped` first. `web`, which starts after
+    /// it, shows `stopped` once.
+    #[tokio::test]
+    async fn a_failed_workload_shows_no_clean_stop_before_its_failure() {
+        let (_dir, project) = sealed_project_with("", WEB_AFTER_API, &exits_by_itself()).await;
+        add_running_web(&project, &crate::fx::seal::run::tests::Fake::new()).await;
+        until_ended(&project).await;
+        let seen =
+            states_seen_during(&project, &["api", "web"], project.reap_unexpected_exits()).await;
+        assert!(settles_once(&seen["api"]), "{seen:?}");
+        let ended = "ended: FX_SEAL_WORKLOAD_EXITED: the sealed workload exited with code 3";
+        assert_eq!(
+            seen["api"].last(),
+            Some(&(ChildStatus::Failed, Some(ended.to_string()))),
+            "{seen:?}"
+        );
+        assert!(settles_once(&seen["web"]), "{seen:?}");
+        assert_eq!(
+            seen["web"].last(),
+            Some(&(ChildStatus::Stopped, None)),
+            "{seen:?}"
+        );
+    }
+
+    /// A worker that does not register again after a reconnect shows `failed` to every reader,
+    /// never a clean `stopped` first.
+    #[tokio::test]
+    async fn a_worker_lost_in_a_reconnect_shows_no_clean_stop_before_its_failure() {
+        let fake = crate::fx::seal::run::tests::Fake::new();
+        let (_dir, project) = sealed_project(", startup_timeout: 50ms", &fake).await;
+        let seen =
+            states_seen_during(&project, &["api"], project.reconcile_after_reconnect()).await;
+        assert!(settles_once(&seen["api"]), "{seen:?}");
+        let lost = "did not register again after the engine reconnect";
+        assert_eq!(
+            seen["api"].last(),
+            Some(&(ChildStatus::Failed, Some(lost.to_string()))),
+            "{seen:?}"
+        );
+    }
+
+    /// A supervisor that gives up after a refused restart shows one final state and error: not
+    /// the error of the attempt, then a clean `stopped`, then the reason it gave up.
+    #[tokio::test]
+    async fn a_supervisor_that_gives_up_shows_one_final_state() {
+        let fake = crate::fx::seal::run::tests::Fake::new();
+        let (_dir, project) = sealed_project(", restart: always", &fake).await;
+        end_sealed_run(&project).await;
+        let seen = states_seen_during(&project, &["api"], project.reap_unexpected_exits()).await;
+        assert!(settles_once(&seen["api"]), "{seen:?}");
+        let (state, error) = seen["api"].last().unwrap();
+        assert_eq!(*state, ChildStatus::Failed, "{seen:?}");
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.contains(crate::fx::seal::checks::NEEDS_MANAGED_ENGINE)),
+            "{seen:?}"
+        );
+    }
+
+    /// A dependent that exits in the same tick as what it depends on shows the reason of its own
+    /// exit, once: the cascade of its dependency does not turn it into a clean stop, and its
+    /// restart policy does not start it while that dependency fails.
+    #[tokio::test]
+    async fn a_dependent_that_exits_with_its_dependency_keeps_its_own_failure() {
+        let web_restarts = "  web: {worker: path://./web, start_after: [api], fx: {sealed: true}, \
+                            restart: always}\n";
+        let (_dir, project) = sealed_project_with("", web_restarts, &exits_by_itself()).await;
+        add_running_web(&project, &exits_by_itself()).await;
+        until_key_ended(&project, "api").await;
+        until_key_ended(&project, "web").await;
+        let seen =
+            states_seen_during(&project, &["api", "web"], project.reap_unexpected_exits()).await;
+        let ended = "ended: FX_SEAL_WORKLOAD_EXITED: the sealed workload exited with code 3";
+        for key in ["api", "web"] {
+            assert!(settles_once(&seen[key]), "{seen:?}");
+            assert_eq!(
+                seen[key].last(),
+                Some(&(ChildStatus::Failed, Some(ended.to_string()))),
+                "{seen:?}"
+            );
+        }
+        let inner = project.inner.lock().await;
+        assert!(
+            !inner.restarts.attempts.contains_key("web"),
+            "web restarted"
+        );
+    }
+
+    /// A dependent that had already failed, and no longer runs, stays `failed` with its own error
+    /// when what it depends on fails.
+    #[tokio::test]
+    async fn a_failed_dependent_stays_failed_when_its_dependency_fails() {
+        let (_dir, project) = sealed_project_with("", WEB_AFTER_API, &exits_by_itself()).await;
+        project.inner.lock().await.state.containers.insert(
+            "web".into(),
+            crate::state::ChildRecord {
+                pid: None,
+                birth: None,
+                vm: None,
+                status: ChildStatus::Failed,
+                started_at: 0,
+                last_error: Some("did not stay up after 1 restart attempts".into()),
+                sealed_run: None,
+                last_sealed_run: None,
+            },
+        );
+        until_ended(&project).await;
+        let seen = states_seen_during(&project, &["web"], project.reap_unexpected_exits()).await;
+        assert_eq!(
+            seen["web"],
+            [(
+                ChildStatus::Failed,
+                Some("did not stay up after 1 restart attempts".to_string())
+            )],
+            "{seen:?}"
+        );
+    }
+
+    /// A dependent that the reconnect's `down` of what it depends on stopped shows `stopped`
+    /// once: the reconnect does not fail it after.
+    #[tokio::test]
+    async fn a_reconnect_leaves_the_dependent_of_a_lost_worker_stopped() {
+        use crate::fx::seal::run::tests::Fake;
+        let (_dir, project) = sealed_project_with(
+            ", startup_timeout: 50ms",
+            "  web: {worker: path://./web, start_after: [api], fx: {sealed: true}, \
+             startup_timeout: 50ms}\n",
+            &Fake::new(),
+        )
+        .await;
+        add_running_web(&project, &Fake::new()).await;
+        let seen = states_seen_during(
+            &project,
+            &["api", "web"],
+            project.reconcile_after_reconnect(),
+        )
+        .await;
+        assert!(settles_once(&seen["api"]), "{seen:?}");
+        assert!(settles_once(&seen["web"]), "{seen:?}");
+        let lost = "did not register again after the engine reconnect";
+        assert_eq!(
+            seen["api"].last(),
+            Some(&(ChildStatus::Failed, Some(lost.to_string()))),
+            "{seen:?}"
+        );
+        assert_eq!(
+            seen["web"].last(),
+            Some(&(ChildStatus::Stopped, None)),
+            "{seen:?}"
         );
     }
 
