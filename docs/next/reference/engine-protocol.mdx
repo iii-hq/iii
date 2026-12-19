@@ -1621,11 +1621,13 @@ containers:
 ```
 
 Compose ships `read-only` (reads at `declared` or above) and `enforced` (all effects at `enforced`
-or above). Both allow all connections. The built-in names cannot be redefined. An assignment
-must be nonempty, with no duplicate or undefined names. Compose validates the config before
-launch and puts the resolved, ordered blocks in `III_FX` beside the existing trust ceiling.
-Host starts, VM starts, and restarts use the same configuration. Without an assignment, Compose
-still sends only the ceiling.
+or above). Both allow all connections. The built-in names cannot be redefined. An assignment must be
+nonempty, with no duplicate or undefined names. Compose validates the config before launch and puts
+the resolved, ordered blocks in `III_FX` beside the existing trust ceiling. Host starts, VM starts,
+and restarts use the same configuration. Without an assignment, Compose still sends only the
+ceiling. After a worker with an assignment registers, Compose checks that the engine holds tiers for
+it. It stops a worker whose SDK ignores `III_FX` with `FX_TIERS_NOT_APPLIED`. See
+[Compose worker tiers](../using-iii/compose#worker-tiers).
 
 For a manually started worker, give the SDK a tiers-only `fx` option or set `III_FX` with `tiers` and/or
 `ceiling`. For example, this tier grants reads, requires at least `declared` evidence, and permits

@@ -72,8 +72,9 @@ pub const EVIDENCE_UNDELIVERED: &str = "FX_SEAL_EVIDENCE_UNDELIVERED";
 /// The engine's code for a breach it holds in memory only: it could not write it to disk.
 pub const BREACH_NOT_PERSISTED: &str = "FX_BREACH_NOT_PERSISTED";
 
-/// The refusals that a retry cannot change: no `restart:` attempt follows them.
-pub const PERMANENT: [&str; 16] = [
+/// The refusals that a retry cannot change: no `restart:` attempt follows them. One is not a
+/// seal's: [`crate::fx::trust::TIERS_NOT_APPLIED`].
+pub const PERMANENT: [&str; 17] = [
     NEEDS_MANAGED_ENGINE,
     ADAPTER_UNSUPPORTED,
     NOT_COMPILED,
@@ -90,6 +91,7 @@ pub const PERMANENT: [&str; 16] = [
     NEEDS_VM,
     EVIDENCE_UNDELIVERED,
     BREACH_NOT_PERSISTED,
+    crate::fx::trust::TIERS_NOT_APPLIED,
 ];
 
 /// Why a sealed start does not go on. `code` is one of the constants of this module or an

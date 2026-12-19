@@ -6315,3 +6315,6 @@ mod adapter_restart_tests {
 
 #[cfg(test)]
 mod status_tests;
+
+#[cfg(test)]
+mod tiers_tests;

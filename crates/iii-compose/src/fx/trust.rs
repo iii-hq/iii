@@ -30,6 +30,10 @@ use crate::registry::DEFAULT_REGISTRY;
 /// The author whose packages compose always trusts: iii's own organization.
 pub const TRUSTED_AUTHOR: &str = "iii";
 
+/// A worker with `fx.tiers` registered, but the engine holds no tiers for it: its SDK does not
+/// read `III_FX`. Compose stops it, and no `restart:` attempt follows.
+pub const TIERS_NOT_APPLIED: &str = "FX_TIERS_NOT_APPLIED";
+
 /// The highest grade a worker's functions can have: what compose puts in `III_FX`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ceiling {
