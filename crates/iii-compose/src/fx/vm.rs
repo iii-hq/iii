@@ -1349,7 +1349,8 @@ mod tests {
         assert_eq!(
             rust_env(),
             "export PATH='/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'\n\
-             export HOME='/root'\nexport RUSTUP_HOME='/usr/local/rustup'\nexport CARGO_HOME='/usr/local/cargo'\n"
+             export HOME='/root'\nexport RUSTUP_HOME='/usr/local/rustup'\nexport CARGO_HOME='/usr/local/cargo'\n\
+             export RUSTC_WRAPPER=''\nexport RUSTC_WORKSPACE_WRAPPER=''\n"
         );
     }
 
