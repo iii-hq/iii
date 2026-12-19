@@ -992,10 +992,13 @@ daemon). See
 #### While a change holds the project
 
 An `up`, another change, or a supervised restart holds the project until it ends, through the
-builds, image pulls, and starts of its workers. That can take minutes. `compose::status` waits up to
-2 seconds for a current snapshot. When the project is still held, the call fails with `PROJECT_BUSY`
-and gives no rows that are older than a current snapshot. The `details` of the error say what holds
-the project:
+builds, image pulls, and starts of its workers. That can take minutes. When a worker fails or stops
+at run time, the supervisor holds the project until the worker's dependents are stopped too. A
+whole-project `compose::restart`, or a `compose::update` that restarts the project, holds it from
+its stop to the end of its start, so `compose::status` never shows its workers `stopped` between
+the two. `compose::status` waits up to 2 seconds for a current snapshot. When the project is still
+held, the call fails with `PROJECT_BUSY` and gives no rows that are older than a current snapshot.
+The `details` of the error say what holds the project:
 
 | Field          | Description                                                                                                                                                                                                                                |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -1044,7 +1047,7 @@ happens, follow the operation with `compose::operation operation_id=<id> events=
 | `ready`      | Registered in the engine under `(namespace, container)`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `restarting` | Waiting for the next configured retry. No process or PID is active.                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `failed`     | Exited unsuccessfully with no eligible retry, exhausted its retries, failed to start during `up` or a restart before it registered (a failed `pre_run` hook included), or did not register again within its `startup_timeout` after an engine reconnect and was stopped. After a daemon restart, also a worker that exited while the daemon was away or while it was being adopted, or whose live PID Compose cannot prove is the one it started. That process is left running and never signalled. `last_error` says why. |
-| `stopped`    | Stopped by the daemon, or exited successfully without an eligible restart.                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `stopped`    | Stopped by the daemon, or exited successfully without an eligible restart. A dependent that the supervisor stopped has a `last_error` that names why.                                                                                                                                                                                                                                                                                                                                                                      |
 
 ### Listing processes
 
