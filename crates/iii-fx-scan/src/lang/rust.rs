@@ -960,6 +960,24 @@ pub(crate) fn self_field(expression: N) -> Option<(String, String)> {
                     .to_string(),
             };
             if bound == name {
+                // A later `let` or assignment of the name before the expression gives it another value.
+                let changed = function.walk().any(|other| {
+                    other.start() > node.start()
+                        && other.start() < expression.start()
+                        && match other.kind() {
+                            "let_declaration" => other.field("pattern").is_some_and(|p| {
+                                p.walk()
+                                    .any(|n| n.kind() == "identifier" && n.text() == name)
+                            }),
+                            "assignment_expression" | "compound_assignment_expr" => {
+                                other.field("left").is_some_and(|l| l.text() == name)
+                            }
+                            _ => false,
+                        }
+                });
+                if changed {
+                    return None;
+                }
                 let field_name = match field.field("name") {
                     Some(n) => n.text(),
                     None => bound,

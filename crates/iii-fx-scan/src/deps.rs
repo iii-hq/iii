@@ -116,6 +116,14 @@ fn relative(from: &Path, to: &Path) -> String {
     parts.join("/")
 }
 
+/// The Cargo.toml of the folder `dir`, by its real path, when that file is in
+/// `repository`: a Cargo.toml that links out of the repository is not read.
+fn manifest_in(dir: &Path, repository: &Path) -> Option<PathBuf> {
+    fs::canonicalize(dir.join("Cargo.toml"))
+        .ok()
+        .filter(|file| file.starts_with(repository) && file.is_file())
+}
+
 fn read_toml(path: &Path) -> Result<toml::Table> {
     let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     text.parse::<toml::Table>()
@@ -144,20 +152,19 @@ fn workspace_of(
         let Ok(root) = fs::canonicalize(join(dir, named)) else {
             return Ok(None);
         };
-        let file = root.join("Cargo.toml");
-        if !root.starts_with(repository) || !file.is_file() {
-            return Ok(None);
-        }
-        return Ok(Some((root, read_toml(&file)?)));
+        let file = manifest_in(&root, repository).filter(|_| root.starts_with(repository));
+        return match file {
+            Some(file) => Ok(Some((root, read_toml(&file)?))),
+            None => Ok(None),
+        };
     }
     for folder in dir.ancestors() {
         if !folder.starts_with(repository) {
             break;
         }
-        let manifest = folder.join("Cargo.toml");
-        if !manifest.is_file() {
+        let Some(manifest) = manifest_in(folder, repository) else {
             continue;
-        }
+        };
         let table = read_toml(&manifest)?;
         if table.get("workspace").is_some_and(toml::Value::is_table) {
             return Ok(Some((folder.to_path_buf(), table)));
@@ -199,7 +206,10 @@ pub(crate) fn path_dependencies(folder: &Path) -> Result<Vec<Dependency>> {
     let mut out = Vec::new();
     let mut todo = VecDeque::from([worker.clone()]);
     while let Some(dir) = todo.pop_front() {
-        let manifest = read_toml(&dir.join("Cargo.toml"))?;
+        let Some(manifest) = manifest_in(&dir, &repository) else {
+            continue; // the worker's own Cargo.toml links out of the repository
+        };
+        let manifest = read_toml(&manifest)?;
         // Read once, at the first `{ workspace = true }`.
         let mut workspace: Option<Option<(PathBuf, toml::Table)>> = None;
         for (key, spec) in tables(&manifest).into_iter().flatten() {
@@ -238,17 +248,30 @@ pub(crate) fn path_dependencies(folder: &Path) -> Result<Vec<Dependency>> {
             let skipped = prefix
                 .split('/')
                 .any(|part| SKIP.contains(&part) || (part.starts_with('.') && part != ".."));
-            if !real.starts_with(&repository) || skipped || !real.join("Cargo.toml").is_file() {
+            if !real.starts_with(&repository) || skipped {
                 continue;
             }
-            let dependency = real.join("Cargo.toml");
+            let Some(dependency) = manifest_in(&real, &repository) else {
+                continue;
+            };
+            if seen.contains(&real) {
+                // Read once; another crate can call it by another name.
+                if let Some(read) = out.iter_mut().find(|d: &&mut Dependency| d.folder == real) {
+                    read.names.push(crate_name(key));
+                    read.names.sort();
+                    read.names.dedup();
+                }
+                continue;
+            }
+            // The worker is in `seen`: at most MOST_DEPENDENCIES folders more, before a read.
+            if seen.len() > MOST_DEPENDENCIES {
+                return Ok(out);
+            }
+            seen.insert(real.clone());
             let bytes =
                 fs::read(&dependency).with_context(|| format!("read {}", dependency.display()))?;
             if crate::source::generated(&bytes) {
                 continue; // a package of `fx::generate`: its calls are bindings
-            }
-            if !seen.insert(real.clone()) {
-                continue;
             }
             let table = read_toml(&dependency)?;
             let package = table
@@ -262,9 +285,6 @@ pub(crate) fn path_dependencies(folder: &Path) -> Result<Vec<Dependency>> {
                 // In the worker folder: the scan reads its code with the worker's.
                 todo.push_back(real);
                 continue;
-            }
-            if out.len() == MOST_DEPENDENCIES {
-                return Ok(out);
             }
             let mut names = vec![crate_name(key)];
             let lib = table

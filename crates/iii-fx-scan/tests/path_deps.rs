@@ -314,7 +314,17 @@ fn a_dependency_out_of_the_repository_is_not_read() {
             ("crates/ui/src/lib.rs", UI_LIB),
         ],
     );
-    for root in [&up, &absolute, &linked, &loose] {
+    // A temp folder in a checkout has a repository: the `loose` case then reads `crates/ui`.
+    let in_checkout = loose
+        .ancestors()
+        .any(|dir| fs::symlink_metadata(dir.join(".git")).is_ok());
+    let roots = if in_checkout {
+        eprintln!("the temp folder is in a repository: no check of a worker in no repository");
+        vec![&up, &absolute, &linked]
+    } else {
+        vec![&up, &absolute, &linked, &loose]
+    };
+    for root in roots {
         let found = scan_json(&root.join("w"));
         assert_eq!(
             found["functions"],
@@ -746,4 +756,184 @@ fn inner_vendored_sdk_and_test_code_of_dependencies() {
         json!([["crates/inner/src/lib.rs", 2, 2]]),
         "read once, as the worker's: {found:#}"
     );
+}
+
+/// A Cargo.toml that links out of the repository is not read, as a folder
+/// that links out of it.
+#[cfg(unix)]
+#[test]
+fn a_cargo_toml_that_links_out_is_not_read() {
+    use std::os::unix::fs::symlink;
+    let base = base();
+    let outside = repository(
+        &base,
+        "outside-toml",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"far\"\n\n[dependencies]\nfar = { path = \"far\" }\n",
+            ),
+            ("far/Cargo.toml", UI_TOML),
+            ("far/src/lib.rs", UI_LIB),
+        ],
+    );
+    let root = repository(&base, "toml-link", &console_ui_files());
+    fs::remove_file(root.join("crates/ui/Cargo.toml")).expect("remove");
+    symlink(
+        outside.join("Cargo.toml"),
+        root.join("crates/ui/Cargo.toml"),
+    )
+    .expect("link");
+    let found = scan_json(&root.join("w"));
+    assert!(
+        found["functions"].get("w::ui-content").is_none(),
+        "{found:#}"
+    );
+}
+
+/// Two crates that call one path dependency by two names: it is read once,
+/// and a call by either name is a call of its code.
+#[test]
+fn a_dependency_keeps_each_name_that_calls_it() {
+    let base = base();
+    let root = repository(
+        &base,
+        "aliases",
+        &[
+            (".git/", ""),
+            (
+                "w/Cargo.toml",
+                "[package]\nname = \"w\"\n\n[dependencies]\nmid = { path = \"../crates/mid\" }\nfirst = { path = \"../crates/ui\", package = \"my-ui\" }\n",
+            ),
+            (
+                "w/src/main.rs",
+                "fn main() {\n    iii.register_function(\"w::own\", RegisterFunction::new(own));\n}\n\nfn own(input: In) -> Out {\n    mid::go(input)\n}\n",
+            ),
+            (
+                "crates/mid/Cargo.toml",
+                "[package]\nname = \"mid\"\n\n[dependencies]\nsecond = { path = \"../ui\", package = \"my-ui\" }\n",
+            ),
+            (
+                "crates/mid/src/lib.rs",
+                "pub fn go(input: In) -> Out {\n    second::fetch(input)\n}\n",
+            ),
+            ("crates/ui/Cargo.toml", UI_TOML),
+            ("crates/ui/src/lib.rs", UI_LIB),
+        ],
+    );
+    let found = scan_json(&root.join("w"));
+    assert_eq!(
+        callers(&found, "state::get"),
+        Some(json!(["w::own"])),
+        "{found:#}"
+    );
+}
+
+/// A constant of a path dependency does not replace the worker's constant of
+/// the same name.
+#[test]
+fn a_constant_of_a_dependency_keeps_the_worker_constant() {
+    let base = base();
+    let root = repository(
+        &base,
+        "constants",
+        &[
+            (".git/", ""),
+            ("w/Cargo.toml", WORKER_TOML),
+            (
+                "w/src/main.rs",
+                "const ID: &str = \"w::real\";\n\nfn main() {\n    iii.register_function(ID, RegisterFunction::new(|x| x));\n}\n",
+            ),
+            ("crates/ui/Cargo.toml", UI_TOML),
+            (
+                "crates/ui/src/lib.rs",
+                "const ID: &str = \"dep::other\";\n\npub fn id() -> &'static str {\n    ID\n}\n",
+            ),
+        ],
+    );
+    let found = scan_json(&root.join("w"));
+    assert_eq!(ids(&found), ["w::real"], "{found:#}");
+}
+
+/// A type of the worker and a type of a path dependency with one name: the
+/// field values of the other crate are not ids of the registration.
+#[test]
+fn field_values_are_of_the_crate_of_the_registration() {
+    let base = base();
+    let root = repository(
+        &base,
+        "field-crates",
+        &[
+            (".git/", ""),
+            ("w/Cargo.toml", WORKER_TOML),
+            (
+                "w/src/main.rs",
+                "struct Config { id: String }\n\nimpl Config {\n    fn register(&self, iii: &IIIClient) {\n        iii.register_function(self.id.clone(), RegisterFunction::new(|x| x));\n    }\n}\n\nfn main() {\n    let c = Config { id: \"w::real\".to_string() };\n    c.register(&iii);\n}\n",
+            ),
+            ("crates/ui/Cargo.toml", UI_TOML),
+            (
+                "crates/ui/src/lib.rs",
+                "pub struct Config { id: String }\n\npub fn make() -> Config {\n    Config { id: \"dep::other\".to_string() }\n}\n",
+            ),
+        ],
+    );
+    let found = scan_json(&root.join("w"));
+    assert_eq!(ids(&found), ["w::real"], "{found:#}");
+}
+
+/// More format and helper cases: one parameter twice; a helper that changes
+/// the parameter before it passes it on; a field binding that a later `let`
+/// changes; and a private helper registration with two callers.
+#[test]
+fn format_parameters_bindings_and_private() {
+    let base = base();
+    let root = repository(
+        &base,
+        "more",
+        &[(
+            "w/src/main.rs",
+            r#"fn main() {
+    twice(&iii, "w");
+    relay(&iii, "w");
+    hidden(&iii, "a");
+    hidden(&iii, "b");
+}
+
+fn twice(iii: &IIIClient, worker: &str) {
+    iii.register_function(format!("{worker}::{worker}"), RegisterFunction::new(|x| x));
+}
+
+fn relay(iii: &IIIClient, mut worker: &str) {
+    worker = "other";
+    reg(iii, worker);
+}
+
+fn reg(iii: &IIIClient, worker: &str) {
+    iii.register_function(format!("{worker}::relayed"), RegisterFunction::new(|x| x));
+}
+
+fn hidden(iii: &IIIClient, worker: &str) {
+    iii.register_function(format!("{worker}::save"), RegisterFunction::new(|x| x).private());
+}
+
+struct Ui { id: String }
+
+impl Ui {
+    fn new() -> Self {
+        Ui { id: "w::field".to_string() }
+    }
+
+    fn register(&self, iii: &IIIClient) {
+        let Self { id, .. } = self;
+        let id = compute(id);
+        iii.register_function(id, RegisterFunction::new(|x| x));
+    }
+}
+"#,
+        )],
+    );
+    let found = scan_json(&root.join("w"));
+    assert_eq!(ids(&found), ["a::save", "b::save", "w::w"], "{found:#}");
+    assert_eq!(unread_lines(&found), [14, 35], "{found:#}");
+    assert_eq!(found["private"], json!(["a::save", "b::save"]), "{found:#}");
 }

@@ -136,7 +136,10 @@ struct Scanner<'a> {
     files: &'a [Source],
     langs: Vec<Lang>,
     roots: Vec<N<'a>>,
-    constants: HashMap<String, String>,
+    /// The constants of each crate: the worker first, then each path dependency.
+    constants: Vec<HashMap<String, String>>,
+    /// The crate of each file: an index in `constants`.
+    crate_of: Vec<usize>,
     definitions: HashMap<Key, Vec<At<'a>>>,
     /// The calls by the keys of the name they call (see [`Lang::callee_keys`]).
     calls_by_key: HashMap<Key, Vec<At<'a>>>,
@@ -163,7 +166,8 @@ impl<'a> Scanner<'a> {
                 .iter()
                 .map(|src| N::new(src.root(), &src.code))
                 .collect(),
-            constants: HashMap::new(),
+            constants: vec![HashMap::new()],
+            crate_of: vec![0; files.len()],
             definitions: HashMap::new(),
             calls_by_key: HashMap::new(),
             held: Held::default(),
@@ -191,10 +195,23 @@ impl<'a> Scanner<'a> {
         }
         let written = text(value);
         let name = last_part(last_part(&written, "::"), ".");
-        if let Some(constant) = self.constants.get(name) {
-            return (Some(constant.clone()), "constant");
+        if let Some(constant) = self.constant(file, name) {
+            return (Some(constant), "constant");
         }
         (None, "not known")
+    }
+
+    /// The value of the constant `name` for code in `file`: the one of its own
+    /// crate (the worker, or one path dependency), else the one value that the
+    /// other crates give it. A dependency's constant does not replace the worker's.
+    fn constant(&self, file: usize, name: &str) -> Option<String> {
+        let own = self.crate_of.get(file).copied().unwrap_or(0);
+        if let Some(value) = self.constants.get(own).and_then(|c| c.get(name)) {
+            return Some(value.clone());
+        }
+        let mut values = self.constants.iter().filter_map(|c| c.get(name));
+        let first = values.next()?;
+        values.all(|value| value == first).then(|| first.clone())
     }
 
     /// When the id is a parameter of a helper: (caller file, caller call, argument) for each call
@@ -317,7 +334,16 @@ impl<'a> Scanner<'a> {
             };
             for (caller_file, caller, argument, caller_weak) in steps {
                 let weak = weak || caller_weak;
+                // A parameter that the caller's function changes before the call is not passed on.
+                let changed = argument.is_some_and(|a| {
+                    let lang = self.langs[caller_file];
+                    let a = lang.unwrap(Some(a)).unwrap_or(a);
+                    a.kind() == "identifier"
+                        && enclosing_function(caller, lang)
+                            .is_some_and(|f| rebound(f, caller, &a.text(), lang))
+                });
                 let passed_on = depth < HELPER_STEPS
+                    && !changed
                     && argument.is_some_and(|a| self.resolve(caller_file, Some(a)).0.is_none())
                     && !self.one_step(caller_file, caller, argument).is_empty();
                 if !passed_on {
@@ -351,8 +377,9 @@ impl<'a> Scanner<'a> {
     ///                                         the function; a handler that is a parameter of the
     ///                                         function is the caller's call, as a helper's
     /// self.id, let Self { id, .. } = self     a field of `self`: each value that the code gives the
-    ///                                         field of that type (see `field_values`), each one read
-    ///                                         as above; the handler is the registration's
+    ///                                         field of that type in the crate of the registration
+    ///                                         (see `field_values`), each one read as above; the
+    ///                                         handler is the registration's
     /// ```
     ///
     /// So `ConsoleUi::new("state")`, which sets the field to
@@ -382,8 +409,12 @@ impl<'a> Scanner<'a> {
         }
         let (owner, field) = crate::lang::self_field(value)?;
         let mut ids = Ids::default();
+        // The values of the type in the crate of the registration: another crate
+        // can have a type of the same name.
         for (value_file, &root) in self.roots.iter().enumerate() {
-            if self.langs[value_file] != Lang::Rust {
+            if self.langs[value_file] != Lang::Rust
+                || self.crate_of[value_file] != self.crate_of[file]
+            {
                 continue;
             }
             for value in crate::lang::field_values(root, &owner, &field) {
@@ -428,8 +459,8 @@ impl<'a> Scanner<'a> {
         let pieces: Vec<Piece> = pieces
             .into_iter()
             .map(|piece| match piece {
-                Piece::Name(name) => match self.constants.get(&name) {
-                    Some(constant) => Piece::Text(constant.clone()),
+                Piece::Name(name) => match self.constant(file, &name) {
+                    Some(constant) => Piece::Text(constant),
                     None => Piece::Name(name),
                 },
                 piece => piece,
@@ -444,13 +475,16 @@ impl<'a> Scanner<'a> {
                 })
                 .collect()
         };
-        let holes: Vec<&String> = pieces
+        // `{worker}::{worker}` has one parameter.
+        let mut holes: Vec<&String> = pieces
             .iter()
             .filter_map(|piece| match piece {
                 Piece::Name(name) => Some(name),
                 Piece::Text(_) => None,
             })
             .collect();
+        holes.sort();
+        holes.dedup();
         let name = match holes.as_slice() {
             [] => {
                 ids.found.push((fill(""), None, false));
@@ -632,11 +666,16 @@ pub(crate) fn scan(
     let own = files.len();
     // The code of the local path dependencies runs in the worker too.
     let dependencies = path_dependencies(folder)?;
-    for dependency in &dependencies {
-        files.extend(dependency_sources(dependency)?);
+    let mut crate_of = vec![0; own];
+    for (index, dependency) in dependencies.iter().enumerate() {
+        let read = dependency_sources(dependency)?;
+        crate_of.extend(std::iter::repeat_n(index + 1, read.len()));
+        files.extend(read);
     }
     let files = files;
     let mut s = Scanner::new(&files);
+    s.constants = vec![HashMap::new(); dependencies.len() + 1];
+    s.crate_of = crate_of;
     // The constants with two values or more: the scan keeps one of them.
     let mut ambiguous = HashSet::new();
 
@@ -743,7 +782,7 @@ pub(crate) fn scan(
     for (file, &root) in s.roots.clone().iter().enumerate() {
         let lang = s.langs[file];
         for (name, value) in lang.constants(root) {
-            if s.constants
+            if s.constants[s.crate_of[file]]
                 .insert(name.clone(), value.clone())
                 .is_some_and(|old| old != value)
             {
@@ -846,6 +885,10 @@ pub(crate) fn scan(
                 }
                 for &(unknown_file, node) in &unknown {
                     unread.push(unread_id(s.name(unknown_file), node));
+                }
+                // Each id of a private registration is private.
+                if PRIVATE.is_match(&call.text()) {
+                    private.extend(ids.iter().filter(|id| !id.is_empty()).cloned());
                 }
                 if unknown.is_empty() && ids.len() == 1 {
                     function_id = ids.pop_first();

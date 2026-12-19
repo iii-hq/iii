@@ -160,8 +160,9 @@ function: its types, its calls, and its grade.
   a folder that the scan skips on the way from the worker (`vendor`, `examples`, `tests`, a hidden
   folder), or a folder or a file whose real path (links followed) is out of the repository of the
   worker: the first folder at or above the worker with a `.git`. A worker in no repository reads no
-  path dependency. A dependency in the worker folder is code of the worker; its path dependencies
-  are read. At most 64 dependencies. A file of a dependency has the path of its real file from the
+  path dependency. A Cargo.toml that links out of the repository is not read. A dependency in the
+  worker folder is code of the worker; its path dependencies are read. At most 64 dependency
+  folders. A constant has the value of its own crate first. A file of a dependency has the path of its real file from the
   real worker folder: `../crates/console-ui/src/lib.rs`. A module named `tests` or `test`, or under
   `#[cfg(test)]`, is test code.
 - The id of a registration, and of a call to another function, is a fixed text, a constant, or a
@@ -174,10 +175,11 @@ function: its types, its calls, and its grade.
   `{name}`, `{}`, `{0}`, or `name = value`, and no spec (`{w:?}`). The caller's call is the handler
   when the handler is a parameter of the function (`RegisterFunction::new(handler)`), else the
   handler stays. A parameter that no caller passes, or that a `let` or an assignment gives another
-  value before the `format!` (not `let worker = worker.into()`), is not known. Or a field of `self`
+  value before the `format!` or before a helper passes it on (not `let worker = worker.into()`), is
+  not known. Each id of a private registration is private. Or a field of `self`
   (`self.id`, or a name of `let Self { id, .. } = self`): its ids are the values that the code
-  gives that field of the type of the `impl`, in `Type { id: value }`, `Self { id: value }`, and
-  `self.id = value`, each one a fixed text, a constant, a `format!` as above, or a parameter whose
+  gives that field of the type of the `impl` in the same crate, in `Type { id: value }`,
+  `Self { id: value }`, and `self.id = value` (a later `let` of the name is not known), each one a fixed text, a constant, a `format!` as above, or a parameter whose
   callers pass one. Then the handler of the registration is the code of each id:
   `ConsoleUi::new("state")` with `content_function_id: format!("{worker}::ui-content")` gives
   `state::ui-content`. A value that the scan cannot read makes the id of the registration one that
