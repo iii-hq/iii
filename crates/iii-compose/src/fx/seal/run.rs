@@ -195,9 +195,6 @@ pub async fn check_adapter_named(
     check_adapter_registered(transport, Duration::ZERO).await
 }
 
-/// The pause between asks of an adapter that has not registered `adapter::info` yet.
-const REGISTER_POLL: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 200 });
-
 /// [`check_adapter_named`] for a sealed start. An adapter that is up but has not registered
 /// `adapter::info` yet, which the engine answers `function_not_found`, is asked again for up to
 /// `registering` from the first such answer. The engine answers the same when no adapter runs,
@@ -208,22 +205,10 @@ pub async fn check_adapter_registered(
     registering: Duration,
 ) -> Result<(SealLimits, String), Refusal> {
     let payload = serde_json::to_value(AdapterInfoRequest {}).expect("an empty request");
-    let mut missing_since = None;
-    let answer = loop {
-        let answer = transport
-            .adapter(ADAPTER_INFO_SUFFIX, payload.clone(), CALL_TIMEOUT)
-            .await;
-        let now = tokio::time::Instant::now();
-        match answer {
-            Err(error)
-                if error.is("function_not_found")
-                    && now < *missing_since.get_or_insert(now) + registering =>
-            {
-                tokio::time::sleep(REGISTER_POLL).await;
-            }
-            answer => break answer,
-        }
-    };
+    let answer = crate::sandbox::until_registered(registering, unregistered, || {
+        transport.adapter(ADAPTER_INFO_SUFFIX, payload.clone(), CALL_TIMEOUT)
+    })
+    .await;
     let answer = answer.map_err(|error| {
         Refusal::new(
             ADAPTER_UNAVAILABLE,
@@ -757,14 +742,17 @@ impl SealedRun {
             )
         })?;
         // An adapter that just started may not have registered the start yet: the engine then
-        // ran nothing, so it is asked again, all within the start's budget.
+        // ran nothing, so it is asked again, all within the start's budget, until a shutdown.
         let deadline = tokio::time::Instant::now() + START_TIMEOUT;
-        let reply =
-            crate::sandbox::until_registered(crate::sandbox::INFO_RETRY, unregistered, || {
+        let reply = crate::sandbox::until_registered(
+            crate::sandbox::INFO_RETRY,
+            |error| unregistered(error) && !requested(&shutdown),
+            || {
                 let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                 t.adapter(WORKER_START_SEALED, payload.clone(), left)
-            })
-            .await;
+            },
+        )
+        .await;
         if requested(&shutdown) {
             let run = reply
                 .as_ref()

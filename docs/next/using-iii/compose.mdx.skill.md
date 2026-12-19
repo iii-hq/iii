@@ -1641,9 +1641,9 @@ An unconfirmed stop fails the operation, whatever `required` says. The stop stay
 the adapter says that the run ended: a later `compose::down`, `compose::remove`, restart, or `up`
 asks the adapter first, and fails with `FX_SEAL_STOP_UNCONFIRMED` until then. The adapter registers
 its functions a moment after it connects, so this ask can come first, as in an `up` after a crash:
-while the engine answers that the function asked (`adapter::info`, `worker::stop` or
-`worker::status`) is not registered, Compose asks again for up to 10 s. When the function is still
-not registered after that wait, the reason of the refusal gives its full name. `compose::remove`
+while the adapter is connected and the engine answers that the function asked (`adapter::info`,
+`worker::stop` or `worker::status`) is not registered, Compose asks again for up to 10 s. When the
+function is still not registered after that wait, the reason gives its full name. `compose::remove`
 keeps the record of the worker until then, also when the worker leaves the file: when it is added
 again, its start asks the adapter first. When the adapter says that the run ended, the last evidence
 of the run was never sent: `compose::down` and `compose::remove` fail with

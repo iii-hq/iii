@@ -456,6 +456,21 @@ async fn a_start_sealed_that_never_registers_is_refused_after_the_wait() {
     assert_eq!(fake.count("worker::start"), 0);
 }
 
+/// A shutdown ends the wait for a late `worker::start-sealed`: the engine ran nothing, so the
+/// start ends interrupted, its seal revoked, and no boot is stopped.
+#[tokio::test]
+async fn a_shutdown_ends_the_wait_for_a_late_start_sealed() {
+    let control = crate::shutdown::ShutdownController::default();
+    let interrupt = interrupt_at(WORKER_START_SEALED, &control);
+    let fake = Fake::with(move |name, payload, seen| {
+        interrupt(name, payload, seen);
+        (name == WORKER_START_SEALED).then(|| refused("function_not_found", false).unwrap())
+    });
+    let error = start_until(&fake, &control).await.err().unwrap();
+    assert!(matches!(error, StartError::Interrupted), "{error:?}");
+    assert_eq!(fake.names(), [SEAL_ARM, WORKER_START_SEALED, SEAL_REVOKE]);
+}
+
 /// A start that fails after the boot started stops it. A `worker::stop` that the adapter has not
 /// registered yet is asked again, so the stop is confirmed and the start keeps its own code.
 #[tokio::test]
