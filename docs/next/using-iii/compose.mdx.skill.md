@@ -1634,12 +1634,15 @@ example:
   adapter's role `vmm`, or the adapter's file is over the door's 256 MiB payload limit.
 
 When the run is in a jail, Compose asks the adapter why it is not in a VM, after the ready line:
-`seal_vm_unavailable` of the adapter's `adapter::info`. The run does not wait for that answer.
+`seal_vm_unavailable` of the adapter's `adapter::info`. The adapter answers for the host as it is
+when Compose asks, not for the start itself. The run does not wait for that answer.
 `compose::status` shows the reason as `vm_unavailable` from the answer on, while the run's
 `boundary` shows. When the adapter gives no reason (an adapter older than this field), or does not
 answer within 30 seconds, `vm_unavailable` says so.
 
-When Compose can open `/dev/kvm` on the host, it also prints a warning with that reason, such as:
+When Compose can open `/dev/kvm` on the host, it also prints a warning with that reason, such as the
+line below. When the run stops before the adapter answers, the warning comes with the stop, and its
+reason is `the run stopped before the adapter said why`.
 
 ```text
 orders: sealed run in a jail, not in a VM, on a host that runs VMs: root step needed again: the door does not trust this adapter's key: sudo /opt/iii/iii-door install; a jail shares the host's kernel, a weaker boundary than a VM

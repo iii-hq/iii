@@ -584,7 +584,14 @@ async fn a_run_in_a_jail_keeps_the_adapters_reason_while_the_seal_holds() {
     assert!(info > ready, "{names:?}");
     assert_eq!(run.sealed_boundary(), Some(SealBoundary::Jail));
     assert_eq!(run.vm_unavailable().as_deref(), Some(DOOR_REASON));
-    run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+    let ((), lines) =
+        crate::report::capture_daemon_lines(run.stop(SealRevokeReason::Stop, Duration::ZERO)).await;
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.contains("sealed run in a jail")),
+        "the answer gave the warning already: {lines:?}"
+    );
     assert_eq!(run.vm_unavailable(), None);
 
     let fake = with_boundary(SealBoundary::Vm, Some(DOOR_REASON));
@@ -632,6 +639,57 @@ async fn a_slow_adapter_info_does_not_hold_the_run() {
     until(|| run.vm_unavailable().is_some()).await;
     assert_eq!(run.vm_unavailable().as_deref(), Some("missing KVM device"));
     run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+}
+
+/// A stop before the adapter answered ends the ask without waiting on it, and still gives the
+/// warning, once, with no reason from the adapter: a run in a jail on a host that runs VMs always
+/// has its warning.
+#[tokio::test]
+async fn a_stop_before_the_answer_still_warns_once() {
+    let fake = Fake::timed(
+        |name, payload, _| match name {
+            WORKER_START_SEALED => Some(Ok(json!({
+                "run": {"vm_id": "vm-1", "instance": 1, "seal_id": payload["seal"]["seal_id"]},
+                "boundary": "jail",
+            }))),
+            _ => None,
+        },
+        |name, _, _| {
+            if name == "adapter::info" {
+                Duration::from_secs(600)
+            } else {
+                Duration::ZERO
+            }
+        },
+    );
+    let mut start = sealed_start();
+    start.host_runs_vms = true;
+    let ((), lines) = crate::report::capture_daemon_lines(async {
+        let run = SealedRun::start(fake.clone(), start, same_package)
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run.stop(SealRevokeReason::Stop, Duration::ZERO),
+        )
+        .await
+        .expect("the stop does not wait on the ask");
+        run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+        assert_eq!(run.vm_unavailable(), None);
+    })
+    .await;
+    let warnings: Vec<_> = lines
+        .iter()
+        .filter(|line| line.contains("sealed run in a jail"))
+        .collect();
+    assert_eq!(
+        warnings,
+        [&format!(
+            "api: sealed run in a jail, not in a VM, on a host that runs VMs: \
+             {STOPPED_BEFORE_THE_REASON}; a jail shares the host's kernel, a weaker boundary \
+             than a VM"
+        )]
+    );
 }
 
 /// On a host that runs VMs, the reason comes with a warning in the daemon's log; on a host with no

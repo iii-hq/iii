@@ -292,16 +292,24 @@ async fn why_not_vm(transport: &dyn SealTransport, worker: &str, host_runs_vms: 
     };
     let why = unavailable_reasons(&[why]).unwrap_or_default();
     if host_runs_vms {
-        crate::report::daemon_line(
-            &format!(
-                "{worker}: sealed run in a jail, not in a VM, on a host that runs VMs: {why}; a \
-                 jail shares the host's kernel, a weaker boundary than a VM"
-            ),
-            true,
-        );
+        warn_jail(worker, &why);
     }
     why
 }
+
+/// The warning of a run in a jail on a host that runs VMs, with why it is not in a VM.
+fn warn_jail(worker: &str, why: &str) {
+    crate::report::daemon_line(
+        &format!(
+            "{worker}: sealed run in a jail, not in a VM, on a host that runs VMs: {why}; a jail \
+             shares the host's kernel, a weaker boundary than a VM"
+        ),
+        true,
+    );
+}
+
+/// The reason in the warning of a run stopped before the adapter said why it is in a jail.
+const STOPPED_BEFORE_THE_REASON: &str = "the run stopped before the adapter said why";
 
 /// The name of `boundary` on the wire: `vm` or `jail`.
 fn boundary_name(boundary: SealBoundary) -> &'static str {
@@ -590,7 +598,9 @@ pub struct SealedRun {
     exit: watch::Receiver<Option<ExitStatus>>,
     tasks: StdMutex<Vec<JoinHandle<()>>>,
     /// A run in a jail: the ask for why it is not in a VM. A stop ends it first.
-    reason: Option<tokio::task::AbortHandle>,
+    reason: StdMutex<Option<JoinHandle<()>>>,
+    /// The host runs VMs: a run in a jail is a fallback, and its log has a warning.
+    host_runs_vms: bool,
 }
 
 struct Inner {
@@ -883,20 +893,20 @@ impl SealedRun {
             async move { follow_logs(inner).await }
         });
         // A run in a jail: why not in a VM, beside the run, so a slow adapter never holds it.
+        let host_runs_vms = start.host_runs_vms;
         let reason = (inner.ready.receipt.boundary == SealBoundary::Jail).then(|| {
             let inner = inner.clone();
-            let host_runs_vms = start.host_runs_vms;
             tokio::spawn(async move {
                 let why = why_not_vm(inner.transport.as_ref(), &inner.worker, host_runs_vms).await;
                 let _ = inner.vm_unavailable.set(why);
             })
-            .abort_handle()
         });
         Ok(SealedRun {
             inner,
             exit: exit_rx,
             tasks: StdMutex::new(vec![supervisor, logs]),
-            reason,
+            reason: StdMutex::new(reason),
+            host_runs_vms,
         })
     }
 
@@ -946,9 +956,15 @@ impl SealedRun {
     /// process child does not hold its frame.
     pub fn stop(&self, reason: SealRevokeReason, grace: Duration) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            // Once the seal is revoked the reason is not shown: no ask in the stop's way.
-            if let Some(ask) = &self.reason {
+            // Once the seal is revoked the reason is not shown: the ask ends here, out of the
+            // stop's way. The warning it had not given yet is given now, so it is never lost.
+            let ask = lock(&self.reason).take();
+            if let Some(ask) = ask {
                 ask.abort();
+                let _ = ask.await;
+                if self.host_runs_vms && self.inner.vm_unavailable.get().is_none() {
+                    warn_jail(&self.inner.worker, STOPPED_BEFORE_THE_REASON);
+                }
             }
             self.inner.end(reason, grace, None).await;
             self.halt_tasks().await;
@@ -975,9 +991,7 @@ impl Drop for SealedRun {
         for task in lock(&self.tasks).drain(..) {
             task.abort();
         }
-        if let Some(ask) = &self.reason {
-            ask.abort();
-        }
+        // The ask, if any, is left to end within its budget: its warning is not lost.
     }
 }
 
