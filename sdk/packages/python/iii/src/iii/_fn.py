@@ -313,11 +313,14 @@ def _kept_options(function_id: str, options: dict[str, Any]) -> dict[str, Any]:
         args_format=resolved_args,
         **({"bound": options["bound"]} if options["bound"] is not BOUND_UNSET else {}),
     )
+    from . import iii as _client  # imports this module: read when a function is defined
+
+    # With fx.publication.v1 the registration goes out only with a publication_id.
+    tagged = message.model_copy(update={"publication_id": _client._PUBLICATION_ID_SIZE_PROBE})
     try:
-        payload = _wire_json.dumps(message.model_dump(by_alias=True, exclude_none=True))
+        payload = _wire_json.dumps(tagged.model_dump(by_alias=True, exclude_none=True))
     except (TypeError, ValueError) as error:
         raise TypeError(f"@fn {function_id}: the options are not JSON: {error}") from None
-    from . import iii as _client  # imports this module: read when a function is defined
 
     size, limit = len(payload.encode("utf-8")), _client._MAX_JSON_OUTBOUND_BYTES
     if size > limit:
