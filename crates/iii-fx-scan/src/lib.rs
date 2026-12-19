@@ -126,7 +126,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-pub use deps::MOST_DEPENDENCIES;
+pub use deps::{MOST_DEPENDENCIES, path_dependency_folders};
 pub use schema::{Derived, Schemas};
 pub use source::{
     LANGUAGES, Source, language_of, path_modules, path_modules_declared, source_files, sources,

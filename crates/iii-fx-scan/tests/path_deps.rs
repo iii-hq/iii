@@ -937,3 +937,32 @@ impl Ui {
     assert_eq!(unread_lines(&found), [14, 35], "{found:#}");
     assert_eq!(found["private"], json!(["a::save", "b::save"]), "{found:#}");
 }
+
+/// The folders that the coverage instruments are the ones that the scan reads:
+/// a dependency in the worker folder and one out of it; not the SDK, not a
+/// vendored one, not a registry crate.
+#[test]
+fn the_folders_to_instrument_are_the_ones_that_the_scan_reads() {
+    let base = base();
+    let root = repository(
+        &base,
+        "folders",
+        &[
+            (".git/", ""),
+            (
+                "w/Cargo.toml",
+                "[package]\nname = \"w\"\n\n[dependencies]\ninner = { path = \"crates/inner\" }\nui = { path = \"../crates/ui\" }\nvend = { path = \"../vendor/vend\" }\niii-sdk = { path = \"../sdk/rust\" }\nserde = \"1\"\n",
+            ),
+            ("w/src/main.rs", "fn main() {}\n"),
+            ("w/crates/inner/Cargo.toml", "[package]\nname = \"inner\"\n"),
+            ("crates/ui/Cargo.toml", UI_TOML),
+            ("vendor/vend/Cargo.toml", "[package]\nname = \"vend\"\n"),
+            ("sdk/rust/Cargo.toml", "[package]\nname = \"iii-sdk\"\n"),
+        ],
+    );
+    let folders = iii_fx_scan::path_dependency_folders(&root.join("w")).expect("the folders");
+    assert_eq!(
+        folders,
+        [root.join("w/crates/inner"), root.join("crates/ui")]
+    );
+}

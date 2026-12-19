@@ -194,6 +194,23 @@ fn tables(manifest: &toml::Table) -> Vec<&toml::Table> {
 /// turn, each once, in the order that they are found. A Cargo.toml that is
 /// not TOML is an error, as a file that the scan cannot read.
 pub(crate) fn path_dependencies(folder: &Path) -> Result<Vec<Dependency>> {
+    walk(folder, &mut Vec::new())
+}
+
+/// The real folders of the path dependencies of the Rust worker in `folder`
+/// that the scan reads, in the worker folder or out of it: the crates whose
+/// code the coverage of the worker must also measure. The same bounds as the
+/// scan: no registry or git crate, no SDK, nothing out of the repository.
+pub fn path_dependency_folders(folder: &Path) -> Result<Vec<PathBuf>> {
+    let mut inner = Vec::new();
+    let out = walk(folder, &mut inner)?;
+    inner.extend(out.into_iter().map(|dependency| dependency.folder));
+    Ok(inner)
+}
+
+/// [`path_dependencies`]; `inner` gets the real folders of the dependencies
+/// in the worker folder.
+fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Vec<Dependency>> {
     if !folder.join("Cargo.toml").is_file() {
         return Ok(Vec::new());
     }
@@ -283,6 +300,7 @@ pub(crate) fn path_dependencies(folder: &Path) -> Result<Vec<Dependency>> {
             }
             if real.starts_with(&worker) {
                 // In the worker folder: the scan reads its code with the worker's.
+                inner.push(real.clone());
                 todo.push_back(real);
                 continue;
             }
