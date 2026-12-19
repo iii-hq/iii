@@ -1,9 +1,11 @@
 package iii
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -27,20 +29,19 @@ type orderedInvoke struct {
 	epoch       uint64               // zero until associated with a live connection
 	deadline    time.Time            // void calls detach from Call's context, not its deadline
 	expiry      *time.Timer
+	held        bool   // an own-function call held for its registration: deadline bounds it
+	seq         uint64 // admission order (callSeq)
 }
 
 type offlineFrame struct {
-	data        []byte
-	candidate   *orderedInvoke       // Ordinary offline call, not a policy reservation.
-	publication *functionPublication // only used for registration replay, not buffered offline
+	data      []byte
+	candidate *orderedInvoke // Ordinary offline call, not a policy reservation.
+	target    string         // the called function, when it can be this worker's
 }
 
 // queueFunctionFrameLocked keeps an ID on the same lane until all its changes and
 // invocations have left the writer. Caller holds observeMu and mu.
 func (c *Client) queueFunctionFrameLocked(id string, f observeFrame) {
-	if f.publication != nil && !f.withdrawal {
-		f.publication.ordered = true
-	}
 	c.functionOrder[id]++
 	f.epoch, f.functionID = c.epoch, id
 	c.queueObserveFrameLocked(f)
@@ -146,6 +147,9 @@ func (c *Client) sendInvoke(ctx context.Context, msg *InvokeFunctionMessage, fra
 	if err == nil && (c.terminating || (epoch != nil && (c.epoch != *epoch || c.state != StateConnected))) {
 		err = ErrNotConnected
 	}
+	var target string
+	var call *orderedInvoke
+	var origin uint64
 	if err == nil && msg.Activation == nil && defaultNamespace(msg.Namespace) == defaultNamespace(c.namespace) {
 		fn := c.wireFunctionLocked(msg.FunctionID)
 		id := msg.FunctionID
@@ -158,22 +162,34 @@ func (c *Client) sendInvoke(ctx context.Context, msg *InvokeFunctionMessage, fra
 			return changedPolicyDefinition(msg.FunctionID)
 		}
 		ordered := fn.policy || c.functionOrder[id] != 0
-		offline := epoch == nil && c.state != StateConnected
+		// Before this socket's WorkerRegistered, a call to an own function waits
+		// in the offline buffer for the function's registration.
+		offline := epoch == nil && (c.state != StateConnected || (fn.message != nil && !c.registeredOnConnection))
+		target = id
+		c.callSeq++
+		call = &orderedInvoke{frame: frame, wireID: msg.FunctionID, functionID: id, definition: policy.definition, seq: c.callSeq}
+		call.deadline, _ = ctx.Deadline()
+		if msg.InvocationID != nil {
+			call.id, call.ctx = *msg.InvocationID, ctx
+		} else {
+			call.voidPumps = started // a written frame is never released
+		}
+		if c.registeredOnConnection {
+			origin = c.epoch
+		}
 		if ordered || offline {
-			call := &orderedInvoke{frame: frame, wireID: msg.FunctionID, functionID: id, definition: policy.definition}
-			if msg.InvocationID == nil {
-				call.voidPumps = started
-			}
-			call.deadline, _ = ctx.Deadline()
-			if msg.InvocationID != nil {
-				call.id, call.ctx = *msg.InvocationID, ctx
-			}
 			if ordered {
 				err = c.admitOrderedInvokeLocked(call, fn, epoch != nil)
 			} else if c.state == StateFailed {
 				err = ErrNotConnected
 			} else {
-				c.offline = append(c.offline, offlineFrame{data: frame, candidate: call})
+				// Only a call to an own function waits for a registration, which
+				// its deadline bounds; other calls wait for the connection.
+				call.held = fn.message != nil
+				c.offline = append(c.offline, offlineFrame{data: frame, candidate: call, target: id})
+				if call.held {
+					c.watchHeldVoidLocked(call)
+				}
 			}
 			c.mu.Unlock()
 			c.observeMu.Unlock()
@@ -181,7 +197,7 @@ func (c *Client) sendInvoke(ctx context.Context, msg *InvokeFunctionMessage, fra
 		}
 	}
 	if err == nil && epoch == nil && c.state != StateConnected {
-		c.offline = append(c.offline, offlineFrame{data: frame})
+		c.offline = append(c.offline, offlineFrame{data: frame, target: target})
 		c.mu.Unlock()
 		c.observeMu.Unlock()
 		return nil
@@ -201,7 +217,7 @@ func (c *Client) sendInvoke(ctx context.Context, msg *InvokeFunctionMessage, fra
 		return ErrNotConnected
 	}
 	select {
-	case c.outbound <- outboundFrame{data: frame}:
+	case c.outbound <- outboundFrame{data: frame, target: target, invoke: call, origin: origin}:
 		return nil
 	case <-ctx.Done():
 		return remoteContextError(ctx)
@@ -308,6 +324,131 @@ func (c *Client) promoteInvokeLocked(call *orderedInvoke, fn registeredFunction)
 	c.watchHeldVoidLocked(call)
 }
 
+// waitsForRegistrationLocked: a buffered call to a function of this worker. It
+// must not reach the engine before that function's registration on the
+// connection. The caller holds mu.
+func (c *Client) waitsForRegistrationLocked(f offlineFrame) bool {
+	return f.target != "" && c.wireFunctionLocked(f.target).message != nil
+}
+
+// queueHeldCallsLocked queues the buffered calls held for WorkerRegistered behind
+// the registrations it queued: on the function lane when the target's registration
+// is there, else in helloFrames. The caller holds observeMu and mu.
+func (c *Client) queueHeldCallsLocked() {
+	for _, f := range c.offline {
+		if call := f.candidate; call != nil && !c.orderedInvokeLiveLocked(call) {
+			c.releaseOrderedInvokeLocked(call, nil)
+			continue
+		}
+		held := observeFrame{data: f.data, epoch: c.epoch, invoke: f.candidate, target: f.target, buffered: true}
+		if fn := c.wireFunctionLocked(f.target); fn.message != nil && c.functionOrder[fn.message.ID] != 0 {
+			c.queueFunctionFrameLocked(fn.message.ID, held)
+		} else {
+			c.helloFrames = append(c.helloFrames, held)
+		}
+	}
+	clear(c.offline)
+	c.offline = nil
+}
+
+// readyHelloFramesLocked hands helloFrames to connection epoch's writer. The
+// caller holds mu.
+func (c *Client) readyHelloFramesLocked(epoch uint64) {
+	if len(c.helloFrames) == 0 {
+		return
+	}
+	c.helloEpoch = epoch
+	c.helloPending.Store(true)
+	select {
+	case c.helloReady <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Client) takeHelloFrames(epoch uint64) []observeFrame {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.helloEpoch != epoch {
+		return nil
+	}
+	frames := c.helloFrames
+	c.helloFrames = nil
+	c.helloPending.Store(false)
+	return frames
+}
+
+// giveBackHelloFrames: the writer stops with frames it took and did not write.
+// Teardown ends them with the rest (discardObserveFramesLocked).
+func (c *Client) giveBackHelloFrames(frames ...observeFrame) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.helloFrames = slices.Concat(frames, c.helloFrames)
+}
+
+// returnHeldFramesLocked ends frames the writer never wrote. With reconnecting,
+// the buffered ones return to the offline buffer in admission order. The caller
+// holds mu.
+func (c *Client) returnHeldFramesLocked(frames []observeFrame, reconnecting bool) {
+	var unsent []offlineFrame
+	for _, f := range frames {
+		if reconnecting && f.buffered {
+			if call := f.invoke; call != nil && c.waitsForRegistrationLocked(offlineFrame{target: f.target}) {
+				call.held = true // back in the offline buffer: its deadline bounds it
+				c.watchHeldVoidLocked(call)
+			}
+			unsent = append(unsent, offlineFrame{data: f.data, candidate: f.invoke, target: f.target})
+			continue
+		}
+		c.finishObserveFrameLocked(f, ErrNotConnected)
+	}
+	slices.SortStableFunc(unsent, func(a, b offlineFrame) int { return cmp.Compare(a.seq(), b.seq()) })
+	c.restoreOfflineFramesLocked(unsent)
+}
+
+func (f offlineFrame) seq() uint64 {
+	if f.candidate == nil {
+		return 0
+	}
+	return f.candidate.seq
+}
+
+// holdForRegistration keeps a call to an own function, read from the shared
+// outbound channel by connection epoch's writer, behind the function's
+// registration: before WorkerRegistered in the offline buffer, after it on the
+// function lane while the registration is there. It reports whether it took f.
+func (c *Client) holdForRegistration(epoch uint64, f outboundFrame) bool {
+	c.observeMu.Lock()
+	defer c.observeMu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	fn := c.wireFunctionLocked(f.target)
+	if c.terminating || c.state != StateConnected || c.epoch != epoch || fn.message == nil {
+		return false
+	}
+	id := fn.message.ID
+	if c.registeredOnConnection && c.functionOrder[id] == 0 {
+		return false
+	}
+	call := f.invoke
+	if call != nil {
+		call.held = true // its deadline bounds it now
+	}
+	if c.registeredOnConnection {
+		c.queueFunctionFrameLocked(id, observeFrame{data: f.data, invoke: call, target: f.target, buffered: true})
+		return true
+	}
+	if call != nil {
+		c.watchHeldVoidLocked(call)
+	}
+	// Before the calls admitted after it.
+	i := len(c.offline)
+	for call != nil && i > 0 && c.offline[i-1].seq() > call.seq {
+		i--
+	}
+	c.offline = slices.Insert(c.offline, i, offlineFrame{data: f.data, candidate: call, target: f.target})
+	return true
+}
+
 func unsupportedPolicyInvoke(id, feature string) error {
 	return &InvocationError{Code: "unsupported", FunctionID: id, Message: fmt.Sprintf("the connected engine does not advertise %s, required by the owned function", feature)}
 }
@@ -348,12 +489,18 @@ func (c *Client) replayPolicyInvokesLocked() {
 }
 
 // Void calls have no waiter to remove them on timeout. They remain detached,
-// but an engine that never acknowledges cannot retain their reservations forever.
+// but an engine that never acknowledges cannot retain their reservations forever,
+// and a void call held for a registration does not outlive its timeout.
 func (c *Client) watchHeldVoidLocked(call *orderedInvoke) {
+	if call.expiry != nil {
+		call.expiry.Stop()
+	}
 	if call.id == uuid.Nil && !call.deadline.IsZero() {
 		call.expiry = time.AfterFunc(time.Until(call.deadline), func() {
 			c.mu.Lock()
-			c.discardHeldPolicyInvokesLocked(func(held *orderedInvoke) bool { return held == call }, nil)
+			match := func(held *orderedInvoke) bool { return held == call }
+			c.discardHeldPolicyInvokesLocked(match, nil)
+			c.discardOfflineCandidatesLocked(match, nil)
 			c.mu.Unlock()
 		})
 	}
@@ -412,7 +559,7 @@ func (c *Client) releaseOrderedInvokeLocked(call *orderedInvoke, err error) {
 
 func (c *Client) orderedInvokeLiveLocked(call *orderedInvoke) bool {
 	if call.id == uuid.Nil {
-		return call.definition == nil || call.deadline.IsZero() || time.Now().Before(call.deadline)
+		return (call.definition == nil && !call.held) || call.deadline.IsZero() || time.Now().Before(call.deadline)
 	}
 	return c.pending[call.id] != nil && call.ctx.Err() == nil
 }

@@ -831,6 +831,20 @@ def test_options_over_the_message_limit_fail_when_defined(monkeypatch: pytest.Mo
     assert _defined() == []
 
 
+def test_options_without_room_for_a_publication_id_fail_when_defined(monkeypatch: pytest.MonkeyPatch) -> None:
+    # An engine with fx.publication.v1 gets the registration only with the id.
+    untagged = fn_module._wire_json.dumps(
+        fn_module.RegisterFunctionMessage(id="orders::tagged", description="x" * 100).model_dump(
+            by_alias=True, exclude_none=True,
+        )
+    )
+    monkeypatch.setattr("iii.iii._MAX_JSON_OUTBOUND_BYTES", len(untagged.encode()) + 10)
+    with pytest.raises(InvocationError) as error:
+        fn(lambda data: data, function_id="orders::tagged", description="x" * 100)
+    assert error.value.code == "payload_too_large"
+    assert _defined() == []
+
+
 class Nested:
     class Input(BaseModel):
         value: int

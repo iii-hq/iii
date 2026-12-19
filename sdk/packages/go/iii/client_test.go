@@ -12,7 +12,9 @@ import (
 )
 
 // connectClient starts the client against the mock engine and waits for the connection,
-// registering cleanup. Tests get a connected client and the mock to assert on.
+// registering cleanup, and for the engine's greeting when the mock sends one: the
+// test's registrations then go out at once. Tests get a connected client and the
+// mock to assert on.
 func connectClient(t *testing.T, m *mockEngine, opts ...Option) *Client {
 	t.Helper()
 	c := New(m.url, opts...)
@@ -22,6 +24,14 @@ func connectClient(t *testing.T, m *mockEngine, opts ...Option) *Client {
 		t.Fatalf("Connect: %v", err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
+	m.mu.Lock()
+	greets := m.onConnect != nil
+	m.mu.Unlock()
+	if greets {
+		if err := c.WaitUntilRegistered(ctx); err != nil {
+			t.Fatalf("WaitUntilRegistered: %v", err)
+		}
+	}
 	return c
 }
 
@@ -62,9 +72,9 @@ func TestConnectRegistersWorkerMetadata(t *testing.T) {
 	}
 }
 
-// TestRegistrationsSentInOrderOnConnect verifies that metadata precedes functions.
-// A function that needs observe.v2 waits for WorkerRegistered,
-// which this engine never sends.
+// TestRegistrationsSentInOrderOnConnect verifies that metadata precedes functions,
+// which wait for WorkerRegistered. A function that needs observe.v2 stays
+// unregistered: this engine's WorkerRegistered lists no features.
 func TestRegistrationsSentInOrderOnConnect(t *testing.T) {
 	m := newMockEngine(t)
 	c := New(m.url)
@@ -95,7 +105,7 @@ func TestRegistrationsSentInOrderOnConnect(t *testing.T) {
 		t.Errorf("worker metadata (%d) should come first, before registrations (fn=%d)", idxMeta, idxFn)
 	}
 	if n := countRegister(m.receivedMessages(), string(MsgRegisterFunction), "hello::tick"); n != 0 {
-		t.Errorf("a private function was registered before WorkerRegistered (%d frames)", n)
+		t.Errorf("a private function was registered without observe.v2 (%d frames)", n)
 	}
 }
 

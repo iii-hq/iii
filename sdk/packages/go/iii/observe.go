@@ -310,6 +310,8 @@ type observeFrame struct {
 	invoke      *orderedInvoke
 	publication *functionPublication
 	withdrawal  bool
+	target      string // a buffered call held for registration: offlineFrame.target
+	buffered    bool   // from the offline buffer: teardown returns it there
 }
 
 // queueObserveFrameLocked hands a frame to the pump. The caller holds observeMu.
@@ -379,9 +381,15 @@ func (c *Client) observePumpStopped() bool {
 }
 
 // discardObserveFramesLocked runs after the writer has stopped, under observeMu and
-// mu. Keep only unobserves that the next connection must replay after reattachment.
+// mu. Keep only unobserves that the next connection must replay after reattachment,
+// and buffered calls the writer never took.
 func (c *Client) discardObserveFramesLocked(reconnecting bool) {
+	var unsent []observeFrame
 	discard := func(f observeFrame) {
+		if f.buffered {
+			unsent = append(unsent, f)
+			return
+		}
 		c.finishObserveFrameLocked(f, ErrNotConnected)
 		if reconnecting && f.unobserveID != "" {
 			c.pendingUnobserve = append(c.pendingUnobserve, f.unobserveID)
@@ -394,6 +402,10 @@ func (c *Client) discardObserveFramesLocked(reconnecting bool) {
 		discard(f)
 	}
 	c.observeQueue = nil
+	unsent = append(unsent, c.helloFrames...)
+	c.helloFrames = nil
+	c.helloPending.Store(false)
+	c.returnHeldFramesLocked(unsent, reconnecting)
 	c.wakeObservePump()
 }
 
@@ -481,9 +493,11 @@ func (c *Client) queueUnobserveLocked(id string, epoch uint64) {
 	}
 }
 
-// onWorkerRegistered: the engine said what it supports on this connection. With
-// observe.v2 the functions that need it, held until WorkerRegistered, are registered;
-// without it they stay unregistered (UNSUPPORTED, logged once each) and are released:
+// onWorkerRegistered: the engine said what it supports on this connection. The
+// functions, held until WorkerRegistered, are registered once each (with a
+// publication_id when the engine lists fx.publication.v1), then the calls held for
+// them go out. A function that needs observe.v2 (or function policy) the engine
+// lacks stays unregistered (UNSUPPORTED, logged once each) and is released:
 // no local dispatch, their observers removed through the removed hooks, their buffered
 // reports dropped (INACTIVE). With observe.v1
 // the observers are replayed (after the functions) and held reports flushed; without
@@ -522,17 +536,6 @@ func (c *Client) onWorkerRegistered(msg *WorkerRegisteredMessage) {
 	var warn []string
 	missing := map[string]string{}
 	for id, fn := range c.functions {
-		if !fn.policy && !c.needsV2Locked(fn) {
-			// An ordinary pre-handshake attempt was sent in legacy format.
-			// Upgrade it once only if this socket negotiated identity.
-			p := c.publishedFunctions[id]
-			if !c.engineFeatures[featureFXPublication] || (p != nil && p.token != "") {
-				continue
-			}
-			if p != nil {
-				c.retirePublicationLocked(p)
-			}
-		}
 		feature := c.missingFunctionFeatureLocked(fn)
 		if feature == "" {
 			held = append(held, fn)
@@ -546,15 +549,19 @@ func (c *Client) onWorkerRegistered(msg *WorkerRegisteredMessage) {
 	}
 	c.checkHookIDsLater(epoch)
 	slices.SortFunc(held, func(a, b registeredFunction) int { return cmp.Compare(a.message.ID, b.message.ID) })
-	// Publish held definitions before admitting dependent calls. Because the pump
+	// Publish each definition once, then the calls held for it. Because the pump
 	// only appends here, a full socket cannot block negotiation on the read loop.
 	for _, fn := range held {
 		if frame, err := prepareJSON(fn.message); err == nil {
 			if out, _, _ := c.publishFunctionLocked(fn, frame); out.data != nil {
-				c.queueFunctionFrameLocked(fn.message.ID, observeFrame{data: out.data, publication: out.publication})
+				// An ordinary registration: the writer takes it before any other frame,
+				// so later calls to the function need no ordered lane.
+				c.helloFrames = append(c.helloFrames, observeFrame{data: out.data, epoch: epoch, publication: out.publication})
 			}
 		}
 	}
+	c.queueHeldCallsLocked()
+	c.readyHelloFramesLocked(epoch)
 	c.replayPolicyInvokesLocked()
 	c.mu.Unlock()
 	slices.SortFunc(handles, func(a, b *ObserverHandle) int { return cmp.Compare(a.seq, b.seq) })

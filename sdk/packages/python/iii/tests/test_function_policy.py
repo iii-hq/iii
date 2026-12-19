@@ -131,16 +131,21 @@ def test_policy_held_until_each_socket_ack_and_replayed_from_snapshot(
         return data.nested.on_done.id
 
     settle(client, engine)
-    assert set(registrations(engine)) == {"orders::override"}
-    assert registrations(engine)["orders::override"]["request_format"] == {"type": "string", "examples": [SCALAR]}
-    assert "bound" not in registrations(engine)["orders::override"]
+    # Nothing is registered before the engine's hello, ordinary functions included.
+    assert registrations(engine) == {}
 
     def ack(features: list[str]) -> None:
         engine.deliver({"type": "workerregistered", "worker_id": "test", "features": features})
         settle(client, engine)
 
     ack([CONTEXT, *POLICY_FEATURES])
+    # One frame per function, each with its publication id.
+    sent = [frame["id"] for frame in engine.frames_of("registerfunction", -1)]
+    assert sorted(sent) == ["orders::bounded", "orders::callback", "orders::override"]
     first = registrations(engine)
+    assert all(frame["publication_id"] for frame in first.values())
+    assert first["orders::override"]["request_format"] == {"type": "string", "examples": [SCALAR]}
+    assert "bound" not in first["orders::override"]
     assert first["orders::bounded"]["bound"] == {
         "grade": "confirmed", "effects": {"read": ["orders"]}, "unknown": [],
     }
@@ -152,9 +157,11 @@ def test_policy_held_until_each_socket_ack_and_replayed_from_snapshot(
     engine.drop()
     wait_until(lambda: len(engine.sockets) == 2 and not client._registered_on_connection)
     settle(client, engine)
-    assert set(registrations(engine)) == {"orders::override"}
+    assert registrations(engine) == {}
     ack([CONTEXT])
-    assert set(registrations(engine)) == {"orders::override"}
+    # An engine without fx.publication.v1 gets the ordinary function once, without an id.
+    assert [frame["id"] for frame in engine.frames_of("registerfunction", -1)] == ["orders::override"]
+    assert "publication_id" not in registrations(engine)["orders::override"]
     assert POLICY in caplog.text and "stays unregistered" in caplog.text
 
     late = client.register_function("orders::named", lambda value: value, bound="read-only")

@@ -1451,7 +1451,7 @@ async fn observers_are_replayed_with_the_same_id_after_functions() {
     let iii = worker(&mock, "observer");
     iii.register_function("t::target", echo());
     let handle = iii.observe(Source::function("a::b"), "t::target");
-    frame(&mock, registered("t::target")).await;
+    frame(&mock, |m| m["function_id"] == "engine::workers::register").await;
     assert!(
         frames(&mock, "observe").is_empty(),
         "held until the engine's features"
@@ -1461,10 +1461,10 @@ async fn observers_are_replayed_with_the_same_id_after_functions() {
 
     mock.clear();
     mock.close_active_connection();
-    frame(&mock, registered("t::target")).await;
+    frame(&mock, |m| m["function_id"] == "engine::workers::register").await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
-        frames(&mock, "observe").is_empty(),
+        frames(&mock, "observe").is_empty() && frames(&mock, "registerfunction").is_empty(),
         "replayed only after the new hello"
     );
     hello(&mock, true);
@@ -2825,7 +2825,7 @@ async fn reconnect_diffs_the_set_and_keeps_serving_locally() {
     assert_eq!(out, json!("offline"));
 
     mock.clear();
-    frame(&mock, registered("d::f")).await;
+    frame(&mock, |m| m["function_id"] == "engine::workers::register").await;
     hello(&mock, true);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
@@ -3717,7 +3717,7 @@ async fn a_late_rejection_echoes_the_latest_announced_revision() {
 
     mock.clear();
     mock.close_active_connection();
-    frame(&mock, registered("lr::f")).await;
+    frame(&mock, |m| m["function_id"] == "engine::workers::register").await;
     hello(&mock, true);
     confirm(&mock, "lr::f", 5, true, observers);
     acked(&mock, &[("a", 5), ("b", 5)]).await;
@@ -3802,7 +3802,7 @@ async fn a_late_rejection_survives_a_reconnect() {
     })
     .await;
 
-    frame(&mock, registered("ls::f")).await;
+    frame(&mock, |m| m["function_id"] == "engine::workers::register").await;
     hello(&mock, true);
     confirm(&mock, "ls::f", 3, true, observers);
     let ack = frame(&mock, |m| {
@@ -3964,7 +3964,7 @@ async fn a_conflict_releases_the_functions_reports() {
             .await
             .unwrap();
     }
-    frame(&mock, registered("cf::kept")).await;
+    frame(&mock, |m| m["function_id"] == "engine::workers::register").await;
     hello(&mock, true);
     mock.send_to_client(json!({
         "type": "registrationrejected", "code": "FUNCTION_NAMESPACE_CONFLICT",
@@ -4024,7 +4024,7 @@ async fn reports_do_not_wait_for_slow_hooks() {
     iii.call(CallRequest::new("sh::f", json!("offline")))
         .await
         .unwrap();
-    frame(&mock, registered("sh::f")).await;
+    frame(&mock, |m| m["function_id"] == "engine::workers::register").await;
     hello(&mock, true);
     let mut slow = view("slow", json!({}), json!(["input"]));
     slow["args"] = json!({ "delay_ms": 1500 });
@@ -4261,7 +4261,7 @@ async fn a_rejection_survives_a_changed_view_on_replay() {
 
     mock.clear();
     mock.close_active_connection();
-    frame(&mock, registered("cv::f")).await;
+    frame(&mock, |m| m["function_id"] == "engine::workers::register").await;
     hello(&mock, true);
     let changed = view(
         "a",

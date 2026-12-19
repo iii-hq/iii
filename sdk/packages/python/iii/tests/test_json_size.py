@@ -22,7 +22,7 @@ from iii.iii import (
     _ObserveHost,
 )
 
-from iii.iii_types import CallActionVoid
+from iii.iii_types import CallActionVoid, RegisterFunctionMessage
 
 
 def compact(value):
@@ -34,6 +34,7 @@ def client():
     sdk = III.__new__(III)
     sdk._fatal_error = None
     sdk._queue = []
+    sdk._held_sends = {}
     sdk._ws = SimpleNamespace(state=SimpleNamespace(name="OPEN"), send=AsyncMock())
     # observe state (a bare instance skips __init__)
     sdk._functions = {}
@@ -923,12 +924,17 @@ async def test_registration_snapshot_survives_caller_mutation_and_replays_follow
 
     await sdk._on_connected(sdk._ws, {})
     await sdk._receiver_task
+    # The registration waits for the engine's hello; the queued answer does not.
+    sdk._registered_on_connection = True
+    sdk._inflight_bytes, sdk._frame_sends, sdk._background = 0, set(), set()
+    sdk._sync_registration("size::echo")
+    await asyncio.gather(*sdk._frame_sends)
 
     frames = [json.loads(call.args[0]) for call in sdk._ws.send.call_args_list]
-    assert frames[0]["request_format"] == {"type": "object", "properties": {"nested": {"type": "string"}}}
-    assert frames[0]["metadata"] == {"tags": ["original"], "nullable": None}
-    assert frames[1]["invocation_id"] == "next"
-    assert frames[1]["result"] == 1
+    assert frames[0]["invocation_id"] == "next"
+    assert frames[0]["result"] == 1
+    assert frames[1]["request_format"] == {"type": "object", "properties": {"nested": {"type": "string"}}}
+    assert frames[1]["metadata"] == {"tags": ["original"], "nullable": None}
     assert sdk._queue == []
     assert sdk._reconnect_attempt == 0
     sdk._receive_loop.assert_awaited_once()
@@ -967,4 +973,18 @@ def test_a_registration_too_large_to_send_is_refused_and_not_kept():
     with pytest.raises(InvocationError, match="payload_too_large"):
         sdk.register_function("size::huge", lambda value: value, description="x" * (_MAX_JSON_OUTBOUND_BYTES + 1))
     assert "size::huge" not in sdk._functions
+    assert sdk._queue == []
+
+
+def test_a_registration_without_room_for_its_publication_id_is_refused():
+    # After the hello of an engine with fx.publication.v1 its only frame carries the id.
+    sdk = registration_client()
+    base = len(compact({"type": "registerfunction", "id": "size::tagged", "description": ""}).encode())
+    description = "x" * (_MAX_JSON_OUTBOUND_BYTES - 10 - base)  # 10 bytes under the limit without the id
+    assert len(sdk._prepare_json(RegisterFunctionMessage(id="size::tagged", description=description))) < (
+        _MAX_JSON_OUTBOUND_BYTES
+    )
+    with pytest.raises(InvocationError, match="payload_too_large"):
+        sdk.register_function("size::tagged", lambda value: value, description=description)
+    assert "size::tagged" not in sdk._functions
     assert sdk._queue == []

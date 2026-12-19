@@ -279,7 +279,8 @@ func TestWaitUntilRegisteredReturnsFatalError(t *testing.T) {
 // A6: cancellation returns ctx.Err(); a client not started, or closed, returns
 // ErrNotConnected.
 func TestWaitUntilRegisteredCancelAndNotConnected(t *testing.T) {
-	m := newMockEngine(t) // never acknowledges the worker
+	m := newMockEngine(t)
+	m.onConnect = nil // never acknowledges the worker
 	c := New(m.url)
 	t.Cleanup(func() { _ = c.Close() })
 

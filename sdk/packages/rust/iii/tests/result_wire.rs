@@ -3,7 +3,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::mock_engine::{MockEngine, count_type};
+use common::mock_engine::{MockEngine, count_type, legacy_hello};
 use iii_sdk::{Error, InitOptions, RegisterFunction, register_worker};
 use serde_json::{Value, json};
 
@@ -16,7 +16,7 @@ const OVERSIZED_RESULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[tokio::test]
 async fn null_absent_and_oversized_results_preserve_wire_semantics() {
-    let mock = MockEngine::start().await;
+    let mock = MockEngine::start_with_hello(legacy_hello()).await;
     let iii = register_worker(mock.url(), InitOptions::default());
     let _function = iii.register_function(
         "test::result_wire",

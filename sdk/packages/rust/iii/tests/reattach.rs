@@ -39,11 +39,14 @@ async fn reattach_sent_on_reconnect_and_precedes_registration_replay() {
     );
     iii.register_function("reattach::fn", RegisterFunction::new(greet));
 
-    // First connect: the function is registered and NO reattach is sent
-    // (the SDK has no prior worker id yet).
+    // First connect: the announcement and NO reattach (the SDK has no prior
+    // worker id yet).
     let msgs = mock
         .wait_for(
-            |m| count_register(m, "registerfunction", "reattach::fn") >= 1,
+            |m| {
+                m.iter()
+                    .any(|f| f["function_id"] == "engine::workers::register")
+            },
             Duration::from_secs(5),
         )
         .await;
@@ -57,18 +60,35 @@ async fn reattach_sent_on_reconnect_and_precedes_registration_replay() {
     assert_eq!(msgs[0]["data"]["namespace"], "orders");
     iii.set_namespace("billing");
 
-    // The engine assigns this connection an identity + reattach secret.
+    // The engine assigns this connection an identity + reattach secret; the
+    // function is registered after it.
     mock.send_to_client(
         json!({"type":"workerregistered","worker_id":"w-old","reattach_token":"tok-old"}),
     );
     iii.wait_until_registered(Duration::from_secs(5))
         .await
         .unwrap();
+    let msgs = mock
+        .wait_for(
+            |m| count_register(m, "registerfunction", "reattach::fn") >= 1,
+            Duration::from_secs(5),
+        )
+        .await;
+    assert_eq!(count_register(&msgs, "registerfunction", "reattach::fn"), 1);
 
-    // Drop the socket; the SDK reconnects and replays. It must now lead with
-    // a reattach carrying the previous id.
+    // Drop the socket; the SDK reconnects and replays after the new hello.
+    // It must now lead with a reattach carrying the previous id.
     mock.clear();
     mock.close_active_connection();
+    mock.wait_for(
+        |m| {
+            m.iter()
+                .any(|f| f["function_id"] == "engine::workers::register")
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+    mock.send_to_client(json!({"type":"workerregistered","worker_id":"w-new"}));
 
     let msgs = mock
         .wait_for(

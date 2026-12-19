@@ -37,11 +37,14 @@ The [console](../using-iii/ade) UI (ADE) runs on `3113` by default. Add it to a 
 
 A worker opens the SDK WebSocket (default `ws://127.0.0.1:49134`). On connect the engine assigns the
 worker a UUID and sends a `WorkerRegistered { worker_id, reattach_token, features }` frame carrying
-it. The worker sends the registrations it holds in memory (each `RegisterFunction` it intends to
-expose, then each `Observe` it owns) and calls `engine::workers::register` to publish its own
+it, before any other frame. The worker calls `engine::workers::register` to publish its own
 metadata (runtime, version, OS, PID, isolation, optional `namespace`, an optional one-line
 `description`, the protocol `features` it supports, and an optional `fx` ceiling), which the engine
-acknowledges with a `RegisterWorkerResult`. See [Feature negotiation](#feature-negotiation) for what
+acknowledges with a `RegisterWorkerResult`. The SDKs send no `RegisterFunction` on a connection
+before they have read its `WorkerRegistered`. Then they send the registrations they hold in memory,
+each `RegisterFunction` at most once per connection, then each `Observe` they own. Until then they also
+hold calls to their own functions, so a call does not reach the engine before the registration of
+its target. An SDK that reads no `WorkerRegistered` sends no registration on that connection. See [Feature negotiation](#feature-negotiation) for what
 `features` turns on, and [Effects grade](#effects-grade) for `fx`.
 
 The engine answers every request on the worker listener (`/`, `/otel`, `/ws/channels/{id}`),
@@ -1682,7 +1685,10 @@ supported; marked arrays, ambiguous unions, and external indirection are refused
 The four server SDKs wait for `fx.function-policy.v1` on the current connection before publishing a
 definition with a bound or a marked schema. They also negotiate `fx.publication.v1`: each wire
 registration attempt gets a fresh `publication_id` (a UUID), even when the function name stays the
-same. The engine echoes that ID in the registration outcome alongside the effective function name
+same. Because no registration goes out before the connection's `WorkerRegistered`, a registration
+is sent at most once per connection: with a `publication_id` when `WorkerRegistered` lists
+`fx.publication.v1`, and without one when it does not. A function that needs a feature the engine
+did not list stays unsent. The engine echoes that ID in the registration outcome alongside the effective function name
 and namespace. This lets the SDK recognize its registration even when the session adds a prefix.
 
 For a delivery whose FX decision depends on the selected registration, `invokefunction` carries that
