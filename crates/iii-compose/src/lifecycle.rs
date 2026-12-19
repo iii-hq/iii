@@ -326,6 +326,14 @@ impl Child {
         }
     }
 
+    /// Why a sealed run in a jail is not in a VM; `None` for a process and a run in a VM.
+    pub fn vm_unavailable(&self) -> Option<String> {
+        match self {
+            Self::Process(_) => None,
+            Self::Sealed(run) => run.vm_unavailable(),
+        }
+    }
+
     /// The local process; `None` for a sealed run.
     pub fn pid(&self) -> Option<u32> {
         match self {
@@ -2506,6 +2514,7 @@ async fn start_sealed_inner(
         config_references: crate::fx::seal::config_refs::operator_references(
             container.config_override.as_ref(),
         ),
+        host_runs_vms: crate::fx::boundary::host_vm().is_ok(),
     };
     let transport = std::sync::Arc::new(sealed_transport(ctx, key));
     run::SealedRun::start_until(

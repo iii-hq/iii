@@ -616,6 +616,7 @@ mod driver {
             fx: Some(json!({"ceiling": "confirmed"})),
             config_name: Some("shop-api".into()),
             config_references: Vec::new(),
+            host_runs_vms: false,
         }
     }
 

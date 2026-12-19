@@ -92,6 +92,12 @@ pub struct AdapterInfo {
     /// diagnostic only: [`Self::supports_worker_seal`] does not read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seal_unavailable: Option<Vec<String>>,
+    /// Why a sealed start on this host runs in a jail and not in a VM, as plain text: the VM's
+    /// first failed check, such as `"missing KVM device"`, or the signed door's reason for its
+    /// role `vmm`; sent with [`FEATURE_WORKER_SEAL`] exactly then. A diagnostic only. Since
+    /// contract 1.8; an older adapter sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal_vm_unavailable: Option<String>,
 }
 
 /// The grants of [`crate::WorkerSeal::mounts`] one sealed run takes. A file grant is read-only or

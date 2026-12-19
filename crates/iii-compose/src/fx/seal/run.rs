@@ -67,6 +67,10 @@ const ADAPTER_REAP_WAIT_MS: u64 = 30_000;
 /// The final page's budget: the adapter's reap wait, then one call.
 const FINAL_PAGE_TIMEOUT: Duration = Duration::from_millis(ADAPTER_REAP_WAIT_MS + CALL_TIMEOUT_MS);
 
+/// The budget of the `adapter::info` that says why a run is in a jail. It runs beside the live
+/// run, never in its way, and the adapter may check the signed door again (each check up to 20 s).
+const VM_REASON_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How long Compose waits for a sealed `worker::stop` with `grace`.
 fn stop_wait(grace: Duration) -> Duration {
     grace.max(ADAPTER_SEALED_STOP) + CALL_TIMEOUT
@@ -257,6 +261,46 @@ pub(crate) fn unavailable_reasons(reasons: &[String]) -> Option<String> {
         shown.push(format!("and {more} more"));
     }
     Some(shown.join("; "))
+}
+
+/// Why run `worker` is in a jail and not in a VM: the adapter's `seal_vm_unavailable`, asked
+/// once the run is ready, or what Compose knows when the adapter does not say; bounded as a
+/// refusal's reasons. On a host that runs VMs, a warning in the daemon's log names it: a jail
+/// shares the host's kernel.
+async fn why_not_vm(transport: &dyn SealTransport, worker: &str, host_runs_vms: bool) -> String {
+    let payload = serde_json::to_value(AdapterInfoRequest {}).expect("an empty request");
+    let why = match transport
+        .adapter(ADAPTER_INFO_SUFFIX, payload, VM_REASON_TIMEOUT)
+        .await
+    {
+        Ok(reply) => match serde_json::from_value::<AdapterInfo>(reply) {
+            Ok(info) => info
+                .seal_vm_unavailable
+                .filter(|reason| !reason.trim().is_empty())
+                .unwrap_or_else(|| {
+                    format!(
+                        "the sandbox adapter {} {} gave no reason",
+                        info.adapter, info.adapter_version
+                    )
+                }),
+            Err(error) => format!("the adapter's adapter::info does not read: {error}"),
+        },
+        Err(error) => format!(
+            "the adapter did not say: adapter::info failed ({})",
+            error.message
+        ),
+    };
+    let why = unavailable_reasons(&[why]).unwrap_or_default();
+    if host_runs_vms {
+        crate::report::daemon_line(
+            &format!(
+                "{worker}: sealed run in a jail, not in a VM, on a host that runs VMs: {why}; a \
+                 jail shares the host's kernel, a weaker boundary than a VM"
+            ),
+            true,
+        );
+    }
+    why
 }
 
 /// The name of `boundary` on the wire: `vm` or `jail`.
@@ -475,6 +519,9 @@ pub struct SealedStart {
     /// The references of the operator's `config_override`: the only ones that expand in a
     /// read of the entry by the guest (see [`super::config_refs`]).
     pub config_references: Vec<iii_sandbox_contract::ConfigReference>,
+    /// Whether this host runs VMs ([`crate::fx::boundary::host_vm`]). A run in a jail on such a
+    /// host gets a warning: the VM was not available for a reason other than no KVM.
+    pub host_runs_vms: bool,
 }
 
 /// 32 random bytes as lowercase hex: the run token of a sealed start.
@@ -563,6 +610,8 @@ struct Inner {
     revoked: AtomicBool,
     /// Why the run ended on its own, when it was not a stop or the guest's exit 0.
     failure: StdMutex<Option<Refusal>>,
+    /// A run in a jail: why not in a VM ([`why_not_vm`]), once the adapter answered.
+    vm_unavailable: std::sync::OnceLock<String>,
 }
 
 struct Live {
@@ -824,16 +873,27 @@ impl SealedRun {
             stop_unconfirmed: AtomicBool::new(false),
             revoked: AtomicBool::new(false),
             failure: StdMutex::new(None),
+            vm_unavailable: std::sync::OnceLock::new(),
         });
         let supervisor = tokio::spawn(supervise(inner.clone()));
         let logs = tokio::spawn({
             let inner = inner.clone();
             async move { follow_logs(inner).await }
         });
+        let mut tasks = vec![supervisor, logs];
+        // A run in a jail: why not in a VM, beside the run, so a slow adapter never holds it.
+        if inner.ready.receipt.boundary == SealBoundary::Jail {
+            let inner = inner.clone();
+            let host_runs_vms = start.host_runs_vms;
+            tasks.push(tokio::spawn(async move {
+                let why = why_not_vm(inner.transport.as_ref(), &inner.worker, host_runs_vms).await;
+                let _ = inner.vm_unavailable.set(why);
+            }));
+        }
         Ok(SealedRun {
             inner,
             exit: exit_rx,
-            tasks: StdMutex::new(vec![supervisor, logs]),
+            tasks: StdMutex::new(tasks),
         })
     }
 
@@ -850,6 +910,14 @@ impl SealedRun {
     /// [`Self::boundary`] while the seal holds: `None` once the engine took its revoke.
     pub fn sealed_boundary(&self) -> Option<SealBoundary> {
         (!self.inner.revoked.load(Ordering::SeqCst)).then(|| self.boundary())
+    }
+
+    /// For a run in a jail, while the seal holds: why it is not in a VM, as the adapter said
+    /// after the run became ready. `None` for a run in a VM, until the adapter answered, and once
+    /// the engine took its revoke.
+    pub fn vm_unavailable(&self) -> Option<String> {
+        self.sealed_boundary()?;
+        self.inner.vm_unavailable.get().cloned()
     }
 
     /// `Exited` once the run ended: stopped, lost, or the guest's own end.

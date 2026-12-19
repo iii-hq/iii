@@ -1183,6 +1183,7 @@ fn fake_adapter() {
                     boundaries: None,
                     seal_limits: None,
                     seal_unavailable: None,
+                    seal_vm_unavailable: None,
                 })?)
             },
         ),

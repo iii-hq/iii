@@ -183,6 +183,12 @@ An adapter that cannot seal on its host sends no `worker.seal` and may say why i
 changes whether the adapter seals. Compose adds the reasons to `FX_SEAL_ADAPTER_UNSUPPORTED`: at
 most 8, each one cut to 200 characters.
 
+An adapter whose sealed start runs in a jail and not in a VM says why in `seal_vm_unavailable`:
+one plain-text reason, the VM's first failed check, such as `"missing KVM device"` or the signed
+door's reason for role `vmm`. It is sent with `worker.seal` only, and it is a diagnostic only.
+Compose asks for it after a sealed run in a jail becomes ready, shows it as `vm_unavailable` in
+`compose::status`, and logs a warning with it on a host that runs VMs.
+
 See the [wire fixture](../../../../crates/iii-sandbox-contract/tests/fixtures/worker_seal.json) for a start, receipt, denial, and catch-up with a dropped event.
 
 #### How Compose starts a sealed worker (`fx.sealed`)

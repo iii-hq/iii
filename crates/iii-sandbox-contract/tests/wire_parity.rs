@@ -533,6 +533,31 @@ fn seal_unavailable_says_why_a_host_cannot_seal() {
     assert!(sealing.supports_worker_seal());
 }
 
+/// A sealing adapter whose sealed start runs in a jail, not in a VM, says why in
+/// `seal_vm_unavailable`, as plain text. Absent from an older peer and not sent back; a
+/// diagnostic only: it never changes whether the adapter seals.
+#[test]
+fn seal_vm_unavailable_says_why_a_sealed_start_is_not_a_vm() {
+    let examples = wire_examples();
+    let info: AdapterInfo = from_value(examples["AdapterInfo"].clone()).unwrap();
+    assert!(info.supports_worker_seal());
+    assert_eq!(
+        info.seal_vm_unavailable.as_deref(),
+        Some("no sealed VMM syscall profile for this Linux ABI")
+    );
+    assert_eq!(&to_value(&info).unwrap(), &examples["AdapterInfo"]);
+    for key in ["AdapterInfo@1.7", "AdapterInfo@1.6"] {
+        let old: AdapterInfo = from_value(examples[key].clone()).unwrap();
+        assert!(old.seal_vm_unavailable.is_none(), "{key}");
+        assert!(
+            to_value(&old).unwrap().get("seal_vm_unavailable").is_none(),
+            "{key}"
+        );
+    }
+    let unsealed: AdapterInfo = from_value(examples["RouterInfo"]["info"].clone()).unwrap();
+    assert!(unsealed.seal_vm_unavailable.is_none());
+}
+
 /// A 1.7 adapter lists the boundaries it can make on its host, its default first.
 #[test]
 fn an_adapter_lists_its_boundaries() {
