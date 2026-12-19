@@ -822,6 +822,17 @@ async fn a_sealed_run_never_takes_an_engine_configuration_entry() {
     }
     let seal = testing::new_seal("shop", "api", None);
     testing::rearm(&engine, &seal).expect("its own name");
+    // Another live sealed run never takes the same entry; the run that holds it may arm again.
+    let mut other = testing::new_seal("shop-api", "x", None);
+    other.config_name = Some("shop-api".into());
+    let refused = testing::rearm(&engine, &other).expect_err("a shared entry");
+    assert_eq!(refused.code, FX_SEAL_INVALID);
+    assert!(
+        refused.message.contains("api in shop"),
+        "{}",
+        refused.message
+    );
+    testing::rearm(&engine, &seal).expect("its own run again");
 }
 
 /// The own-entry calls reach the configuration functions the engine hosts, never a worker's

@@ -1535,7 +1535,10 @@ escapes it.
   `configuration`, with `FX_SEAL_INVALID`: the worker would read and write the engine's
   configuration. The default name of container `stream` in namespace `iii` is one. Give the
   container another `config_name`. Any other name gives the worker that entry: never give a sealed
-  worker the name of an entry that another worker reads, in this project or in another.
+  worker the name of an entry that another worker reads, in this project or in another. Default
+  names of two projects can be equal: container `c` in namespace `a-b` and container `b-c` in
+  namespace `a` both get `a-b-c`. The engine refuses a second live sealed run with the same name
+  (`FX_SEAL_INVALID`), but not a worker that is not sealed; give such containers a `config_name`.
 
 A value that the entry stores never gives the seal a grant. The worker may write its own entry, so
 at each start Compose makes the seal from the configuration without the stored value: the package

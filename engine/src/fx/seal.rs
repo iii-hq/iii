@@ -460,6 +460,30 @@ impl SealRegistry {
                 None,
             );
         }
+        // Two sealed runs never share an entry: each could write the other's configuration.
+        if let Some(name) = arming.bond.config_name.as_deref()
+            && let Some((namespace, worker)) =
+                bindings.by_worker.iter().find_map(|(other, binding)| {
+                    (*other != key
+                        && binding.bond.config_name.as_deref() == Some(name)
+                        && matches!(
+                            binding.state_at(now),
+                            SealState::Armed | SealState::Live | SealState::Suspended
+                        ))
+                    .then_some(other)
+                })
+        {
+            return (
+                Err(ErrorBody::new(
+                    FX_SEAL_INVALID,
+                    format!(
+                        "config_name {name} is the configuration entry of the sealed run of \
+                         {worker} in {namespace}: two sealed runs never share an entry"
+                    ),
+                )),
+                None,
+            );
+        }
         let mut close = Vec::new();
         let mut sync = None;
         let mut replaced = None;

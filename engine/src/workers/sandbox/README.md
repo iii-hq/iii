@@ -277,7 +277,9 @@ Compose ── one engine::fx::seal::events {"final": true} after revoke ──�
   (`Engine::sealed_write_refusal`). A `configuration::set` through a queue (`Enqueue`) is refused:
   its consumer runs it later, with no caller to check. `configuration::register` and
   `configuration::migrate` stay closed. The arm refuses a `config_name` that is the name of an
-  engine module or an id an in-process configuration listener applies (`FX_SEAL_INVALID`).
+  engine module or an id an in-process configuration listener applies, or that a live sealed run
+  of another worker holds (`FX_SEAL_INVALID`). `engine::fx::check` previews a call with no action,
+  so it can allow a `configuration::set` that the same call through a queue is refused.
 - A bound connection's `configuration::get` (not `raw`) expands only the references of the
   operator's `config_override`: the arm's `config_references`, each a string at its path
   (`iii_sandbox_contract::ConfigReference`). When the active value holds any other `${VAR}`
