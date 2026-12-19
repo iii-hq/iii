@@ -145,6 +145,62 @@ class V1RootStepTest(unittest.TestCase):
         self.assertIsNone(proof.v1_profiles_loaded())  # unknown, not "none loaded"
 
 
+class AdoptionTest(unittest.TestCase):
+    """C2 grades the running adapter's adoption of the root step from the moment the step
+    returns, and slow checks of the installed door do not eat that time."""
+
+    def c2(self, jail_at, door_checks_take):
+        clock = {"now": 1000.0}
+        step_at = {}
+        proof = fxproof.Proof.__new__(fxproof.Proof)
+        proof.lane = {"kvm": False}
+        proof.report = {"platform": {"apparmor_restrict_unprivileged_userns": "1"},
+                        "door": {"key_id": "k"}}
+        proof.root_step_at = None
+        proof.kvm = lambda want: want
+        proof.plant_v1_root_step = lambda: {"planted": True}
+        proof.up = lambda *a, **k: None
+        seal = "jail: root step needed again: the v1 root step is installed: sudo x/iii-door install"
+        ready = {"boundaries": ["jail"], "features": ["worker.seal"], "contract": {"major": 1, "minor": 8},
+                 "seal_limits": {"files": None, "folders": None, "mixed": True, "writable_folders": True}}
+
+        def info():
+            if not step_at:
+                return {"features": [], "seal_unavailable": [seal.replace("x/", f"{fxproof.DOOR.parent}/")]}, {}
+            return (ready if clock["now"] >= step_at["t"] + jail_at else {"boundaries": []}), {}
+        proof.adapter_info_settled = info
+
+        def sudo(cmd, **kw):
+            step_at["t"] = clock["now"]
+            return subprocess.CompletedProcess(cmd, 0, "installed", "")
+        proof.host = types.SimpleNamespace(sudo=sudo)
+
+        def door_installed():
+            clock["now"] += door_checks_take
+            return {}, []
+        proof.door_installed = door_installed
+        fake_time = types.SimpleNamespace(monotonic=lambda: clock["now"],
+                                          sleep=lambda s: clock.__setitem__("now", clock["now"] + s))
+        with tempfile.TemporaryDirectory() as tmp:
+            old = fxproof.DOOR, fxproof.time
+            fxproof.DOOR, fxproof.time = Path(tmp) / "iii-door", fake_time
+            fxproof.DOOR.write_text("")
+            try:
+                return proof.c2_root_step(None)
+            finally:
+                fxproof.DOOR, fxproof.time = old
+
+    def test_slow_door_checks_do_not_fail_adoption(self):
+        out = self.c2(jail_at=12, door_checks_take=100)
+        self.assertTrue(out["observed"]["door"]["adopted_without_restart"])
+        self.assertEqual(out["failures"], [])
+
+    def test_a_jail_after_45_s_is_not_adoption(self):
+        out = self.c2(jail_at=60, door_checks_take=0)
+        self.assertFalse(out["observed"]["door"]["adopted_without_restart"])
+        self.assertIn("the running adapter did not take the root step within 45 s", out["failures"])
+
+
 class AdapterLogTest(unittest.TestCase):
     def test_jail_unavailable_lines(self):
         door = f"root step needed: sudo {fxproof.DOOR} install"
