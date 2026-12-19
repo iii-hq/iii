@@ -558,6 +558,11 @@ impl Lang {
     }
 
     /// The parameters of a function, in their order.
+    /// A Rust function with a `self` parameter (a method). False in other languages.
+    pub(crate) fn has_self(self, node: N) -> bool {
+        self == Lang::Rust && rust::has_self(node)
+    }
+
     pub(crate) fn params(self, node: N) -> Vec<Param> {
         let names = match self {
             Lang::JavaScript => javascript::params(node),

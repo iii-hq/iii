@@ -578,7 +578,7 @@ fn main() {
     assert_eq!(
         found["unread"],
         json!([{"file": "src/main.rs", "line": 14, "id": "w::h",
-                "why": "it calls the function that `(ctx.save)` holds, which the scan does not follow"}]),
+                "why": "it calls the function that `ctx.save` holds, which the scan does not follow"}]),
         "{found:#}"
     );
     assert_eq!(call(&found, "x::saved")["functions"], json!(["start"]));
@@ -603,6 +603,7 @@ async def review(data):
 
 
 def audit(data):
+    iii.call(request=CallRequest(function_id="audit::keyed", payload=data))
     return iii.call(CallRequest(function_id="audit::write", payload=data))
 
 
@@ -624,4 +625,63 @@ iii.register_function("w::audit", audit)
         call(&found, "audit::write")["functions"],
         json!(["w::audit"])
     );
+    assert_eq!(
+        call(&found, "audit::keyed")["functions"],
+        json!(["w::audit"])
+    );
+}
+
+/// The field check reads only a field in parentheses: a closure called at once
+/// and a name in parentheses are code that the scan reads. A Rust method called
+/// by its path has its `self` first, and a typed `self` is no parameter.
+#[test]
+fn rust_parentheses_and_self() {
+    let folder = worker(
+        "rust-parentheses-self",
+        &[(
+            "src/main.rs",
+            r#"use iii_sdk::{RegisterFunction, register_worker};
+
+struct Reg { iii: III }
+
+impl Reg {
+    fn register_ref(&self, id: &'static str, handler: Handler) {
+        self.iii.register_function(id, RegisterFunction::new_async(handler));
+    }
+    fn register_arc(self: &Arc<Self>, id: &'static str, handler: Handler) {
+        self.iii.register_function(id, RegisterFunction::new_async(handler));
+    }
+}
+
+async fn iife(input: Value) -> Value {
+    let ok = (|| -> std::io::Result<bool> { Ok(true) })();
+    input
+}
+
+async fn named(input: Value) -> Value {
+    let h = save;
+    (h)(input)
+}
+
+fn save(input: Value) -> Value {
+    input
+}
+
+fn reg2(reg: &Reg, id: &'static str, handler: Handler) {
+    reg.iii.register_function(id, RegisterFunction::new_async(handler));
+}
+
+fn main() {
+    let reg = Arc::new(Reg { iii: register_worker("ws://localhost:49134") });
+    reg2(&reg, "w::free", save);
+    Reg::register_ref(&reg, "w::path", iife);
+    reg.register_arc("w::arc", named);
+    other::reg2(&reg, "x::not-a-registration", 5, 6);
+}
+"#,
+        )],
+    );
+    let found = scan_json(&folder);
+    assert_eq!(ids(&found), ["w::arc", "w::free", "w::path"], "{found:#}");
+    assert_eq!(found["unread"], Value::Null, "{found:#}");
 }

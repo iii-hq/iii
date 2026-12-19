@@ -19,7 +19,8 @@ pub enum EarnedGrade {
     SelfDeclared = 1,
     /// The check read the code of the function: each thing that a line that ran
     /// did has a type, and a line that did not run has the types of its worker
-    /// (a worker that states none gets `unknown` for it).
+    /// (a function with no item, or of a worker that states none, gets `unknown`
+    /// for it).
     Declared = 2,
     /// Declared, and a test ran every line of the function.
     Confirmed = 3,
@@ -72,7 +73,8 @@ pub enum PolicyGrade {
     SelfDeclared = 1,
     /// The check read the code of the function: each thing that a line that ran
     /// did has a type, and a line that did not run has the types of its worker
-    /// (a worker that states none gets `unknown` for it).
+    /// (a function with no item, or of a worker that states none, gets `unknown`
+    /// for it).
     Declared = 2,
     /// Declared, and a test ran every line of the function.
     Confirmed = 3,

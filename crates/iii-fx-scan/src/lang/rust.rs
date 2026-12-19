@@ -302,14 +302,29 @@ pub(super) fn reference_keys(node: N, file: usize, cache: &BindingsCache) -> Vec
     }
 }
 
+/// A `self` parameter: `&self`, `mut self`, or `self: &Arc<Self>`.
+fn is_self(param: N) -> bool {
+    param.kind() == "self_parameter"
+        || (param.kind() == "parameter"
+            && param
+                .field("pattern")
+                .is_some_and(|p| p.text().trim_start_matches("mut ").trim() == "self"))
+}
+
+/// The function has a `self` parameter.
+pub(super) fn has_self(node: N) -> bool {
+    node.field("parameters")
+        .is_some_and(|p| p.named().into_iter().any(is_self))
+}
+
 pub(super) fn params(node: N) -> Vec<String> {
     let params = node
         .field("parameters")
-        .map(|p| p.named_without(&["comment"]))
+        .map(|p| p.named_without(&["comment", "attribute_item"]))
         .unwrap_or_default();
     params
         .into_iter()
-        .filter(|p| p.kind() != "self_parameter")
+        .filter(|&p| !is_self(p))
         .map(|p| {
             let written = p.field("pattern").unwrap_or(p).text();
             let before_type = written.split(':').next().unwrap_or("");

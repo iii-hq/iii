@@ -313,7 +313,7 @@
     }
   ],
   "errors": [
-    "state::on-changed: no case calls it (src/on_changed.rs:90 did not run), and the check found no effect in its code: the check cannot read what its code does",
+    "state::on-changed: no case calls it, and the check found no effect in its code: the check cannot read what its code does",
     "state::ui-content: the check found no registration of it in the code that the scan reads"
   ],
   "warnings": [

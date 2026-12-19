@@ -36,7 +36,11 @@ pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
             continue;
         }
         let args = Lang::Python.call_args(node);
-        let Some(&first) = args.first() else {
+        let Some(first) = args
+            .first()
+            .copied()
+            .or_else(|| keyword_argument(node, "request"))
+        else {
             continue;
         };
         // iii.call({"function_id": "a::b", ...}), iii.call(CallRequest(function_id="a::b", ...))

@@ -39,6 +39,18 @@ fn span_of(file: usize, node: N) -> Span {
     (file, node.start(), node.end())
 }
 
+/// The field of a callee `(ctx.save)`, also `(*ctx.save)` and `(&ctx.save)`.
+fn field_in_parentheses(callee: N) -> Option<N> {
+    if callee.kind() != "parenthesized_expression" {
+        return None;
+    }
+    let mut inner = *callee.named().first()?;
+    while inner.is(&["unary_expression", "reference_expression"]) {
+        inner = *inner.named().last()?;
+    }
+    (inner.kind() == "field_expression").then_some(inner)
+}
+
 fn enclosing_function<'a>(node: N<'a>, lang: Lang) -> Option<N<'a>> {
     let mut parent = node.parent();
     while let Some(p) = parent {
@@ -173,13 +185,18 @@ impl<'a> Scanner<'a> {
             let args = caller_lang.call_args(caller);
             // Rust has no default or rest parameter: a call with another number of
             // arguments is a call of another function of the same name
-            // (`configuration::register(&iii, seed)`). One more is `Type::f(self, ..)`.
-            if lang == Lang::Rust
-                && caller_lang == Lang::Rust
-                && args.len() != params.len()
-                && args.len() != params.len() + 1
-            {
-                continue;
+            // (`configuration::register(&iii, seed)`). A method called by its path,
+            // `Type::f(&x, ..)`, has its `self` as the first argument.
+            let mut shift = 0;
+            if lang == Lang::Rust && caller_lang == Lang::Rust && helper.kind() == "function_item" {
+                let by_path = caller
+                    .field("function")
+                    .is_some_and(|f| f.kind() == "scoped_identifier");
+                if lang.has_self(helper) && by_path && args.len() == params.len() + 1 {
+                    shift = 1;
+                } else if args.len() != params.len() {
+                    continue;
+                }
             }
             // By its place, or by its name: Python `send(id="state::get")`.
             let by_name = || {
@@ -187,7 +204,7 @@ impl<'a> Scanner<'a> {
                     .then(|| crate::lang::keyword_argument(caller, &name))
                     .flatten()
             };
-            let argument = param.at.and_then(|at| args.get(at).copied());
+            let argument = param.at.and_then(|at| args.get(at + shift).copied());
             match argument.or_else(by_name) {
                 Some(argument) => out.push((caller_file, caller, Some(argument), weak)),
                 None if param.omissible => out.push((caller_file, caller, None, weak)),
@@ -692,8 +709,20 @@ pub(crate) fn scan(
         }
     }
     // A Rust call through a field that holds a function, `(ctx.save)(x)`: the scan
-    // does not follow it, so the code that it runs is not in the function.
+    // does not follow it, so the code that it runs is not in the function. A closure
+    // called at once, `(|| ..)()`, and a name, `(h)(x)`, are read. The handler of
+    // another function in the reach is not this function's code.
+    let handler_spans: HashSet<(usize, usize, usize)> = s
+        .handlers
+        .values()
+        .flatten()
+        .map(|&(file, node)| span_of(file, node))
+        .collect();
     for (id, reached) in &s.function_reach {
+        let own: HashSet<(usize, usize, usize)> = s.handlers[id]
+            .iter()
+            .map(|&(file, node)| span_of(file, node))
+            .collect();
         let first = reached
             .iter()
             .filter(|&&(file, _)| s.langs[file] == Lang::Rust)
@@ -701,21 +730,29 @@ pub(crate) fn scan(
                 node.walk()
                     .filter_map(|call| {
                         let callee = call.field("function")?;
-                        (call.kind() == "call_expression"
-                            && callee.kind() == "parenthesized_expression")
-                            .then(|| (s.name(file), call.first_line(), callee.text()))
+                        let inner = field_in_parentheses(callee)?;
+                        let mut up = call.parent();
+                        while let Some(p) = up.filter(|p| !p.same(node)) {
+                            let span = span_of(file, p);
+                            if handler_spans.contains(&span) && !own.contains(&span) {
+                                return None;
+                            }
+                            up = p.parent();
+                        }
+                        (call.kind() == "call_expression")
+                            .then(|| (s.name(file), call.first_line(), inner.text()))
                     })
                     .collect::<Vec<_>>()
             })
             .min();
-        if let Some((file, line, callee)) = first {
+        if let Some((file, line, field)) = first {
             unread.push(Unread {
                 file: file.to_string(),
                 line,
                 id: Some(id.clone()),
                 why: format!(
                     "it calls the function that `{}` holds, which the scan does not follow",
-                    shortened(&squeeze(&callee))
+                    shortened(&squeeze(&field))
                 ),
             });
         }

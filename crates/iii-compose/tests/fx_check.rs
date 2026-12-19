@@ -837,7 +837,7 @@ async fn a_relative_path_starts_at_the_folder_of_the_file_a_link_names() {
 // ---------------------------------------------------------------------------
 
 /// The SHA-256 of the golden `interface.json` of `state`: no test changes it.
-const STATE_GOLDEN: &str = "78bf4b6592a9fbbd256377120710283949ccc61dd1b69b8f80585c50e0173b3d";
+const STATE_GOLDEN: &str = "327d180fac57d498de8363db99c3919e26c6443abb7504a93474f4229411b690";
 
 /// A bench that must not run: a relinked check runs no case and starts no VM.
 struct NoRun;
