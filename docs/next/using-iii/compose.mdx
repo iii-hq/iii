@@ -1416,12 +1416,19 @@ containers:
 | The file has an `engine:` section, so Compose starts the engine.                                                                                                                                                                                      | `FX_SEAL_NEEDS_MANAGED_ENGINE` |
 | The adapter has contract 1.8 and the `worker.seal` feature.                                                                                                                                                                                           | `FX_SEAL_ADAPTER_UNSUPPORTED`  |
 
-Both sealed boundaries, VM and jail, need a delegated cgroup v2 parent on the host, with the `cpu`,
-`memory`, and `pids` controllers. Without it, the adapter does not offer `worker.seal`. The adapter
-gives its reasons in `seal_unavailable` of its `adapter::info`, and `FX_SEAL_ADAPTER_UNSUPPORTED`
-lists them, for example `cgroup: no delegated cgroup v2 parent with cpu memory pids`. The error
-shows at most 8 reasons, each one cut to 200 characters. `iii call sandbox::adapter::info` shows
-them in `info.seal_unavailable` before any start.
+On Linux, both sealed boundaries, VM and jail, need a delegated cgroup v2 parent on the host, with
+the `cpu`, `memory`, and `pids` controllers. Without it, the adapter does not offer `worker.seal`.
+The adapter gives its reasons in `seal_unavailable` of its `adapter::info`, and
+`FX_SEAL_ADAPTER_UNSUPPORTED` lists them, for example
+`cgroup: no delegated cgroup v2 parent with cpu memory pids`. The error shows at most 8 reasons,
+each one cut to 200 characters. `iii call sandbox::adapter::info` shows them in
+`info.seal_unavailable` before any start.
+
+On a Mac with Apple Silicon, a sealed worker runs in a VM on Hypervisor.framework. A Mac has no
+jail, and needs no cgroup and no root step. Without Hypervisor.framework (`sysctl kern.hv_support`
+is not `1`, as in a macOS VM), the adapter does not offer `worker.seal`, and its reasons start with
+`vm: `. An Intel Mac gives `vm: needs Apple Silicon`. What a sealed VM on macOS does differently is
+in [Sealed workers on macOS](../creating-workers/sandboxes#sealed-workers-on-macos).
 
 On a Linux host that restricts unprivileged user namespaces (Ubuntu 24.04 and later), both sealed
 boundaries also need the root step, once per machine:
