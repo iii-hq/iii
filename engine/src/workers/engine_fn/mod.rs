@@ -1920,6 +1920,8 @@ impl EngineFunctionsWorker {
             self.engine.reject_worker_registration(uuid, conflict).await;
             return FunctionResult::Success(RegisterWorkerResult { success: false });
         }
+        // Before the metadata, which names the worker: Compose reads a listed worker with no
+        // `fx.tiers` as one whose SDK ignored them, and stops it (`FX_TIERS_NOT_APPLIED`).
         if let Some((fx, scope)) = fx
             && let Some(uuid) = uuid
         {
@@ -3746,6 +3748,43 @@ mod tests {
             FunctionResult::Success(detail) => serde_json::to_value(detail.worker).unwrap(),
             _ => panic!("expected the detail of {name}"),
         }
+    }
+
+    /// iii fx: Compose reads `fx.tiers` of `engine::workers::info` to know that a worker with
+    /// tiers applied them (`FX_TIERS_NOT_APPLIED`). A register with tiers shows them under the
+    /// worker's name; a register without `fx`, as an SDK before iii fx sends it, shows none.
+    #[tokio::test]
+    async fn workers_info_shows_the_tiers_a_worker_registered_with() {
+        let (engine, module) = setup_engine_and_module();
+        let read_only = serde_json::json!({ "tiers": [{
+            "name": "read-only",
+            "grade": "declared",
+            "effects": { "read": "all", "connects": "all" }
+        }] });
+        for (name, fx) in [("tiered", Some(read_only)), ("plain", None)] {
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            let worker = crate::worker_connections::WorkerConnection::new(tx);
+            engine.worker_registry.register_worker(worker.clone());
+            engine.begin_namespace_resolution(&worker);
+            let mut payload =
+                serde_json::json!({ "_caller_worker_id": worker.id.to_string(), "name": name });
+            if let Some(fx) = fx {
+                payload["fx"] = fx;
+            }
+            let input: RegisterWorkerInput = serde_json::from_value(payload).unwrap();
+            assert!(
+                matches!(
+                    module.register_worker(input).await,
+                    FunctionResult::Success(RegisterWorkerResult { success: true })
+                ),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            worker_detail(&module, "tiered").await["fx"]["tiers"][0]["name"],
+            "read-only"
+        );
+        assert!(worker_detail(&module, "plain").await.get("fx").is_none());
     }
 
     /// iii fx: the grade that counts is the grade of the file, at most the

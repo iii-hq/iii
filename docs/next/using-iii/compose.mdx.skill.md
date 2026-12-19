@@ -1324,14 +1324,16 @@ The worker is `failed`, and `compose::status` shows the error in its `last_error
 attempt follows. To start the worker, update it to an iii SDK with iii fx, or remove `fx.tiers` from
 its entry. Then run `iii call compose::up`.
 
-Compose does not check a worker without `fx.tiers`. It also does not check a running worker that a
-new daemon adopts; Compose checked it when it started it.
+Compose does not check a worker without `fx.tiers`. A sealed worker passes the check: the engine
+takes its tiers from the seal, not from its SDK. An engine before iii fx holds no tiers for any
+worker, so on such an engine each worker with `fx.tiers` fails with `FX_TIERS_NOT_APPLIED`.
 
 <Warning>
   A worker whose SDK ignores `III_FX` runs without its tiers for a short time: from its registration
-  until Compose checks it and stops it. This time is at most one readiness poll (200 ms) and one
-  engine call, then the stop of the worker, up to `stop_timeout`. The tiers do not limit the calls
-  that the worker makes or serves in this time.
+  until Compose stops it. This time is at most one readiness poll (200 ms) and two engine calls,
+  `engine::workers::list` and `engine::workers::info`, then the stop of the worker, up to
+  `stop_timeout`. On a busy engine, each call can take up to 10 seconds. The tiers do not limit the
+  calls that the worker makes or serves in this time.
 </Warning>
 
 #### A stale `interface.json`

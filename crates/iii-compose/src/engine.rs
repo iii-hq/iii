@@ -432,6 +432,22 @@ impl EngineClient {
             let here = namespaces.iter().any(|found| found == namespace);
 
             if here {
+                // iii fx: the SDK sends the `III_FX` tiers in the same registration that names
+                // the worker, and the engine records them before the name, so a worker listed
+                // here without them never had them: its SDK predates iii fx. Asked first, as
+                // the worker runs without them until Compose stops it. No answer is a worker
+                // gone since the list, as on a reconnect: the next poll asks again.
+                let tiers_held = if tiers.is_empty() {
+                    Some(true)
+                } else {
+                    self.holds_tiers(namespace, container).await?
+                };
+                if tiers_held == Some(false) {
+                    return Err(ComposeError::FxTiersNotApplied {
+                        container: container.to_string(),
+                        tiers: tiers.to_vec(),
+                    });
+                }
                 // The worker is where it should be. Its functions are a
                 // separate fact: they travel as their own messages, and the
                 // engine can only file them once it knows the connection's
@@ -452,22 +468,8 @@ impl EngineClient {
                         expected: namespace.to_string(),
                     });
                 }
-                // iii fx: the SDK sends the `III_FX` tiers in the same registration that names
-                // the worker, and the engine records them before the name, so a worker listed
-                // here without them never had them: its SDK predates iii fx. No answer is a
-                // worker gone since the list, as on a reconnect: the next poll asks again.
-                if tiers.is_empty() {
+                if tiers_held.is_some() {
                     return Ok(());
-                }
-                match self.holds_tiers(namespace, container).await? {
-                    Some(true) => return Ok(()),
-                    Some(false) => {
-                        return Err(ComposeError::FxTiersNotApplied {
-                            container: container.to_string(),
-                            tiers: tiers.to_vec(),
-                        });
-                    }
-                    None => {}
                 }
             }
 

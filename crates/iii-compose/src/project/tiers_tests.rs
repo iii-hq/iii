@@ -13,7 +13,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
@@ -36,6 +36,8 @@ struct Fixture {
     called: tokio::sync::mpsc::UnboundedReceiver<(String, Value)>,
     pid: PathBuf,
     starts: PathBuf,
+    /// Whether the worker's SDK is [`Sdk::Fx`]: a test can change it between two starts.
+    fx_sdk: Arc<AtomicBool>,
     _cleanup: crate::daemon::findings_lifecycle_tests::ProcessCleanup,
 }
 
@@ -53,6 +55,8 @@ impl Fixture {
         let path = write_file(dir.path(), fx, delay, &pid, &starts, &fx_file);
 
         let (pid_file, infos) = (pid.clone(), Arc::new(AtomicUsize::new(0)));
+        let fx_sdk = Arc::new(AtomicBool::new(sdk == Sdk::Fx));
+        let sdk_now = fx_sdk.clone();
         let (url, called) = fake_engine_url(move |function, _| {
             let alive = alive(&pid_file).is_some();
             match function {
@@ -69,7 +73,7 @@ impl Fixture {
                         return json!({ "error": { "code": "NOT_FOUND", "message": "gone" } });
                     }
                     let mut worker = json!({ "name": "api", "namespace": "shop" });
-                    if sdk == Sdk::Fx
+                    if sdk_now.load(Ordering::SeqCst)
                         && let Ok(text) = std::fs::read_to_string(&fx_file)
                         && let Ok(fx) = serde_json::from_str::<Value>(&text)
                     {
@@ -109,7 +113,13 @@ impl Fixture {
             _cleanup: crate::daemon::findings_lifecycle_tests::ProcessCleanup(vec![pid.clone()]),
             pid,
             starts,
+            fx_sdk,
         }
+    }
+
+    /// The SDK of the worker's next start.
+    fn set_sdk(&self, sdk: Sdk) {
+        self.fx_sdk.store(sdk == Sdk::Fx, Ordering::SeqCst);
     }
 
     /// Rewrites the compose file with `fx` as the `fx:` group of `api`.
@@ -267,6 +277,11 @@ async fn a_worker_gone_between_the_list_and_the_info_is_asked_again() {
     let up = fixture.project.up(None, "up".into()).await;
     assert_eq!(up.status, OpStatus::Ok, "{up:?}");
     assert!(fixture.alive().is_some(), "the worker stopped");
+    assert_eq!(
+        fixture.starts(),
+        1,
+        "a retry started the worker, not the next poll"
+    );
     assert!(fixture.infos() >= 2, "the info was not asked again");
     fixture.project.shutdown().await;
 }
@@ -315,6 +330,45 @@ async fn an_up_that_gives_tiers_to_an_old_sdk_worker_stops_it() {
             .await
             .last_error
             .is_some_and(|error| error.contains(TIERS_NOT_APPLIED))
+    );
+    fixture.project.shutdown().await;
+}
+
+/// A supervisor restart checks too: a worker that ran with its tiers, crashed, and starts again
+/// on an SDK before iii fx is stopped, and no further `restart: always` attempt follows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_supervisor_restart_on_an_old_sdk_stops_the_worker_for_good() {
+    let fixture = Fixture::new(Sdk::Fx, "fx: {tiers: [read-only]}", "", false).await;
+    let up = fixture.project.up(None, "up".into()).await;
+    assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+    let pid = fixture.alive().expect("the worker stopped");
+
+    fixture.set_sdk(Sdk::Old);
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    while crate::process::is_running(pid) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    fixture.project.reap_unexpected_exits().await;
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        fixture.project.drive_restarts().await;
+    }
+
+    assert_eq!(fixture.starts(), 2, "a restart policy started it again");
+    assert_eq!(fixture.alive(), None, "the worker still runs");
+    let status = fixture.status().await;
+    assert_eq!(status.state, ChildStatus::Failed);
+    assert!(
+        status
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains(TIERS_NOT_APPLIED)),
+        "{status:?}"
     );
     fixture.project.shutdown().await;
 }
