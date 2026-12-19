@@ -886,3 +886,32 @@ func TestOfflineRemoteVoidCallOutlivesItsTimeout(t *testing.T) {
 		}
 	})
 }
+
+// A call buffered for a function that becomes this worker's before the connection
+// waits for its registration at connect, bounded by its deadline.
+func TestBufferedCallToANewOwnFunctionExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New("ws://127.0.0.1:0")
+		t.Cleanup(func() { _ = c.Close() })
+		const id = "late::own"
+		if _, err := c.Call(context.Background(), CallRequest{FunctionID: id, Action: VoidAction(), Timeout: 30 * time.Millisecond}); err != nil {
+			t.Fatal(err)
+		}
+		registerPolicyOrderHost(t, c, id)
+		c.mu.Lock()
+		c.epoch, c.state = 1, StateConnected
+		c.mu.Unlock()
+		c.onConnect(nil) // no hello follows
+		c.mu.Lock()
+		held := len(c.offline)
+		c.mu.Unlock()
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		c.mu.Lock()
+		left := len(c.offline)
+		c.mu.Unlock()
+		if held != 1 || left != 0 {
+			t.Fatalf("%d calls held at connect, %d left after the deadline", held, left)
+		}
+	})
+}

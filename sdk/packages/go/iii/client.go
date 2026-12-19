@@ -1609,6 +1609,11 @@ func (c *Client) onConnect(writerDone <-chan struct{}) {
 			continue
 		}
 		if c.waitsForRegistrationLocked(f) {
+			if call := f.candidate; call != nil && !call.held {
+				// Its target became this worker's: its deadline bounds the wait.
+				call.held = true
+				c.watchHeldVoidLocked(call)
+			}
 			held = append(held, f)
 			continue
 		}
