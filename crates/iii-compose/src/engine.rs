@@ -60,7 +60,7 @@ pub struct EngineClient {
 /// Bounded on both axes — a handful of lines, and each one cut — because this
 /// travels inside an error message that a caller will see on one terminal
 /// line. The whole log stays on disk; `compose::status` says where.
-fn log_tail(log_dir: &std::path::Path, container: &str) -> Option<String> {
+pub(crate) fn log_tail(log_dir: &std::path::Path, container: &str) -> Option<String> {
     const LINES: usize = 5;
     const WIDTH: usize = 200;
 
@@ -579,6 +579,25 @@ impl EngineClient {
             .into_iter()
             .filter(|(name, _)| name == container)
             .map(|(_, namespace)| namespace)
+            .collect())
+    }
+
+    /// The ids of `functions` that worker `container` has not registered in `namespace`.
+    pub(crate) async fn unregistered(
+        &self,
+        namespace: &str,
+        container: &str,
+        functions: &[String],
+    ) -> Result<Vec<String>> {
+        let registered = self.functions_of(container).await?;
+        Ok(functions
+            .iter()
+            .filter(|id| {
+                !registered
+                    .iter()
+                    .any(|(found, found_in)| found == *id && found_in == namespace)
+            })
+            .cloned()
             .collect())
     }
 

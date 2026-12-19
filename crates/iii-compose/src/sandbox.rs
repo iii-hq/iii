@@ -1464,8 +1464,12 @@ pub(crate) fn derives_vm_ids(adapter: &str) -> bool {
     DERIVED_VM_ID_ADAPTERS.contains(&adapter)
 }
 
-/// How long a registered adapter may take to register `adapter::info`; short under test.
+/// How long an adapter may take to register a function that Compose calls once it runs, such as
+/// `adapter::info` or `worker::stop`: it registers them one by one after it connects, and Compose
+/// reports it ready once it connects. Short under test.
 pub(crate) const INFO_RETRY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+/// The pause between asks of a function that the adapter has not registered yet.
+pub(crate) const REGISTER_POLL: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 200 });
 /// How long an adapter call waits for the engine to reconnect; short under test.
 const RECONNECT_GRACE: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 10 });
 /// `worker::destroy` removes a VM's whole state, rootfs included.
@@ -1488,83 +1492,217 @@ fn boot_probe(ctx: &LifecycleCtx<'_>, key: &str) -> VmRecord {
     }
 }
 
+/// The functions of an adapter that Compose calls as soon as the adapter is ready.
+const CALLED_WHEN_READY: [&str; 3] = [contract::ADAPTER_INFO_SUFFIX, WORKER_STATUS, WORKER_STOP];
+
+/// When container `key` is the project's adapter, waits up to [`INFO_RETRY`] for it to register
+/// the functions that Compose calls as soon as it is ready: a worker is ready once it connects,
+/// and an adapter registers its functions one by one after that. The daemon log names one still
+/// not registered then; a sealed start or settle waits for it again (see [`registering`]). An
+/// adapter `child` that exits in the wait did not get ready.
+pub(crate) async fn await_adapter_functions(
+    ctx: &LifecycleCtx<'_>,
+    key: &str,
+    child: &crate::lifecycle::Child,
+) -> crate::error::Result<()> {
+    let adapter = adapter_name(ctx.file);
+    if !matches!(adapter_key(ctx.file, adapter), Ok(Some(found)) if found == key) {
+        return Ok(());
+    }
+    let wanted: Vec<String> = CALLED_WHEN_READY
+        .iter()
+        .map(|suffix| adapter_function_id(adapter, suffix))
+        .collect();
+    let deadline = tokio::time::Instant::now() + INFO_RETRY;
+    let mut missing = wanted.clone();
+    loop {
+        if let Outcome::Exited(status) = child.poll() {
+            return Err(ComposeError::ChildExitedBeforeReady {
+                container: key.to_string(),
+                code: status.code().unwrap_or(-1),
+                tail: crate::engine::log_tail(ctx.logs.dir(), key),
+            });
+        }
+        let listed = tokio::time::timeout_at(
+            deadline,
+            ctx.engine.unregistered(ctx.project_namespace, key, &wanted),
+        )
+        .await;
+        match listed {
+            // No answer from the engine: each call waits for itself.
+            Ok(Err(_)) => return Ok(()),
+            Ok(Ok(now_missing)) if now_missing.is_empty() => return Ok(()),
+            Ok(Ok(now_missing)) => missing = now_missing,
+            // A list still out at the deadline: the last one names what is missing.
+            Err(_) => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            crate::report::daemon_line(
+                &format!(
+                    "{key}: the adapter has not registered {} {}s after it connected; a sealed \
+                     start or settle waits for it again",
+                    missing.join(", "),
+                    INFO_RETRY.as_secs()
+                ),
+                true,
+            );
+            return Ok(());
+        }
+        tokio::time::sleep(REGISTER_POLL).await;
+    }
+}
+
 /// The boot of container `key`, one that [`runs_own_vm`], that is running at its adapter: the VM
 /// outlived the `iii call sandbox::start` that ran it, and the next one reattaches. Its guest is not a
 /// stranger holding the worker's name. A boot still preparing cannot hold that name yet.
 pub(crate) async fn own_vm_running(ctx: &LifecycleCtx<'_>, key: &str) -> Option<VmRecord> {
+    running_boot(ctx, key, Duration::ZERO).await
+}
+
+/// [`own_vm_running`], with a function that the adapter has not registered asked again for up to
+/// `registering` (see [`until_registered`]).
+async fn running_boot(
+    ctx: &LifecycleCtx<'_>,
+    key: &str,
+    registering: Duration,
+) -> Option<VmRecord> {
     if !runs_own_vm(ctx.file, key) || ctx.engine.has_exited() {
         return None;
     }
-    let (client, token) = (ctx.engine.client(), ctx.sandbox_token);
     let probe = boot_probe(ctx, key);
-    let latest = superseded_by(&worker_status(client, &probe, token).await, &probe)?;
-    let status = worker_status(client, &latest, token).await.ok()?;
+    let latest = superseded_by(&status_of(ctx, &probe, registering).await, &probe)?;
+    let status = status_of(ctx, &latest, registering).await.ok()?;
     matches!(status.state, State::Running).then_some(latest)
 }
 
 /// What [`stop_own_vm`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum VmStop {
     /// It found none running, or the status probe gave no answer: no proof that none runs.
     None,
     /// The adapter confirmed the stop.
     Stopped,
     /// One ran, and the adapter did not confirm its stop.
-    Unconfirmed,
+    Unconfirmed(NotEnded),
+}
+
+/// Why the adapter does not say that a boot ended: it gave no answer, or one that does not say so.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct NotEnded {
+    /// Why, when Compose knows more than that: such as the function of the adapter that the
+    /// engine had no registration of, also after the wait of [`until_registered`].
+    pub(crate) why: Option<String>,
+}
+
+impl NotEnded {
+    /// The engine had no `function`, an id of the adapter: the adapter does not run, or does not
+    /// serve it.
+    pub(crate) fn unregistered(function: &str) -> Self {
+        Self::because(format!(
+            "the engine had no {function}: the adapter does not run, or does not serve it"
+        ))
+    }
+
+    pub(crate) fn because(why: String) -> Self {
+        Self { why: Some(why) }
+    }
+
+    /// What a refusal adds for it: why, else nothing.
+    pub(crate) fn note(&self) -> String {
+        self.why
+            .as_ref()
+            .map_or_else(String::new, |why| format!(" ({why})"))
+    }
 }
 
 /// Stops what [`own_vm_running`] finds, for a start that must boot the VM anew or a `down`. One
 /// that does not stop keeps the name, which the start then refuses.
 pub(crate) async fn stop_own_vm(ctx: &LifecycleCtx<'_>, key: &str) -> VmStop {
-    let Some(running) = own_vm_running(ctx, key).await else {
-        return VmStop::None;
+    stop_vm(ctx, key, Duration::ZERO).await
+}
+
+/// iii fx: [`stop_own_vm`] for a sealed start, or the settle of a sealed stop that the adapter
+/// did not confirm. Both can come right after the adapter starts, so a function that it has not
+/// registered yet is asked again (see [`registering`]).
+pub(crate) async fn stop_earlier_run(ctx: &LifecycleCtx<'_>, key: &str) -> VmStop {
+    stop_vm(ctx, key, registering(ctx).await).await
+}
+
+/// iii fx: how long a sealed start or settle asks again a function that the adapter has not
+/// registered (see [`until_registered`]): [`INFO_RETRY`], as it can come right after the adapter
+/// starts. Zero when the worker of the project's adapter container is not connected: none of its
+/// functions comes then, and a `down` with the adapter gone does not wait for each worker.
+pub(crate) async fn registering(ctx: &LifecycleCtx<'_>) -> Duration {
+    let connected = match adapter_key(ctx.file, adapter_name(ctx.file)) {
+        Ok(Some(key)) => ctx
+            .engine
+            .is_registered(ctx.project_namespace, &key)
+            .await
+            .unwrap_or(true),
+        // An adapter that the file does not run, or a file that does not read: Compose cannot
+        // tell, so it waits.
+        _ => true,
     };
-    let reply = worker_stop(
-        ctx.engine.client(),
-        &running,
-        ctx.sandbox_token,
-        ctx.file.stop_timeout,
-    )
-    .await;
-    if says_ended(&reply) {
-        VmStop::Stopped
+    if connected {
+        INFO_RETRY
     } else {
-        VmStop::Unconfirmed
+        Duration::ZERO
     }
 }
 
-/// Whether the adapter says that no VM of container `key` runs: it holds no boot of its state, or
-/// the latest one ended. One that does not answer says nothing: `false`.
-pub(crate) async fn own_vm_ended(ctx: &LifecycleCtx<'_>, key: &str) -> bool {
-    if ctx.engine.has_exited() {
-        return false;
+async fn stop_vm(ctx: &LifecycleCtx<'_>, key: &str, registering: Duration) -> VmStop {
+    let Some(running) = running_boot(ctx, key, registering).await else {
+        return VmStop::None;
+    };
+    let reply = stop_of(ctx, &running, registering).await;
+    match ended_by(&reply, &running, WORKER_STOP) {
+        Ok(()) => VmStop::Stopped,
+        Err(not_ended) => VmStop::Unconfirmed(not_ended),
     }
-    let (client, token) = (ctx.engine.client(), ctx.sandbox_token);
+}
+
+/// iii fx: whether the adapter says that no VM of container `key` runs: it holds no boot of its
+/// state, or the latest one ended. One that does not answer says nothing. For a sealed start or
+/// settle, so a function that the adapter has not registered yet is asked again (see
+/// [`registering`]).
+pub(crate) async fn own_vm_ended(
+    ctx: &LifecycleCtx<'_>,
+    key: &str,
+) -> std::result::Result<(), NotEnded> {
+    if ctx.engine.has_exited() {
+        return Err(NotEnded::default());
+    }
+    let registering = registering(ctx).await;
     let probe = boot_probe(ctx, key);
-    let reply = worker_status(client, &probe, token).await;
+    let reply = status_of(ctx, &probe, registering).await;
     match superseded_by(&reply, &probe) {
-        Some(latest) => says_ended(&worker_status(client, &latest, token).await),
-        None => says_ended(&reply),
+        Some(latest) => ended_by(
+            &status_of(ctx, &latest, registering).await,
+            &latest,
+            WORKER_STATUS,
+        ),
+        None => ended_by(&reply, &probe, WORKER_STATUS),
     }
 }
 
 /// iii fx: stops `boot`, the exact boot of a sealed run at the adapter that ran it, and says
 /// whether the adapter confirms that it ended. An S504 counts for this boot only. When another
-/// boot of its state is live (S503), that one must stop too.
-pub(crate) async fn stop_sealed_boot(ctx: &LifecycleCtx<'_>, boot: &VmRecord) -> bool {
+/// boot of its state is live (S503), that one must stop too. The settle that asks can come right
+/// after the adapter starts, so a `worker::stop` that it has not registered yet is asked again
+/// (see [`registering`]).
+pub(crate) async fn stop_sealed_boot(
+    ctx: &LifecycleCtx<'_>,
+    boot: &VmRecord,
+) -> std::result::Result<(), NotEnded> {
     if ctx.engine.has_exited() {
-        return false;
+        return Err(NotEnded::default());
     }
-    let (client, token, grace) = (
-        ctx.engine.client(),
-        ctx.sandbox_token,
-        ctx.file.stop_timeout,
-    );
-    let mut reply = worker_stop(client, boot, token, grace).await;
+    let registering = registering(ctx).await;
+    let mut reply = stop_of(ctx, boot, registering).await;
     if let Some(live) = superseded_by(&reply, boot) {
-        reply = worker_stop(client, &live, token, grace).await;
+        reply = stop_of(ctx, &live, registering).await;
     }
-    says_ended(&reply)
+    ended_by(&reply, boot, WORKER_STOP)
 }
 
 /// Whether a `worker::stop` or `worker::status` reply says that the boot ended: stopped, exited,
@@ -1574,6 +1712,91 @@ fn says_ended(reply: &std::result::Result<WorkerStatus, iii_sdk::Error>) -> bool
         Ok(status) => matches!(status.state, State::Exited | State::Stopped),
         Err(error) => sandbox_code(error) == Some(SandboxErrorCode::S504),
     }
+}
+
+/// [`says_ended`] of a reply to `suffix` of `vm`'s adapter, which it names when the engine had no
+/// such function.
+fn ended_by(
+    reply: &std::result::Result<WorkerStatus, iii_sdk::Error>,
+    vm: &VmRecord,
+    suffix: &str,
+) -> std::result::Result<(), NotEnded> {
+    match reply {
+        _ if says_ended(reply) => Ok(()),
+        Err(error) if not_registered(error) => Err(NotEnded::unregistered(&adapter_function_id(
+            &vm.adapter,
+            suffix,
+        ))),
+        _ => Err(NotEnded::default()),
+    }
+}
+
+/// Whether `error` is the engine's answer to a call of a function that no worker registered.
+pub(crate) fn not_registered(error: &iii_sdk::Error) -> bool {
+    matches!(error, iii_sdk::Error::Remote { code, .. } if code == "function_not_found")
+}
+
+/// Asks `ask` until it gives an answer other than a function that is not registered, which
+/// `unregistered` tells. An adapter registers its functions one by one after it connects, and
+/// Compose reports it ready once it connects: the engine answers `function_not_found` to a call
+/// in that window, as it does when no adapter runs. So that answer is asked again for up to
+/// `registering` from the first one, and one still not registered then is the answer. With
+/// `registering` zero, the first answer is.
+pub(crate) async fn until_registered<T, E, F>(
+    registering: Duration,
+    unregistered: impl Fn(&E) -> bool,
+    mut ask: impl FnMut() -> F,
+) -> std::result::Result<T, E>
+where
+    F: std::future::Future<Output = std::result::Result<T, E>>,
+{
+    let mut missing_since = None;
+    loop {
+        let reply = ask().await;
+        let now = tokio::time::Instant::now();
+        match &reply {
+            Err(error)
+                if unregistered(error) && now < *missing_since.get_or_insert(now) + registering =>
+            {
+                tokio::time::sleep(REGISTER_POLL).await;
+                // `unregistered` can also stop the wait, such as on a shutdown: no ask after it.
+                if !unregistered(error) {
+                    return reply;
+                }
+            }
+            _ => return reply,
+        }
+    }
+}
+
+/// [`worker_status`] of `vm` for `ctx`, with `registering` for [`until_registered`].
+async fn status_of(
+    ctx: &LifecycleCtx<'_>,
+    vm: &VmRecord,
+    registering: Duration,
+) -> std::result::Result<WorkerStatus, iii_sdk::Error> {
+    until_registered(registering, not_registered, || {
+        worker_status(ctx.engine.client(), vm, ctx.sandbox_token)
+    })
+    .await
+}
+
+/// [`worker_stop`] of `vm` for `ctx`, with its `stop_timeout` as the grace and `registering` for
+/// [`until_registered`].
+async fn stop_of(
+    ctx: &LifecycleCtx<'_>,
+    vm: &VmRecord,
+    registering: Duration,
+) -> std::result::Result<WorkerStatus, iii_sdk::Error> {
+    until_registered(registering, not_registered, || {
+        worker_stop(
+            ctx.engine.client(),
+            vm,
+            ctx.sandbox_token,
+            ctx.file.stop_timeout,
+        )
+    })
+    .await
 }
 
 /// [`call`] for `destroy_vm`: retry idempotent adapter calls after an engine reconnect,
@@ -3699,6 +3922,141 @@ pub(crate) mod tests {
             "web: no engine connection for sandbox-libkrun::worker::start; waiting up to 4s \
              for it to come back"
         );
+    }
+
+    /// [`await_adapter_functions`] of container `key` in [`vm_project`], whose adapter is `sb`,
+    /// against an engine whose `engine::functions::list` gives `listed(ask)`, for `child`. How
+    /// many lists it asked, and the daemon lines it printed.
+    async fn adapter_functions_wait(
+        key: &str,
+        child: &crate::lifecycle::Child,
+        listed: impl Fn(usize) -> Vec<&'static str> + Send + Sync + 'static,
+    ) -> (crate::error::Result<()>, usize, Vec<String>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asks = std::sync::Arc::new(AtomicUsize::new(0));
+        let asked = asks.clone();
+        let (url, _called) = fake_engine_url(move |function, _| match function {
+            "engine::functions::list" => {
+                let functions = listed(asked.fetch_add(1, Ordering::SeqCst))
+                    .into_iter()
+                    .map(|id| serde_json::json!({ "function_id": id, "worker_name": "sb", "namespace": "shop" }))
+                    .collect::<Vec<_>>();
+                answered(serde_json::json!({ "functions": functions }))
+            }
+            _ => not_found(),
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = vm_project(dir.path());
+        let engine = EngineClient::connect(&url, "t", "t");
+        while !engine.is_connected() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (shutdown, post_runs, diagnostics) = Default::default();
+        let logs = crate::logs::LogStore::open(dir.path().join("logs")).unwrap();
+        let ctx = LifecycleCtx {
+            shutdown: &shutdown,
+            file: &file,
+            engine: &engine,
+            post_runs: &post_runs,
+            compose_namespace: "t",
+            project_namespace: "shop",
+            engine_url: &url,
+            package_cache: dir.path(),
+            logs: &logs,
+            state_dir: dir.path(),
+            sandbox_token: "t",
+            empty_env_diagnostics: &diagnostics,
+            legacy_vms: &Default::default(),
+        };
+        let (ready, lines) =
+            crate::report::capture_daemon_lines(await_adapter_functions(&ctx, key, child)).await;
+        (ready, asks.load(Ordering::SeqCst), lines)
+    }
+
+    /// Compose reports a worker ready once it connects, and an adapter registers its functions
+    /// one by one after that: the adapter is ready once it registered those that Compose calls
+    /// at once. Another container does not wait.
+    #[tokio::test]
+    async fn an_adapter_is_ready_once_it_registers_the_functions_compose_calls() {
+        let child = running_child().await;
+        let (ready, asks, lines) = adapter_functions_wait("sb", &child, |ask| {
+            let mut listed = vec![
+                "sandbox-libkrun::adapter::info",
+                "sandbox-libkrun::worker::status",
+            ];
+            // `worker::stop` registers after the third list.
+            if ask >= 3 {
+                listed.push("sandbox-libkrun::worker::stop");
+            }
+            listed
+        })
+        .await;
+        assert!(ready.is_ok(), "{ready:?}");
+        assert_eq!((asks, lines), (4, Vec::new()));
+
+        let (ready, asks, _) = adapter_functions_wait("app", &child, |_| Vec::new()).await;
+        assert!(ready.is_ok(), "{ready:?}");
+        assert_eq!(asks, 0);
+
+        // An adapter that exits in the wait did not get ready.
+        child.stop(Duration::ZERO).await;
+        let (ready, asks, lines) = adapter_functions_wait("sb", &child, |_| Vec::new()).await;
+        assert!(
+            matches!(&ready, Err(ComposeError::ChildExitedBeforeReady { container, .. }) if container == "sb"),
+            "{ready:?}"
+        );
+        assert_eq!((asks, lines), (0, Vec::new()));
+    }
+
+    /// A wait that `unregistered` ends during the pause, as a shutdown does, asks no more.
+    #[tokio::test]
+    async fn a_wait_ended_during_its_pause_asks_no_more() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (asks, checks) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let reply: std::result::Result<(), &str> = until_registered(
+            INFO_RETRY,
+            |_| checks.fetch_add(1, Ordering::SeqCst) == 0,
+            || {
+                asks.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Err("function_not_found"))
+            },
+        )
+        .await;
+        assert_eq!(reply, Err("function_not_found"));
+        assert_eq!(asks.load(Ordering::SeqCst), 1);
+    }
+
+    /// A child that runs until it is stopped.
+    async fn running_child() -> crate::lifecycle::Child {
+        let fake = crate::fx::seal::run::tests::Fake::new();
+        crate::lifecycle::Child::Sealed(crate::fx::seal::run::tests::started(&fake).await)
+    }
+
+    /// The wait is bounded: an adapter that never registers a function that Compose calls is
+    /// ready after [`INFO_RETRY`], and the daemon log names the function.
+    #[tokio::test]
+    async fn an_adapter_that_never_registers_a_called_function_is_named() {
+        let child = running_child().await;
+        let began = std::time::Instant::now();
+        let (ready, asks, lines) = adapter_functions_wait("sb", &child, |_| {
+            vec![
+                "sandbox-libkrun::adapter::info",
+                "sandbox-libkrun::worker::status",
+            ]
+        })
+        .await;
+        // The adapter goes on: each sealed call waits for its function again.
+        assert!(ready.is_ok(), "{ready:?}");
+        assert!(began.elapsed() >= INFO_RETRY);
+        assert!(asks > 1);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0]
+                .starts_with("sb: the adapter has not registered sandbox-libkrun::worker::stop"),
+            "{lines:?}"
+        );
+        child.stop(Duration::ZERO).await;
     }
 
     #[test]

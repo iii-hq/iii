@@ -1453,10 +1453,10 @@ async fn down_scoped(
                     .is_some_and(|container| container.fx.sealed);
                 match crate::sandbox::stop_own_vm(ctx, &key).await {
                     crate::sandbox::VmStop::None => (false, None),
-                    crate::sandbox::VmStop::Unconfirmed if sealed => {
-                        (true, Some(earlier_run_unconfirmed(&key)))
+                    crate::sandbox::VmStop::Unconfirmed(not_ended) if sealed => {
+                        (true, Some(earlier_run_unconfirmed(&key, &not_ended)))
                     }
-                    crate::sandbox::VmStop::Stopped | crate::sandbox::VmStop::Unconfirmed => {
+                    crate::sandbox::VmStop::Stopped | crate::sandbox::VmStop::Unconfirmed(_) => {
                         (true, None)
                     }
                 }
@@ -2049,15 +2049,20 @@ async fn await_ready(
         .iter()
         .map(|tier| tier.name().as_str().to_string())
         .collect();
-    let ready = ctx.engine.wait_until_ready(
-        ctx.project_namespace,
-        key,
-        child,
-        container.startup_timeout,
-        baseline,
-        ctx.logs.dir(),
-        &tiers,
-    );
+    let ready = async {
+        ctx.engine
+            .wait_until_ready(
+                ctx.project_namespace,
+                key,
+                child,
+                container.startup_timeout,
+                baseline,
+                ctx.logs.dir(),
+                &tiers,
+            )
+            .await?;
+        crate::sandbox::await_adapter_functions(ctx, key, child).await
+    };
     let failure = match shutdown {
         Some(signal) => tokio::select! {
             biased;
@@ -2152,11 +2157,14 @@ async fn sealed_preflight_inner(
     // Goes on only once the adapter says that no earlier run is left: it confirms the stop of a
     // running one (exited, stopped or S504) and the engine lets go of the name, or it says that
     // the latest one ended.
-    match crate::sandbox::stop_own_vm(ctx, key).await {
-        crate::sandbox::VmStop::None if crate::sandbox::own_vm_ended(ctx, key).await => {}
-        crate::sandbox::VmStop::None => return Err(earlier_run_not_known_ended(key)),
+    match crate::sandbox::stop_earlier_run(ctx, key).await {
+        crate::sandbox::VmStop::None => crate::sandbox::own_vm_ended(ctx, key)
+            .await
+            .map_err(|not_ended| earlier_run_not_known_ended(key, &not_ended))?,
         crate::sandbox::VmStop::Stopped => await_name_release(ctx, key).await?,
-        crate::sandbox::VmStop::Unconfirmed => return Err(earlier_run_unconfirmed(key)),
+        crate::sandbox::VmStop::Unconfirmed(not_ended) => {
+            return Err(earlier_run_unconfirmed(key, &not_ended));
+        }
     }
     Ok(limits)
 }
@@ -2213,15 +2221,17 @@ async fn settle_unconfirmed_stop(
     let ended = match boot {
         Some(boot) => crate::sandbox::stop_sealed_boot(ctx, boot).await,
         // The derived VM id stands for the run only at an adapter whose ids Compose derives.
-        None if !derives_vm_ids_of(ctx, key).await => false,
-        None => match crate::sandbox::stop_own_vm(ctx, key).await {
-            crate::sandbox::VmStop::Stopped => true,
-            crate::sandbox::VmStop::Unconfirmed => false,
-            crate::sandbox::VmStop::None => crate::sandbox::own_vm_ended(ctx, key).await,
+        None => match derives_vm_ids_of(ctx, key).await {
+            Err(not_ended) => Err(not_ended),
+            Ok(()) => match crate::sandbox::stop_earlier_run(ctx, key).await {
+                crate::sandbox::VmStop::Stopped => Ok(()),
+                crate::sandbox::VmStop::Unconfirmed(not_ended) => Err(not_ended),
+                crate::sandbox::VmStop::None => crate::sandbox::own_vm_ended(ctx, key).await,
+            },
         },
     };
-    if !ended {
-        return Stop::Unconfirmed(earlier_run_unconfirmed_refusal());
+    if let Err(not_ended) = ended {
+        return Stop::Unconfirmed(earlier_run_unconfirmed_refusal(&not_ended));
     }
     let refusal = Refusal::new(
         EVIDENCE_UNDELIVERED,
@@ -2236,23 +2246,32 @@ async fn settle_unconfirmed_stop(
     Stop::Failed(refusal)
 }
 
-/// iii fx: whether the project's adapter, by its `adapter::info`, is one whose VM ids Compose
-/// derives. No answer: no.
-async fn derives_vm_ids_of(ctx: &LifecycleCtx<'_>, key: &str) -> bool {
-    crate::fx::seal::run::check_adapter_named(&sealed_transport(ctx, key))
+/// iii fx: `Ok` when the project's adapter, by its `adapter::info`, is one whose VM ids Compose
+/// derives. No answer: no, with the refusal's reason. A settle can come right after the adapter
+/// starts, so it waits for the adapter to register `adapter::info`, as a sealed start does.
+async fn derives_vm_ids_of(
+    ctx: &LifecycleCtx<'_>,
+    key: &str,
+) -> std::result::Result<(), crate::sandbox::NotEnded> {
+    let registering = crate::sandbox::registering(ctx).await;
+    match crate::fx::seal::run::check_adapter_registered(&sealed_transport(ctx, key), registering)
         .await
-        .is_ok_and(|(_, adapter)| crate::sandbox::derives_vm_ids(&adapter))
+    {
+        Ok((_, adapter)) if crate::sandbox::derives_vm_ids(&adapter) => Ok(()),
+        Ok(_) => Err(Default::default()),
+        Err(refusal) => Err(crate::sandbox::NotEnded::because(refusal.reason)),
+    }
 }
 
 /// iii fx: no proof that an earlier sealed run ended: the probe has no answer, or the run has
 /// not ended. Retried: the run can end, or show as running and be stopped, before the next
 /// attempt.
-fn earlier_run_not_known_ended(key: &str) -> ComposeError {
+fn earlier_run_not_known_ended(key: &str, not_ended: &crate::sandbox::NotEnded) -> ComposeError {
     sealed_refusal(
         key,
         crate::fx::seal::checks::Refusal::new(
             crate::fx::seal::checks::START_REFUSED,
-            EARLIER_RUN_NOT_KNOWN_ENDED,
+            format!("{EARLIER_RUN_NOT_KNOWN_ENDED}{}", not_ended.note()),
         ),
     )
 }
@@ -2279,15 +2298,20 @@ fn earlier_run_unprovable(key: &str, adapter: &str) -> ComposeError {
 }
 
 /// iii fx: the adapter did not confirm that an earlier run of container `key` ended.
-fn earlier_run_unconfirmed(key: &str) -> ComposeError {
-    sealed_refusal(key, earlier_run_unconfirmed_refusal())
+fn earlier_run_unconfirmed(key: &str, not_ended: &crate::sandbox::NotEnded) -> ComposeError {
+    sealed_refusal(key, earlier_run_unconfirmed_refusal(not_ended))
 }
 
-fn earlier_run_unconfirmed_refusal() -> crate::fx::seal::checks::Refusal {
+fn earlier_run_unconfirmed_refusal(
+    not_ended: &crate::sandbox::NotEnded,
+) -> crate::fx::seal::checks::Refusal {
     crate::fx::seal::checks::Refusal::new(
         crate::fx::seal::checks::STOP_UNCONFIRMED,
-        "the adapter did not confirm that an earlier run of the worker ended; it is not started \
-         again until a start stops it",
+        format!(
+            "the adapter did not confirm that an earlier run of the worker ended{}; it is not \
+             started again until a start stops it",
+            not_ended.note()
+        ),
     )
 }
 
@@ -4349,6 +4373,283 @@ containers:
         assert_eq!(asks.load(Ordering::SeqCst), 4);
     }
 
+    /// The `adapter::info` answer of an adapter that seals.
+    fn sealing_adapter_info() -> serde_json::Value {
+        crate::sandbox::tests::answered(serde_json::json!({
+            "adapter": "sandbox-libkrun", "adapter_version": "0.6.0",
+            "contract": {"major": 1, "minor": 8},
+            "features": [iii_sandbox_contract::FEATURE_WORKER_SEAL],
+        }))
+    }
+
+    /// `api` held by a sealed stop that the adapter did not confirm, with `boot` when the record
+    /// has the run's exact boot.
+    fn held_stop(boot: Option<crate::state::VmRecord>) -> BTreeMap<String, ChildRecord> {
+        BTreeMap::from([(
+            "api".to_string(),
+            ChildRecord {
+                pid: None,
+                birth: None,
+                vm: None,
+                status: ChildStatus::Failed,
+                started_at: 0,
+                last_error: Some(format!(
+                    "{}: the stop was not confirmed",
+                    crate::fx::seal::checks::STOP_UNCONFIRMED
+                )),
+                sealed_run: boot,
+                last_sealed_run: None,
+            },
+        )])
+    }
+
+    /// iii fx: the adapter can register `worker::status` after `adapter::info`. A sealed start
+    /// waits for it too, then goes on.
+    #[tokio::test]
+    async fn a_sealed_start_waits_for_an_adapter_that_registers_worker_status_late() {
+        use crate::sandbox::tests::{answered, not_found, refused};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asks = std::sync::Arc::new(AtomicUsize::new(0));
+        let asked = asks.clone();
+        let mut parts = SealedParts::with_engine(move |function, _| match function {
+            "sandbox-libkrun::adapter::info" => sealing_adapter_info(),
+            // `worker::status` registers after the third ask; the adapter holds no boot.
+            "sandbox-libkrun::worker::status" if asked.fetch_add(1, Ordering::SeqCst) < 3 => {
+                not_found()
+            }
+            "sandbox-libkrun::worker::status" => {
+                refused(iii_sandbox_contract::SandboxErrorCode::S504, 0)
+            }
+            _ => answered(serde_json::json!({ "workers": [] })),
+        })
+        .await;
+        parts.file.containers.get_mut("api").unwrap().scripts.run =
+            Some("iii call sandbox::start worker=api".into());
+        parts
+            .engine
+            .set_seal_control(crate::managed_engine::SealControl::for_tests(
+                parts.dir.path(),
+            ));
+        sealed_preflight(&parts.ctx(), "api").await.unwrap();
+        // Three unanswered asks and the probe's S504, then the check that no boot ended late.
+        assert_eq!(asks.load(Ordering::SeqCst), 5);
+    }
+
+    /// iii fx: an `up` after a crash settles a sealed stop that the adapter did not confirm,
+    /// right after the adapter starts again. Compose reports the adapter ready once it connects,
+    /// which can be before it registers `worker::stop`: the settle waits for it, the new adapter
+    /// says that it holds no such boot, and the start goes on.
+    #[tokio::test]
+    async fn an_up_settles_a_held_stop_at_an_adapter_that_registers_worker_stop_late() {
+        use crate::sandbox::tests::{answered, not_found, refused};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asks = std::sync::Arc::new(AtomicUsize::new(0));
+        let asked = asks.clone();
+        let parts = SealedParts::with_engine(move |function, _| match function {
+            "engine::workers::list" => answered(serde_json::json!({ "workers": [] })),
+            // `worker::stop` registers after the third ask.
+            "sandbox-libkrun::worker::stop" if asked.fetch_add(1, Ordering::SeqCst) < 3 => {
+                not_found()
+            }
+            "sandbox-libkrun::worker::stop" => {
+                refused(iii_sandbox_contract::SandboxErrorCode::S504, 0)
+            }
+            _ => not_found(),
+        })
+        .await;
+        let ctx = parts.ctx();
+        let mut records = held_stop(Some(exact_boot()));
+        let result = up(&ctx, &mut Children::new(), &mut records, None, "up".into()).await;
+        // Settled: the start went on, to its own refusal (no managed engine here).
+        assert_eq!(
+            result.containers[0]
+                .error
+                .as_ref()
+                .map(|error| error.code.as_str()),
+            Some(crate::fx::seal::checks::NEEDS_MANAGED_ENGINE),
+            "{result:?}"
+        );
+        assert_eq!(asks.load(Ordering::SeqCst), 4);
+        assert!(!holds_unconfirmed_stop(records.get("api")), "{records:?}");
+    }
+
+    /// iii fx: the wait for `worker::stop` is bounded. An adapter that never registers it does
+    /// not say that the run ended: the start fails, the hold stays, and the refusal names the
+    /// function.
+    #[tokio::test]
+    async fn a_held_stop_stays_when_the_adapter_never_registers_worker_stop() {
+        use crate::sandbox::tests::{answered, not_found};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asks = std::sync::Arc::new(AtomicUsize::new(0));
+        let asked = asks.clone();
+        let parts = SealedParts::with_engine(move |function, _| match function {
+            "engine::workers::list" => answered(serde_json::json!({ "workers": [] })),
+            "sandbox-libkrun::worker::stop" => {
+                asked.fetch_add(1, Ordering::SeqCst);
+                not_found()
+            }
+            _ => not_found(),
+        })
+        .await;
+        let ctx = parts.ctx();
+        let mut records = held_stop(Some(exact_boot()));
+        let began = std::time::Instant::now();
+        let result = up(&ctx, &mut Children::new(), &mut records, None, "up".into()).await;
+        let error = result.containers[0].error.as_ref().unwrap();
+        assert_eq!(
+            error.code,
+            crate::fx::seal::checks::STOP_UNCONFIRMED,
+            "{result:?}"
+        );
+        assert!(
+            error
+                .message
+                .contains("the engine had no sandbox-libkrun::worker::stop"),
+            "{error:?}"
+        );
+        assert!(asks.load(Ordering::SeqCst) > 1);
+        assert!(began.elapsed() >= crate::sandbox::INFO_RETRY);
+        assert!(holds_unconfirmed_stop(records.get("api")), "{records:?}");
+        assert_eq!(records["api"].sealed_run, Some(exact_boot()));
+    }
+
+    /// iii fx: a settle without the run's exact boot first asks `adapter::info`, which the adapter
+    /// can register after it connects: the settle waits for it too.
+    #[tokio::test]
+    async fn a_settle_without_its_boot_waits_for_a_late_adapter_info() {
+        use crate::sandbox::tests::{answered, not_found, refused};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asks = std::sync::Arc::new(AtomicUsize::new(0));
+        let asked = asks.clone();
+        let mut parts = SealedParts::with_engine(move |function, _| match function {
+            "engine::workers::list" => answered(serde_json::json!({ "workers": [] })),
+            // `adapter::info` registers after the third ask.
+            "sandbox-libkrun::adapter::info" if asked.fetch_add(1, Ordering::SeqCst) < 3 => {
+                not_found()
+            }
+            "sandbox-libkrun::adapter::info" => sealing_adapter_info(),
+            // It holds no boot of `api`.
+            "sandbox-libkrun::worker::status" => {
+                refused(iii_sandbox_contract::SandboxErrorCode::S504, 0)
+            }
+            _ => not_found(),
+        })
+        .await;
+        parts.file.containers.get_mut("api").unwrap().scripts.run =
+            Some("iii call sandbox::start worker=api".into());
+        let ctx = parts.ctx();
+        let mut records = held_stop(None);
+        let result = down(
+            &ctx,
+            &mut Children::new(),
+            &mut records,
+            None,
+            "down".into(),
+        )
+        .await;
+        // Settled: the run ended, and its final evidence was never sent.
+        assert_eq!(
+            result
+                .primary_error
+                .as_ref()
+                .map(|error| error.code.as_str()),
+            Some(crate::fx::seal::checks::EVIDENCE_UNDELIVERED),
+            "{result:?}"
+        );
+        assert_eq!(asks.load(Ordering::SeqCst), 4);
+        assert!(!holds_unconfirmed_stop(records.get("api")), "{records:?}");
+    }
+
+    /// iii fx: a settle without its boot, at an adapter that never registers `adapter::info`,
+    /// keeps the hold, and its refusal says why.
+    #[tokio::test]
+    async fn a_settle_without_its_boot_names_an_adapter_info_never_registered() {
+        use crate::sandbox::tests::{answered, not_found};
+        let mut parts = SealedParts::with_engine(|function, _| match function {
+            "engine::workers::list" => answered(serde_json::json!({ "workers": [] })),
+            _ => not_found(),
+        })
+        .await;
+        parts.file.containers.get_mut("api").unwrap().scripts.run =
+            Some("iii call sandbox::start worker=api".into());
+        let ctx = parts.ctx();
+        let mut records = held_stop(None);
+        let result = down(
+            &ctx,
+            &mut Children::new(),
+            &mut records,
+            None,
+            "down".into(),
+        )
+        .await;
+        let error = result.primary_error.as_ref().unwrap();
+        assert_eq!(
+            error.code,
+            crate::fx::seal::checks::STOP_UNCONFIRMED,
+            "{result:?}"
+        );
+        assert!(
+            error.message.contains("does not answer adapter::info"),
+            "{error:?}"
+        );
+        assert!(holds_unconfirmed_stop(records.get("api")), "{records:?}");
+    }
+
+    /// iii fx: when the worker of the project's adapter container is not connected, none of its
+    /// functions comes: a settle does not wait for one, so a `down` with the adapter gone does
+    /// not wait for each held worker.
+    #[tokio::test]
+    async fn a_settle_does_not_wait_for_an_adapter_that_is_not_connected() {
+        use crate::sandbox::tests::{answered, not_found};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asks = std::sync::Arc::new(AtomicUsize::new(0));
+        let asked = asks.clone();
+        let mut parts = SealedParts::with_engine(move |function, _| match function {
+            "engine::workers::list" => answered(serde_json::json!({ "workers": [] })),
+            "sandbox-libkrun::worker::stop" => {
+                asked.fetch_add(1, Ordering::SeqCst);
+                not_found()
+            }
+            _ => not_found(),
+        })
+        .await;
+        parts.file = ComposeFile::parse(
+            "stop_timeout: 100ms
+containers:
+  api: {worker: path://./api, fx: {sealed: true}}
+  sb: {worker: package://sandbox-libkrun, version: 1.0.0}
+",
+            parts.dir.path().join("worker-compose.yaml"),
+        )
+        .unwrap();
+        let ctx = parts.ctx();
+        let mut records = held_stop(Some(exact_boot()));
+        let began = std::time::Instant::now();
+        let result = down(
+            &ctx,
+            &mut Children::new(),
+            &mut records,
+            None,
+            "down".into(),
+        )
+        .await;
+        let error = result.primary_error.as_ref().unwrap();
+        assert_eq!(
+            error.code,
+            crate::fx::seal::checks::STOP_UNCONFIRMED,
+            "{result:?}"
+        );
+        assert!(
+            error
+                .message
+                .contains("the engine had no sandbox-libkrun::worker::stop"),
+            "{error:?}"
+        );
+        assert_eq!(asks.load(Ordering::SeqCst), 1);
+        assert!(began.elapsed() < crate::sandbox::INFO_RETRY);
+        assert!(holds_unconfirmed_stop(records.get("api")), "{records:?}");
+    }
+
     /// iii fx: a sealed start whose probe of an earlier run gets no answer goes no further: no
     /// answer does not say that no run is left. It is retried.
     #[tokio::test]
@@ -4384,6 +4685,13 @@ containers:
             error
                 .to_string()
                 .contains("an earlier sealed run is not known to have ended"),
+            "{error}"
+        );
+        // The adapter never registered `worker::status`: after the wait, the refusal names it.
+        assert!(
+            error
+                .to_string()
+                .contains("the engine had no sandbox-libkrun::worker::status"),
             "{error}"
         );
     }

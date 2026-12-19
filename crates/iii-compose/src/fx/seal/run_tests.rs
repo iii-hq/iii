@@ -420,6 +420,93 @@ async fn a_sealed_start_waits_only_a_bounded_time_and_only_for_function_not_foun
     }
 }
 
+/// The adapter can register `worker::start-sealed` after `adapter::info`. The engine answers
+/// `function_not_found` to the start until it does, and runs nothing: the start asks again, under
+/// the one seal it armed, then goes on.
+#[tokio::test]
+async fn a_sealed_start_waits_for_an_adapter_that_registers_start_sealed_late() {
+    let fake = Fake::with(|name, _, seen| {
+        (name == WORKER_START_SEALED && seen < 3)
+            .then(|| refused("function_not_found", false).unwrap())
+    });
+    let run = started(&fake).await;
+    assert_eq!(fake.count(WORKER_START_SEALED), 4);
+    assert_eq!(fake.count(SEAL_ARM), 1);
+    assert_eq!(fake.count(SEAL_REVOKE), 0);
+    assert!(matches!(run.poll(), Outcome::Running));
+    run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+}
+
+/// The wait for `worker::start-sealed` is bounded: an adapter that never registers it refuses
+/// the start, which revokes the seal and is never retried unsealed.
+#[tokio::test]
+async fn a_start_sealed_that_never_registers_is_refused_after_the_wait() {
+    let fake = Fake::with(|name, _, _| {
+        (name == WORKER_START_SEALED).then(|| refused("function_not_found", false).unwrap())
+    });
+    let refusal = SealedRun::start(fake.clone(), sealed_start(), same_package)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refusal.code, START_REFUSED);
+    assert!(refusal.reason.contains("function_not_found"), "{refusal:?}");
+    assert!(fake.count(WORKER_START_SEALED) > 1);
+    assert_eq!(fake.count(SEAL_ARM), 1);
+    assert_eq!(fake.names().last().map(String::as_str), Some(SEAL_REVOKE));
+    assert_eq!(fake.count("worker::start"), 0);
+}
+
+/// A shutdown ends the wait for a late `worker::start-sealed`: the engine ran nothing, so the
+/// start ends interrupted, its seal revoked, and no boot is stopped.
+#[tokio::test]
+async fn a_shutdown_ends_the_wait_for_a_late_start_sealed() {
+    let control = crate::shutdown::ShutdownController::default();
+    let interrupt = interrupt_at(WORKER_START_SEALED, &control);
+    let fake = Fake::with(move |name, payload, seen| {
+        interrupt(name, payload, seen);
+        (name == WORKER_START_SEALED).then(|| refused("function_not_found", false).unwrap())
+    });
+    let error = start_until(&fake, &control).await.err().unwrap();
+    assert!(matches!(error, StartError::Interrupted), "{error:?}");
+    assert_eq!(fake.names(), [SEAL_ARM, WORKER_START_SEALED, SEAL_REVOKE]);
+}
+
+/// A start that fails after the boot started stops it. A `worker::stop` that the adapter has not
+/// registered yet is asked again, so the stop is confirmed and the start keeps its own code.
+#[tokio::test]
+async fn a_failed_start_waits_for_a_late_worker_stop() {
+    let fake = Fake::with(|name, _, seen| {
+        (name == WORKER_STOP && seen < 3).then(|| refused("function_not_found", false).unwrap())
+    });
+    let refusal = SealedRun::start(fake.clone(), sealed_start(), || {
+        Ok(ContentDigest::try_from(OTHER.to_string()).unwrap())
+    })
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(refusal.code, PACKAGE_CHANGED, "{refusal:?}");
+    assert_eq!(fake.count(WORKER_STOP), 4);
+
+    // One never registered: the stop stays unconfirmed, and the refusal names it.
+    let fake = Fake::with(|name, _, _| {
+        (name == WORKER_STOP).then(|| refused("function_not_found", false).unwrap())
+    });
+    let refusal = SealedRun::start(fake.clone(), sealed_start(), || {
+        Ok(ContentDigest::try_from(OTHER.to_string()).unwrap())
+    })
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(refusal.code, STOP_UNCONFIRMED, "{refusal:?}");
+    assert!(
+        refusal
+            .reason
+            .contains("the engine had no worker::stop of the adapter"),
+        "{refusal:?}"
+    );
+    assert!(fake.count(WORKER_STOP) > 1);
+}
+
 #[tokio::test]
 async fn order_is_arm_then_start_sealed_then_ready() {
     let fake = Fake::new();
@@ -690,6 +777,25 @@ async fn a_stop_before_the_answer_still_warns_once() {
              than a VM"
         )]
     );
+}
+
+/// An adapter that has not registered `adapter::info` yet when the run is ready gives its reason
+/// once it registers it.
+#[tokio::test]
+async fn the_reason_waits_for_a_late_adapter_info() {
+    let fake = Fake::with(|name, _, seen| match name {
+        "adapter::info" if seen < 3 => Some(refused("function_not_found", false).unwrap()),
+        "adapter::info" => Some(Ok(json!({
+            "adapter": "sandbox-libkrun", "adapter_version": "0.6.0",
+            "contract": {"major": 1, "minor": 8}, "features": [FEATURE_WORKER_SEAL],
+            "seal_vm_unavailable": DOOR_REASON,
+        }))),
+        _ => None,
+    });
+    let (why, _) =
+        crate::report::capture_daemon_lines(why_not_vm(fake.as_ref(), "api", false)).await;
+    assert_eq!(why, DOOR_REASON);
+    assert_eq!(fake.count("adapter::info"), 4);
 }
 
 /// On a host that runs VMs, the reason comes with a warning in the daemon's log; on a host with no
