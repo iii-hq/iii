@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use anyhow::{Context, Result, anyhow};
@@ -127,6 +127,45 @@ fn rebound(function: N, at: N, name: &str, lang: Lang) -> bool {
     })
 }
 
+/// For the worker (0) and each path dependency (1, 2, ...), the crates whose
+/// code it can name: itself and its path dependencies, in turn. A dependency
+/// in the worker folder is code of the worker (0).
+fn crate_sees(folder: &Path, dependencies: &[crate::deps::Dependency]) -> Vec<HashSet<usize>> {
+    let worker = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let index: HashMap<&Path, usize> = dependencies
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.folder.as_path(), i + 1))
+        .collect();
+    let crate_of = |folder: &PathBuf| {
+        index
+            .get(folder.as_path())
+            .copied()
+            .or_else(|| folder.starts_with(&worker).then_some(0))
+    };
+    let mut sees = vec![(0..=dependencies.len()).collect::<HashSet<usize>>()];
+    for start in 1..=dependencies.len() {
+        let mut seen = HashSet::from([start]);
+        let mut todo = vec![start];
+        while let Some(current) = todo.pop() {
+            if current == 0 {
+                // A dependency of code in the worker folder sees the worker.
+                seen.extend(0..=dependencies.len());
+                break;
+            }
+            for used in &dependencies[current - 1].uses {
+                if let Some(next) = crate_of(used)
+                    && seen.insert(next)
+                {
+                    todo.push(next);
+                }
+            }
+        }
+        sees.push(seen);
+    }
+    sees
+}
+
 /// `bool(text)`: a text that is there and not empty.
 fn truthy(text: &Option<String>) -> bool {
     text.as_deref().is_some_and(|t| !t.is_empty())
@@ -140,6 +179,11 @@ struct Scanner<'a> {
     constants: Vec<HashMap<String, String>>,
     /// The crate of each file: an index in `constants`.
     crate_of: Vec<usize>,
+    /// For each crate, the crates whose code its code can name: itself and
+    /// its path dependencies, in turn. The worker (0) names each one.
+    sees: Vec<HashSet<usize>>,
+    /// The crates that define a trait of this name.
+    traits: HashMap<String, HashSet<usize>>,
     definitions: HashMap<Key, Vec<At<'a>>>,
     /// The calls by the keys of the name they call (see [`Lang::callee_keys`]).
     calls_by_key: HashMap<Key, Vec<At<'a>>>,
@@ -168,6 +212,8 @@ impl<'a> Scanner<'a> {
                 .collect(),
             constants: vec![HashMap::new()],
             crate_of: vec![0; files.len()],
+            sees: vec![HashSet::from([0])],
+            traits: HashMap::new(),
             definitions: HashMap::new(),
             calls_by_key: HashMap::new(),
             held: Held::default(),
@@ -199,6 +245,28 @@ impl<'a> Scanner<'a> {
             return (Some(constant), "constant");
         }
         (None, "not known")
+    }
+
+    /// Whether code in `file` can call the definition `definition` of `to`: a
+    /// path dependency cannot name the code of the worker, or of a crate that
+    /// it does not depend on. Only a method of an `impl` of a trait that it
+    /// can see (its own, of its dependencies, or of a crate that the scan does
+    /// not read, as `std`) can run from it, through a trait object or a generic.
+    fn can_name(&self, file: usize, to: usize, definition: N) -> bool {
+        let (from, owner) = (self.crate_of[file], self.crate_of[to]);
+        let Some(sees) = self.sees.get(from) else {
+            return true;
+        };
+        if sees.contains(&owner) {
+            return true;
+        }
+        match crate::lang::impl_trait(definition) {
+            Some(name) => self
+                .traits
+                .get(&name)
+                .is_none_or(|crates| crates.iter().any(|c| sees.contains(c))),
+            None => false,
+        }
     }
 
     /// The value of the constant `name` for code in `file`: the one of its own
@@ -566,7 +634,14 @@ impl<'a> Scanner<'a> {
             }
             out.push((file, node));
             for name in self.references(file, node, stop) {
-                todo.extend(self.definitions.get(&name).into_iter().flatten().copied());
+                todo.extend(
+                    self.definitions
+                        .get(&name)
+                        .into_iter()
+                        .flatten()
+                        .filter(|&&(to, definition)| self.can_name(file, to, definition))
+                        .copied(),
+                );
             }
         }
         out
@@ -676,6 +751,7 @@ pub(crate) fn scan(
     let mut s = Scanner::new(&files);
     s.constants = vec![HashMap::new(); dependencies.len() + 1];
     s.crate_of = crate_of;
+    s.sees = crate_sees(folder, &dependencies);
     // The constants with two values or more: the scan keeps one of them.
     let mut ambiguous = HashSet::new();
 
@@ -781,6 +857,16 @@ pub(crate) fn scan(
 
     for (file, &root) in s.roots.clone().iter().enumerate() {
         let lang = s.langs[file];
+        if lang == Lang::Rust {
+            for node in root.walk() {
+                if node.kind() == "trait_item" {
+                    s.traits
+                        .entry(text(node.field("name")))
+                        .or_default()
+                        .insert(s.crate_of[file]);
+                }
+            }
+        }
         for (name, value) in lang.constants(root) {
             if s.constants[s.crate_of[file]]
                 .insert(name.clone(), value.clone())

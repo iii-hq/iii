@@ -280,19 +280,24 @@ mod tests {
             root.join("a b").display(),
             root.join("listed").display()
         );
-        let run = |manifest: &str, args: &[&str]| -> String {
-            let out = std::process::Command::new(&wrapper)
+        let run_in = |manifest: Option<PathBuf>, args: &[&str]| -> String {
+            let mut command = std::process::Command::new(&wrapper);
+            command
                 .arg("echo")
                 .args(args)
-                .env("CARGO_MANIFEST_DIR", root.join(manifest))
+                .current_dir(root.join("listed"))
                 .env(COVERAGE_CRATES, &list)
-                .output()
-                .unwrap();
+                .env_remove("CARGO_MANIFEST_DIR");
+            if let Some(manifest) = manifest {
+                command.env("CARGO_MANIFEST_DIR", manifest);
+            }
+            let out = command.output().unwrap();
             String::from_utf8(out.stdout)
                 .unwrap()
                 .trim_end()
                 .to_string()
         };
+        let run = |manifest: &str, args: &[&str]| run_in(Some(root.join(manifest)), args);
         let crate_args = ["--crate-name", "x", "src/lib.rs"];
         assert_eq!(
             run("listed", &crate_args),
@@ -306,6 +311,19 @@ mod tests {
         assert_eq!(run("listed-x", &crate_args), "--crate-name x src/lib.rs");
         assert_eq!(run("missing", &crate_args), "--crate-name x src/lib.rs");
         assert_eq!(run("listed", &["-vV"]), "-vV");
+        // No CARGO_MANIFEST_DIR (a `--print` probe): not the folder it runs in.
+        assert_eq!(run_in(None, &crate_args), "--crate-name x src/lib.rs");
+        assert_eq!(
+            run_in(Some(PathBuf::new()), &crate_args),
+            "--crate-name x src/lib.rs"
+        );
+        // A folder with a newline in its name is no line of the list.
+        let split = root.join(format!("x\n{}", root.join("listed").display()));
+        std::fs::create_dir_all(&split).unwrap();
+        assert_eq!(
+            run_in(Some(split), &crate_args),
+            "--crate-name x src/lib.rs"
+        );
     }
 
     #[test]

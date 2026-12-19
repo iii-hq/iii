@@ -135,6 +135,18 @@ fn impl_of(node: N) -> Option<String> {
     }))
 }
 
+/// The trait of the nearest `impl Trait for T` around a node: `StateAdapter`
+/// of `impl crate::StateAdapter for Kv`. None in an `impl T`, out of an
+/// `impl`, or in a `trait` body.
+pub(crate) fn impl_trait(node: N) -> Option<String> {
+    let mut parent = node.parent();
+    while let Some(p) = parent.filter(|p| !p.is(&["impl_item", "trait_item"])) {
+        parent = p.parent();
+    }
+    let parent = parent.filter(|p| p.kind() == "impl_item")?;
+    type_name(parent.field("trait"))
+}
+
 // A name finds a function by how the code calls it, as rustc does:
 //   f(x)       a free function, or a closure: Fn(f)
 //   x.f()      a method of any type, as a trait object can be any: Method(f)

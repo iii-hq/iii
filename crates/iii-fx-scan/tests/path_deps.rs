@@ -966,3 +966,85 @@ fn the_folders_to_instrument_are_the_ones_that_the_scan_reads() {
         [root.join("w/crates/inner"), root.join("crates/ui")]
     );
 }
+
+/// Code of a path dependency cannot name the worker's code: its `guard.get(..)`
+/// is not the worker's `get`. A method of an `impl` of a trait that the
+/// dependency can see (its own, or one of `std`) can still run from it.
+#[test]
+fn a_dependency_does_not_reach_the_worker_code() {
+    let base = base();
+    let root = repository(
+        &base,
+        "sees",
+        &[
+            (".git/", ""),
+            ("w/Cargo.toml", WORKER_TOML),
+            (
+                "w/src/main.rs",
+                r#"fn main() {
+    my_ui::register(&iii);
+}
+
+trait Adapter {
+    fn get(&self, key: &str) -> Out;
+}
+
+impl Adapter for Kv {
+    fn get(&self, key: &str) -> Out {
+        iii.call(CallRequest::new("redis::get", key))
+    }
+}
+
+impl my_ui::Render for Kv {
+    fn render(&self) -> Out {
+        iii.call(CallRequest::new("render::draw", x))
+    }
+}
+
+impl std::fmt::Display for Kv {
+    fn fmt(&self, f: &mut Formatter) -> Out {
+        iii.call(CallRequest::new("fmt::write", x))
+    }
+}
+
+fn helper() -> Out {
+    iii.call(CallRequest::new("helper::run", x))
+}
+"#,
+            ),
+            ("crates/ui/Cargo.toml", UI_TOML),
+            (
+                "crates/ui/src/lib.rs",
+                r#"pub trait Render {
+    fn render(&self) -> Out;
+}
+
+pub fn register(iii: &IIIClient) {
+    iii.register_function("w::ui-content", RegisterFunction::new(content));
+}
+
+fn content(input: In) -> Out {
+    let guard = map.read();
+    guard.get(input.path);
+    view.render();
+    value.fmt(f);
+    helper();
+}
+"#,
+            ),
+        ],
+    );
+    let found = scan_json(&root.join("w"));
+    assert_eq!(callers(&found, "redis::get"), Some(json!([])), "{found:#}");
+    assert_eq!(callers(&found, "helper::run"), Some(json!([])), "{found:#}");
+    assert_eq!(
+        callers(&found, "render::draw"),
+        Some(json!(["w::ui-content"])),
+        "{found:#}"
+    );
+    assert_eq!(
+        callers(&found, "fmt::write"),
+        Some(json!(["w::ui-content"])),
+        "{found:#}"
+    );
+}

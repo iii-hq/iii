@@ -23,7 +23,7 @@
 //! A worker in no repository reads no dependency. Code that the scan does not
 //! read stays out of the scan: the check gives no grade from it.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -54,6 +54,9 @@ pub(crate) struct Dependency {
     pub not_lib: Vec<String>,
     /// The real folder of the repository of the worker.
     pub repository: PathBuf,
+    /// The real folders of its own path dependencies in the bounds: the crates
+    /// whose code its code can name.
+    pub uses: Vec<PathBuf>,
 }
 
 /// The repository of `folder` (a real path): the nearest folder at or above it
@@ -220,6 +223,7 @@ fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Vec<Dependency>> {
         return Ok(Vec::new());
     };
     let mut seen = BTreeSet::from([worker.clone()]);
+    let mut uses: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     let mut out = Vec::new();
     let mut todo = VecDeque::from([worker.clone()]);
     while let Some(dir) = todo.pop_front() {
@@ -271,6 +275,7 @@ fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Vec<Dependency>> {
             let Some(dependency) = manifest_in(&real, &repository) else {
                 continue;
             };
+            uses.entry(dir.clone()).or_default().push(real.clone());
             if seen.contains(&real) {
                 // Read once; another crate can call it by another name.
                 if let Some(read) = out.iter_mut().find(|d: &&mut Dependency| d.folder == real) {
@@ -282,7 +287,7 @@ fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Vec<Dependency>> {
             }
             // The worker is in `seen`: at most MOST_DEPENDENCIES folders more, before a read.
             if seen.len() > MOST_DEPENDENCIES {
-                return Ok(out);
+                return Ok(with_uses(out, uses));
             }
             seen.insert(real.clone());
             let bytes =
@@ -337,9 +342,20 @@ fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Vec<Dependency>> {
                 names,
                 not_lib,
                 repository: repository.clone(),
+                uses: Vec::new(),
             });
             todo.push_back(real);
         }
     }
-    Ok(out)
+    Ok(with_uses(out, uses))
+}
+
+fn with_uses(
+    mut out: Vec<Dependency>,
+    mut uses: BTreeMap<PathBuf, Vec<PathBuf>>,
+) -> Vec<Dependency> {
+    for dependency in &mut out {
+        dependency.uses = uses.remove(&dependency.folder).unwrap_or_default();
+    }
+    out
 }
