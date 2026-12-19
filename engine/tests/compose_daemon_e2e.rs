@@ -122,6 +122,20 @@ async fn call_in(
     function: &str,
     payload: Value,
 ) -> Result<Value, String> {
+    call_raw(port, namespace, function, payload)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+/// The same call, with the error as the SDK gives it, so a test can read its
+/// code and its stacktrace. The caller is a worker client, as `iii call` is:
+/// the engine adds its `_caller_worker_id` to the payload.
+async fn call_raw(
+    port: u16,
+    namespace: Option<&str>,
+    function: &str,
+    payload: Value,
+) -> Result<Value, iii_sdk::Error> {
     let client = register_worker(
         &format!("ws://127.0.0.1:{port}"),
         InitOptions {
@@ -145,7 +159,7 @@ async fn call_in(
     };
     client.shutdown_async().await;
 
-    result.map_err(|err| err.to_string())
+    result
 }
 
 /// Keeps daemon state out of the developer's home directory.
@@ -465,6 +479,100 @@ async fn a_file_that_is_not_there_is_said_so() {
     .expect_err("a file nobody can read is not a project");
 
     assert!(error.contains("/nowhere"), "it names the file: {error}");
+
+    daemon.shutdown().await;
+}
+
+/// Every function of the daemon takes the payload as the engine delivers it,
+/// with `_caller_worker_id`. A request that does not decode answers with the
+/// function's code and no stacktrace; the strict `fx::tiers` request still
+/// refuses a real unknown field.
+#[tokio::test(flavor = "multi_thread")]
+async fn functions_take_the_engine_caller_field_and_refuse_bad_requests_without_a_stacktrace() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let daemon = start_daemon(port).await;
+    iii_compose::fx::register(&daemon);
+    iii_compose::fx::generate::register(&daemon);
+    iii_compose::fx::tiers::register(&daemon);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = project(
+        dir.path(),
+        "containers:\n  api:\n    worker: path://./workers/api\n",
+        &["api"],
+    );
+    let file = file.to_str().unwrap();
+
+    let tiers = call_raw(port, None, "fx::tiers", json!({ "file": file }))
+        .await
+        .expect("fx::tiers takes the engine's caller field");
+    assert_eq!(tiers["workers"][0]["container"], "api", "{tiers}");
+    let tiers = call_raw(
+        port,
+        None,
+        "fx::tiers",
+        json!({ "file": file, "container": "api" }),
+    )
+    .await
+    .expect("fx::tiers with a container");
+    assert_eq!(
+        tiers["workers"].as_array().map(Vec::len),
+        Some(1),
+        "{tiers}"
+    );
+
+    for (function, payload, code, needle) in [
+        (
+            "fx::tiers",
+            json!({ "fil": file }),
+            "FX_BAD_REQUEST",
+            "unknown field `fil`",
+        ),
+        (
+            "fx::tiers",
+            json!({ "container": 42 }),
+            "FX_BAD_REQUEST",
+            "invalid type",
+        ),
+        (
+            "fx::check",
+            json!({ "verify": "maybe" }),
+            "FX_BAD_REQUEST",
+            "invalid type",
+        ),
+        (
+            "fx::generate",
+            json!({ "verify": "maybe" }),
+            "FX_BAD_REQUEST",
+            "invalid type",
+        ),
+        (
+            "compose::ps",
+            json!({ "tail": "abc" }),
+            "INVALID_REQUEST",
+            "invalid type",
+        ),
+    ] {
+        match call_raw(port, None, function, payload.clone()).await {
+            Err(iii_sdk::Error::Remote {
+                code: sent,
+                message,
+                stacktrace,
+                ..
+            }) => {
+                assert_eq!(sent, code, "{function} {payload}: {message}");
+                assert!(
+                    message.starts_with(&format!("the request of {function} is not valid: ")),
+                    "{function}: {message}"
+                );
+                assert!(message.contains(needle), "{function}: {message}");
+                assert_eq!(stacktrace, None, "{function}: {message}");
+            }
+            other => panic!("{function} {payload}: {other:?}"),
+        }
+    }
 
     daemon.shutdown().await;
 }
