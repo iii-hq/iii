@@ -1,0 +1,126 @@
+{
+  "about": "Untrusted author with no fixed path: operator values place every path, the network is as declared.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::g",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "write",
+            "name": "w:Data",
+            "place": {
+              "folder": "/srv/CANARY-recorded",
+              "config": "data.dir",
+              "default": "data"
+            },
+            "grade": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::h",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Notes",
+            "place": {
+              "folder": "/srv/CANARY-recorded",
+              "env": "NOTES_DIR"
+            },
+            "grade": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::i",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "post",
+            "name": "w:Api",
+            "place": {
+              "host": "api.example",
+              "port": 443
+            },
+            "grade": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::j",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Cache",
+            "place": {
+              "folder": "/srv/CANARY-recorded",
+              "env": "CACHE_DIR",
+              "default": "cache"
+            },
+            "grade": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "ceiling": "self-declared",
+  "env": {
+    "NOTES_DIR": "/srv/notes",
+    "CACHE_DIR": "/srv/cache"
+  },
+  "config": {
+    "data": {
+      "dir": "/srv/data"
+    }
+  },
+  "operator_config": {
+    "data": {
+      "dir": "/srv/data"
+    }
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        },
+        {
+          "host": "api.example",
+          "port": 443
+        }
+      ],
+      "mounts": [
+        {
+          "host_path": "/srv/cache",
+          "guest_path": "/srv/cache",
+          "kind": "directory",
+          "read_only": true
+        },
+        {
+          "host_path": "/srv/data",
+          "guest_path": "/srv/data",
+          "kind": "directory",
+          "read_only": false
+        },
+        {
+          "host_path": "/srv/notes",
+          "guest_path": "/srv/notes",
+          "kind": "directory",
+          "read_only": true
+        }
+      ],
+      "digest": "sha256:598e29aeccaae8a3244a086318eaa1d8e06c3e173ac4b3868b3f7029644e8d54",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

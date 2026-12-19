@@ -1,0 +1,6 @@
+{
+  "cases": [
+    { "function": "orders::create", "name": "create", "payload": { "sku": "tea", "qty": 2 } },
+    { "function": "orders::status", "name": "status", "payload": { "id": "tea-2" } }
+  ]
+}

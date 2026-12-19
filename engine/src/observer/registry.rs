@@ -528,16 +528,42 @@ impl ObserverRegistry {
             if let Some(prefix) = &session.function_registration_prefix {
                 target_id = format!("{prefix}::{target_id}");
             }
-            for (namespace, function) in [
-                (&function_namespace, &function_id),
-                (&target_namespace, &target_id),
+            for (namespace, function, observed) in [
+                (&function_namespace, &function_id, true),
+                (&target_namespace, &target_id, false),
             ] {
-                if !engine.is_function_allowed(session, Some(namespace), function) {
+                let allowed = if observed {
+                    engine.may_observe(session, namespace, function)
+                } else {
+                    engine.is_function_allowed(session, Some(namespace), function)
+                };
+                if !allowed {
+                    if let Some(bond) = &session.fx_seal {
+                        engine.log_sealed_refusal(
+                            bond,
+                            worker.id,
+                            Some(namespace),
+                            function,
+                            "observer",
+                        );
+                    }
                     return Err(reject(
                         observe_codes::FORBIDDEN,
                         format!("function '{function}' not allowed in namespace '{namespace}'"),
                     ));
                 }
+            }
+            // A sealed observer of its own configuration events gets those of its own
+            // entry only, whatever filters it asked for.
+            if let Some(bond) = &session.fx_seal
+                && engine.sealed_observes_own_configuration(bond, &function_namespace, &function_id)
+            {
+                filters = Some(bond.own_configuration_filters(filters).ok_or_else(|| {
+                    reject(
+                        observe_codes::FORBIDDEN,
+                        "this sealed run has no configuration entry of its own",
+                    )
+                })?);
             }
         }
 
@@ -550,6 +576,7 @@ impl ObserverRegistry {
             ));
         }
         self.check_target_invocable(&target_key)?;
+        self.check_fx_creation(worker, &function, &target_key)?;
 
         // `null` is absent, and absent matches every event.
         let filter = match &filters {
@@ -650,6 +677,12 @@ impl ObserverRegistry {
             function: self.function_key(function),
         }));
 
+        #[cfg(test)]
+        let hook = self.before_publish.lock().unwrap().take();
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook.await;
+        }
         let inserted = self.publish(&observer, worker.id, warnings, replacing.as_ref());
         if !inserted {
             // The suspended observer's connection came back meanwhile, or
@@ -667,10 +700,23 @@ impl ObserverRegistry {
         // insert; the listener only sees observers it can find.
         let function_available = self.is_registered(&observer.function);
         let target_available = self.is_registered(&observer.target);
-        self.update(&observer, |flags| {
+        self.update_with_fx(&observer, |flags| {
             flags.function_available = function_available;
             flags.target_available = target_available;
         });
+        // A sealed observer: an adapter that registered between the checks above and the
+        // publish was scanned before this observer could be found. Check it again.
+        if worker
+            .session
+            .as_ref()
+            .is_some_and(|session| session.fx_seal.is_some())
+            && let Some(error) = [&*observer.function, &*observer.target]
+                .into_iter()
+                .find_map(|key| self.check_session_allows(&observer, key).err())
+        {
+            self.fail(&observer, error);
+            return Ok(());
+        }
         self.arm_expiry(&observer);
         // The connection went away while this `observe` was being handled:
         // its teardown may already have suspended its other observers, so
@@ -709,43 +755,48 @@ impl ObserverRegistry {
         // Under the status lock, which a transition takes: it is reported
         // after these, and a disposal, which finds the observer by its id,
         // finds its index entries too.
-        let published = observer.with_state(|state, reason| {
-            let took_id = match self.by_id.entry(ById(observer.clone())) {
-                dashmap::mapref::entry::Entry::Occupied(held) => {
-                    // The observer just disposed stays in `by_id` until it
-                    // is settled below.
-                    let took = replaced
-                        .as_ref()
-                        .is_some_and(|(previous, _)| Arc::ptr_eq(&held.key().0, previous));
-                    if took {
-                        held.replace_entry(());
+        let published = observer.with_initial_state(
+            self,
+            || {
+                let took_id = match self.by_id.entry(ById(observer.clone())) {
+                    dashmap::mapref::entry::Entry::Occupied(held) => {
+                        // The observer just disposed stays in `by_id` until it
+                        // is settled below.
+                        let took = replaced
+                            .as_ref()
+                            .is_some_and(|(previous, _)| Arc::ptr_eq(&held.key().0, previous));
+                        if took {
+                            held.replace_entry(());
+                        }
+                        took
                     }
-                    took
+                    dashmap::mapref::entry::Entry::Vacant(vacant) => {
+                        vacant.insert(());
+                        true
+                    }
+                };
+                if took_id {
+                    self.index(observer, connection);
                 }
-                dashmap::mapref::entry::Entry::Vacant(vacant) => {
-                    vacant.insert(());
-                    true
+                took_id
+            },
+            |state, reason| {
+                self.state_counts.enter(state);
+                // The engine hears nothing about the observers it owns.
+                if !observer.is_engine_owned() {
+                    self.notify(
+                        connection,
+                        Message::ObserveResult {
+                            id: observer.id.clone(),
+                            state: state.clone(),
+                            error: None,
+                            warnings,
+                        },
+                    );
                 }
-            };
-            if !took_id {
-                return None;
-            }
-            self.index(observer, connection);
-            self.state_counts.enter(state);
-            // The engine hears nothing about the observers it owns.
-            if !observer.is_engine_owned() {
-                self.notify(
-                    connection,
-                    Message::ObserveResult {
-                        id: observer.id.clone(),
-                        state: state.clone(),
-                        error: None,
-                        warnings,
-                    },
-                );
-            }
-            Some(self.observer_changed(observer, state, reason))
-        });
+                self.observer_changed(observer, state, reason)
+            },
+        );
         if let Some((previous, transition)) = replaced {
             self.settle(previous, transition);
         }
@@ -1137,6 +1188,26 @@ impl ObserverRegistry {
         let Some(token) = token else {
             return false;
         };
+        // A connection never moves into or out of a sealed run: the observers stay with
+        // the run of the connection that made them.
+        let seal = new_connection.fx_seal.as_ref();
+        let crosses = self.by_connection.get(&previous).is_some_and(|held| {
+            held.iter().any(|Held(observer)| {
+                let made = observer
+                    .observing()
+                    .session
+                    .and_then(|session| session.fx_seal.clone());
+                match (made.as_ref(), seal) {
+                    (None, None) => false,
+                    (Some(made), Some(seal)) => !Arc::ptr_eq(made, seal),
+                    _ => true,
+                }
+            })
+        });
+        if crosses {
+            tracing::warn!(%previous, %connection, "Reattach across a sealed run boundary; ignoring");
+            return false;
+        }
         let Some((_, departed)) = self
             .departed
             .remove_if(&previous, |_, d| d.token.to_string() == token)
@@ -1189,11 +1260,14 @@ impl ObserverRegistry {
                 continue;
             }
             if let Some(session) = &observer.observing().session {
-                let denied = [&*observer.function, &*observer.target].into_iter().find(
-                    |(namespace, function)| {
-                        !engine.is_function_allowed(session, Some(namespace), function)
-                    },
-                );
+                let (namespace, function) = &*observer.function;
+                let denied = (!engine.may_observe(session, namespace, function))
+                    .then_some(&*observer.function)
+                    .or_else(|| {
+                        let (namespace, function) = &*observer.target;
+                        (!engine.is_function_allowed(session, Some(namespace), function))
+                            .then_some(&*observer.target)
+                    });
                 if let Some((namespace, function)) = denied {
                     self.dispose(
                         &observer,
@@ -1264,7 +1338,7 @@ impl ObserverRegistry {
                     continue;
                 }
             }
-            self.update(&observer, |flags| {
+            self.update_with_fx(&observer, |flags| {
                 flags.observing_connected = true;
                 flags.returning = true;
             });

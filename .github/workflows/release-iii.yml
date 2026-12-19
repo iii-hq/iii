@@ -264,10 +264,10 @@ jobs:
 
   sdk-rust:
     name: SDK Rust Publish
-    # iii-sdk depends on iii-helpers and iii-filter; cargo publish resolves
-    # them from crates.io, so they must be published first. Waiting for
-    # iii-observability as well keeps one order for the Rust crates.
-    needs: [setup, create-iii-release, helpers-rust, observability-rust, filter-rust]
+    # iii-sdk depends on iii-helpers, iii-filter and iii-sdk-macros; cargo
+    # publish resolves them from crates.io, so they must be published first.
+    # Waiting for iii-observability as well keeps one order for the Rust crates.
+    needs: [setup, create-iii-release, helpers-rust, observability-rust, filter-rust, macros-rust]
     if: ${{ !failure() && !cancelled() }}
     uses: ./.github/workflows/_rust-cargo.yml
     with:
@@ -341,6 +341,21 @@ jobs:
       dry_run: ${{ needs.setup.outputs.dry_run == 'true' }}
       slack_thread_ts: ${{ needs.setup.outputs.slack_ts }}
       slack_label: Filter Rust (cargo)
+    secrets:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+      SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
+
+  macros-rust:
+    name: SDK Macros Rust Publish
+    needs: [setup, create-iii-release]
+    if: ${{ !failure() && !cancelled() }}
+    uses: ./.github/workflows/_rust-cargo.yml
+    with:
+      package_path: sdk/packages/rust/macros
+      dry_run: ${{ needs.setup.outputs.dry_run == 'true' }}
+      slack_thread_ts: ${{ needs.setup.outputs.slack_ts }}
+      slack_label: SDK Macros Rust (cargo)
     secrets:
       CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
       SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}

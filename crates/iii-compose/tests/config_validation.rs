@@ -1432,3 +1432,71 @@ fn unsupported_engine_worker_points_to_engine_sandbox() {
         "{message}"
     );
 }
+
+const ONE_WORKER: &str = "containers:\n  api:\n    worker: path://./workers/api\n";
+
+/// iii fx: `fx.trust.authors` lists the registry authors compose trusts, by handle. A file
+/// without the block trusts no author of its own.
+#[test]
+fn reads_the_trusted_authors_of_fx() {
+    let file = parse(&format!(
+        "fx:\n  trust:\n    authors: [acme, mozilla, acme, anthony-iii, {}]\n{ONE_WORKER}",
+        "a".repeat(39)
+    ))
+    .expect("fx.trust.authors is part of the compose schema");
+    assert_eq!(
+        file.fx.trusted_authors,
+        ["acme", "mozilla", "anthony-iii", &"a".repeat(39)]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    );
+    for block in [
+        "",
+        "fx:\n",
+        "fx: {}\n",
+        "fx: {trust: {}}\n",
+        "fx: {trust: {authors: []}}\n",
+    ] {
+        let file = parse(&format!("{block}{ONE_WORKER}")).unwrap();
+        assert!(file.fx.trusted_authors.is_empty(), "{block}");
+    }
+}
+
+/// A handle is the registry's: `^[a-z0-9][a-z0-9-]{0,38}$`. Another value, or another key under
+/// `fx`, is refused like any other key of the file, and the message names the value.
+#[test]
+fn refuses_a_bad_author_handle_or_an_unknown_key_under_fx() {
+    let too_long = "a".repeat(40);
+    for block in [
+        "fx: {trust: {authors: [Acme]}}",
+        "fx: {trust: {authors: [-acme]}}",
+        "fx: {trust: {authors: [acme_corp]}}",
+        "fx: {trust: {authors: ['acme corp']}}",
+        "fx: {trust: {authors: ['@acme']}}",
+        "fx: {trust: {authors: ['']}}",
+        &format!("fx: {{trust: {{authors: [{too_long}]}}}}"),
+        "fx: {trust: {authors: acme}}",
+        "fx: {trust: {author: [acme]}}",
+        "fx: {trust: {authors: [acme], keys: []}}",
+        "fx: {trusted: {authors: [acme]}}",
+        "fx: {ceiling: confirmed}",
+        "fx: [acme]",
+        "fx: acme",
+    ] {
+        assert_eq!(
+            code(&format!("{block}\n{ONE_WORKER}")),
+            "INVALID_COMPOSE_FILE",
+            "{block}"
+        );
+    }
+    let message = parse(&format!(
+        "fx: {{trust: {{authors: [acme, Acme]}}}}\n{ONE_WORKER}"
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        message.contains("fx.trust.authors") && message.contains("'Acme'"),
+        "{message}"
+    );
+}

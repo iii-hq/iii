@@ -1,0 +1,1 @@
+{"last":{"main.js":[12,13,14,15,23,24,25]},"total":{"main.js":{"lines":20,"ran":14,"partly":[[13,"const kind = text.length > 3 ? 'long' : 'short'"],[14,"if (kind === 'long') { console.error('long') } else { console.error('short') }"],[27,"lines.on('close', () => {"]],"not_run":[[18,"function never() {"],[19,"return 'not run'"],[28,"if (process.argv.length > 99) never()"]]}}}

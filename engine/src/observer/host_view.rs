@@ -136,6 +136,7 @@ mod tests {
             .router_msg(
                 worker,
                 &Message::RegisterFunction {
+                    publication_id: None,
                     id: id.to_string(),
                     description: None,
                     request_format: None,
@@ -146,6 +147,8 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
+                    effects: None,
                 },
             )
             .await

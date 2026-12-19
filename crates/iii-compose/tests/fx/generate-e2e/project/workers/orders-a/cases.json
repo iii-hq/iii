@@ -1,0 +1,8 @@
+{
+  "cases": [
+    {
+      "function": "orders-a::run",
+      "payload": { "order": "o-1", "total": 3 }
+    }
+  ]
+}

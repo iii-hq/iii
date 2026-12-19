@@ -1,0 +1,387 @@
+{
+  "worker": "stock",
+  "tool": "go cover",
+  "has_source": true,
+  "source": {
+    "cases.json": "sha256:12c2a13d9f1da960c23b0a8ac9a278ef21bc49d22de535cb1db17fa878bde339",
+    "client/client.go": "sha256:f5e058deea45855315502dea0850a2addaf31fe7126424ab6e29b2c63ff65f21",
+    "fx/fx.go": "sha256:1bf066803daeda3e66c8dbd835859db96ce35c552134f235b98ba465f3a02416",
+    "go.mod": "sha256:0174fc437374f1f76ea701434286c435d4dfffe858d6234dabe36f8ead742e2d",
+    "go.sum": "sha256:7b0f4c6edf23adc81c9fe7773e7fdbb4f1c7e79447a0f8360012102152856462",
+    "iii.worker.yaml": "sha256:e31fcbe015df50b44755048fd2c94a4ef3fa2a694f51ca28f3850d292b72d585",
+    "main.go": "sha256:719b6c312d213a6d01dd6d42a53ad6720668b69ab023af587c81fb1aee6f7c03"
+  },
+  "build": {},
+  "compose": {
+    "env": {
+      "III_CONFIG_NAME": "stock"
+    },
+    "config": {
+      "supplier": {
+        "url": "https://api.supplier.example"
+      }
+    }
+  },
+  "test": {
+    "env": {},
+    "config": {
+      "supplier": {
+        "url": "http://supplier.mock:8080"
+      }
+    }
+  },
+  "cases": [
+    {
+      "function": "stock::reserve",
+      "payload": {
+        "sku": "tea-100",
+        "qty": 2
+      },
+      "name": "case 1",
+      "mocks": []
+    },
+    {
+      "function": "stock::refill",
+      "name": "the supplier takes the order",
+      "payload": {
+        "sku": "tea-100",
+        "qty": 50
+      },
+      "mocks": [
+        {
+          "type": "http",
+          "host": "supplier.mock",
+          "port": 8080,
+          "request": {
+            "method": "POST",
+            "path": "/v1/orders",
+            "body": {
+              "sku": "tea-100"
+            }
+          },
+          "response": {
+            "status": 201
+          }
+        }
+      ]
+    }
+  ],
+  "start": {
+    "mine": ["stock::on-reserved", "stock::refill", "stock::reserve"],
+    "found": [],
+    "dns_only": [],
+    "files": [
+      {
+        "access": "write",
+        "path": "/.iii",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/.iii/run",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/.iii/run/worker-548-1.json",
+        "detail": "created"
+      }
+    ],
+    "calls": [],
+    "snapshot": {
+      "last": {
+        "main.go": [
+          35,
+          36,
+          37,
+          38,
+          39,
+          40,
+          41,
+          42,
+          70,
+          74,
+          79,
+          80,
+          83,
+          84,
+          98,
+          99,
+          100,
+          101,
+          102,
+          103,
+          104,
+          107,
+          111,
+          112
+        ]
+      },
+      "total": {
+        "main.go": {
+          "lines": 47,
+          "ran": 13,
+          "partly": [
+            [
+              42,
+              "client.III.RegisterFunction(\"stock::reserve\", fx.Do[fx.Commutative](func(ctx context.Context, data json.RawMessage) (any, error) {"
+            ],
+            [
+              70,
+              "client.III.RegisterFunction(\"stock::on-reserved\", func(ctx context.Context, data json.RawMessage) (any, error) {"
+            ],
+            [74, "if err := client.III.Connect(context.Background()); err != nil {"],
+            [80, "if err != nil {"],
+            [104, "if err != nil {"],
+            [112, "return func(ctx context.Context, data json.RawMessage) (any, error) {"]
+          ],
+          "not_run": [
+            [28, "func (Stock) Place() fx.Place { return fx.Memory{Name: \"stock\"} }"],
+            [43, "var input reserveInput"],
+            [44, "if err := json.Unmarshal(data, &input); err != nil {"],
+            [45, "return nil, err"],
+            [47, "if input.Qty > 1000 {"],
+            [50, "event := map[string]any{\"event\": \"big-reserve\", \"sku\": input.Sku}"],
+            [52, "_, err := workers.Audit.Log(ctx, event)"],
+            [53, "if err != nil {"],
+            [54, "return nil, err"],
+            [57, "mu.Lock()"],
+            [58, "reserved[input.Sku] = fx.Do[fx.Write[Stock]](reserved[input.Sku] + input.Qty)"],
+            [59, "event := map[string]any{\"sku\": input.Sku, \"reserved\": reserved[input.Sku]}"],
+            [60, "mu.Unlock()"],
+            [61, "payload, _ := json.Marshal(event)"],
+            [
+              62,
+              "if _, err := client.III.Call(ctx, iii.CallRequest{FunctionID: \"stock::on-reserved\", Payload: payload}); err != nil {"
+            ],
+            [63, "return nil, err"],
+            [65, "return event, nil"],
+            [71, "return fx.Do[fx.Read[Stock]](data), nil"],
+            [72, "}, iii.RegisterFunctionOptions{Private: true})"],
+            [75, "log.Fatal(err)"],
+            [81, "log.Fatal(err)"],
+            [90, "func (Supplier) Address() fx.Address { return fx.Config{Key: \"supplier.url\"} }"],
+            [105, "return entry.Value, err"],
+            [
+              113,
+              "res, err := fx.Do2[fx.Post[Supplier]](http.Post(url+\"/v1/orders\", \"application/json\", bytes.NewReader(data)))"
+            ],
+            [114, "if err != nil {"],
+            [115, "return nil, err"],
+            [117, "defer res.Body.Close()"],
+            [118, "return map[string]any{\"status\": res.StatusCode}, nil"]
+          ]
+        }
+      }
+    }
+  },
+  "catalog": {
+    "stock::on-reserved": {
+      "function_id": "stock::on-reserved",
+      "namespace": "default",
+      "observer_count": 1,
+      "private": true,
+      "worker_name": "stock"
+    },
+    "stock::refill": {
+      "function_id": "stock::refill",
+      "namespace": "default",
+      "observer_count": 0,
+      "worker_name": "stock"
+    },
+    "stock::reserve": {
+      "function_id": "stock::reserve",
+      "namespace": "default",
+      "observer_count": 0,
+      "worker_name": "stock"
+    }
+  },
+  "runs": [
+    {
+      "function": "stock::reserve",
+      "case": "case 1",
+      "with_mocks": false,
+      "ok": true,
+      "found": [],
+      "dns_only": [],
+      "files": [],
+      "requests": [],
+      "calls": [],
+      "delivered": [],
+      "mocked": [],
+      "used": [],
+      "snapshot": {
+        "last": {
+          "main.go": [42, 43, 44, 47, 57, 58, 59, 60, 61, 62, 65, 70, 71, 72]
+        },
+        "total": {
+          "main.go": {
+            "lines": 47,
+            "ran": 24,
+            "partly": [
+              [44, "if err := json.Unmarshal(data, &input); err != nil {"],
+              [47, "if input.Qty > 1000 {"],
+              [
+                62,
+                "if _, err := client.III.Call(ctx, iii.CallRequest{FunctionID: \"stock::on-reserved\", Payload: payload}); err != nil {"
+              ],
+              [74, "if err := client.III.Connect(context.Background()); err != nil {"],
+              [80, "if err != nil {"],
+              [104, "if err != nil {"],
+              [112, "return func(ctx context.Context, data json.RawMessage) (any, error) {"]
+            ],
+            "not_run": [
+              [28, "func (Stock) Place() fx.Place { return fx.Memory{Name: \"stock\"} }"],
+              [45, "return nil, err"],
+              [50, "event := map[string]any{\"event\": \"big-reserve\", \"sku\": input.Sku}"],
+              [52, "_, err := workers.Audit.Log(ctx, event)"],
+              [53, "if err != nil {"],
+              [54, "return nil, err"],
+              [63, "return nil, err"],
+              [75, "log.Fatal(err)"],
+              [81, "log.Fatal(err)"],
+              [90, "func (Supplier) Address() fx.Address { return fx.Config{Key: \"supplier.url\"} }"],
+              [105, "return entry.Value, err"],
+              [
+                113,
+                "res, err := fx.Do2[fx.Post[Supplier]](http.Post(url+\"/v1/orders\", \"application/json\", bytes.NewReader(data)))"
+              ],
+              [114, "if err != nil {"],
+              [115, "return nil, err"],
+              [117, "defer res.Body.Close()"],
+              [118, "return map[string]any{\"status\": res.StatusCode}, nil"]
+            ]
+          }
+        }
+      }
+    },
+    {
+      "function": "stock::refill",
+      "case": "the supplier takes the order",
+      "with_mocks": false,
+      "ok": false,
+      "found": [
+        {
+          "protocol": "tcp",
+          "host": "supplier.mock",
+          "port": 8080,
+          "action": "refused",
+          "count": 1
+        }
+      ],
+      "dns_only": [],
+      "files": [],
+      "requests": [],
+      "calls": [],
+      "delivered": [],
+      "mocked": [],
+      "used": [],
+      "snapshot": {
+        "last": {
+          "main.go": [112, 113, 114, 115, 116]
+        },
+        "total": {
+          "main.go": {
+            "lines": 47,
+            "ran": 28,
+            "partly": [
+              [44, "if err := json.Unmarshal(data, &input); err != nil {"],
+              [47, "if input.Qty > 1000 {"],
+              [
+                62,
+                "if _, err := client.III.Call(ctx, iii.CallRequest{FunctionID: \"stock::on-reserved\", Payload: payload}); err != nil {"
+              ],
+              [74, "if err := client.III.Connect(context.Background()); err != nil {"],
+              [80, "if err != nil {"],
+              [104, "if err != nil {"]
+            ],
+            "not_run": [
+              [28, "func (Stock) Place() fx.Place { return fx.Memory{Name: \"stock\"} }"],
+              [45, "return nil, err"],
+              [50, "event := map[string]any{\"event\": \"big-reserve\", \"sku\": input.Sku}"],
+              [52, "_, err := workers.Audit.Log(ctx, event)"],
+              [53, "if err != nil {"],
+              [54, "return nil, err"],
+              [63, "return nil, err"],
+              [75, "log.Fatal(err)"],
+              [81, "log.Fatal(err)"],
+              [90, "func (Supplier) Address() fx.Address { return fx.Config{Key: \"supplier.url\"} }"],
+              [105, "return entry.Value, err"],
+              [117, "defer res.Body.Close()"],
+              [118, "return map[string]any{\"status\": res.StatusCode}, nil"]
+            ]
+          }
+        }
+      }
+    },
+    {
+      "function": "stock::refill",
+      "case": "the supplier takes the order",
+      "with_mocks": true,
+      "ok": true,
+      "found": [
+        {
+          "protocol": "tcp",
+          "host": "supplier.mock",
+          "port": 8080,
+          "action": "forwarded",
+          "count": 1
+        }
+      ],
+      "dns_only": [],
+      "files": [],
+      "requests": [
+        {
+          "type": "http",
+          "host": "supplier.mock",
+          "port": 8080,
+          "method": "POST",
+          "path": "/v1/orders",
+          "query": "",
+          "status": 201,
+          "mock": 0
+        }
+      ],
+      "calls": [],
+      "delivered": [],
+      "mocked": [],
+      "used": [0],
+      "snapshot": {
+        "last": {
+          "main.go": [112, 113, 114, 117, 118]
+        },
+        "total": {
+          "main.go": {
+            "lines": 47,
+            "ran": 30,
+            "partly": [
+              [44, "if err := json.Unmarshal(data, &input); err != nil {"],
+              [47, "if input.Qty > 1000 {"],
+              [
+                62,
+                "if _, err := client.III.Call(ctx, iii.CallRequest{FunctionID: \"stock::on-reserved\", Payload: payload}); err != nil {"
+              ],
+              [74, "if err := client.III.Connect(context.Background()); err != nil {"],
+              [80, "if err != nil {"],
+              [104, "if err != nil {"]
+            ],
+            "not_run": [
+              [28, "func (Stock) Place() fx.Place { return fx.Memory{Name: \"stock\"} }"],
+              [45, "return nil, err"],
+              [50, "event := map[string]any{\"event\": \"big-reserve\", \"sku\": input.Sku}"],
+              [52, "_, err := workers.Audit.Log(ctx, event)"],
+              [53, "if err != nil {"],
+              [54, "return nil, err"],
+              [63, "return nil, err"],
+              [75, "log.Fatal(err)"],
+              [81, "log.Fatal(err)"],
+              [90, "func (Supplier) Address() fx.Address { return fx.Config{Key: \"supplier.url\"} }"],
+              [105, "return entry.Value, err"]
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "refused": false
+}

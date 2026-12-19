@@ -11,6 +11,7 @@ pub(crate) mod deprecation;
 pub mod engine;
 pub mod event_formats;
 pub mod function;
+pub mod fx;
 pub mod invocation;
 pub mod logging;
 pub mod memory;
@@ -26,6 +27,7 @@ pub mod worker_connections;
 
 pub mod workers {
     pub(crate) mod bridge;
+    pub mod calls_record;
     pub mod config;
     pub mod config_rewrite;
     pub mod configuration;
@@ -61,3 +63,9 @@ mod cli {
     mod registry;
     mod state;
 }
+
+// The `iii call` payload parser, for tests of the commands the engine prints.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "cli_call/payload.rs"]
+pub(crate) mod cli_call_payload;

@@ -151,15 +151,28 @@ def test_stays_local_for_the_namespace_the_function_registered_in(engine: FakeEn
     assert client.call({"function_id": "ns::fn", "payload": None, "namespace": "default"}) == "remote"
 
 
-def test_never_runs_an_http_invoked_function_locally(engine: FakeEngine, connect: Any) -> None:
+@pytest.mark.parametrize("unsolicited_ack", [False, True], ids=["no-ack", "unsolicited-ack"])
+def test_never_runs_an_http_invoked_function_locally(engine: FakeEngine, connect: Any, unsolicited_ack: bool) -> None:
     from iii_helpers.http import HttpInvocationConfig
 
     client = connect(engine)
-    client.register_function("ext::fn", HttpInvocationConfig(url="http://127.0.0.1:9/fn"))
-    _confirm(client, engine, "ext::fn")
+    url = "http://127.0.0.1:9/fn"
+    with pytest.warns(FutureWarning):
+        client.register_function("ext::fn", HttpInvocationConfig(url=url))
+    [registration] = engine.wait_for(lambda: engine.frames_of("registerfunction"), what="the HTTP registration")
+    assert registration["id"] == "ext::fn" and registration["invocation"]["url"] == url
+
+    if unsolicited_ack:
+        engine.deliver(function_registered("ext::fn", local_dispatch=True))
+        # The reply also proves the client has processed the preceding ACK on this socket.
+        engine.deliver(invoke("ext::fn", {}, "misrouted"))
+        [reply] = engine.wait_for(lambda: answers(engine, "misrouted"), what="the misrouted invocation's reply")
+        assert reply["error"]["code"] == "function_not_invokable"
+
     assert client._functions["ext::fn"].observe.local_dispatch is False
-    client.call({"function_id": "ext::fn", "payload": {}, "action": CallAction.Void()})
-    engine.wait_for(lambda: _invocations(engine), what="the routed call")
+    client.call({"function_id": "ext::fn", "payload": {"n": 1}, "action": CallAction.Void()})
+    [call] = engine.wait_for(lambda: _invocations(engine), what="the routed HTTP call")
+    assert (call["function_id"], call["data"], call["action"]) == ("ext::fn", {"n": 1}, {"type": "void"})
 
 
 def test_local_dispatch_false_and_an_unconfirmed_function_go_through_the_engine(
@@ -363,6 +376,33 @@ def test_a_handler_that_raises_an_invocation_error_keeps_its_code(engine: FakeEn
     assert errors == {
         "r-1": {"code": "NOT_FOUND", "message": "no order o-9"},
         "r-2": {"code": "CONFLICT", "message": "order o-1 is already paid", "stacktrace": "at orders.pay"},
+    }
+
+
+def test_a_handler_error_keeps_details_only_when_they_are_a_dict(engine: FakeEngine, connect: Any) -> None:
+    client = connect(engine)
+
+    def held(data: Any) -> None:
+        raise InvocationError("CONFLICT", "order o-1 is held", details={"order": "o-1"})
+
+    def listed(data: Any) -> None:
+        # details the engine could not decode
+        raise InvocationError("CONFLICT", "order o-1 is held", details=["o-1"])  # type: ignore[arg-type]
+
+    client.register_function("orders::held", held)
+    client.register_function("orders::listed", listed)
+    _confirm(client, engine, "orders::held")
+    _confirm(client, engine, "orders::listed")
+    with pytest.raises(InvocationError) as raised:
+        client.call({"function_id": "orders::listed", "payload": {}})
+    assert (raised.value.code, raised.value.details) == ("CONFLICT", None)
+    engine.deliver({"type": "invokefunction", "invocation_id": "r-1", "function_id": "orders::held", "data": {}})
+    engine.deliver({"type": "invokefunction", "invocation_id": "r-2", "function_id": "orders::listed", "data": {}})
+    engine.wait_for(lambda: len(engine.frames_of("invocationresult")) == 2, what="the answers")
+    errors = {f["invocation_id"]: f["error"] for f in engine.frames_of("invocationresult")}
+    assert errors == {
+        "r-1": {"code": "CONFLICT", "message": "order o-1 is held", "details": {"order": "o-1"}},
+        "r-2": {"code": "CONFLICT", "message": "order o-1 is held"},
     }
 
 

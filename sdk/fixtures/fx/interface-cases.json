@@ -1,0 +1,1609 @@
+{
+  "description": "iii fx: how an SDK finds and reads the interface.json of its worker. Each SDK runs every case: write `files` under a new folder (a string is written as it is, any other value as JSON), make the folder `program`, and find the file with `env` as III_INTERFACE (absent: not set; empty: empty; else a path under the folder). Read it once. Then apply `after_start` (null deletes the file), and look up each id of `register` in order. `expect.effects` is the last effects of each id (null: none); `expect.warned` lists the ids that warned, in order; `expect.start_warning` says if reading the file warned.",
+  "cases": [
+    {
+      "name": "a registered function gets the whole list of its entry; a function of the file that is not registered is ignored",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": {
+          "worker": "notes",
+          "functions": [
+            {
+              "id": "notes::get",
+              "grade": "declared",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "read",
+                  "name": "notes:Notes"
+                }
+              ]
+            },
+            {
+              "id": "notes::save",
+              "description": "Save one note",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "confirmed",
+              "laws": [
+                "idempotent"
+              ],
+              "effects": [
+                {
+                  "kind": "write",
+                  "name": "notes:Notes",
+                  "place": {
+                    "memory": "notes"
+                  },
+                  "grade": "ran"
+                },
+                {
+                  "kind": "call",
+                  "function": "state::get",
+                  "grade": "seen"
+                },
+                {
+                  "kind": "read",
+                  "name": "state:adapter.config.file_path",
+                  "place": {
+                    "config": "adapter.config.file_path",
+                    "default": "data/state"
+                  },
+                  "from": {
+                    "function": "state::get",
+                    "grade": "confirmed"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "program": "notes",
+      "register": [
+        "notes::save"
+      ],
+      "expect": {
+        "start_warning": false,
+        "effects": {
+          "notes::save": {
+            "list": [
+              {
+                "kind": "write",
+                "name": "notes:Notes",
+                "place": {
+                  "memory": "notes"
+                },
+                "grade": "ran"
+              },
+              {
+                "kind": "call",
+                "function": "state::get",
+                "grade": "seen"
+              },
+              {
+                "kind": "read",
+                "name": "state:adapter.config.file_path",
+                "place": {
+                  "config": "adapter.config.file_path",
+                  "default": "data/state"
+                },
+                "from": {
+                  "function": "state::get",
+                  "grade": "confirmed"
+                }
+              }
+            ],
+            "grade": "confirmed",
+            "laws": [
+              "idempotent"
+            ]
+          }
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "a file in the plan format: `source`, `build` and `errors` are not sent; each function sends only its list, its grade and its laws, `from` items as they are",
+      "files": {
+        "stock/iii.worker.yaml": "name: stock\nlanguage: rust\nbuild:\n  features: [supplier]\n",
+        "stock/interface.json": {
+          "worker": "stock",
+          "source": {
+            "../crates/worker-paths/Cargo.toml": "sha256:5c0f5f1f1325dccf097b50c89147c57c88aa2eeddb1714f945a5327cef3afccd",
+            "../crates/worker-paths/src/lib.rs": "sha256:9f28862d6d030ee32de07477327a6ab321efe01f5087b999b49c940a7fced611",
+            "Cargo.lock": "sha256:13ee4b2252c9e516a0547f2891aa2105c3ca71c6d7a1e682c69be97998dfc87e",
+            "Cargo.toml": "sha256:2e9d962a08321605940b5a657135052fbcef87b5e360662bb527c96d9a615542",
+            "cases.json": "sha256:15cb97e16622b7883ab3c733d4cda682ac89ab41a22ff94bd6d98079971f611c",
+            "iii.worker.yaml": "sha256:88efab89db89f4df4e4d0d45396d64837015a270091f819ed9bbe8d2bc581a4e",
+            "src/main.rs": "sha256:42cb6807ad74b3e201c5a7ca98b911c5fa08380e942be6e4ac5807f8377f87fc"
+          },
+          "build": {
+            "features": [
+              "supplier"
+            ]
+          },
+          "functions": [
+            {
+              "id": "stock::reserve",
+              "description": "Reserve stock for an order",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "declared",
+              "laws": [
+                "commutative"
+              ],
+              "effects": [
+                {
+                  "kind": "write",
+                  "name": "stock:Stock",
+                  "place": {
+                    "memory": "stock"
+                  },
+                  "grade": "seen"
+                },
+                {
+                  "kind": "call",
+                  "function": "audit::log",
+                  "grade": "in code"
+                },
+                {
+                  "kind": "write",
+                  "name": "audit:AuditLog",
+                  "place": {
+                    "file": "/work/audit.log"
+                  },
+                  "from": {
+                    "function": "audit::log",
+                    "grade": "declared"
+                  }
+                },
+                {
+                  "kind": "call",
+                  "function": "notes::get",
+                  "from": {
+                    "function": "audit::log",
+                    "grade": "declared"
+                  }
+                },
+                {
+                  "kind": "unknown",
+                  "function": "notes::get",
+                  "from": {
+                    "function": "notes::get",
+                    "grade": "unknown"
+                  }
+                },
+                {
+                  "kind": "call",
+                  "function": "configuration::get",
+                  "grade": "in code"
+                }
+              ]
+            },
+            {
+              "id": "stock::refill",
+              "grade": "unknown",
+              "errors": [
+                "stock::refill: a connection to api.supplier.example:443: seen, no type on a line that ran"
+              ],
+              "laws": [],
+              "effects": []
+            }
+          ]
+        }
+      },
+      "program": "stock",
+      "register": [
+        "stock::reserve"
+      ],
+      "expect": {
+        "start_warning": false,
+        "effects": {
+          "stock::reserve": {
+            "list": [
+              {
+                "kind": "write",
+                "name": "stock:Stock",
+                "place": {
+                  "memory": "stock"
+                },
+                "grade": "seen"
+              },
+              {
+                "kind": "call",
+                "function": "audit::log",
+                "grade": "in code"
+              },
+              {
+                "kind": "write",
+                "name": "audit:AuditLog",
+                "place": {
+                  "file": "/work/audit.log"
+                },
+                "from": {
+                  "function": "audit::log",
+                  "grade": "declared"
+                }
+              },
+              {
+                "kind": "call",
+                "function": "notes::get",
+                "from": {
+                  "function": "audit::log",
+                  "grade": "declared"
+                }
+              },
+              {
+                "kind": "unknown",
+                "function": "notes::get",
+                "from": {
+                  "function": "notes::get",
+                  "grade": "unknown"
+                }
+              },
+              {
+                "kind": "call",
+                "function": "configuration::get",
+                "grade": "in code"
+              }
+            ],
+            "grade": "declared",
+            "laws": [
+              "commutative"
+            ]
+          }
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "a function with an ERROR sends the grade unknown and the list that the check knows; the other functions keep their grade",
+      "files": {
+        "stock/iii.worker.yaml": "name: stock\n",
+        "stock/interface.json": {
+          "worker": "stock",
+          "source": {
+            "main.go": "sha256:2873f79a86c0d8b3335cd7731b0ecf7dd4301eb19a82ef7a1cba7589b5252261"
+          },
+          "build": {},
+          "functions": [
+            {
+              "id": "stock::count",
+              "grade": "confirmed",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "read",
+                  "name": "stock:Stock",
+                  "place": {
+                    "memory": "stock"
+                  },
+                  "grade": "seen"
+                }
+              ]
+            },
+            {
+              "id": "stock::refill",
+              "description": "Order more stock",
+              "request": {
+                "type": "object"
+              },
+              "response": null,
+              "grade": "unknown",
+              "errors": [
+                "stock::refill: write of the file /work/x.log: seen, no type on a line that ran"
+              ],
+              "laws": [
+                "idempotent"
+              ],
+              "effects": [
+                {
+                  "kind": "post",
+                  "name": "stock:Supplier",
+                  "place": {
+                    "host": "api.supplier.example",
+                    "port": 443
+                  },
+                  "grade": "seen"
+                },
+                {
+                  "kind": "call",
+                  "function": "audit::log",
+                  "grade": "ran"
+                },
+                {
+                  "kind": "write",
+                  "name": "audit:AuditLog",
+                  "place": {
+                    "file": "/work/audit.log"
+                  },
+                  "from": {
+                    "function": "audit::log",
+                    "grade": "declared"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "program": "stock",
+      "register": [
+        "stock::refill",
+        "stock::count"
+      ],
+      "expect": {
+        "start_warning": false,
+        "effects": {
+          "stock::refill": {
+            "list": [
+              {
+                "kind": "post",
+                "name": "stock:Supplier",
+                "place": {
+                  "host": "api.supplier.example",
+                  "port": 443
+                },
+                "grade": "seen"
+              },
+              {
+                "kind": "call",
+                "function": "audit::log",
+                "grade": "ran"
+              },
+              {
+                "kind": "write",
+                "name": "audit:AuditLog",
+                "place": {
+                  "file": "/work/audit.log"
+                },
+                "from": {
+                  "function": "audit::log",
+                  "grade": "declared"
+                }
+              }
+            ],
+            "grade": "unknown",
+            "laws": [
+              "idempotent"
+            ]
+          },
+          "stock::count": {
+            "list": [
+              {
+                "kind": "read",
+                "name": "stock:Stock",
+                "place": {
+                  "memory": "stock"
+                },
+                "grade": "seen"
+              }
+            ],
+            "grade": "confirmed",
+            "laws": []
+          }
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "the grade self-declared goes as it is, also in the `from` of an item",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": {
+          "worker": "notes",
+          "functions": [
+            {
+              "id": "notes::save",
+              "grade": "self-declared",
+              "laws": [
+                "idempotent"
+              ],
+              "effects": [
+                {
+                  "kind": "write",
+                  "name": "notes:Notes",
+                  "place": {
+                    "memory": "notes"
+                  }
+                },
+                {
+                  "kind": "read",
+                  "name": "vault:Secrets",
+                  "from": {
+                    "function": "vault::get",
+                    "grade": "self-declared"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "program": "notes",
+      "register": [
+        "notes::save"
+      ],
+      "expect": {
+        "start_warning": false,
+        "effects": {
+          "notes::save": {
+            "list": [
+              {
+                "kind": "write",
+                "name": "notes:Notes",
+                "place": {
+                  "memory": "notes"
+                }
+              },
+              {
+                "kind": "read",
+                "name": "vault:Secrets",
+                "from": {
+                  "function": "vault::get",
+                  "grade": "self-declared"
+                }
+              }
+            ],
+            "grade": "self-declared",
+            "laws": [
+              "idempotent"
+            ]
+          }
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "a registered function that is not in the file registers without a list and warns once",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": {
+          "worker": "notes",
+          "functions": [
+            {
+              "id": "notes::get",
+              "grade": "declared",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "read",
+                  "name": "notes:Notes"
+                }
+              ]
+            },
+            {
+              "id": "notes::save",
+              "description": "Save one note",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "confirmed",
+              "laws": [
+                "idempotent"
+              ],
+              "effects": [
+                {
+                  "kind": "write",
+                  "name": "notes:Notes",
+                  "place": {
+                    "memory": "notes"
+                  },
+                  "grade": "ran"
+                },
+                {
+                  "kind": "call",
+                  "function": "state::get",
+                  "grade": "seen"
+                },
+                {
+                  "kind": "read",
+                  "name": "state:adapter.config.file_path",
+                  "place": {
+                    "config": "adapter.config.file_path",
+                    "default": "data/state"
+                  },
+                  "from": {
+                    "function": "state::get",
+                    "grade": "confirmed"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "program": "notes",
+      "register": [
+        "notes::gone",
+        "notes::gone"
+      ],
+      "expect": {
+        "start_warning": false,
+        "effects": {
+          "notes::gone": null
+        },
+        "warned": [
+          "notes::gone"
+        ]
+      }
+    },
+    {
+      "name": "no file: no list and no warning",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n"
+      },
+      "program": "notes",
+      "register": [
+        "notes::save"
+      ],
+      "expect": {
+        "start_warning": false,
+        "effects": {
+          "notes::save": null
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "a file that is not JSON: one warning at the start, and every function registers without a list",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": "{ not json"
+      },
+      "program": "notes",
+      "register": [
+        "notes::save",
+        "notes::gone"
+      ],
+      "expect": {
+        "start_warning": true,
+        "effects": {
+          "notes::save": null,
+          "notes::gone": null
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "a number too big for a double makes the file invalid: the engine could not read the registration",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": "{\"functions\":[{\"id\":\"notes::save\",\"effects\":1e400,\"grade\":\"declared\",\"laws\":null},{\"id\":\"notes::list\",\"effects\":[],\"grade\":\"declared\",\"laws\":null}]}"
+      },
+      "program": "notes",
+      "register": [
+        "notes::save",
+        "notes::list"
+      ],
+      "expect": {
+        "start_warning": true,
+        "effects": {
+          "notes::save": null,
+          "notes::list": null
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "an integer too big for a double makes the file invalid",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": "{\"functions\":[{\"id\":\"notes::save\",\"effects\":10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000,\"grade\":\"declared\",\"laws\":null},{\"id\":\"notes::list\",\"effects\":[],\"grade\":\"declared\",\"laws\":null}]}"
+      },
+      "program": "notes",
+      "register": [
+        "notes::save",
+        "notes::list"
+      ],
+      "expect": {
+        "start_warning": true,
+        "effects": {
+          "notes::save": null,
+          "notes::list": null
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "NaN is not JSON: the file is invalid",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": "{\"functions\":[{\"id\":\"notes::save\",\"effects\":NaN,\"grade\":\"declared\",\"laws\":null},{\"id\":\"notes::list\",\"effects\":[],\"grade\":\"declared\",\"laws\":null}]}"
+      },
+      "program": "notes",
+      "register": [
+        "notes::save",
+        "notes::list"
+      ],
+      "expect": {
+        "start_warning": true,
+        "effects": {
+          "notes::save": null,
+          "notes::list": null
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "a file without a functions list is invalid",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": {
+          "worker": "notes"
+        }
+      },
+      "program": "notes",
+      "register": [
+        "notes::save"
+      ],
+      "expect": {
+        "start_warning": true,
+        "effects": {
+          "notes::save": null
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "an entry without an id makes the file invalid",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": {
+          "functions": [
+            {
+              "id": "notes::save",
+              "description": "Save one note",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "confirmed",
+              "laws": [
+                "idempotent"
+              ],
+              "effects": [
+                {
+                  "kind": "write",
+                  "name": "notes:Notes",
+                  "place": {
+                    "memory": "notes"
+                  },
+                  "grade": "ran"
+                },
+                {
+                  "kind": "call",
+                  "function": "state::get",
+                  "grade": "seen"
+                },
+                {
+                  "kind": "read",
+                  "name": "state:adapter.config.file_path",
+                  "place": {
+                    "config": "adapter.config.file_path",
+                    "default": "data/state"
+                  },
+                  "from": {
+                    "function": "state::get",
+                    "grade": "confirmed"
+                  }
+                }
+              ]
+            },
+            {
+              "grade": "declared",
+              "effects": []
+            }
+          ]
+        }
+      },
+      "program": "notes",
+      "register": [
+        "notes::save"
+      ],
+      "expect": {
+        "start_warning": true,
+        "effects": {
+          "notes::save": null
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "a malformed effects field goes as it is: the engine refuses it, and only this function is unknown",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": {
+          "functions": [
+            {
+              "id": "notes::save",
+              "description": "Save one note",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "confirmed",
+              "laws": [
+                "idempotent"
+              ],
+              "effects": [
+                {
+                  "kind": "write",
+                  "name": "notes:Notes",
+                  "place": {
+                    "memory": "notes"
+                  },
+                  "grade": "ran"
+                },
+                {
+                  "kind": "call",
+                  "function": "state::get",
+                  "grade": "seen"
+                },
+                {
+                  "kind": "read",
+                  "name": "state:adapter.config.file_path",
+                  "place": {
+                    "config": "adapter.config.file_path",
+                    "default": "data/state"
+                  },
+                  "from": {
+                    "function": "state::get",
+                    "grade": "confirmed"
+                  }
+                }
+              ]
+            },
+            {
+              "id": "notes::all",
+              "grade": "declared",
+              "effects": "all"
+            }
+          ]
+        }
+      },
+      "program": "notes",
+      "register": [
+        "notes::all",
+        "notes::save"
+      ],
+      "expect": {
+        "start_warning": false,
+        "effects": {
+          "notes::all": {
+            "list": "all",
+            "grade": "declared",
+            "laws": null
+          },
+          "notes::save": {
+            "list": [
+              {
+                "kind": "write",
+                "name": "notes:Notes",
+                "place": {
+                  "memory": "notes"
+                },
+                "grade": "ran"
+              },
+              {
+                "kind": "call",
+                "function": "state::get",
+                "grade": "seen"
+              },
+              {
+                "kind": "read",
+                "name": "state:adapter.config.file_path",
+                "place": {
+                  "config": "adapter.config.file_path",
+                  "default": "data/state"
+                },
+                "from": {
+                  "function": "state::get",
+                  "grade": "confirmed"
+                }
+              }
+            ],
+            "grade": "confirmed",
+            "laws": [
+              "idempotent"
+            ]
+          }
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "the file changes while the worker runs: the SDK keeps what it read at the start",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": {
+          "worker": "notes",
+          "functions": [
+            {
+              "id": "notes::get",
+              "grade": "declared",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "read",
+                  "name": "notes:Notes"
+                }
+              ]
+            },
+            {
+              "id": "notes::save",
+              "description": "Save one note",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "confirmed",
+              "laws": [
+                "idempotent"
+              ],
+              "effects": [
+                {
+                  "kind": "write",
+                  "name": "notes:Notes",
+                  "place": {
+                    "memory": "notes"
+                  },
+                  "grade": "ran"
+                },
+                {
+                  "kind": "call",
+                  "function": "state::get",
+                  "grade": "seen"
+                },
+                {
+                  "kind": "read",
+                  "name": "state:adapter.config.file_path",
+                  "place": {
+                    "config": "adapter.config.file_path",
+                    "default": "data/state"
+                  },
+                  "from": {
+                    "function": "state::get",
+                    "grade": "confirmed"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "program": "notes",
+      "after_start": {
+        "notes/interface.json": {
+          "worker": "notes",
+          "functions": [
+            {
+              "id": "notes::save",
+              "grade": "unknown",
+              "laws": null,
+              "effects": []
+            }
+          ]
+        }
+      },
+      "register": [
+        "notes::save"
+      ],
+      "expect": {
+        "start_warning": false,
+        "effects": {
+          "notes::save": {
+            "list": [
+              {
+                "kind": "write",
+                "name": "notes:Notes",
+                "place": {
+                  "memory": "notes"
+                },
+                "grade": "ran"
+              },
+              {
+                "kind": "call",
+                "function": "state::get",
+                "grade": "seen"
+              },
+              {
+                "kind": "read",
+                "name": "state:adapter.config.file_path",
+                "place": {
+                  "config": "adapter.config.file_path",
+                  "default": "data/state"
+                },
+                "from": {
+                  "function": "state::get",
+                  "grade": "confirmed"
+                }
+              }
+            ],
+            "grade": "confirmed",
+            "laws": [
+              "idempotent"
+            ]
+          }
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "the worker reconnects: the same list from memory, and no new warning",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": {
+          "worker": "notes",
+          "functions": [
+            {
+              "id": "notes::get",
+              "grade": "declared",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "read",
+                  "name": "notes:Notes"
+                }
+              ]
+            },
+            {
+              "id": "notes::save",
+              "description": "Save one note",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "confirmed",
+              "laws": [
+                "idempotent"
+              ],
+              "effects": [
+                {
+                  "kind": "write",
+                  "name": "notes:Notes",
+                  "place": {
+                    "memory": "notes"
+                  },
+                  "grade": "ran"
+                },
+                {
+                  "kind": "call",
+                  "function": "state::get",
+                  "grade": "seen"
+                },
+                {
+                  "kind": "read",
+                  "name": "state:adapter.config.file_path",
+                  "place": {
+                    "config": "adapter.config.file_path",
+                    "default": "data/state"
+                  },
+                  "from": {
+                    "function": "state::get",
+                    "grade": "confirmed"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "program": "notes",
+      "after_start": {
+        "notes/interface.json": null
+      },
+      "register": [
+        "notes::save",
+        "notes::gone",
+        "notes::save",
+        "notes::gone"
+      ],
+      "expect": {
+        "start_warning": false,
+        "effects": {
+          "notes::save": {
+            "list": [
+              {
+                "kind": "write",
+                "name": "notes:Notes",
+                "place": {
+                  "memory": "notes"
+                },
+                "grade": "ran"
+              },
+              {
+                "kind": "call",
+                "function": "state::get",
+                "grade": "seen"
+              },
+              {
+                "kind": "read",
+                "name": "state:adapter.config.file_path",
+                "place": {
+                  "config": "adapter.config.file_path",
+                  "default": "data/state"
+                },
+                "from": {
+                  "function": "state::get",
+                  "grade": "confirmed"
+                }
+              }
+            ],
+            "grade": "confirmed",
+            "laws": [
+              "idempotent"
+            ]
+          },
+          "notes::gone": null
+        },
+        "warned": [
+          "notes::gone"
+        ]
+      }
+    },
+    {
+      "name": "the file of another worker is used: the SDK does not check the name",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": {
+          "worker": "billing",
+          "functions": [
+            {
+              "id": "notes::save",
+              "description": "Save one note",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "confirmed",
+              "laws": [
+                "idempotent"
+              ],
+              "effects": [
+                {
+                  "kind": "write",
+                  "name": "notes:Notes",
+                  "place": {
+                    "memory": "notes"
+                  },
+                  "grade": "ran"
+                },
+                {
+                  "kind": "call",
+                  "function": "state::get",
+                  "grade": "seen"
+                },
+                {
+                  "kind": "read",
+                  "name": "state:adapter.config.file_path",
+                  "place": {
+                    "config": "adapter.config.file_path",
+                    "default": "data/state"
+                  },
+                  "from": {
+                    "function": "state::get",
+                    "grade": "confirmed"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "program": "notes",
+      "register": [
+        "notes::save"
+      ],
+      "expect": {
+        "start_warning": false,
+        "effects": {
+          "notes::save": {
+            "list": [
+              {
+                "kind": "write",
+                "name": "notes:Notes",
+                "place": {
+                  "memory": "notes"
+                },
+                "grade": "ran"
+              },
+              {
+                "kind": "call",
+                "function": "state::get",
+                "grade": "seen"
+              },
+              {
+                "kind": "read",
+                "name": "state:adapter.config.file_path",
+                "place": {
+                  "config": "adapter.config.file_path",
+                  "default": "data/state"
+                },
+                "from": {
+                  "function": "state::get",
+                  "grade": "confirmed"
+                }
+              }
+            ],
+            "grade": "confirmed",
+            "laws": [
+              "idempotent"
+            ]
+          }
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "III_INTERFACE names the file: it wins over the folder of the program",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": {
+          "worker": "notes",
+          "functions": [
+            {
+              "id": "notes::save",
+              "grade": "unknown",
+              "laws": null,
+              "effects": []
+            }
+          ]
+        },
+        "run/notes.json": {
+          "worker": "notes",
+          "functions": [
+            {
+              "id": "notes::get",
+              "grade": "declared",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "read",
+                  "name": "notes:Notes"
+                }
+              ]
+            },
+            {
+              "id": "notes::save",
+              "description": "Save one note",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "confirmed",
+              "laws": [
+                "idempotent"
+              ],
+              "effects": [
+                {
+                  "kind": "write",
+                  "name": "notes:Notes",
+                  "place": {
+                    "memory": "notes"
+                  },
+                  "grade": "ran"
+                },
+                {
+                  "kind": "call",
+                  "function": "state::get",
+                  "grade": "seen"
+                },
+                {
+                  "kind": "read",
+                  "name": "state:adapter.config.file_path",
+                  "place": {
+                    "config": "adapter.config.file_path",
+                    "default": "data/state"
+                  },
+                  "from": {
+                    "function": "state::get",
+                    "grade": "confirmed"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "program": "notes",
+      "env": "run/notes.json",
+      "register": [
+        "notes::save"
+      ],
+      "expect": {
+        "start_warning": false,
+        "effects": {
+          "notes::save": {
+            "list": [
+              {
+                "kind": "write",
+                "name": "notes:Notes",
+                "place": {
+                  "memory": "notes"
+                },
+                "grade": "ran"
+              },
+              {
+                "kind": "call",
+                "function": "state::get",
+                "grade": "seen"
+              },
+              {
+                "kind": "read",
+                "name": "state:adapter.config.file_path",
+                "place": {
+                  "config": "adapter.config.file_path",
+                  "default": "data/state"
+                },
+                "from": {
+                  "function": "state::get",
+                  "grade": "confirmed"
+                }
+              }
+            ],
+            "grade": "confirmed",
+            "laws": [
+              "idempotent"
+            ]
+          }
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "III_INTERFACE is empty: no file and no warning",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": {
+          "worker": "notes",
+          "functions": [
+            {
+              "id": "notes::get",
+              "grade": "declared",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "read",
+                  "name": "notes:Notes"
+                }
+              ]
+            },
+            {
+              "id": "notes::save",
+              "description": "Save one note",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "confirmed",
+              "laws": [
+                "idempotent"
+              ],
+              "effects": [
+                {
+                  "kind": "write",
+                  "name": "notes:Notes",
+                  "place": {
+                    "memory": "notes"
+                  },
+                  "grade": "ran"
+                },
+                {
+                  "kind": "call",
+                  "function": "state::get",
+                  "grade": "seen"
+                },
+                {
+                  "kind": "read",
+                  "name": "state:adapter.config.file_path",
+                  "place": {
+                    "config": "adapter.config.file_path",
+                    "default": "data/state"
+                  },
+                  "from": {
+                    "function": "state::get",
+                    "grade": "confirmed"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "program": "notes",
+      "env": "",
+      "register": [
+        "notes::save"
+      ],
+      "expect": {
+        "start_warning": false,
+        "effects": {
+          "notes::save": null
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "III_INTERFACE names a file that does not exist: one warning at the start",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": {
+          "worker": "notes",
+          "functions": [
+            {
+              "id": "notes::get",
+              "grade": "declared",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "read",
+                  "name": "notes:Notes"
+                }
+              ]
+            },
+            {
+              "id": "notes::save",
+              "description": "Save one note",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "confirmed",
+              "laws": [
+                "idempotent"
+              ],
+              "effects": [
+                {
+                  "kind": "write",
+                  "name": "notes:Notes",
+                  "place": {
+                    "memory": "notes"
+                  },
+                  "grade": "ran"
+                },
+                {
+                  "kind": "call",
+                  "function": "state::get",
+                  "grade": "seen"
+                },
+                {
+                  "kind": "read",
+                  "name": "state:adapter.config.file_path",
+                  "place": {
+                    "config": "adapter.config.file_path",
+                    "default": "data/state"
+                  },
+                  "from": {
+                    "function": "state::get",
+                    "grade": "confirmed"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "program": "notes",
+      "env": "run/missing.json",
+      "register": [
+        "notes::save"
+      ],
+      "expect": {
+        "start_warning": true,
+        "effects": {
+          "notes::save": null
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "without III_INTERFACE the SDK goes up from the folder of the program",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": {
+          "worker": "notes",
+          "functions": [
+            {
+              "id": "notes::get",
+              "grade": "declared",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "read",
+                  "name": "notes:Notes"
+                }
+              ]
+            },
+            {
+              "id": "notes::save",
+              "description": "Save one note",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "confirmed",
+              "laws": [
+                "idempotent"
+              ],
+              "effects": [
+                {
+                  "kind": "write",
+                  "name": "notes:Notes",
+                  "place": {
+                    "memory": "notes"
+                  },
+                  "grade": "ran"
+                },
+                {
+                  "kind": "call",
+                  "function": "state::get",
+                  "grade": "seen"
+                },
+                {
+                  "kind": "read",
+                  "name": "state:adapter.config.file_path",
+                  "place": {
+                    "config": "adapter.config.file_path",
+                    "default": "data/state"
+                  },
+                  "from": {
+                    "function": "state::get",
+                    "grade": "confirmed"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "program": "notes/target/debug",
+      "register": [
+        "notes::save"
+      ],
+      "expect": {
+        "start_warning": false,
+        "effects": {
+          "notes::save": {
+            "list": [
+              {
+                "kind": "write",
+                "name": "notes:Notes",
+                "place": {
+                  "memory": "notes"
+                },
+                "grade": "ran"
+              },
+              {
+                "kind": "call",
+                "function": "state::get",
+                "grade": "seen"
+              },
+              {
+                "kind": "read",
+                "name": "state:adapter.config.file_path",
+                "place": {
+                  "config": "adapter.config.file_path",
+                  "default": "data/state"
+                },
+                "from": {
+                  "function": "state::get",
+                  "grade": "confirmed"
+                }
+              }
+            ],
+            "grade": "confirmed",
+            "laws": [
+              "idempotent"
+            ]
+          }
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "the search stops at the first folder with iii.worker.yaml",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "interface.json": {
+          "worker": "notes",
+          "functions": [
+            {
+              "id": "notes::get",
+              "grade": "declared",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "read",
+                  "name": "notes:Notes"
+                }
+              ]
+            },
+            {
+              "id": "notes::save",
+              "description": "Save one note",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "confirmed",
+              "laws": [
+                "idempotent"
+              ],
+              "effects": [
+                {
+                  "kind": "write",
+                  "name": "notes:Notes",
+                  "place": {
+                    "memory": "notes"
+                  },
+                  "grade": "ran"
+                },
+                {
+                  "kind": "call",
+                  "function": "state::get",
+                  "grade": "seen"
+                },
+                {
+                  "kind": "read",
+                  "name": "state:adapter.config.file_path",
+                  "place": {
+                    "config": "adapter.config.file_path",
+                    "default": "data/state"
+                  },
+                  "from": {
+                    "function": "state::get",
+                    "grade": "confirmed"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "program": "notes/dist",
+      "register": [
+        "notes::save"
+      ],
+      "expect": {
+        "start_warning": false,
+        "effects": {
+          "notes::save": null
+        },
+        "warned": []
+      }
+    }
+  ]
+}

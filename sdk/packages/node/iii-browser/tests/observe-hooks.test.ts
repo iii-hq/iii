@@ -986,7 +986,7 @@ describe('registrations that need observe.v2 (decisions 18, 41)', () => {
     const { sdk, socket } = worker()
     v2Functions(sdk)
     socket.open(null)
-    expect(socket.framesOf('registerfunction').map((f) => f.id)).toEqual(['a::plain'])
+    expect(socket.framesOf('registerfunction').filter((f) => f.id !== 'a::plain')).toEqual([])
     socket.deliver({ type: 'workerregistered', worker_id: 'w-1', features: fake.ENGINE_FEATURES })
     expect(socket.framesOf('registerfunction').map((f) => f.id)).toEqual([
       'a::plain',
@@ -1098,12 +1098,11 @@ describe('registrations that need observe.v2 (decisions 18, 41)', () => {
     expect(socket.framesOf('registerfunction').map((f) => f.id)).toEqual(['w::f', 'w::f'])
   })
 
-  it('a deliver hook chained before WorkerRegistered: against an engine without it, the function sent is unregistered', async () => {
+  it('a deliver hook chained on an engine without observe.v2 withdraws the registration', async () => {
     const { sdk, socket } = worker()
     const warn = warnings()
-    socket.open(null)
+    socket.open(fake.ENGINE_FEATURES_V1)
     const ref = sdk.registerFunction('a::plain', async () => 'here').onObservationDeliver((call) => call.output)
-    socket.deliver({ type: 'workerregistered', worker_id: 'w-1', features: fake.ENGINE_FEATURES_V1 })
     expect(
       socket
         .frames()

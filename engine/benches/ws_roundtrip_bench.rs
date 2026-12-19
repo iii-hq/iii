@@ -130,6 +130,8 @@ async fn wait_for_worker_ready(ws_url: &str) {
     while std::time::Instant::now() < deadline {
         if let Ok((mut socket, _)) = connect_async(ws_url).await {
             let probe = Message::InvokeFunction {
+                publication_id: None,
+                fx_context: None,
                 invocation_id: Some(Uuid::new_v4()),
                 function_id: "bench.echo".to_string(),
                 data: serde_json::json!({"probe": true}),
@@ -192,6 +194,8 @@ async fn run_service_worker(ws_url: String) {
     socket
         .send(WsMessage::Text(
             serde_json::to_string(&Message::InvokeFunction {
+                publication_id: None,
+                fx_context: None,
                 invocation_id: None,
                 function_id: "engine::workers::register".to_string(),
                 data: serde_json::json!({
@@ -219,6 +223,7 @@ async fn run_service_worker(ws_url: String) {
     socket
         .send(WsMessage::Text(
             serde_json::to_string(&Message::RegisterFunction {
+                publication_id: None,
                 id: "bench.echo".to_string(),
                 description: Some("ws roundtrip benchmark echo".to_string()),
                 request_format: None,
@@ -229,6 +234,8 @@ async fn run_service_worker(ws_url: String) {
                 private: false,
                 observable: true,
                 observe: None,
+                bound: None,
+                effects: None,
             })
             .expect("serialize RegisterFunction")
             .into(),
@@ -299,6 +306,8 @@ async fn invoke_and_wait(
 ) {
     let invocation_id = Uuid::new_v4();
     let msg = Message::InvokeFunction {
+        publication_id: None,
+        fx_context: None,
         invocation_id: Some(invocation_id),
         function_id: "bench.echo".to_string(),
         data: payload.clone(),

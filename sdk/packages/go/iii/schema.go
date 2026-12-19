@@ -59,24 +59,32 @@ func RegisterFunctionTyped[Req any, Resp any](c *Client, id string, handler Type
 	if err != nil {
 		return nil, err
 	}
-
+	cfg, raw, err := typedFunction("RegisterFunctionTyped", id, handler, cfg)
+	if err != nil {
+		return nil, err
+	}
 	msg, err := registerFunctionMessage("RegisterFunctionTyped", id, cfg)
 	if err != nil {
 		return nil, err
 	}
-	// Explicit formats win over the inferred ones.
-	if len(msg.RequestFormat) == 0 {
-		if msg.RequestFormat, err = reflectSchema[Req](); err != nil {
-			return nil, fmt.Errorf("iii: RegisterFunctionTyped(%q): request schema: %w", id, err)
-		}
-	}
-	if len(msg.ResponseFormat) == 0 {
-		if msg.ResponseFormat, err = reflectSchema[Resp](); err != nil {
-			return nil, fmt.Errorf("iii: RegisterFunctionTyped(%q): response schema: %w", id, err)
-		}
-	}
+	return c.storeFunction("RegisterFunctionTyped", id, msg, raw, cfg)
+}
 
-	// Adapt the typed handler to the raw Handler the dispatcher calls.
+// typedFunction gives cfg with the schemas inferred from Req and Resp where cfg has
+// none (explicit formats win, and that type is then not reflected), and the raw
+// Handler the dispatcher calls. name is the public function, for errors.
+func typedFunction[Req any, Resp any](name, id string, handler TypedHandler[Req, Resp], cfg RegisterFunctionOptions) (RegisterFunctionOptions, Handler, error) {
+	var err error
+	if len(cfg.RequestFormat) == 0 {
+		if cfg.RequestFormat, err = reflectSchema[Req](); err != nil {
+			return cfg, nil, fmt.Errorf("iii: %s(%q): request schema: %w", name, id, err)
+		}
+	}
+	if len(cfg.ResponseFormat) == 0 {
+		if cfg.ResponseFormat, err = reflectSchema[Resp](); err != nil {
+			return cfg, nil, fmt.Errorf("iii: %s(%q): response schema: %w", name, id, err)
+		}
+	}
 	raw := func(ctx context.Context, data json.RawMessage) (any, error) {
 		var req Req
 		if len(data) > 0 {
@@ -86,8 +94,7 @@ func RegisterFunctionTyped[Req any, Resp any](c *Client, id string, handler Type
 		}
 		return handler(ctx, req)
 	}
-
-	return c.storeFunction("RegisterFunctionTyped", id, msg, raw, cfg)
+	return cfg, raw, nil
 }
 
 // InferSchema reflects a JSON Schema for T, exposed for callers that want to build a
@@ -133,6 +140,14 @@ func schemaOf(t reflect.Type) (schema json.RawMessage, err error) {
 // DoNotReference output. When t itself is recursive, its body is inlined at the root and
 // also listed in "$defs" for the inner references, as the Rust SDK's schemars does.
 func buildSchema(t reflect.Type) *jsonschema.Schema {
+	// A root function reference is the same scalar schema as a nested one.
+	base := t
+	for base.Kind() == reflect.Pointer {
+		base = base.Elem()
+	}
+	if ref, ok := reflect.Zero(base).Interface().(payloadFunctionSchema); ok {
+		return ref.JSONSchema()
+	}
 	b := &schemaBuilder{
 		recursive: recursiveTypes(t),
 		names:     map[reflect.Type]string{},

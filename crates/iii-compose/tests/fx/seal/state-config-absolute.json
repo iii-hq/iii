@@ -1,0 +1,33 @@
+{
+  "about": "The configuration value wins over the default.",
+  "interface_file": "../state/interface.json",
+  "config": {
+    "adapter": {
+      "name": "kv",
+      "config": {
+        "file_path": "/srv/state"
+      }
+    }
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        }
+      ],
+      "mounts": [
+        {
+          "host_path": "/srv/state",
+          "guest_path": "/srv/state",
+          "kind": "directory",
+          "read_only": false
+        }
+      ],
+      "digest": "sha256:8e1ff6362060c9470f1efa679b9f2592439999df43b388f2f7854d3f7b6b5603",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

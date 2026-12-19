@@ -1,0 +1,4 @@
+name: orders
+language: typescript
+scripts:
+  start: node worker.ts

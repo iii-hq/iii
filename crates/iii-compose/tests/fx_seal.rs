@@ -1,0 +1,313 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The seal compiler (`fx::seal`) against the cases of `tests/fx/seal`: one file per case, with
+//! its input and the seal or the diagnostics it gives. See `tests/fx/README.md`.
+//!
+//! `III_SEAL_BLESS=1` writes the digest of a case whose expected digest is `sha256:pin`, and
+//! only when everything else in the case matches.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use iii_compose::fx::seal::{self, InterfaceSource, PathBase, Provenance, SealInput};
+use iii_compose::fx::trust::Ceiling;
+use iii_sandbox_contract::{SealDestination, SealId, WorkerMount, WorkerStartSealedRequest};
+use serde_json::{Value, json};
+
+const PIN: &str = "sha256:pin";
+
+fn dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fx/seal")
+}
+
+enum Interface {
+    Absent,
+    Unreadable,
+    Bytes(Vec<u8>),
+}
+
+struct Case {
+    name: String,
+    path: PathBuf,
+    fixture: Value,
+}
+
+impl Case {
+    fn field<'a>(&'a self, key: &str) -> Option<&'a Value> {
+        self.fixture.get(key).filter(|value| !value.is_null())
+    }
+
+    /// The interface as the case gives it; `None` when it is not a JSON document.
+    fn document(&self) -> Option<Value> {
+        if let Some(value) = self.field("interface") {
+            return Some(value.clone());
+        }
+        let file = self.field("interface_file")?.as_str()?;
+        let text = std::fs::read_to_string(dir().join(file)).expect("interface_file");
+        Some(serde_json::from_str(&text).expect("interface_file is JSON"))
+    }
+
+    fn interface(&self, document: Option<&Value>) -> Interface {
+        if let Some(text) = self.field("interface_text") {
+            return Interface::Bytes(text.as_str().expect("text").as_bytes().to_vec());
+        }
+        if let Some(document) = document {
+            return Interface::Bytes(serde_json::to_vec_pretty(document).expect("bytes"));
+        }
+        match self.field("interface_state").and_then(Value::as_str) {
+            Some("unreadable") => Interface::Unreadable,
+            Some("absent") | None => Interface::Absent,
+            Some(other) => panic!("{}: unknown interface_state {other}", self.name),
+        }
+    }
+
+    fn provenance(&self) -> Provenance {
+        match self.field("provenance").and_then(Value::as_str) {
+            None | Some("path-current") => Provenance::PathCurrent,
+            Some("path-stale-refuse") => Provenance::PathStale { refuse: true },
+            Some("path-stale-warn") => Provenance::PathStale { refuse: false },
+            Some("path-not-compared") => Provenance::PathNotCompared,
+            Some("package-bound") => Provenance::PackageBound,
+            Some("package-unbound") => Provenance::PackageUnbound,
+            Some(other) => panic!("{}: unknown provenance {other}", self.name),
+        }
+    }
+
+    fn ceiling(&self) -> Ceiling {
+        match self.field("ceiling").and_then(Value::as_str) {
+            None | Some("confirmed") => Ceiling::Confirmed,
+            Some("self-declared") => Ceiling::SelfDeclared,
+            Some(other) => panic!("{}: unknown ceiling {other}", self.name),
+        }
+    }
+
+    fn env(&self) -> BTreeMap<String, String> {
+        self.field("env")
+            .map(|env| serde_json::from_value(env.clone()).expect("env"))
+            .unwrap_or_default()
+    }
+
+    fn library(&self) -> Vec<WorkerMount> {
+        self.field("library")
+            .map(|library| serde_json::from_value(library.clone()).expect("library"))
+            .unwrap_or_default()
+    }
+
+    fn protected(&self) -> Vec<String> {
+        self.field("protected")
+            .map(|protected| serde_json::from_value(protected.clone()).expect("protected"))
+            .unwrap_or_default()
+    }
+
+    fn engine(&self) -> SealDestination {
+        serde_json::from_value(
+            self.field("engine")
+                .cloned()
+                .unwrap_or(json!({"host": "100.96.0.1", "port": 49134})),
+        )
+        .expect("engine")
+    }
+
+    /// Compiles the case, with `document` in place of its interface and `library` in place of
+    /// its library mounts. `Ok`: the seal, as `{"seal": …}`; else `{"diagnostics": […]}`.
+    fn compile(
+        &self,
+        document: Option<&Value>,
+        library: &[WorkerMount],
+    ) -> (Value, Option<iii_sandbox_contract::WorkerSeal>) {
+        let interface = self.interface(document);
+        let env = self.env();
+        let config = self.field("config").cloned().unwrap_or(json!({}));
+        // Without a stored value of the entry, the configuration is its own grant source.
+        let grant_config = self
+            .field("grant_config")
+            .cloned()
+            .unwrap_or_else(|| config.clone());
+        let operator_config = self.field("operator_config").cloned().unwrap_or(json!({}));
+        let compose_dir = self
+            .field("compose_dir")
+            .and_then(Value::as_str)
+            .unwrap_or("/home/op/shop")
+            .to_string();
+        let home = self
+            .field("home")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let engine = self.engine();
+        let protected = self.protected();
+        let input = SealInput {
+            interface: match &interface {
+                Interface::Absent => InterfaceSource::Absent,
+                Interface::Unreadable => InterfaceSource::Unreadable,
+                Interface::Bytes(bytes) => InterfaceSource::Bytes(bytes),
+            },
+            provenance: self.provenance(),
+            ceiling: self.ceiling(),
+            env: &env,
+            config: &config,
+            grant_config: &grant_config,
+            operator_config: &operator_config,
+            paths: PathBase {
+                compose_dir: &compose_dir,
+                home: home.as_deref(),
+            },
+            engine: &engine,
+            library,
+            protected: &protected,
+        };
+        match seal::compile(&input) {
+            Ok(compiled) => {
+                let value = json!({ "seal": serde_json::to_value(&compiled).expect("seal") });
+                let id = SealId::try_from("00000000000040008000000000000001".to_string())
+                    .expect("seal id");
+                (value, Some(compiled.into_seal(id)))
+            }
+            Err(diagnostics) => (
+                json!({ "diagnostics": serde_json::to_value(&diagnostics).expect("diagnostics") }),
+                None,
+            ),
+        }
+    }
+}
+
+fn cases() -> Vec<Case> {
+    let mut cases: Vec<Case> = std::fs::read_dir(dir())
+        .expect("tests/fx/seal")
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .map(|path| Case {
+            name: path
+                .file_stem()
+                .expect("stem")
+                .to_string_lossy()
+                .into_owned(),
+            fixture: serde_json::from_str(&std::fs::read_to_string(&path).expect("read"))
+                .expect("fixture is JSON"),
+            path,
+        })
+        .collect();
+    cases.sort_by(|a, b| a.name.cmp(&b.name));
+    assert!(cases.len() >= 40, "the seal fixtures are missing");
+    cases
+}
+
+/// Writes the digest of a `sha256:pin` case when the rest matches.
+fn bless(case: &Case, actual: &Value) -> bool {
+    if std::env::var_os("III_SEAL_BLESS").is_none() {
+        return false;
+    }
+    let expected = &case.fixture["expected"];
+    if expected.pointer("/seal/digest").and_then(Value::as_str) != Some(PIN) {
+        return false;
+    }
+    let mut pinned = actual.clone();
+    pinned["seal"]["digest"] = json!(PIN);
+    if &pinned != expected {
+        return false;
+    }
+    let digest = actual["seal"]["digest"].as_str().expect("digest");
+    let text = std::fs::read_to_string(&case.path).expect("read");
+    std::fs::write(&case.path, text.replacen(PIN, digest, 1)).expect("write");
+    true
+}
+
+#[test]
+fn every_fixture_compiles_to_its_expected_seal_or_diagnostics() {
+    let mut failed = Vec::new();
+    for case in cases() {
+        let document = case.document();
+        let (actual, _) = case.compile(document.as_ref(), &case.library());
+        assert!(
+            !actual.to_string().to_lowercase().contains("canary"),
+            "{}: a value reached the output: {actual}",
+            case.name
+        );
+        if actual != case.fixture["expected"] && !bless(&case, &actual) {
+            failed.push(format!(
+                "{}:\n{}",
+                case.name,
+                serde_json::to_string_pretty(&actual).expect("pretty")
+            ));
+        }
+    }
+    assert!(failed.is_empty(), "\n{}", failed.join("\n\n"));
+}
+
+#[test]
+fn every_compiled_fixture_passes_the_contract_validation() {
+    let wire: Value = serde_json::from_str(include_str!(
+        "../../iii-sandbox-contract/tests/fixtures/worker_seal.json"
+    ))
+    .expect("contract fixture");
+    let mut checked = 0;
+    for case in cases() {
+        let document = case.document();
+        let (_, sealed) = case.compile(document.as_ref(), &case.library());
+        let Some(sealed) = sealed else {
+            continue;
+        };
+        let mut start = wire["start"].clone();
+        start["seal"] = serde_json::to_value(&sealed).expect("seal");
+        let request: WorkerStartSealedRequest =
+            serde_json::from_value(start).unwrap_or_else(|e| panic!("{}: {e}", case.name));
+        request
+            .validate()
+            .unwrap_or_else(|e| panic!("{}: {e}", case.name));
+        checked += 1;
+    }
+    assert!(checked >= 20, "only {checked} fixtures compiled");
+}
+
+/// Functions, items and library mounts in reverse order give the same answer. An item's
+/// diagnostics name its index, so they move with it.
+#[test]
+fn every_fixture_is_independent_of_input_order() {
+    for case in cases() {
+        let mut library = case.library();
+        let Some(document) = case.document() else {
+            let (expected, _) = case.compile(None, &library);
+            library.reverse();
+            assert_eq!(case.compile(None, &library).0, expected, "{}", case.name);
+            continue;
+        };
+        let (mut expected, _) = case.compile(Some(&document), &library);
+        library.reverse();
+        let mut permuted = document.clone();
+        let mut counts = BTreeMap::new();
+        if let Some(functions) = permuted["functions"].as_array_mut() {
+            functions.reverse();
+            for function in functions {
+                if let (Some(id), Some(items)) = (
+                    function["id"].as_str().map(str::to_string),
+                    function["effects"].as_array_mut(),
+                ) {
+                    items.reverse();
+                    counts.insert(id, items.len());
+                }
+            }
+        }
+        let (mut actual, _) = case.compile(Some(&permuted), &library);
+        if let Some(diagnostics) = expected
+            .get_mut("diagnostics")
+            .and_then(Value::as_array_mut)
+        {
+            for diagnostic in diagnostics.iter_mut() {
+                let count = diagnostic["function"]
+                    .as_str()
+                    .and_then(|id| counts.get(id));
+                if let (Some(count), Some(item)) = (count, diagnostic["item"].as_u64()) {
+                    diagnostic["item"] = json!(*count as u64 - 1 - item);
+                }
+            }
+            diagnostics.sort_by_key(Value::to_string);
+            if let Some(actual) = actual.get_mut("diagnostics").and_then(Value::as_array_mut) {
+                actual.sort_by_key(Value::to_string);
+            }
+        }
+        assert_eq!(actual, expected, "{}", case.name);
+    }
+}

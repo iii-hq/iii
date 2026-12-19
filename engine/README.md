@@ -12,6 +12,8 @@ The engine is the runtime at the center of an iii system, and the `iii` CLI. Wor
 - **Routing.** When a function is called, the engine finds a worker that provides it and sends the call there. When a function runs, the engine runs its observers. The routing is the same for every language, runtime, and location.
 - **Disconnect cleanup.** When a worker disconnects, the engine removes its functions and cancels their in-flight calls. The rest of the system continues to operate.
 - **Hot reload.** The engine watches its config file. When the file changes, it restarts only the workers that changed.
+- **Effects graph.** Each namespace has an internal graph of published worker functions, including HTTP-invoked functions. It combines declared effects with calls observed from an owning connection. A call to a worker in another namespace contributes unknown evidence, not local facts for the same ID. Disconnect removes routability but retains the last contribution for callers. Engine-hosted functions are exempt by origin, not by name. The engine uses that graph when a routed call has a tier.
+- **Restricted call context.** `fx.context.v1` lets a worker carry an engine-owned context across routed and local calls. Unrestricted calls keep the old wire shape. Worker tiers narrow routed calls, queue admission and observer delivery without granting any RBAC permission. See the [wire contract and compatibility notes](../sdk/fixtures/fx/README.md).
 
 ## Install
 

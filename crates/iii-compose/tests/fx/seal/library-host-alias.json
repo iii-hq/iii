@@ -1,0 +1,40 @@
+{
+  "about": "A grant may not reach the host folder of the library through another guest path.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "write",
+            "name": "w:Clients",
+            "place": {
+              "folder": "worker-clients"
+            },
+            "grade": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "library": [
+    {
+      "host_path": "/home/op/shop/worker-clients",
+      "guest_path": "/worker-clients",
+      "read_only": true
+    }
+  ],
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "library_overlap",
+        "function": "w::f",
+        "item": 0,
+        "effect": "w:Clients"
+      }
+    ]
+  }
+}

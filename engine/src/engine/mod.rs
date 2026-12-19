@@ -4,7 +4,15 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-use std::{borrow::Cow, collections::VecDeque, net::SocketAddr, sync::Arc, time::Duration};
+mod fx_check;
+pub(crate) mod fx_graph;
+#[cfg(test)]
+mod publication_registration_tests;
+pub(crate) use fx_check::{FX_CHECK, FxCheckInput, FxCheckOutput};
+use std::{
+    borrow::Cow, collections::VecDeque, net::SocketAddr, ops::ControlFlow, sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     extract::ws::WebSocket,
@@ -15,7 +23,7 @@ use futures_util::{FutureExt, SinkExt, StreamExt};
 use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot::error::RecvError};
+use tokio::sync::{mpsc, oneshot, oneshot::error::RecvError};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -36,6 +44,7 @@ use crate::{
     worker_connections::{RuntimeWorkerInfo, WorkerConnection, WorkerConnectionRegistry},
     workers::worker::rbac_session::Session,
     workers::{
+        calls_record,
         http_functions::HttpFunctionsWorker,
         worker::{
             WorkerManagerConfig,
@@ -59,9 +68,17 @@ const LOGS_WS_PREFIX: &[u8] = b"LOGS";
 /// down directly (wedged reader guard).
 const REATTACH_EVICT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Total time allowed to enqueue and flush a fatal worker-name rejection.
+const REGISTRATION_REJECTION_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Maximum queued registration bytes for a connection whose admission is not
 /// bounded by the legacy grace timer (explicit namespace or name wait).
 const MAX_WAITING_REGISTRATION_BYTES: usize = crate::workers::worker::MAX_JSON_MESSAGE_BYTES;
+
+/// Bound the staging overhead even when a peer sends empty or tiny frames.
+const MAX_FX_ADMISSION_FRAMES: usize = 4096;
+
+type FxAdmission = futures_util::future::BoxFuture<'static, anyhow::Result<()>>;
 
 /// Function provided by the standalone `queue` worker in each project
 /// namespace. The engine owns receipt generation and uses this function only
@@ -264,6 +281,11 @@ pub enum Outbound {
         frame: crate::invocation::encoded::EncodedJson,
     },
     Raw(WsMessage),
+    /// Write the rejection followed by a Close, flush them, and stop the writer.
+    RegistrationRejection {
+        message: Message,
+        flushed: oneshot::Sender<()>,
+    },
 }
 
 impl Outbound {
@@ -271,7 +293,9 @@ impl Outbound {
     /// decoded; `None` for a raw frame.
     pub fn into_message(self) -> Option<Message> {
         match self {
-            Outbound::Protocol(message) => Some(message),
+            Outbound::Protocol(message) | Outbound::RegistrationRejection { message, .. } => {
+                Some(message)
+            }
             Outbound::Invoke { frame, .. } => serde_json::from_str(&frame.into_text()).ok(),
             Outbound::Raw(_) => None,
         }
@@ -446,6 +470,123 @@ pub(crate) enum InvocationKind {
     External,
 }
 
+// Keep ordering state only while requests for this key overlap. The callback
+// reads function_owners, so publication must not hold an owner-map guard.
+#[derive(Default)]
+struct PublicationGate {
+    next: std::sync::atomic::AtomicU64,
+    committed: tokio::sync::Mutex<u64>,
+    // Synchronous engine module registration shares only the non-awaiting commit.
+    mutation: std::sync::Mutex<()>,
+    /// Tests: callers of [`Self::lock_mutation`] that found `mutation` held.
+    #[cfg(test)]
+    waiters: std::sync::atomic::AtomicUsize,
+}
+
+impl PublicationGate {
+    fn lock_mutation(&self) -> std::sync::MutexGuard<'_, ()> {
+        #[cfg(test)]
+        match self.mutation.try_lock() {
+            Ok(guard) => return guard,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.waiters
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => {}
+        }
+        self.mutation.lock().unwrap()
+    }
+}
+
+/// The writer opens only this handler's delivery gate after feeding its ACK.
+/// No lookup by function name takes place on invocation, including delayed calls.
+pub(crate) struct PublicationReceipt {
+    owner: Uuid,
+    pub(crate) id: Uuid,
+    revision: std::sync::OnceLock<u64>,
+    policy_bearing: bool,
+    ready: std::sync::atomic::AtomicBool,
+}
+
+impl PublicationReceipt {
+    fn new(worker: &WorkerConnection, id: Uuid, policy_bearing: bool) -> Arc<Self> {
+        Arc::new(Self {
+            owner: worker.id,
+            id,
+            revision: std::sync::OnceLock::new(),
+            policy_bearing,
+            ready: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn pending(receipt: &Option<Arc<Self>>) -> Option<Arc<Self>> {
+        receipt
+            .as_ref()
+            .filter(|r| !r.ready.load(std::sync::atomic::Ordering::Acquire))
+            .cloned()
+    }
+
+    // Called inside the invocation future: encoded delivery installs its FX
+    // context when polled, not when the future is constructed.
+    fn refusal(&self, invocation_id: Option<Uuid>) -> Option<ErrorBody> {
+        if self.ready.load(std::sync::atomic::Ordering::Acquire)
+            || !(self.policy_bearing
+                || crate::observer::InvocationCtx::current()
+                    .is_some_and(|ctx| ctx.fx_delivery().is_some()))
+        {
+            return None;
+        }
+        crate::invocation::mark_fx_delivery_denied(invocation_id);
+        Some(ErrorBody::new(
+            "FX_DENIED",
+            "Function publication has not been acknowledged",
+        ))
+    }
+}
+
+type PublicationGates = DashMap<(String, String), (Arc<PublicationGate>, usize)>;
+
+struct PublicationRequest<'a> {
+    gates: &'a PublicationGates,
+    key: (String, String),
+    gate: Arc<PublicationGate>,
+    sequence: u64,
+}
+
+impl<'a> PublicationRequest<'a> {
+    fn new(gates: &'a PublicationGates, key: (String, String)) -> Self {
+        let mut entry = gates.entry(key.clone()).or_default();
+        entry.1 += 1;
+        let gate = entry.0.clone();
+        let sequence = gate.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        drop(entry);
+        Self {
+            gates,
+            key,
+            gate,
+            sequence,
+        }
+    }
+}
+
+impl Drop for PublicationRequest<'_> {
+    fn drop(&mut self) {
+        self.gates.remove_if_mut(&self.key, |_, (_, users)| {
+            *users -= 1;
+            *users == 0
+        });
+    }
+}
+
+/// One-shot scheduling point for the real SDK publication handoff test.
+#[cfg(test)]
+struct AdmittedCallPause {
+    function_id: String,
+    used: std::sync::atomic::AtomicBool,
+    admitted: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
 #[derive(Clone)]
 pub struct Engine {
     pub worker_registry: Arc<WorkerConnectionRegistry>,
@@ -482,10 +623,16 @@ pub struct Engine {
     /// other. The `kind` records how the current owner registered so a release
     /// can branch on it if needed; the CAS key for release is the owner id.
     pub(crate) function_owners: Arc<DashMap<(String, String), (Uuid, InvocationKind)>>,
-    /// Striped by (namespace, id): one regular owner publishes its handler and
-    /// options before a restarting successor can claim the same function.
-    /// Independent of `function_owners`, which publication callbacks read.
-    publication_gates: Arc<[tokio::sync::Mutex<()>; 64]>,
+    fx_graphs: Arc<fx_graph::FxGraphs>,
+    /// In-flight publication order, independent of the ownership map.
+    publication_gates: Arc<PublicationGates>,
+    /// Only current negotiated receipts; never used to select or stamp a delivery.
+    publication_ids: Arc<DashMap<(String, String), Arc<PublicationReceipt>>>,
+    publication_revision: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
+    pause_prepared_http: Option<(Uuid, Arc<tokio::sync::Notify>)>,
+    #[cfg(test)]
+    pause_admitted_call: Option<Arc<AdmittedCallPause>>,
     #[cfg(test)]
     pause_after_claim: Option<(Uuid, Arc<tokio::sync::Notify>)>,
     /// Records the current owning WS connection for each live worker name,
@@ -516,6 +663,57 @@ pub struct Engine {
     /// [`Engine::registration_namespace_grace`], where the `III_NAMESPACE_GRACE_MS`
     /// env var takes precedence and an unset lock falls back to the 5s default.
     registration_namespace_grace_ms: Arc<std::sync::OnceLock<u64>>,
+    /// The record of what workers do through the engine, and the mocks that
+    /// answer calls: both only while an `iii-calls-record` worker runs.
+    pub(crate) calls: Arc<crate::workers::calls_record::CallRecord>,
+    /// iii fx: the seal control and the live bindings of sealed runs.
+    pub fx_seal: Arc<crate::fx::seal::SealRegistry>,
+}
+
+fn invalid_invoke_namespace() -> ErrorBody {
+    ErrorBody::new(
+        crate::protocol::INVALID_NAMESPACE,
+        blank_namespace_message("namespace"),
+    )
+}
+
+fn restricted_middleware_refusal() -> ErrorBody {
+    ErrorBody::new(
+        "FX_DENIED",
+        "This route does not support restricted FX continuations",
+    )
+}
+
+fn middleware_input(
+    namespace: &str,
+    function_id: &str,
+    payload: &Value,
+    action: Option<&crate::protocol::CallAction>,
+    session: &Session,
+) -> Value {
+    serde_json::json!({
+        "function_id": function_id,
+        "payload": payload,
+        "action": action,
+        "context": session.context,
+        "namespace": namespace,
+    })
+}
+
+fn stamp_invocation_input(data: &mut Value, worker: Uuid) {
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert(
+            "_caller_worker_id".into(),
+            Value::String(worker.to_string()),
+        );
+    }
+}
+
+fn restricted_http_refusal() -> ErrorBody {
+    ErrorBody::new(
+        "FX_DENIED",
+        "HTTP worker transport cannot carry a restricted delivery context",
+    )
 }
 
 fn resolve_registration_id(worker: &WorkerConnection, id: &str) -> String {
@@ -537,6 +735,96 @@ impl Default for Engine {
 }
 
 impl Engine {
+    /// [`EngineTrait::register_function_ns`], with the effects that a worker
+    /// registered for the function (iii fx).
+    pub(crate) fn register_function_with_effects(
+        &self,
+        namespace: &str,
+        request: RegisterFunctionRequest,
+        handler: Box<dyn FunctionHandler + Send + Sync>,
+        effects: Option<Arc<crate::fx::FunctionEffects>>,
+    ) {
+        self.register_function_with_receipt(namespace, request, handler, effects, None);
+    }
+
+    fn register_function_with_receipt(
+        &self,
+        namespace: &str,
+        request: RegisterFunctionRequest,
+        handler: Box<dyn FunctionHandler + Send + Sync>,
+        effects: Option<Arc<crate::fx::FunctionEffects>>,
+        receipt: Option<Arc<PublicationReceipt>>,
+    ) {
+        let RegisterFunctionRequest {
+            function_id,
+            description,
+            request_format,
+            response_format,
+            metadata,
+        } = request;
+
+        let handler_arc: Arc<dyn FunctionHandler + Send + Sync> = handler.into();
+        let handler_function_id = function_id.clone();
+        // A handler that sends its input on as JSON text takes it already
+        // encoded as well: what an observer activation's argument is.
+        let encoded_handler = handler_arc.takes_encoded().then(|| {
+            let handler_arc = handler_arc.clone();
+            let handler_function_id = function_id.clone();
+            let receipt = receipt.clone();
+            let encoded: Arc<crate::function::EncodedHandlerFn> =
+                Arc::new(move |invocation_id, input, _session, metadata| {
+                    let pending = PublicationReceipt::pending(&receipt);
+                    let handler = handler_arc.clone();
+                    let path = handler_function_id.clone();
+                    Box::pin(async move {
+                        if let Some(error) = pending.and_then(|r| r.refusal(invocation_id)) {
+                            return FunctionResult::Failure(error);
+                        }
+                        handler
+                            .handle_encoded(invocation_id, path, input, metadata)
+                            .await
+                    })
+                });
+            encoded
+        });
+
+        let function = Function {
+            handler: Arc::new(move |invocation_id, input, _session, metadata| {
+                let pending = PublicationReceipt::pending(&receipt);
+                let handler = handler_arc.clone();
+                let path = handler_function_id.clone();
+                Box::pin(async move {
+                    if let Some(error) = pending.and_then(|r| r.refusal(invocation_id)) {
+                        return FunctionResult::Failure(error);
+                    }
+                    handler
+                        .handle_function(invocation_id, path, input, metadata)
+                        .await
+                })
+            }),
+            encoded_handler,
+            _function_id: function_id.clone(),
+            _description: description,
+            request_format,
+            response_format,
+            metadata,
+            effects,
+        };
+
+        let requires_fx_publication = fx_graph::PUBLICATION
+            .try_with(|p| {
+                p.namespace == namespace && p.function_id == function_id && p.policy.is_some()
+            })
+            .unwrap_or(false);
+        self.functions.register_function_with_fx_ns(
+            namespace,
+            function_id,
+            function,
+            requires_fx_publication,
+        );
+        crate::workers::telemetry::collector::track_function_registered();
+    }
+
     pub fn new() -> Self {
         let active_scope = Arc::new(std::sync::Mutex::new(None));
         let worker_registry = Arc::new(WorkerConnectionRegistry::new());
@@ -544,22 +832,75 @@ impl Engine {
         let invocations = Arc::new(InvocationHandler::new());
         let observers = Arc::new(crate::observer::ObserverRegistry::new());
         let function_owners = Arc::new(DashMap::new());
+        let fx_graphs = Arc::new(fx_graph::FxGraphs::new(&functions));
         observers.attach(
             functions.clone(),
             worker_registry.clone(),
             Arc::downgrade(&invocations),
             Arc::clone(&function_owners),
+            fx_graphs.clone(),
         );
         invocations.set_observers(observers.clone());
         // Weak: the registry is owned by this engine through `observers`.
         let listener = Arc::downgrade(&observers);
+        let graph_listener = fx_graphs.clone();
+        let owners = function_owners.clone();
+        let workers = Arc::downgrade(&worker_registry);
+        let registry = Arc::downgrade(&functions);
         functions.set_observer_listener(Arc::new(
-            move |change: crate::function::FunctionChange, namespace: &str, function_id: &str| {
+            move |change: crate::function::FunctionChange,
+                  namespace: &str,
+                  function_id: &str,
+                  handler: &Arc<crate::function::HandlerFn>| {
+                use crate::function::FunctionChange;
+
+                let workers = workers.upgrade();
+                let changed = match change {
+                    FunctionChange::Registered => {
+                        let changed = registry
+                            .upgrade()
+                            .zip(workers.as_ref())
+                            .map(|(functions, workers)| {
+                                graph_listener.publish(
+                                    namespace,
+                                    function_id,
+                                    handler,
+                                    &functions,
+                                    &owners,
+                                    workers,
+                                )
+                            })
+                            .unwrap_or_default();
+                        FunctionsRegistry::finish_fx_publication(handler);
+                        changed
+                    }
+                    FunctionChange::Unregistered => {
+                        graph_listener.unpublish(namespace, function_id, handler)
+                    }
+                };
                 if let Some(observers) = listener.upgrade() {
                     observers.on_function_change(change, namespace, function_id);
+                    if let Some(workers) = workers {
+                        let own = changed.own.then_some(namespace);
+                        for namespace in own
+                            .into_iter()
+                            .chain(changed.others.iter().map(String::as_str))
+                        {
+                            fx_graph::refresh_namespace(
+                                &observers,
+                                &workers,
+                                &graph_listener,
+                                namespace,
+                            );
+                        }
+                    }
                 }
             },
         ));
+        // From the first registration on, the graph reads live seals and breaches: a
+        // breach that the table loads at start applies before any sync.
+        let fx_seal: Arc<crate::fx::seal::SealRegistry> = Arc::default();
+        fx_graphs.attach_seals(&fx_seal, &worker_registry);
         Self {
             worker_registry,
             runtime_workers: Arc::new(DashMap::new()),
@@ -570,7 +911,14 @@ impl Engine {
             observers,
             configuration_listeners: Arc::new(Default::default()),
             function_owners,
-            publication_gates: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(()))),
+            fx_graphs,
+            publication_gates: Arc::default(),
+            publication_ids: Arc::default(),
+            publication_revision: Arc::default(),
+            #[cfg(test)]
+            pause_prepared_http: None,
+            #[cfg(test)]
+            pause_admitted_call: None,
             #[cfg(test)]
             pause_after_claim: None,
             worker_name_owners: Arc::new(DashMap::new()),
@@ -579,6 +927,8 @@ impl Engine {
             namespace_grace_tasks: Arc::new(DashMap::new()),
             active_scope,
             registration_namespace_grace_ms: Arc::new(std::sync::OnceLock::new()),
+            calls: Arc::new(crate::workers::calls_record::CallRecord::default()),
+            fx_seal,
         }
     }
 
@@ -616,11 +966,82 @@ impl Engine {
     /// function in place, and it hears `registrationrejected`
     /// (`FUNCTION_NAMESPACE_CONFLICT`, naming no owner), as a worker that
     /// registers an id the engine hosts does.
-    pub(crate) fn release_to_engine(&self, namespace: &str, function_id: &str) {
+    pub(crate) fn publish_engine_source(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        publish: impl FnOnce(),
+    ) {
+        let request = PublicationRequest::new(
+            &self.publication_gates,
+            (namespace.into(), function_id.into()),
+        );
+        fx_graph::defer_refresh(|| {
+            let _mutation = request.gate.mutation.lock().unwrap();
+            self.release_to_engine(namespace, function_id);
+            publish();
+        });
+    }
+
+    /// Stamped snapshots have an engine-issued revision as well as a peer-issued
+    /// UUID. Even a peer reusing a UUID cannot open B's gate with A's queued ACK.
+    /// Observer deltas continue from the snapshot revision as usual.
+    pub(crate) fn registration_revision(&self, receipt: &PublicationReceipt, minimum: u64) -> u64 {
+        *receipt.revision.get_or_init(|| {
+            use std::sync::atomic::Ordering::Relaxed;
+            let previous = self
+                .publication_revision
+                .fetch_update(Relaxed, Relaxed, |last| Some((last + 1).max(minimum)))
+                .expect("revision update is unconditional");
+            (previous + 1).max(minimum)
+        })
+    }
+
+    /// A late feature declaration has only a name, not a registration attempt.
+    /// Revalidate the regular lease and announce under the publication lock; an
+    /// HTTP handoff or same-owner replacement cannot split the check and the ACK.
+    pub(crate) fn catch_up_registration(
+        &self,
+        worker: &WorkerConnection,
+        namespace: &str,
+        function_id: &str,
+    ) {
+        let request = PublicationRequest::new(
+            &self.publication_gates,
+            (namespace.to_owned(), function_id.to_owned()),
+        );
+        let _mutation = request.gate.mutation.lock().unwrap();
+        if self.function_owners.get(&request.key).as_deref()
+            != Some(&(worker.id, InvocationKind::Regular))
+            || self.publication_ids.contains_key(&request.key)
+        {
+            return;
+        }
+        // Stamped publications always announce in their own commit. Never
+        // synthesize a stamped ACK from the name in a catch-up snapshot.
+        self.observers
+            .announce_registration(self, worker, namespace, function_id, None);
+    }
+
+    fn release_to_engine(&self, namespace: &str, function_id: &str) {
         let key = (namespace.to_string(), function_id.to_string());
-        let Some((_, (owner, _))) = self.function_owners.remove(&key) else {
+        let mut publication_id = None;
+        let Some((_, (owner, _))) = self.function_owners.remove_if(&key, |key, (owner, _)| {
+            publication_id = self
+                .publication_ids
+                .remove(key)
+                .and_then(|(_, receipt)| (receipt.owner == *owner).then_some(receipt.id));
+            self.fx_graphs.disconnect(namespace, function_id, owner);
+            true
+        }) else {
             return;
         };
+        if let Some(module) = self
+            .service_registry
+            .get_service::<HttpFunctionsWorker>("http_functions")
+        {
+            module.http_functions().remove(&key);
+        }
         tracing::warn!(
             namespace = %namespace,
             function_id = %function_id,
@@ -633,16 +1054,20 @@ impl Engine {
             "'{function_id}' in namespace '{namespace}' is hosted by the engine from now on; \
              the worker that registered it loses it"
         );
-        self.observers.notify(
-            owner,
-            Message::RegistrationRejected {
-                code: crate::protocol::FUNCTION_NAMESPACE_CONFLICT.to_string(),
-                namespace: namespace.to_string(),
-                worker_name: None,
-                function_id: Some(function_id.to_string()),
-                owner_worker_id: String::new(),
-            },
-        );
+        let rejected = Message::RegistrationRejected {
+            code: crate::protocol::FUNCTION_NAMESPACE_CONFLICT.to_string(),
+            namespace: namespace.to_string(),
+            worker_name: None,
+            function_id: Some(function_id.to_string()),
+            owner_worker_id: String::new(),
+            publication_id,
+        };
+        self.record_rejected(&rejected, || {
+            self.worker_registry
+                .get_worker_name(&owner)
+                .unwrap_or_else(|| owner.to_string())
+        });
+        self.observers.notify(owner, rejected);
     }
 
     pub fn remove_runtime_worker(&self, worker_id: &str) {
@@ -730,7 +1155,154 @@ impl Engine {
     }
 
     async fn send_msg(&self, worker: &WorkerConnection, msg: Message) -> bool {
+        self.record_rejected(&msg, || self.worker_label(worker));
         worker.channel.send(Outbound::Protocol(msg)).await.is_ok()
+    }
+
+    /// Records a `RegistrationRejected` the engine sends, while
+    /// `iii-calls-record` runs. `worker` names the receiver when the refusal
+    /// names no worker. Each path that sends one calls this once.
+    fn record_rejected(&self, msg: &Message, worker: impl FnOnce() -> String) {
+        if let Message::RegistrationRejected {
+            code,
+            namespace,
+            worker_name,
+            function_id,
+            ..
+        } = msg
+            && self.calls.is_on()
+        {
+            self.calls
+                .record(calls_record::CallEvent::Rejected(calls_record::Rejected {
+                    at_ms: calls_record::now_ms(),
+                    namespace: namespace.clone(),
+                    worker: worker_name.clone().unwrap_or_else(worker),
+                    function_id: function_id.clone(),
+                    code: code.clone(),
+                }));
+        }
+    }
+
+    /// The name of a connection's worker, or the connection's id before the
+    /// worker has a name.
+    fn worker_label(&self, worker: &WorkerConnection) -> String {
+        self.worker_registry
+            .get_worker_name(&worker.id)
+            .unwrap_or_else(|| worker.id.to_string())
+    }
+
+    /// Records a function a worker registered, while `iii-calls-record` runs.
+    fn record_registration(&self, worker: &WorkerConnection, namespace: &str, function_id: &str) {
+        if self.calls.is_on() {
+            self.calls.record(calls_record::CallEvent::Register(
+                calls_record::Registered {
+                    at_ms: calls_record::now_ms(),
+                    namespace: namespace.to_string(),
+                    function_id: function_id.to_string(),
+                    worker: self.worker_label(worker),
+                    owner_id: Some(worker.id.to_string()),
+                },
+            ));
+        }
+    }
+
+    /// Records a call a worker makes, while `iii-calls-record` runs, and
+    /// answers it when a mock names it. `true`: a mock answered, and the call
+    /// goes no further.
+    ///
+    /// A mock answers only a call that the engine would let through, of a
+    /// function the engine does not host (registered or not): a namespace that is not blank, a function the
+    /// caller's session may call, and a private function only for its host.
+    /// It never answers a function the engine hosts, or a call that a
+    /// listener's middleware intercepts. A call to a queue goes on: the queue makes
+    /// the call later. The calls of
+    /// `engine::calls::*` are neither recorded nor mocked, so reading the
+    /// record does not change it.
+    #[allow(clippy::too_many_arguments)]
+    async fn record_or_mock_call(
+        &self,
+        worker: &WorkerConnection,
+        invocation_id: Option<Uuid>,
+        function_id: &str,
+        namespace: &Option<String>,
+        data: &Value,
+        action: Option<&crate::protocol::CallAction>,
+        caller: Option<&crate::protocol::Caller>,
+        allow_mock: bool,
+    ) -> bool {
+        if !self.calls.is_on()
+            || function_id.starts_with(calls_record::OWN_PREFIX)
+            || fx_check::is_fx_check(effective_namespace(namespace), function_id)
+            // The seal control carries the control secret: never recorded.
+            || iii_sandbox_contract::SEAL_CONTROL_FUNCTIONS.contains(&function_id)
+        {
+            return false;
+        }
+        // A worker's function only, checked as the call itself is: a blank
+        // namespace, the session, and a private function's host. A function
+        // the engine hosts does its own checks after this.
+        let allowed = !crate::protocol::is_blank_namespace(namespace)
+            && !self.is_engine_owned_builtin(effective_namespace(namespace), function_id)
+            && worker.session.as_ref().is_none_or(|session| {
+                self.is_function_allowed(session, namespace.as_deref(), function_id)
+                    // A listener's middleware sees each call first; the
+                    // call it forwards can get a mock.
+                    && (session.config.middleware_function_id.is_none()
+                        || self.observers.hosts_privately(
+                            effective_namespace(namespace),
+                            function_id,
+                            worker.id,
+                        ))
+            })
+            && self
+                .observers
+                .route(effective_namespace(namespace), function_id, Some(worker.id))
+                .is_ok();
+        let enqueued = matches!(action, Some(crate::protocol::CallAction::Enqueue { .. }));
+        let mock = if allow_mock && allowed && !enqueued {
+            self.calls.mock_for(function_id, data)
+        } else {
+            None
+        };
+        self.calls
+            .record(calls_record::CallEvent::Call(calls_record::Call {
+                at_ms: calls_record::now_ms(),
+                namespace: effective_namespace(namespace).to_string(),
+                function_id: function_id.to_string(),
+                payload: data.clone(),
+                invocation_id: invocation_id.map(|id| id.to_string()),
+                caller: calls_record::Caller {
+                    worker: self.worker_label(worker),
+                    function_id: caller.and_then(|caller| caller.function_id.clone()),
+                    invocation_id: caller.and_then(|caller| caller.invocation_id.clone()),
+                },
+                observer: None,
+                mock: mock.as_ref().map(|(index, _)| *index),
+            }));
+        let Some((_, response)) = mock else {
+            return false;
+        };
+        // Nobody waits for the answer to a `void` call, or to one without an id.
+        let answer =
+            invocation_id.filter(|_| !matches!(action, Some(crate::protocol::CallAction::Void)));
+        if let Some(invocation_id) = answer {
+            let (result, error) = response.into_parts();
+            self.send_msg(
+                worker,
+                Message::InvocationResult {
+                    invocation_id,
+                    function_id: function_id.to_string(),
+                    result,
+                    error,
+                    traceparent: None,
+                    baggage: None,
+                    matched: None,
+                    delivered: false,
+                },
+            )
+            .await;
+        }
+        true
     }
 
     /// The largest JSON message `worker` receives.
@@ -774,11 +1346,22 @@ impl Engine {
         limit: usize,
         upgrade: bool,
     ) {
-        if let Some(invocation) = self.invocations.remove(&invocation_id) {
+        let pending = {
+            let mut ids = worker.invocations.lock();
+            let Some(generation) = worker.executions.lock().remove(&invocation_id) else {
+                return;
+            };
+            if ids.get(&invocation_id) == Some(&generation) {
+                ids.remove(&invocation_id);
+            }
+            worker.forget_inflight_depth(&invocation_id);
+            self.invocations.take_generation(&invocation_id, generation)
+        };
+        if let Some(invocation) = pending {
             if let Some(caller_id) = invocation.worker_id
                 && let Some(caller) = self.worker_registry.get_worker(&caller_id)
             {
-                caller.remove_invocation(&invocation_id).await;
+                caller.forget_generation(&invocation_id, invocation.generation);
             }
             // An observer activation's observer counts a `TOO_LARGE`
             // drop rather than the target's error.
@@ -789,46 +1372,86 @@ impl Engine {
                     payload_too_large_error(size, limit, upgrade),
                 )));
         }
-        worker.remove_invocation(&invocation_id).await;
     }
 
-    /// Queues `outbound` on `sink` without flushing it: what the writer task
-    /// does with each message of a batch. A message too large for the worker
-    /// is answered for instead (see [`Self::guard_outbound`]).
+    /// Feeds one message of a batch, or flushes and stops at a terminal worker
+    /// rejection. Oversized messages are handled by the outbound size guard.
     async fn feed_outbound<S>(
         &self,
         worker: &WorkerConnection,
         sink: &mut S,
         outbound: Outbound,
         peer: SocketAddr,
-    ) -> Result<(), S::Error>
+    ) -> Result<ControlFlow<()>, S::Error>
     where
         S: futures_util::Sink<WsMessage> + Unpin,
     {
         use crate::workers::worker::worker_socket::{feed_encoded, feed_json};
-        match outbound {
-            Outbound::Protocol(msg) => {
-                let serialized = match serde_json::to_string(&msg) {
-                    Ok(payload) => payload,
-                    Err(err) => {
-                        tracing::error!(peer = %peer, error = ?err, "serialize error");
-                        return Ok(());
-                    }
-                };
-                match self.guard_outbound(worker, msg, serialized).await {
-                    Some((_msg, payload)) => feed_json(sink, payload).await,
-                    None => Ok(()),
-                }
-            }
+        let (message, flushed) = match outbound {
+            Outbound::Protocol(message) => (message, None),
+            Outbound::RegistrationRejection { message, flushed } => (message, Some(flushed)),
             Outbound::Invoke {
                 invocation_id,
                 frame,
-            } => match self.guard_invoke_frame(worker, invocation_id, frame).await {
-                Some(frame) => feed_encoded(sink, frame).await,
-                None => Ok(()),
-            },
-            Outbound::Raw(frame) => sink.feed(frame).await,
+            } => {
+                if let Some(frame) = self.guard_invoke_frame(worker, invocation_id, frame).await {
+                    feed_encoded(sink, frame).await?;
+                }
+                return Ok(ControlFlow::Continue(()));
+            }
+            Outbound::Raw(frame) => {
+                sink.feed(frame).await?;
+                return Ok(ControlFlow::Continue(()));
+            }
+        };
+        let payload = match serde_json::to_string(&message) {
+            Ok(payload) => self.guard_outbound(worker, message, payload).await,
+            Err(err) => {
+                tracing::error!(peer = %peer, error = ?err, "serialize error");
+                None
+            }
+        };
+        let fed = if let Some((message, payload)) = payload {
+            // Pin before the write. A replacement while the sink is pending
+            // must not be enabled by the old ACK, even on the same connection.
+            let receipt = match &message {
+                Message::FunctionRegistered {
+                    id,
+                    namespace,
+                    revision,
+                    publication_id: Some(id_on_wire),
+                    ..
+                } => self
+                    .publication_ids
+                    .get(&(namespace.clone(), id.clone()))
+                    .filter(|r| {
+                        r.owner == worker.id
+                            && r.id == *id_on_wire
+                            && r.revision.get() == Some(revision)
+                    })
+                    .map(|r| Arc::clone(r.value())),
+                _ => None,
+            };
+            feed_json(sink, payload).await?;
+            if let Some(receipt) = receipt {
+                receipt
+                    .ready
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            true
+        } else {
+            false
+        };
+        if let Some(flushed) = flushed {
+            // `send` flushes the rejection before completing the Close write.
+            // A failed write drops the acknowledgment instead of signaling it.
+            sink.send(WsMessage::Close(None)).await?;
+            if fed {
+                let _ = flushed.send(());
+            }
+            return Ok(ControlFlow::Break(()));
         }
+        Ok(ControlFlow::Continue(()))
     }
 
     /// [`Self::guard_outbound`] for an encoded `invokefunction` frame.
@@ -942,6 +1565,12 @@ impl Engine {
         requested_ns: Option<&str>,
         function_id: &str,
     ) -> bool {
+        // Before any registry lock: it reads `function_owners`.
+        if let Some(bond) = &session.fx_seal
+            && !self.sealed_allows(bond, requested_ns, function_id)
+        {
+            return false;
+        }
         let namespace = requested_ns.unwrap_or(DEFAULT_NAMESPACE);
         let check = |function: Option<&Function>| {
             crate::workers::worker::rbac_config::is_function_allowed_ref(
@@ -960,6 +1589,86 @@ impl Engine {
             })
         })
         .unwrap_or_else(|_| check(None))
+    }
+
+    /// `queued`: the call goes through a queue (`Enqueue`), and its consumer runs it later.
+    fn check_invoke_permission(
+        &self,
+        session: &Session,
+        namespace: Option<&str>,
+        function_id: &str,
+        data: &Value,
+        queued: bool,
+    ) -> Result<(), ErrorBody> {
+        let queues_own_write = crate::fx::seal::queues_own_write(function_id, queued);
+        if session.fx_seal.as_ref().is_some_and(|bond| {
+            !queues_own_write
+                && self.sealed_calls_own_configuration(bond, namespace, function_id, data)
+        }) || self.is_function_allowed(session, namespace, function_id)
+        {
+            return Ok(());
+        }
+        // A sealed session reaches only what its seal opens: no RBAC grant changes that.
+        if let Some(bond) = &session.fx_seal {
+            let own = bond.calls_own_configuration(namespace, function_id, data);
+            if own && let Some(unlisted) = bond.sets_unlisted_reference(function_id, data) {
+                return Err(crate::fx::seal::unlisted_write_refusal(&unlisted));
+            }
+            let refused = if own && crate::fx::seal::SealBond::seeds_placeholder(function_id, data)
+            {
+                "the fx seal of this sealed run does not open a ${VAR} reference in \
+                 initial_value"
+            } else if own && queues_own_write {
+                "the fx seal of this sealed run writes its own configuration entry by a call, \
+                 not through a queue"
+            } else {
+                "the fx seal of this sealed run does not open it"
+            };
+            return Err(ErrorBody::new(
+                crate::protocol::FORBIDDEN,
+                format!("function '{function_id}' not allowed ({refused})"),
+            ));
+        }
+        let remediation = if session.forbidden_functions.iter().any(|f| f == function_id) {
+            "remove from rbac.forbidden_functions"
+        } else {
+            "add to rbac.expose_functions"
+        };
+        Err(ErrorBody::new(
+            crate::protocol::FORBIDDEN,
+            format!("function '{}' not allowed ({})", function_id, remediation),
+        ))
+    }
+
+    fn invoke_middleware<'a>(
+        &self,
+        session: &'a Session,
+        namespace: &str,
+        function_id: &str,
+        caller: Uuid,
+    ) -> Option<&'a str> {
+        session
+            .config
+            .middleware_function_id
+            .as_deref()
+            .filter(|_| {
+                !self.is_engine_owned_builtin(namespace, function_id)
+                    && !self
+                        .observers
+                        .hosts_privately(namespace, function_id, caller)
+            })
+    }
+
+    fn middleware_refuses_fx_route(
+        &self,
+        namespace: &str,
+        function_id: &str,
+        path: Option<&crate::fx::context::FxPath>,
+    ) -> bool {
+        path.is_some()
+            || self
+                .fx_graphs
+                .may_start_restricted_route(namespace, function_id)
     }
 
     fn resolve_function_with<T>(
@@ -989,6 +1698,7 @@ impl Engine {
             code: "function_not_found".into(),
             message,
             stacktrace: None,
+            details: None,
         })
     }
 
@@ -1005,6 +1715,7 @@ impl Engine {
         metadata: Option<Arc<Value>>,
         caller: Option<Box<crate::protocol::Caller>>,
         observe_depth: Option<u32>,
+        fx_path: Option<crate::fx::context::FxPath>,
     ) -> Result<Result<Option<Value>, ErrorBody>, RecvError> {
         tracing::debug!(
             worker_id = %worker.id,
@@ -1020,6 +1731,26 @@ impl Engine {
             // `resolved_namespace` is where the function was found: the
             // observer hook keys on it.
             Ok((resolved_namespace, function)) => {
+                let fx_path = if fx_path.is_some() || self.fx_graphs.has_policy() {
+                    let checked = self
+                        .observers
+                        .route(resolved_namespace, function_id, Some(worker.id))
+                        .and_then(|_| {
+                            self.fx_graphs.check_route(
+                                resolved_namespace,
+                                function_id,
+                                &function,
+                                fx_path.as_ref(),
+                                fx_graph::RouteInput::Payload(&body),
+                            )
+                        });
+                    match checked {
+                        Ok(path) => path,
+                        Err(error) => return Ok(Err(error)),
+                    }
+                } else {
+                    None
+                };
                 if !crate::workers::telemetry::is_iii_builtin_function_id(function_id) {
                     crate::workers::telemetry::collector::mark_user_function_invoked();
                 }
@@ -1041,6 +1772,18 @@ impl Engine {
                     caller,
                     observe_depth,
                 );
+                let ctx = match fx_path {
+                    Some(path) => ctx.with_fx_path(path, resolved_namespace),
+                    None => ctx,
+                };
+                #[cfg(test)]
+                if let Some(pause) = &self.pause_admitted_call
+                    && pause.function_id == function_id
+                    && !pause.used.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    pause.admitted.notify_one();
+                    pause.release.notified().await;
+                }
                 self.invocations
                     .handle_invocation_with_handler(
                         invocation_id,
@@ -1089,7 +1832,8 @@ impl Engine {
         metadata: Option<Arc<Value>>,
         caller: Option<Box<crate::protocol::Caller>>,
         observe_depth: Option<u32>,
-    ) {
+        fx_path: Option<crate::fx::context::FxPath>,
+    ) -> tokio::task::JoinHandle<()> {
         // The canonical engine span for an invocation is the `call <fn>` span
         // opened in `InvocationHandler::handle_invocation`. We intentionally do
         // NOT open a separate `handle_invocation` span here: it produced a
@@ -1101,13 +1845,7 @@ impl Engine {
 
         let engine = self.clone();
         let worker = worker.clone();
-        // Add caller's worker_id to invocation data as standard metadata
-        if let Some(obj) = data.as_object_mut() {
-            obj.insert(
-                "_caller_worker_id".to_string(),
-                serde_json::json!(worker.id.to_string()),
-            );
-        }
+        stamp_invocation_input(&mut data, worker.id);
         let incoming_traceparent = traceparent.clone();
         let incoming_baggage = baggage.clone();
         // Pass the incoming caller context straight through so the downstream
@@ -1130,6 +1868,7 @@ impl Engine {
                         metadata,
                         caller,
                         observe_depth,
+                        fx_path,
                     )
                     .await;
 
@@ -1193,6 +1932,7 @@ impl Engine {
                                             code: "invocation_error".into(),
                                             message: err.to_string(),
                                             stacktrace: None,
+                                            details: None,
                                         }),
                                         traceparent: response_traceparent,
                                         baggage: response_baggage,
@@ -1203,12 +1943,10 @@ impl Engine {
                                 .await;
                         }
                     }
-
-                    worker.remove_invocation(&invocation_id).await;
                 }
             }
             .instrument(span),
-        );
+        )
     }
 
     /// Starts buffering `worker`'s registrations until its namespace is known,
@@ -1571,6 +2309,7 @@ impl Engine {
         worker: &WorkerConnection,
         msg: Message,
         hold: &mut crate::observer::ReportHold,
+        admission: &mut Option<FxAdmission>,
     ) -> anyhow::Result<()> {
         match msg {
             Message::InvocationsObserved { items } => {
@@ -1603,6 +2342,10 @@ impl Engine {
                     None => self.router_msg_owned(worker, msg).await,
                 }
             }
+            msg @ Message::InvokeFunction { .. } => {
+                self.dispatch_msg_inner(worker, Cow::Owned(msg), Some(admission))
+                    .await
+            }
             msg => self.router_msg_owned(worker, msg).await,
         }
     }
@@ -1633,19 +2376,21 @@ impl Engine {
             );
             return Ok(());
         }
-        self.dispatch_msg_inner(worker, Cow::Owned(msg)).await
+        self.dispatch_msg_inner(worker, Cow::Owned(msg), None).await
     }
 
     /// Applies `msg` unconditionally. The drain calls this directly to bypass
     /// the buffer check that `router_msg` performs.
     async fn dispatch_msg(&self, worker: &WorkerConnection, msg: &Message) -> anyhow::Result<()> {
-        self.dispatch_msg_inner(worker, Cow::Borrowed(msg)).await
+        self.dispatch_msg_inner(worker, Cow::Borrowed(msg), None)
+            .await
     }
 
     async fn dispatch_msg_inner(
         &self,
         worker: &WorkerConnection,
         msg: Cow<'_, Message>,
+        socket_admission: Option<&mut Option<FxAdmission>>,
     ) -> anyhow::Result<()> {
         match msg.as_ref() {
             Message::InvokeFunction {
@@ -1660,7 +2405,50 @@ impl Engine {
                 caller,
                 observe_depth,
                 activation,
+                fx_context,
+                publication_id: _, // Only a target's captured registration can stamp a delivery.
             } => {
+                // A restricted child is tied to the executor of its parent, not to the
+                // target namespace requested by this frame. Never infer it from tracing.
+                let inherited = if fx_context.is_none() && worker.fx_bindings.unused() {
+                    Ok(None)
+                } else {
+                    worker
+                        .fx_bindings
+                        .resolve(*fx_context, &self.connection_namespace(worker))
+                };
+                let inherited = inherited.map(|parent| {
+                    crate::fx::context::FxPath::with_worker(
+                        parent,
+                        worker.fx_scope.current.load().as_deref(),
+                    )
+                });
+                let fx_path = match inherited {
+                    Ok(path) => path,
+                    Err(error) => {
+                        if let Some(id) = invocation_id
+                            .filter(|_| !matches!(action, Some(crate::protocol::CallAction::Void)))
+                        {
+                            self.send_msg(
+                                worker,
+                                Message::InvocationResult {
+                                    invocation_id: id,
+                                    function_id: function_id.clone(),
+                                    result: None,
+                                    error: Some(error),
+                                    traceparent: None,
+                                    baggage: None,
+                                    matched: None,
+                                    delivered: false,
+                                },
+                            )
+                            .await;
+                        }
+                        return Ok(());
+                    }
+                };
+                let restricted_void =
+                    fx_path.is_some() && matches!(action, Some(crate::protocol::CallAction::Void));
                 // A call through an observer (v2 §4.6): checked against the
                 // observer and routed to its stored target. It runs as the
                 // observer's activations do, under the observing worker's
@@ -1668,6 +2456,31 @@ impl Engine {
                 // 49); the request's `function_id` and namespace are not read
                 // (D13).
                 if let Some(activation) = activation {
+                    // The record: a call through an observer goes to the
+                    // observer's target, from the function it observes.
+                    if self.calls.is_on()
+                        && let Some(observer) = self.observers.get(&activation.observer_id)
+                        && !observer.target.1.starts_with(calls_record::OWN_PREFIX)
+                        && !fx_check::is_fx_check(&observer.target.0, &observer.target.1)
+                    {
+                        self.calls
+                            .record(calls_record::CallEvent::Call(calls_record::Call {
+                                at_ms: calls_record::now_ms(),
+                                namespace: observer.target.0.clone(),
+                                function_id: observer.target.1.clone(),
+                                payload: data.clone(),
+                                invocation_id: invocation_id.map(|id| id.to_string()),
+                                caller: calls_record::Caller {
+                                    worker: self.worker_label(worker),
+                                    function_id: Some(observer.function.1.clone()),
+                                    invocation_id: caller
+                                        .as_deref()
+                                        .and_then(|caller| caller.invocation_id.clone()),
+                                },
+                                observer: Some(observer.id.clone()),
+                                mock: None,
+                            }));
+                    }
                     let engine = self.clone();
                     let worker = worker.clone();
                     let data = data.clone();
@@ -1687,7 +2500,10 @@ impl Engine {
                     };
                     let function_id = function_id.clone();
                     tokio::spawn(async move {
-                        let outcome = engine.observers.observer_call(&worker, call).await;
+                        let outcome = engine
+                            .observers
+                            .observer_call_with_fx(&worker, call, fx_path)
+                            .await;
                         if let Some(invocation_id) = answer {
                             let (result, error) = match outcome {
                                 Ok(result) => (result, None),
@@ -1708,7 +2524,6 @@ impl Engine {
                                     },
                                 )
                                 .await;
-                            worker.remove_invocation(&invocation_id).await;
                         }
                     });
                     return Ok(());
@@ -1725,12 +2540,33 @@ impl Engine {
                     "InvokeFunction"
                 );
 
+                // The record has the call also when the engine refuses it.
+                if self
+                    .record_or_mock_call(
+                        worker,
+                        *invocation_id,
+                        function_id,
+                        namespace,
+                        data,
+                        action.as_ref(),
+                        caller.as_deref(),
+                        fx_path.is_none()
+                            && !self
+                                .fx_graphs
+                                .policy_bearing(effective_namespace(namespace), function_id),
+                    )
+                    .await
+                {
+                    return Ok(());
+                }
+
                 // A named-but-empty namespace is a mistake, not a request for
                 // `default`. Answering the caller beats resolving somewhere
                 // they did not ask for: the call would otherwise land in
                 // whatever the empty string routes to and look like a miss.
                 if crate::protocol::is_blank_namespace(namespace) {
-                    if let Some(invocation_id) = invocation_id {
+                    if let Some(invocation_id) = invocation_id.as_ref().filter(|_| !restricted_void)
+                    {
                         let _ = self
                             .send_msg(
                                 worker,
@@ -1738,10 +2574,7 @@ impl Engine {
                                     invocation_id: *invocation_id,
                                     function_id: function_id.clone(),
                                     result: None,
-                                    error: Some(crate::protocol::ErrorBody::new(
-                                        crate::protocol::INVALID_NAMESPACE,
-                                        blank_namespace_message("namespace"),
-                                    )),
+                                    error: Some(invalid_invoke_namespace()),
                                     traceparent: None,
                                     baggage: None,
                                     matched: None,
@@ -1759,6 +2592,18 @@ impl Engine {
                     return Ok(());
                 }
 
+                if !fx_check::is_fx_check(effective_namespace(namespace), function_id)
+                    && let Some(caller_id) =
+                        caller.as_deref().and_then(|c| c.function_id.as_deref())
+                {
+                    self.learn_fx_call(
+                        worker,
+                        caller_id,
+                        effective_namespace(namespace),
+                        function_id,
+                    );
+                }
+
                 if let Some(session) = &worker.session {
                     // Resolve strictly in the requested namespace first: RBAC is
                     // still keyed by function id, but the `Function` it inspects
@@ -1766,28 +2611,33 @@ impl Engine {
                     // hands RBAC `None` exactly as before, so a forbidden id that
                     // does not exist still answers FORBIDDEN rather than leaking
                     // its absence.
-                    if !self.is_function_allowed(session, namespace.as_deref(), function_id) {
+                    if let Err(error) = self.check_invoke_permission(
+                        session,
+                        namespace.as_deref(),
+                        function_id,
+                        data,
+                        matches!(action, Some(crate::protocol::CallAction::Enqueue { .. })),
+                    ) {
+                        if let Some(bond) = &session.fx_seal {
+                            self.log_sealed_refusal(
+                                bond,
+                                worker.id,
+                                namespace.as_deref(),
+                                function_id,
+                                "call",
+                            );
+                        }
+                        if restricted_void {
+                            return Ok(());
+                        }
                         let inv_id = (*invocation_id).unwrap_or_else(Uuid::new_v4);
-                        let explicitly_forbidden =
-                            session.forbidden_functions.iter().any(|f| f == function_id);
-                        let remediation = if explicitly_forbidden {
-                            "remove from rbac.forbidden_functions"
-                        } else {
-                            "add to rbac.expose_functions"
-                        };
                         self.send_msg(
                             worker,
                             Message::InvocationResult {
                                 invocation_id: inv_id,
                                 function_id: function_id.clone(),
                                 result: None,
-                                error: Some(ErrorBody::new(
-                                    crate::protocol::FORBIDDEN,
-                                    format!(
-                                        "function '{}' not allowed ({})",
-                                        function_id, remediation
-                                    ),
-                                )),
+                                error: Some(error),
                                 traceparent: traceparent.clone(),
                                 baggage: baggage.clone(),
                                 matched: None,
@@ -1816,7 +2666,7 @@ impl Engine {
                                 session.namespaces.keys().map(String::as_str).collect();
                             permitted.sort_unstable();
                             // A caller that awaits the call still gets its error.
-                            if let Some(inv_id) = *invocation_id {
+                            if let Some(inv_id) = invocation_id.filter(|_| !restricted_void) {
                                 self.send_msg(
                                     worker,
                                     Message::InvocationResult {
@@ -1858,6 +2708,7 @@ impl Engine {
                                         .and_then(|v| v.as_str())
                                         .map(str::to_string),
                                     function_id: None,
+                                    publication_id: None,
                                     owner_worker_id: String::new(),
                                 },
                             )
@@ -1884,30 +2735,48 @@ impl Engine {
                     // so the middleware's forward, made from another connection,
                     // would be refused with FORBIDDEN, and the call goes back to the
                     // worker that made it, as a local call would.
-                    if let Some(middleware_id) = &session.config.middleware_function_id
-                        && !self
-                            .is_engine_owned_builtin(effective_namespace(namespace), function_id)
-                        && !self.observers.hosts_privately(
+                    if let Some(middleware_id) = self.invoke_middleware(
+                        session,
+                        effective_namespace(namespace),
+                        function_id,
+                        worker.id,
+                    ) {
+                        // This forwarding path cannot carry a restricted continuation.
+                        if self.middleware_refuses_fx_route(
                             effective_namespace(namespace),
                             function_id,
-                            worker.id,
-                        )
-                    {
+                            fx_path.as_ref(),
+                        ) {
+                            if let Some(id) = invocation_id.filter(|_| {
+                                !matches!(action, Some(crate::protocol::CallAction::Void))
+                            }) {
+                                self.send_msg(
+                                    worker,
+                                    Message::InvocationResult {
+                                        invocation_id: id,
+                                        function_id: function_id.clone(),
+                                        result: None,
+                                        error: Some(restricted_middleware_refusal()),
+                                        traceparent: None,
+                                        baggage: None,
+                                        matched: None,
+                                        delivered: false,
+                                    },
+                                )
+                                .await;
+                            }
+                            return Ok(());
+                        }
                         let inv_id = (*invocation_id).unwrap_or_else(Uuid::new_v4);
                         // Resolve the middleware in the caller's namespace and hand
                         // it that namespace, so a namespaced invoke reaches the
                         // matching middleware and can re-target the same namespace.
                         let ns = effective_namespace(namespace).to_string();
-                        let middleware_input = serde_json::json!({
-                            "function_id": function_id,
-                            "payload": data,
-                            "action": action,
-                            "context": session.context,
-                            "namespace": ns,
-                        });
+                        let middleware_input =
+                            middleware_input(&ns, function_id, data, action.as_ref(), session);
                         let engine = self.clone();
                         let w = worker.clone();
-                        let middleware_id = middleware_id.clone();
+                        let middleware_id = middleware_id.to_owned();
                         let function_id = function_id.clone();
                         let traceparent = traceparent.clone();
                         let baggage = baggage.clone();
@@ -1952,6 +2821,45 @@ impl Engine {
 
                 match action {
                     Some(crate::protocol::CallAction::Enqueue { queue }) => {
+                        let ns = effective_namespace(namespace);
+                        if fx_path.is_some() || self.fx_graphs.policy_bearing(ns, function_id) {
+                            let checked = self
+                                .observers
+                                .route(ns, function_id, Some(worker.id))
+                                .and_then(|_| {
+                                    self.resolve_function_handler(namespace.as_deref(), function_id)
+                                })
+                                .and_then(|(ns, handler)| {
+                                    self.fx_graphs.check_route(
+                                        ns,
+                                        function_id,
+                                        &handler,
+                                        fx_path.as_ref(),
+                                        fx_graph::RouteInput::Payload(data),
+                                    )
+                                });
+                            if let Err(error) = checked {
+                                if let Some(id) = invocation_id {
+                                    self.send_msg(
+                                        worker,
+                                        Message::InvocationResult {
+                                            invocation_id: *id,
+                                            function_id: function_id.clone(),
+                                            result: None,
+                                            error: Some(error),
+                                            traceparent: traceparent.clone(),
+                                            baggage: baggage.clone(),
+                                            matched: None,
+                                            delivered: false,
+                                        },
+                                    )
+                                    .await;
+                                }
+                                return Ok(());
+                            }
+                            // Only admission is authorized by the current path.
+                            // The consumer starts a fresh tree, with no delivery reference.
+                        }
                         let engine = self.clone();
                         let worker = worker.clone();
                         let invocation_id = *invocation_id;
@@ -2098,10 +3006,13 @@ impl Engine {
                                                         invocation_id,
                                                         function_id: function_id.clone(),
                                                         result: None,
-                                                        error: Some(ErrorBody::new(
-                                                            "enqueue_error",
-                                                            message,
-                                                        )),
+                                                        error: Some(ErrorBody {
+                                                            details: err.details,
+                                                            ..ErrorBody::new(
+                                                                "enqueue_error",
+                                                                message,
+                                                            )
+                                                        }),
                                                         traceparent: traceparent.clone(),
                                                         baggage: baggage.clone(),
                                                         matched: None,
@@ -2120,6 +3031,14 @@ impl Engine {
                     }
 
                     Some(crate::protocol::CallAction::Void) | None => {
+                        // A tiered SDK can send its first call immediately. Do not
+                        // dispatch subsequent frames until its limit is installed.
+                        let tier_announcement = function_id == "engine::workers::register"
+                            && data.get("fx").is_some_and(|fx| fx.get("tiers").is_some())
+                            && self.is_engine_owned_builtin(
+                                effective_namespace(namespace),
+                                function_id,
+                            );
                         // Void never sends a result, even if the caller supplied an ID.
                         let invocation_id = if action.is_none() {
                             *invocation_id
@@ -2140,7 +3059,11 @@ impl Engine {
                         else {
                             unreachable!("matched InvokeFunction above");
                         };
-                        self.spawn_invoke_function(
+                        // Subscribe before spawning: publication can happen before
+                        // the socket first polls its admission future.
+                        let installed = tier_announcement
+                            .then(|| worker.fx_scope.installed.clone().notified_owned());
+                        let task = self.spawn_invoke_function(
                             worker,
                             function_id,
                             namespace,
@@ -2151,43 +3074,91 @@ impl Engine {
                             metadata,
                             caller,
                             observe_depth,
+                            fx_path,
                         );
+                        if let Some(installed) = installed {
+                            let admission = async move {
+                                // The rest of registration may replay observers or run hooks
+                                // that need the socket to dispatch replies. Wait for scope
+                                // publication, not for the whole registration task.
+                                tokio::select! {
+                                    biased;
+                                    _ = installed => Ok(()),
+                                    result = task => {
+                                        result?;
+                                        anyhow::bail!("FX worker announcement did not install its limit");
+                                    }
+                                }
+                            };
+                            if let Some(slot) = socket_admission {
+                                *slot = Some(Box::pin(admission));
+                            } else if let Err(error) = admission.await {
+                                self.abort_namespace_resolution(worker);
+                                return Err(error);
+                            }
+                        }
                         Ok(())
                     }
                 }
             }
             Message::InvocationResult {
                 invocation_id,
-                function_id,
                 result,
                 error,
                 traceparent: _,
                 baggage: _,
                 matched,
                 delivered,
+                ..
             } => {
-                tracing::debug!(
-                    function_id = %function_id,
-                    invocation_id = %invocation_id,
-                    result = ?self.loggable(
-                        &self.connection_namespace(worker),
-                        // The host answers with the id it was invoked by, without its prefix.
-                        &resolve_registration_id(worker, function_id),
-                        result,
-                    ),
-                    error = ?error,
-                    matched = ?matched.as_ref().map(Vec::len),
-                    delivered,
-                    "InvocationResult"
-                );
+                // Keep validation and local removal together: this connection may
+                // also be the caller and need its index for disconnect cleanup.
+                let pending = {
+                    let mut ids = worker.invocations.lock();
+                    let mut executions = worker.executions.lock();
+                    let Some(&generation) = executions.get(invocation_id) else {
+                        drop(executions);
+                        drop(ids);
+                        if worker.features.observe_v2()
+                            && let Some(set) = self
+                                .invocations
+                                .observers_for_rejected_reply(worker, invocation_id)
+                        {
+                            let delivery =
+                                crate::observer::RoutedDelivery::of(matched.clone(), *delivered);
+                            self.observers.count_rejected_reply(&set, &delivery);
+                        }
+                        return Ok(());
+                    };
+                    let Ok(pending) =
+                        self.invocations
+                            .take_reply(invocation_id, worker.id, generation)
+                    else {
+                        return Ok(());
+                    };
+                    executions.remove(invocation_id);
+                    if ids.get(invocation_id) == Some(&generation) {
+                        ids.remove(invocation_id);
+                    }
+                    if worker.features.observe_v2() {
+                        worker.routed_answers.record(*invocation_id);
+                    }
+                    worker.forget_inflight_depth(invocation_id);
+                    pending
+                };
 
-                // A routed call an `observe.v2` host answered: its report
-                // items for it are refused after the answer too (decision 38).
-                if worker.remove_invocation(invocation_id).await && worker.features.observe_v2() {
-                    worker.routed_answers.record(*invocation_id);
-                }
-
-                if let Some(invocation) = self.invocations.remove(invocation_id) {
+                if let Some(invocation) = pending {
+                    // Legacy replies echo a local ID; stamped replies echo the effective ID.
+                    // Use neither for payload logging: the pending call already has the exact key.
+                    tracing::debug!(
+                        function_id = %invocation.function_id,
+                        invocation_id = %invocation_id,
+                        result = ?self.loggable(&self.connection_namespace(worker), &invocation.function_id, result),
+                        error = ?error.as_ref().map(|e| self.loggable(&self.connection_namespace(worker), &invocation.function_id, e)),
+                        matched = ?matched.as_ref().map(Vec::len),
+                        delivered,
+                        "InvocationResult"
+                    );
                     let Message::InvocationResult {
                         result,
                         error,
@@ -2245,53 +3216,71 @@ impl Engine {
                 // namespace the registration was written to, and re-reading it
                 // per call site invites the two halves to drift apart.
                 let namespace = self.connection_namespace(worker);
-                if worker.has_external_function_id(&resolved_id).await {
-                    worker.remove_external_function_id(&resolved_id).await;
-                    // Only tear down the engine-global registration if this
-                    // worker is still the recorded owner, checked and removed
-                    // under the owner entry's lock, then released: a fresher
-                    // worker that took the id over keeps its http_module and
-                    // service_registry entries and its observe descriptor —
-                    // the same bug shape `cleanup_worker` guards against.
-                    let http_module = self
-                        .service_registry
-                        .get_service::<HttpFunctionsWorker>("http_functions");
-                    if !self.remove_external_function_if_owner(
-                        &worker.id,
-                        &namespace,
-                        &resolved_id,
-                        http_module.as_deref(),
-                    ) {
+                let request = PublicationRequest::new(
+                    &self.publication_gates,
+                    (namespace.clone(), resolved_id.clone()),
+                );
+                let regular_ids = worker.function_ids.write().await;
+                let external_ids = worker.external_function_ids.write().await;
+                let committed = request.gate.committed.lock().await;
+                fx_graph::defer_refresh(|| {
+                    let (mut committed, mut external_ids, mut regular_ids) =
+                        (committed, external_ids, regular_ids);
+                    let _mutation = request.gate.mutation.lock().unwrap();
+                    if external_ids.remove(&resolved_id) {
+                        // Only tear down the engine-global registration if this
+                        // worker is still the recorded owner, checked and removed
+                        // under the owner entry's lock, then released: a fresher
+                        // worker that took the id over keeps its http_module and
+                        // service_registry entries and its observe descriptor —
+                        // the same bug shape `cleanup_worker` guards against.
+                        let http_module = self
+                            .service_registry
+                            .get_service::<HttpFunctionsWorker>("http_functions");
+                        if !self.remove_external_function_if_owner(
+                            &worker.id,
+                            &namespace,
+                            &resolved_id,
+                            http_module.as_deref(),
+                        ) {
+                            tracing::debug!(
+                                worker_id = %worker.id,
+                                function_id = %id,
+                                "Skipping external UnregisterFunction — owner changed"
+                            );
+                            return Ok(());
+                        }
+                        if http_module.is_some() {
+                            self.service_registry
+                                .remove_function_from_services(&namespace, &resolved_id);
+                        }
+                        self.release_external_function_if_owner(
+                            &worker.id,
+                            &namespace,
+                            &resolved_id,
+                        );
+                        *committed = (*committed).max(request.sequence);
                         tracing::debug!(
                             worker_id = %worker.id,
                             function_id = %id,
-                            "Skipping external UnregisterFunction — owner changed"
+                            "Unregistered external function"
                         );
-                        return Ok(());
+                    } else {
+                        regular_ids.remove(&resolved_id);
+                        // Same ownership gate as the external branch above.
+                        if !self.release_function_if_owner(&worker.id, &namespace, &resolved_id) {
+                            tracing::debug!(
+                                worker_id = %worker.id,
+                                function_id = %id,
+                                "Skipping UnregisterFunction — owner changed"
+                            );
+                        } else {
+                            *committed = (*committed).max(request.sequence);
+                        }
                     }
-                    if http_module.is_some() {
-                        self.service_registry
-                            .remove_function_from_services(&namespace, &resolved_id);
-                    }
-                    self.release_external_function_if_owner(&worker.id, &namespace, &resolved_id);
-                    tracing::debug!(
-                        worker_id = %worker.id,
-                        function_id = %id,
-                        "Unregistered external function"
-                    );
-                } else {
-                    worker.remove_function_id(&resolved_id).await;
-                    // Same ownership gate as the external branch above.
-                    if !self.release_function_if_owner(&worker.id, &namespace, &resolved_id) {
-                        tracing::debug!(
-                            worker_id = %worker.id,
-                            function_id = %id,
-                            "Skipping UnregisterFunction — owner changed"
-                        );
-                    }
-                }
 
-                Ok(())
+                    Ok(())
+                })
             }
             Message::RegisterFunction {
                 id,
@@ -2303,7 +3292,10 @@ impl Engine {
                 args_format,
                 private,
                 observable,
+                bound,
                 observe,
+                effects,
+                publication_id,
             } => {
                 tracing::debug!(
                     worker_id = %worker.id,
@@ -2312,6 +3304,15 @@ impl Engine {
                     "RegisterFunction"
                 );
 
+                // Freeze negotiation for this attempt. A later declaration cannot
+                // retroactively attach an ID to a legacy publication.
+                let publication_id = publication_id.filter(|_| worker.features.fx_publication_v1());
+                let namespace = self.connection_namespace(worker);
+                let submitted_key = resolve_registration_id(worker, id);
+                let request = PublicationRequest::new(
+                    &self.publication_gates,
+                    (namespace.clone(), submitted_key.clone()),
+                );
                 let mut reg_id = id.clone();
                 let mut reg_description = description.clone();
                 let mut reg_metadata = metadata.clone();
@@ -2330,6 +3331,14 @@ impl Engine {
                             function_id = %id,
                             "function registration not allowed for this session"
                         );
+                        self.reject_publication_attempt(
+                            worker,
+                            &namespace,
+                            &submitted_key,
+                            publication_id,
+                            crate::protocol::FORBIDDEN,
+                        )
+                        .await;
                         return Ok(());
                     }
 
@@ -2347,7 +3356,7 @@ impl Engine {
                             // is buffered until the connection namespace resolves, so
                             // this is the real one), letting the hook authorize per
                             // namespace since the same id can exist in several.
-                            "namespace": self.connection_namespace(worker),
+                            "namespace": namespace,
                             "private": options.private,
                             "observable": options.observable,
                             "context": session.context,
@@ -2392,6 +3401,14 @@ impl Engine {
                                     result = ?other,
                                     "function registration denied by hook"
                                 );
+                                self.reject_publication_attempt(
+                                    worker,
+                                    &namespace,
+                                    &submitted_key,
+                                    publication_id,
+                                    crate::protocol::FORBIDDEN,
+                                )
+                                .await;
                                 return Ok(());
                             }
                         }
@@ -2399,8 +3416,6 @@ impl Engine {
                 }
 
                 reg_id = resolve_registration_id(worker, &reg_id);
-
-                let namespace = self.connection_namespace(worker);
 
                 // `engine::*` is reserved for engine/builtin infrastructure, which
                 // lives in `default`. Refuse a worker registering an `engine::*`
@@ -2444,10 +3459,37 @@ impl Engine {
                             namespace: namespace.clone(),
                             worker_name: None,
                             function_id: Some(reg_id.clone()),
+                            publication_id,
                             // Reserved-prefix refusal, not a real conflict: the
                             // engine owns it, and the SDKs print this field as the
                             // owner ("already exported by worker <owner>").
                             owner_worker_id: "engine (reserved prefix)".to_string(),
+                        },
+                    )
+                    .await;
+                    return Ok(());
+                }
+
+                // iii fx: a sealed guest registers only plain functions of its own code. An
+                // HTTP function would run from the host, outside the seal, and an id of the
+                // operator plane would answer a call that Compose or the engine makes.
+                if worker.fx_seal.is_some()
+                    && (invocation.is_some() || !crate::fx::seal::sealed_may_register(&reg_id))
+                {
+                    tracing::warn!(
+                        worker_id = %worker.id,
+                        function_id = %reg_id,
+                        "refusing a registration that a sealed worker may not make"
+                    );
+                    self.send_msg(
+                        worker,
+                        Message::RegistrationRejected {
+                            code: crate::protocol::FORBIDDEN.to_string(),
+                            namespace: namespace.clone(),
+                            worker_name: None,
+                            function_id: Some(reg_id.clone()),
+                            publication_id,
+                            owner_worker_id: String::new(),
                         },
                     )
                     .await;
@@ -2493,6 +3535,7 @@ impl Engine {
                             namespace: namespace.clone(),
                             worker_name: None,
                             function_id: Some(reg_id.clone()),
+                            publication_id,
                             owner_worker_id: String::new(),
                         },
                     )
@@ -2500,26 +3543,136 @@ impl Engine {
                     return Ok(());
                 }
 
-                // For regular handlers, cleanup reads this same set after setting
-                // its flag. Do not hold a write guard across legacy HTTP registration.
-                let function_ids_guard = if invocation.is_none() {
-                    Some(worker.function_ids.write().await)
-                } else {
-                    None
-                };
-                let publication_guard = if invocation.is_none() {
-                    use std::hash::{Hash, Hasher};
-                    let mut hash = std::collections::hash_map::DefaultHasher::new();
-                    (&namespace, &reg_id).hash(&mut hash);
-                    Some(
-                        self.publication_gates
-                            [hash.finish() as usize % self.publication_gates.len()]
-                        .lock()
-                        .await,
+                let policy = {
+                    let assigned = self.worker_registry.fx_scope(&worker.id).flatten();
+                    crate::fx::function_policy::FunctionPolicy::compile(
+                        &reg_id,
+                        bound.as_ref(),
+                        req.as_ref(),
+                        assigned.as_deref(),
+                        options.private,
                     )
+                    .and_then(|policy| {
+                        if policy.is_some() && invocation.is_some() {
+                            Err("HTTP invocation registrations cannot carry function policy")
+                        } else {
+                            Ok(policy.map(Arc::new))
+                        }
+                    })
+                };
+                let policy = match policy {
+                    Ok(policy) => policy,
+                    Err(reason) => {
+                        tracing::warn!(worker_id = %worker.id, function_id = %reg_id, %reason,
+                            "refusing invalid function policy");
+                        self.send_msg(
+                            worker,
+                            Message::RegistrationRejected {
+                                code: "INVALID_FUNCTION_POLICY".into(),
+                                namespace: namespace.clone(),
+                                worker_name: None,
+                                function_id: Some(reg_id.clone()),
+                                publication_id,
+                                owner_worker_id: String::new(),
+                            },
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                };
+                let request = if submitted_key == reg_id {
+                    request
+                } else {
+                    PublicationRequest::new(
+                        &self.publication_gates,
+                        (namespace.clone(), reg_id.clone()),
+                    )
+                };
+                let prepared = if let Some(invocation) = invocation {
+                    // Refuse conflicts before resolving a URL or reading auth material.
+                    // This is a dry run; only the post-validation claim takes a lease.
+                    if let Err(conflict) = self.check_or_claim_in(
+                        &namespace,
+                        worker.id,
+                        &reg_id,
+                        InvocationKind::External,
+                        false,
+                    ) {
+                        self.reject_function_claim(worker, conflict, publication_id)
+                            .await;
+                        return Ok(());
+                    }
+                    let Some(module) = self
+                        .service_registry
+                        .get_service::<HttpFunctionsWorker>("http_functions")
+                    else {
+                        tracing::error!(worker_id = %worker.id, function_id = %reg_id, "HTTP functions module not loaded");
+                        self.reject_publication_attempt(
+                            worker,
+                            &namespace,
+                            &reg_id,
+                            publication_id,
+                            "HTTP_FUNCTIONS_UNAVAILABLE",
+                        )
+                        .await;
+                        return Ok(());
+                    };
+                    let config = HttpFunctionConfig {
+                        function_path: reg_id.clone(),
+                        url: invocation.url.clone(),
+                        method: invocation.method.clone(),
+                        timeout_ms: invocation.timeout_ms,
+                        headers: invocation.headers.clone(),
+                        auth: invocation.auth.clone(),
+                        description: reg_description.clone(),
+                        request_format: req.clone(),
+                        response_format: res.clone(),
+                        metadata: reg_metadata.clone(),
+                        registered_at: Some(Timestamp::now()),
+                        updated_at: None,
+                    };
+                    module.warn_deprecated_registration(worker.id);
+                    let auth = match module.prepare_http_function(&config).await {
+                        Ok(auth) => auth,
+                        Err(err) => {
+                            tracing::error!(worker_id = %worker.id, function_id = %reg_id, error = ?err, "Failed to register HTTP invocation function");
+                            self.reject_publication_attempt(
+                                worker,
+                                &namespace,
+                                &reg_id,
+                                publication_id,
+                                &err.code,
+                            )
+                            .await;
+                            return Ok(());
+                        }
+                    };
+                    #[cfg(test)]
+                    if let Some((id, resume)) = &self.pause_prepared_http
+                        && *id == worker.id
+                    {
+                        resume.notified().await;
+                    }
+                    Some((module, config, auth))
                 } else {
                     None
                 };
+
+                let regular_ids = worker.function_ids.write().await;
+                let external_ids = worker.external_function_ids.write().await;
+                let publication_guard = request.gate.committed.lock().await;
+                if *publication_guard > request.sequence {
+                    drop((publication_guard, regular_ids, external_ids));
+                    self.reject_publication_attempt(
+                        worker,
+                        &namespace,
+                        &reg_id,
+                        publication_id,
+                        "REGISTRATION_SUPERSEDED",
+                    )
+                    .await;
+                    return Ok(());
+                }
                 if worker
                     .cleanup_claimed
                     .load(std::sync::atomic::Ordering::SeqCst)
@@ -2535,124 +3688,155 @@ impl Engine {
                 //
                 // It is also the gate: a rejected claim must leave every
                 // registry untouched, so nothing below this point runs.
-                let claim = if invocation.is_some() {
-                    self.claim_external_function(&namespace, worker.id, &reg_id)
-                } else {
-                    self.claim_function(&namespace, worker.id, &reg_id)
+                let claim = || {
+                    if invocation.is_some() {
+                        self.claim_external_function(&namespace, worker.id, &reg_id)
+                    } else {
+                        self.claim_function(&namespace, worker.id, &reg_id)
+                    }
                 };
-                if let Err(conflict) = claim {
-                    // Release the write guard before awaiting the rejection send.
-                    drop(publication_guard);
-                    drop(function_ids_guard);
-                    // Unlike a worker-name conflict, this costs the worker one
-                    // function, not its connection: the rest of its exports are
-                    // still valid, so it stays connected and serving them.
-                    self.send_msg(
-                        worker,
-                        Message::RegistrationRejected {
-                            code: FUNCTION_NAMESPACE_CONFLICT.to_string(),
-                            namespace: conflict.namespace,
-                            worker_name: None,
-                            function_id: Some(conflict.name),
-                            owner_worker_id: conflict.owner_worker_id,
-                        },
-                    )
-                    .await;
-                    return Ok(());
-                }
-
                 #[cfg(test)]
                 if let Some((id, resume)) = &self.pause_after_claim
                     && *id == worker.id
                 {
+                    {
+                        let _mutation = request.gate.mutation.lock().unwrap();
+                        claim().expect("pause hook requires a successful claim");
+                    }
                     resume.notified().await;
-                }
-
-                self.service_registry
-                    .register_service_from_function_id(&namespace, &reg_id);
-
-                // Before the function lands in the registry: the observers
-                // that registration activates must see these options.
-                self.observers.set_options(&namespace, &reg_id, options);
-
-                if let Some(invocation) = invocation {
-                    let Some(http_module) = self
-                        .service_registry
-                        .get_service::<HttpFunctionsWorker>("http_functions")
-                    else {
-                        tracing::error!(
-                            worker_id = %worker.id,
-                            function_id = %reg_id,
-                            "HTTP functions module not loaded"
-                        );
-                        self.release_external_function_if_owner(&worker.id, &namespace, &reg_id);
-                        // Nothing was registered: neither are its options.
-                        self.observers.set_options(
+                    // A synchronous takeover may have revoked this provisional claim
+                    // and already notified the worker while the hook was suspended.
+                    if !self
+                        .function_owners
+                        .get(&request.key)
+                        .is_some_and(|owner| owner.0 == worker.id)
+                    {
+                        drop((publication_guard, regular_ids, external_ids));
+                        self.reject_publication_attempt(
+                            worker,
                             &namespace,
                             &reg_id,
-                            crate::observer::FunctionOptions::default(),
-                        );
-                        return Ok(());
-                    };
-
-                    let config = HttpFunctionConfig {
-                        function_path: reg_id.clone(),
-                        url: invocation.url.clone(),
-                        method: invocation.method.clone(),
-                        timeout_ms: invocation.timeout_ms,
-                        headers: invocation.headers.clone(),
-                        auth: invocation.auth.clone(),
-                        description: reg_description.clone(),
-                        request_format: req.clone(),
-                        response_format: res.clone(),
-                        metadata: reg_metadata.clone(),
-                        registered_at: Some(Timestamp::now()),
-                        updated_at: None,
-                    };
-
-                    http_module.warn_deprecated_registration(worker.id);
-
-                    if let Err(err) = http_module.register_http_function(&namespace, config).await {
-                        tracing::error!(
-                            worker_id = %worker.id,
-                            function_id = %reg_id,
-                            error = ?err,
-                            "Failed to register HTTP invocation function"
-                        );
-                        self.release_external_function_if_owner(&worker.id, &namespace, &reg_id);
-                        self.observers.set_options(
-                            &namespace,
-                            &reg_id,
-                            crate::observer::FunctionOptions::default(),
-                        );
+                            publication_id,
+                            FUNCTION_NAMESPACE_CONFLICT,
+                        )
+                        .await;
                         return Ok(());
                     }
-
-                    worker.include_external_function_id(&reg_id).await;
-                    return Ok(());
                 }
+                let result = fx_graph::defer_refresh(|| {
+                    let (mut publication_guard, mut external_ids, mut regular_ids) =
+                        (publication_guard, external_ids, regular_ids);
+                    let _mutation = request.gate.mutation.lock().unwrap();
+                    claim()?;
 
-                // Must match the namespace used for the service above, and the
-                // one the unregister/cleanup paths resolve from the connection.
-                self.register_function_ns(
-                    &namespace,
-                    RegisterFunctionRequest {
+                    self.service_registry
+                        .register_service_from_function_id(&namespace, &reg_id);
+
+                    // Before the function lands in the registry: the observers
+                    // that registration activates must see these options.
+                    self.observers.set_options(&namespace, &reg_id, options);
+
+                    // Parse once for both invocation kinds. Bad effects make the
+                    // function unknown, not a failed registration.
+                    let effects = effects.as_ref().and_then(|value| {
+                        crate::fx::FunctionEffects::parse(value)
+                        .inspect_err(|reason| {
+                            tracing::warn!(worker_id = %worker.id, function_id = %reg_id, %reason,
+                                "fx: malformed `effects`; the function registers as unknown");
+                        })
+                        .ok()
+                        .map(Arc::new)
+                    });
+                    let policy_bearing = policy.is_some();
+                    if policy_bearing {
+                        self.fx_graphs.enable_policy();
+                    }
+                    let publication = fx_graph::WorkerPublication {
+                        policy,
+                        publication_id,
+                        owner: worker.id,
+                        namespace: namespace.clone(),
                         function_id: reg_id.clone(),
-                        description: reg_description,
-                        request_format: req.clone(),
-                        response_format: res.clone(),
-                        metadata: reg_metadata,
-                    },
-                    Box::new(worker.clone()),
-                );
+                        kind: if invocation.is_some() {
+                            InvocationKind::External
+                        } else {
+                            InvocationKind::Regular
+                        },
+                        effects: effects.clone(),
+                    };
 
-                if let Some(mut ids) = function_ids_guard {
-                    ids.insert(reg_id.clone());
+                    // This is the accepted publication, not a provisional claim.
+                    // Update under the same mutation lock as revocation and catch-up.
+                    let receipt = publication_id
+                        .map(|id| PublicationReceipt::new(worker, id, policy_bearing));
+                    if let Some(receipt) = &receipt {
+                        self.publication_ids
+                            .insert(request.key.clone(), receipt.clone());
+                    } else {
+                        self.publication_ids.remove(&request.key);
+                    }
+                    *publication_guard = request.sequence;
+                    if let Some((module, config, auth)) = prepared {
+                        fx_graph::PUBLICATION.sync_scope(publication, || {
+                            module.publish_http_function(&namespace, config, auth)
+                        });
+                        regular_ids.remove(&reg_id);
+                        external_ids.insert(reg_id.clone());
+                        self.record_registration(worker, &namespace, &reg_id);
+                        return Ok(());
+                    }
+                    external_ids.remove(&reg_id);
+                    if let Some(module) = self
+                        .service_registry
+                        .get_service::<HttpFunctionsWorker>("http_functions")
+                    {
+                        module.http_functions().remove(&request.key);
+                    }
+
+                    // Must match the namespace used for the service above, and the
+                    // one the unregister/cleanup paths resolve from the connection.
+                    fx_graph::PUBLICATION.sync_scope(publication, || {
+                        self.register_function_with_receipt(
+                            &namespace,
+                            RegisterFunctionRequest {
+                                function_id: reg_id.clone(),
+                                description: reg_description,
+                                request_format: req.clone(),
+                                response_format: res.clone(),
+                                metadata: reg_metadata,
+                            },
+                            worker.published_handler(publication_id, policy_bearing),
+                            effects,
+                            receipt.clone(),
+                        )
+                    });
+
+                    regular_ids.insert(reg_id.clone());
+                    self.record_registration(worker, &namespace, &reg_id);
+                    // The success ack an `observe.v1` owner gets, with the
+                    // function's observers (protocol.md §2.3).
+                    self.observers.announce_registration(
+                        self,
+                        worker,
+                        &namespace,
+                        &reg_id,
+                        receipt.as_deref(),
+                    );
+                    // Writerless peers consume the in-process notification, not a
+                    // WebSocket batch. Do not wait for a writer that does not exist.
+                    if worker.writer.get().is_none()
+                        && let Some(receipt) = receipt
+                    {
+                        receipt
+                            .ready
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    Ok(())
+                });
+                if let Err(conflict) = result {
+                    self.reject_function_claim(worker, conflict, publication_id)
+                        .await;
                 }
-                // The success ack an `observe.v1` owner gets, with the
-                // function's observers (protocol.md §2.3).
-                self.observers
-                    .function_registered(self, worker, &namespace, &reg_id);
                 Ok(())
             }
             Message::RegisterService {
@@ -2751,6 +3935,20 @@ impl Engine {
                         worker_id = %worker.id,
                         previous_worker = %prev,
                         "Reattach with wrong or missing token; ignoring"
+                    );
+                    return Ok(());
+                }
+                // A connection never moves into or out of a sealed run.
+                let same_seal = match (&old.fx_seal, &worker.fx_seal) {
+                    (None, None) => true,
+                    (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+                    _ => false,
+                };
+                if !same_seal {
+                    tracing::warn!(
+                        worker_id = %worker.id,
+                        previous_worker = %prev,
+                        "Reattach across a sealed run boundary; ignoring"
                     );
                     return Ok(());
                 }
@@ -2955,6 +4153,10 @@ impl Engine {
         .await
     }
 
+    pub(crate) fn function_has_policy(&self, namespace: &str, function_id: &str) -> bool {
+        self.fx_graphs.policy_bearing(namespace, function_id)
+    }
+
     fn internal_function_handler(
         &self,
         namespace: &str,
@@ -2974,6 +4176,7 @@ impl Engine {
                         )
                     }),
                 stacktrace: None,
+                details: None,
             })
     }
 
@@ -2989,11 +4192,32 @@ impl Engine {
         let ctx = tracing::Span::current().context();
         let traceparent = inject_traceparent_from_context(&ctx);
         let baggage = inject_baggage_from_context(&ctx);
-        // An engine-internal call made inside an observed chain keeps the
-        // chain's depth.
-        let invocation_ctx = crate::observer::InvocationCtx::engine_internal_at(
-            crate::observer::InvocationCtx::current_depth(),
-        );
+        let mut invocation_ctx = crate::observer::InvocationCtx::internal_forward(namespace);
+        let path = invocation_ctx.fx_delivery().map(|fx| fx.path());
+        if path.is_some() || self.fx_graphs.has_policy() {
+            let checked =
+                if path.is_some() || self.fx_graphs.policy_bearing(namespace, &function_id) {
+                    self.observers
+                        .route(namespace, &function_id, None)
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                }
+                .and_then(|_| {
+                    self.fx_graphs.check_route(
+                        namespace,
+                        &function_id,
+                        &function,
+                        path,
+                        fx_graph::RouteInput::Payload(&input),
+                    )
+                });
+            match checked {
+                Ok(Some(path)) => invocation_ctx = invocation_ctx.with_fx_path(path, namespace),
+                Ok(None) => (),
+                Err(error) => return std::future::ready(Err(error)).left_future(),
+            }
+        }
 
         let invocation = self.invocations.handle_invocation_with_handler(
             None,
@@ -3009,14 +4233,17 @@ impl Engine {
             invocation_ctx,
         );
         // Adapt the existing future without an extra async frame for its arguments.
-        invocation.map(|result| match result {
-            Ok(result) => result,
-            Err(err) => Err(ErrorBody {
-                code: "invocation_error".into(),
-                message: err.to_string(),
-                stacktrace: None,
-            }),
-        })
+        invocation
+            .map(|result| match result {
+                Ok(result) => result,
+                Err(err) => Err(ErrorBody {
+                    code: "invocation_error".into(),
+                    message: err.to_string(),
+                    stacktrace: None,
+                    details: None,
+                }),
+            })
+            .right_future()
     }
 
     /// Admission uses the same permission as the subsequent worker announcement,
@@ -3036,6 +4263,7 @@ impl Engine {
             namespace: namespace.unwrap_or(DEFAULT_NAMESPACE).to_owned(),
             worker_name: None,
             function_id: None,
+            publication_id: None,
             owner_worker_id: String::new(),
         })
     }
@@ -3083,29 +4311,51 @@ impl Engine {
                 Ok::<_, anyhow::Error>(Arc::<str>::from(ns))
             })
             .transpose()?;
-        let session =
-            match rbac_session::handle_session(peer, Arc::new(self.clone()), config, uri, headers)
-                .await
-            {
-                Ok(session) => session,
-                Err(err) => {
-                    let error_msg = serde_json::json!({
-                        "type": "error",
-                        "error": { "code": err.code, "message": err.message }
-                    });
-                    let _ = ws_tx
-                        .send(WsMessage::Text(error_msg.to_string().into()))
-                        .await;
-                    let _ = ws_tx.send(WsMessage::Close(None)).await;
-                    return Ok(());
-                }
-            };
+        // On the sealed listener the run token binds the connection to its sealed run, or
+        // nothing does: there is no auth function and no other session.
+        let sealed = config.fx_sealed.then(|| {
+            crate::fx::seal::listener::bearer(&headers)
+                .and_then(|token| self.fx_seal.bond_for(token, tokio::time::Instant::now()))
+        });
+        let session = match sealed {
+            Some(Some(bond)) => Ok(crate::fx::seal::listener::sealed_session(
+                Arc::new(self.clone()),
+                config,
+                peer,
+                bond,
+            )),
+            Some(None) => Err(ErrorBody::new(
+                iii_sandbox_contract::FX_SEAL_UNBOUND,
+                "this listener accepts only the run token of an armed or live sealed run",
+            )),
+            None => {
+                rbac_session::handle_session(peer, Arc::new(self.clone()), config, uri, headers)
+                    .await
+            }
+        };
+        let session = match session {
+            Ok(session) => session,
+            Err(err) => {
+                let error_msg = serde_json::json!({
+                    "type": "error",
+                    "error": { "code": err.code, "message": err.message }
+                });
+                let _ = ws_tx
+                    .send(WsMessage::Text(error_msg.to_string().into()))
+                    .await;
+                let _ = ws_tx.send(WsMessage::Close(None)).await;
+                return Ok(());
+            }
+        };
+        let bond = session.fx_seal.clone();
 
         // A reattach can retire the previous socket. Check the new declaration
         // before admitting any frames, using this socket's authenticated session.
         if let Some(ns) = &handshake_namespace
             && let Some(rejected) = self.admission_rejection(&session, Some(ns))
         {
+            // No connection id yet: the record names the peer.
+            self.record_rejected(&rejected, || peer.to_string());
             ws_tx
                 .send(WsMessage::Text(serde_json::to_string(&rejected)?.into()))
                 .await?;
@@ -3115,6 +4365,23 @@ impl Engine {
         let (tx, mut rx) = mpsc::channel::<Outbound>(64);
         let mut worker = WorkerConnection::with_session(tx.clone(), session);
         worker.handshake_namespace = handshake_namespace;
+        if let Some(bond) = bond
+            && !self.fx_seal_bind(&mut worker, &bond)
+        {
+            let error_msg = serde_json::json!({
+                "type": "error",
+                "error": {
+                    "code": iii_sandbox_contract::FX_SEAL_UNBOUND,
+                    "message": "the sealed run of this run token has ended",
+                }
+            });
+            let _ = ws_tx
+                .send(WsMessage::Text(error_msg.to_string().into()))
+                .await;
+            let _ = ws_tx.send(WsMessage::Close(None)).await;
+            self.fx_seal_connection_closed(worker.id, worker.fx_seal.as_ref());
+            return Ok(());
+        }
         worker.activity = ws_rx.activity();
         let writer_worker = worker.clone();
         let writer_engine = self.clone();
@@ -3139,22 +4406,20 @@ impl Engine {
                 };
                 let mut next = Some(outbound);
                 let mut queued = 0;
-                let mut failed = false;
                 while let Some(outbound) = next.take() {
-                    if writer_engine
+                    match writer_engine
                         .feed_outbound(&writer_worker, &mut ws_tx, outbound, peer)
                         .await
-                        .is_err()
                     {
-                        failed = true;
-                        break;
+                        Ok(ControlFlow::Continue(())) => {}
+                        Ok(ControlFlow::Break(())) | Err(_) => return,
                     }
                     queued += 1;
                     if queued < WRITER_BATCH {
                         next = rx.try_recv().ok();
                     }
                 }
-                if failed || ws_tx.flush().await.is_err() {
+                if ws_tx.flush().await.is_err() {
                     break;
                 }
             }
@@ -3170,6 +4435,7 @@ impl Engine {
 
         tracing::debug!(worker_id = %worker.id, peer = %peer, "Assigned worker ID");
         self.worker_registry.register_worker(worker.clone());
+        self.fx_seal_registered(&worker);
         // Must precede the read loop: the connection's namespace arrives later,
         // on `engine::workers::register`, and registrations sent before it must
         // queue rather than land in `DEFAULT_NAMESPACE`.
@@ -3203,107 +4469,146 @@ impl Engine {
         let mut oversized_warnings = OversizedWarnings::default();
         let mut report_hold = crate::observer::ReportHold::default();
         let watchdog = idle.map(|idle| self.spawn_idle_watchdog(&worker, peer, idle, ping));
-        loop {
-            tokio::select! {
-                // `biased` + eviction first: once a reattaching successor
-                // evicts this connection, the loop must exit at the very next
-                // iteration instead of draining more buffered frames — a
-                // stale registration replayed from this socket after eviction
-                // would re-claim ids for a retired identity.
+        let mut admission: Option<FxAdmission> = None;
+        let mut staged = VecDeque::new();
+        let mut staged_bytes = 0;
+        let result = loop {
+            let waiting = admission.is_some();
+            let frame = tokio::select! {
+                // Keep cancellation ahead of socket traffic and replay. A
+                // ready admission result dispatches nothing; checking it
+                // first preserves an error when eviction is also ready.
                 biased;
+                admitted = async {
+                    match &mut admission {
+                        Some(wait) => wait.await,
+                        None => std::future::pending().await,
+                    }
+                }, if waiting => {
+                    if let Err(error) = admitted {
+                        break Err(error);
+                    }
+                    admission = None;
+                    continue;
+                }
                 _ = worker.evict.notified() => {
                     tracing::info!(worker_id = %worker.id, peer = %peer, "Worker evicted (reattaching successor or idle_timeout_ms)");
-                    break;
+                    break Ok(());
                 }
                 _ = shutdown_rx.changed() => {
                     tracing::info!(peer = %peer, "Shutdown signal received, closing worker connection");
-                    break;
+                    break Ok(());
                 }
-                frame = ws_rx.next() => {
-                    let frame = match frame {
-                        Some(Ok(Inbound::Message(message))) => Some(Ok(message)),
-                        Some(Ok(Inbound::Oversized(message))) => {
-                            self.answer_oversized(&worker, peer, message, &mut oversized_warnings)
-                                .await;
-                            continue;
-                        }
-                        Some(Err(error)) => Some(Err(error)),
-                        None => None,
-                    };
-                    match frame {
-                        Some(Ok(WsMessage::Text(text))) => {
-                            if text.trim().is_empty() {
-                                continue;
-                            }
-                            match Message::from_frame(&text) {
-                                Ok(msg) => self.route_frame(&worker, msg, &mut report_hold).await?,
-                                Err(err) => {
-                                    self.undecodable_frame(&worker, peer, text.as_bytes(), &err)
-                                        .await;
-                                }
-                            }
-                        }
-                        Some(Ok(WsMessage::Binary(bytes))) => {
-                            // Check for OTEL telemetry frames (OTLP, MTRC, LOGS prefixes).
-                            // Records ingested while the worker handles an
-                            // activation carry its depth, for the loop guard of
-                            // `observability::on-log`.
-                            let handled = match worker.inflight_depth() {
-                                Some(depth) => {
-                                    crate::observer::InvocationCtx::scope(
-                                        Arc::new(
-                                            crate::observer::InvocationCtx::engine_internal_at(
-                                                depth,
-                                            ),
-                                        ),
-                                        handle_telemetry_frame(&bytes, &peer),
-                                    )
-                                    .await
-                                }
-                                None => handle_telemetry_frame(&bytes, &peer).await,
-                            };
-                            if !handled {
-                                // Not a telemetry frame, try to decode as regular protocol message
-                                match Message::from_frame_bytes(&bytes) {
-                                    Ok(msg) => self.route_frame(&worker, msg, &mut report_hold).await?,
-                                    Err(err) => {
-                                        self.undecodable_frame(&worker, peer, &bytes, &err).await;
-                                    }
-                                }
-                            }
-                        }
-                        Some(Ok(WsMessage::Close(_))) => {
-                            tracing::debug!(peer = %peer, "Worker disconnected");
-                            break;
-                        }
-                        Some(Ok(WsMessage::Ping(payload))) => {
-                            let _ = tx.send(Outbound::Raw(WsMessage::Pong(payload))).await;
-                        }
-                        Some(Ok(WsMessage::Pong(_))) => {}
-                        // Reads always yield whole messages, never raw frames.
-                        Some(Ok(WsMessage::Frame(_))) => {}
-                        Some(Err(error)) => {
-                            tracing::warn!(
-                                worker_id = %worker.id,
-                                peer = %peer,
-                                error = %error,
-                                "Worker WebSocket read failed"
-                            );
-                            break;
-                        }
-                        None => break,
+                frame = async {
+                    if !waiting && let Some((inbound, bytes)) = staged.pop_front() {
+                        staged_bytes -= bytes;
+                        Some(Ok(inbound))
+                    } else {
+                        ws_rx.next().await
                     }
+                } => frame,
+            };
+            let inbound = match frame {
+                Some(Ok(inbound)) => inbound,
+                Some(Err(error)) => {
+                    tracing::warn!(worker_id = %worker.id, peer = %peer, error = %error, "Worker WebSocket read failed");
+                    break Ok(());
+                }
+                None => break Ok(()),
+            };
+            // A name holder can stay connected indefinitely. Read control frames
+            // and disconnects now, but stage raw data in wire order so a call or
+            // observer cannot run under the old (possibly absent) scope. The
+            // namespace drain still handles registrations after publication.
+            if waiting {
+                let bytes = match &inbound {
+                    Inbound::Message(WsMessage::Text(text)) => Some(text.len()),
+                    Inbound::Message(WsMessage::Binary(bytes)) => Some(bytes.len()),
+                    Inbound::Oversized(message) => {
+                        Some(message.head.capacity() + message.tail.capacity())
+                    }
+                    _ => None,
+                };
+                if let Some(bytes) = bytes {
+                    if staged.len() >= MAX_FX_ADMISSION_FRAMES
+                        || staged_bytes + bytes > MAX_WAITING_REGISTRATION_BYTES
+                    {
+                        break Err(anyhow::anyhow!("FX admission staging limit exceeded"));
+                    }
+                    staged_bytes += bytes;
+                    staged.push_back((inbound, bytes));
+                    continue;
                 }
             }
-        }
+            let (decoded, bytes) = match inbound {
+                Inbound::Oversized(message) => {
+                    self.answer_oversized(&worker, peer, message, &mut oversized_warnings)
+                        .await;
+                    continue;
+                }
+                Inbound::Message(WsMessage::Text(text)) => {
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    (Message::from_frame(&text), text.into())
+                }
+                Inbound::Message(WsMessage::Binary(bytes)) => {
+                    // Telemetry sent during an activation carries its depth for
+                    // the `observability::on-log` loop guard.
+                    let handled = match worker.inflight_depth() {
+                        Some(depth) => {
+                            crate::observer::InvocationCtx::scope(
+                                Arc::new(crate::observer::InvocationCtx::engine_internal_at(depth)),
+                                handle_telemetry_frame(&bytes, &peer),
+                            )
+                            .await
+                        }
+                        None => handle_telemetry_frame(&bytes, &peer).await,
+                    };
+                    if handled {
+                        continue;
+                    }
+                    (Message::from_frame_bytes(&bytes), bytes)
+                }
+                Inbound::Message(WsMessage::Close(_)) => {
+                    tracing::debug!(peer = %peer, "Worker disconnected");
+                    break Ok(());
+                }
+                Inbound::Message(WsMessage::Ping(payload)) => {
+                    let pong = Outbound::Raw(WsMessage::Pong(payload));
+                    if waiting {
+                        // Do not let a backed-up writer stall cancellation here.
+                        let _ = tx.try_send(pong);
+                    } else {
+                        let _ = tx.send(pong).await;
+                    }
+                    continue;
+                }
+                Inbound::Message(WsMessage::Pong(_) | WsMessage::Frame(_)) => continue,
+            };
+            match decoded {
+                Ok(msg) => {
+                    if let Err(error) = self
+                        .route_frame(&worker, msg, &mut report_hold, &mut admission)
+                        .await
+                    {
+                        break Err(error);
+                    }
+                }
+                Err(error) => self.undecodable_frame(&worker, peer, &bytes, &error).await,
+            }
+        };
 
         if let Some(watchdog) = watchdog {
             watchdog.abort();
         }
         writer.abort();
+        drop(ws_rx);
+        drop(staged);
+        drop(admission);
         self.cleanup_worker(&worker).await;
         tracing::debug!(peer = %peer, "Worker disconnected (writer aborted)");
-        Ok(())
+        result
     }
 
     /// Closes `worker`'s session once its peer has sent no byte for `idle`,
@@ -3404,10 +4709,7 @@ impl Engine {
                     matched: None,
                     delivered: false,
                 };
-                // A result never waits on report backpressure, so it takes a
-                // hold of its own.
-                let mut hold = crate::observer::ReportHold::default();
-                if let Err(error) = self.route_frame(worker, result, &mut hold).await {
+                if let Err(error) = self.router_msg_owned(worker, result).await {
                     tracing::warn!(worker_id = %worker.id, error = ?error, "Failed to complete an invocation whose result was too large");
                 }
                 "completed the invocation"
@@ -3649,6 +4951,9 @@ impl Engine {
             return;
         }
 
+        worker.fx_bindings.close();
+        self.fx_seal_connection_closed(worker.id, worker.fx_seal.as_ref());
+
         // Before snapshotting anything: a drain can be running concurrently on
         // the `engine::workers::register` task (worker disconnects right after
         // sending it), and would otherwise keep registering functions for the
@@ -3688,47 +4993,56 @@ impl Engine {
             let namespace = self.connection_namespace(worker);
             for function_id in external_functions.iter() {
                 let owner_key = (namespace.clone(), function_id.clone());
-                // The ownership check and the removal happen under the owner
-                // entry's lock (as `release_function_if_owner`): a racing
-                // `RegisterFunction` claim waits for it, so the new owner's
-                // registration — and its options — is never what goes. Ownership itself is kept through the rest of the
-                // teardown and CAS-released at the end, so a claim landing
-                // after this aborts the remaining steps.
-                if !self.remove_external_function_if_owner(
-                    &worker.id,
-                    &namespace,
-                    function_id,
-                    http_module.as_deref(),
-                ) {
-                    tracing::debug!(
-                        worker_id = %worker.id,
-                        function_id = %function_id,
-                        "Skipping external function removal — owner changed"
-                    );
-                    continue;
-                }
-                if self
-                    .function_owners
-                    .get(&owner_key)
-                    .is_some_and(|r| r.0 == worker.id)
-                {
-                    self.service_registry
-                        .remove_function_from_services(&namespace, function_id);
-                }
-                // CAS-release ownership. A racing claim will have overwritten
-                // the entry with a new owner id; that predicate fails and we
-                // leave their ownership intact.
-                self.function_owners
-                    .remove_if(&owner_key, |_, (owner, _kind)| *owner == worker.id);
+                let request = PublicationRequest::new(&self.publication_gates, owner_key.clone());
+                let publication = request.gate.committed.lock().await;
+                fx_graph::defer_refresh(|| {
+                    let _publication = publication;
+                    let _mutation = request.gate.mutation.lock().unwrap();
+                    // The ownership check and the removal happen under the owner
+                    // entry's lock (as `release_function_if_owner`): a racing
+                    // `RegisterFunction` claim waits for it, so the new owner's
+                    // registration — and its options — is never what goes. Ownership itself is kept through the rest of the
+                    // teardown and CAS-released at the end, so a claim landing
+                    // after this aborts the remaining steps.
+                    if !self.remove_external_function_if_owner(
+                        &worker.id,
+                        &namespace,
+                        function_id,
+                        http_module.as_deref(),
+                    ) {
+                        tracing::debug!(
+                            worker_id = %worker.id,
+                            function_id = %function_id,
+                            "Skipping external function removal — owner changed"
+                        );
+                        return;
+                    }
+                    if self
+                        .function_owners
+                        .get(&owner_key)
+                        .is_some_and(|r| r.0 == worker.id)
+                    {
+                        self.service_registry
+                            .remove_function_from_services(&namespace, function_id);
+                    }
+                    // CAS-release ownership. A racing claim will have overwritten
+                    // the entry with a new owner id; that predicate fails and we
+                    // leave their ownership intact.
+                    self.function_owners
+                        .remove_if(&owner_key, |_, (owner, _kind)| *owner == worker.id);
+                });
             }
         }
 
         {
-            let mut worker_invocations = worker.invocations.write().await;
+            let mut worker_invocations = worker.invocations.lock();
             tracing::debug!(worker_id = %worker.id, invocations = ?worker_invocations, "Worker invocations");
-            for invocation_id in worker_invocations.drain() {
+            for (id, _) in worker.executions.lock().drain() {
+                worker.forget_inflight_depth(&id);
+            }
+            for (invocation_id, generation) in worker_invocations.drain() {
                 tracing::debug!(invocation_id = %invocation_id, "Halting invocation");
-                self.invocations.halt_invocation(&invocation_id);
+                self.invocations.halt_generation(&invocation_id, generation);
             }
         }
 
@@ -3786,12 +5100,12 @@ impl Engine {
         worker_id: Uuid,
         function_id: &str,
     ) -> Result<(), NamespaceConflict> {
-        self.claim_in(
+        self.check_or_claim_in(
             namespace,
             worker_id,
             function_id,
             InvocationKind::Regular,
-            "Function",
+            true,
         )
     }
 
@@ -3963,23 +5277,90 @@ impl Engine {
             worker_name = %conflict.name,
             "Worker name already held by a live worker in this namespace — registration rejected"
         );
+        let message = Message::RegistrationRejected {
+            code: WORKER_NAMESPACE_CONFLICT.to_string(),
+            namespace: conflict.namespace,
+            worker_name: Some(conflict.name),
+            function_id: None,
+            publication_id: None,
+            owner_worker_id: conflict.owner_worker_id,
+        };
+        if worker.writer.get().is_none() {
+            // In-process connections do not have a WebSocket writer to acknowledge.
+            self.send_msg(&worker, message).await;
+            let _ = worker
+                .channel
+                .send(Outbound::Raw(WsMessage::Close(None)))
+                .await;
+            return;
+        }
+
+        self.record_rejected(&message, || self.worker_label(&worker));
+        let (flushed, written) = oneshot::channel();
+        // Tier admission waits for this task on failure, not just for queueing
+        // the rejection. The reader keeps staging data and listening for peer
+        // disconnects, eviction and shutdown while the writer has its chance.
+        let write = async {
+            worker
+                .channel
+                .send(Outbound::RegistrationRejection { message, flushed })
+                .await
+                .is_ok()
+                && written.await.is_ok()
+        };
+        match tokio::time::timeout(REGISTRATION_REJECTION_WRITE_TIMEOUT, write).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!(%worker_id, "Writer did not flush the worker-name rejection")
+            }
+            Err(_) => tracing::debug!(%worker_id, "Timed out writing the worker-name rejection"),
+        }
+    }
+
+    /// Formerly silent refusals remain silent for legacy requests. Only an
+    /// explicitly negotiated attempt can acquire a publication receipt.
+    async fn reject_publication_attempt(
+        &self,
+        worker: &WorkerConnection,
+        namespace: &str,
+        function_id: &str,
+        publication_id: Option<Uuid>,
+        code: &str,
+    ) {
+        if let Some(publication_id) = publication_id {
+            self.send_msg(
+                worker,
+                Message::RegistrationRejected {
+                    code: code.to_owned(),
+                    namespace: namespace.to_owned(),
+                    worker_name: None,
+                    function_id: Some(function_id.to_owned()),
+                    owner_worker_id: String::new(),
+                    publication_id: Some(publication_id),
+                },
+            )
+            .await;
+        }
+    }
+
+    async fn reject_function_claim(
+        &self,
+        worker: &WorkerConnection,
+        conflict: NamespaceConflict,
+        publication_id: Option<Uuid>,
+    ) {
         self.send_msg(
-            &worker,
+            worker,
             Message::RegistrationRejected {
-                code: WORKER_NAMESPACE_CONFLICT.to_string(),
+                code: FUNCTION_NAMESPACE_CONFLICT.to_string(),
                 namespace: conflict.namespace,
-                worker_name: Some(conflict.name),
-                function_id: None,
+                worker_name: None,
+                function_id: Some(conflict.name),
                 owner_worker_id: conflict.owner_worker_id,
+                publication_id,
             },
         )
         .await;
-        // Close the connection: the writer task forwards this Close frame, the
-        // read loop then ends and `cleanup_worker` runs.
-        let _ = worker
-            .channel
-            .send(Outbound::Raw(WsMessage::Close(None)))
-            .await;
     }
 
     /// HTTP-invocation variant of `claim_function`.
@@ -3989,12 +5370,12 @@ impl Engine {
         worker_id: Uuid,
         function_id: &str,
     ) -> Result<(), NamespaceConflict> {
-        self.claim_in(
+        self.check_or_claim_in(
             namespace,
             worker_id,
             function_id,
             InvocationKind::External,
-            "External function",
+            true,
         )
     }
 
@@ -4014,14 +5395,18 @@ impl Engine {
     /// stays. A worker's own registrations leave the registry before their
     /// entry does, under the entry's lock, so a key a worker released is
     /// never mistaken for one the engine hosts.
-    fn claim_in(
+    fn check_or_claim_in(
         &self,
         namespace: &str,
         worker_id: Uuid,
         function_id: &str,
         kind: InvocationKind,
-        kind_label: &str,
+        commit: bool,
     ) -> Result<(), NamespaceConflict> {
+        let kind_label = match kind {
+            InvocationKind::Regular => "Function",
+            InvocationKind::External => "External function",
+        };
         let key = (namespace.to_string(), function_id.to_string());
         match self.function_owners.entry(key) {
             dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
@@ -4038,6 +5423,12 @@ impl Engine {
                         previous,
                     ));
                 }
+                if !commit {
+                    return Ok(());
+                }
+                if previous != worker_id {
+                    self.fx_graphs.disconnect(namespace, function_id, &previous);
+                }
                 occupied.insert((worker_id, kind));
             }
             dashmap::mapref::entry::Entry::Vacant(vacant) => {
@@ -4052,7 +5443,9 @@ impl Engine {
                         worker_id,
                     ));
                 }
-                vacant.insert((worker_id, kind));
+                if commit {
+                    vacant.insert((worker_id, kind));
+                }
             }
         }
         Ok(())
@@ -4141,17 +5534,21 @@ impl Engine {
         namespace: &str,
         function_id: &str,
     ) -> bool {
-        match self
-            .function_owners
-            .entry((namespace.to_string(), function_id.to_string()))
-        {
-            dashmap::mapref::entry::Entry::Occupied(entry) if entry.get().0 == *worker_id => {
-                self.remove_function_from_engine(namespace, function_id);
-                entry.remove();
-                true
+        fx_graph::defer_refresh(|| {
+            match self
+                .function_owners
+                .entry((namespace.to_string(), function_id.to_string()))
+            {
+                dashmap::mapref::entry::Entry::Occupied(entry) if entry.get().0 == *worker_id => {
+                    self.publication_ids.remove(entry.key());
+                    self.fx_graphs.disconnect(namespace, function_id, worker_id);
+                    self.remove_function_from_engine(namespace, function_id);
+                    entry.remove();
+                    true
+                }
+                _ => false,
             }
-            _ => false,
-        }
+        })
     }
 
     /// Removes an HTTP-invoked registration (the `http_functions` entry and
@@ -4171,6 +5568,8 @@ impl Engine {
             .entry((namespace.to_string(), function_id.to_string()))
         {
             dashmap::mapref::entry::Entry::Occupied(entry) if entry.get().0 == *worker_id => {
+                self.publication_ids.remove(entry.key());
+                self.fx_graphs.disconnect(namespace, function_id, worker_id);
                 match http_module {
                     Some(module) => {
                         module
@@ -4203,7 +5602,14 @@ impl Engine {
         self.function_owners
             .remove_if(
                 &(namespace.to_string(), function_id.to_string()),
-                |_, (owner, _kind)| owner == worker_id,
+                |key, (owner, _kind)| {
+                    if owner != worker_id {
+                        return false;
+                    }
+                    self.publication_ids.remove(key);
+                    self.fx_graphs.disconnect(namespace, function_id, owner);
+                    true
+                },
             )
             .is_some()
     }
@@ -4230,6 +5636,7 @@ impl EngineTrait for Engine {
             code: "serialization_error".into(),
             message: e.to_string(),
             stacktrace: None,
+            details: None,
         })?;
         self.call_value_with_metadata_ns(namespace, function_id, input, metadata.map(Arc::new))
             .await
@@ -4241,55 +5648,7 @@ impl EngineTrait for Engine {
         request: RegisterFunctionRequest,
         handler: Box<dyn FunctionHandler + Send + Sync>,
     ) {
-        let RegisterFunctionRequest {
-            function_id,
-            description,
-            request_format,
-            response_format,
-            metadata,
-        } = request;
-
-        let handler_arc: Arc<dyn FunctionHandler + Send + Sync> = handler.into();
-        let handler_function_id = function_id.clone();
-        // A handler that sends its input on as JSON text takes it already
-        // encoded as well: what an observer activation's argument is.
-        let encoded_handler = handler_arc.takes_encoded().then(|| {
-            let handler_arc = handler_arc.clone();
-            let handler_function_id = function_id.clone();
-            let encoded: Arc<crate::function::EncodedHandlerFn> =
-                Arc::new(move |invocation_id, input, _session, metadata| {
-                    let handler = handler_arc.clone();
-                    let path = handler_function_id.clone();
-                    Box::pin(async move {
-                        handler
-                            .handle_encoded(invocation_id, path, input, metadata)
-                            .await
-                    })
-                });
-            encoded
-        });
-
-        let function = Function {
-            handler: Arc::new(move |invocation_id, input, _session, metadata| {
-                let handler = handler_arc.clone();
-                let path = handler_function_id.clone();
-                Box::pin(async move {
-                    handler
-                        .handle_function(invocation_id, path, input, metadata)
-                        .await
-                })
-            }),
-            encoded_handler,
-            _function_id: function_id.clone(),
-            _description: description,
-            request_format,
-            response_format,
-            metadata,
-        };
-
-        self.functions
-            .register_function_ns(namespace, function_id, function);
-        crate::workers::telemetry::collector::track_function_registered();
+        self.register_function_with_effects(namespace, request, handler, None);
     }
 
     fn register_function_handler_ns<H, F>(
@@ -4301,10 +5660,26 @@ impl EngineTrait for Engine {
         H: HandlerFn<F>,
         F: Future<Output = HandlerOutput> + Send + 'static,
     {
+        // Capture the transport at publication: a later replacement must not
+        // change whether this particular callback can carry a delivery context.
+        let external = fx_graph::PUBLICATION
+            .try_with(|p| {
+                p.kind == InvocationKind::External
+                    && p.namespace == namespace
+                    && p.function_id == request.function_id
+            })
+            .unwrap_or(false);
         let handler_arc: Arc<H> = Arc::new(handler.f);
 
         let function = Function {
-            handler: Arc::new(move |_id, input, _session, _metadata| {
+            handler: Arc::new(move |id, input, _session, _metadata| {
+                if external
+                    && crate::observer::InvocationCtx::current()
+                        .is_some_and(|ctx| ctx.fx_delivery().is_some())
+                {
+                    crate::invocation::mark_fx_delivery_denied(id);
+                    return Box::pin(async { FunctionResult::Failure(restricted_http_refusal()) });
+                }
                 let handler = handler_arc.clone();
                 Box::pin(async move { handler(input).await })
             }),
@@ -4314,6 +5689,7 @@ impl EngineTrait for Engine {
             request_format: request.request_format,
             response_format: request.response_format,
             metadata: request.metadata,
+            effects: None,
         };
 
         self.functions
@@ -4342,6 +5718,7 @@ impl EngineTrait for Engine {
             request_format: request.request_format,
             response_format: request.response_format,
             metadata: request.metadata,
+            effects: None,
         };
 
         self.functions
@@ -4420,6 +5797,484 @@ fn protocol_message_type(message: &Message) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    mod error_details;
+    mod fx_graph;
+
+    mod fx_admission {
+        use std::{net::SocketAddr, sync::Arc, time::Duration};
+
+        use axum::{
+            Router,
+            extract::ConnectInfo,
+            http::{HeaderMap, Uri},
+            routing::get,
+        };
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::{Value, json};
+        use tokio::{
+            io::AsyncWriteExt,
+            net::{TcpListener, TcpStream},
+            sync::{mpsc, watch},
+            time::{sleep, timeout},
+        };
+        use tokio_tungstenite::{
+            MaybeTlsStream, WebSocketStream, tungstenite::Message as WsMessage,
+        };
+        use uuid::Uuid;
+
+        use crate::{
+            engine::Engine,
+            protocol::DEFAULT_NAMESPACE,
+            worker_connections::WorkerConnection,
+            workers::{
+                engine_fn::EngineFunctionsWorker,
+                observability::metrics::ensure_default_meter,
+                traits::Worker,
+                worker::{
+                    WorkerManagerConfig, WorkerNameConflict, worker_socket::WorkerSocketUpgrade,
+                },
+            },
+        };
+
+        const DEADLINE: Duration = Duration::from_secs(3);
+
+        struct Peer {
+            ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
+            worker: WorkerConnection,
+            shutdown: watch::Sender<bool>,
+            finished: mpsc::Receiver<anyhow::Result<()>>,
+            listener: tokio::task::AbortHandle,
+        }
+
+        impl Drop for Peer {
+            fn drop(&mut self) {
+                self.listener.abort();
+            }
+        }
+
+        impl Peer {
+            async fn connect(engine: &Engine) -> Self {
+                Self::connect_with_conflict(engine, WorkerNameConflict::Wait).await
+            }
+
+            async fn connect_with_conflict(
+                engine: &Engine,
+                worker_name_conflict: WorkerNameConflict,
+            ) -> Self {
+                // Use the real upgrade and socket handler without starting the
+                // worker manager (which writes a process marker under ~/.iii).
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let (shutdown, shutdown_rx) = watch::channel(false);
+                let (done, finished) = mpsc::channel(1);
+                let handler_engine = engine.clone();
+                let app = Router::new().route(
+                    "/",
+                    get(
+                        move |ws: WorkerSocketUpgrade,
+                              ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                              uri: Uri,
+                              headers: HeaderMap| {
+                            let engine = handler_engine.clone();
+                            let shutdown = shutdown_rx.clone();
+                            let done = done.clone();
+                            async move {
+                                ws.on_upgrade(move |socket| async move {
+                                    let result = engine
+                                        .handle_worker(
+                                            socket,
+                                            peer,
+                                            uri,
+                                            headers,
+                                            Arc::new(WorkerManagerConfig {
+                                                worker_name_conflict,
+                                                idle_timeout_ms: 0,
+                                                ..Default::default()
+                                            }),
+                                            shutdown,
+                                        )
+                                        .await;
+                                    let _ = done.send(result).await;
+                                })
+                            }
+                        },
+                    ),
+                );
+                let server = tokio::spawn(async move {
+                    axum::serve(
+                        listener,
+                        app.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .await
+                    .unwrap();
+                });
+                let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+                    .await
+                    .unwrap();
+                let welcome = timeout(DEADLINE, ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let welcome: Value = serde_json::from_str(welcome.to_text().unwrap()).unwrap();
+                assert_eq!(welcome["type"], "workerregistered");
+                let id: Uuid = welcome["worker_id"].as_str().unwrap().parse().unwrap();
+                Self {
+                    ws,
+                    worker: engine.worker_registry.get_worker(&id).unwrap(),
+                    shutdown,
+                    finished,
+                    listener: server.abort_handle(),
+                }
+            }
+
+            async fn send(&mut self, frame: Value) {
+                self.ws
+                    .send(WsMessage::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+
+            async fn pong(&mut self) {
+                let ping = WsMessage::Ping(b"after-registration".to_vec().into());
+                self.ws.send(ping.clone()).await.unwrap();
+                assert_eq!(
+                    timeout(DEADLINE, self.ws.next())
+                        .await
+                        .expect("ping answered during admission")
+                        .unwrap()
+                        .unwrap(),
+                    WsMessage::Pong(ping.into_data()),
+                );
+            }
+
+            async fn finished(&mut self) -> anyhow::Result<()> {
+                timeout(DEADLINE, self.finished.recv())
+                    .await
+                    .expect("socket handler must exit without waiting for the name holder")
+                    .unwrap()
+            }
+
+            async fn assert_socket_closed(&mut self) {
+                let frame = timeout(DEADLINE, self.ws.next())
+                    .await
+                    .expect("socket must close");
+                assert!(
+                    matches!(frame, None | Some(Err(_)) | Some(Ok(WsMessage::Close(_)))),
+                    "{frame:?}"
+                );
+            }
+        }
+
+        async fn engine() -> Engine {
+            ensure_default_meter();
+            let engine = Arc::new(Engine::new());
+            engine.set_registration_namespace_grace_ms(60_000);
+            EngineFunctionsWorker::create(engine.clone(), None)
+                .await
+                .unwrap()
+                .register_functions(engine.clone());
+            (*engine).clone()
+        }
+
+        fn announcement(name: &str, fx: Option<Value>) -> Value {
+            let mut data = json!({"name": name, "runtime": "test"});
+            if let Some(fx) = fx {
+                data["fx"] = fx;
+            }
+            json!({"type":"invokefunction", "function_id":"engine::workers::register", "action":{"type":"void"}, "data":data})
+        }
+
+        fn read_only() -> Value {
+            json!({"tiers":[{"name":"read-only", "grade":"declared", "effects":{"read":"all", "connects":"all"}}]})
+        }
+
+        async fn until(mut condition: impl FnMut() -> bool) {
+            timeout(DEADLINE, async {
+                while !condition() {
+                    sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("engine state did not reach the expected condition");
+        }
+
+        async fn holder(engine: &Engine) -> Peer {
+            let mut peer = Peer::connect(engine).await;
+            peer.send(announcement("support", None)).await;
+            until(|| {
+                engine
+                    .worker_registry
+                    .get_worker_name(&peer.worker.id)
+                    .as_deref()
+                    == Some("support")
+            })
+            .await;
+            peer
+        }
+
+        #[tokio::test]
+        async fn tier_name_conflict_flushes_rejection_and_close_before_cleanup() {
+            let engine = engine().await;
+            let mut holder = holder(&engine).await;
+            let function_id = "support::run";
+            holder
+                .send(json!({"type":"registerfunction", "id":function_id}))
+                .await;
+            until(|| {
+                engine
+                    .functions
+                    .get(DEFAULT_NAMESPACE, function_id)
+                    .is_some()
+            })
+            .await;
+
+            let mut rejected =
+                Peer::connect_with_conflict(&engine, WorkerNameConflict::Reject).await;
+            let call = json!({"type":"invokefunction", "function_id":function_id, "data":{}, "invocation_id":Uuid::new_v4()});
+            for frame in [announcement("support", Some(read_only())), call] {
+                rejected
+                    .ws
+                    .feed(WsMessage::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            rejected.ws.flush().await.unwrap();
+
+            let reason = timeout(DEADLINE, rejected.ws.next())
+                .await
+                .expect("rejection did not reach the peer")
+                .unwrap()
+                .unwrap();
+            let reason: Value = serde_json::from_str(reason.to_text().unwrap()).unwrap();
+            assert_eq!(reason["type"], "registrationrejected");
+            assert_eq!(reason["code"], crate::protocol::WORKER_NAMESPACE_CONFLICT);
+            assert_eq!(reason["namespace"], DEFAULT_NAMESPACE);
+            assert_eq!(reason["worker_name"], "support");
+            assert_eq!(reason["owner_worker_id"], holder.worker.id.to_string());
+            assert_eq!(
+                timeout(DEADLINE, rejected.ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap(),
+                WsMessage::Close(None),
+            );
+            // Do not flush the client's automatic Close reply: cleanup must not
+            // require a peer to acknowledge the server's Close.
+            assert_eq!(
+                rejected.finished().await.unwrap_err().to_string(),
+                "FX worker announcement did not install its limit"
+            );
+            assert!(*rejected.worker.cleanup_done.borrow());
+            assert!(
+                engine
+                    .worker_registry
+                    .get_worker(&rejected.worker.id)
+                    .is_none()
+            );
+            assert!(rejected.worker.fx_scope.current.load().is_none());
+            assert_eq!(
+                engine
+                    .worker_name_owners
+                    .get(&(DEFAULT_NAMESPACE.to_string(), "support".to_string()))
+                    .map(|id| *id),
+                Some(holder.worker.id)
+            );
+            assert!(
+                engine
+                    .functions
+                    .get(DEFAULT_NAMESPACE, function_id)
+                    .is_some()
+            );
+            holder.pong().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn terminal_rejection_waits_for_flush_but_not_past_its_deadline() {
+            use super::super::{NamespaceConflict, Outbound, REGISTRATION_REJECTION_WRITE_TIMEOUT};
+            use tokio::time::Instant;
+
+            let engine = engine().await;
+            for outcome in ["flush", "failure", "timeout"] {
+                let (tx, mut rx) = mpsc::channel(2);
+                let worker = WorkerConnection::new(tx);
+                let writer = tokio::spawn(async {});
+                worker.writer.set(writer.abort_handle()).unwrap();
+                engine.worker_registry.register_worker(worker.clone());
+                let started = Instant::now();
+                let mut reject = std::pin::pin!(engine.reject_worker_registration(
+                    worker.id,
+                    NamespaceConflict {
+                        namespace: DEFAULT_NAMESPACE.to_string(),
+                        name: "support".to_string(),
+                        owner_worker_id: Uuid::new_v4().to_string(),
+                    },
+                ));
+                assert!(
+                    futures_util::poll!(&mut reject).is_pending(),
+                    "queueing is not flushing"
+                );
+                let Outbound::RegistrationRejection { flushed, .. } = rx.try_recv().unwrap() else {
+                    panic!("expected terminal rejection");
+                };
+                match outcome {
+                    "flush" => {
+                        flushed.send(()).unwrap();
+                        assert!(futures_util::poll!(&mut reject).is_ready());
+                    }
+                    "failure" => {
+                        drop(flushed);
+                        assert!(futures_util::poll!(&mut reject).is_ready());
+                    }
+                    "timeout" => {
+                        timeout(DEADLINE, reject).await.unwrap();
+                        assert!(started.elapsed() >= REGISTRATION_REJECTION_WRITE_TIMEOUT);
+                        assert!(flushed.is_closed());
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn invalid_fx_on_a_registered_socket_runs_normal_cleanup() {
+            let engine = engine().await;
+            // Invalid tiers explicitly evict; malformed builtin parameters
+            // also exercise an error without the builtin calling end_session.
+            for (binary, malformed_params) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let mut peer = holder(&engine).await;
+                let id = peer.worker.id;
+                peer.send(json!({"type":"registerfunction", "id":"support::run"}))
+                    .await;
+                until(|| {
+                    engine
+                        .functions
+                        .get(DEFAULT_NAMESPACE, "support::run")
+                        .is_some()
+                })
+                .await;
+                let mut invalid = announcement("support", Some(json!({"tiers":[]})));
+                if malformed_params {
+                    invalid["data"]["name"] = json!(123);
+                }
+                let wire = invalid.to_string();
+                let message = if binary {
+                    WsMessage::Binary(wire.into_bytes().into())
+                } else {
+                    WsMessage::Text(wire.into())
+                };
+                peer.ws.send(message).await.unwrap();
+                let result = peer.finished().await;
+                if malformed_params {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        "FX worker announcement did not install its limit"
+                    );
+                }
+                peer.assert_socket_closed().await;
+                assert!(*peer.worker.cleanup_done.borrow());
+                assert!(engine.worker_registry.get_worker(&id).is_none());
+                assert!(
+                    engine
+                        .functions
+                        .get(DEFAULT_NAMESPACE, "support::run")
+                        .is_none()
+                );
+                assert!(
+                    !engine
+                        .worker_name_owners
+                        .contains_key(&(DEFAULT_NAMESPACE.to_string(), "support".to_string()))
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn name_wait_defers_the_next_call_and_observer_until_scope_publication() {
+            let engine = engine().await;
+            let mut holder = holder(&engine).await;
+            let mut orders = Peer::connect(&engine).await;
+            orders.send(announcement("orders", None)).await;
+            for (id, kind) in [("orders::get", "read"), ("orders::create", "write")] {
+                orders.send(json!({"type":"registerfunction", "id":id, "effects":{"grade":"confirmed", "list":[{"kind":kind, "name":"orders:Orders"}]}})).await;
+                until(|| engine.functions.get(DEFAULT_NAMESPACE, id).is_some()).await;
+            }
+            let mut waiter = Peer::connect(&engine).await;
+            waiter
+                .send(announcement("support", Some(read_only())))
+                .await;
+            let invocation_id = Uuid::new_v4().to_string();
+            waiter.send(json!({"type":"invokefunction", "function_id":"orders::create", "data":{}, "invocation_id":invocation_id})).await;
+            waiter.send(json!({"type":"observe", "id":"staged-observer", "source":{"function_id":"orders::get"}, "target":{"function_id":"orders::create"}})).await;
+            // The Pong follows both data frames even though the holder has not
+            // released its name. Neither frame may have been dispatched.
+            waiter.pong().await;
+            assert!(engine.observers.get("staged-observer").is_none());
+            assert!(waiter.worker.fx_scope.current.load().is_none());
+            holder.ws.send(WsMessage::Close(None)).await.unwrap();
+            holder.finished().await.unwrap();
+
+            let mut saw_call = false;
+            let mut saw_observer = false;
+            timeout(DEADLINE, async {
+                while !(saw_call && saw_observer) {
+                    let frame = waiter.ws.next().await.unwrap().unwrap();
+                    let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                    match frame["type"].as_str() {
+                        Some("invocationresult") if frame["invocation_id"] == invocation_id => {
+                            assert_eq!(frame["error"]["code"], "FX_DENIED", "{frame}");
+                            saw_call = true;
+                        }
+                        Some("observeresult") if frame["id"] == "staged-observer" => {
+                            assert_eq!(frame["error"]["code"], "FX_DENIED", "{frame}");
+                            saw_observer = true;
+                        }
+                        _ => panic!("unexpected frame: {frame}"),
+                    }
+                }
+            })
+            .await
+            .expect("the staged call and observe both complete under the installed tier");
+        }
+
+        #[tokio::test]
+        async fn eviction_shutdown_close_and_eof_retire_a_waiter_before_the_holder_leaves() {
+            let engine = engine().await;
+            let holder = holder(&engine).await;
+            for stop in ["evict", "shutdown", "close", "eof"] {
+                let mut waiter = Peer::connect(&engine).await;
+                waiter
+                    .send(announcement("support", Some(read_only())))
+                    .await;
+                let id = waiter.worker.id;
+                // Registration canceled its grace timer and cannot get past
+                // the name claim while this holder is present.
+                until(|| !engine.namespace_grace_tasks.contains_key(&id)).await;
+                assert!(waiter.worker.fx_scope.current.load().is_none());
+                match stop {
+                    "evict" => waiter.worker.evict.notify_one(),
+                    "shutdown" => waiter.shutdown.send(true).unwrap(),
+                    "close" => waiter.ws.send(WsMessage::Close(None)).await.unwrap(),
+                    "eof" => waiter.ws.get_mut().shutdown().await.unwrap(),
+                    _ => unreachable!(),
+                }
+                waiter.assert_socket_closed().await;
+                waiter.finished().await.unwrap();
+                assert!(*waiter.worker.cleanup_done.borrow());
+                assert!(engine.worker_registry.get_worker(&id).is_none());
+                assert_eq!(
+                    engine
+                        .worker_registry
+                        .get_worker_name(&holder.worker.id)
+                        .as_deref(),
+                    Some("support")
+                );
+            }
+        }
+    }
+
     use std::{
         collections::HashMap,
         sync::{
@@ -4520,6 +6375,7 @@ mod tests {
         let worker = WorkerConnection::new(tx);
 
         let register_message = Message::RegisterFunction {
+            publication_id: None,
             id: "external.my_lambda".to_string(),
             description: Some("external lambda".to_string()),
             request_format: None,
@@ -4536,6 +6392,8 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
+            effects: None,
         };
 
         engine
@@ -4626,6 +6484,7 @@ mod tests {
             .router_msg(
                 &worker,
                 &Message::RegisterFunction {
+                    publication_id: None,
                     id: "external::lambda".to_string(),
                     description: None,
                     request_format: None,
@@ -4642,6 +6501,8 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
+                    effects: None,
                 },
             )
             .await
@@ -4702,6 +6563,7 @@ mod tests {
         let worker = WorkerConnection::new(tx);
 
         let msg = Message::RegisterFunction {
+            publication_id: None,
             id: "my_func".to_string(),
             description: Some("A test function".to_string()),
             request_format: None,
@@ -4712,6 +6574,8 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
+            effects: None,
         };
 
         engine
@@ -4787,6 +6651,7 @@ mod tests {
         engine.resolve_connection_namespace(&worker, "orders").await;
 
         let msg = Message::RegisterFunction {
+            publication_id: None,
             id: "svc::my_func".to_string(),
             description: None,
             request_format: None,
@@ -4797,6 +6662,8 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
+            effects: None,
         };
 
         engine
@@ -4923,6 +6790,7 @@ mod tests {
                 allow_function_registration: true,
                 context: json!({}),
                 function_registration_prefix: None,
+                fx_seal: None,
             }));
             engine.worker_registry.register_worker(worker.clone());
             worker
@@ -5002,6 +6870,7 @@ mod tests {
                 allow_function_registration: true,
                 context: json!({}),
                 function_registration_prefix: None,
+                fx_seal: None,
             }));
             engine.worker_registry.register_worker(worker.clone());
             worker
@@ -5067,6 +6936,7 @@ mod tests {
                 allow_function_registration: true,
                 context: json!({}),
                 function_registration_prefix: None,
+                fx_seal: None,
             }));
             engine.begin_namespace_resolution(&worker);
             worker
@@ -5262,6 +7132,8 @@ mod tests {
             rx: &mut mpsc::Receiver<Outbound>,
         ) -> (String, String) {
             let invoke = Message::InvokeFunction {
+                publication_id: None,
+                fx_context: None,
                 invocation_id: Some(uuid::Uuid::new_v4()),
                 function_id: "engine::channels::create".to_string(),
                 data: json!({}),
@@ -5353,6 +7225,7 @@ mod tests {
             .router_msg(
                 &worker,
                 &Message::RegisterFunction {
+                    publication_id: None,
                     id: "svc::my_func".to_string(),
                     description: None,
                     request_format: None,
@@ -5363,6 +7236,8 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
+                    effects: None,
                 },
             )
             .await
@@ -5394,6 +7269,7 @@ mod tests {
 
         // First register a function
         let register_msg = Message::RegisterFunction {
+            publication_id: None,
             id: "removable_func".to_string(),
             description: None,
             request_format: None,
@@ -5404,6 +7280,8 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
+            effects: None,
         };
         engine
             .router_msg(&worker, &register_msg)
@@ -5458,6 +7336,7 @@ mod tests {
             allow_function_registration: true,
             context: serde_json::json!({}),
             function_registration_prefix: Some(prefix.to_string()),
+            fx_seal: None,
         }
     }
 
@@ -5481,6 +7360,7 @@ mod tests {
 
         for function_id in ["engine::log::info", "engine::queue::custom"] {
             let reserved = Message::RegisterFunction {
+                publication_id: None,
                 id: function_id.to_string(),
                 description: None,
                 request_format: None,
@@ -5491,6 +7371,8 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                bound: None,
+                effects: None,
             };
             engine
                 .dispatch_msg(&worker, &reserved)
@@ -5506,6 +7388,7 @@ mod tests {
         // queue administration API resolve them in the project namespace.
         for function_id in super::NAMESPACE_SCOPED_QUEUE_FUNCTION_IDS {
             let queue_provider = Message::RegisterFunction {
+                publication_id: None,
                 id: (*function_id).to_string(),
                 description: None,
                 request_format: None,
@@ -5516,6 +7399,8 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                bound: None,
+                effects: None,
             };
             engine
                 .dispatch_msg(&worker, &queue_provider)
@@ -5536,6 +7421,7 @@ mod tests {
             .resolve_connection_namespace(&dflt, DEFAULT_NAMESPACE)
             .await;
         let allowed = Message::RegisterFunction {
+            publication_id: None,
             id: "engine::custom::probe".to_string(),
             description: None,
             request_format: None,
@@ -5546,6 +7432,8 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
+            effects: None,
         };
         engine
             .dispatch_msg(&dflt, &allowed)
@@ -5578,6 +7466,7 @@ mod tests {
         );
 
         let register = Message::RegisterFunction {
+            publication_id: None,
             id: "sandbox::exec".to_string(),
             description: Some("worker".into()),
             request_format: None,
@@ -5588,6 +7477,8 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
+            effects: None,
         };
 
         // A WS worker resolved to `default` cannot shadow the router.
@@ -5685,6 +7576,7 @@ mod tests {
         ];
         for function_id in sources.iter().chain(&["engine::functions::list"]) {
             let shadow = Message::RegisterFunction {
+                publication_id: None,
                 id: function_id.to_string(),
                 description: None,
                 request_format: None,
@@ -5695,6 +7587,8 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                bound: None,
+                effects: None,
             };
             engine.router_msg(&worker, &shadow).await.unwrap();
             let Message::RegistrationRejected {
@@ -5776,11 +7670,12 @@ mod tests {
     async fn an_engine_source_registered_after_a_worker_took_its_id_is_the_engines() {
         use crate::observer::events;
         ensure_default_meter();
-        let engine = Engine::new();
+        let mut engine = Engine::new();
         let (tx, mut rx) = mpsc::channel::<Outbound>(8);
         let worker = WorkerConnection::new(tx);
         engine.worker_registry.register_worker(worker.clone());
         let early = Message::RegisterFunction {
+            publication_id: None,
             id: events::STREAM_ON_CHANGED.to_string(),
             description: None,
             request_format: None,
@@ -5791,8 +7686,14 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
+            effects: None,
         };
         engine.router_msg(&worker, &early).await.unwrap();
+        let resume = Arc::new(tokio::sync::Notify::new());
+        engine.pause_after_claim = Some((worker.id, resume.clone()));
+        let mut pending = std::pin::pin!(engine.router_msg(&worker, &early));
+        assert!(futures_util::poll!(&mut pending).is_pending());
         let key = (
             DEFAULT_NAMESPACE.to_string(),
             events::STREAM_ON_CHANGED.to_string(),
@@ -5803,6 +7704,8 @@ mod tests {
         );
 
         events::register_stream_event_sources(&engine);
+        resume.notify_one();
+        pending.await.unwrap();
         assert!(
             !engine.function_owners.contains_key(&key),
             "the worker's lease is gone"
@@ -5827,6 +7730,13 @@ mod tests {
                 .get(DEFAULT_NAMESPACE, events::STREAM_ON_CHANGED)
                 .is_some(),
             "the engine's source survives the worker"
+        );
+        assert!(
+            engine
+                .fx_graphs
+                .snapshot(DEFAULT_NAMESPACE)
+                .unwrap()
+                .is_hosted(&iii_fx_policy::FunctionId::new(events::STREAM_ON_CHANGED).unwrap())
         );
         assert_eq!(
             engine
@@ -5854,6 +7764,7 @@ mod tests {
         let worker = WorkerConnection::with_session(tx, session_with_prefix("test-prefix"));
 
         let register_msg = Message::RegisterFunction {
+            publication_id: None,
             id: "removable_func".to_string(),
             description: None,
             request_format: None,
@@ -5864,6 +7775,8 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
+            effects: None,
         };
         engine
             .router_msg(&worker, &register_msg)
@@ -5945,6 +7858,7 @@ mod tests {
         let worker = WorkerConnection::with_session(tx, session_with_prefix("test-prefix"));
 
         let register_msg = Message::RegisterFunction {
+            publication_id: None,
             id: "my_lambda".to_string(),
             description: None,
             request_format: None,
@@ -5961,6 +7875,8 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
+            effects: None,
         };
         engine
             .router_msg(&worker, &register_msg)
@@ -6061,6 +7977,7 @@ mod tests {
 
         // Register a function via the worker so it becomes a deferred handler
         let register_msg = Message::RegisterFunction {
+            publication_id: None,
             id: "deferred_func".to_string(),
             description: Some("Deferred function".to_string()),
             request_format: None,
@@ -6071,6 +7988,8 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
+            effects: None,
         };
         engine
             .router_msg(&worker, &register_msg)
@@ -6082,6 +8001,8 @@ mod tests {
         // Send InvokeFunction which will go through the deferred path
         // (Worker-based handlers return FunctionResult::Deferred)
         let invoke_msg = Message::InvokeFunction {
+            publication_id: None,
+            fx_context: None,
             invocation_id: Some(invocation_id),
             function_id: "deferred_func".to_string(),
             data: serde_json::json!({"input": "test"}),
@@ -6130,6 +8051,7 @@ mod tests {
             .router_msg(
                 &worker,
                 &Message::RegisterFunction {
+                    publication_id: None,
                     id: "kv::get".to_string(),
                     description: None,
                     request_format: None,
@@ -6140,6 +8062,8 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
+                    effects: None,
                 },
             )
             .await
@@ -6150,6 +8074,8 @@ mod tests {
             .router_msg_owned(
                 &worker,
                 Message::InvokeFunction {
+                    publication_id: None,
+                    fx_context: None,
                     invocation_id: Some(caller_invocation_id),
                     function_id: "kv::get".to_string(),
                     data: json!({ "key": "missing" }),
@@ -6233,6 +8159,7 @@ mod tests {
             .router_msg_owned(
                 &executor,
                 Message::RegisterFunction {
+                    publication_id: None,
                     id: "orders::echo".to_string(),
                     description: None,
                     request_format: None,
@@ -6243,6 +8170,8 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
+                    effects: None,
                 },
             )
             .await
@@ -6255,6 +8184,8 @@ mod tests {
             .router_msg_owned(
                 &caller,
                 Message::InvokeFunction {
+                    publication_id: None,
+                    fx_context: None,
                     invocation_id: Some(invocation_id),
                     function_id: "orders::echo".to_string(),
                     data: payload.clone(),
@@ -6350,6 +8281,8 @@ mod tests {
             .router_msg_owned(
                 &caller,
                 Message::InvokeFunction {
+                    publication_id: None,
+                    fx_context: None,
                     invocation_id: Some(uuid::Uuid::new_v4()),
                     function_id: "orders::notify".to_string(),
                     data: json!(["first", "second"]),
@@ -6395,6 +8328,8 @@ mod tests {
 
         let invocation_id = uuid::Uuid::new_v4();
         let invoke_msg = Message::InvokeFunction {
+            publication_id: None,
+            fx_context: None,
             invocation_id: Some(invocation_id),
             function_id: "engine::success".to_string(),
             data: json!({ "value": 1 }),
@@ -6445,6 +8380,337 @@ mod tests {
         assert_eq!(worker.invocation_count().await, 0);
     }
 
+    mod publication_delivery {
+        use super::*;
+        use crate::{
+            engine::fx_graph::RouteInput,
+            fx::context::FxPath,
+            invocation::encoded::EncodedJson,
+            protocol::{
+                FEATURE_FX_CONTEXT_V1, FEATURE_FX_FUNCTION_POLICY_V1, FEATURE_FX_PUBLICATION_V1,
+            },
+        };
+        use serde_json::Value;
+        use uuid::Uuid;
+
+        async fn peer(
+            engine: &Engine,
+            ns: &str,
+            prefix: Option<&str>,
+        ) -> (WorkerConnection, mpsc::Receiver<Outbound>) {
+            let (tx, rx) = mpsc::channel(16);
+            let mut worker = match prefix {
+                Some(prefix) => WorkerConnection::with_session(tx, session_with_prefix(prefix)),
+                None => WorkerConnection::new(tx),
+            };
+            worker.namespace = Some(ns.into());
+            engine.worker_registry.register_worker(worker.clone());
+            engine.begin_namespace_resolution(&worker);
+            assert!(engine.resolve_connection_namespace(&worker, ns).await);
+            (worker, rx)
+        }
+
+        async fn send(engine: &Engine, worker: &WorkerConnection, frame: Value) {
+            engine
+                .router_msg(worker, &serde_json::from_value(frame).unwrap())
+                .await
+                .unwrap();
+        }
+
+        async fn publish(
+            engine: &Engine,
+            host: &WorkerConnection,
+            rx: &mut mpsc::Receiver<Outbound>,
+            mut registration: Value,
+        ) -> Uuid {
+            host.features.set(&[
+                FEATURE_FX_CONTEXT_V1.into(),
+                FEATURE_FX_PUBLICATION_V1.into(),
+                FEATURE_FX_FUNCTION_POLICY_V1.into(),
+                "observe.v1".into(),
+            ]);
+            let id = Uuid::new_v4();
+            registration["type"] = json!("registerfunction");
+            registration["publication_id"] = json!(id);
+            registration["effects"] = json!({"grade":"confirmed","list":[]});
+            send(engine, host, registration).await;
+            assert!(matches!(next_protocol_frame(rx).await,
+                Message::FunctionRegistered { publication_id: Some(accepted), .. } if accepted == id));
+            id
+        }
+
+        async fn answer(engine: &Engine, worker: &WorkerConnection, id: Uuid, name: &str) {
+            send(engine, worker, json!({"type":"invocationresult", "invocation_id":id, "function_id":name, "result":true})).await;
+        }
+
+        #[tokio::test]
+        async fn delayed_value_and_encoded_handlers_retain_their_checked_publication() {
+            ensure_default_meter();
+            let engine = Engine::new();
+            let ns = "selectors";
+            let effective = "tenant::select";
+            let (host, mut rx) = peer(&engine, ns, Some("tenant")).await;
+            let (caller, mut results) = peer(&engine, "clients", None).await;
+            let marked = json!({"id":"select", "request_format":{"type":"object", "properties":{
+                "cb":{"type":"string", "x-iii-function-ref":true}
+            }}});
+            let a = publish(&engine, &host, &mut rx, marked.clone()).await;
+            let first = engine.functions.get_handlers(ns, effective).unwrap();
+            assert!(
+                engine
+                    .fx_graphs
+                    .check_route(
+                        ns,
+                        effective,
+                        &first.0,
+                        None,
+                        RouteInput::Payload(&json!({}))
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+            // Pause after selection. The identical name and socket now publish B.
+            let b = publish(&engine, &host, &mut rx, marked).await;
+            let second = engine.functions.get_handlers(ns, effective).unwrap();
+            assert!(!Arc::ptr_eq(&first.0, &second.0));
+            for ((value, encoded), expected) in [(first, a), (second, b)] {
+                use crate::invocation::{Dispatch, ObserverDelivery};
+                use crate::observer::InvocationCtx;
+                use crate::protocol::{Activation, Caller};
+                // Both forms go through the activation runner using the captured pair.
+                for dispatch in [
+                    Dispatch::Value {
+                        handler: value.clone(),
+                        body: json!({}),
+                    },
+                    Dispatch::Encoded {
+                        handler: encoded.unwrap(),
+                        registration: value,
+                        body: EncodedJson::shared("{}".into()),
+                    },
+                ] {
+                    let id = Uuid::new_v4();
+                    let activation = Activation {
+                        observer_id: "listener".into(),
+                        activation_id: Some(id.to_string()),
+                    };
+                    let ctx = InvocationCtx::activation(Caller::default(), 1, activation);
+                    let mut delivery = ObserverDelivery::default();
+                    let run = engine.invocations.handle_activation(
+                        id,
+                        effective.into(),
+                        ns,
+                        dispatch,
+                        None,
+                        None,
+                        None,
+                        None,
+                        ctx,
+                        &mut delivery,
+                    );
+                    let mut run = Box::pin(run);
+                    assert!(futures::poll!(&mut run).is_pending());
+                    let frame = match rx.try_recv().expect("queued activation") {
+                        Outbound::Protocol(msg) => msg,
+                        Outbound::Invoke { frame, .. } => {
+                            serde_json::from_str(&frame.into_text()).unwrap()
+                        }
+                        other => panic!("unexpected activation: {other:?}"),
+                    };
+                    assert!(matches!(frame, Message::InvokeFunction {
+                        publication_id: Some(stamp), function_id, fx_context: None, data,
+                        activation: Some(activation), observe_depth: Some(1), ..
+                    } if stamp == expected && function_id == effective && data == json!({})
+                        && activation.observer_id == "listener"));
+                    answer(&engine, &host, id, effective).await;
+                    assert_eq!(run.await.unwrap().unwrap(), Some(json!(true)));
+                }
+            }
+            let request = Uuid::new_v4();
+            let mut invoke = json!({"type":"invokefunction", "function_id":effective, "namespace":ns,
+                "invocation_id":request, "publication_id":a, "data":{}});
+            // Even a caller that knows the actual old token cannot select A or stamp B.
+            for void in [false, true] {
+                if void {
+                    invoke["action"] = json!({"type":"void"});
+                }
+                send(&engine, &caller, invoke.clone()).await;
+                let Message::InvokeFunction {
+                    function_id,
+                    publication_id,
+                    fx_context,
+                    invocation_id: Some(id),
+                    ..
+                } = next_protocol_frame(&mut rx).await
+                else {
+                    panic!("expected B")
+                };
+                assert_eq!(function_id, effective);
+                assert_eq!(publication_id, Some(b));
+                assert!(fx_context.is_none());
+                answer(&engine, &host, id, effective).await;
+                if !void {
+                    assert!(
+                        matches!(next_protocol_frame(&mut results).await, Message::InvocationResult { invocation_id, error: None, .. } if invocation_id == request)
+                    );
+                }
+            }
+            assert!(results.try_recv().is_err());
+            invoke.as_object_mut().unwrap().remove("action");
+            invoke["data"] = json!({"cb":"no::such-function"});
+            send(&engine, &caller, invoke.clone()).await;
+            assert!(
+                matches!(next_protocol_frame(&mut results).await, Message::InvocationResult { error: Some(error), .. } if error.code == "FX_DENIED")
+            );
+            assert!(rx.try_recv().is_err());
+
+            // The now ordinary replacement is reachable by its legacy local id;
+            // the caller-supplied token still has no effect on its wire frame.
+            publish(&engine, &host, &mut rx, json!({"id":"select"})).await;
+            send(&engine, &caller, invoke).await;
+            assert!(
+                matches!(next_protocol_frame(&mut rx).await, Message::InvokeFunction { function_id, publication_id: None, fx_context: None, .. } if function_id == "select")
+            );
+        }
+
+        #[tokio::test]
+        async fn forwarding_keeps_the_path_but_dequeue_checks_a_fresh_publication_and_tree() {
+            use crate::engine::{ENQUEUE_PROVIDER_FUNCTION_ID, Handler};
+            ensure_default_meter();
+            let engine = Engine::new();
+            let (caller, mut results) = peer(&engine, "clients", None).await;
+            let (host, mut rx) = peer(&engine, "jobs", None).await;
+            let (queue, mut queued) = peer(&engine, "jobs", None).await;
+            let target = "jobs::run";
+            let a = publish(&engine, &host, &mut rx, json!({"id":target})).await;
+            send(
+                &engine,
+                &queue,
+                json!({"type":"registerfunction", "id":ENQUEUE_PROVIDER_FUNCTION_ID}),
+            )
+            .await;
+            let downstream = engine.clone();
+            engine.register_function_handler_ns(
+                "clients",
+                make_request("client::forward"),
+                Handler::new(move |body| {
+                    let downstream = downstream.clone();
+                    async move {
+                        match downstream
+                            .call_value_with_metadata_ns("jobs", target, body, None)
+                            .await
+                        {
+                            Ok(value) => FunctionResult::Success(value),
+                            Err(error) => FunctionResult::Failure(error),
+                        }
+                    }
+                }),
+            );
+            let scope = serde_json::from_value(json!({"origin":{"worker":"client"},"tiers":[{
+                "name":"reader", "grade":"declared", "effects":{"read":"all","connects":"all"}, "unknown":"all"
+            }]})).unwrap();
+            let parent = FxPath::try_from(vec![scope]).unwrap();
+            let lease = caller.fx_bindings.issue("clients", parent.clone()).unwrap();
+            let invoke = json!({"type":"invokefunction", "invocation_id":Uuid::new_v4(), "namespace":"clients",
+                "function_id":"client::forward", "fx_context":lease.reference(), "data":{}});
+            // A real reference and a known publication are not transferable to another socket.
+            let mut foreign = invoke.clone();
+            foreign["publication_id"] = json!(a);
+            send(&engine, &queue, foreign).await;
+            assert!(
+                matches!(next_protocol_frame(&mut queued).await, Message::InvocationResult { error: Some(error), .. } if error.code == "FX_DENIED")
+            );
+            send(&engine, &caller, invoke).await;
+            let Message::InvokeFunction {
+                invocation_id: Some(id),
+                publication_id: Some(stamp),
+                fx_context: Some(reference),
+                ..
+            } = next_protocol_frame(&mut rx).await
+            else {
+                panic!("expected forwarded delivery")
+            };
+            assert_eq!(stamp, a);
+            assert_eq!(
+                host.fx_bindings.resolve(Some(reference), "jobs").unwrap(),
+                Some(
+                    parent
+                        .entered("client::forward", false)
+                        .entered(target, true)
+                )
+            );
+            assert!(
+                host.fx_bindings
+                    .resolve(Some(reference), "clients")
+                    .is_err()
+            );
+            answer(&engine, &host, id, target).await;
+            assert!(matches!(
+                next_protocol_frame(&mut results).await,
+                Message::InvocationResult { error: None, .. }
+            ));
+
+            send(&engine, &caller, json!({"type":"invokefunction", "invocation_id":Uuid::new_v4(), "namespace":"jobs",
+                "function_id":target, "action":{"type":"enqueue","queue":"pending"}, "publication_id":a,
+                "fx_context":lease.reference(), "data":{"job":7}})).await;
+            let Message::InvokeFunction {
+                invocation_id: Some(id),
+                function_id,
+                publication_id: None,
+                fx_context: None,
+                data,
+                ..
+            } = next_protocol_frame(&mut queued).await
+            else {
+                panic!("expected ordinary queue provider call")
+            };
+            assert_eq!(function_id, ENQUEUE_PROVIDER_FUNCTION_ID);
+            assert_eq!(data["data"], json!({"job":7}));
+            assert!(data.get("publication_id").is_none() && data.get("fx_context").is_none());
+            assert!(rx.try_recv().is_err());
+            answer(&engine, &queue, id, &function_id).await;
+            assert!(matches!(
+                next_protocol_frame(&mut results).await,
+                Message::InvocationResult { error: None, .. }
+            ));
+            drop(lease);
+
+            // Deliver the stored target and input as the consumer does, after A is gone.
+            let b = publish(
+                &engine,
+                &host,
+                &mut rx,
+                json!({"id":target,"bound":"read-only"}),
+            )
+            .await;
+            send(&engine, &queue, json!({"type":"invokefunction", "invocation_id":Uuid::new_v4(),
+                "namespace":data["namespace"], "function_id":data["function_id"], "data":data["data"]})).await;
+            let Message::InvokeFunction {
+                invocation_id: Some(id),
+                publication_id: Some(stamp),
+                fx_context: Some(reference),
+                ..
+            } = next_protocol_frame(&mut rx).await
+            else {
+                panic!("expected new delivery")
+            };
+            assert_eq!(stamp, b);
+            let path = host
+                .fx_bindings
+                .resolve(Some(reference), "jobs")
+                .unwrap()
+                .unwrap();
+            assert_eq!(path.calls(), &[target.to_owned()]);
+            assert_eq!(path.as_ref().len(), 1);
+            assert_eq!(json!(path.as_ref()[0].origin()), json!({"bound":target}));
+            answer(&engine, &host, id, target).await;
+            assert!(matches!(
+                next_protocol_frame(&mut queued).await,
+                Message::InvocationResult { error: None, .. }
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn enqueue_action_routes_through_registered_queue_provider() {
         ensure_default_meter();
@@ -6472,6 +8738,8 @@ mod tests {
             .router_msg(
                 &worker,
                 &Message::InvokeFunction {
+                    publication_id: None,
+                    fx_context: None,
                     invocation_id: Some(invocation_id),
                     function_id: "harness::turn".to_string(),
                     data: json!({"session_id": "s1"}),
@@ -6568,6 +8836,8 @@ mod tests {
             .router_msg(
                 &worker,
                 &Message::InvokeFunction {
+                    publication_id: None,
+                    fx_context: None,
                     invocation_id: Some(invocation_id),
                     function_id: "harness::turn".to_string(),
                     data: json!({"session_id": "s1"}),
@@ -6632,6 +8902,8 @@ mod tests {
             .router_msg(
                 &worker,
                 &Message::InvokeFunction {
+                    publication_id: None,
+                    fx_context: None,
                     invocation_id: Some(uuid::Uuid::new_v4()),
                     function_id: "harness::turn".to_string(),
                     data: json!({"session_id": "s1"}),
@@ -6672,6 +8944,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn enqueue_action_preserves_provider_error_details() {
+        ensure_default_meter();
+        let engine = Engine::new();
+        let (tx, mut rx) = mpsc::channel::<Outbound>(8);
+        let worker = WorkerConnection::new(tx);
+        engine.register_function_handler(
+            make_request(super::ENQUEUE_PROVIDER_FUNCTION_ID),
+            super::Handler::new(|input| async move {
+                FunctionResult::Failure(crate::protocol::ErrorBody {
+                    details: input["data"]["details"].as_object().cloned().map(Box::new),
+                    ..crate::protocol::ErrorBody::new("provider_error", "test provider declined")
+                })
+            }),
+        );
+        for details in [json!(null), json!({}), json!({"nested": {"items": [1, 2]}})] {
+            let id = uuid::Uuid::new_v4();
+            engine
+                .router_msg(
+                    &worker,
+                    &Message::InvokeFunction {
+                        publication_id: None,
+                        fx_context: None,
+                        invocation_id: Some(id),
+                        function_id: "test::read".into(),
+                        data: json!({"details": details}),
+                        traceparent: None,
+                        baggage: None,
+                        action: Some(crate::protocol::CallAction::Enqueue {
+                            queue: "test".into(),
+                        }),
+                        metadata: None,
+                        namespace: None,
+                        caller: None,
+                        observe_depth: None,
+                        activation: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let Some(Outbound::Protocol(Message::InvocationResult {
+                invocation_id,
+                error: Some(error),
+                ..
+            })) = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+            else {
+                panic!("expected a provider error");
+            };
+            assert_eq!(invocation_id, id);
+            assert_eq!(error.code, "enqueue_error");
+            assert_eq!(
+                error.message,
+                crate::protocol::ErrorBody::new("provider_error", "test provider declined")
+                    .to_string()
+            );
+            assert_eq!(error.details.as_deref(), details.as_object());
+        }
+    }
+
+    #[tokio::test]
     async fn enqueue_action_fails_closed_without_queue_provider() {
         ensure_default_meter();
         let engine = Engine::new();
@@ -6682,6 +9015,8 @@ mod tests {
             .router_msg(
                 &worker,
                 &Message::InvokeFunction {
+                    publication_id: None,
+                    fx_context: None,
                     invocation_id: Some(uuid::Uuid::new_v4()),
                     function_id: "harness::turn".to_string(),
                     data: json!({"session_id": "s1"}),
@@ -6741,12 +9076,15 @@ mod tests {
                     code: "boom".to_string(),
                     message: "handler failed".to_string(),
                     stacktrace: None,
+                    details: None,
                 })
             }),
         );
 
         let invocation_id = uuid::Uuid::new_v4();
         let invoke_msg = Message::InvokeFunction {
+            publication_id: None,
+            fx_context: None,
             invocation_id: Some(invocation_id),
             function_id: "engine::failure".to_string(),
             data: json!({ "value": 2 }),
@@ -6800,6 +9138,8 @@ mod tests {
 
         let invocation_id = uuid::Uuid::new_v4();
         let invoke_msg = Message::InvokeFunction {
+            publication_id: None,
+            fx_context: None,
             invocation_id: Some(invocation_id),
             function_id: "engine::missing".to_string(),
             data: json!({}),
@@ -6852,6 +9192,8 @@ mod tests {
             .router_msg(
                 &worker,
                 &Message::InvokeFunction {
+                    publication_id: None,
+                    fx_context: None,
                     invocation_id: Some(uuid::Uuid::new_v4()),
                     function_id: "engine::register_trigger".to_string(),
                     data: json!({}),
@@ -6955,6 +9297,7 @@ mod tests {
                     code: "call_failed".to_string(),
                     message: "call handler failed".to_string(),
                     stacktrace: None,
+                    details: None,
                 })
             }),
         );
@@ -6992,6 +9335,7 @@ mod tests {
         let worker = WorkerConnection::new(tx);
 
         let register_message = Message::RegisterFunction {
+            publication_id: None,
             id: "external.without_module".to_string(),
             description: Some("external function".to_string()),
             request_format: None,
@@ -7008,6 +9352,8 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
+            effects: None,
         };
 
         engine
@@ -7104,6 +9450,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await;
 
@@ -7127,6 +9474,7 @@ mod tests {
 
         // Register a function
         let msg = Message::RegisterFunction {
+            publication_id: None,
             id: "to_remove".to_string(),
             description: None,
             request_format: None,
@@ -7137,6 +9485,8 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
+            effects: None,
         };
         engine
             .router_msg(&worker, &msg)
@@ -7179,6 +9529,7 @@ mod tests {
         // Register multiple functions via router_msg
         for name in &["cleanup_func_a", "cleanup_func_b", "cleanup_func_c"] {
             let msg = Message::RegisterFunction {
+                publication_id: None,
                 id: name.to_string(),
                 description: None,
                 request_format: None,
@@ -7189,6 +9540,8 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                bound: None,
+                effects: None,
             };
             engine
                 .router_msg(&worker, &msg)
@@ -7413,6 +9766,8 @@ mod tests {
             .router_msg(
                 &worker,
                 &Message::InvokeFunction {
+                    publication_id: None,
+                    fx_context: None,
                     invocation_id: Some(uuid::Uuid::new_v4()),
                     function_id: "svc::run".to_string(),
                     data: serde_json::json!({}),
@@ -7517,6 +9872,7 @@ mod tests {
                 code: "timeout".to_string(),
                 message: "Function timed out".to_string(),
                 stacktrace: None,
+                details: None,
             }),
             traceparent: None,
             baggage: None,
@@ -7568,6 +9924,7 @@ mod tests {
 
         // Register a function via the worker
         let msg = Message::RegisterFunction {
+            publication_id: None,
             id: "cleanup_func".to_string(),
             description: None,
             request_format: None,
@@ -7578,6 +9935,8 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
+            effects: None,
         };
         engine
             .router_msg(&worker, &msg)
@@ -7624,6 +9983,7 @@ mod tests {
         let old_worker = WorkerConnection::new(tx_old);
         engine.worker_registry.register_worker(old_worker.clone());
         let register_msg = Message::RegisterFunction {
+            publication_id: None,
             id: "shared_func".to_string(),
             description: None,
             request_format: None,
@@ -7634,6 +9994,8 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
+            effects: None,
         };
         engine
             .router_msg(&old_worker, &register_msg)
@@ -7723,6 +10085,7 @@ mod tests {
             .expect("initialize module");
 
         let make_msg = || Message::RegisterFunction {
+            publication_id: None,
             id: "external.shared".to_string(),
             description: Some("shared external".to_string()),
             request_format: None,
@@ -7739,6 +10102,8 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
+            effects: None,
         };
 
         let (tx_old, _rx_old) = mpsc::channel::<Outbound>(8);
@@ -7868,6 +10233,7 @@ mod tests {
             .router_msg(
                 &ws_worker,
                 &Message::RegisterFunction {
+                    publication_id: None,
                     id: "ws_fn".to_string(),
                     description: None,
                     request_format: None,
@@ -7878,6 +10244,8 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
+                    effects: None,
                 },
             )
             .await
@@ -7962,6 +10330,7 @@ mod tests {
                 .router_msg(
                     &old_worker,
                     &Message::RegisterFunction {
+                        publication_id: None,
                         id: "raced_fn".to_string(),
                         description: None,
                         request_format: None,
@@ -7972,6 +10341,8 @@ mod tests {
                         private: false,
                         observable: true,
                         observe: None,
+                        bound: None,
+                        effects: None,
                     },
                 )
                 .await
@@ -7993,6 +10364,7 @@ mod tests {
                     .router_msg(
                         &new_worker_for_register,
                         &Message::RegisterFunction {
+                            publication_id: None,
                             id: "raced_fn".to_string(),
                             description: None,
                             request_format: None,
@@ -8003,6 +10375,8 @@ mod tests {
                             private: false,
                             observable: true,
                             observe: None,
+                            bound: None,
+                            effects: None,
                         },
                     )
                     .await
@@ -8060,6 +10434,7 @@ mod tests {
             .router_msg(
                 &old_worker,
                 &Message::RegisterFunction {
+                    publication_id: None,
                     id: "fn1".to_string(),
                     description: None,
                     request_format: None,
@@ -8070,6 +10445,8 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
+                    effects: None,
                 },
             )
             .await
@@ -8118,6 +10495,7 @@ mod tests {
             .router_msg(
                 &new_worker,
                 &Message::RegisterFunction {
+                    publication_id: None,
                     id: "fn1".to_string(),
                     description: None,
                     request_format: None,
@@ -8128,6 +10506,8 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
+                    effects: None,
                 },
             )
             .await
@@ -8193,6 +10573,7 @@ mod tests {
             .router_msg(
                 &old_worker,
                 &Message::RegisterFunction {
+                    publication_id: None,
                     id: "reader_fn".to_string(),
                     description: None,
                     request_format: None,
@@ -8203,6 +10584,8 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
+                    effects: None,
                 },
             )
             .await
@@ -8357,6 +10740,7 @@ mod tests {
             let old_worker = WorkerConnection::new(tx_old);
             engine.worker_registry.register_worker(old_worker.clone());
             let reg_fn = Message::RegisterFunction {
+                publication_id: None,
                 id: "raced_fn".to_string(),
                 description: None,
                 request_format: None,
@@ -8367,6 +10751,8 @@ mod tests {
                 private: false,
                 observable: true,
                 observe: None,
+                bound: None,
+                effects: None,
             };
             engine
                 .router_msg(&old_worker, &reg_fn)
@@ -8448,6 +10834,7 @@ mod tests {
             .router_msg(
                 &worker_a,
                 &Message::RegisterFunction {
+                    publication_id: None,
                     id: "reg_hijacked".to_string(),
                     description: None,
                     request_format: None,
@@ -8458,6 +10845,8 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
+                    effects: None,
                 },
             )
             .await
@@ -8476,6 +10865,7 @@ mod tests {
             .router_msg(
                 &worker_b,
                 &Message::RegisterFunction {
+                    publication_id: None,
                     id: "reg_hijacked".to_string(),
                     description: None,
                     request_format: None,
@@ -8486,6 +10876,8 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
+                    effects: None,
                 },
             )
             .await
@@ -8570,6 +10962,7 @@ mod tests {
             .expect("initialize module");
 
         let make_msg = || Message::RegisterFunction {
+            publication_id: None,
             id: "ext_hijacked".to_string(),
             description: Some("hijacked external".to_string()),
             request_format: None,
@@ -8586,6 +10979,8 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
+            effects: None,
         };
 
         let (tx_a, _rx_a) = mpsc::channel::<Outbound>(8);
@@ -8854,6 +11249,7 @@ mod tests {
 
     fn register_function_msg(id: &str) -> Message {
         Message::RegisterFunction {
+            publication_id: None,
             id: id.to_string(),
             description: None,
             request_format: None,
@@ -8864,6 +11260,8 @@ mod tests {
             private: false,
             observable: true,
             observe: None,
+            bound: None,
+            effects: None,
         }
     }
 
@@ -9435,6 +11833,7 @@ mod tests {
             allow_function_registration: true,
             context: serde_json::json!({ "tenant": "acme" }),
             function_registration_prefix: None,
+            fx_seal: None,
         }
     }
 
@@ -9565,6 +11964,8 @@ mod tests {
         caller.receive_message_limit.store(1024, Ordering::Relaxed);
         target.receive_message_limit.store(1024, Ordering::Relaxed);
         let invoke = Message::InvokeFunction {
+            publication_id: None,
+            fx_context: None,
             invocation_id: Some(invocation_id),
             function_id: "target::fn".into(),
             data: serde_json::json!({ "payload": "x".repeat(4096) }),
@@ -9639,6 +12040,7 @@ mod tests {
             .router_msg(
                 &target,
                 &Message::RegisterFunction {
+                    publication_id: None,
                     id: "test::far".to_string(),
                     description: None,
                     request_format: None,
@@ -9649,6 +12051,8 @@ mod tests {
                     private: false,
                     observable: true,
                     observe: None,
+                    bound: None,
+                    effects: None,
                 },
             )
             .await
@@ -10002,20 +12406,23 @@ mod tests {
         );
     }
 
-    /// `observability::on-log` hands the debug log to any observer in any
-    /// namespace, so it shows nothing of a call to a function that refuses
-    /// observers. A function that does not, or that nobody registered, is logged.
+    /// The debug log exposes call content only for known, observable functions.
     #[tokio::test(flavor = "current_thread")]
     async fn the_debug_log_hides_the_calls_of_a_function_that_is_not_observable() {
         ensure_default_meter();
+        // With just one registered dispatch, tracing caches interest from the first
+        // thread to hit a callsite. Another router test may have no subscriber.
+        // Keep a second dispatch alive (not installed) so both interests are used.
+        let _other_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
         let (_guard, logs) = crate::deprecation::test_support::capture_at(tracing::Level::DEBUG);
         let engine = Engine::new();
-        let (tx, _host_rx) = mpsc::channel::<Outbound>(8);
+        let (tx, mut host_rx) = mpsc::channel::<Outbound>(8);
         let host = WorkerConnection::new(tx);
         engine.begin_namespace_resolution(&host);
         engine.resolve_connection_namespace(&host, "orders").await;
         engine.cancel_namespace_grace_timer(&host.id);
         let registration = |id: &str, observable| Message::RegisterFunction {
+            publication_id: None,
             id: id.to_string(),
             description: None,
             request_format: None,
@@ -10026,16 +12433,8 @@ mod tests {
             private: false,
             observable,
             observe: None,
-        };
-        let answer = |function_id: &str, output: &str| Message::InvocationResult {
-            invocation_id: uuid::Uuid::new_v4(),
-            function_id: function_id.to_string(),
-            result: Some(json!({ "secret": output })),
-            error: None,
-            traceparent: None,
-            baggage: None,
-            matched: None,
-            delivered: false,
+            bound: None,
+            effects: None,
         };
         for (id, observable) in [("vault::read-secret", false), ("orders::echo", true)] {
             engine
@@ -10043,64 +12442,96 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let (tx, _caller_rx) = mpsc::channel::<Outbound>(8);
-        let caller = WorkerConnection::new(tx);
-
-        for (function_id, shown) in [
-            ("vault::read-secret", false),
-            ("orders::echo", true),
-            // No registration, no flag: this may be a worker that is restarting.
-            ("orders::never-registered", false),
-        ] {
-            let input = format!("input-of-{function_id}");
-            let output = format!("output-of-{function_id}");
-            engine
-                .router_msg_owned(
-                    &caller,
-                    Message::InvokeFunction {
-                        invocation_id: None,
-                        function_id: function_id.to_string(),
-                        data: json!({ "auth": input }),
-                        traceparent: None,
-                        baggage: None,
-                        action: None,
-                        metadata: None,
-                        namespace: Some("orders".to_string()),
-                        caller: None,
-                        observe_depth: None,
-                        activation: None,
-                    },
-                )
-                .await
-                .unwrap();
-            engine
-                .router_msg_owned(&host, answer(function_id, &output))
-                .await
-                .unwrap();
-            let logs = logs.contents();
-            assert_eq!(logs.contains(&input), shown, "{function_id}: {logs}");
-            assert_eq!(logs.contains(&output), shown, "{function_id}: {logs}");
-        }
-
-        // A host with a registration prefix is invoked by, and answers with, the bare id.
-        let (tx, _prefixed_rx) = mpsc::channel::<Outbound>(8);
+        let (tx, mut prefixed_rx) = mpsc::channel::<Outbound>(8);
         let prefixed = WorkerConnection::with_session(tx, session_with_prefix("tenant"));
         engine
             .router_msg_owned(&prefixed, registration("read-secret", false))
             .await
             .unwrap();
-        engine
-            .router_msg_owned(
-                &prefixed,
-                answer("read-secret", "output-of-a-prefixed-host"),
-            )
-            .await
-            .unwrap();
+        let (tx, mut caller_rx) = mpsc::channel::<Outbound>(8);
+        let caller = WorkerConnection::new(tx);
 
-        let logs = logs.contents();
-        assert!(!logs.contains("output-of-a-prefixed-host"), "{logs}");
-        assert!(logs.contains(r#"payload="<not observable>""#), "{logs}");
-        assert!(logs.contains(r#"result="<not observable>""#), "{logs}");
+        for (namespace, function_id, local_id, shown) in [
+            (
+                "orders",
+                "vault::read-secret",
+                Some("vault::read-secret"),
+                false,
+            ),
+            ("orders", "orders::echo", Some("orders::echo"), true),
+            ("orders", "orders::never-registered", None, false),
+            (
+                DEFAULT_NAMESPACE,
+                "tenant::read-secret",
+                Some("read-secret"),
+                false,
+            ),
+        ] {
+            for failed in [false, true] {
+                let start = logs.contents().len();
+                let request = uuid::Uuid::new_v4();
+                let input = format!("sample-input-{function_id}");
+                let output = format!("sample-answer-{function_id}");
+                let call = serde_json::from_value(json!({
+                    "type": "invokefunction", "invocation_id": request,
+                    "namespace": namespace, "function_id": function_id, "data": {"sample": input}
+                }))
+                .unwrap();
+                engine.router_msg_owned(&caller, call).await.unwrap();
+
+                // Only an answer correlated with a real delivery reaches the result log.
+                // A missing registration has no delivery; its unsolicited reply is ignored.
+                let (responder, id, echoed) = if let Some(local_id) = local_id {
+                    let (peer, rx) = if namespace == DEFAULT_NAMESPACE {
+                        (&prefixed, &mut prefixed_rx)
+                    } else {
+                        (&host, &mut host_rx)
+                    };
+                    let Message::InvokeFunction {
+                        invocation_id: Some(id),
+                        function_id: echoed,
+                        ..
+                    } = next_protocol_frame(rx).await
+                    else {
+                        panic!("expected a delivery for {function_id}");
+                    };
+                    assert_eq!(echoed, local_id);
+                    (peer, id, echoed)
+                } else {
+                    (&host, request, function_id.to_owned())
+                };
+                let reply = Message::InvocationResult {
+                    invocation_id: id,
+                    function_id: echoed,
+                    result: (!failed).then(|| json!({"sample": output})),
+                    error: failed.then(|| crate::protocol::ErrorBody::new("sample", &output)),
+                    traceparent: None,
+                    baggage: None,
+                    matched: None,
+                    delivered: false,
+                };
+                engine.router_msg_owned(responder, reply).await.unwrap();
+                assert!(matches!(next_protocol_frame(&mut caller_rx).await,
+                    Message::InvocationResult { invocation_id, error, .. } if invocation_id == request && error.is_some() == (failed || local_id.is_none())));
+
+                let captured = logs.contents();
+                let event = &captured[start..];
+                assert_eq!(event.contains(&input), shown, "input: {function_id}");
+                assert_eq!(event.contains(&output), shown, "answer: {function_id}");
+                if !shown {
+                    assert!(
+                        event.contains(r#"payload="<not observable>""#),
+                        "input mask: {function_id}"
+                    );
+                    if local_id.is_some() {
+                        assert!(
+                            event.contains(r#"result="<not observable>""#),
+                            "result mask: {function_id}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// The worker's name and SDK reach the registry after the removed frame is
@@ -10168,6 +12599,7 @@ mod tests {
             request_format: None,
             response_format: None,
             metadata: None,
+            effects: None,
         };
         engine
             .functions

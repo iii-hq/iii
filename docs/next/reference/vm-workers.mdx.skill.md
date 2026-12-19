@@ -3,29 +3,29 @@
 # VM workers
 
 
-A VM worker is a container whose `scripts.build` is `iii call sandbox::build worker=<container>`
-and whose `scripts.run` is `iii call sandbox::start worker=<container>`. To set one up, see
+A VM worker is a container whose `scripts.build` is `iii call sandbox::build worker=<container>` and
+whose `scripts.run` is `iii call sandbox::start worker=<container>`. To set one up, see
 [Using iii / Compose](../using-iii/compose#vm-workers). For how its builds and runs behave, see
 [Understanding iii / Compose](../understanding-iii/compose#vm-workers).
 
 ## Which containers run in a VM
 
-| Rule | Error |
-| ---- | ----- |
-| `scripts.run: iii call sandbox::start` only on a `bundle` package, a `binary` package, or a `path://` with `runtime.base_image` | `SANDBOX_RUN_NOT_A_VM_WORKER` |
-| `scripts.run: iii call sandbox::start` on a `binary` package without `runtime.base_image` in its container | `SANDBOX_BINARY_WITHOUT_BASE_IMAGE` |
-| `runtime.base_image` with a `scripts.run` other than `iii call sandbox::start`, or a `scripts.build` other than `iii call sandbox::build` (`""` included) | `BASE_IMAGE_WITHOUT_VM` |
-| `runtime.base_image` that is not an image reference | `INVALID_BASE_IMAGE` |
-| `scripts.build: iii call sandbox::build` only together with `scripts.run: iii call sandbox::start` | `SANDBOX_BUILD_WITHOUT_RUN` |
-| `scripts.run: iii call sandbox::start` with a `scripts.build` other than `iii call sandbox::build` | `SANDBOX_RUN_WITHOUT_BUILD` |
-| `worker=` on either line names the container's own key | `SANDBOX_WORKER_MISMATCH` |
-| `iii call sandbox::start` on Windows | `SANDBOX_UNSUPPORTED_PLATFORM` (a bundle already fails at install with `BUNDLE_NEEDS_A_VM`) |
-| `command=<cmd>` on a bundle or a binary | Refused by `sandbox::start` with `SANDBOX_INVALID_REQUEST` |
+| Rule                                                                                                                                                      | Error                                                                                       |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `scripts.run: iii call sandbox::start` only on a `bundle` package, a `binary` package, or a `path://` with `runtime.base_image`                           | `SANDBOX_RUN_NOT_A_VM_WORKER`                                                               |
+| `scripts.run: iii call sandbox::start` on a `binary` package without `runtime.base_image` in its container                                                | `SANDBOX_BINARY_WITHOUT_BASE_IMAGE`                                                         |
+| `runtime.base_image` with a `scripts.run` other than `iii call sandbox::start`, or a `scripts.build` other than `iii call sandbox::build` (`""` included) | `BASE_IMAGE_WITHOUT_VM`                                                                     |
+| `runtime.base_image` that is not an image reference                                                                                                       | `INVALID_BASE_IMAGE`                                                                        |
+| `scripts.build: iii call sandbox::build` only together with `scripts.run: iii call sandbox::start`                                                        | `SANDBOX_BUILD_WITHOUT_RUN`                                                                 |
+| `scripts.run: iii call sandbox::start` with a `scripts.build` other than `iii call sandbox::build`                                                        | `SANDBOX_RUN_WITHOUT_BUILD`                                                                 |
+| `worker=` on either line names the container's own key                                                                                                    | `SANDBOX_WORKER_MISMATCH`                                                                   |
+| `iii call sandbox::start` on Windows                                                                                                                      | `SANDBOX_UNSUPPORTED_PLATFORM` (a bundle already fails at install with `BUNDLE_NEEDS_A_VM`) |
+| `command=<cmd>` on a bundle or a binary                                                                                                                   | Refused by `sandbox::start` with `SANDBOX_INVALID_REQUEST`                                  |
 
 Compose checks every rule but the last when it loads the file. `iii compose build` checks them too,
 with or without `--frozen`, before it downloads anything, so a CI job catches them without an
-engine. It skips the Windows rule, but that does not let Windows build a project with VM
-containers: the adapter package has no Windows build (see [Worker kinds](../using-iii/compose#worker-kinds)).
+engine. It skips the Windows rule, but that does not let Windows build a project with VM containers:
+the adapter package has no Windows build (see [Worker kinds](../using-iii/compose#worker-kinds)).
 
 A line counts as one of these when its first three words are `iii call sandbox::start` or
 `iii call sandbox::build`. Compose checks every rule when it loads the file, before any call.
@@ -69,8 +69,9 @@ A `binary` package runs its host build as a child process. It runs in a VM when 
 - **Host scripts.** On the host, a binary package may set `scripts` like any worker. `scripts.run`
   replaces the published executable, in the worker's usual working directory.
 - **Not on the host.** Unlike the manifest's key, the container's `runtime.base_image` never keeps a
-  worker on the host: with a `scripts.run` other than `iii call sandbox::start`, or a `scripts.build`
-  other than `iii call sandbox::build` (`""` included), it fails with `BASE_IMAGE_WITHOUT_VM`.
+  worker on the host: with a `scripts.run` other than `iii call sandbox::start`, or a
+  `scripts.build` other than `iii call sandbox::build` (`""` included), it fails with
+  `BASE_IMAGE_WITHOUT_VM`.
 
 ## The project tree
 
@@ -78,6 +79,7 @@ A `binary` package runs its host build as a child process. It runs in a VM when 
 my-project/
 ├── worker-compose.yaml
 ├── worker-compose.lock
+├── worker-clients/          # optional; each VM has it at the place of its path
 ├── .iii/                    # hidden from VMs by name
 │   ├── project.ini          # the project's id, written by iii project init
 │   ├── compose/             # Compose state and the project token; III_COMPOSE_STATE_DIR moves it
@@ -104,6 +106,11 @@ my-project/
 ~/.iii/sandbox/workers/      # adapter-owned: each VM's persistent data disk
 ```
 
+- `worker-clients/`, when it exists, reaches `iii call sandbox::build` and `iii call sandbox::start`
+  as `mounts`: the adapter mounts it read-only in the build VM and in the VM that runs. It needs an
+  adapter that advertises `worker.mounts` (sandbox contract 1.6). A worker in the compose folder
+  itself (`path://.`) gets no mount: its VM reads the library in the copy of the folder. Without the
+  folder, nothing is mounted. See [The library in a VM](#the-library-in-a-vm).
 - `.iii/workers/` and `.iii/build/` are always in the `.iii/` beside the compose file, also when
   `III_COMPOSE_STATE_DIR` moves Compose's state: the sandbox adapter reads only under the compose
   file's directory and the package cache. Nothing of Compose's lands at the project root, and a VM
@@ -128,15 +135,53 @@ my-project/
   (`III_PACKAGE_DIR`, Node's `require`, Python's `sys.path`) comes from the new tree until the
   container restarts.
 - When Compose copies a container's package directory again because it was missing or its record
-  could not be read, it deletes that container's host-build `build.json`, so the next start runs
-  the first build again. A package update keeps the record and rebuilds. A VM build keeps its
-  record: its image holds its own copy of the package.
+  could not be read, it deletes that container's host-build `build.json`, so the next start runs the
+  first build again. A package update keeps the record and rebuilds. A VM build keeps its record:
+  its image holds its own copy of the package.
 - The image is one file, `image.erofs`, never a directory tree: a Linux tree on a case-insensitive
   filesystem (APFS) would be corrupted.
 
 ```json .iii/workers/.packages.json
-{ "schema": 1, "containers": { "onboarding": { "name": "onboarding", "version": "0.2.0", "sha256": "sha256:8c3406..." } } }
+{
+  "schema": 1,
+  "containers": {
+    "onboarding": { "name": "onboarding", "version": "0.2.0", "sha256": "sha256:8c3406..." }
+  }
+}
 ```
+
+### The library in a VM
+
+The place of `worker-clients/` in a VM is the path from the worker folder to `worker-clients` on the
+host, read from `/workspace`, as in the VMs of [`fx::check`](./fx-check#worker-clients-in-a-vm).
+`/workspace/..` is `/`. So the install paths that `fx::generate` prints read the library in the VM.
+
+| Worker folder                             | The library in its VM                                                                            |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `workers/<w>`, or deeper                  | `/worker-clients`, a mount.                                                                      |
+| A package, `.iii/workers/<container>/`    | `/worker-clients`, a mount.                                                                      |
+| Out of the compose folder (`path://../w`) | The same relative path from `/workspace`: `../p/worker-clients` is `/p/worker-clients`, a mount. |
+| The compose folder (`path://.`)           | `/workspace/worker-clients`, in the copy of the folder. No mount.                                |
+
+- A mount is of the folder that `worker-clients` links to, when it is a link.
+- A JavaScript or TypeScript worker (`language`, else `runtime.kind`, of its `iii.worker.yaml`) with
+  a linked `worker-clients` also has the library at the place of the link's target, a second
+  read-only mount of the same folder: npm saves that path in `package.json` and `package-lock.json`.
+  With `worker-clients -> shared/clients`, a worker in `workers/<w>` has `/worker-clients` and
+  `/shared/clients`. The place must be free, as in `fx::check`: not in the place of the library or a
+  folder that contains it, not `/workspace`, and not a folder of the system. A place in `/workspace`
+  needs no mount: the target must read in the copy, as below.
+- A place in `/workspace` must read in the copy of the worker folder. `worker-clients` is a folder,
+  or relative links that stay in the folder, and no folder on the way is one that the copy leaves
+  out, such as `target`, `node_modules`, or a `build` folder at the root (the list is in
+  [What the guest sees](../understanding-iii/compose#what-the-guest-sees)). An absolute link, a link
+  out of the folder, or a link into `target/` does not read.
+- A mount place must pass the contract's rules: not at or under a folder of the system, such as
+  `/tmp/p/worker-clients` for a project in `/tmp` and a worker out of it.
+
+A VM that cannot have the library fails before its build and before its start, with `SPAWN_FAILED`.
+The message names the place and what to do. A stop does not check the library: the container's
+`post_run` runs.
 
 ## `build.json`
 
@@ -144,13 +189,22 @@ my-project/
 {
   "schema": 1,
   "container": "onboarding",
-  "source": { "kind": "package", "name": "onboarding", "version": "0.2.0", "sha256": "sha256:8c3406..." },
+  "source": {
+    "kind": "package",
+    "name": "onboarding",
+    "version": "0.2.0",
+    "sha256": "sha256:8c3406..."
+  },
   "command": "iii call sandbox::build worker=onboarding",
   "dependency_files": { "package.json": "sha256:2f1c...", "package-lock.json": "sha256:9a07..." },
   "image": {
     "file": "image.erofs",
     "build_id": "sha256:7d41...",
-    "base_image": { "declared": "docker.io/iiidev/node:latest", "reference": "docker.io/iiidev/node:latest", "digest": null },
+    "base_image": {
+      "declared": "docker.io/iiidev/node:latest",
+      "reference": "docker.io/iiidev/node:latest",
+      "digest": null
+    },
     "adapter": { "name": "sandbox-libkrun", "version": "0.5.0" },
     "contract": { "major": 1, "minor": 4 }
   },
@@ -184,55 +238,58 @@ relative to the compose file. A host build writes the same keys without `image`.
 
 ## Error codes
 
-| Code                                | When                                                                                                                                                                               |
-| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `VM_SCRIPTS_MISSING`                | `--frozen` on a file with containers to rewrite, or a start that reaches a container not rewritten yet. |
-| `SANDBOX_ADAPTER_NOT_DECLARED`      | `--frozen` on a project that needs the adapter and declares none. |
-| `SANDBOX_ADAPTER_TOO_OLD`           | The adapter is outside `^0.5` and Compose may not update it. |
-| `SANDBOX_BUILD_UNSUPPORTED`         | `sandbox::build` or `sandbox::start` with an adapter that does not advertise `worker.build`, or another feature a VM needs from contract 1.4. |
-| `SANDBOX_BINARY_UNSUPPORTED`        | `sandbox::build` or `sandbox::start` of a binary package, with an adapter that does not advertise `worker.binary`. |
-| `SANDBOX_RUN_NOT_A_VM_WORKER`       | `iii call sandbox::start` on a container that is not a bundle, a binary, or a `path://` with `runtime.base_image`. |
-| `SANDBOX_BINARY_WITHOUT_BASE_IMAGE` | `iii call sandbox::start` on a binary package whose container sets no `runtime.base_image`. |
-| `BASE_IMAGE_WITHOUT_VM`             | `runtime.base_image` on a container whose `scripts.run` or `scripts.build` keeps it on the host. |
-| `INVALID_BASE_IMAGE`                | `runtime.base_image` that is not an image reference. |
-| `SANDBOX_BUILD_WITHOUT_RUN`         | `iii call sandbox::build` without `iii call sandbox::start`. |
-| `SANDBOX_RUN_WITHOUT_BUILD`         | `iii call sandbox::start` with another `scripts.build` command. |
-| `SANDBOX_WORKER_MISMATCH`           | `worker=` on a VM container's `scripts.build` or `scripts.run` that is not the container's own key. Refused when the file loads and by `iii compose build`. |
-| `SANDBOX_UNSUPPORTED_PLATFORM`      | A container whose `scripts.run` is `iii call sandbox::start`, on Windows. |
-| `SANDBOX_INVALID_REQUEST`           | `sandbox::build` or `sandbox::start` with a request that does not read, such as a hand-run `sandbox::start` without `build_id`, or `command=` on a package. |
-| `SANDBOX_CONTRACT_UNSUPPORTED`      | The adapter implements another major version of the sandbox contract. |
-| `WORKER_EXITED`                     | The VM that `sandbox::start` follows exited with another code than `0`, or on a signal. `iii call` exits with `1`, and the container's `restart` policy applies. |
-| `BUILD_FAILED`                      | A first build or a package rebuild failed. Carries `{ code, message }`. |
-| `BUILD_INPUT_CHANGED`               | A build whose source was replaced while it built. Nothing is recorded. Build again. |
-| `TIMED_OUT`                         | A build that ran past `scripts.build_timeout`. The previous image stays. |
-| `OPERATION_CANCELLED`               | A cancelled `compose::build`, add, or update, or a VM build whose caller left: Compose stopped it, or `Ctrl+C` on a hand-run `iii call sandbox::build`. |
-| `INVALID_CONTAINER_KEY`             | A container key that cannot name `.iii/build/<key>/` and `.iii/workers/<key>/`.                                                                                                    |
+| Code                                | When                                                                                                                                                                  |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `VM_SCRIPTS_MISSING`                | `--frozen` on a file with containers to rewrite, or a start that reaches a container not rewritten yet.                                                               |
+| `SANDBOX_ADAPTER_NOT_DECLARED`      | `--frozen` on a project that needs the adapter and declares none.                                                                                                     |
+| `SANDBOX_ADAPTER_TOO_OLD`           | The adapter is outside `^0.5` and Compose may not update it.                                                                                                          |
+| `SANDBOX_BUILD_UNSUPPORTED`         | `sandbox::build` or `sandbox::start` with an adapter that does not advertise `worker.build`, or another feature a VM needs from contract 1.4.                         |
+| `SANDBOX_BINARY_UNSUPPORTED`        | `sandbox::build` or `sandbox::start` of a binary package, with an adapter that does not advertise `worker.binary`.                                                    |
+| `SANDBOX_MOUNTS_UNSUPPORTED`        | `sandbox::build` or `sandbox::start` of a VM that mounts `worker-clients/`, with an adapter that does not advertise `worker.mounts`. A `path://.` worker mounts none. |
+| `SANDBOX_RUN_NOT_A_VM_WORKER`       | `iii call sandbox::start` on a container that is not a bundle, a binary, or a `path://` with `runtime.base_image`.                                                    |
+| `SANDBOX_BINARY_WITHOUT_BASE_IMAGE` | `iii call sandbox::start` on a binary package whose container sets no `runtime.base_image`.                                                                           |
+| `BASE_IMAGE_WITHOUT_VM`             | `runtime.base_image` on a container whose `scripts.run` or `scripts.build` keeps it on the host.                                                                      |
+| `INVALID_BASE_IMAGE`                | `runtime.base_image` that is not an image reference.                                                                                                                  |
+| `SANDBOX_BUILD_WITHOUT_RUN`         | `iii call sandbox::build` without `iii call sandbox::start`.                                                                                                          |
+| `SANDBOX_RUN_WITHOUT_BUILD`         | `iii call sandbox::start` with another `scripts.build` command.                                                                                                       |
+| `SANDBOX_WORKER_MISMATCH`           | `worker=` on a VM container's `scripts.build` or `scripts.run` that is not the container's own key. Refused when the file loads and by `iii compose build`.           |
+| `SANDBOX_UNSUPPORTED_PLATFORM`      | A container whose `scripts.run` is `iii call sandbox::start`, on Windows.                                                                                             |
+| `SANDBOX_INVALID_REQUEST`           | `sandbox::build` or `sandbox::start` with a request that does not read, such as a hand-run `sandbox::start` without `build_id`, or `command=` on a package.           |
+| `SANDBOX_CONTRACT_UNSUPPORTED`      | The adapter implements another major version of the sandbox contract.                                                                                                 |
+| `WORKER_EXITED`                     | The VM that `sandbox::start` follows exited with another code than `0`, or on a signal. `iii call` exits with `1`, and the container's `restart` policy applies.      |
+| `BUILD_FAILED`                      | A first build or a package rebuild failed. Carries `{ code, message }`.                                                                                               |
+| `BUILD_INPUT_CHANGED`               | A build whose source was replaced while it built. Nothing is recorded. Build again.                                                                                   |
+| `TIMED_OUT`                         | A build that ran past `scripts.build_timeout`. The previous image stays.                                                                                              |
+| `OPERATION_CANCELLED`               | A cancelled `compose::build`, add, or update, or a VM build whose caller left: Compose stopped it, or `Ctrl+C` on a hand-run `iii call sandbox::build`.               |
+| `INVALID_CONTAINER_KEY`             | A container key that cannot name `.iii/build/<key>/` and `.iii/workers/<key>/`.                                                                                       |
 
 The sandbox adapter adds the S-codes [S507](../creating-workers/sandboxes#S507),
 [S508](../creating-workers/sandboxes#S508), and [S509](../creating-workers/sandboxes#S509).
 
 ## Log lines
 
-| Line                                                                                                                                                 | When                                                                                                 |
-| ---------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `<c>: no build yet; running scripts.build`                                                                                                           | A first build starts.                                                                                |
-| `<c>: package changed (<old> -> <new>); rebuilding`                                                                                                  | A package update rebuilds the container.                                                             |
-| `<c>: its build is a host build, and scripts.build now builds a VM image; rebuilding`                                                                | A host build is rebuilt as a VM image.                                                               |
-| `<c>: its build is a VM image, and scripts.build now runs on the host; rebuilding`                                                                   | A VM image is rebuilt on the host.                                                                   |
-| ``<c>: dependencies changed since the last build (<files>); run `iii call compose::build worker=<c>` `` | A dependency file changed since the last build. |
-| ``<c>: base image changed since the last build (<old> -> <new>); run `iii call compose::build worker=<c>` `` | `runtime.base_image` changed since the last build. A side without one reads `the adapter's default`. |
-| `<c>: migrated to the explicit VM mode (scripts.build/scripts.run: iii call sandbox::...)` | Compose rewrote a VM container of a file from an older release. |
-| `<c>: scripts.run now runs inside the VM (iii call sandbox::start command=...); to keep it on the host, set scripts.build ("" when there is nothing to build)` | Warning: the rewrite wrapped a `scripts.run` command. |
-| `migration due: <c>, <c>; the next up rewrites them` | Warning from `compose::validate`. |
-| `<c>: kept the pre-build data disk at <path>` | The adapter kept the data disk of a VM from an older release. In the container's logs and the adapter's log. |
-| `sandbox::start: reattached to VM <vm_id> instance <n>` | `sandbox::start` found the VM of the same state running, and follows it. |
-| `<c>: removed the VM state of <key>; kept its data in <paths>; a container added again as <c> boots with it` | `compose::remove` without `prune`. |
-| `<package>: the guest runs <executable> from <dir>` | The executable chosen for a binary package, in its build output. |
-| `<c>: removed the VM state and data of <key>` | `compose::remove prune=true`. |
-| `<c>: kept VM <vm_id>: <adapter> <version> cannot keep its data (no worker.prune); its state stays in ~/.iii/sandbox/workers/<vm_id>, and a container added again as <c> boots with it` | `compose::remove` without `prune`, with an adapter lacking `worker.prune`. Nothing is deleted. |
+| Line                                                                                                                                                                                    | When                                                                                                         |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `<c>: no build yet; running scripts.build`                                                                                                                                              | A first build starts.                                                                                        |
+| `<c>: package changed (<old> -> <new>); rebuilding`                                                                                                                                     | A package update rebuilds the container.                                                                     |
+| `<c>: its build is a host build, and scripts.build now builds a VM image; rebuilding`                                                                                                   | A host build is rebuilt as a VM image.                                                                       |
+| `<c>: its build is a VM image, and scripts.build now runs on the host; rebuilding`                                                                                                      | A VM image is rebuilt on the host.                                                                           |
+| ``<c>: dependencies changed since the last build (<files>); run `iii call compose::build worker=<c>` ``                                                                                 | A dependency file changed since the last build.                                                              |
+| ``<c>: base image changed since the last build (<old> -> <new>); run `iii call compose::build worker=<c>` ``                                                                            | `runtime.base_image` changed since the last build. A side without one reads `the adapter's default`.         |
+| `<c>: migrated to the explicit VM mode (scripts.build/scripts.run: iii call sandbox::...)`                                                                                              | Compose rewrote a VM container of a file from an older release.                                              |
+| `<c>: scripts.run now runs inside the VM (iii call sandbox::start command=...); to keep it on the host, set scripts.build ("" when there is nothing to build)`                          | Warning: the rewrite wrapped a `scripts.run` command.                                                        |
+| `migration due: <c>, <c>; the next up rewrites them`                                                                                                                                    | Warning from `compose::validate`.                                                                            |
+| `<c>: kept the pre-build data disk at <path>`                                                                                                                                           | The adapter kept the data disk of a VM from an older release. In the container's logs and the adapter's log. |
+| `sandbox::start: reattached to VM <vm_id> instance <n>`                                                                                                                                 | `sandbox::start` found the VM of the same state running, and follows it.                                     |
+| `<c>: removed the VM state of <key>; kept its data in <paths>; a container added again as <c> boots with it`                                                                            | `compose::remove` without `prune`.                                                                           |
+| `<package>: the guest runs <executable> from <dir>`                                                                                                                                     | The executable chosen for a binary package, in its build output.                                             |
+| `<c>: removed the VM state and data of <key>`                                                                                                                                           | `compose::remove prune=true`.                                                                                |
+| `<c>: kept VM <vm_id>: <adapter> <version> cannot keep its data (no worker.prune); its state stays in ~/.iii/sandbox/workers/<vm_id>, and a container added again as <c> boots with it` | `compose::remove` without `prune`, with an adapter lacking `worker.prune`. Nothing is deleted.               |
 
 ## Sandbox adapter
 
 `sandbox-libkrun` 0.5.0 is the first release with sandbox contract 1.4: `worker.build`,
 `worker.binary`, and `worker.prune`. Compose needs that contract for VM workers, and
-`compose::update` moves the adapter container only within `^0.5`.
+`compose::update` moves the adapter container only within `^0.5`. A VM that mounts `worker-clients/`
+also needs `worker.mounts`, from sandbox contract 1.6: see
+[The library in a VM](#the-library-in-a-vm).

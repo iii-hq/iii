@@ -2040,6 +2040,7 @@ mod tests {
                     Err(iii_sdk::Error::Remote {
                         code: "UNAUTHENTICATED".into(),
                         message: "This API key was revoked.".into(),
+                        details: None,
                         stacktrace: Some(r#"{"status":401,"body":{}}"#.into()),
                     })
                 });

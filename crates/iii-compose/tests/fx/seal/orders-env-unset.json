@@ -1,0 +1,26 @@
+{
+  "about": "An unset key with no default is a diagnostic; the recorded host is not a fallback.",
+  "interface_file": "../orders/interface.json",
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "key_unset",
+        "function": "orders::fulfil",
+        "item": 2,
+        "effect": "orders:CARRIER_URL",
+        "key": {
+          "env": "CARRIER_URL"
+        }
+      },
+      {
+        "code": "key_unset",
+        "function": "orders::ship",
+        "item": 0,
+        "effect": "orders:CARRIER_URL",
+        "key": {
+          "env": "CARRIER_URL"
+        }
+      }
+    ]
+  }
+}

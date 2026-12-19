@@ -459,7 +459,7 @@ func TestInferSchemaRecursiveShape(t *testing.T) {
 	props, _ := schema["properties"].(map[string]any)
 	jsonEqual(t, mustJSON(t, props["caller"]), `{"$ref":"#/$defs/Caller"}`)
 	// ErrorBody is not recursive: still inline.
-	jsonEqual(t, mustJSON(t, props["error"]), `{"properties":{"code":{"type":"string"},"message":{"type":"string"},"stacktrace":{"type":"string"}},"additionalProperties":false,"type":"object","required":["code","message"]}`)
+	jsonEqual(t, mustJSON(t, props["error"]), `{"properties":{"code":{"type":"string"},"message":{"type":"string"},"stacktrace":{"type":"string"},"details":{"type":"object","additionalProperties":true}},"additionalProperties":false,"type":"object","required":["code","message"]}`)
 	defs, _ := schema["$defs"].(map[string]any)
 	jsonEqual(t, mustJSON(t, defs["Caller"]), `{"properties":{"worker_id":{"type":"string"},"worker_name":{"type":"string"},"function_id":{"type":"string"},"invocation_id":{"type":"string"},"parent":{"$ref":"#/$defs/Caller"}},"additionalProperties":false,"type":"object"}`)
 }

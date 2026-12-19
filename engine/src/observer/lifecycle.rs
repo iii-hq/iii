@@ -344,7 +344,7 @@ pub(crate) struct Flags {
 impl Flags {
     /// The state these facts give, and why. Nothing is allocated: the
     /// reason is built from [`Why`] when it is read.
-    fn state(&self) -> (ObserverState, Why) {
+    fn state(&self, fx_denied: bool) -> (ObserverState, Why) {
         if self.disposed.is_some() {
             return (ObserverState::Disposed, Why::Disposed);
         }
@@ -365,6 +365,9 @@ impl Flags {
             };
             return (state, Why::TargetUnavailable);
         }
+        if fx_denied {
+            return (ObserverState::Pending, Why::FxDenied);
+        }
         if !self.owner_acked {
             // Waiting for the owner's `observerack`.
             return (ObserverState::Pending, Why::Nothing);
@@ -374,9 +377,8 @@ impl Flags {
 }
 
 /// Why an observer is in its state: what its state reason is built from
-/// ([`Observer::reason`]). Each names one reason code, so two observers'
-/// reasons have the same code exactly when their `Why` is the same (a
-/// disposal or a failure is recorded once and never changes).
+/// ([`Observer::reason`]). The reason for a fixed `Why` stays the same,
+/// except for `FxDenied`, whose policy error may change on recheck.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Why {
     /// No reason: `active`, or `pending` its owner's ack.
@@ -391,10 +393,13 @@ enum Why {
     OwnerUnavailable,
     /// `TARGET_UNAVAILABLE`.
     TargetUnavailable,
+    /// `status.fx_pending`: retryable when endpoint evidence or policy changes.
+    FxDenied,
 }
 
 struct Status {
     flags: Flags,
+    fx_pending: Option<ErrorBody>,
     state: ObserverState,
     why: Why,
     /// Who observes, read with the state (a transition tells this
@@ -403,12 +408,34 @@ struct Status {
 }
 
 impl Status {
+    fn refresh_fx(&mut self, registry: &ObserverRegistry, observer: &Observer) -> bool {
+        let previous = self.fx_pending.take();
+        self.fx_pending = if self.flags.observing_connected
+            && self.flags.function_available
+            && self.flags.target_available
+            && self.flags.failed.is_none()
+            && self.flags.disposed.is_none()
+        {
+            registry.pending_fx_reason(observer, self.observing.connection)
+        } else {
+            None
+        };
+        match (previous.as_ref(), self.fx_pending.as_ref()) {
+            (Some(old), Some(new)) => {
+                old.code != new.code || old.message != new.message || old.details != new.details
+            }
+            (None, None) => false,
+            _ => true,
+        }
+    }
+
     /// The state reason of `observer`, whose status this is.
     fn reason(&self, observer: &Observer) -> Option<ErrorBody> {
         match self.why {
             Why::Nothing => None,
             Why::Disposed => self.flags.disposed.as_deref().cloned(),
             Why::Failed => self.flags.failed.as_deref().cloned(),
+            Why::FxDenied => self.fx_pending.clone(),
             Why::Disconnected => Some(ErrorBody::new(
                 observe_codes::OBSERVER_DISCONNECTED,
                 "the observing worker disconnected; the observer is kept until it reattaches or \
@@ -437,6 +464,7 @@ impl Status {
             Why::Nothing => false,
             Why::Disposed => self.flags.disposed.as_ref().is_some_and(|r| r.code == code),
             Why::Failed => self.flags.failed.as_ref().is_some_and(|r| r.code == code),
+            Why::FxDenied => self.fx_pending.as_ref().is_some_and(|r| r.code == code),
             Why::Disconnected => code == observe_codes::OBSERVER_DISCONNECTED,
             Why::OwnerUnavailable => code == observe_codes::OWNER_UNAVAILABLE,
             Why::TargetUnavailable => code == observe_codes::TARGET_UNAVAILABLE,
@@ -462,6 +490,17 @@ pub(crate) struct Observing {
     /// after that answer, in order. `false` from a `Reattach` until the
     /// replay is answered.
     pub answered: bool,
+}
+
+impl Observing {
+    /// The observing worker: its connection, name and namespace.
+    pub(crate) fn worker(&self) -> super::context::ObservingWorker {
+        super::context::ObservingWorker {
+            connection: self.connection,
+            name: self.worker_name.clone(),
+            namespace: self.namespace.clone(),
+        }
+    }
 }
 
 /// Disposed observers remembered at most (see `Tombstone`).
@@ -670,6 +709,8 @@ pub(crate) struct FailureCounters {
     /// The target was gone when the activation started, or went away before
     /// answering.
     pub target_unavailable: AtomicU64,
+    /// The observer's FX policy did not authorize delivery.
+    pub fx_denied: AtomicU64,
     /// The target answered with an error.
     pub target_error: AtomicU64,
 }
@@ -694,6 +735,7 @@ pub(crate) mod failure_reasons {
     pub const TIMEOUT: &str = "TIMEOUT";
     pub const TARGET_UNAVAILABLE: &str = "TARGET_UNAVAILABLE";
     pub const TARGET_ERROR: &str = "TARGET_ERROR";
+    pub const FX_DENIED: &str = "FX_DENIED";
 }
 
 impl FailureCounters {
@@ -701,6 +743,7 @@ impl FailureCounters {
         let counter = match reason {
             failure_reasons::TIMEOUT => &self.timeout,
             failure_reasons::TARGET_UNAVAILABLE => &self.target_unavailable,
+            failure_reasons::FX_DENIED => &self.fx_denied,
             _ => &self.target_error,
         };
         counter.fetch_add(1, Ordering::Relaxed);
@@ -714,6 +757,7 @@ impl FailureCounters {
                 &self.target_unavailable,
             ),
             (failure_reasons::TARGET_ERROR, &self.target_error),
+            (failure_reasons::FX_DENIED, &self.fx_denied),
         ]
         .into_iter()
         .map(|(reason, count)| (reason.to_string(), count.load(Ordering::Relaxed)))
@@ -741,16 +785,23 @@ pub(crate) struct Announcement {
 /// activation costs a pointer, not a copy of the event.
 pub(crate) struct PendingActivation {
     pub event: Arc<Completed>,
+    pub(super) fx_activation_id: Option<String>,
     /// Set while it waits in a queue: the event is charged to the queues'
     /// budget until then.
     queued: Option<Arc<QueueBudget>>,
 }
 
 impl PendingActivation {
+    pub(super) fn with_fx_activation_id(mut self, id: Option<String>) -> Self {
+        self.fx_activation_id = id;
+        self
+    }
+
     /// One that starts now.
     pub(crate) fn running(event: Arc<Completed>) -> Self {
         Self {
             event,
+            fx_activation_id: None,
             queued: None,
         }
     }
@@ -759,6 +810,7 @@ impl PendingActivation {
     pub(crate) fn queued(event: Arc<Completed>, budget: Arc<QueueBudget>) -> Self {
         Self {
             event,
+            fx_activation_id: None,
             queued: Some(budget),
         }
     }
@@ -892,6 +944,7 @@ impl Observer {
             warnings: new.warnings,
             status: Lock::new(Status {
                 flags: new.flags,
+                fx_pending: None,
                 state: ObserverState::Pending,
                 why: Why::Nothing,
                 observing: new.observing,
@@ -916,7 +969,7 @@ impl Observer {
         }
         {
             let status = observer.status.get_mut();
-            let (state, why) = status.flags.state();
+            let (state, why) = status.flags.state(status.fx_pending.is_some());
             if state == ObserverState::Active {
                 status.flags.activated_once = true;
                 *observer.active.get_mut() = true;
@@ -1005,14 +1058,27 @@ impl Observer {
         self.status.read().flags.disposed.is_some()
     }
 
-    /// Runs `f` with the state and what builds its reason, holding the
-    /// status lock: no transition happens meanwhile.
-    pub(crate) fn with_state<R>(
+    /// Index and report creation under the same lock used by tier and endpoint
+    /// changes. A concurrent change either sees the new observer or is picked
+    /// up by the recheck after indexing.
+    pub(super) fn with_initial_state<R>(
         &self,
-        f: impl FnOnce(&ObserverState, &dyn Fn() -> Option<ErrorBody>) -> R,
-    ) -> R {
-        let status = self.status.write();
-        f(&status.state, &|| status.reason(self))
+        registry: &ObserverRegistry,
+        index: impl FnOnce() -> bool,
+        report: impl FnOnce(&ObserverState, &dyn Fn() -> Option<ErrorBody>) -> R,
+    ) -> Option<R> {
+        let mut status = self.status.write();
+        if !index() {
+            return None;
+        }
+        status.refresh_fx(registry, self);
+        let (state, why) = status.flags.state(status.fx_pending.is_some());
+        let active = state == ObserverState::Active;
+        status.flags.activated_once = active;
+        self.active.store(active, Ordering::Release);
+        status.state = state;
+        status.why = why;
+        Some(report(&status.state, &|| status.reason(self)))
     }
 
     /// State and reason read together.
@@ -1029,14 +1095,6 @@ impl Observer {
     /// [`Self::observing`].
     pub(crate) fn observing_connection(&self) -> Uuid {
         self.status.read().observing.connection
-    }
-
-    /// The observing connection's session, read without copying the rest of
-    /// [`Self::observing`]: what each activation runs with.
-    pub(crate) fn observing_session(
-        &self,
-    ) -> Option<Arc<crate::workers::worker::rbac_session::Session>> {
-        self.status.read().observing.session.clone()
     }
 
     /// Its counters, to count with: made the first time.
@@ -1324,6 +1382,74 @@ impl ObserverRegistry {
         }
     }
 
+    pub(super) fn update_with_fx(&self, observer: &Arc<Observer>, change: impl FnOnce(&mut Flags)) {
+        if let Some(transition) = self.transition_with_fx(observer, change) {
+            self.settle(observer, transition);
+        }
+    }
+
+    pub(super) fn transition_with_fx(
+        &self,
+        observer: &Arc<Observer>,
+        change: impl FnOnce(&mut Flags),
+    ) -> Option<Transition> {
+        let mut status = observer.status.write();
+        change(&mut status.flags);
+        let fx_reason_changed = status.refresh_fx(self, observer);
+        self.transition_locked(observer, &mut status, true, fx_reason_changed)
+    }
+
+    pub(crate) fn refresh_pending_fx(&self, connection: Uuid) {
+        for observer in self.observing_for(connection) {
+            self.refresh_pending_fx_observer(&observer, |status| {
+                status.observing.connection == connection
+            });
+        }
+    }
+
+    /// Rechecks denied targets after their namespace's graph changes. A
+    /// target can earn a new grade or effect set without being republished.
+    pub(crate) fn refresh_pending_fx_in_namespace(&self, namespace: &str) {
+        if !self
+            .deps
+            .get()
+            .is_some_and(|deps| deps.workers.has_fx_scope() || deps.fx.has_policy())
+        {
+            return;
+        }
+        // The status lock precedes the target index when indexing. Take a
+        // snapshot here so rechecks and settlement hold no index guards.
+        let mut candidates = Vec::new();
+        for entry in self
+            .by_target
+            .iter()
+            .filter(|entry| entry.key().0 == namespace)
+        {
+            candidates.extend(entry.iter().map(|held| held.0.clone()));
+        }
+        for observer in candidates {
+            self.refresh_pending_fx_observer(&observer, |status| status.why == Why::FxDenied);
+        }
+    }
+
+    fn refresh_pending_fx_observer(
+        &self,
+        observer: &Arc<Observer>,
+        should_refresh: impl FnOnce(&Status) -> bool,
+    ) {
+        let transition = {
+            let mut status = observer.status.write();
+            if status.state != ObserverState::Pending || !should_refresh(&status) {
+                return;
+            }
+            let fx_reason_changed = status.refresh_fx(self, observer);
+            self.transition_locked(observer, &mut status, true, fx_reason_changed)
+        };
+        if let Some(transition) = transition {
+            self.settle(observer, transition);
+        }
+    }
+
     /// The part of [`Self::update`] done under `observer`'s status lock:
     /// applies `change`, re-derives the state and, on a change, tells the
     /// observing worker (`observerstatechanged`) and hands
@@ -1349,31 +1475,36 @@ impl ObserverRegistry {
         tell: bool,
     ) -> Option<Transition> {
         let mut status = observer.status.write();
-        self.transition_locked(observer, &mut status, change, tell)
+        change(&mut status.flags);
+        self.transition_locked(observer, &mut status, tell, false)
     }
 
-    /// [`Self::transition_telling`] under the status lock the caller holds.
+    /// Derives and reports the transition after the caller updates the flags
+    /// and, when rechecking policy, refreshes the FX reason.
     fn transition_locked(
         &self,
         observer: &Arc<Observer>,
         status: &mut Status,
-        change: impl FnOnce(&mut Flags),
         tell: bool,
+        fx_reason_changed: bool,
     ) -> Option<Transition> {
-        change(&mut status.flags);
-        let (state, why) = status.flags.state();
-        if state == status.state && why == status.why {
+        let (state, why) = status.flags.state(status.fx_pending.is_some());
+        let state_changed = state != status.state;
+        let reason_changed = why != status.why || (why == Why::FxDenied && fx_reason_changed);
+        if !state_changed && !reason_changed {
             return None;
         }
         let was_active = status.state == ObserverState::Active;
-        self.state_counts.leave(&status.state);
-        self.state_counts.enter(&state);
-        if state == ObserverState::Active {
-            status.flags.activated_once = true;
+        if state_changed {
+            self.state_counts.leave(&status.state);
+            self.state_counts.enter(&state);
+            if state == ObserverState::Active {
+                status.flags.activated_once = true;
+            }
+            observer
+                .active
+                .store(state == ObserverState::Active, Ordering::Release);
         }
-        observer
-            .active
-            .store(state == ObserverState::Active, Ordering::Release);
         status.state = state.clone();
         status.why = why;
         let unqueued = self.observer_changed(observer, &state, &|| status.reason(observer));
@@ -1517,24 +1648,18 @@ impl ObserverRegistry {
         if status.flags.disposed.is_none()
             && let Some(failed) = status.flags.failed.clone()
         {
-            let transition = self.transition_locked(
-                observer,
-                &mut status,
-                |flags| {
-                    flags.disposed = Some(
-                        REFUSED
-                            .get_or_init(|| {
-                                Arc::new(ErrorBody::new(
-                                    observe_codes::UNOBSERVED,
-                                    "its replayed observe was refused with its error",
-                                ))
-                            })
-                            .clone(),
-                    );
-                    flags.tombstone = false;
-                },
-                false,
+            status.flags.disposed = Some(
+                REFUSED
+                    .get_or_init(|| {
+                        Arc::new(ErrorBody::new(
+                            observe_codes::UNOBSERVED,
+                            "its replayed observe was refused with its error",
+                        ))
+                    })
+                    .clone(),
             );
+            status.flags.tombstone = false;
+            let transition = self.transition_locked(observer, &mut status, false, false);
             drop(status);
             if let Some(transition) = transition {
                 self.settle(observer, transition);
@@ -1896,6 +2021,7 @@ mod tests {
             workers,
             Arc::downgrade(&invocations),
             Arc::new(DashMap::new()),
+            Arc::default(),
         );
 
         // The first fills the connection's channel; the rest wait in its

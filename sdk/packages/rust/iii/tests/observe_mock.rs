@@ -146,8 +146,12 @@ async fn hosted(
     observers: Value,
 ) -> FunctionRef {
     let function = iii.register_function(id, registration);
-    frame(mock, registered(id)).await;
-    confirm(mock, id, 1, true, observers);
+    let registration = frame(mock, registered(id)).await;
+    if let Some(token) = registration.get("publication_id") {
+        mock.send_to_client(json!({"type":"functionregistered", "id":id, "revision":1, "local_dispatch":true, "observers":observers, "publication_id":token}));
+    } else {
+        confirm(mock, id, 1, true, observers);
+    }
     until("local dispatch", || function.local_dispatch_active()).await;
     function
 }
@@ -201,6 +205,280 @@ async fn answer_to(mock: &MockEngine, invocation_id: &str) -> Value {
 }
 
 // ───────────────────────────── features ──────────────────────────────────
+#[tokio::test]
+async fn restricted_response_streams_use_the_handler_binding() {
+    let mock = MockEngine::start().await;
+    let iii = worker(&mock, "streams");
+    frame(&mock, |m| m["function_id"] == "engine::workers::register").await;
+    hello_with(
+        &mock,
+        json!([
+            "observe.v2",
+            "local-dispatch.v1",
+            "fx.context.v1",
+            "fx.publication.v1"
+        ]),
+    );
+    until("the FX hello", || {
+        iii.engine_supports_observe() == Some(true)
+    })
+    .await;
+    let result = || json!({"source":iii_sdk::InputStream::from_bytes("result")});
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    hosted(
+        &mock,
+        &iii,
+        "fx::source",
+        RegisterFunction::new(move |_: Value| {
+            let value = result();
+            tx.send(value["source"].clone()).unwrap();
+            Ok::<_, Error>(value)
+        }),
+        json!([]),
+    )
+    .await;
+    iii.on_observation_deliver_for("fx::hook", move |_: Call, _: Vec<Observer>| async move {
+        Ok(result())
+    });
+    hosted(&mock, &iii, "fx::hook", echo(), json!([])).await;
+    let reference = "10000000-0000-4000-8000-000000000001";
+    let source = frame(&mock, registered("fx::source")).await["publication_id"].clone();
+    let hook = frame(&mock, registered("fx::hook")).await["publication_id"].clone();
+    for (target, publication) in [("fx::source", &source), ("fx::hook", &hook)] {
+        mock.clear();
+        let id = uuid::Uuid::new_v4().to_string();
+        mock.send_to_client(json!({"type":"invokefunction","function_id":target,"invocation_id":id,"data":{},"fx_context":reference,"publication_id":publication}));
+        let pipe = frame(&mock, |f| f["function_id"] == "engine::channels::create").await;
+        assert_eq!(pipe["fx_context"], reference);
+        mock.send_to_client(json!({"type":"invocationresult","function_id":"engine::channels::create","invocation_id":pipe["invocation_id"],"error":{"code":"TEST","message":"no pipe"}}));
+        let answer = answer_to(&mock, &id).await;
+        assert_eq!(answer["error"]["code"], "TEST");
+        assert!(answer.get("fx_context").is_none());
+    }
+    rx.recv().await.unwrap();
+    mock.clear();
+    mock.send_to_client(json!({"type":"invokefunction","function_id":"fx::source","data":{},"fx_context":reference,"publication_id":source}));
+    let token = tokio::time::timeout(WAIT, rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    // A marker round trip lets the void invocation finish before inspecting it.
+    let marker = uuid::Uuid::new_v4().to_string();
+    mock.send_to_client(json!({"type":"invokefunction","function_id":"fx::missing","invocation_id":marker,"data":{}}));
+    answer_to(&mock, &marker).await;
+    assert!(serde_json::from_value::<iii_sdk::InputStream>(token).is_err());
+    assert_eq!(invocations(&mock), 0);
+    iii.shutdown_async().await;
+}
+
+#[tokio::test]
+async fn deliver_hook_forwards_or_replaces_the_complete_error() {
+    let mock = MockEngine::start().await;
+    let iii = worker(&mock, "errors");
+    connected(&mock, &iii, true).await;
+    iii.on_observation_deliver_for("fx::error", |call: Call, _: Vec<Observer>| async move {
+        let mut body = call.handler_error.unwrap();
+        if call.input["replace"] == true {
+            body.details = Some(serde_json::from_value(json!({"origin": "hook"})).unwrap());
+            body.stacktrace = Some("hook trace".into());
+        }
+        Err(body.into())
+    });
+    hosted(
+        &mock,
+        &iii,
+        "fx::error",
+        RegisterFunction::new(|v: Value| {
+            let body: iii_sdk::protocol::ErrorBody =
+                serde_json::from_value(v["error"].clone()).unwrap();
+            Err::<Value, Error>(body.into())
+        }),
+        json!([]),
+    )
+    .await;
+    let cases: Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/fx/error-details-cases.json"
+    ))
+    .unwrap();
+    for case in cases["cases"].as_array().unwrap() {
+        for replace in [false, true] {
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut expected = case["error"].clone();
+            route_call(
+                &mock,
+                "fx::error",
+                &id,
+                json!({"error":expected,"replace":replace}),
+            );
+            if replace {
+                expected["details"] = json!({"origin":"hook"});
+                expected["stacktrace"] = json!("hook trace");
+            }
+            assert_eq!(answer_to(&mock, &id).await["error"], expected);
+        }
+    }
+    iii.shutdown_async().await;
+}
+
+#[tokio::test]
+async fn restricted_continuations_are_private_and_socket_bound() {
+    let mock = MockEngine::start().await;
+    let other_mock = MockEngine::start().await;
+    let iii = worker(&mock, "owner");
+    let other = worker(&other_mock, "other");
+    let connect_fx = async || {
+        frame(&mock, |m| m["function_id"] == "engine::workers::register").await;
+        hello_with(
+            &mock,
+            json!([
+                "observe.v2",
+                "local-dispatch.v1",
+                "fx.context.v1",
+                "fx.publication.v1"
+            ]),
+        );
+        until("the FX hello", || {
+            iii.engine_supports_observe() == Some(true)
+        })
+        .await;
+    };
+    connect_fx().await;
+    connected(&other_mock, &other, true).await;
+    hosted(&other_mock, &other, "fx::local", echo(), json!([])).await;
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let leaf = RegisterFunction::new_async({
+        let (iii, other, entered, resume) =
+            (iii.clone(), other.clone(), entered.clone(), resume.clone());
+        move |input: Value| {
+            let (iii, other, gate, entered, resume) = (
+                iii.clone(),
+                other.clone(),
+                gate.clone(),
+                entered.clone(),
+                resume.clone(),
+            );
+            async move {
+                let req = || CallRequest {
+                    function_id: "fx::remote".into(),
+                    payload: input.clone(),
+                    action: Some(CallAction::Void),
+                    timeout_ms: None,
+                };
+                if input == "stale" {
+                    entered.notify_one();
+                    resume.notified().await;
+                } else if input != "unrestricted" && input != "fresh" {
+                    gate.wait().await;
+                    for target in ["fx::local", "fx::remote"] {
+                        let source = iii_sdk::InputStream::from_bytes("still owned");
+                        let payload = json!({"body": source});
+                        let token = payload["body"].clone();
+                        assert!(other.call(CallRequest::new(target, payload)).await.is_err());
+                        assert!(serde_json::from_value::<iii_sdk::InputStream>(token).is_err());
+                        assert_eq!(source.read_all().await.unwrap(), b"still owned");
+                    }
+                }
+                scope(current_invocation(), iii.call(req())).await
+            }
+        }
+    });
+    hosted(&mock, &iii, "fx::leaf", leaf, json!([])).await;
+    for (name, child) in [("fx::mid", "fx::leaf"), ("orders::get", "fx::mid")] {
+        let iii2 = iii.clone();
+        hosted(
+            &mock,
+            &iii,
+            name,
+            RegisterFunction::new_async(move |v: Value| {
+                let iii = iii2.clone();
+                async move { iii.call(CallRequest::new(child, v)).await }
+            }),
+            json!([]),
+        )
+        .await;
+    }
+    let cases: Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/fx/invocation-context-cases.json"
+    ))
+    .unwrap();
+    let cases = cases["deliveries"].as_array().unwrap();
+    let leaf_token = frame(&mock, registered("fx::leaf")).await["publication_id"].clone();
+    for case in cases {
+        let mut msg = case["frame"].clone();
+        msg["data"] = case["name"].clone();
+        if msg.get("fx_context").is_some() {
+            // The engine, not an in-process call, delivers FX-scoped hops.
+            msg["function_id"] = json!("fx::leaf");
+            msg["publication_id"] = leaf_token.clone();
+        }
+        mock.send_to_client(msg);
+    }
+    for case in cases {
+        let msg = frame(&mock, |m| {
+            m["function_id"] == "fx::remote" && m["data"] == case["name"]
+        })
+        .await;
+        assert!(msg.get("fx_context") == case["frame"].get("fx_context"));
+        assert!(msg.get("invocation_id").is_none());
+        assert!(
+            answer_to(&mock, case["frame"]["invocation_id"].as_str().unwrap())
+                .await
+                .get("fx_context")
+                .is_none()
+        );
+    }
+    assert_eq!(invocations(&other_mock), 0);
+    let mut stale = cases[1]["frame"].clone();
+    stale["data"] = json!("stale");
+    stale["function_id"] = json!("fx::leaf");
+    stale["publication_id"] = leaf_token;
+    mock.send_to_client(stale.clone());
+    tokio::time::timeout(WAIT, entered.notified())
+        .await
+        .unwrap();
+    mock.clear();
+    mock.close_active_connection();
+    until("the disconnect", || iii.engine_supports_observe().is_none()).await;
+    connect_fx().await;
+    let replay = frame(&mock, |m| {
+        registered("fx::leaf")(m) && m["publication_id"].is_string()
+    })
+    .await;
+    mock.send_to_client(json!({"type":"functionregistered", "id":"fx::leaf", "revision":1, "observers":[], "publication_id":replay["publication_id"]}));
+    let mut fresh = stale.clone();
+    fresh["publication_id"] = replay["publication_id"].clone();
+    let fresh_id = uuid::Uuid::new_v4().to_string();
+    let fresh_fx = uuid::Uuid::new_v4();
+    fresh["invocation_id"] = json!(fresh_id);
+    fresh["fx_context"] = json!(fresh_fx);
+    fresh["data"] = json!("fresh");
+    mock.send_to_client(fresh);
+    let child = frame(&mock, |m| {
+        m["function_id"] == "fx::remote" && m["data"] == "fresh"
+    })
+    .await;
+    assert_eq!(child["fx_context"], json!(fresh_fx));
+    assert!(answer_to(&mock, &fresh_id).await.get("error").is_none());
+
+    resume.notify_one();
+    let answer = answer_to(&mock, stale["invocation_id"].as_str().unwrap()).await;
+    assert!(
+        answer["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("original connection")
+    );
+    assert!(
+        !mock
+            .received_messages()
+            .iter()
+            .any(|m| m["function_id"] == "fx::remote" && m["data"] == "stale")
+    );
+    iii.shutdown_async().await;
+    other.shutdown_async().await;
+}
 
 #[tokio::test]
 async fn features_are_declared_on_workers_register() {
@@ -213,6 +491,8 @@ async fn features_are_declared_on_workers_register() {
             "observe.v1",
             "observe.v2",
             "observe.capture",
+            "fx.context.v1",
+            "fx.publication.v1",
             "local-dispatch.v1",
             "large-messages.v1"
         ])
@@ -1171,7 +1451,7 @@ async fn observers_are_replayed_with_the_same_id_after_functions() {
     let iii = worker(&mock, "observer");
     iii.register_function("t::target", echo());
     let handle = iii.observe(Source::function("a::b"), "t::target");
-    frame(&mock, registered("t::target")).await;
+    frame(&mock, |m| m["function_id"] == "engine::workers::register").await;
     assert!(
         frames(&mock, "observe").is_empty(),
         "held until the engine's features"
@@ -1181,10 +1461,10 @@ async fn observers_are_replayed_with_the_same_id_after_functions() {
 
     mock.clear();
     mock.close_active_connection();
-    frame(&mock, registered("t::target")).await;
+    frame(&mock, |m| m["function_id"] == "engine::workers::register").await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
-        frames(&mock, "observe").is_empty(),
+        frames(&mock, "observe").is_empty() && frames(&mock, "registerfunction").is_empty(),
         "replayed only after the new hello"
     );
     hello(&mock, true);
@@ -1736,6 +2016,7 @@ async fn local_calls_keep_the_remote_error_shape_and_timeout() {
                 code: "OUT_OF_STOCK".into(),
                 message: "none left".into(),
                 stacktrace: None,
+                details: None,
             })
         }),
         json!([]),
@@ -1899,7 +2180,72 @@ async fn the_current_invocation_and_caller_propagation() {
                         "function_id": "billing::close", "invocation_id": "inv-b" }
         })
     );
+    assert!(remote["invocation_id"].is_null(), "void has no response ID");
     assert_eq!(remote["observe_depth"], 2);
+    iii.shutdown_async().await;
+}
+
+#[tokio::test]
+async fn concurrent_handlers_forward_their_own_remote_failure() {
+    let mock = MockEngine::start().await;
+    let iii = worker(&mock, "relay");
+    connected(&mock, &iii, true).await;
+    let relay = RegisterFunction::new_async({
+        let iii = iii.clone();
+        move |expected: Value| {
+            let iii = iii.clone();
+            async move {
+                let err = iii
+                    .call(CallRequest::new("remote::fail", expected.clone()))
+                    .await
+                    .unwrap_err();
+                let public = err.invocation_error().expect("remote failure");
+                assert_eq!(serde_json::to_value(public).unwrap(), expected);
+                Err::<Value, _>(err)
+            }
+        }
+    });
+    hosted(&mock, &iii, "test::relay", relay, json!([])).await;
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/fx/error-details-cases.json"
+    ))
+    .unwrap();
+    let cases = fixture["cases"].as_array().unwrap();
+    let mut handlers = Vec::new();
+    for case in cases {
+        let id = uuid::Uuid::new_v4().to_string();
+        mock.send_to_client(json!({"type":"invokefunction", "function_id":"test::relay",
+            "invocation_id":id, "caller":{"invocation_id":"upstream"}, "data":case["error"]}));
+        handlers.push(id);
+    }
+    // Hold every reply until all requests are in flight, then reply in reverse order.
+    let child = |m: &&Value| m["type"] == "invokefunction" && m["function_id"] == "remote::fail";
+    let frames = mock
+        .wait_for(
+            |ms| ms.iter().filter(child).count() == cases.len(),
+            Duration::from_secs(5),
+        )
+        .await;
+    let mut requests = std::collections::HashSet::new();
+    for m in frames.iter().filter(child).rev() {
+        let i = cases.iter().position(|c| c["error"] == m["data"]).unwrap();
+        assert_eq!(m["caller"]["invocation_id"], handlers[i]);
+        assert_eq!(m["caller"]["parent"]["invocation_id"], "upstream");
+        let request = m["invocation_id"].as_str().unwrap();
+        assert!(!handlers.iter().any(|handler| handler == request));
+        assert!(requests.insert(request));
+        mock.send_to_client(
+            json!({"type":"invocationresult", "function_id":"remote::fail",
+            "invocation_id":request, "error":m["data"]}),
+        );
+    }
+    for (case, id) in cases.iter().zip(handlers) {
+        let answer = frame(&mock, |m| {
+            m["type"] == "invocationresult" && m["invocation_id"] == id
+        })
+        .await;
+        assert_eq!(answer["error"], case["error"]);
+    }
     iii.shutdown_async().await;
 }
 
@@ -1936,6 +2282,7 @@ async fn auto_functions_report_only_matching_local_calls() {
                 code: "CARD_DECLINED".into(),
                 message: "declined".into(),
                 stacktrace: None,
+                details: None,
             })
         } else {
             Ok(json!({ "ok": true }))
@@ -2017,6 +2364,7 @@ async fn a_view_without_fires_on_fires_as_its_legacy_on_says() {
                     code: "CARD_DECLINED".into(),
                     message: "declined".into(),
                     stacktrace: None,
+                    details: None,
                 })
             } else {
                 Ok(json!({ "ok": true }))
@@ -2075,6 +2423,7 @@ async fn an_empty_capture_reports_ids_status_and_timing_only() {
                     code: "DECLINED".into(),
                     message: "declined".into(),
                     stacktrace: None,
+                    details: None,
                 });
             }
             Ok::<_, Error>(json!({ "ok": true }))
@@ -2259,6 +2608,7 @@ impl AddedHook for Recorder {
                 code: code.to_string(),
                 message: "refused".into(),
                 stacktrace: None,
+                details: None,
             });
             failed?;
         }
@@ -2475,7 +2825,7 @@ async fn reconnect_diffs_the_set_and_keeps_serving_locally() {
     assert_eq!(out, json!("offline"));
 
     mock.clear();
-    frame(&mock, registered("d::f")).await;
+    frame(&mock, |m| m["function_id"] == "engine::workers::register").await;
     hello(&mock, true);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
@@ -3367,7 +3717,7 @@ async fn a_late_rejection_echoes_the_latest_announced_revision() {
 
     mock.clear();
     mock.close_active_connection();
-    frame(&mock, registered("lr::f")).await;
+    frame(&mock, |m| m["function_id"] == "engine::workers::register").await;
     hello(&mock, true);
     confirm(&mock, "lr::f", 5, true, observers);
     acked(&mock, &[("a", 5), ("b", 5)]).await;
@@ -3452,7 +3802,7 @@ async fn a_late_rejection_survives_a_reconnect() {
     })
     .await;
 
-    frame(&mock, registered("ls::f")).await;
+    frame(&mock, |m| m["function_id"] == "engine::workers::register").await;
     hello(&mock, true);
     confirm(&mock, "ls::f", 3, true, observers);
     let ack = frame(&mock, |m| {
@@ -3614,7 +3964,7 @@ async fn a_conflict_releases_the_functions_reports() {
             .await
             .unwrap();
     }
-    frame(&mock, registered("cf::kept")).await;
+    frame(&mock, |m| m["function_id"] == "engine::workers::register").await;
     hello(&mock, true);
     mock.send_to_client(json!({
         "type": "registrationrejected", "code": "FUNCTION_NAMESPACE_CONFLICT",
@@ -3674,7 +4024,7 @@ async fn reports_do_not_wait_for_slow_hooks() {
     iii.call(CallRequest::new("sh::f", json!("offline")))
         .await
         .unwrap();
-    frame(&mock, registered("sh::f")).await;
+    frame(&mock, |m| m["function_id"] == "engine::workers::register").await;
     hello(&mock, true);
     let mut slow = view("slow", json!({}), json!(["input"]));
     slow["args"] = json!({ "delay_ms": 1500 });
@@ -3911,7 +4261,7 @@ async fn a_rejection_survives_a_changed_view_on_replay() {
 
     mock.clear();
     mock.close_active_connection();
-    frame(&mock, registered("cv::f")).await;
+    frame(&mock, |m| m["function_id"] == "engine::workers::register").await;
     hello(&mock, true);
     let changed = view(
         "a",
@@ -4561,6 +4911,7 @@ async fn a_routed_error_lists_what_the_match_hook_matched() {
                 code: "CARD_DECLINED".into(),
                 message: "card declined by issuer".into(),
                 stacktrace: None,
+                details: None,
             })
         }),
         json!([
@@ -4741,6 +5092,7 @@ async fn a_deliver_hook_answers_routed_calls_and_iii_delivers_nothing() {
                         code: "OBSERVER_NOT_ACTIVE".into(),
                         message: "subscriber removed".into(),
                         stacktrace: None,
+                        details: None,
                     });
                 };
                 Ok(json!({ "acked_by": subscriber.id(), "matches": subscriber.matches(&call) }))

@@ -1,0 +1,7 @@
+# The sandbox adapter of the proof: the binary that driver/build.sh builds from the workers
+# commit under test. Compose finds the adapter by this `name` and runs `scripts.start` in this
+# folder; the adapter writes `iii-jail` and `iii-door` beside itself (the root step installs
+# the door), and S1 puts the `.iii-sig` files here.
+name: sandbox-libkrun
+scripts:
+  start: "exec ./sandbox-libkrun"

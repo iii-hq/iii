@@ -1,0 +1,35 @@
+{
+  "about": "A project under /var cannot seal a relative grant (decision B2).",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Data",
+            "place": {
+              "folder": "data"
+            },
+            "grade": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "compose_dir": "/var/lib/shop",
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "path_reserved",
+        "under": "/var",
+        "function": "w::f",
+        "item": 0,
+        "effect": "w:Data"
+      }
+    ]
+  }
+}

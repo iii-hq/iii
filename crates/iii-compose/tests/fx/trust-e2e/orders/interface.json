@@ -1,0 +1,36 @@
+{
+  "worker": "orders",
+  "functions": [
+    {
+      "id": "orders::create",
+      "description": null,
+      "request": null,
+      "response": null,
+      "grade": "confirmed",
+      "laws": ["idempotent"],
+      "effects": [
+        { "kind": "write", "name": "orders:Orders", "place": { "memory": "orders" }, "grade": "ran" }
+      ]
+    },
+    {
+      "id": "orders::status",
+      "description": null,
+      "request": null,
+      "response": null,
+      "grade": "declared",
+      "laws": [],
+      "effects": [
+        { "kind": "read", "name": "orders:Orders", "place": { "memory": "orders" }, "grade": "in code" }
+      ]
+    },
+    {
+      "id": "orders::env",
+      "description": null,
+      "request": null,
+      "response": null,
+      "grade": "unknown",
+      "laws": null,
+      "effects": null
+    }
+  ]
+}

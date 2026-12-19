@@ -32,7 +32,7 @@ For exact request/response JSON Schemas, call `engine::functions::info { functio
 |---|---|
 | `engine::channels::create` | Create a streaming channel pair (writer + reader refs). |
 | `engine::functions::list` | List registered functions with their owning worker name. |
-| `engine::functions::info` | Inspect one function: schemas, owner, `args_format`, `private`, `observable`, and its observer count. |
+| `engine::functions::info` | Inspect one function: schemas, owner, `args_format`, `private`, `observable`, its observer count, and the `effects` its worker registered (iii fx). |
 | `engine::workers::list` | List workers connected to the engine (WebSocket-connected only). |
 | `engine::workers::info` | Inspect one connected worker's full surface (functions, and the ids of the observers it created). |
 | `engine::workers::register` | Register worker metadata (called by SDK workers on connect). |

@@ -270,6 +270,38 @@ describe('value semantics, errors and timeouts: the same as the remote path', ()
 })
 
 describe('the invocation context and caller propagation', () => {
+  it('keeps the two most recent local handlers as caller provenance on the next routed call', async () => {
+    const { sdk, socket } = worker()
+    const ids: Record<string, string> = {}
+    sdk.registerFunction('chain::entry', async () => sdk.call({ function_id: 'chain::first', payload: {} }))
+    sdk.registerFunction('chain::first', async () => {
+      ids.first = sdk.currentInvocation()!.invocation_id
+      return sdk.call({ function_id: 'chain::second', payload: {} })
+    })
+    sdk.registerFunction('chain::second', async () => {
+      ids.second = sdk.currentInvocation()!.invocation_id
+      return sdk.call({ function_id: 'remote::sink', payload: {}, action: CallAction.Void() })
+    })
+    socket.open()
+    socket.deliver(functionRegistered('chain::first'))
+    socket.deliver(functionRegistered('chain::second'))
+    socket.clear()
+    socket.deliver({ type: 'invokefunction', invocation_id: 'engine-delivery', function_id: 'chain::entry', data: {} })
+    await settle()
+    const frames = invokes(socket)
+    expect(frames).toHaveLength(1)
+    expect(frames[0]).toMatchObject({
+      function_id: 'remote::sink',
+      caller: {
+        function_id: 'chain::second',
+        invocation_id: ids.second,
+        parent: { function_id: 'chain::first', invocation_id: ids.first },
+      },
+    })
+    expect(new Set([ids.first, ids.second, 'engine-delivery']).size).toBe(3)
+    expect(JSON.stringify(frames[0].caller)).not.toContain('engine-delivery')
+  })
+
   it('currentInvocation() in a local handler, and the caller chain of nested local calls', async () => {
     const { sdk, socket } = worker()
     const seen: Record<string, InvocationContext | undefined> = {}

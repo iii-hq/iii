@@ -113,6 +113,7 @@ async fn queued(size: usize, k: usize) -> (isize, isize) {
         .router_msg(
             &target,
             &Message::RegisterFunction {
+                publication_id: None,
                 id: SINK.to_string(),
                 description: None,
                 request_format: None,
@@ -123,6 +124,8 @@ async fn queued(size: usize, k: usize) -> (isize, isize) {
                 private: false,
                 observable: true,
                 observe: None,
+                bound: None,
+                effects: None,
             },
         )
         .await

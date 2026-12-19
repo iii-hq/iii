@@ -83,7 +83,7 @@ pub(crate) fn shell_word(word: &str) -> String {
 /// `value` as `iii call` must receive it in `name=value` to read the string `value`: as it is,
 /// unless it decodes as JSON (`123`, `true`, `"api"`), which `iii call` would take instead; that
 /// one is written as a JSON string.
-fn string_value(value: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn string_value(value: &str) -> std::borrow::Cow<'_, str> {
     match serde_json::from_str::<serde_json::Value>(value) {
         Ok(_) => serde_json::Value::from(value).to_string().into(),
         Err(_) => value.into(),
@@ -120,7 +120,7 @@ pub fn build_line(key: &str) -> String {
 /// backslashes taken away and comments left out; enough for the `key=value` arguments of an
 /// `iii call` line. An unquoted newline, `;`, `&` or `|` ends that command; the `&` of a
 /// redirection does not.
-fn shell_words(command: &str) -> Vec<String> {
+pub(crate) fn shell_words(command: &str) -> Vec<String> {
     // Each word, and whether any of it was quoted or escaped: only an unquoted word can be a
     // redirection.
     let mut tokens: Vec<(String, bool)> = Vec::new();
@@ -521,6 +521,7 @@ pub(crate) fn validate_script_rules(file: &ComposeFile) -> Result<()> {
 
 /// The rules of [`validate_scripts`]; `no_vm_here` refuses any container that runs in a VM.
 fn check_scripts(file: &ComposeFile, no_vm_here: bool) -> Result<()> {
+    check_sealed(file)?;
     for (key, container) in &file.containers {
         let scripts = &container.scripts;
         // A binary's scripts run on the host like any other's; one in a VM needs its image.
@@ -573,6 +574,39 @@ fn check_scripts(file: &ComposeFile, no_vm_here: bool) -> Result<()> {
             return Err(ComposeError::SandboxRunWithoutBuild {
                 container: key.clone(),
                 build: build.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The rules of `fx.sealed` (R7 task 6): a sealed worker runs in a VM, the adapter is never one,
+/// and Compose alone sets `III_TOKEN` of the guest.
+fn check_sealed(file: &ComposeFile) -> Result<()> {
+    let sealed: Vec<(&String, &Container)> = file
+        .containers
+        .iter()
+        .filter(|(_, container)| container.fx.sealed)
+        .collect();
+    if sealed.is_empty() {
+        return Ok(());
+    }
+    let adapter = adapter_key(file, adapter_name(file))?;
+    for (key, container) in sealed {
+        if adapter.as_deref() == Some(key.as_str()) {
+            return Err(ComposeError::FxSealedAdapter {
+                container: key.clone(),
+            });
+        }
+        if !runs_in_vm(container) {
+            return Err(ComposeError::FxSealedNeedsVm {
+                container: key.clone(),
+            });
+        }
+        if container.environment.contains_key("III_TOKEN") {
+            return Err(ComposeError::FxSealedReservedEnv {
+                container: key.clone(),
+                name: "III_TOKEN".to_string(),
             });
         }
     }
@@ -1073,7 +1107,8 @@ pub(crate) async fn apply_adapter_change(
 
 /// What only the adapter container gets, over its own environment: the worker
 /// token, the host directories a guest may mount from (the compose file's, the
-/// package cache, and each `vm_dirs`), and `III_DISABLE_TRACE_PAYLOADS` so iii-sdk records
+/// package cache, and each `vm_dirs`), the one of them that holds the project, which sealed
+/// mounts must be inside, and `III_DISABLE_TRACE_PAYLOADS` so iii-sdk records
 /// no handler input (`auth`, the guest `env`, `channel.access_key`) as the
 /// `iii.invocation.input` span event.
 pub(crate) fn adapter_env(
@@ -1104,15 +1139,22 @@ pub(crate) fn adapter_env(
             joinable
         })
         .collect();
+    // iii fx: unset when the compose directory is no host root.
+    let project_root = (!compose_dir.as_os_str().is_empty() && roots.contains(&compose_dir))
+        .then(|| compose_dir.to_string_lossy().into_owned());
     let roots = std::env::join_paths(roots).unwrap_or_default();
-    BTreeMap::from([
+    let mut env = BTreeMap::from([
         ("III_SANDBOX_WORKER_TOKEN".to_string(), token.to_string()),
         (
             "III_SANDBOX_HOST_ROOTS".to_string(),
             roots.to_string_lossy().into_owned(),
         ),
         ("III_DISABLE_TRACE_PAYLOADS".to_string(), "1".to_string()),
-    ])
+    ]);
+    if let Some(root) = project_root {
+        env.insert("III_SANDBOX_PROJECT_ROOT".to_string(), root);
+    }
+    env
 }
 
 /// Lays [`adapter_env`] over `user_env` when `key` is this project's adapter
@@ -1344,6 +1386,26 @@ pub(crate) fn layer_own_vm_env(
     Ok(())
 }
 
+/// The VM of container `key` can have the project's library, as `iii call` will read it from
+/// `user_env`, which [`layer_own_vm_env`] laid. Its build and its start check it first, so a VM
+/// that cannot fails before them, with what to do. A stop does not: a library changed since the
+/// start never keeps its `post_run` from running.
+pub(crate) fn check_vm_library(
+    file: &ComposeFile,
+    key: &str,
+    user_env: &BTreeMap<String, String>,
+) -> Result<()> {
+    if !file.containers.get(key).is_some_and(runs_in_vm) {
+        return Ok(());
+    }
+    vm_call::mounts(user_env, key)
+        .map(drop)
+        .map_err(|message| ComposeError::SpawnFailed {
+            container: key.to_string(),
+            message,
+        })
+}
+
 /// What `build.json` records of the project's adapter after a VM build: what `adapter::info` says,
 /// or its name alone when it does not answer.
 pub(crate) async fn vm_adapter(ctx: &LifecycleCtx<'_>, key: &str) -> crate::build_step::VmAdapter {
@@ -1391,8 +1453,23 @@ fn vm_id(state_key: &str) -> String {
     hex::encode(Sha256::digest(state_key))[..32].to_string()
 }
 
-/// How long a registered adapter may take to register `adapter::info`; short under test.
-const INFO_RETRY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+/// iii fx: the adapters whose VM ids [`vm_id`] derives, by the name they give themselves in
+/// `adapter::info`. A known derivation, not a proof: adapters are trusted code, and one that lies
+/// about its name breaks far more than this check. For any other adapter, an answer about a
+/// derived id is no evidence that a sealed run ended.
+pub(crate) const DERIVED_VM_ID_ADAPTERS: &[&str] = &["sandbox-libkrun"];
+
+/// iii fx: whether Compose derives the VM ids of `adapter`, the name from its `adapter::info`.
+pub(crate) fn derives_vm_ids(adapter: &str) -> bool {
+    DERIVED_VM_ID_ADAPTERS.contains(&adapter)
+}
+
+/// How long an adapter may take to register a function that Compose calls once it runs, such as
+/// `adapter::info` or `worker::stop`: it registers them one by one after it connects, and Compose
+/// reports it ready once it connects. Short under test.
+pub(crate) const INFO_RETRY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+/// The pause between asks of a function that the adapter has not registered yet.
+pub(crate) const REGISTER_POLL: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 200 });
 /// How long an adapter call waits for the engine to reconnect; short under test.
 const RECONNECT_GRACE: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 10 });
 /// `worker::destroy` removes a VM's whole state, rootfs included.
@@ -1415,34 +1492,311 @@ fn boot_probe(ctx: &LifecycleCtx<'_>, key: &str) -> VmRecord {
     }
 }
 
+/// The functions of an adapter that Compose calls as soon as the adapter is ready.
+const CALLED_WHEN_READY: [&str; 3] = [contract::ADAPTER_INFO_SUFFIX, WORKER_STATUS, WORKER_STOP];
+
+/// When container `key` is the project's adapter, waits up to [`INFO_RETRY`] for it to register
+/// the functions that Compose calls as soon as it is ready: a worker is ready once it connects,
+/// and an adapter registers its functions one by one after that. The daemon log names one still
+/// not registered then; a sealed start or settle waits for it again (see [`registering`]). An
+/// adapter `child` that exits in the wait did not get ready.
+pub(crate) async fn await_adapter_functions(
+    ctx: &LifecycleCtx<'_>,
+    key: &str,
+    child: &crate::lifecycle::Child,
+) -> crate::error::Result<()> {
+    let adapter = adapter_name(ctx.file);
+    if !matches!(adapter_key(ctx.file, adapter), Ok(Some(found)) if found == key) {
+        return Ok(());
+    }
+    let wanted: Vec<String> = CALLED_WHEN_READY
+        .iter()
+        .map(|suffix| adapter_function_id(adapter, suffix))
+        .collect();
+    let deadline = tokio::time::Instant::now() + INFO_RETRY;
+    let mut missing = wanted.clone();
+    loop {
+        if let Outcome::Exited(status) = child.poll() {
+            return Err(ComposeError::ChildExitedBeforeReady {
+                container: key.to_string(),
+                code: status.code().unwrap_or(-1),
+                tail: crate::engine::log_tail(ctx.logs.dir(), key),
+            });
+        }
+        let listed = tokio::time::timeout_at(
+            deadline,
+            ctx.engine.unregistered(ctx.project_namespace, key, &wanted),
+        )
+        .await;
+        match listed {
+            // No answer from the engine: each call waits for itself.
+            Ok(Err(_)) => return Ok(()),
+            Ok(Ok(now_missing)) if now_missing.is_empty() => return Ok(()),
+            Ok(Ok(now_missing)) => missing = now_missing,
+            // A list still out at the deadline: the last one names what is missing.
+            Err(_) => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            crate::report::daemon_line(
+                &format!(
+                    "{key}: the adapter has not registered {} {}s after it connected; a sealed \
+                     start or settle waits for it again",
+                    missing.join(", "),
+                    INFO_RETRY.as_secs()
+                ),
+                true,
+            );
+            return Ok(());
+        }
+        tokio::time::sleep(REGISTER_POLL).await;
+    }
+}
+
 /// The boot of container `key`, one that [`runs_own_vm`], that is running at its adapter: the VM
 /// outlived the `iii call sandbox::start` that ran it, and the next one reattaches. Its guest is not a
 /// stranger holding the worker's name. A boot still preparing cannot hold that name yet.
 pub(crate) async fn own_vm_running(ctx: &LifecycleCtx<'_>, key: &str) -> Option<VmRecord> {
+    running_boot(ctx, key, Duration::ZERO).await
+}
+
+/// [`own_vm_running`], with a function that the adapter has not registered asked again for up to
+/// `registering` (see [`until_registered`]).
+async fn running_boot(
+    ctx: &LifecycleCtx<'_>,
+    key: &str,
+    registering: Duration,
+) -> Option<VmRecord> {
     if !runs_own_vm(ctx.file, key) || ctx.engine.has_exited() {
         return None;
     }
-    let (client, token) = (ctx.engine.client(), ctx.sandbox_token);
     let probe = boot_probe(ctx, key);
-    let latest = superseded_by(&worker_status(client, &probe, token).await, &probe)?;
-    let status = worker_status(client, &latest, token).await.ok()?;
+    let latest = superseded_by(&status_of(ctx, &probe, registering).await, &probe)?;
+    let status = status_of(ctx, &latest, registering).await.ok()?;
     matches!(status.state, State::Running).then_some(latest)
 }
 
-/// Stops what [`own_vm_running`] finds, for a start that must boot the VM anew or a `down`, and
-/// says whether it found one. One that does not stop keeps the name, which the start then refuses.
-pub(crate) async fn stop_own_vm(ctx: &LifecycleCtx<'_>, key: &str) -> bool {
-    let Some(running) = own_vm_running(ctx, key).await else {
-        return false;
+/// What [`stop_own_vm`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VmStop {
+    /// It found none running, or the status probe gave no answer: no proof that none runs.
+    None,
+    /// The adapter confirmed the stop.
+    Stopped,
+    /// One ran, and the adapter did not confirm its stop.
+    Unconfirmed(NotEnded),
+}
+
+/// Why the adapter does not say that a boot ended: it gave no answer, or one that does not say so.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct NotEnded {
+    /// Why, when Compose knows more than that: such as the function of the adapter that the
+    /// engine had no registration of, also after the wait of [`until_registered`].
+    pub(crate) why: Option<String>,
+}
+
+impl NotEnded {
+    /// The engine had no `function`, an id of the adapter: the adapter does not run, or does not
+    /// serve it.
+    pub(crate) fn unregistered(function: &str) -> Self {
+        Self::because(format!(
+            "the engine had no {function}: the adapter does not run, or does not serve it"
+        ))
+    }
+
+    pub(crate) fn because(why: String) -> Self {
+        Self { why: Some(why) }
+    }
+
+    /// What a refusal adds for it: why, else nothing.
+    pub(crate) fn note(&self) -> String {
+        self.why
+            .as_ref()
+            .map_or_else(String::new, |why| format!(" ({why})"))
+    }
+}
+
+/// Stops what [`own_vm_running`] finds, for a start that must boot the VM anew or a `down`. One
+/// that does not stop keeps the name, which the start then refuses.
+pub(crate) async fn stop_own_vm(ctx: &LifecycleCtx<'_>, key: &str) -> VmStop {
+    stop_vm(ctx, key, Duration::ZERO).await
+}
+
+/// iii fx: [`stop_own_vm`] for a sealed start, or the settle of a sealed stop that the adapter
+/// did not confirm. Both can come right after the adapter starts, so a function that it has not
+/// registered yet is asked again (see [`registering`]).
+pub(crate) async fn stop_earlier_run(ctx: &LifecycleCtx<'_>, key: &str) -> VmStop {
+    stop_vm(ctx, key, registering(ctx).await).await
+}
+
+/// iii fx: how long a sealed start or settle asks again a function that the adapter has not
+/// registered (see [`until_registered`]): [`INFO_RETRY`], as it can come right after the adapter
+/// starts. Zero when the worker of the project's adapter container is not connected: none of its
+/// functions comes then, and a `down` with the adapter gone does not wait for each worker.
+pub(crate) async fn registering(ctx: &LifecycleCtx<'_>) -> Duration {
+    let connected = match adapter_key(ctx.file, adapter_name(ctx.file)) {
+        Ok(Some(key)) => ctx
+            .engine
+            .is_registered(ctx.project_namespace, &key)
+            .await
+            .unwrap_or(true),
+        // An adapter that the file does not run, or a file that does not read: Compose cannot
+        // tell, so it waits.
+        _ => true,
     };
-    let _ = worker_stop(
-        ctx.engine.client(),
-        &running,
-        ctx.sandbox_token,
-        ctx.file.stop_timeout,
-    )
-    .await;
-    true
+    if connected {
+        INFO_RETRY
+    } else {
+        Duration::ZERO
+    }
+}
+
+async fn stop_vm(ctx: &LifecycleCtx<'_>, key: &str, registering: Duration) -> VmStop {
+    let Some(running) = running_boot(ctx, key, registering).await else {
+        return VmStop::None;
+    };
+    let reply = stop_of(ctx, &running, registering).await;
+    match ended_by(&reply, &running, WORKER_STOP) {
+        Ok(()) => VmStop::Stopped,
+        Err(not_ended) => VmStop::Unconfirmed(not_ended),
+    }
+}
+
+/// iii fx: whether the adapter says that no VM of container `key` runs: it holds no boot of its
+/// state, or the latest one ended. One that does not answer says nothing. For a sealed start or
+/// settle, so a function that the adapter has not registered yet is asked again (see
+/// [`registering`]).
+pub(crate) async fn own_vm_ended(
+    ctx: &LifecycleCtx<'_>,
+    key: &str,
+) -> std::result::Result<(), NotEnded> {
+    if ctx.engine.has_exited() {
+        return Err(NotEnded::default());
+    }
+    let registering = registering(ctx).await;
+    let probe = boot_probe(ctx, key);
+    let reply = status_of(ctx, &probe, registering).await;
+    match superseded_by(&reply, &probe) {
+        Some(latest) => ended_by(
+            &status_of(ctx, &latest, registering).await,
+            &latest,
+            WORKER_STATUS,
+        ),
+        None => ended_by(&reply, &probe, WORKER_STATUS),
+    }
+}
+
+/// iii fx: stops `boot`, the exact boot of a sealed run at the adapter that ran it, and says
+/// whether the adapter confirms that it ended. An S504 counts for this boot only. When another
+/// boot of its state is live (S503), that one must stop too. The settle that asks can come right
+/// after the adapter starts, so a `worker::stop` that it has not registered yet is asked again
+/// (see [`registering`]).
+pub(crate) async fn stop_sealed_boot(
+    ctx: &LifecycleCtx<'_>,
+    boot: &VmRecord,
+) -> std::result::Result<(), NotEnded> {
+    if ctx.engine.has_exited() {
+        return Err(NotEnded::default());
+    }
+    let registering = registering(ctx).await;
+    let mut reply = stop_of(ctx, boot, registering).await;
+    if let Some(live) = superseded_by(&reply, boot) {
+        reply = stop_of(ctx, &live, registering).await;
+    }
+    ended_by(&reply, boot, WORKER_STOP)
+}
+
+/// Whether a `worker::stop` or `worker::status` reply says that the boot ended: stopped, exited,
+/// or gone from the adapter (S504). No answer, and a boot superseded by another, say nothing.
+fn says_ended(reply: &std::result::Result<WorkerStatus, iii_sdk::Error>) -> bool {
+    match reply {
+        Ok(status) => matches!(status.state, State::Exited | State::Stopped),
+        Err(error) => sandbox_code(error) == Some(SandboxErrorCode::S504),
+    }
+}
+
+/// [`says_ended`] of a reply to `suffix` of `vm`'s adapter, which it names when the engine had no
+/// such function.
+fn ended_by(
+    reply: &std::result::Result<WorkerStatus, iii_sdk::Error>,
+    vm: &VmRecord,
+    suffix: &str,
+) -> std::result::Result<(), NotEnded> {
+    match reply {
+        _ if says_ended(reply) => Ok(()),
+        Err(error) if not_registered(error) => Err(NotEnded::unregistered(&adapter_function_id(
+            &vm.adapter,
+            suffix,
+        ))),
+        _ => Err(NotEnded::default()),
+    }
+}
+
+/// Whether `error` is the engine's answer to a call of a function that no worker registered.
+pub(crate) fn not_registered(error: &iii_sdk::Error) -> bool {
+    matches!(error, iii_sdk::Error::Remote { code, .. } if code == "function_not_found")
+}
+
+/// Asks `ask` until it gives an answer other than a function that is not registered, which
+/// `unregistered` tells. An adapter registers its functions one by one after it connects, and
+/// Compose reports it ready once it connects: the engine answers `function_not_found` to a call
+/// in that window, as it does when no adapter runs. So that answer is asked again for up to
+/// `registering` from the first one, and one still not registered then is the answer. With
+/// `registering` zero, the first answer is.
+pub(crate) async fn until_registered<T, E, F>(
+    registering: Duration,
+    unregistered: impl Fn(&E) -> bool,
+    mut ask: impl FnMut() -> F,
+) -> std::result::Result<T, E>
+where
+    F: std::future::Future<Output = std::result::Result<T, E>>,
+{
+    let mut missing_since = None;
+    loop {
+        let reply = ask().await;
+        let now = tokio::time::Instant::now();
+        match &reply {
+            Err(error)
+                if unregistered(error) && now < *missing_since.get_or_insert(now) + registering =>
+            {
+                tokio::time::sleep(REGISTER_POLL).await;
+                // `unregistered` can also stop the wait, such as on a shutdown: no ask after it.
+                if !unregistered(error) {
+                    return reply;
+                }
+            }
+            _ => return reply,
+        }
+    }
+}
+
+/// [`worker_status`] of `vm` for `ctx`, with `registering` for [`until_registered`].
+async fn status_of(
+    ctx: &LifecycleCtx<'_>,
+    vm: &VmRecord,
+    registering: Duration,
+) -> std::result::Result<WorkerStatus, iii_sdk::Error> {
+    until_registered(registering, not_registered, || {
+        worker_status(ctx.engine.client(), vm, ctx.sandbox_token)
+    })
+    .await
+}
+
+/// [`worker_stop`] of `vm` for `ctx`, with its `stop_timeout` as the grace and `registering` for
+/// [`until_registered`].
+async fn stop_of(
+    ctx: &LifecycleCtx<'_>,
+    vm: &VmRecord,
+    registering: Duration,
+) -> std::result::Result<WorkerStatus, iii_sdk::Error> {
+    until_registered(registering, not_registered, || {
+        worker_stop(
+            ctx.engine.client(),
+            vm,
+            ctx.sandbox_token,
+            ctx.file.stop_timeout,
+        )
+    })
+    .await
 }
 
 /// [`call`] for `destroy_vm`: retry idempotent adapter calls after an engine reconnect,
@@ -1906,6 +2260,23 @@ pub(crate) async fn call<T: serde::de::DeserializeOwned>(
         .unwrap_or(Err(iii_sdk::Error::Timeout))
 }
 
+/// [`call`] of any function: `function_id` in `namespace`.
+pub(crate) async fn call_id<T: serde::de::DeserializeOwned>(
+    client: &IIIClient,
+    function_id: String,
+    namespace: &str,
+    request: &impl serde::Serialize,
+    timeout: Duration,
+) -> std::result::Result<T, iii_sdk::Error> {
+    let sent = async {
+        connection(client, true).await;
+        send_id(client, function_id, namespace, request, timeout).await
+    };
+    tokio::time::timeout(timeout, sent)
+        .await
+        .unwrap_or(Err(iii_sdk::Error::Timeout))
+}
+
 /// [`call`] without its wait for the connection: one that is down when this
 /// begins, or drops, ends it at once as `NotConnected`.
 async fn send<T: serde::de::DeserializeOwned>(
@@ -1916,8 +2287,25 @@ async fn send<T: serde::de::DeserializeOwned>(
     request: &impl serde::Serialize,
     timeout: Duration,
 ) -> std::result::Result<T, iii_sdk::Error> {
+    send_id(
+        client,
+        adapter_function_id(adapter, suffix),
+        namespace,
+        request,
+        timeout,
+    )
+    .await
+}
+
+async fn send_id<T: serde::de::DeserializeOwned>(
+    client: &IIIClient,
+    function_id: String,
+    namespace: &str,
+    request: &impl serde::Serialize,
+    timeout: Duration,
+) -> std::result::Result<T, iii_sdk::Error> {
     let request = CallRequest {
-        function_id: adapter_function_id(adapter, suffix),
+        function_id,
         payload: serde_json::to_value(request)?,
         action: None,
         timeout_ms: Some(timeout.as_millis() as u64),
@@ -2901,6 +3289,7 @@ pub(crate) mod tests {
                 PathBuf::from("/home/u/.iii/compose/packages")
             ]
         );
+        assert_eq!(env["III_SANDBOX_PROJECT_ROOT"], "/srv/app");
     }
 
     // ':' separates PATH entries on Unix only.
@@ -2917,6 +3306,7 @@ pub(crate) mod tests {
             std::env::split_paths(&env["III_SANDBOX_HOST_ROOTS"]).collect::<Vec<_>>(),
             vec![PathBuf::from("/home/u/.iii/compose/packages")]
         );
+        assert!(!env.contains_key("III_SANDBOX_PROJECT_ROOT"));
         assert_eq!(env["III_SANDBOX_WORKER_TOKEN"], "t0k");
     }
 
@@ -2943,6 +3333,7 @@ pub(crate) mod tests {
         let other = layer("app");
         assert!(!other.contains_key("III_SANDBOX_WORKER_TOKEN"));
         assert!(!other.contains_key("III_SANDBOX_HOST_ROOTS"));
+        assert!(!other.contains_key("III_SANDBOX_PROJECT_ROOT"));
         assert_eq!(other["III_DISABLE_TRACE_PAYLOADS"], "0");
     }
 
@@ -2978,6 +3369,7 @@ pub(crate) mod tests {
             code: code.into(),
             message: message.into(),
             stacktrace: None,
+            details: None,
         }
     }
 
@@ -3192,7 +3584,10 @@ pub(crate) mod tests {
                         let function = message["function_id"].as_str().unwrap_or_default();
                         if message["type"] != "invokefunction"
                             || (function.starts_with("engine::workers::")
-                                && function != "engine::workers::list")
+                                && !matches!(
+                                    function,
+                                    "engine::workers::list" | "engine::workers::info"
+                                ))
                         {
                             continue;
                         }
@@ -3295,6 +3690,8 @@ pub(crate) mod tests {
             status: ChildStatus::Failed,
             started_at: 1,
             last_error: Some("container 'vm' was not ready after 60s".into()),
+            sealed_run: None,
+            last_sealed_run: None,
         };
         for mut records in [
             BTreeMap::from([("vm".to_string(), failed)]),
@@ -3525,6 +3922,141 @@ pub(crate) mod tests {
             "web: no engine connection for sandbox-libkrun::worker::start; waiting up to 4s \
              for it to come back"
         );
+    }
+
+    /// [`await_adapter_functions`] of container `key` in [`vm_project`], whose adapter is `sb`,
+    /// against an engine whose `engine::functions::list` gives `listed(ask)`, for `child`. How
+    /// many lists it asked, and the daemon lines it printed.
+    async fn adapter_functions_wait(
+        key: &str,
+        child: &crate::lifecycle::Child,
+        listed: impl Fn(usize) -> Vec<&'static str> + Send + Sync + 'static,
+    ) -> (crate::error::Result<()>, usize, Vec<String>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asks = std::sync::Arc::new(AtomicUsize::new(0));
+        let asked = asks.clone();
+        let (url, _called) = fake_engine_url(move |function, _| match function {
+            "engine::functions::list" => {
+                let functions = listed(asked.fetch_add(1, Ordering::SeqCst))
+                    .into_iter()
+                    .map(|id| serde_json::json!({ "function_id": id, "worker_name": "sb", "namespace": "shop" }))
+                    .collect::<Vec<_>>();
+                answered(serde_json::json!({ "functions": functions }))
+            }
+            _ => not_found(),
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = vm_project(dir.path());
+        let engine = EngineClient::connect(&url, "t", "t");
+        while !engine.is_connected() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (shutdown, post_runs, diagnostics) = Default::default();
+        let logs = crate::logs::LogStore::open(dir.path().join("logs")).unwrap();
+        let ctx = LifecycleCtx {
+            shutdown: &shutdown,
+            file: &file,
+            engine: &engine,
+            post_runs: &post_runs,
+            compose_namespace: "t",
+            project_namespace: "shop",
+            engine_url: &url,
+            package_cache: dir.path(),
+            logs: &logs,
+            state_dir: dir.path(),
+            sandbox_token: "t",
+            empty_env_diagnostics: &diagnostics,
+            legacy_vms: &Default::default(),
+        };
+        let (ready, lines) =
+            crate::report::capture_daemon_lines(await_adapter_functions(&ctx, key, child)).await;
+        (ready, asks.load(Ordering::SeqCst), lines)
+    }
+
+    /// Compose reports a worker ready once it connects, and an adapter registers its functions
+    /// one by one after that: the adapter is ready once it registered those that Compose calls
+    /// at once. Another container does not wait.
+    #[tokio::test]
+    async fn an_adapter_is_ready_once_it_registers_the_functions_compose_calls() {
+        let child = running_child().await;
+        let (ready, asks, lines) = adapter_functions_wait("sb", &child, |ask| {
+            let mut listed = vec![
+                "sandbox-libkrun::adapter::info",
+                "sandbox-libkrun::worker::status",
+            ];
+            // `worker::stop` registers after the third list.
+            if ask >= 3 {
+                listed.push("sandbox-libkrun::worker::stop");
+            }
+            listed
+        })
+        .await;
+        assert!(ready.is_ok(), "{ready:?}");
+        assert_eq!((asks, lines), (4, Vec::new()));
+
+        let (ready, asks, _) = adapter_functions_wait("app", &child, |_| Vec::new()).await;
+        assert!(ready.is_ok(), "{ready:?}");
+        assert_eq!(asks, 0);
+
+        // An adapter that exits in the wait did not get ready.
+        child.stop(Duration::ZERO).await;
+        let (ready, asks, lines) = adapter_functions_wait("sb", &child, |_| Vec::new()).await;
+        assert!(
+            matches!(&ready, Err(ComposeError::ChildExitedBeforeReady { container, .. }) if container == "sb"),
+            "{ready:?}"
+        );
+        assert_eq!((asks, lines), (0, Vec::new()));
+    }
+
+    /// A wait that `unregistered` ends during the pause, as a shutdown does, asks no more.
+    #[tokio::test]
+    async fn a_wait_ended_during_its_pause_asks_no_more() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (asks, checks) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let reply: std::result::Result<(), &str> = until_registered(
+            INFO_RETRY,
+            |_| checks.fetch_add(1, Ordering::SeqCst) == 0,
+            || {
+                asks.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Err("function_not_found"))
+            },
+        )
+        .await;
+        assert_eq!(reply, Err("function_not_found"));
+        assert_eq!(asks.load(Ordering::SeqCst), 1);
+    }
+
+    /// A child that runs until it is stopped.
+    async fn running_child() -> crate::lifecycle::Child {
+        let fake = crate::fx::seal::run::tests::Fake::new();
+        crate::lifecycle::Child::Sealed(crate::fx::seal::run::tests::started(&fake).await)
+    }
+
+    /// The wait is bounded: an adapter that never registers a function that Compose calls is
+    /// ready after [`INFO_RETRY`], and the daemon log names the function.
+    #[tokio::test]
+    async fn an_adapter_that_never_registers_a_called_function_is_named() {
+        let child = running_child().await;
+        let began = std::time::Instant::now();
+        let (ready, asks, lines) = adapter_functions_wait("sb", &child, |_| {
+            vec![
+                "sandbox-libkrun::adapter::info",
+                "sandbox-libkrun::worker::status",
+            ]
+        })
+        .await;
+        // The adapter goes on: each sealed call waits for its function again.
+        assert!(ready.is_ok(), "{ready:?}");
+        assert!(began.elapsed() >= INFO_RETRY);
+        assert!(asks > 1);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0]
+                .starts_with("sb: the adapter has not registered sandbox-libkrun::worker::stop"),
+            "{lines:?}"
+        );
+        child.stop(Duration::ZERO).await;
     }
 
     #[test]
@@ -3924,6 +4456,53 @@ pub(crate) mod tests {
         }
     }
 
+    /// `fx.sealed` runs only in a VM, never on the adapter itself, and Compose alone sets
+    /// `III_TOKEN` of a sealed guest (R7 task 6).
+    #[test]
+    fn fx_sealed_needs_the_vm_scripts_is_refused_on_the_adapter_and_refuses_a_user_iii_token() {
+        let dir = tempfile::tempdir().unwrap();
+        manifest(dir.path(), "vm", VM_MANIFEST);
+        manifest(dir.path(), "host", "scripts: {start: run}\n");
+        manifest(
+            dir.path(),
+            "sb",
+            "name: sandbox-libkrun\nscripts: {start: run}\n",
+        );
+        let check = |containers: &str| {
+            let file = parse(dir.path(), &format!("containers:\n{containers}"));
+            check_scripts(&file, false).err().map(|error| error.code())
+        };
+        let vm = "start_after: [sb], scripts: {build: iii call sandbox::build worker=vm, run: iii call sandbox::start worker=vm}";
+        let sb = "  sb: {worker: path://./sb}\n";
+        for (containers, code) in [
+            (
+                format!("{sb}  vm: {{worker: path://./vm, fx: {{sealed: true}}, {vm}}}\n"),
+                None,
+            ),
+            (
+                "  host: {worker: path://./host, fx: {sealed: true}}\n".to_string(),
+                Some("FX_SEALED_NEEDS_VM"),
+            ),
+            (
+                "  sb: {worker: path://./sb, fx: {sealed: true}}\n".to_string(),
+                Some("FX_SEALED_ADAPTER"),
+            ),
+            (
+                format!(
+                    "{sb}  vm: {{worker: path://./vm, fx: {{sealed: true}}, environment: {{III_TOKEN: x}}, {vm}}}\n"
+                ),
+                Some("FX_SEALED_RESERVED_ENV"),
+            ),
+            // An unsealed container keeps its own III_TOKEN.
+            (
+                "  host: {worker: path://./host, environment: {III_TOKEN: x}}\n".to_string(),
+                None,
+            ),
+        ] {
+            assert_eq!(check(&containers), code, "{containers}");
+        }
+    }
+
     /// `destroy` answers S509 while the adapter aborts a stopped build of the same state: it is
     /// asked again, and a refusal that outlasts the grace only leaves the state behind.
     #[tokio::test]
@@ -4019,6 +4598,10 @@ pub(crate) mod tests {
                     adapter_version: "0.5.0".into(),
                     contract: contract::ContractVersion::CURRENT,
                     features: advertised.clone(),
+                    boundaries: None,
+                    seal_limits: None,
+                    seal_unavailable: None,
+                    seal_vm_unavailable: None,
                 }),
                 "sandbox-libkrun::worker::destroy" => answered(serde_json::json!({
                     "destroyed": true,
@@ -4159,6 +4742,112 @@ pub(crate) mod tests {
         layer_package_env(&file, "plain", &mut env).unwrap();
         assert!(env.is_empty(), "{env:?}");
         assert!(host_only(vm_call::PACKAGE_KIND_ENV));
+    }
+
+    /// A VM that cannot have the library of the project fails its check, before its build and
+    /// its start, and the error says what to do. The check reads what `iii call` reads.
+    #[cfg(unix)]
+    #[test]
+    fn a_vm_with_no_place_for_the_library_fails_before_its_build() {
+        let top = tempfile::tempdir().unwrap();
+        let dir = top.path().join("p");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("iii.worker.yaml"), VM_MANIFEST).unwrap();
+        std::fs::create_dir_all(top.path().join("outside/javascript")).unwrap();
+        std::os::unix::fs::symlink("../outside", dir.join("worker-clients")).unwrap();
+        let file = parse(
+            &dir,
+            "containers:\n  sb: {worker: package://sandbox-libkrun, version: 0.5.0}\n  api:\n    worker: path://.\n    start_after: [sb]\n    scripts: {build: iii call sandbox::build worker=api, run: iii call sandbox::start worker=api}\n",
+        );
+        let mut env = file.containers["api"].resolve_user_env("api").unwrap();
+        layer_own_vm_env(&file, "api", "p", Path::new("/state"), "orders", &mut env).unwrap();
+        let error = check_vm_library(&file, "api", &env)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                "`worker-clients` links to `../outside`, which the copy of the folder of `api` at \
+                 /workspace does not have"
+            ),
+            "{error}"
+        );
+        // A real folder: the copy has it.
+        std::fs::remove_file(dir.join("worker-clients")).unwrap();
+        std::fs::create_dir_all(dir.join("worker-clients/javascript")).unwrap();
+        check_vm_library(&file, "api", &env).unwrap();
+    }
+
+    /// A stop does not check the library: a link that went bad after the start keeps no
+    /// `post_run` from running, though a build or a start of the VM now fails.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stop_runs_post_run_after_the_library_went_bad() {
+        let (url, _called) = fake_engine_url(|function, _| match function {
+            "sandbox-libkrun::worker::destroy" => {
+                answered(serde_json::json!({ "destroyed": true }))
+            }
+            _ => not_found(),
+        })
+        .await;
+        let top = tempfile::tempdir().unwrap();
+        let dir = top.path().join("p");
+        std::fs::create_dir_all(dir.join("worker-clients/javascript")).unwrap();
+        std::fs::write(dir.join("iii.worker.yaml"), VM_MANIFEST).unwrap();
+        let out = top.path().join("post_run.out");
+        let file = parse(
+            &dir,
+            &format!(
+                "containers:\n  api:\n    worker: path://.\n    scripts: {{run: iii call sandbox::start worker=api, post_run: 'echo done > {}'}}\n",
+                out.display()
+            ),
+        );
+        let engine = EngineClient::connect(&url, "t", "t");
+        let (shutdown, post_runs, diagnostics) = Default::default();
+        let logs = crate::logs::LogStore::open(top.path().join("logs")).unwrap();
+        let ctx = LifecycleCtx {
+            shutdown: &shutdown,
+            file: &file,
+            engine: &engine,
+            post_runs: &post_runs,
+            compose_namespace: "t",
+            project_namespace: "shop",
+            engine_url: &url,
+            package_cache: top.path(),
+            logs: &logs,
+            state_dir: top.path(),
+            sandbox_token: "t",
+            empty_env_diagnostics: &diagnostics,
+            legacy_vms: &Default::default(),
+        };
+        let container = &file.containers["api"];
+        let env = crate::lifecycle::container_env(&ctx, "api", container, false).unwrap();
+        check_vm_library(&file, "api", &env).unwrap();
+        let mut sleep = tokio::process::Command::new("sleep");
+        sleep.arg("60");
+        let mut children = crate::lifecycle::Children::from([(
+            "api".to_string(),
+            crate::process::spawn_supervised(sleep).unwrap().into(),
+        )]);
+
+        // After the start, `worker-clients` becomes a link out of the folder.
+        std::fs::remove_dir_all(dir.join("worker-clients")).unwrap();
+        std::fs::create_dir_all(top.path().join("outside/javascript")).unwrap();
+        std::os::unix::fs::symlink("../outside", dir.join("worker-clients")).unwrap();
+        let env = crate::lifecycle::container_env(&ctx, "api", container, false).unwrap();
+        assert!(check_vm_library(&file, "api", &env).is_err());
+
+        let removed = crate::lifecycle::remove_one(
+            &ctx,
+            &mut children,
+            &mut BTreeMap::new(),
+            "api",
+            "rm".into(),
+            false,
+        )
+        .await;
+        assert_eq!(removed.status, crate::lifecycle::OpStatus::Ok);
+        post_runs.shutdown().await;
+        assert_eq!(std::fs::read_to_string(&out).unwrap_or_default(), "done\n");
     }
 
     /// A variable's name is forwarded whole: one holding a comma names no other variable, so a

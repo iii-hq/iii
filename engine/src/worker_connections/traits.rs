@@ -28,7 +28,58 @@ enum Input {
     Encoded(EncodedJson),
 }
 
-impl FunctionHandler for WorkerConnection {
+/// Captured by both closures of one registration. Never resolve these fields by name
+/// at send time: a replacement on the very same socket has a different identity.
+#[derive(Clone, Copy, Default)]
+struct Publication {
+    id: Option<Uuid>,
+    policy_bearing: bool,
+}
+
+impl Publication {
+    fn stamp(
+        self,
+        worker: &WorkerConnection,
+        function_id: &str,
+        has_path: bool,
+    ) -> Result<Option<Uuid>, ErrorBody> {
+        if !has_path && !self.policy_bearing {
+            return Ok(None);
+        }
+        if has_path && let Some(error) = worker.fx_transport_refusal(function_id) {
+            return Err(error);
+        }
+        if !worker.features.fx_publication_v1() {
+            return Err(missing_feature(
+                function_id,
+                crate::protocol::FEATURE_FX_PUBLICATION_V1,
+            ));
+        }
+        self.id.map(Some).ok_or_else(|| {
+            ErrorBody::new("FX_DENIED", "No identity for this FX function publication")
+        })
+    }
+}
+
+fn missing_feature(function_id: &str, feature: &str) -> ErrorBody {
+    ErrorBody::new(
+        "FX_DENIED",
+        format!(
+            "Upgrade the worker hosting {function_id}: restricted deliveries require {feature}"
+        ),
+    )
+    .with_details(serde_json::Map::from_iter([
+        ("function_id".into(), Value::String(function_id.into())),
+        ("required_feature".into(), Value::String(feature.into())),
+    ]))
+}
+
+struct PublishedHandler {
+    worker: WorkerConnection,
+    publication: Publication,
+}
+
+impl FunctionHandler for PublishedHandler {
     fn handle_function<'a>(
         &'a self,
         invocation_id: Option<Uuid>,
@@ -36,7 +87,13 @@ impl FunctionHandler for WorkerConnection {
         input: Value,
         metadata: Option<std::sync::Arc<Value>>,
     ) -> Pin<Box<dyn Future<Output = FunctionResult<Option<Value>, ErrorBody>> + Send + 'a>> {
-        self.invoke(invocation_id, function_id, Input::Value(input), metadata)
+        self.worker.invoke(
+            invocation_id,
+            function_id,
+            Input::Value(input),
+            metadata,
+            self.publication,
+        )
     }
 
     fn takes_encoded(&self) -> bool {
@@ -50,11 +107,83 @@ impl FunctionHandler for WorkerConnection {
         input: EncodedJson,
         metadata: Option<std::sync::Arc<Value>>,
     ) -> Pin<Box<dyn Future<Output = FunctionResult<Option<Value>, ErrorBody>> + Send + 'a>> {
-        self.invoke(invocation_id, function_id, Input::Encoded(input), metadata)
+        self.worker.invoke(
+            invocation_id,
+            function_id,
+            Input::Encoded(input),
+            metadata,
+            self.publication,
+        )
+    }
+}
+
+impl FunctionHandler for WorkerConnection {
+    fn handle_function<'a>(
+        &'a self,
+        invocation_id: Option<Uuid>,
+        function_id: String,
+        input: Value,
+        metadata: Option<std::sync::Arc<Value>>,
+    ) -> Pin<Box<dyn Future<Output = FunctionResult<Option<Value>, ErrorBody>> + Send + 'a>> {
+        self.invoke(
+            invocation_id,
+            function_id,
+            Input::Value(input),
+            metadata,
+            Publication::default(),
+        )
+    }
+
+    fn takes_encoded(&self) -> bool {
+        true
+    }
+
+    fn handle_encoded<'a>(
+        &'a self,
+        invocation_id: Option<Uuid>,
+        function_id: String,
+        input: EncodedJson,
+        metadata: Option<std::sync::Arc<Value>>,
+    ) -> Pin<Box<dyn Future<Output = FunctionResult<Option<Value>, ErrorBody>> + Send + 'a>> {
+        self.invoke(
+            invocation_id,
+            function_id,
+            Input::Encoded(input),
+            metadata,
+            Publication::default(),
+        )
     }
 }
 
 impl WorkerConnection {
+    pub(crate) fn published_handler(
+        &self,
+        publication_id: Option<Uuid>,
+        policy_bearing: bool,
+    ) -> Box<dyn FunctionHandler + Send + Sync> {
+        Box::new(PublishedHandler {
+            worker: self.clone(),
+            publication: Publication {
+                id: publication_id.filter(|_| self.features.fx_publication_v1()),
+                policy_bearing,
+            },
+        })
+    }
+
+    pub(crate) fn local_function_id<'a>(&self, id: &'a str) -> Option<&'a str> {
+        let prefix = self
+            .session
+            .as_ref()?
+            .function_registration_prefix
+            .as_deref()?;
+        id.strip_prefix(prefix)?.strip_prefix("::")
+    }
+
+    pub(crate) fn fx_transport_refusal(&self, local_id: &str) -> Option<ErrorBody> {
+        (!self.features.fx_context_v1())
+            .then(|| missing_feature(local_id, crate::protocol::FEATURE_FX_CONTEXT_V1))
+    }
+
     /// Sends the worker an `invokefunction` for the invocation.
     fn invoke<'a>(
         &'a self,
@@ -62,6 +191,7 @@ impl WorkerConnection {
         function_id: String,
         input: Input,
         metadata: Option<std::sync::Arc<Value>>,
+        publication: Publication,
     ) -> Pin<Box<dyn Future<Output = FunctionResult<Option<Value>, ErrorBody>> + Send + 'a>> {
         // Capture OTel context from current tracing span BEFORE async move
         // This ensures we get the trace context from the #[tracing::instrument] span.
@@ -84,18 +214,23 @@ impl WorkerConnection {
             let traceparent = inject_traceparent_from_context(&otel_context);
             let baggage = inject_baggage_from_context(&otel_context);
 
-            let function_id = if let Some(session) = &self.session {
-                if let Some(prefix) = &session.function_registration_prefix {
-                    let needle = format!("{prefix}::");
-                    function_id
-                        .strip_prefix(&needle)
-                        .map(String::from)
-                        .unwrap_or(function_id)
-                } else {
-                    function_id
+            let current = crate::observer::InvocationCtx::current();
+            let delivery = current.as_ref().and_then(|ctx| ctx.fx_delivery());
+            let publication_id = match publication.stamp(self, &function_id, delivery.is_some()) {
+                Ok(id) => id,
+                Err(error) => {
+                    crate::invocation::mark_fx_delivery_denied(invocation_id);
+                    return FunctionResult::Failure(error);
                 }
-            } else {
+            };
+            // Only a stamped delivery uses the effective id from the receipt. Legacy
+            // dispatch still addresses the worker's local (unprefixed) function.
+            let function_id = if publication_id.is_some() {
                 function_id
+            } else {
+                self.local_function_id(&function_id)
+                    .map(str::to_owned)
+                    .unwrap_or(function_id)
             };
 
             let stopped = || {
@@ -103,6 +238,7 @@ impl WorkerConnection {
                     code: "invocation_stopped".into(),
                     message: "Invocation stopped".into(),
                     stacktrace: None,
+                    details: None,
                 })
             };
             if self
@@ -124,11 +260,12 @@ impl WorkerConnection {
                         code: "channel_send_failed".into(),
                         message: err.to_string(),
                         stacktrace: None,
+                        details: None,
                     }),
                 },
             };
 
-            let mut invocations = self.invocations.write().await;
+            let mut invocations = self.invocations.lock();
             // A reserved permit can outlive channel closure. Serialize registration
             // with cleanup's drain, and reject it once cleanup has started.
             if self
@@ -142,16 +279,40 @@ impl WorkerConnection {
                     code: "channel_send_failed".into(),
                     message: "channel closed".into(),
                     stacktrace: None,
+                    details: None,
                 });
             }
+            let fx_context = match delivery {
+                None => None,
+                Some(delivery) => match delivery.attach(self.id, &self.fx_bindings) {
+                    Ok(reference) => Some(reference),
+                    Err(error) => {
+                        crate::invocation::mark_fx_delivery_denied(invocation_id);
+                        return FunctionResult::Failure(error);
+                    }
+                },
+            };
             if let Some(id) = invocation_id {
-                invocations.insert(id);
+                let mut executions = self.executions.lock();
+                if executions.contains_key(&id) {
+                    return FunctionResult::Failure(ErrorBody::new(
+                        "invocation_id_in_use",
+                        "Executor is still running this invocation ID",
+                    ));
+                }
+                let generation = crate::invocation::DELIVERY_INDEX
+                    .try_with(|index| {
+                        index.executor.get_or_init(|| self.clone());
+                        index.generation
+                    })
+                    .ok();
+                executions.insert(id, generation);
+                invocations.insert(id, generation);
             }
             // The caller, depth and activation of this invocation (D9): only a
             // connection that declared `observe.v1` gets the new fields. The
             // engine keeps the depth for what the connection does meanwhile
             // without saying (see `WorkerConnection::inflight_depth`).
-            let current = crate::observer::InvocationCtx::current();
             if let (Some(ctx), Some(id)) = (&current, invocation_id)
                 && ctx.observe_depth > 0
             {
@@ -167,7 +328,7 @@ impl WorkerConnection {
             };
             let data = match input {
                 Input::Value(data) => data,
-                Input::Encoded(data) => match crate::protocol::invoke_frame(
+                Input::Encoded(data) => match crate::protocol::invoke_frame_with_fx(
                     invocation_id,
                     &function_id,
                     data,
@@ -177,6 +338,8 @@ impl WorkerConnection {
                     caller.as_deref(),
                     observe_depth,
                     activation.as_ref(),
+                    fx_context,
+                    publication_id,
                 ) {
                     Ok(frame) => {
                         permit.send(Outbound::Invoke {
@@ -190,6 +353,8 @@ impl WorkerConnection {
                 },
             };
             permit.send(Outbound::Protocol(Message::InvokeFunction {
+                fx_context,
+                publication_id,
                 invocation_id,
                 function_id,
                 data,
@@ -301,5 +466,70 @@ mod tests {
             }
         }
         assert_eq!(Arc::strong_count(&input), 1);
+    }
+
+    #[tokio::test]
+    async fn missing_publication_refuses_only_the_identity_dependent_delivery() {
+        use crate::protocol::{FEATURE_FX_CONTEXT_V1, FEATURE_FX_PUBLICATION_V1};
+
+        for encoded in [false, true] {
+            for (features, token, late) in [
+                (
+                    vec![FEATURE_FX_CONTEXT_V1.into()],
+                    Some(Uuid::new_v4()),
+                    false,
+                ),
+                (vec![FEATURE_FX_PUBLICATION_V1.into()], None, false),
+                (
+                    vec![FEATURE_FX_PUBLICATION_V1.into()],
+                    Some(Uuid::new_v4()),
+                    true,
+                ),
+            ] {
+                let (worker, mut rx) = make_worker();
+                if !late {
+                    worker.features.set(&features);
+                }
+                let marked = worker.published_handler(token, true);
+                if late {
+                    worker.features.set(&features);
+                }
+                let id = Uuid::new_v4();
+                let result = if encoded {
+                    marked
+                        .handle_encoded(
+                            Some(id),
+                            "target".into(),
+                            EncodedJson::shared("null".into()),
+                            None,
+                        )
+                        .await
+                } else {
+                    marked
+                        .handle_function(Some(id), "target".into(), Value::Null, None)
+                        .await
+                };
+                assert!(
+                    matches!(result, FunctionResult::Failure(error) if error.code == "FX_DENIED")
+                );
+                assert!(rx.try_recv().is_err());
+                assert!(worker.fx_bindings.unused());
+                assert!(!worker.executions.read().await.contains(&id));
+
+                let ordinary = worker.published_handler(token, false);
+                let sent = ordinary
+                    .handle_function(None, "target".into(), Value::Null, None)
+                    .await;
+                assert!(matches!(sent, FunctionResult::Deferred));
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(Outbound::Protocol(Message::InvokeFunction {
+                        publication_id: None,
+                        fx_context: None,
+                        ..
+                    }))
+                ));
+            }
+        }
     }
 }

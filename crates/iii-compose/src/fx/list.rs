@@ -1,0 +1,2071 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The list of a worker (what each function does, and how the test knows it)
+//! and its `interface.json` (what a caller needs).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use iii_fx_scan::{Derived, START};
+use indexmap::IndexMap;
+
+use super::json::{Json, Obj, dumps_sorted};
+use super::judge::{Found, Thing, calls_of, does, kind_of, named, reads_of, visible};
+use super::run::{Coverage, Plan, RunResult, spans};
+use crate::fx_obj;
+
+/// The note at the top of the list.
+pub const NOTE: &str = "Written by the boundary test. Each effect comes from a type in the source, or from a call \
+    to another worker (`by`: what that function does). name: the worker and the type. \
+    grade of an effect: seen (the test saw it), ran (its line ran), in code (its line did not run). \
+    grade of a function: confirmed (the cases ran each line of it), declared (a line did not run). \
+    laws: what the author states on the registration; no test proves a law. \
+    not_reached: the lines of the function that no case ran.";
+
+/// The grades of an effect, the strongest first.
+pub const EFFECT_GRADES: [&str; 3] = ["seen", "ran", "in code"];
+
+/// The keys of the place of an effect: the detail of the proof.
+const PLACE: [&str; 9] = [
+    "table", "folder", "file", "memory", "env", "config", "default", "host", "port",
+];
+
+/// An ERROR of the check, and the functions that it makes `unknown`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fault {
+    pub text: String,
+    /// None: each function of the worker (the start, the client of the worker).
+    pub functions: Option<Vec<String>>,
+}
+
+impl Fault {
+    /// An ERROR of each function.
+    pub fn all(text: impl Into<String>) -> Self {
+        Fault {
+            text: text.into(),
+            functions: None,
+        }
+    }
+
+    /// An ERROR of the functions that own a type or a call: none, or the
+    /// start, is each function.
+    fn of(text: String, owners: &[String]) -> Self {
+        let functions =
+            (!owners.is_empty() && !owners.iter().any(|f| f == START)).then(|| owners.to_vec());
+        Fault { text, functions }
+    }
+
+    pub fn names(&self, function_id: &str) -> bool {
+        self.functions
+            .as_ref()
+            .is_none_or(|functions| functions.iter().any(|f| f == function_id))
+    }
+}
+
+/// The texts of the ERRORs that make `function_id` unknown.
+pub fn errors_of<'a>(faults: &'a [Fault], function_id: &str) -> Vec<&'a str> {
+    faults
+        .iter()
+        .filter(|fault| fault.names(function_id))
+        .map(|fault| fault.text.as_str())
+        .collect()
+}
+
+/// The result of a check.
+#[derive(Clone, Debug, Default)]
+pub struct Checked {
+    pub run: RunResult,
+    /// The list, as `effects.json` of the demo has it.
+    pub list: Obj,
+    pub errors: Vec<Fault>,
+    pub warnings: Vec<String>,
+    /// The interface. An ERROR does not stop it: its function is `unknown`.
+    pub interface: Obj,
+    /// Where the workers ran; none in a replay.
+    pub boundary: Option<super::boundary::Chosen>,
+}
+
+impl Checked {
+    /// The text of each ERROR.
+    pub fn error_texts(&self) -> Vec<String> {
+        self.errors.iter().map(|fault| fault.text.clone()).collect()
+    }
+
+    /// The grade of a function in the result: `unknown` with an ERROR.
+    pub fn grade_of(&self, function_id: &str, listed: String) -> String {
+        if errors_of(&self.errors, function_id).is_empty() {
+            listed
+        } else {
+            "unknown".into()
+        }
+    }
+
+    /// The bytes of `interface.json`.
+    pub fn interface_text(&self) -> String {
+        super::json::to_json(&Json::Object(self.interface.clone())) + "\n"
+    }
+
+    /// The bytes of the list, as the demo wrote `effects.json`.
+    pub fn list_text(&self) -> String {
+        super::json::to_json(&Json::Object(self.list.clone())) + "\n"
+    }
+}
+
+/// The lines of a function that no case ran: `{file: "83-85,89"}`. `handler` has
+/// the lines of its handler and of the local functions that it names.
+pub fn not_reached(
+    handler: &[(String, usize, usize)],
+    coverage: Option<&Coverage>,
+) -> IndexMap<String, String> {
+    let mut out: IndexMap<String, BTreeSet<u32>> = IndexMap::new();
+    for (file, first, last) in handler {
+        let numbers = coverage
+            .and_then(|c| c.files.get(file))
+            .map(|total| {
+                total
+                    .not_run
+                    .iter()
+                    .map(|(n, _)| *n)
+                    .filter(|&n| (*first..=*last).contains(&(n as usize)))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        out.entry(file.clone()).or_default().extend(numbers);
+    }
+    out.into_iter()
+        .filter(|(_, numbers)| !numbers.is_empty())
+        .map(|(file, numbers)| (file, spans(&numbers)))
+        .collect()
+}
+
+/// An effect as `interface.json` has it: its kind, its name for a caller, and its place as a detail.
+pub fn filed(effect: &Obj) -> Obj {
+    let mut out = Obj::new();
+    out.insert(
+        "kind".into(),
+        effect.get("kind").cloned().unwrap_or_default(),
+    );
+    if let Some(name) = effect.get("name") {
+        out.insert("name".into(), name.clone());
+    }
+    let place: Obj = PLACE
+        .iter()
+        .filter_map(|key| {
+            effect
+                .get(*key)
+                .map(|value| (key.to_string(), value.clone()))
+        })
+        .collect();
+    if !place.is_empty() {
+        out.insert("place".into(), Json::Object(place));
+    }
+    for (key, value) in effect {
+        if !PLACE.contains(&key.as_str()) && !["kind", "name", "type", "at"].contains(&key.as_str())
+        {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    out
+}
+
+/// One entry for each effect (types on many lines can say the same one), with
+/// the strongest grade, in the place of the first.
+pub fn merged(effects: impl IntoIterator<Item = Obj>) -> Vec<Obj> {
+    let mut out: IndexMap<String, (usize, Obj)> = IndexMap::new();
+    for effect in effects {
+        let without: Obj = effect
+            .iter()
+            .filter(|(key, _)| *key != "grade")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let key = dumps_sorted(&Json::Object(without));
+        let rank = effect
+            .get("grade")
+            .and_then(Json::as_str)
+            .and_then(|grade| EFFECT_GRADES.iter().position(|g| *g == grade))
+            .unwrap_or(EFFECT_GRADES.len());
+        match out.get_mut(&key) {
+            Some(kept) if rank < kept.0 => *kept = (rank, effect),
+            Some(_) => {}
+            None => {
+                out.insert(key, (rank, effect));
+            }
+        }
+    }
+    out.into_values().map(|(_, effect)| effect).collect()
+}
+
+fn effects_of(entry: &Obj) -> &[Json] {
+    entry
+        .get("effects")
+        .and_then(Json::as_array)
+        .unwrap_or_default()
+}
+
+fn entries_of(interface: &Obj) -> impl Iterator<Item = &Obj> {
+    interface
+        .get("functions")
+        .and_then(Json::as_array)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(Json::as_obj)
+}
+
+/// The function that a `call` item names.
+fn call_target(item: &Obj) -> Option<&str> {
+    (kind_of(item) == Some("call"))
+        .then(|| item.get("function").and_then(Json::as_str))
+        .flatten()
+}
+
+/// The items of a function of the worker in its `interface.json`: what its
+/// types and its calls say. No item of another function (`by`), no observer,
+/// and no thing with no type: an ERROR names that one.
+fn own_items(data: &Obj) -> Vec<Obj> {
+    let items = effects_of(data)
+        .iter()
+        .filter_map(Json::as_obj)
+        .filter(|e| {
+            kind_of(e) != Some("observe")
+                && !["observing", "by", "error"]
+                    .iter()
+                    .any(|key| e.contains_key(*key))
+        })
+        .map(filed);
+    merged(items)
+}
+
+/// An item of a function in its own file: not one of another function
+/// (`from`, or `by` in the format before `from`).
+fn is_own(item: &Obj) -> bool {
+    !item.contains_key("from") && !item.contains_key("by")
+}
+
+/// The functions of the worker: each one of the catalog (it registered them),
+/// with its grade and its items of this run. One with no data in the list is
+/// `declared` and has no item. A function of another worker that a case ran
+/// is not one of them: its file says what it does.
+fn own_of(
+    list: &Obj,
+    catalog: &IndexMap<String, Json>,
+    faults: &[Fault],
+) -> IndexMap<String, (Json, Vec<Obj>)> {
+    let listed = list.get("functions").and_then(Json::as_obj);
+    catalog
+        .keys()
+        .map(|function_id| {
+            let data = listed
+                .and_then(|l| l.get(function_id))
+                .and_then(Json::as_obj);
+            let grade = if !errors_of(faults, function_id).is_empty() {
+                "unknown".into()
+            } else {
+                data.and_then(|d| d.get("grade"))
+                    .cloned()
+                    .unwrap_or_else(|| "declared".into())
+            };
+            let items = data.map(own_items).unwrap_or_default();
+            (function_id.clone(), (grade, items))
+        })
+        .collect()
+}
+
+/// What the check knows of each called function, for its `from` items.
+struct Callees<'a> {
+    /// The functions of the worker: their grade and their items of this run.
+    own: &'a IndexMap<String, (Json, Vec<Obj>)>,
+    /// The functions of the other workers: each worker whose file has the
+    /// function, and the entry there.
+    filed: HashMap<&'a str, Vec<(&'a str, &'a Obj)>>,
+    /// The workers whose file has `by` items: the format before `from`.
+    old: BTreeSet<&'a str>,
+    /// The functions that the engine hosts.
+    hosted: &'a BTreeSet<String>,
+    /// The worker that registered each function in this run.
+    owners: &'a IndexMap<String, String>,
+    warnings: Vec<String>,
+}
+
+impl<'a> Callees<'a> {
+    fn new(
+        own: &'a IndexMap<String, (Json, Vec<Obj>)>,
+        files: &'a IndexMap<String, Obj>,
+        hosted: &'a BTreeSet<String>,
+        owners: &'a IndexMap<String, String>,
+    ) -> Self {
+        let mut filed: HashMap<&str, Vec<(&str, &Obj)>> = HashMap::new();
+        let mut old = BTreeSet::new();
+        for (worker, interface) in files {
+            for entry in entries_of(interface) {
+                if let Some(id) = entry.get("id").and_then(Json::as_str) {
+                    let listed = filed.entry(id).or_default();
+                    if !listed.iter().any(|(by, _)| *by == worker.as_str()) {
+                        listed.push((worker.as_str(), entry));
+                    }
+                }
+                let by = effects_of(entry)
+                    .iter()
+                    .filter_map(Json::as_obj)
+                    .any(|item| item.contains_key("by"));
+                if by {
+                    old.insert(worker.as_str());
+                }
+            }
+        }
+        Callees {
+            own,
+            filed,
+            old,
+            hosted,
+            owners,
+            warnings: Vec::new(),
+        }
+    }
+
+    fn warn(&mut self, text: String) {
+        if !self.warnings.contains(&text) {
+            self.warnings.push(text);
+        }
+    }
+
+    /// The worker and the entry of `called` in a file. With more than one
+    /// file, the file of the worker that registered it in this run, not the
+    /// order of the files. Err: the run does not tell; the workers of the files.
+    fn entry(&self, called: &str) -> Result<Option<(&'a str, &'a Obj)>, Vec<&'a str>> {
+        let Some(listed) = self.filed.get(called) else {
+            return Ok(None);
+        };
+        if let [one] = listed.as_slice() {
+            return Ok(Some(*one));
+        }
+        let owner = self.owners.get(called).map(String::as_str);
+        listed
+            .iter()
+            .find(|(worker, _)| Some(*worker) == owner)
+            .map(|found| Some(*found))
+            .ok_or_else(|| listed.iter().map(|(worker, _)| *worker).collect())
+    }
+
+    /// The grade and the items of `called`, without the items of the
+    /// functions it calls. None: an engine function, which has no item.
+    fn of(&mut self, called: &str) -> Option<(Json, Vec<Obj>)> {
+        if let Some((grade, items)) = self.own.get(called) {
+            return Some((grade.clone(), items.clone()));
+        }
+        if self.hosted.contains(called) {
+            return None;
+        }
+        let entry = self.entry(called).unwrap_or_else(|workers| {
+            let workers: Vec<String> = workers.iter().map(|w| format!("`{w}`")).collect();
+            self.warn(format!(
+                "`{called}` is in the interface.json of {}, and the run does not show which \
+                 of them registered it: the check uses none of these files, and `{called}` is unknown.",
+                workers.join(" and ")
+            ));
+            None
+        });
+        let Some((worker, entry)) = entry else {
+            return Some(("unknown".into(), vec![unknown_item(called)]));
+        };
+        let Some(Json::Array(items)) = entry.get("effects") else {
+            return Some(("unknown".into(), vec![unknown_item(called)]));
+        };
+        if self.old.contains(worker) {
+            self.warn(format!(
+                "the interface.json of `{worker}` has `by` items, the format before `from`: \
+                 the check reads its other items. A new check of `{worker}` writes it again."
+            ));
+        }
+        let grade = entry
+            .get("grade")
+            .cloned()
+            .unwrap_or_else(|| "unknown".into());
+        let items = items
+            .iter()
+            .filter_map(Json::as_obj)
+            .filter(|item| is_own(item))
+            .cloned()
+            .collect();
+        Some((grade, items))
+    }
+
+    /// Adds to `out` what `called` does: each of its own items, with `from`,
+    /// its function and its grade; after each of its calls, what that function
+    /// does. A function goes in once (`seen`): a cycle stops.
+    fn inherit(&mut self, called: &str, seen: &mut HashSet<String>, out: &mut Vec<Obj>) {
+        let Some((grade, items)) = self.of(called) else {
+            return;
+        };
+        let from = Json::Object(fx_obj! { "function" => called, "grade" => grade });
+        for item in items {
+            let next = call_target(&item).map(str::to_string);
+            let mut item: Obj = item.into_iter().filter(|(key, _)| key != "grade").collect();
+            item.insert("from".into(), from.clone());
+            out.push(item);
+            if let Some(next) = next
+                && seen.insert(next.clone())
+            {
+                self.inherit(&next, seen, out);
+            }
+        }
+    }
+
+    /// Each function of another worker that the functions of the worker reach
+    /// through `call` items: their calls, then the calls in the file of each
+    /// called function. These are the ones [`Callees::of`] can ask about.
+    fn reachable(&self) -> BTreeSet<String> {
+        let own: &'a IndexMap<String, (Json, Vec<Obj>)> = self.own;
+        let mut next: Vec<&str> = own
+            .values()
+            .flat_map(|(_, items)| items)
+            .filter_map(call_target)
+            .collect();
+        let mut out = BTreeSet::new();
+        while let Some(called) = next.pop() {
+            if own.contains_key(called) || !out.insert(called.to_string()) {
+                continue;
+            }
+            if let Ok(Some((_, entry))) = self.entry(called) {
+                let items = effects_of(entry).iter().filter_map(Json::as_obj);
+                next.extend(items.filter(|item| is_own(item)).filter_map(call_target));
+            }
+        }
+        out
+    }
+}
+
+/// The item of a called function that the check does not know: no file has
+/// it, or its file has no effects. [`Callees::inherit`] gives it its `from`.
+fn unknown_item(called: &str) -> Obj {
+    fx_obj! { "kind" => "unknown", "function" => called }
+}
+
+/// Each function of another worker that the functions of the worker reach
+/// through `call` items, in this run and in the files of the other workers.
+/// The check asks the engine which of them it hosts. `owners`: the worker
+/// that registered each function in this run.
+pub fn called(
+    list: &Obj,
+    catalog: &IndexMap<String, Json>,
+    files: &IndexMap<String, Obj>,
+    owners: &IndexMap<String, String>,
+) -> BTreeSet<String> {
+    let own = own_of(list, catalog, &[]);
+    let hosted = BTreeSet::new();
+    Callees::new(&own, files, &hosted, owners).reachable()
+}
+
+/// The interface of the worker: for each function that it registered, what the
+/// engine has for it (its description and its schemas) and what the list says.
+/// Without source no effect and no law is known: `null` says "not known", `[]` "none".
+/// A function that registered no request or response schema gets the one of
+/// the TypeScript types of its handler (`plan.schemas`); a type that the scan
+/// does not read is a warning.
+///
+/// After each `call` item come the items of the called function, each with
+/// `from` (see [`Callees`]): from this run for a function of the worker, from
+/// `plan.files` for another one, and none for a function that the engine
+/// hosts (`hosted`). Of two files with one function, the one of the worker
+/// that registered it (`owners`) counts. An ERROR makes its function
+/// `unknown` and names it in `errors`. Returns the interface and its warnings.
+pub fn interface_of(
+    plan: &Plan,
+    list: &Obj,
+    catalog: &IndexMap<String, Json>,
+    faults: &[Fault],
+    hosted: &BTreeSet<String>,
+    owners: &IndexMap<String, String>,
+) -> (Obj, Vec<String>) {
+    let has_source = plan.has_source();
+    let listed = list.get("functions").and_then(Json::as_obj);
+    let found = |function_id: &str| {
+        listed
+            .and_then(|l| l.get(function_id))
+            .and_then(Json::as_obj)
+    };
+    let mut ids: Vec<&String> = catalog.keys().collect();
+    ids.sort();
+    let own = own_of(list, catalog, faults);
+
+    let mut callees = Callees::new(&own, &plan.files, hosted, owners);
+    let mut functions = Vec::new();
+    let mut unread = Vec::new();
+    for function_id in ids {
+        let detail = &catalog[function_id];
+        let mut entry = fx_obj! { "id" => function_id.as_str() };
+        if plan.private.contains(function_id) || detail.get("private").is_some_and(Json::truthy) {
+            entry.insert("private".into(), true.into()); // only its own worker calls it
+        } else if let Some(bound) = detail.get("bound") {
+            // The driver has already verified the connection against the
+            // recording. Check that the detail still describes this plan entry.
+            if detail.get("function_id").and_then(Json::as_str) == Some(function_id.as_str())
+                && detail.get("worker_name").and_then(Json::as_str) == Some(plan.name.as_str())
+                && detail
+                    .get("namespace")
+                    .and_then(Json::as_str)
+                    .is_some_and(|ns| !ns.trim().is_empty())
+                && detail
+                    .get("bound_owner_id")
+                    .and_then(Json::as_str)
+                    .is_some_and(|id| !id.trim().is_empty())
+                && matches!(detail.get("private"), None | Some(Json::Bool(false)))
+                && serde_json::to_value(bound)
+                    .ok()
+                    .is_some_and(|value| super::tiers::bound::Bound::parse(&value).is_ok())
+            {
+                entry.insert("bound".into(), bound.clone());
+            }
+        }
+        entry.insert(
+            "description".into(),
+            detail.get("description").cloned().unwrap_or_default(),
+        );
+        let typed = plan.schemas.get(function_id.as_str());
+        for (key, from) in [
+            ("request", "request_schema"),
+            ("response", "response_schema"),
+        ] {
+            let registered = detail.get(from).filter(|schema| !schema.is_null());
+            let derived = typed.and_then(|typed| match key {
+                "request" => typed.request.as_ref(),
+                _ => typed.response.as_ref(),
+            });
+            let schema = match (registered, derived) {
+                (Some(schema), _) => schema.clone(),
+                (None, Some(Derived::Schema(schema))) => Json::from(schema),
+                (None, Some(Derived::Unread(warning))) => {
+                    unread.push(warning.clone());
+                    Json::Null
+                }
+                (None, None) => Json::Null,
+            };
+            entry.insert(key.into(), schema);
+        }
+        let errors: Vec<Json> = errors_of(faults, function_id)
+            .into_iter()
+            .map(Json::from)
+            .collect();
+        let (grade, items) = own[function_id.as_str()].clone();
+        if has_source {
+            entry.insert("grade".into(), grade);
+        } else {
+            entry.insert("grade".into(), "unknown".into());
+        }
+        if !errors.is_empty() {
+            entry.insert("errors".into(), Json::Array(errors));
+        }
+        if has_source {
+            let laws = found(function_id).and_then(|f| f.get("laws")).cloned();
+            entry.insert("laws".into(), laws.unwrap_or_else(|| Json::Array(vec![])));
+            let mut seen = HashSet::from([function_id.clone()]);
+            let mut effects = Vec::new();
+            for item in items {
+                let called = call_target(&item).map(str::to_string);
+                effects.push(item);
+                if let Some(called) = called
+                    && seen.insert(called.clone())
+                {
+                    callees.inherit(&called, &mut seen, &mut effects);
+                }
+            }
+            let effects = merged(effects).into_iter().map(Json::Object).collect();
+            entry.insert("effects".into(), Json::Array(effects));
+        } else {
+            entry.insert("laws".into(), Json::Null);
+            entry.insert("effects".into(), Json::Null);
+        }
+        functions.push(Json::Object(entry));
+    }
+    let mut out = fx_obj! { "worker" => plan.name.as_str() };
+    if let Some(source) = plan.source.as_ref().filter(|s| !s.is_empty()) {
+        out.insert("source".into(), Json::Object(source.clone()));
+    }
+    if let Some(build) = plan.build.as_ref().filter(|_| has_source) {
+        out.insert("build".into(), Json::Object(build.clone()));
+    }
+    out.insert("functions".into(), Json::Array(functions));
+    let mut warnings = callees.warnings;
+    warnings.extend(unread);
+    (out, warnings)
+}
+
+/// The interface `committed` with each `from` item made again from `files`,
+/// the `interface.json` of the other workers. The own items, the grades and
+/// each other key stay as `committed` has them: no case runs. Returns the
+/// interface and its warnings.
+///
+/// The functions that the engine hosts are not known with no run: a call to
+/// a function that no file has, and that has no `from` item in `committed`,
+/// is to one of them, and gets no item. None when two files have a called
+/// function: only the run says which worker registered it.
+pub fn relink(committed: &Obj, files: &IndexMap<String, Obj>) -> Option<(Obj, Vec<String>)> {
+    let own: IndexMap<String, (Json, Vec<Obj>)> = entries_of(committed)
+        .filter_map(|entry| {
+            let id = entry.get("id")?.as_str()?;
+            let grade = entry
+                .get("grade")
+                .cloned()
+                .unwrap_or_else(|| "unknown".into());
+            let items = effects_of(entry)
+                .iter()
+                .filter_map(Json::as_obj)
+                .filter(|item| is_own(item))
+                .cloned()
+                .collect();
+            Some((id.to_string(), (grade, items)))
+        })
+        .collect();
+    let inherited: BTreeSet<&str> = entries_of(committed)
+        .flat_map(effects_of)
+        .filter_map(Json::as_obj)
+        .filter_map(|item| item.get("from")?.get("function")?.as_str())
+        .collect();
+    let (none, owners) = (BTreeSet::new(), IndexMap::new());
+    let hosted: BTreeSet<String> = {
+        let probe = Callees::new(&own, files, &none, &owners);
+        let reachable = probe.reachable();
+        let twice = |called: &str| probe.filed.get(called).is_some_and(|l| l.len() > 1);
+        if reachable.iter().any(|called| twice(called)) {
+            return None;
+        }
+        reachable
+            .into_iter()
+            .filter(|called| {
+                !probe.filed.contains_key(called.as_str()) && !inherited.contains(called.as_str())
+            })
+            .collect()
+    };
+    let mut callees = Callees::new(&own, files, &hosted, &owners);
+    let functions = committed
+        .get("functions")
+        .and_then(Json::as_array)
+        .unwrap_or_default()
+        .iter()
+        .map(|entry| {
+            let Json::Object(entry) = entry else {
+                return entry.clone();
+            };
+            let id = entry.get("id").and_then(Json::as_str);
+            let (Some(id), Some(Json::Array(_))) = (id, entry.get("effects")) else {
+                return Json::Object(entry.clone());
+            };
+            let mut seen = HashSet::from([id.to_string()]);
+            let mut effects = Vec::new();
+            for item in own[id].1.clone() {
+                let called = call_target(&item).map(str::to_string);
+                effects.push(item);
+                if let Some(called) = called
+                    && seen.insert(called.clone())
+                {
+                    callees.inherit(&called, &mut seen, &mut effects);
+                }
+            }
+            let mut entry = entry.clone();
+            let effects = merged(effects).into_iter().map(Json::Object).collect();
+            entry.insert("effects".into(), Json::Array(effects));
+            Json::Object(entry)
+        })
+        .collect();
+    let mut out = committed.clone();
+    out.insert("functions".into(), Json::Array(functions));
+    Some((out, callees.warnings))
+}
+
+fn coverage_json(coverage: Option<&Coverage>) -> Json {
+    let Some(coverage) = coverage else {
+        return Json::Null;
+    };
+    let lines = |rows: &[(u32, String)]| {
+        Json::Array(
+            rows.iter()
+                .map(|(line, code)| {
+                    Json::Object(fx_obj! { "line" => *line, "code" => code.as_str() })
+                })
+                .collect(),
+        )
+    };
+    let files: Obj = coverage
+        .files
+        .iter()
+        .map(|(file, total)| {
+            let entry = fx_obj! {
+                "lines" => total.lines,
+                "ran" => total.ran,
+                "partly" => lines(&total.partly),
+                "not_run" => lines(&total.not_run),
+            };
+            (file.clone(), Json::Object(entry))
+        })
+        .collect();
+    Json::Object(fx_obj! { "tool" => coverage.tool.as_str(), "files" => files })
+}
+
+/// The ERRORs of the functions of the worker whose code the check could not
+/// read, so that none of them is `declared` or `confirmed` with items that miss
+/// what it does. A function that an ERROR names already is unknown: it gets no
+/// other one.
+///
+/// ```text
+/// no code   the scan found no registration of the function, or its handler is no
+///           function that the scan finds (`other_crate::handle`)
+/// no type   a line of the function did not run, and the worker states no effect
+///           type, or the function has no item: nothing says what that line does
+/// ```
+///
+/// Here a line ran when a case of the function, or the start, ran it: a line
+/// that only a case of another function ran did not run. A file of the function
+/// that the coverage does not have did not run.
+fn unread_faults(plan: &Plan, run: &RunResult, listed: &Obj, errors: &[Fault]) -> Vec<Fault> {
+    let Some(handlers) = &plan.handlers else {
+        return vec![]; // no source: each function is unknown
+    };
+    let unknown_ids: Vec<String> = plan
+        .unread
+        .iter()
+        .filter(|unread| unread.id.is_none())
+        .map(|unread| format!("{}:{}", unread.file, unread.line))
+        .collect();
+    // How many functions reach each span: a line of the function's own code names
+    // the function better than a line of a helper that many functions share.
+    let mut owners: HashMap<&(String, usize, usize), usize> = HashMap::new();
+    for span in handlers.values().flatten() {
+        *owners.entry(span).or_default() += 1;
+    }
+    // The lines that the cases ran, of each function and of all of them.
+    let ran_by: HashMap<&str, BTreeMap<&str, BTreeSet<u32>>> = run
+        .functions
+        .iter()
+        .map(|(id, function)| {
+            let lines = function
+                .lines
+                .iter()
+                .map(|(file, spans)| (file.as_str(), numbers_of(spans)))
+                .collect();
+            (id.as_str(), lines)
+        })
+        .collect();
+    let mut ran_all: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
+    for lines in ran_by.values() {
+        for (&file, numbers) in lines {
+            ran_all.entry(file).or_default().extend(numbers);
+        }
+    }
+    let mut out = Vec::new();
+    for function_id in run.catalog.keys() {
+        if !errors_of(errors, function_id).is_empty() {
+            continue;
+        }
+        let lines = handlers
+            .get(function_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let unread = plan
+            .unread
+            .iter()
+            .find(|unread| unread.id.as_deref() == Some(function_id.as_str()));
+        let text = if let Some(unread) = unread {
+            format!(
+                "{function_id}: {}:{}: the check cannot read its code: {}",
+                unread.file, unread.line, unread.why
+            )
+        } else if lines.is_empty() {
+            let renamed = plan.inferred.iter().find(|d| {
+                !run.catalog.contains_key(&d.id)
+                    && function_id.strip_prefix(d.id.as_str()).is_some_and(|rest| {
+                        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                    })
+            });
+            let mut text = format!(
+                "{function_id}: the check found no registration of it in the code that the scan reads"
+            );
+            if let Some(d) = renamed {
+                text += &format!(
+                    ": a build tool renamed the function of `fn` at {}:{}",
+                    d.file, d.line
+                );
+            } else if !unknown_ids.is_empty() {
+                text += &format!(
+                    " (the scan cannot read the id at {})",
+                    some_of(&unknown_ids)
+                );
+            }
+            text
+        } else {
+            let untyped = plan.types.is_empty();
+            // An item of its own: not an observer, nor an item of another function.
+            let no_item = listed
+                .get(function_id)
+                .and_then(Json::as_obj)
+                .is_none_or(|entry| own_items(entry).is_empty());
+            if !untyped && !no_item {
+                continue; // its types say what its code does (see Limits)
+            }
+            let called = run.functions.contains_key(function_id);
+            // The lines that only the cases of other functions ran.
+            let own = ran_by.get(function_id.as_str());
+            let start = run.start.lines.as_ref();
+            let elsewhere: BTreeMap<&str, BTreeSet<u32>> = ran_all
+                .iter()
+                .map(|(&file, numbers)| {
+                    let mine = own.and_then(|o| o.get(file));
+                    let at_start = start.and_then(|s| s.get(file));
+                    let left = numbers
+                        .iter()
+                        .copied()
+                        .filter(|n| !mine.is_some_and(|o| o.contains(n)))
+                        .filter(|n| !at_start.is_some_and(|s| s.contains(n)))
+                        .collect();
+                    (file, left)
+                })
+                .collect();
+            let first = first_unrun(
+                lines,
+                run.coverage.as_ref(),
+                &elsewhere,
+                &plan.no_code,
+                &owners,
+            );
+            let why = match (called, run.coverage.is_some(), first) {
+                (true, true, None) => continue, // its cases ran each line: the run saw it all
+                (_, false, _) => "the run measured no coverage of it".to_string(),
+                (true, true, Some(first)) => first,
+                (false, true, Some(first)) => format!("no case calls it ({first})"),
+                (false, true, None) => "no case calls it".to_string(),
+            };
+            let reason = if untyped {
+                "the worker states no effect type"
+            } else {
+                "the check found no effect in its code"
+            };
+            format!("{function_id}: {why}, and {reason}: the check cannot read what its code does")
+        };
+        out.push(Fault::of(text, std::slice::from_ref(function_id)));
+    }
+    out
+}
+
+/// Where the function did not run, as `src/a.rs:7 did not run` or `src/lazy.rs
+/// is not in the coverage`: the first such line of the span that the fewest
+/// functions reach (then by file and line). A line did not run when the
+/// coverage says so, or when only the cases of other functions ran it
+/// (`elsewhere`) and it has code. A line that ran in part ran.
+fn first_unrun(
+    lines: &[(String, usize, usize)],
+    coverage: Option<&Coverage>,
+    elsewhere: &BTreeMap<&str, BTreeSet<u32>>,
+    no_code: &super::run::NoCode,
+    owners: &HashMap<&(String, usize, usize), usize>,
+) -> Option<String> {
+    let coverage = coverage?;
+    let mut spans: Vec<&(String, usize, usize)> = lines.iter().collect();
+    spans.sort_by_key(|span| (owners.get(span).copied().unwrap_or_default(), *span));
+    spans.into_iter().find_map(|(file, first, last)| {
+        let Some(total) = coverage.files.get(file) else {
+            return Some(format!("{file} is not in the coverage"));
+        };
+        let in_span = |n: &u32| (*first..=*last).contains(&(*n as usize));
+        // A line with no code (`})`) is no line of the totals, and a case that
+        // returns early with `?` does not run it.
+        let code = |n: &u32| !no_code.get(file).is_some_and(|lines| lines.contains(n));
+        let other_cases = elsewhere.get(file.as_str()).into_iter().flatten();
+        total
+            .not_run
+            .iter()
+            .map(|(n, _)| *n)
+            .chain(other_cases.copied().filter(code))
+            .filter(in_span)
+            .min()
+            .map(|n| format!("{file}:{n} did not run"))
+    })
+}
+
+/// The numbers of `12-14,20`.
+fn numbers_of(spans: &str) -> BTreeSet<u32> {
+    let mut out = BTreeSet::new();
+    for part in spans.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        if let (Ok(first), Ok(last)) = (first.parse::<u32>(), last.parse::<u32>()) {
+            out.extend(first..=last);
+        }
+    }
+    out
+}
+
+/// At most five texts, joined: `a, b, c, d, e and 2 more`.
+fn some_of(texts: &[String]) -> String {
+    let shown = texts.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+    match texts.len().saturating_sub(5) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
+
+/// The list of the worker: what each function does, from its types and from what
+/// the test saw. Returns the list, the errors (each with the functions that it
+/// makes `unknown` in the interface) and the warnings.
+///
+/// An effect is `seen` (the test saw it), `ran` (its line ran, and the test
+/// cannot see it or did not) or `in code` (its line did not run: it counts).
+/// A connection or a write that the test saw with no type is an error. A call
+/// needs no type: the function gets what the called function does (`by`). An
+/// observer reads the event of its source (see [`reads_of`]). A function is
+/// `confirmed` when the cases ran each line of it, else `declared`; `laws` are
+/// stated by the author, and no test proves them. A function whose code the
+/// check could not read has an error (see [`unread_faults`]).
+pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>) {
+    let types = &plan.types;
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    let mut out = Obj::new();
+
+    let in_source: BTreeSet<&String> = types
+        .iter()
+        .flat_map(|t| &t.functions)
+        .chain(plan.sites.iter().flat_map(|s| &s.functions))
+        .chain(plan.observing.iter().flat_map(|o| &o.functions))
+        .collect();
+    let mut names: Vec<String> = vec![START.to_string()];
+    names.extend(run.functions.keys().cloned());
+    names.extend(
+        in_source
+            .into_iter()
+            .filter(|f| !run.functions.contains_key(*f) && f.as_str() != START)
+            .cloned(),
+    );
+    let empty = super::run::Function::default();
+    for function_id in &names {
+        let is_start = function_id == START;
+        let function = run.functions.get(function_id);
+        let (seen, ran) = if is_start {
+            (&run.start.seen, &run.start.ran)
+        } else {
+            let data = function.unwrap_or(&empty);
+            (&data.seen, &data.ran)
+        };
+        let own: Vec<usize> = (0..types.len())
+            .filter(|&t| {
+                types[t].functions.contains(function_id)
+                    && types[t]
+                        .effect
+                        .as_ref()
+                        .is_some_and(|e| kind_of(e) != Some("call"))
+            })
+            .collect();
+        let seen_by: HashSet<usize> = seen.values().flatten().copied().collect();
+        let mut effects: Vec<Json> = Vec::new();
+        for &t in &own {
+            let found = &types[t];
+            let grade = if seen_by.contains(&t) {
+                "seen"
+            } else if ran.contains(&t) {
+                "ran"
+            } else {
+                "in code"
+            };
+            let mut effect = named(found, &plan.name);
+            effect.insert("type".into(), found.text.as_str().into());
+            effect.insert("at".into(), found.place().into());
+            effect.insert("grade".into(), grade.into());
+            effects.push(Json::Object(effect));
+            if grade == "ran" && found.effect.as_ref().is_some_and(visible) {
+                warnings.push(format!(
+                    "{function_id}: {}, {}: its line ran, the test did not see it",
+                    found.text,
+                    found.place()
+                ));
+            }
+        }
+
+        let mut known = calls_of(function_id, types, &plan.sites);
+        let seen_calls: Vec<&String> = seen
+            .keys()
+            .filter_map(|thing| match thing {
+                Thing::Call(called) => Some(called),
+                _ => None,
+            })
+            .collect();
+        for called in &seen_calls {
+            known.entry(Some((*called).clone())).or_insert((None, None)); // the engine saw it, the scan did not
+        }
+        for (called, (at, typed)) in &known {
+            let Some(called) = called else {
+                effects.push(Json::Object(fx_obj! {
+                    "kind" => "unknown", "function" => "an id not known", "type" => Json::Null,
+                    "at" => at.clone(), "grade" => "in code",
+                }));
+                warnings.push(format!(
+                    "{}: a call with an id not known: the test cannot tell what it does. A Call type can say it.",
+                    at.as_deref().unwrap_or("None")
+                ));
+                continue;
+            };
+            let typed_ran = typed.is_some_and(|t| ran.contains(&t));
+            // The engine records no call to its own functions. A worker reads its configuration
+            // with one of them when it starts: the line ran, and nothing shows the call.
+            let at_start = is_start && {
+                let (file, line) = at
+                    .as_deref()
+                    .unwrap_or("")
+                    .rsplit_once(':')
+                    .unwrap_or(("", ""));
+                let line: u32 = line.parse().unwrap_or(0);
+                run.start
+                    .lines
+                    .as_ref()
+                    .and_then(|lines| lines.get(file))
+                    .is_some_and(|lines| lines.contains(&line))
+            };
+            let grade = if seen_calls.contains(&called) {
+                "seen"
+            } else if typed_ran || at_start {
+                "ran"
+            } else {
+                "in code"
+            };
+            let typed: Option<&Found> = typed.map(|t| &types[t]);
+            if grade == "ran"
+                && typed_ran
+                && let Some(typed) = typed
+            {
+                warnings.push(format!(
+                    "{function_id}: {}, {}: its line ran, the test did not see it",
+                    typed.text,
+                    at.as_deref().unwrap_or("None")
+                ));
+            }
+            effects.push(Json::Object(fx_obj! {
+                "kind" => "call", "function" => called.as_str(),
+                "type" => typed.map(|t| t.text.as_str()), "at" => at.clone(), "grade" => grade,
+            }));
+            for mut effect in does(called, &plan.project) {
+                effect.insert("by".into(), called.as_str().into());
+                effects.push(Json::Object(effect));
+            }
+        }
+
+        let mut unexplained: Vec<&Thing> = seen
+            .iter()
+            .filter(|(thing, by)| by.is_empty() && !matches!(thing, Thing::Call(_)))
+            .map(|(thing, _)| thing)
+            .collect();
+        unexplained.sort_by_cached_key(|thing| thing.repr());
+        for thing in unexplained {
+            let mut item = match thing {
+                Thing::External {
+                    protocol,
+                    host,
+                    port,
+                } => fx_obj! {
+                    "kind" => "connection", "protocol" => protocol.as_str(), "host" => host.as_str(), "port" => *port,
+                },
+                Thing::Http { host, port, method } => fx_obj! {
+                    "kind" => "connection", "protocol" => "http", "host" => host.as_str(), "port" => *port,
+                    "method" => method.as_str(),
+                },
+                Thing::File { access, path } => {
+                    fx_obj! { "kind" => access.as_str(), "file" => path.as_str() }
+                }
+                Thing::Call(_) => continue,
+            };
+            item.insert("type".into(), Json::Null);
+            item.insert("grade".into(), "seen".into());
+            item.insert("error".into(), "no type on a line that ran".into());
+            effects.push(Json::Object(item));
+            let text = format!(
+                "{function_id}: {}: seen, no type on a line that ran",
+                thing.text()
+            );
+            errors.push(Fault::of(text, std::slice::from_ref(function_id)));
+        }
+
+        // The observers that this function makes: what each one reads.
+        for o in &plan.observing {
+            let owners_has = if o.functions.is_empty() {
+                is_start
+            } else {
+                o.functions.contains(function_id)
+            };
+            if !owners_has {
+                continue;
+            }
+            let grade = match (is_start, run.start.lines.as_ref()) {
+                (true, Some(lines)) => {
+                    let line = u32::try_from(o.line).unwrap_or(u32::MAX);
+                    if lines.get(&o.file).is_some_and(|l| l.contains(&line)) {
+                        "ran"
+                    } else {
+                        "in code"
+                    }
+                }
+                _ => "ran",
+            };
+            let mut effect = fx_obj! {
+                "kind" => "observe", "function" => o.source.as_str(),
+                "private" => plan.private.contains(&o.source), "target" => o.target.as_str(),
+            };
+            if !o.args.is_empty() {
+                effect.insert("args".into(), o.args.as_str().into());
+            }
+            effect.insert("type".into(), Json::Null);
+            effect.insert("at".into(), format!("{}:{}", o.file, o.line).into());
+            effect.insert("grade".into(), grade.into());
+            effects.push(Json::Object(effect));
+            for mut read in reads_of(&o.source, &plan.project) {
+                read.insert("observing".into(), o.source.as_str().into());
+                effects.push(Json::Object(read));
+            }
+        }
+
+        let mut entry = Obj::new();
+        if is_start {
+            entry.insert("effects".into(), Json::Array(effects));
+        } else if let Some(handlers) = &plan.handlers {
+            // Confirmed: the test called the function, it knows its lines, and each one ran.
+            let lines = handlers
+                .get(function_id)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let whole = function.is_some()
+                && run.coverage.is_some()
+                && !lines.is_empty()
+                && not_reached(lines, run.coverage.as_ref()).is_empty();
+            entry.insert(
+                "grade".into(),
+                if whole { "confirmed" } else { "declared" }.into(),
+            );
+            let laws = plan.laws.get(function_id).cloned().unwrap_or_default();
+            entry.insert(
+                "laws".into(),
+                Json::Array(laws.into_iter().map(Json::from).collect()),
+            );
+            entry.insert("effects".into(), Json::Array(effects));
+        } else {
+            // No source: the test reads no type and no law.
+            entry.insert("grade".into(), "unknown".into());
+            entry.insert("laws".into(), Json::Null);
+            entry.insert("effects".into(), Json::Array(effects));
+        }
+        if let Some(data) = function {
+            entry.insert("cases".into(), data.cases.into());
+            entry.insert("stopped".into(), data.stopped.into());
+            if !data.lines.is_empty() {
+                let lines: Obj = data
+                    .lines
+                    .iter()
+                    .map(|(file, spans)| (file.clone(), spans.as_str().into()))
+                    .collect();
+                entry.insert("lines".into(), lines.into());
+            }
+            if let Some(mocks) = &data.mocks {
+                let new_lines: Obj = mocks
+                    .new_lines
+                    .iter()
+                    .map(|(file, numbers)| (file.clone(), spans(numbers).into()))
+                    .collect();
+                entry.insert(
+                    "mocks".into(),
+                    fx_obj! { "given" => mocks.given, "used" => mocks.used, "new_lines" => new_lines }.into(),
+                );
+            }
+            let handler = plan
+                .handlers
+                .as_ref()
+                .and_then(|h| h.get(function_id))
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let missing = not_reached(handler, run.coverage.as_ref());
+            if !missing.is_empty() {
+                let missing: Obj = missing
+                    .into_iter()
+                    .map(|(file, spans)| (file, spans.into()))
+                    .collect();
+                entry.insert("not_reached".into(), missing.into());
+            }
+            warnings.extend(data.warnings.iter().cloned());
+        }
+        out.insert(function_id.clone(), Json::Object(entry));
+    }
+
+    for found in types.iter().filter(|t| t.effect.is_none()) {
+        let text = format!(
+            "{}: {}: the test cannot read it: {}",
+            found.place(),
+            found.text,
+            found.why
+        );
+        errors.push(Fault::of(text, &found.functions));
+    }
+    // A Call type on a call to the engine must say the same function.
+    for site in &plan.sites {
+        let typed: Vec<&Found> = types
+            .iter()
+            .filter(|t| {
+                t.file == site.file
+                    && t.lines.0 <= site.line
+                    && site.line <= t.lines.1
+                    && t.effect
+                        .as_ref()
+                        .is_some_and(|e| kind_of(e) == Some("call"))
+            })
+            .collect();
+        let function_of = |t: &Found| t.effect.as_ref().and_then(|e| e.get("function")).cloned();
+        if let (Some(first), Some(target)) = (typed.first(), &site.target)
+            && typed
+                .iter()
+                .all(|t| function_of(t).as_ref().and_then(Json::as_str) != Some(target.as_str()))
+        {
+            let text = format!(
+                "{}:{}: the type says {}, the call is to {target}",
+                site.file,
+                site.line,
+                function_of(first).map_or_else(|| "None".into(), |f| super::json::py_str(&f))
+            );
+            errors.push(Fault::of(text, &site.functions));
+        }
+    }
+
+    let unread = unread_faults(plan, run, &out, &errors);
+    errors.extend(unread);
+
+    let list = fx_obj! {
+        "worker" => plan.name.as_str(),
+        "note" => NOTE,
+        "functions" => out,
+        "coverage" => coverage_json(run.coverage.as_ref()),
+    };
+    (list, errors, warnings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obj(text: &str) -> Obj {
+        serde_json::from_str::<Json>(text)
+            .expect("JSON")
+            .as_obj()
+            .cloned()
+            .expect("an object")
+    }
+
+    fn text(effects: &[Obj]) -> Vec<String> {
+        effects
+            .iter()
+            .map(|e| super::super::json::dumps(&Json::Object(e.clone())))
+            .collect()
+    }
+
+    #[test]
+    fn merged_keeps_the_strongest_grade_in_the_first_place() {
+        let effects = vec![
+            obj(r#"{"kind": "write", "name": "s:E", "grade": "in code"}"#),
+            obj(r#"{"kind": "read", "name": "s:E", "grade": "ran"}"#),
+            obj(r#"{"kind": "write", "name": "s:E", "grade": "seen"}"#),
+            obj(r#"{"kind": "write", "name": "s:E", "grade": "ran"}"#),
+            obj(r#"{"kind": "call", "function": "a::b", "by": "x::y"}"#),
+            obj(r#"{"function": "a::b", "kind": "call", "by": "x::y"}"#),
+        ];
+        assert_eq!(
+            text(&merged(effects)),
+            vec![
+                r#"{"kind": "write", "name": "s:E", "grade": "seen"}"#,
+                r#"{"kind": "read", "name": "s:E", "grade": "ran"}"#,
+                r#"{"kind": "call", "function": "a::b", "by": "x::y"}"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn merged_compares_the_place_in_any_order() {
+        let effects = vec![
+            obj(r#"{"kind": "write", "place": {"folder": "a", "config": "k"}, "grade": "ran"}"#),
+            obj(r#"{"kind": "write", "place": {"config": "k", "folder": "a"}, "grade": "seen"}"#),
+            obj(r#"{"kind": "write", "place": {"folder": "b", "config": "k"}, "grade": "seen"}"#),
+        ];
+        let out = merged(effects);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].get("grade"), Some(&Json::from("seen")));
+    }
+
+    #[test]
+    fn filed_puts_the_place_apart() {
+        let effect = obj(
+            r#"{"kind": "write", "folder": "data/state", "config": "adapter.config.file_path",
+                "default": "data/state", "name": "state:Entry", "type": "Write<Entry>", "at": "src/a.rs:1", "grade": "seen"}"#,
+        );
+        assert_eq!(
+            super::super::json::dumps(&Json::Object(filed(&effect))),
+            r#"{"kind": "write", "name": "state:Entry", "place": {"folder": "data/state", "config": "adapter.config.file_path", "default": "data/state"}, "grade": "seen"}"#
+        );
+        let by = obj(r#"{"function": "a::b", "kind": "unknown", "by": "a::b"}"#);
+        assert_eq!(
+            super::super::json::dumps(&Json::Object(filed(&by))),
+            r#"{"kind": "unknown", "function": "a::b", "by": "a::b"}"#
+        );
+    }
+
+    #[test]
+    fn not_reached_has_the_lines_of_the_handler_that_did_not_run() {
+        use iii_fx_coverage::{FileTotal, Tool};
+        let total = FileTotal {
+            lines: 10,
+            ran: 6,
+            partly: vec![],
+            not_run: vec![
+                (3, "a".into()),
+                (4, "b".into()),
+                (9, "c".into()),
+                (20, "d".into()),
+            ],
+        };
+        let coverage = Coverage {
+            tool: Tool::V8,
+            files: [("w.ts".to_string(), total)].into(),
+        };
+        let handler = vec![("w.ts".to_string(), 1, 10), ("x.ts".to_string(), 1, 5)];
+        let missing = not_reached(&handler, Some(&coverage));
+        assert_eq!(
+            missing.into_iter().collect::<Vec<_>>(),
+            vec![("w.ts".to_string(), "3-4,9".to_string())]
+        );
+        assert!(not_reached(&handler, None).is_empty());
+    }
+
+    // ---- interface.json in the plan format
+
+    /// Worker `a`: `a::f` writes and calls `b::g`; `a::h` calls `a::f`, an
+    /// engine function, a function with no file, one with no effects, and one
+    /// of a file in the old format.
+    fn plan_and_list() -> (Plan, Obj, IndexMap<String, Json>) {
+        let mut plan = Plan {
+            name: "a".into(),
+            handlers: Some(Default::default()),
+            source: Some(obj(r#"{"src/a.rs": "sha256:1"}"#)),
+            build: Some(Obj::new()),
+            ..Plan::default()
+        };
+        plan.files.insert(
+            "b".into(),
+            obj(r#"{"worker": "b", "functions": [
+                {"id": "b::g", "grade": "declared", "effects": [
+                    {"kind": "read", "name": "b:R", "grade": "in code"},
+                    {"kind": "call", "function": "b::k", "grade": "seen"},
+                    {"kind": "write", "name": "b:K", "from": {"function": "b::k", "grade": "confirmed"}}]},
+                {"id": "b::k", "grade": "confirmed", "effects": [
+                    {"kind": "write", "name": "b:K", "grade": "seen"},
+                    {"kind": "call", "function": "b::g", "grade": "seen"},
+                    {"kind": "call", "function": "a::f", "grade": "ran"}]}]}"#),
+        );
+        plan.files.insert(
+            "d".into(),
+            obj(r#"{"worker": "d", "functions": [{"id": "d::null", "grade": "unknown", "effects": null}]}"#),
+        );
+        plan.files.insert(
+            "o".into(),
+            obj(
+                r#"{"worker": "o", "functions": [{"id": "o::p", "grade": "declared", "effects": [
+                {"kind": "write", "name": "o:P", "grade": "seen"},
+                {"kind": "call", "function": "q::r", "grade": "seen"},
+                {"kind": "write", "name": "q:R", "by": "q::r"}]}]}"#,
+            ),
+        );
+        let list = obj(r#"{"worker": "a", "functions": {
+            "a::f": {"grade": "confirmed", "laws": [], "effects": [
+                {"kind": "write", "name": "a:E", "file": "/work/e", "type": "Write<E>", "at": "a.rs:1", "grade": "seen"},
+                {"kind": "call", "function": "b::g", "type": null, "at": "a.rs:2", "grade": "seen"},
+                {"kind": "read", "name": "b:R", "by": "b::g"},
+                {"kind": "write", "file": "/work/x.log", "type": null, "grade": "seen", "error": "no type on a line that ran"}]},
+            "a::h": {"grade": "declared", "laws": ["idempotent"], "effects": [
+                {"kind": "call", "function": "a::f", "grade": "seen"},
+                {"kind": "call", "function": "engine::x", "grade": "in code"},
+                {"kind": "call", "function": "c::none", "grade": "in code"},
+                {"kind": "call", "function": "d::null", "grade": "in code"},
+                {"kind": "call", "function": "o::p", "grade": "ran"}]}}}"#);
+        let catalog = ["a::h", "a::f"]
+            .into_iter()
+            .map(|id| (id.to_string(), Json::Object(obj(r#"{"description": "d"}"#))))
+            .collect();
+        (plan, list, catalog)
+    }
+
+    fn effects_of_entry(interface: &Obj, id: &str) -> Vec<String> {
+        let entry = entries_of(interface)
+            .find(|e| e.get("id").and_then(Json::as_str) == Some(id))
+            .expect("an entry");
+        let items: Vec<Obj> = effects_of(entry)
+            .iter()
+            .filter_map(Json::as_obj)
+            .cloned()
+            .collect();
+        text(&items)
+    }
+
+    #[test]
+    fn interface_keeps_optional_public_bounds_and_private_effects() {
+        let (plan, list, mut catalog) = plan_and_list();
+        let named = obj(
+            r#"{"function_id":"a::f","namespace":"default","worker_name":"a","bound_owner_id":"connection-a","bound":"read-only"}"#,
+        );
+        let inline = obj(
+            r#"{"function_id":"a::h","namespace":"default","worker_name":"a","bound_owner_id":"connection-a","bound":{"grade":"declared","effects":{"read":"all"},"unknown":["a::f"]}}"#,
+        );
+        let hosted = BTreeSet::from(["engine::x".to_string()]);
+        let entry = |interface: &Obj, id| {
+            entries_of(interface)
+                .find(|e| e.get("id").and_then(Json::as_str) == Some(id))
+                .unwrap()
+                .clone()
+        };
+        let (legacy, _) = interface_of(&plan, &list, &catalog, &[], &hosted, &IndexMap::new());
+        assert!(!entry(&legacy, "a::f").contains_key("bound"));
+        catalog.insert("a::f".into(), Json::Object(named.clone()));
+        catalog.insert("a::h".into(), Json::Object(inline.clone()));
+        let (public, _) = interface_of(&plan, &list, &catalog, &[], &hosted, &IndexMap::new());
+        assert_eq!(entry(&public, "a::f").get("bound"), named.get("bound"));
+        assert_eq!(entry(&public, "a::h").get("bound"), inline.get("bound"));
+        let mut private = named;
+        private.insert("private".into(), true.into());
+        catalog.insert("a::f".into(), Json::Object(private));
+        let (new, _) = interface_of(&plan, &list, &catalog, &[], &hosted, &IndexMap::new());
+        let private = entry(&new, "a::f");
+        assert_eq!(private.get("private"), Some(&Json::Bool(true)));
+        assert!(!private.contains_key("bound"));
+        assert_eq!(
+            private.get("effects"),
+            entry(&public, "a::f").get("effects")
+        );
+    }
+
+    #[test]
+    fn after_each_call_come_the_items_of_the_called_function_with_from() {
+        let (plan, list, catalog) = plan_and_list();
+        let hosted = BTreeSet::from(["engine::x".to_string()]);
+        let (interface, warnings) =
+            interface_of(&plan, &list, &catalog, &[], &hosted, &IndexMap::new());
+        assert_eq!(
+            interface.keys().collect::<Vec<_>>(),
+            ["worker", "source", "build", "functions"]
+        );
+        let b_g = r#"{"kind": "call", "function": "b::g", "from": {"function": "a::f", "grade": "confirmed"}}"#;
+        let chain = [
+            r#"{"kind": "read", "name": "b:R", "from": {"function": "b::g", "grade": "declared"}}"#,
+            r#"{"kind": "call", "function": "b::k", "from": {"function": "b::g", "grade": "declared"}}"#,
+            r#"{"kind": "write", "name": "b:K", "from": {"function": "b::k", "grade": "confirmed"}}"#,
+            // A cycle stops: b::g and a::f are in the chain already.
+            r#"{"kind": "call", "function": "b::g", "from": {"function": "b::k", "grade": "confirmed"}}"#,
+            r#"{"kind": "call", "function": "a::f", "from": {"function": "b::k", "grade": "confirmed"}}"#,
+        ];
+        let mut f = vec![
+            r#"{"kind": "write", "name": "a:E", "place": {"file": "/work/e"}, "grade": "seen"}"#,
+            r#"{"kind": "call", "function": "b::g", "grade": "seen"}"#,
+        ];
+        f.extend(chain);
+        // The `by` item of the list and the untyped thing are not in the file.
+        assert_eq!(effects_of_entry(&interface, "a::f"), f);
+
+        let mut h = vec![
+            r#"{"kind": "call", "function": "a::f", "grade": "seen"}"#,
+            // A function of the same worker: its items of this run.
+            r#"{"kind": "write", "name": "a:E", "place": {"file": "/work/e"}, "from": {"function": "a::f", "grade": "confirmed"}}"#,
+            b_g,
+        ];
+        h.extend(&chain[..4]);
+        h.extend([
+            // a::f is in the chain: it stops.
+            r#"{"kind": "call", "function": "a::f", "from": {"function": "b::k", "grade": "confirmed"}}"#,
+            // An engine function: no item of it.
+            r#"{"kind": "call", "function": "engine::x", "grade": "in code"}"#,
+            // No file, and a file with no effects: unknown.
+            r#"{"kind": "call", "function": "c::none", "grade": "in code"}"#,
+            r#"{"kind": "unknown", "function": "c::none", "from": {"function": "c::none", "grade": "unknown"}}"#,
+            r#"{"kind": "call", "function": "d::null", "grade": "in code"}"#,
+            r#"{"kind": "unknown", "function": "d::null", "from": {"function": "d::null", "grade": "unknown"}}"#,
+            // A file in the old format: its `by` items are skipped.
+            r#"{"kind": "call", "function": "o::p", "grade": "ran"}"#,
+            r#"{"kind": "write", "name": "o:P", "from": {"function": "o::p", "grade": "declared"}}"#,
+            r#"{"kind": "call", "function": "q::r", "from": {"function": "o::p", "grade": "declared"}}"#,
+            r#"{"kind": "unknown", "function": "q::r", "from": {"function": "q::r", "grade": "unknown"}}"#,
+        ]);
+        assert_eq!(effects_of_entry(&interface, "a::h"), h);
+        assert_eq!(
+            warnings,
+            [
+                "the interface.json of `o` has `by` items, the format before `from`: the check reads \
+              its other items. A new check of `o` writes it again."
+            ]
+        );
+        // Each function of another worker that the entries reach: the engine is asked for these.
+        assert_eq!(
+            called(&list, &catalog, &plan.files, &IndexMap::new())
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [
+                "b::g",
+                "b::k",
+                "c::none",
+                "d::null",
+                "engine::x",
+                "o::p",
+                "q::r"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_call_in_a_file_that_no_entry_reaches_is_not_asked_of_the_engine() {
+        let (mut plan, list, catalog) = plan_and_list();
+        plan.files.insert(
+            "z".into(),
+            obj(
+                r#"{"worker": "z", "functions": [{"id": "z::y", "grade": "declared", "effects": [
+                {"kind": "call", "function": "z::other", "grade": "seen"}]}]}"#,
+            ),
+        );
+        let asked = called(&list, &catalog, &plan.files, &IndexMap::new());
+        assert!(
+            !asked.contains("z::other") && !asked.contains("z::y"),
+            "{asked:?}"
+        );
+        // The chain of a reached file is followed: b::g calls b::k.
+        assert!(asked.contains("b::k"), "{asked:?}");
+    }
+
+    #[test]
+    fn a_case_of_a_function_of_another_worker_does_not_hide_its_file() {
+        let (plan, mut list, catalog) = plan_and_list();
+        // A case ran b::g directly: the list has it, the catalog does not.
+        let functions = list
+            .get_mut("functions")
+            .and_then(|f| match f {
+                Json::Object(functions) => Some(functions),
+                _ => None,
+            })
+            .expect("functions");
+        functions.insert(
+            "b::g".into(),
+            Json::Object(obj(
+                r#"{"grade": "declared", "laws": [], "effects": [], "cases": 1}"#,
+            )),
+        );
+        let (interface, _) = interface_of(
+            &plan,
+            &list,
+            &catalog,
+            &[],
+            &BTreeSet::new(),
+            &IndexMap::new(),
+        );
+        let f = effects_of_entry(&interface, "a::f");
+        assert_eq!(
+            f[2],
+            r#"{"kind": "read", "name": "b:R", "from": {"function": "b::g", "grade": "declared"}}"#
+        );
+        assert_eq!(f.len(), 7);
+        assert_eq!(
+            entries_of(&interface)
+                .filter_map(|e| e.get("id").and_then(Json::as_str))
+                .collect::<Vec<_>>(),
+            ["a::f", "a::h"]
+        );
+    }
+
+    #[test]
+    fn of_two_files_with_one_function_the_file_of_its_worker_counts() {
+        let (mut plan, list, catalog) = plan_and_list();
+        // `b2` is first: the order of the files does not choose.
+        let b = plan.files.shift_remove("b").expect("b");
+        plan.files.insert(
+            "b2".into(),
+            obj(
+                r#"{"worker": "b2", "functions": [{"id": "b::g", "grade": "confirmed", "effects": [
+                {"kind": "delete", "name": "b2:D", "grade": "seen"}]}]}"#,
+            ),
+        );
+        plan.files.insert("b".into(), b);
+        let interface = |owners: &IndexMap<String, String>| {
+            interface_of(&plan, &list, &catalog, &[], &BTreeSet::new(), owners)
+        };
+
+        let owners = IndexMap::from([("b::g".to_string(), "b2".to_string())]);
+        let of_b_g = |warnings: Vec<String>| -> Vec<String> {
+            warnings
+                .into_iter()
+                .filter(|w| w.contains("`b::g`"))
+                .collect()
+        };
+        let (two, warnings) = interface(&owners);
+        assert_eq!(
+            effects_of_entry(&two, "a::f")[2..],
+            [
+                r#"{"kind": "delete", "name": "b2:D", "from": {"function": "b::g", "grade": "confirmed"}}"#
+            ]
+        );
+        assert!(of_b_g(warnings).is_empty());
+        assert!(!called(&list, &catalog, &plan.files, &owners).contains("b::k"));
+
+        let owners = IndexMap::from([("b::g".to_string(), "b".to_string())]);
+        let (one, _) = interface(&owners);
+        assert_eq!(effects_of_entry(&one, "a::f").len(), 7);
+
+        // The run does not tell: a warning, and b::g is unknown.
+        let (none, warnings) = interface(&IndexMap::new());
+        assert_eq!(
+            effects_of_entry(&none, "a::f")[2..],
+            [
+                r#"{"kind": "unknown", "function": "b::g", "from": {"function": "b::g", "grade": "unknown"}}"#
+            ]
+        );
+        assert_eq!(
+            of_b_g(warnings),
+            [
+                "`b::g` is in the interface.json of `b2` and `b`, and the run does not show which of them \
+                 registered it: the check uses none of these files, and `b::g` is unknown."
+            ]
+        );
+        assert!(!called(&list, &catalog, &plan.files, &IndexMap::new()).contains("b::k"));
+    }
+
+    #[test]
+    fn an_error_makes_its_function_unknown_with_its_known_items() {
+        let (plan, list, catalog) = plan_and_list();
+        let faults = [
+            Fault::of(
+                "a::f: write of the file /work/x.log: seen".into(),
+                &["a::f".into()],
+            ),
+            Fault::of("a type of nobody".into(), &[]),
+        ];
+        let (interface, _) = interface_of(
+            &plan,
+            &list,
+            &catalog,
+            &faults[..1],
+            &BTreeSet::new(),
+            &IndexMap::new(),
+        );
+        let entry = |id: &str| {
+            entries_of(&interface)
+                .find(|e| e.get("id").and_then(Json::as_str) == Some(id))
+                .cloned()
+                .expect("an entry")
+        };
+        let f = entry("a::f");
+        assert_eq!(
+            f.keys().collect::<Vec<_>>(),
+            [
+                "id",
+                "description",
+                "request",
+                "response",
+                "grade",
+                "errors",
+                "laws",
+                "effects"
+            ]
+        );
+        assert_eq!(f["grade"], Json::from("unknown"));
+        assert_eq!(
+            f["errors"],
+            Json::Array(vec!["a::f: write of the file /work/x.log: seen".into()])
+        );
+        assert_eq!(
+            effects_of_entry(&interface, "a::f")[0],
+            r#"{"kind": "write", "name": "a:E", "place": {"file": "/work/e"}, "grade": "seen"}"#
+        );
+        assert_eq!(effects_of_entry(&interface, "a::f").len(), 7);
+        // A caller sees the grade of the file.
+        let h = entry("a::h");
+        assert_eq!(h["grade"], Json::from("declared"));
+        assert!(!h.contains_key("errors"));
+        assert_eq!(
+            effects_of_entry(&interface, "a::h")[1],
+            r#"{"kind": "write", "name": "a:E", "place": {"file": "/work/e"}, "from": {"function": "a::f", "grade": "unknown"}}"#
+        );
+        // An ERROR with no function, or of the start: each function.
+        assert!(faults[1].names("a::h") && faults[1].names("a::f"));
+        assert!(Fault::of("s".into(), &[START.to_string(), "a::f".into()]).names("a::h"));
+        let (interface, _) = interface_of(
+            &plan,
+            &list,
+            &catalog,
+            &faults[1..],
+            &BTreeSet::new(),
+            &IndexMap::new(),
+        );
+        for entry in entries_of(&interface) {
+            assert_eq!(entry["grade"], Json::from("unknown"));
+            assert_eq!(
+                entry["errors"],
+                Json::Array(vec!["a type of nobody".into()])
+            );
+        }
+    }
+
+    /// A schema that the run registered wins; with none (or `null`), the one
+    /// of the TypeScript types. A type that is not read is a warning only
+    /// where its schema is used.
+    #[test]
+    fn the_schemas_of_the_types_fill_what_the_run_did_not_register() {
+        use iii_fx_scan::Schemas;
+        let (mut plan, list, mut catalog) = plan_and_list();
+        let unread = |text: &str| Some(Derived::Unread(text.to_string()));
+        let typed = |schema: serde_json::Value| Some(Derived::Schema(schema));
+        plan.schemas.insert(
+            "a::f".into(),
+            Schemas {
+                request: typed(serde_json::json!({ "type": "string" })),
+                response: unread("w.ts:1: a::f has no response schema"),
+            },
+        );
+        plan.schemas.insert(
+            "a::h".into(),
+            Schemas {
+                request: unread("w.ts:2: a::h has no request schema"),
+                response: typed(serde_json::json!({ "type": "number" })),
+            },
+        );
+        catalog.insert(
+            "a::h".into(),
+            Json::Object(obj(
+                r#"{"description": "d", "request_schema": {"type": "integer"}, "response_schema": null}"#,
+            )),
+        );
+        let hosted = BTreeSet::from(["engine::x".to_string()]);
+        let (interface, warnings) =
+            interface_of(&plan, &list, &catalog, &[], &hosted, &IndexMap::new());
+        let parts = |id: &str| {
+            let entry = entries_of(&interface)
+                .find(|e| e.get("id").and_then(Json::as_str) == Some(id))
+                .expect("an entry");
+            (entry["request"].clone(), entry["response"].clone())
+        };
+        let kind = |name: &str| Json::Object(fx_obj! { "type" => name });
+        assert_eq!(parts("a::f"), (kind("string"), Json::Null));
+        assert_eq!(parts("a::h"), (kind("integer"), kind("number")));
+        assert_eq!(
+            warnings.last().map(String::as_str),
+            Some("w.ts:1: a::f has no response schema")
+        );
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| w.contains("a::h has no request schema"))
+        );
+    }
+
+    /// The check grades only code that it read. A function that the scan did
+    /// not find, one whose handler is no function that the scan finds, and one
+    /// with a line that did not run in a worker that states no effect type, or
+    /// with no item, are unknown, each with an ERROR that says where. A function
+    /// with an item in a worker with a type keeps `declared` for a line that did
+    /// not run: its types state its effects.
+    #[test]
+    fn a_function_whose_code_the_check_did_not_read_is_unknown() {
+        use iii_fx_coverage::{FileTotal, Tool};
+        use iii_fx_scan::Unread;
+        let lines = |file: &str, first, last| vec![(file.to_string(), first, last)];
+        let mut plan = Plan {
+            name: "w".into(),
+            handlers: Some(
+                [
+                    ("w::ran", lines("src/a.rs", 1, 3)),
+                    ("w::part", lines("src/a.rs", 5, 9)),
+                    ("w::idle", lines("src/a.rs", 11, 12)),
+                    ("w::foreign", lines("src/main.rs", 20, 20)),
+                    ("w::failed", lines("src/a.rs", 14, 15)),
+                    ("w::shared", lines("src/a.rs", 1, 3)),
+                ]
+                .into_iter()
+                .map(|(id, lines)| (id.to_string(), lines))
+                .collect(),
+            ),
+            unread: vec![
+                Unread {
+                    file: "src/main.rs".into(),
+                    line: 20,
+                    id: Some("w::foreign".into()),
+                    why: "its handler `x::h` is no function of the worker".into(),
+                },
+                Unread {
+                    file: "src/main.rs".into(),
+                    line: 30,
+                    id: None,
+                    why: "the scan cannot read its id".into(),
+                },
+            ],
+            ..Plan::default()
+        };
+        let not_run = [7, 11, 12, 15].map(|n| (n, String::new())).to_vec();
+        let total = FileTotal {
+            lines: 15,
+            ran: 11,
+            partly: vec![],
+            not_run,
+        };
+        let case = || super::super::run::Function {
+            cases: 1,
+            ..Default::default()
+        };
+        let mut run = RunResult {
+            functions: ["w::ran", "w::part", "w::foreign", "w::failed", "w::shared"]
+                .into_iter()
+                .map(|id| (id.to_string(), case()))
+                .collect(),
+            coverage: Some(Coverage {
+                tool: Tool::Llvm,
+                files: [("src/a.rs".to_string(), total)].into(),
+            }),
+            catalog: [
+                "w::ran",
+                "w::part",
+                "w::idle",
+                "w::foreign",
+                "w::lost",
+                "w::failed",
+                "w::shared",
+            ]
+            .into_iter()
+            .map(|id| (id.to_string(), Json::Object(Obj::new())))
+            .collect(),
+            ..RunResult::default()
+        };
+        // Lines 1 to 3 ran in the case of `w::ran`, not in the case of `w::shared`.
+        run.functions["w::ran"].lines = [("src/a.rs".to_string(), "1-3".to_string())].into();
+        let mut seen = run.clone();
+        seen.functions["w::failed"].seen.insert(
+            Thing::File {
+                access: "write".into(),
+                path: "/work/x".into(),
+            },
+            vec![],
+        );
+        let (_, errors, _) = build_list(&plan, &seen);
+        let texts: Vec<&str> = errors.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "w::failed: write of the file /work/x: seen, no type on a line that ran",
+                "w::part: src/a.rs:7 did not run, and the worker states no effect type: the check cannot read what its code does",
+                "w::idle: no case calls it (src/a.rs:11 did not run), and the worker states no effect type: the check cannot read what its code does",
+                "w::foreign: src/main.rs:20: the check cannot read its code: its handler `x::h` is no function of the worker",
+                "w::lost: the check found no registration of it in the code that the scan reads (the scan cannot read the id at src/main.rs:30)",
+                "w::shared: src/a.rs:1 did not run, and the worker states no effect type: the check cannot read what its code does",
+            ]
+        );
+        for fault in &errors[1..] {
+            assert_eq!(fault.functions.as_ref().map(Vec::len), Some(1), "{fault:?}");
+        }
+        assert!(errors_of(&errors, "w::ran").is_empty());
+
+        plan.types = vec![Found {
+            file: "src/a.rs".into(),
+            line: 2,
+            lines: (2, 2),
+            text: "Write<E>".into(),
+            effect: None,
+            why: "no such thing".into(),
+            functions: vec!["w::ran".into()],
+        }];
+        plan.unread.pop();
+        // A typed worker: `w::part` has an item, and keeps `declared` (see Limits);
+        // `w::idle` has none.
+        plan.sites = vec![iii_fx_scan::Call {
+            file: "src/a.rs".into(),
+            line: 6,
+            target: Some("x::y".into()),
+            how: "fixed text".into(),
+            text: "\"x::y\"".into(),
+            functions: vec!["w::part".into()],
+        }];
+        // A line that ran in part ran; a file that the coverage does not have did not.
+        let mut partly = run.clone();
+        let files = &mut partly.coverage.as_mut().expect("coverage").files;
+        files.get_mut("src/a.rs").expect("a.rs").partly = vec![(1, String::new())];
+        plan.handlers.as_mut().expect("handlers").insert(
+            "w::later".into(),
+            vec![("src/a.rs".into(), 1, 3), ("src/lazy.rs".into(), 4, 6)],
+        );
+        partly
+            .catalog
+            .insert("w::later".into(), Json::Object(Obj::new()));
+        partly.functions.insert("w::later".into(), case());
+        let (list, errors, _) = build_list(&plan, &partly);
+        let texts: Vec<&str> = errors.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "src/a.rs:2: Write<E>: the test cannot read it: no such thing",
+                "w::idle: no case calls it (src/a.rs:11 did not run), and the check found no effect in its code: the check cannot read what its code does",
+                "w::foreign: src/main.rs:20: the check cannot read its code: its handler `x::h` is no function of the worker",
+                "w::lost: the check found no registration of it in the code that the scan reads",
+                "w::failed: src/a.rs:15 did not run, and the check found no effect in its code: the check cannot read what its code does",
+                "w::shared: src/a.rs:1 did not run, and the check found no effect in its code: the check cannot read what its code does",
+                "w::later: src/lazy.rs is not in the coverage, and the check found no effect in its code: the check cannot read what its code does",
+            ]
+        );
+        let grade = list
+            .get("functions")
+            .and_then(Json::as_obj)
+            .and_then(|f| f.get("w::part"))
+            .and_then(Json::as_obj)
+            .and_then(|e| e.get("grade"))
+            .cloned();
+        assert_eq!(grade, Some(Json::from("declared")));
+
+        // An observer that the function makes is no item of it: `interface.json` drops it.
+        plan.observing = vec![iii_fx_scan::Observer {
+            file: "src/a.rs".into(),
+            line: 12,
+            source: "x::on-event".into(),
+            target: "w::idle".into(),
+            args: "{}".into(),
+            functions: vec!["w::idle".into()],
+        }];
+        let (_, errors, _) = build_list(&plan, &partly);
+        assert!(
+            errors
+                .iter()
+                .any(|f| f.text.starts_with("w::idle: no case calls it")),
+            "{errors:?}"
+        );
+
+        // A function that a build tool renamed (`fn` infers `w::lost`, the worker registered `w::lost2`).
+        plan.inferred = vec![iii_fx_scan::Inferred {
+            file: "worker.js".into(),
+            line: 4,
+            id: "w::lost".into(),
+        }];
+        let mut renamed = run.clone();
+        renamed.catalog = [("w::lost2".to_string(), Json::Object(Obj::new()))].into();
+        let (_, errors, _) = build_list(&plan, &renamed);
+        let texts: Vec<&str> = errors.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "src/a.rs:2: Write<E>: the test cannot read it: no such thing",
+                "w::lost2: the check found no registration of it in the code that the scan reads: a build tool renamed the function of `fn` at worker.js:4",
+            ]
+        );
+    }
+
+    /// A Rust helper whose last `?` returns early in the case of `w::err`: its
+    /// closing lines `})` and `}` (4 and 5) ran only in the case of `w::ok`. They
+    /// are no code, so no line that did not run. Line 3 of `t.rs` has code and
+    /// ran only in the case of `w::all`: it did not run for `w::tail`.
+    #[test]
+    fn a_line_with_no_code_that_another_case_ran_is_no_line_that_did_not_run() {
+        use iii_fx_coverage::{FileTotal, Tool};
+        let span = |file: &str, last| vec![(file.to_string(), 1, last)];
+        let plan = Plan {
+            name: "w".into(),
+            handlers: Some(
+                [
+                    ("w::err", span("src/h.rs", 5)),
+                    ("w::ok", span("src/h.rs", 5)),
+                    ("w::tail", span("src/t.rs", 3)),
+                    ("w::all", span("src/t.rs", 3)),
+                ]
+                .into_iter()
+                .map(|(id, lines)| (id.to_string(), lines))
+                .collect(),
+            ),
+            no_code: [("src/h.rs".to_string(), [4, 5].into())].into(),
+            ..Plan::default()
+        };
+        let ran = |file: &str, lines: &str| super::super::run::Function {
+            cases: 1,
+            lines: [(file.to_string(), lines.to_string())].into(),
+            ..Default::default()
+        };
+        let total = |lines| FileTotal {
+            lines,
+            ran: lines,
+            partly: vec![],
+            not_run: vec![],
+        };
+        let run = RunResult {
+            functions: [
+                ("w::err", ran("src/h.rs", "1-3")),
+                ("w::ok", ran("src/h.rs", "1-5")),
+                ("w::tail", ran("src/t.rs", "1-2")),
+                ("w::all", ran("src/t.rs", "1-3")),
+            ]
+            .into_iter()
+            .map(|(id, function)| (id.to_string(), function))
+            .collect(),
+            coverage: Some(Coverage {
+                tool: Tool::Llvm,
+                files: [
+                    ("src/h.rs".to_string(), total(3)),
+                    ("src/t.rs".to_string(), total(3)),
+                ]
+                .into(),
+            }),
+            catalog: ["w::err", "w::ok", "w::tail", "w::all"]
+                .into_iter()
+                .map(|id| (id.to_string(), Json::Object(Obj::new())))
+                .collect(),
+            ..RunResult::default()
+        };
+        let (_, errors, _) = build_list(&plan, &run);
+        let texts: Vec<&str> = errors.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "w::tail: src/t.rs:3 did not run, and the worker states no effect type: the check cannot read what its code does"
+            ]
+        );
+    }
+
+    /// The lines with no code of the spans of the functions, from the files.
+    #[test]
+    fn no_code_lines_are_blank_comments_and_closing_brackets() {
+        let folder = tempfile::tempdir().expect("a folder");
+        std::fs::create_dir(folder.path().join("src")).expect("src");
+        std::fs::write(
+            folder.path().join("src/h.rs"),
+            "fn h() -> R {\n    // a note\n    Ok(Out {\n\n        a: x()?,\n    })\n}\nfn other() {}\n",
+        )
+        .expect("h.rs");
+        let functions = [
+            ("w::h".to_string(), vec![("src/h.rs".to_string(), 1, 7)]),
+            (
+                "w::gone".to_string(),
+                vec![("src/gone.rs".to_string(), 1, 3)],
+            ),
+        ]
+        .into();
+        let no_code = super::super::run::no_code_lines(folder.path(), &functions);
+        assert_eq!(
+            no_code,
+            [("src/h.rs".to_string(), [2, 4, 6, 7].into())].into()
+        );
+    }
+
+    #[test]
+    fn a_worker_with_no_source_has_no_build_and_no_items() {
+        let (mut plan, list, catalog) = plan_and_list();
+        plan.handlers = None;
+        plan.source = None;
+        let (interface, warnings) = interface_of(
+            &plan,
+            &list,
+            &catalog,
+            &[],
+            &BTreeSet::new(),
+            &IndexMap::new(),
+        );
+        assert_eq!(
+            interface.keys().collect::<Vec<_>>(),
+            ["worker", "functions"]
+        );
+        for entry in entries_of(&interface) {
+            assert_eq!(entry["grade"], Json::from("unknown"));
+            assert_eq!(entry["effects"], Json::Null);
+        }
+        assert!(warnings.is_empty());
+    }
+}

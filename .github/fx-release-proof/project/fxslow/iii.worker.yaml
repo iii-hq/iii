@@ -1,0 +1,10 @@
+# Case CB2: Compose builds fxslow with this install. The driver then sets scripts.install to
+# `sleep 1800`, starts compose::build of fxslow, and stops that build with compose::down.
+# fxslow is not sealed: on a host without KVM it is built (in the jail) but does not run.
+name: fxslow
+language: python
+runtime:
+  base_image: docker.io/iiidev/python:latest
+scripts:
+  install: "pip install --no-cache-dir --force-reinstall -r requirements.txt"
+  start: "python -B main.py"

@@ -33,8 +33,10 @@ use crate::workers::configuration::structs::{
 /// `[^}:]+` / `[^}]*` mirrors `EngineConfig::expand_env_vars`
 /// (`engine/src/workers/config.rs`) and the console's `env-template.ts`
 /// parser, so all three readers agree on the grammar.
+/// The grammar is the sealed-run contract's: a sealed run's read expands only the references
+/// that its operator lists, by this same pattern (iii fx).
 static ENV_VAR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\$\{([^}:]+)(?::([^}]*))?\}").unwrap());
+    LazyLock::new(|| Regex::new(iii_sandbox_contract::CONFIG_REFERENCE_PATTERN).unwrap());
 
 /// Matches a string that is a single whole `${...}` placeholder (optionally
 /// padded by whitespace) and nothing else. Only such "lone" placeholders get
@@ -131,6 +133,17 @@ fn expand_value_inner(v: &Value, missing: &mut Vec<String>) -> Value {
             Value::Object(out)
         }
         other => other.clone(),
+    }
+}
+
+/// Whether a string leaf of `v` holds a `${VAR}` reference: what [`expand_value`] would
+/// fill from the engine's environment.
+pub(crate) fn holds_placeholder(v: &Value) -> bool {
+    match v {
+        Value::String(s) => ENV_VAR_RE.is_match(s),
+        Value::Array(items) => items.iter().any(holds_placeholder),
+        Value::Object(map) => map.values().any(holds_placeholder),
+        _ => false,
     }
 }
 

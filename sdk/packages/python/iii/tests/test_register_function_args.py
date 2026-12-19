@@ -40,7 +40,10 @@ class FakeWebSocket:
         return self
 
     async def __anext__(self) -> Any:
-        # Like a real socket: iteration blocks while open and ends on close.
+        # Like a real socket: the engine's hello first, then iteration blocks while open and ends on close.
+        if not getattr(self, "_hello_sent", False):
+            self._hello_sent = True
+            return json.dumps({"type": "workerregistered", "worker_id": "fake"})
         await self._closed.wait()
         raise StopAsyncIteration
 

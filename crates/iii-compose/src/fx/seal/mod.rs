@@ -1,0 +1,440 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The seal of a worker (spec section 18): the network destinations and the files and folders
+//! that a sealed worker may reach, compiled from its `interface.json` and the values it runs
+//! with. [`compile`] is a pure function: no file, process, clock or network. The caller reads
+//! the file, the container env and the execution configuration; the same input gives the same
+//! seal, in any order of functions and items.
+//!
+//! ```text
+//! interface.json ─┬─ absent ──────────────► engine + each address in the container env
+//!                 ├─ unreadable ──────────► InterfaceUnreadable
+//!                 └─ bytes ─ provenance ──► InterfaceUnbound / InterfaceStale (refuse)
+//!                             │ current, or a note (stale under warn, not compared)
+//!                             ▼
+//!                  own items (no `from`)
+//!                   ├─ get/post/connect, table ─► key now, else default ─► host:port
+//!                   ├─ read/write/delete file ──► key now, else default ─► path ─► mount
+//!                   └─ call, unknown, memory ───► nothing
+//!                             ▼
+//!     network: engine + destinations, sorted    mounts: merged, sorted + library (read-only)
+//!                             ▼
+//!          Ok(CompiledSeal + digest)  or  Err(every diagnostic, sorted)
+//! ```
+//!
+//! An author that the operator does not trust gets a file or folder only from a value the
+//! operator set: see [`author_may_place`]. A value that the stored configuration entry sets,
+//! which a sealed worker may write itself, places no grant for any author: the key must read
+//! the same without it ([`SealInput::grant_config`]).
+
+mod address;
+pub mod checks;
+pub mod config_refs;
+mod diagnostic;
+pub mod guest_env;
+mod interface;
+mod merge;
+pub mod package;
+mod path;
+pub mod protect;
+pub mod run;
+pub mod start;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use iii_sandbox_contract::{SealDestination, SealId, SealMount, WorkerMount, WorkerSeal};
+use serde::Serialize;
+
+pub use diagnostic::{DiagnosticCode, KeyRef, SealDiagnostic, SealNote};
+
+/// The exit code of a managed engine whose sealed listener port another process took after
+/// Compose picked it: Compose starts the engine again on another port.
+pub const ENGINE_EXIT_SEALED_PORT_IN_USE: i32 = 75;
+/// The start of the stderr line a managed engine writes when its sealed listener step ends
+/// without a port race: `accepting`, or `unavailable` when the engine seals no worker.
+pub const ENGINE_SEALED_LISTENER_LINE: &str = "iii-fx-sealed-listener:";
+
+use self::address::{Origin, Values};
+use self::interface::{Claim, Want};
+use self::merge::MountWant;
+use self::path::Base;
+use crate::fx::places;
+use crate::fx::trust::Ceiling;
+
+/// The `interface.json` of the worker, as the caller found it.
+#[derive(Clone, Copy)]
+pub enum InterfaceSource<'a> {
+    /// No file: the worker gets the seal of a worker with no interface.
+    Absent,
+    /// The bytes of the file.
+    Bytes(&'a [u8]),
+    /// A file that is there and cannot be read: never the seal of a worker with no interface.
+    Unreadable,
+}
+
+/// How the file relates to what the worker runs (spec section 13).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provenance {
+    /// A path worker whose file is as new as its source.
+    PathCurrent,
+    /// A path worker whose file is older than its source; `refuse` is `fx.stale: refuse`.
+    PathStale { refuse: bool },
+    /// A path worker under `fx.stale: ignore`.
+    PathNotCompared,
+    /// A package whose file matches its locked artifact.
+    PackageBound,
+    /// A package whose file does not match its locked artifact.
+    PackageUnbound,
+}
+
+/// The folders a relative path starts at: the compose folder, and `HOME` of the container env.
+#[derive(Clone, Copy)]
+pub struct PathBase<'a> {
+    pub compose_dir: &'a str,
+    pub home: Option<&'a str>,
+}
+
+/// What a seal is compiled from. No `Debug`: the env and the configuration can hold secrets.
+pub struct SealInput<'a> {
+    pub interface: InterfaceSource<'a>,
+    pub provenance: Provenance,
+    /// Whether the operator trusts the author of the worker (`trust`).
+    pub ceiling: Ceiling,
+    /// The env of the worker's container: compose's own names are never read.
+    pub env: &'a BTreeMap<String, String>,
+    /// The execution configuration of the worker: package defaults, the stored value, and the
+    /// override of the compose file, as compose gives it.
+    pub config: &'a serde_json::Value,
+    /// The same configuration without the stored value: the package defaults with the override
+    /// of the compose file on top. A key that places a grant must have the same value here as
+    /// in `config`: a value stored at run time (by the worker itself, which may write its own
+    /// entry, or by any `configuration::set`) never places a grant.
+    pub grant_config: &'a serde_json::Value,
+    /// The override of the compose file (`config:`) alone: the values the operator set. Only
+    /// these, and the container env, place a file or folder of an author the operator does
+    /// not trust.
+    pub operator_config: &'a serde_json::Value,
+    pub paths: PathBase<'a>,
+    /// The engine as the sealed guest reaches it: always granted.
+    pub engine: &'a SealDestination,
+    /// The mounts of the library `worker-clients`: always in the seal, read-only.
+    pub library: &'a [WorkerMount],
+    /// Host paths no grant may be at, under or above: the compose file, its lock, env files,
+    /// `.iii`.
+    pub protected: &'a [String],
+}
+
+/// What the seal came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SealSource {
+    Interface,
+    NoInterface,
+}
+
+/// Where a destination of the seal comes from: names only, never a value.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AddressFrom {
+    /// The value of an env name or of a configuration key.
+    Key(KeyRef),
+    /// The default that `interface.json` gives a key that is not set.
+    Default {
+        key: KeyRef,
+        function: String,
+        item: usize,
+    },
+    /// An address written in `interface.json`.
+    Fixed { function: String, item: usize },
+}
+
+impl fmt::Display for AddressFrom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let key = |key: &KeyRef| match key {
+            KeyRef::Env(name) => format!("env {}", shown(name)),
+            KeyRef::Config(dotted) if plain(dotted) => format!("configuration key `{dotted}`"),
+            KeyRef::Config(dotted) => format!("configuration key {dotted:?}"),
+        };
+        match self {
+            AddressFrom::Key(name) => f.write_str(&key(name)),
+            AddressFrom::Default {
+                key: name,
+                function,
+                item,
+            } => write!(
+                f,
+                "the default of {} (not set) in interface.json, {} item {item}",
+                key(name),
+                shown(function)
+            ),
+            AddressFrom::Fixed { function, item } => {
+                write!(f, "interface.json, {} item {item}", shown(function))
+            }
+        }
+    }
+}
+
+/// A name of letters, digits, `_`, `-`, `.` and `:` only.
+fn plain(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+}
+
+/// A name of the env, the configuration or `interface.json` in a refusal: as it is when it is
+/// plain, else quoted and escaped, so that it cannot read as more of the refusal.
+fn shown(name: &str) -> String {
+    if plain(name) {
+        name.to_string()
+    } else {
+        format!("{name:?}")
+    }
+}
+
+/// Where each destination of a seal comes from, by host and port. The engine's own grant has
+/// no source.
+pub type AddressSources = BTreeMap<(String, u16), BTreeSet<AddressFrom>>;
+
+/// A seal with no `seal_id`: one is made for each start. Its JSON holds hosts and paths that can
+/// come from secret values: do not log it.
+#[derive(Clone, Serialize)]
+pub struct CompiledSeal {
+    /// By host, then port; the engine is one of them.
+    pub network: Vec<SealDestination>,
+    /// Where each destination but the engine comes from, for a refusal that names it. Not
+    /// part of the seal or its digest.
+    #[serde(skip)]
+    pub sources: AddressSources,
+    /// By guest path.
+    pub mounts: Vec<SealMount>,
+    /// `sha256:<hex>` of the network and the mounts: one configuration, one digest.
+    pub digest: String,
+    pub source: SealSource,
+    pub notes: Vec<SealNote>,
+}
+
+/// Counts and names only: a destination or a path can come from a secret value.
+impl fmt::Debug for CompiledSeal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompiledSeal")
+            .field("network", &self.network.len())
+            .field("mounts", &self.mounts.len())
+            .field("digest", &self.digest)
+            .field("source", &self.source)
+            .field("notes", &self.notes)
+            .finish()
+    }
+}
+
+impl CompiledSeal {
+    /// The seal of one start.
+    pub fn into_seal(self, seal_id: SealId) -> WorkerSeal {
+        WorkerSeal {
+            seal_id,
+            network: self.network,
+            mounts: self.mounts,
+        }
+    }
+}
+
+/// The seal of a worker, or every reason why it cannot have one, sorted.
+pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic>> {
+    let Some(base) = Base::new(input.paths.compose_dir, input.paths.home) else {
+        return Err(vec![SealDiagnostic::new(DiagnosticCode::ComposeDirInvalid)]);
+    };
+    // An unbound or refused stale file says the worker may not be what its file describes: no
+    // seal, not even the one of a worker with no interface.
+    match input.provenance {
+        Provenance::PackageUnbound => {
+            return Err(vec![SealDiagnostic::new(DiagnosticCode::InterfaceUnbound)]);
+        }
+        Provenance::PathStale { refuse: true } => {
+            return Err(vec![SealDiagnostic::new(DiagnosticCode::InterfaceStale)]);
+        }
+        _ => {}
+    }
+    let bytes = match input.interface {
+        InterfaceSource::Absent => return Ok(no_interface(input, &base)),
+        InterfaceSource::Unreadable => {
+            return Err(vec![SealDiagnostic::new(
+                DiagnosticCode::InterfaceUnreadable,
+            )]);
+        }
+        InterfaceSource::Bytes(bytes) => bytes,
+    };
+    let notes = match input.provenance {
+        Provenance::PathStale { .. } => vec![SealNote::Stale],
+        Provenance::PathNotCompared => vec![SealNote::NotCompared],
+        _ => Vec::new(),
+    };
+    let mut problems = Vec::new();
+    let claims = interface::parse(bytes, &mut problems).map_err(|problem| vec![problem])?;
+    let values = Values::new(
+        input.env,
+        input.config,
+        input.grant_config,
+        input.operator_config,
+    );
+    let protected: Vec<String> = input
+        .protected
+        .iter()
+        .map(|path| path::fold(&base.compose_dir, path))
+        .collect();
+    let mut network = engine_only(input.engine);
+    let mut sources = AddressSources::new();
+    let mut wants = Vec::new();
+    for Claim { at, want } in claims {
+        match want {
+            Want::Address(source) => match values.destination(&source) {
+                Ok((destination, defaulted)) => {
+                    let from = match source.key() {
+                        None => AddressFrom::Fixed {
+                            function: at.function.clone(),
+                            item: at.item,
+                        },
+                        Some(key) if defaulted => AddressFrom::Default {
+                            key: key.clone(),
+                            function: at.function.clone(),
+                            item: at.item,
+                        },
+                        Some(key) => AddressFrom::Key(key.clone()),
+                    };
+                    let key = key_of(&destination);
+                    sources.entry(key.clone()).or_default().insert(from);
+                    network.insert(key, destination);
+                }
+                Err(code) => problems.push(at.diagnostic(code, source.key())),
+            },
+            Want::Mount {
+                kind,
+                writable,
+                path,
+            } => {
+                let resolved = values.get(&path).and_then(|(value, origin)| {
+                    grant_path(&base, &value, origin, input.ceiling, &protected)
+                });
+                match resolved {
+                    Ok(host_path) => wants.push(MountWant {
+                        path: host_path,
+                        kind,
+                        writable,
+                        at,
+                        key: path.key().cloned(),
+                    }),
+                    Err(code) => problems.push(at.diagnostic(code, path.key())),
+                }
+            }
+        }
+    }
+    let mounts = merge::mounts(wants, input.library, &base.compose_dir, &mut problems);
+    if !problems.is_empty() {
+        problems.sort();
+        problems.dedup();
+        return Err(problems);
+    }
+    Ok(sealed(
+        network,
+        sources,
+        mounts,
+        SealSource::Interface,
+        notes,
+    ))
+}
+
+/// Whether the author of a worker may place a file or folder grant, by the trust of the
+/// operator and who chose the path (spec section 18, narrowed by owner decision): a trusted
+/// author may; an author that is not trusted only through a value the operator set in the
+/// container env or the configuration, never through a fixed path or a default of its own.
+fn author_may_place(ceiling: Ceiling, origin: Origin) -> bool {
+    ceiling == Ceiling::Confirmed || origin == Origin::Operator
+}
+
+/// The host path of a grant: resolved, allowed for the author, not reserved or protected.
+fn grant_path(
+    base: &Base,
+    value: &str,
+    origin: Origin,
+    ceiling: Ceiling,
+    protected: &[String],
+) -> Result<String, DiagnosticCode> {
+    let host_path = base.resolve(value)?;
+    if !author_may_place(ceiling, origin) {
+        return Err(DiagnosticCode::UntrustedPath);
+    }
+    if let Some(under) = path::reserved(&host_path) {
+        return Err(DiagnosticCode::PathReserved { under });
+    }
+    if protected
+        .iter()
+        .any(|protected| path::overlap(&host_path, protected))
+    {
+        return Err(DiagnosticCode::PathProtected);
+    }
+    Ok(host_path)
+}
+
+/// A worker with no `interface.json` (spec section 18): the engine, each value of the
+/// container env that is an address, and the library. Compose's own names are not read.
+fn no_interface(input: &SealInput<'_>, base: &Base) -> CompiledSeal {
+    let mut network = engine_only(input.engine);
+    let mut sources = AddressSources::new();
+    let mut names = Vec::new();
+    for (name, value) in input.env {
+        if address::reserved(name) {
+            continue;
+        }
+        let Ok((host, port)) = places::address_parts(value) else {
+            continue;
+        };
+        if let Ok(destination) = address::sealable(host, port) {
+            let key = key_of(&destination);
+            let from = AddressFrom::Key(KeyRef::Env(name.clone()));
+            sources.entry(key.clone()).or_default().insert(from);
+            network.insert(key, destination);
+            names.push(name.clone());
+        }
+    }
+    let mut problems = Vec::new();
+    // Library mounts only: no grant to merge, so no conflict.
+    let mounts = merge::mounts(Vec::new(), input.library, &base.compose_dir, &mut problems);
+    let notes = vec![SealNote::EnvAddresses { names }];
+    sealed(network, sources, mounts, SealSource::NoInterface, notes)
+}
+
+type Network = BTreeMap<(String, u16), SealDestination>;
+
+fn engine_only(engine: &SealDestination) -> Network {
+    BTreeMap::from([(key_of(engine), engine.clone())])
+}
+
+fn key_of(destination: &SealDestination) -> (String, u16) {
+    (
+        destination.host.as_str().to_string(),
+        destination.port.get(),
+    )
+}
+
+fn sealed(
+    network: Network,
+    sources: AddressSources,
+    mounts: Vec<SealMount>,
+    source: SealSource,
+    notes: Vec<SealNote>,
+) -> CompiledSeal {
+    let network = merge::network(network);
+    CompiledSeal {
+        digest: merge::digest(&network, &mounts),
+        network,
+        sources,
+        mounts,
+        source,
+        notes,
+    }
+}

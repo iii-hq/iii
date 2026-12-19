@@ -1,0 +1,2515 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The host side of the coverage: it checks the archives that the snapshots
+//! left in the VM, and reads them. V8 and coverage.py made their summary in
+//! the VM; Rust gives the `llvm-cov export` of its VM; Go gives its raw data,
+//! read on the host with `go tool covdata`.
+
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::rc::Rc;
+
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::snapshot::{Lines, Snapshot, py_splitlines, py_strip, result, source_lines};
+use crate::{Archive, Tool};
+
+/// The Go counters since the start: `(file, span)` to the sum of its counts.
+pub type GoTotals = BTreeMap<(String, String), u64>;
+
+/// The most bytes that the host decodes from one archive of the VM, LLVM or
+/// Go: the VM is not trusted. An LLVM archive of the `state` worker decodes
+/// to 860 KB (two exports of 424 KB); this is about 78 times that.
+pub const ARCHIVE_BUDGET: u64 = 64 * 1024 * 1024;
+
+/// The most lines that the host keeps from one LLVM export, or from the
+/// `last` or the total of one Go snapshot, over its files: the count of a
+/// span (or of a segment) adds to the sum before its lines are added. An LLVM
+/// snapshot can join more exports, each with this budget. Each file stops at
+/// its last line on the host first; this is a backstop. An export of the
+/// `state` worker has 2392 lines.
+pub const LINES_BUDGET: usize = 1_000_000;
+
+/// Takes the archives of the snapshots of one worker, in order, and gives one
+/// [`Snapshot`] for each good snapshot (`HostCoverage` of validate.py, for
+/// all four tools). It keeps the total since the start.
+#[derive(Debug)]
+pub struct HostCoverage {
+    tool: Tool,
+    folder: PathBuf,
+    dir: PathBuf,
+    /// The `go` program (Go).
+    program: PathBuf,
+    /// The module of the worker's go.mod (Go).
+    module: String,
+    /// The number of the last archive it took.
+    taken: u64,
+    /// Go: block to count, since the start.
+    go_totals: GoTotals,
+    /// Go: the folders of the archives since the last good snapshot. Each one
+    /// passed `go tool covdata`; the `last` of the next good snapshot has all
+    /// of them.
+    pending: Vec<PathBuf>,
+    /// LLVM: the exports since the last good snapshot, as one: the counts of
+    /// each line of their `last`, and the newest total.
+    exports: Option<(Lines, Lines)>,
+    /// LLVM, Go: the decoded bytes of one archive, at most.
+    budget: u64,
+    /// LLVM: the lines of one export, at most.
+    lines_budget: usize,
+    /// LLVM: the files of the build out of the worker folder, which an export
+    /// may name.
+    outside: BTreeSet<PathBuf>,
+    /// V8, coverage.py: the summaries since the last good snapshot, as one:
+    /// each line of their `last`, and the newest total.
+    summaries: Option<Snapshot>,
+    note: Option<String>,
+}
+
+impl HostCoverage {
+    /// For the worker in `worker_folder` (the folder of its source, as its
+    /// build saw it). `dir` is a folder of the check for the raw data: it is
+    /// removed and made again, as validate.py does. Only Go needs a tool on
+    /// the host (`go`).
+    pub fn new(tool: Tool, worker_folder: &Path, dir: &Path) -> Result<Self> {
+        let (program, module) = match tool {
+            Tool::GoCover => {
+                let go_mod = worker_folder.join("go.mod");
+                let text = fs::read_to_string(&go_mod)
+                    .with_context(|| format!("cannot read {}", go_mod.display()))?;
+                let module = go_module(&text)
+                    .with_context(|| format!("{} has no module line", go_mod.display()))?;
+                (PathBuf::from("go"), module)
+            }
+            Tool::Llvm | Tool::V8 | Tool::CoveragePy => (PathBuf::new(), String::new()),
+        };
+        Self::from_parts(tool, worker_folder, dir, program, module)
+    }
+
+    /// Rust: the files of the worker's build out of its folder (a `#[path]`
+    /// module, a path dependency). Its export may name them with `..`: such a
+    /// name resolves on the host to the real path of one of them, or into the
+    /// real folder; else its archive is rejected. A file that is not there is
+    /// left out.
+    pub fn with_build_files(mut self, files: impl IntoIterator<Item = PathBuf>) -> Self {
+        // Real paths: a name with `..` is resolved before it is looked up.
+        let root = fs::canonicalize(&self.folder).ok();
+        self.outside = files
+            .into_iter()
+            .filter_map(|file| fs::canonicalize(file).ok())
+            .filter(|file| root.as_ref().is_none_or(|root| !file.starts_with(root)))
+            .collect();
+        self
+    }
+
+    fn from_parts(
+        tool: Tool,
+        folder: &Path,
+        dir: &Path,
+        program: PathBuf,
+        module: String,
+    ) -> Result<Self> {
+        if dir.exists() {
+            let _ = fs::remove_dir_all(dir);
+        }
+        fs::create_dir_all(dir).with_context(|| format!("cannot make {}", dir.display()))?;
+        Ok(Self {
+            tool,
+            folder: folder.to_path_buf(),
+            dir: dir.to_path_buf(),
+            program,
+            module,
+            taken: 0,
+            go_totals: GoTotals::new(),
+            pending: Vec::new(),
+            exports: None,
+            budget: ARCHIVE_BUDGET,
+            lines_budget: LINES_BUDGET,
+            outside: BTreeSet::new(),
+            summaries: None,
+            note: None,
+        })
+    }
+
+    /// The snapshot of the archives of a [`crate::Manifest`], with their bytes,
+    /// oldest first, or `None` ([`HostCoverage::note`] says why).
+    ///
+    /// It skips an archive that it took before. It takes the others in order
+    /// while their size and sha256 are the ones of the manifest; at the first
+    /// one that is not (a cut or a failed read), it stops and gives `None`:
+    /// that archive and the ones after it stay in the VM, and the next
+    /// manifest has them again. After `add`, a [`crate::confirm_command`] of
+    /// [`HostCoverage::taken`] removes the archives that it took.
+    ///
+    /// Data that the tool of the language rejects (it ran, and exited with an
+    /// error) is left out, with a note, and taken; a raw profile that LLVM
+    /// rejected in the VM comes as a note of its archive. When the host
+    /// cannot read an archive (a write fails, or a tool does not start or a
+    /// signal stops it), it is not taken: `add` stops there, as at a bad read.
+    /// Data that the tool accepts, and that a later step fails on, stays
+    /// pending: the `last` of the next good snapshot has it.
+    pub fn add(&mut self, archives: &[(Archive, Vec<u8>)]) -> Option<Snapshot> {
+        self.note = None;
+        let mut notes = Vec::new();
+        let mut stopped = false;
+        for (archive, bytes) in archives {
+            if archive.seq <= self.taken {
+                continue;
+            }
+            if let Err(why) = check(archive, bytes) {
+                notes.push(format!(
+                    "archive {}: {why}; it stays in the VM for the next snapshot",
+                    archive.seq
+                ));
+                stopped = true;
+                break;
+            }
+            match self.take(archive.seq, bytes, &mut notes) {
+                Ok(()) => self.taken = archive.seq,
+                Err(Failure::Rejected(note)) => {
+                    self.taken = archive.seq;
+                    notes.push(note);
+                }
+                Err(Failure::Host(note)) => {
+                    notes.push(format!(
+                        "archive {}: {note}; it stays in the VM for the next snapshot",
+                        archive.seq
+                    ));
+                    stopped = true;
+                    break;
+                }
+            }
+        }
+        let pending =
+            !self.pending.is_empty() || self.exports.is_some() || self.summaries.is_some();
+        let snapshot = if stopped {
+            None
+        } else if !pending {
+            if notes.is_empty() {
+                notes.push("no new data since the last good snapshot".to_string());
+            }
+            None
+        } else {
+            let done = match self.tool {
+                Tool::GoCover => self.go(&mut notes),
+                Tool::Llvm => Ok(self.llvm(&mut notes)),
+                Tool::V8 | Tool::CoveragePy => Ok(self.summaries.take().unwrap_or_default()),
+            };
+            done.map_err(|note| notes.push(note)).ok()
+        };
+        if !notes.is_empty() {
+            self.note = Some(notes.join("; "));
+        }
+        snapshot
+    }
+
+    /// The number of the last archive that [`HostCoverage::add`] took: the
+    /// VM can remove it and the ones before it.
+    pub fn taken(&self) -> u64 {
+        self.taken
+    }
+
+    /// Why the last [`HostCoverage::add`] gave `None`, or left an archive out.
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
+    }
+
+    /// The snapshot of `last` and `total`, with the text of each file that
+    /// has a line. A file that the host does not read has no text, and a note.
+    fn render(&self, last: &Lines, total: &Lines, notes: &mut Vec<String>) -> Snapshot {
+        result(last, total, |file| {
+            if total.get(file).is_none_or(BTreeMap::is_empty) {
+                return Vec::new();
+            }
+            source_file(&self.folder, file).unwrap_or_else(|note| {
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+                Vec::new()
+            })
+        })
+    }
+
+    /// Takes the data of one archive into `pending` (or `summaries`). A part
+    /// that the tool rejects gets a note in `notes`.
+    fn take(&mut self, seq: u64, bytes: &[u8], notes: &mut Vec<String>) -> Result<(), Failure> {
+        if matches!(self.tool, Tool::V8 | Tool::CoveragePy) {
+            let summary: Snapshot = serde_json::from_slice(bytes).map_err(|error| {
+                Failure::Rejected(format!("archive {seq}: no summary JSON: {error}"))
+            })?;
+            self.summaries = Some(match self.summaries.take() {
+                None => summary,
+                Some(mut all) => {
+                    for (file, lines) in summary.last {
+                        let known = all.last.entry(file).or_default();
+                        known.extend(lines);
+                        known.sort_unstable();
+                        known.dedup();
+                    }
+                    all.total = summary.total;
+                    all
+                }
+            });
+            return Ok(());
+        }
+        if self.tool == Tool::Llvm {
+            return self.take_exports(seq, bytes, notes);
+        }
+        let folder = self.dir.join(format!("s{seq}"));
+        let taken = self.take_raw(seq, bytes, &folder);
+        if taken.is_err() {
+            // Nothing of it stays on the host: the next `add` unpacks it
+            // again, or it is left out.
+            let _ = fs::remove_dir_all(&folder);
+        }
+        taken
+    }
+
+    /// Unpacks the Go raw data of an archive into `folder`, and checks it
+    /// with `go tool covdata`. The counters of the archive are read alone
+    /// first: a folder that covdata rejects stays out, as every later read
+    /// would fail with it.
+    fn take_raw(&mut self, seq: u64, bytes: &[u8], folder: &Path) -> Result<(), Failure> {
+        unpack(bytes, folder, self.budget)
+            .map_err(|failure| failure.map(|note| format!("archive {seq}: {note}")))?;
+        self.textfmt(
+            std::slice::from_ref(&folder.to_path_buf()),
+            &folder.join("profile.txt"),
+        )?;
+        self.pending.push(folder.to_path_buf());
+        Ok(())
+    }
+
+    /// Takes the LLVM exports of an archive of the VM: `last.json` (the raw
+    /// profiles of its snapshot), `total.json` (each one since the start),
+    /// and `notes` (a raw profile that LLVM rejected). Their `last` lines add
+    /// to the ones since the last good snapshot; the total is the newest.
+    fn take_exports(
+        &mut self,
+        seq: u64,
+        bytes: &[u8],
+        notes: &mut Vec<String>,
+    ) -> Result<(), Failure> {
+        let bounds = Bounds {
+            folder: &self.folder,
+            outside: &self.outside,
+            lines: self.lines_budget,
+        };
+        let read = read_exports(bytes, self.budget, &bounds)
+            .map_err(|error| Failure::Rejected(format!("archive {seq}: {error}")))?;
+        let before = notes.len();
+        for line in read
+            .notes
+            .lines()
+            .map(py_strip)
+            .filter(|line| !line.is_empty())
+        {
+            notes.push(format!("archive {seq}: {line}"));
+        }
+        let Some(last) = read.last else {
+            if notes.len() == before {
+                return Err(Failure::Rejected(format!(
+                    "archive {seq} has no raw profile"
+                )));
+            }
+            // Each raw profile of it was rejected: its notes say why.
+            return Ok(());
+        };
+        let total = read.total.ok_or_else(|| {
+            Failure::Rejected(format!("archive {seq} has a last.json and no total.json"))
+        })?;
+        for note in read.sources {
+            if !notes.contains(&note) {
+                notes.push(note);
+            }
+        }
+        let (pending, newest) = self.exports.get_or_insert_with(Default::default);
+        for (file, counts) in last {
+            let known = pending.entry(file).or_default();
+            for (line, mut more) in counts {
+                known.entry(line).or_default().append(&mut more);
+            }
+        }
+        *newest = total;
+        Ok(())
+    }
+
+    /// The Go snapshot of the pending folders: the profile of the check of
+    /// the one folder, or else of all of them.
+    fn go(&mut self, notes: &mut Vec<String>) -> Result<Snapshot, String> {
+        let newest = self.pending.last().cloned().unwrap_or_default();
+        let mut profile = newest.join("profile.txt");
+        if self.pending.len() > 1 || !profile.exists() {
+            profile = newest.join("pending.txt");
+            let _ = fs::remove_file(&profile);
+            self.textfmt(&self.pending, &profile)
+                .map_err(Failure::into_note)?;
+        }
+        let Ok(bytes) = fs::read(&profile) else {
+            return Err(format!("go tool covdata wrote no {}", profile.display()));
+        };
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let bounds = Bounds {
+            folder: &self.folder,
+            outside: &self.outside,
+            lines: self.lines_budget,
+        };
+        // The totals add the counters of the pending folders once, here. Bad
+        // data is left out, with the folders: the next snapshot does not
+        // read it again.
+        let lines = go_lines_in(&text, &self.module, &bounds, &mut self.go_totals, notes);
+        self.pending.clear();
+        let (last, total) =
+            lines.map_err(|error| format!("its Go coverage is left out: {error:#}"))?;
+        Ok(self.render(&last, &total, notes))
+    }
+
+    /// `go tool covdata textfmt` of the counters in `folders` (their sum) into
+    /// `profile`.
+    fn textfmt(&self, folders: &[PathBuf], profile: &Path) -> Result<(), Failure> {
+        let folders: Vec<String> = folders.iter().map(|f| f.display().to_string()).collect();
+        let done = Command::new(&self.program)
+            .arg("tool")
+            .arg("covdata")
+            .arg("textfmt")
+            .arg(format!("-i={}", folders.join(",")))
+            .arg(format!("-o={}", profile.display()))
+            .output();
+        let out = done.map_err(|error| Failure::Host(format!("cannot run go: {error}")))?;
+        if out.status.success() {
+            return Ok(());
+        }
+        if out.status.code().is_none() {
+            return Err(Failure::Host(
+                "a signal stopped go tool covdata".to_string(),
+            ));
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let short: String = py_strip(&stderr).chars().take(60).collect();
+        Err(Failure::Rejected(format!(
+            "go tool covdata failed: {short}"
+        )))
+    }
+
+    /// The LLVM snapshot of the pending exports. A line ran in `last` when
+    /// it ran in one of them: the counts only add, and the segments of each
+    /// export are the ones of the binary, so this is the `last` of the merge
+    /// of their raw profiles.
+    fn llvm(&mut self, notes: &mut Vec<String>) -> Snapshot {
+        let (last, total) = self.exports.take().unwrap_or_default();
+        self.render(&last, &total, notes)
+    }
+}
+
+/// Why the host did not take the data of an archive.
+#[derive(Debug)]
+enum Failure {
+    /// The tool of the language ran and rejected it: it is left out.
+    Rejected(String),
+    /// The host could not read it: a file it could not write, or a tool that
+    /// did not start or that a signal stopped. It stays for a retry.
+    Host(String),
+}
+
+impl Failure {
+    fn map(self, f: impl FnOnce(String) -> String) -> Self {
+        match self {
+            Failure::Rejected(note) => Failure::Rejected(f(note)),
+            Failure::Host(note) => Failure::Host(f(note)),
+        }
+    }
+
+    fn into_note(self) -> String {
+        match self {
+            Failure::Rejected(note) | Failure::Host(note) => note,
+        }
+    }
+}
+
+/// The size and the sha256 of the bytes are the ones of the manifest.
+fn check(archive: &Archive, bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() as u64 != archive.size {
+        return Err(format!(
+            "{} bytes, the manifest says {}",
+            bytes.len(),
+            archive.size
+        ));
+    }
+    let sha256 = format!("{:x}", Sha256::digest(bytes));
+    if sha256 != archive.sha256 {
+        return Err(format!(
+            "sha256 {sha256}, the manifest says {}",
+            archive.sha256
+        ));
+    }
+    Ok(())
+}
+
+/// The lines of a file of the worker, for its line count and its text: none
+/// when it is not there. A file that is not a regular file after its links
+/// (a FIFO, a device) is not opened, as a read of it can wait for ever. That,
+/// and another error of the host, is an error with a note.
+fn source_file(folder: &Path, file: &str) -> Result<Vec<String>, String> {
+    let path = folder.join(file);
+    let gone = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    let cannot = |error: std::io::Error| format!("the host cannot read {file}: {error}");
+    match fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Err(format!(
+                "{file} is not a regular file: the host does not read it"
+            ));
+        }
+        Err(error) if gone(&error) => return Ok(Vec::new()),
+        Err(error) => return Err(cannot(error)),
+    }
+    match fs::read(&path) {
+        Ok(bytes) => Ok(source_lines(&String::from_utf8_lossy(&bytes))),
+        Err(error) if gone(&error) => Ok(Vec::new()),
+        Err(error) => Err(cannot(error)),
+    }
+}
+
+/// The decoded bytes of an archive: one gzip member, or a plain tar.
+enum Decoded<'a> {
+    Gzip(flate2::bufread::GzDecoder<&'a [u8]>),
+    Plain(&'a [u8]),
+}
+
+impl<'a> Decoded<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        if bytes.starts_with(&[0x1f, 0x8b]) {
+            Decoded::Gzip(flate2::bufread::GzDecoder::new(bytes))
+        } else {
+            Decoded::Plain(bytes)
+        }
+    }
+
+    /// The bytes after the gzip member, once it is read to its end.
+    fn after(&self) -> usize {
+        match self {
+            Decoded::Gzip(gzip) => gzip.get_ref().len(),
+            Decoded::Plain(_) => 0,
+        }
+    }
+}
+
+impl Read for Decoded<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Decoded::Gzip(gzip) => gzip.read(buf),
+            Decoded::Plain(bytes) => bytes.read(buf),
+        }
+    }
+}
+
+/// The tar of an archive, with at most `budget` decoded bytes, and the flag
+/// that the stream went over it.
+fn budget_tar(bytes: &[u8], budget: u64) -> (tar::Archive<Budget<Decoded<'_>>>, Rc<Cell<bool>>) {
+    let over = Rc::new(Cell::new(false));
+    let stream = Budget {
+        inner: Decoded::new(bytes),
+        left: budget,
+        over: Rc::clone(&over),
+    };
+    (tar::Archive::new(stream), over)
+}
+
+fn unread(error: std::io::Error) -> String {
+    format!("its tar.gz does not read: {error}")
+}
+
+/// Reads an archive after its last entry to its end, through its budget: the
+/// tar padding, and the end of the gzip, whose CRC and size must match. A
+/// byte after the gzip member (a second member too) is an error.
+fn read_rest(tar: tar::Archive<Budget<Decoded<'_>>>) -> Result<(), String> {
+    let mut stream = tar.into_inner();
+    std::io::copy(&mut stream, &mut std::io::sink()).map_err(unread)?;
+    match stream.inner.after() {
+        0 => Ok(()),
+        n => Err(format!("its tar.gz has {n} bytes after its gzip stream")),
+    }
+}
+
+/// Unpacks the tar.gz of an archive into `folder`, with at most `budget`
+/// decoded bytes. It reads the whole archive first, and writes nothing when
+/// it is rejected: a tar.gz that does not read to its end (a bad gzip CRC,
+/// bytes after the gzip member), that decodes to more than the budget, or
+/// that has an entry other than a regular file or a folder, or a name with
+/// `..` or from the root. Then a failure is the host's.
+fn unpack(bytes: &[u8], folder: &Path, budget: u64) -> Result<(), Failure> {
+    let (tar, over) = budget_tar(bytes, budget);
+    let checked = check_all(tar);
+    if over.get() {
+        return Err(Failure::Rejected(over_archive_budget(budget)));
+    }
+    checked.map_err(Failure::Rejected)?;
+    let (tar, over) = budget_tar(bytes, budget);
+    write_all(tar, folder).map_err(|error| {
+        if over.get() {
+            return Failure::Rejected(over_archive_budget(budget));
+        }
+        Failure::Host(format!("cannot unpack it in {}: {error}", folder.display()))
+    })
+}
+
+fn over_archive_budget(budget: u64) -> String {
+    format!("its tar.gz decodes to more than ARCHIVE_BUDGET ({budget} bytes)")
+}
+
+/// Reads each entry of an archive to its end, then the rest of it: only
+/// regular files and folders, each named in the folder of the archive.
+fn check_all(mut tar: tar::Archive<Budget<Decoded<'_>>>) -> Result<(), String> {
+    for entry in tar.entries().map_err(unread)? {
+        let mut entry = entry.map_err(unread)?;
+        let path = entry.path().map_err(unread)?.into_owned();
+        let kind = entry.header().entry_type();
+        if !(kind.is_file() || kind.is_dir()) {
+            return Err(format!(
+                "its tar.gz has {path:?}, which is not a regular file or a folder"
+            ));
+        }
+        let inside = path.components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        });
+        if !inside {
+            return Err(format!("its tar.gz has {path:?}, a name out of its folder"));
+        }
+        std::io::copy(&mut entry, &mut std::io::sink()).map_err(unread)?;
+    }
+    read_rest(tar)
+}
+
+/// What the host reads of an LLVM archive.
+#[derive(Debug, Default)]
+struct Exports {
+    notes: String,
+    last: Option<Lines>,
+    total: Option<Lines>,
+    /// The files of the worker that the host does not read.
+    sources: Vec<String>,
+}
+
+/// Reads an LLVM archive with at most `budget` decoded bytes: its `notes`,
+/// and the lines of `last.json` and `total.json`, each parsed as it streams.
+/// The other entries are skipped and not kept. The archive must read to its
+/// end, as in [`unpack`].
+fn read_exports(bytes: &[u8], budget: u64, bounds: &Bounds) -> Result<Exports, String> {
+    let (tar, over) = budget_tar(bytes, budget);
+    let mut read = Exports::default();
+    // One cache for each export of the archive: a file is read once.
+    let mut ends = Ends::new(&bounds.folder.components().collect::<PathBuf>());
+    let done = read_entries(tar, bounds, &mut ends, &mut read);
+    if over.get() {
+        return Err(over_archive_budget(budget));
+    }
+    read.sources = ends.notes;
+    done.map(|()| read)
+}
+
+fn read_entries(
+    mut tar: tar::Archive<Budget<Decoded<'_>>>,
+    bounds: &Bounds,
+    ends: &mut Ends,
+    read: &mut Exports,
+) -> Result<(), String> {
+    for entry in tar.entries().map_err(unread)? {
+        let mut entry = entry.map_err(unread)?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let name = entry.path().map_err(unread)?.to_string_lossy().into_owned();
+        let slot = match name.trim_start_matches("./") {
+            "last.json" => &mut read.last,
+            "total.json" => &mut read.total,
+            "notes" => {
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).map_err(unread)?;
+                read.notes = String::from_utf8(data)
+                    .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+                continue;
+            }
+            // Not read here: the next entry skips its bytes.
+            _ => continue,
+        };
+        let json: Value = serde_json::from_reader(BufReader::new(&mut entry))
+            .map_err(|error| format!("the llvm-cov export is not JSON: {error}"))?;
+        *slot = Some(export_lines(&json, bounds, ends).map_err(|error| format!("{error:#}"))?);
+    }
+    read_rest(tar)
+}
+
+/// A reader that fails past `left` bytes, and sets `over`.
+struct Budget<R> {
+    inner: R,
+    left: u64,
+    over: Rc<Cell<bool>>,
+}
+
+impl<R: Read> Read for Budget<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // One byte past the budget shows a stream that is longer.
+        let most = usize::try_from(self.left.saturating_add(1)).unwrap_or(usize::MAX);
+        let end = buf.len().min(most);
+        let n = self.inner.read(&mut buf[..end])?;
+        if n as u64 > self.left {
+            self.over.set(true);
+            return Err(std::io::Error::other("over the budget"));
+        }
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
+fn write_all(mut tar: tar::Archive<impl Read>, folder: &Path) -> std::io::Result<()> {
+    // What an earlier, stopped unpack left.
+    if folder.exists() {
+        fs::remove_dir_all(folder)?;
+    }
+    fs::create_dir_all(folder)?;
+    for entry in tar.entries()? {
+        let mut entry = entry?;
+        let kind = entry.header().entry_type();
+        if kind.is_file() || kind.is_dir() {
+            entry.unpack_in(folder)?;
+        }
+    }
+    Ok(())
+}
+
+/// The lines of one Go snapshot, from the text of `go tool covdata textfmt`.
+///
+/// Each block adds its count to `totals`. Returns the lines of this snapshot
+/// (`last`) and of the total since the start, for [`result`]. The files are
+/// relative to the module; a file out of the module, and the file of the
+/// coverage build, are left out. The lines of a file stop at its last line
+/// in `folder`; a file that the host cannot read has none. A file name with
+/// an empty or `.` part or a NUL, or with a `..` that does not resolve into
+/// the real `folder`, or more than [`LINES_BUDGET`] lines, is an error, and
+/// then `totals` does not change. A name of `totals` that `profile` does not
+/// name is checked again: one that fails now (a link changed) leaves
+/// `totals`.
+pub fn go_lines(
+    profile: &str,
+    module: &str,
+    folder: &Path,
+    totals: &mut GoTotals,
+) -> Result<(Lines, Lines)> {
+    let bounds = Bounds {
+        folder,
+        outside: &BTreeSet::new(),
+        lines: LINES_BUDGET,
+    };
+    go_lines_in(profile, module, &bounds, totals, &mut Vec::new())
+}
+
+fn go_lines_in(
+    profile: &str,
+    module: &str,
+    bounds: &Bounds,
+    totals: &mut GoTotals,
+    notes: &mut Vec<String>,
+) -> Result<(Lines, Lines)> {
+    let prefix = format!("{module}/");
+    let blocks: Vec<(String, String, u64, (u32, u32))> = py_splitlines(profile)
+        .into_iter()
+        .skip(1)
+        .filter_map(|line| {
+            let (file, span, count) = go_block(line, &prefix)?;
+            let lines = go_span(&span)?;
+            Some((file, span, count, lines))
+        })
+        .collect();
+    // Each name, before the host reads a file.
+    let names: BTreeSet<&str> = blocks.iter().map(|block| block.0.as_str()).collect();
+    for name in &names {
+        worker_file(bounds.folder, name, bounds.outside)
+            .map_err(|why| anyhow::anyhow!("the Go coverage names {name:?}: {why}"))?;
+    }
+    // Each older name of the totals again, as a link can change since: a name
+    // that fails now leaves the totals, with a note.
+    let mut next = totals.clone();
+    let older: BTreeSet<String> = next
+        .keys()
+        .map(|(file, _)| file)
+        .filter(|file| !names.contains(file.as_str()))
+        .cloned()
+        .collect();
+    let mut dropped = Vec::new();
+    for name in older {
+        if let Err(why) = worker_file(bounds.folder, &name, bounds.outside) {
+            dropped.push(format!("the Go total leaves out {name:?}: {why}"));
+            next.retain(|(file, _), _| *file != name);
+        }
+    }
+    let mut ends = Ends::new(bounds.folder);
+    let mut last = Lines::new();
+    let mut kept = 0usize;
+    for (file, _, count, (first, end)) in &blocks {
+        let lines = ends.clamp(file, *first, *end);
+        kept = count_lines(kept, span_len(&lines), bounds.lines, GO)?;
+        let known = last.entry(file.clone()).or_default();
+        for n in lines {
+            known.entry(n).or_default().push(*count);
+        }
+    }
+    for (file, span, count, _) in blocks {
+        *next.entry((file, span)).or_insert(0) += count;
+    }
+    let mut total = Lines::new();
+    let mut kept = 0usize;
+    for ((file, span), &count) in &next {
+        let Some((first, end)) = go_span(span) else {
+            continue;
+        };
+        let lines = ends.clamp(file, first, end);
+        kept = count_lines(kept, span_len(&lines), bounds.lines, GO)?;
+        let known = total.entry(file.clone()).or_default();
+        for n in lines {
+            known.entry(n).or_default().push(count);
+        }
+    }
+    *totals = next;
+    notes.extend(dropped);
+    notes.extend(ends.notes);
+    Ok((last, total))
+}
+
+/// The number of lines of each file of a folder on the host, read once, and
+/// a note for each file that the host does not read (it has no line).
+struct Ends {
+    folder: PathBuf,
+    lines: BTreeMap<String, u32>,
+    notes: Vec<String>,
+}
+
+impl Ends {
+    fn new(folder: &Path) -> Self {
+        Ends {
+            folder: folder.to_path_buf(),
+            lines: BTreeMap::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    fn of(&mut self, file: &str) -> u32 {
+        if let Some(&end) = self.lines.get(file) {
+            return end;
+        }
+        let lines = source_file(&self.folder, file).map_or_else(
+            |note| {
+                self.notes.push(note);
+                0
+            },
+            |lines| lines.len(),
+        );
+        let end = u32::try_from(lines).unwrap_or(u32::MAX);
+        self.lines.insert(file.to_string(), end);
+        end
+    }
+
+    /// The lines `first..=end` that are in `file`.
+    fn clamp(&mut self, file: &str, first: u32, end: u32) -> std::ops::RangeInclusive<u32> {
+        first.max(1)..=end.min(self.of(file))
+    }
+}
+
+/// The number of lines of a span, with no walk through it.
+fn span_len(lines: &std::ops::RangeInclusive<u32>) -> usize {
+    if lines.is_empty() {
+        return 0;
+    }
+    usize::try_from(lines.end() - lines.start()).map_or(usize::MAX, |n| n.saturating_add(1))
+}
+
+const GO: &str = "the Go coverage";
+const LLVM: &str = "the llvm-cov export";
+
+/// `kept` and `more` lines, before the host adds the `more`: an error when
+/// they are more than `budget`.
+fn count_lines(kept: usize, more: usize, budget: usize, what: &str) -> Result<usize> {
+    let kept = kept.saturating_add(more);
+    if kept > budget {
+        bail!("{what} has more than LINES_BUDGET ({budget}) lines");
+    }
+    Ok(kept)
+}
+
+/// The module path of a go.mod, as Go reads it: `module <path>`, the path
+/// bare or as a quoted Go string, or in a block `module (` newline `<path>`
+/// newline `)`. Only a top-level directive counts: an entry `module` in the
+/// block of another directive (`replace (` newline `module => ./x`) is not
+/// it. `//` starts a comment. `None` when there is no module line or Go would
+/// refuse it.
+fn go_module(go_mod: &str) -> Option<String> {
+    let mut lines = go_mod
+        .lines()
+        .map(|line| line.split_once("//").map_or(line, |(code, _)| code).trim());
+    let mut in_block = false;
+    while let Some(line) = lines.next() {
+        if in_block {
+            in_block = line != ")";
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("module") else {
+            // The block of another directive: `require (`, `replace (`, ...
+            in_block = line.ends_with('(');
+            continue;
+        };
+        let rest = match rest.chars().next() {
+            None => return None,
+            Some(c) if c == '(' || c.is_whitespace() => rest.trim_start(),
+            // A word such as `modules`.
+            Some(_) => continue,
+        };
+        let path = match rest.strip_prefix('(') {
+            Some(after) if after.trim().is_empty() => {
+                let path = lines.find(|line| !line.is_empty())?;
+                if lines.find(|line| !line.is_empty()) != Some(")") {
+                    return None;
+                }
+                path
+            }
+            Some(_) => return None,
+            None => rest,
+        };
+        return go_module_path(path);
+    }
+    None
+}
+
+/// A bare or a quoted module path.
+fn go_module_path(token: &str) -> Option<String> {
+    let path = if let Some(quoted) = token.strip_prefix('"') {
+        go_string(quoted.strip_suffix('"')?)?
+    } else if token.contains(|c: char| c.is_whitespace() || "\"`()".contains(c)) {
+        return None;
+    } else {
+        token.to_string()
+    };
+    (!path.is_empty()).then_some(path)
+}
+
+/// The text of a Go interpreted string literal, without its quotes, with
+/// the escapes of the Go spec: `\a \b \f \n \r \t \v \\ \"`, `\x` and
+/// octal bytes, `\u` and `\U` code points.
+fn go_string(body: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(body.len());
+    let mut chars = body.chars();
+    let digits = |chars: &mut std::str::Chars, n: usize, radix: u32| -> Option<u32> {
+        (0..n).try_fold(0u32, |v, _| {
+            Some(v * radix + chars.next()?.to_digit(radix)?)
+        })
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '"' | '\n' => return None,
+            '\\' => match chars.next()? {
+                'a' => out.push(7),
+                'b' => out.push(8),
+                'f' => out.push(12),
+                'n' => out.push(b'\n'),
+                'r' => out.push(b'\r'),
+                't' => out.push(b'\t'),
+                'v' => out.push(11),
+                '\\' => out.push(b'\\'),
+                '"' => out.push(b'"'),
+                'x' => out.push(u8::try_from(digits(&mut chars, 2, 16)?).ok()?),
+                d @ '0'..='7' => {
+                    let rest = digits(&mut chars, 2, 8)?;
+                    out.push(u8::try_from(d.to_digit(8)? * 64 + rest).ok()?);
+                }
+                u @ ('u' | 'U') => {
+                    let point = digits(&mut chars, if u == 'u' { 4 } else { 8 }, 16)?;
+                    let mut buf = [0; 4];
+                    out.extend_from_slice(char::from_u32(point)?.encode_utf8(&mut buf).as_bytes());
+                }
+                _ => return None,
+            },
+            c => {
+                let mut buf = [0; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// One line of a Go profile: `<module>/<file>:<span> <statements> <count>`.
+fn go_block(line: &str, prefix: &str) -> Option<(String, String, u64)> {
+    // As Python's rpartition: no separator gives ("", line).
+    let (place, count) = line.rsplit_once(' ').unwrap_or(("", line));
+    let block = place.rsplit_once(' ').map_or("", |(block, _)| block);
+    let (file, span) = block.rsplit_once(':').unwrap_or(("", block));
+    // Only the packages of the module are covered.
+    let file = file.strip_prefix(prefix)?;
+    if file.starts_with("zz_iii_fx_coverage") {
+        return None;
+    }
+    Some((file.to_string(), span.to_string(), count.parse().ok()?))
+}
+
+/// The first and the last line of a span `<line>.<col>,<line>.<col>`.
+fn go_span(span: &str) -> Option<(u32, u32)> {
+    let (first, end) = span.split_once(',')?;
+    if end.contains(',') {
+        return None;
+    }
+    let line = |part: &str| part.split('.').next()?.parse::<u32>().ok();
+    Some((line(first)?, line(end)?))
+}
+
+/// The lines of the files in `folder`, from the JSON of `llvm-cov export`.
+///
+/// A segment is `[line, column, count, has count, region entry, gap]`. A line
+/// gets the count of each segment that starts on it. A line inside a region,
+/// with no segment of its own, gets the count of the segment before it. The
+/// lines of a file stop at its last line in `folder`; the host reads a file
+/// only when a segment gives it a count, and a file that it cannot read has
+/// no line. An export that is not JSON, or has no `data[0].files`, is an
+/// error; one with no file is no error. So is a file name under `folder` with an empty or `.` part or a
+/// NUL, or with a `..` that does not resolve into the real `folder`, and an
+/// export of more than [`LINES_BUDGET`] lines.
+pub fn llvm_lines(export: &str, folder: &Path) -> Result<Lines> {
+    let json: Value = serde_json::from_str(export).context("the llvm-cov export is not JSON")?;
+    let bounds = Bounds {
+        folder,
+        outside: &BTreeSet::new(),
+        lines: LINES_BUDGET,
+    };
+    export_lines(
+        &json,
+        &bounds,
+        &mut Ends::new(&folder.components().collect::<PathBuf>()),
+    )
+}
+
+/// What an LLVM export may name, and how many lines it may give.
+struct Bounds<'a> {
+    folder: &'a Path,
+    outside: &'a BTreeSet<PathBuf>,
+    lines: usize,
+}
+
+/// [`llvm_lines`] of a parsed export.
+fn export_lines(json: &Value, bounds: &Bounds, ends: &mut Ends) -> Result<Lines> {
+    let mut out = Lines::new();
+    let files = json
+        .get("data")
+        .and_then(|data| data.get(0))
+        .and_then(|data| data.get("files"))
+        .and_then(Value::as_array)
+        .context("the llvm-cov export has no data[0].files")?;
+    // As Python's str(Path): no trailing slash.
+    let folder: PathBuf = bounds.folder.components().collect();
+    let prefix = format!("{}/", folder.display());
+    let mut kept = 0usize;
+    for entry in files {
+        let Some(name) = entry.get("filename").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(file) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        worker_file(&folder, file, bounds.outside)
+            .map_err(|why| anyhow::anyhow!("the export names {name:?}: {why}"))?;
+        let segments: Vec<Segment> = entry
+            .get("segments")
+            .and_then(Value::as_array)
+            .map(|list| list.iter().filter_map(segment).collect())
+            .unwrap_or_default();
+        // The host reads a file only when a segment gives it a count.
+        let counted = segments.iter().any(|s| s.3 && !s.5);
+        let end = if counted { ends.of(file) } else { 0 };
+        let lines = out.entry(file.to_string()).or_default();
+        // Each count counts toward the budget before it is added, a file
+        // named again too.
+        for &(line, _, count, has_count, _, gap) in &segments {
+            if has_count && !gap && (1..=end).contains(&line) {
+                kept = count_lines(kept, 1, bounds.lines, LLVM)?;
+                lines.entry(line).or_default().push(count);
+            }
+        }
+        let mut sorted = segments;
+        sorted.sort();
+        for (i, &(line, _, count, has_count, _, gap)) in sorted.iter().enumerate() {
+            let stop = sorted
+                .get(i + 1)
+                .map_or(line, |next| next.0)
+                .min(end.saturating_add(1));
+            if has_count && !gap {
+                let inside = line.saturating_add(1)..stop;
+                kept = count_lines(kept, inside.len(), bounds.lines, LLVM)?;
+                for n in inside {
+                    lines.entry(n).or_insert_with(|| vec![count]);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Checks `file`, the name of a file of an export after the worker folder:
+/// no empty or `.` part and no NUL. A name with no `..` part is a file of
+/// `folder`: a link of the developer in it is followed. A name with a `..`
+/// part is resolved on the host, links too: the real file must be in the
+/// real `folder`, or one of `outside` (real paths, a `#[path]` module). So a
+/// `..` after a folder link goes up from the target of the link.
+fn worker_file(folder: &Path, file: &str, outside: &BTreeSet<PathBuf>) -> Result<(), String> {
+    let mut up = false;
+    for part in file.split('/') {
+        match part {
+            "" | "." => return Err("an empty or `.` part".to_string()),
+            _ if part.contains('\0') => return Err("a NUL".to_string()),
+            ".." => up = true,
+            _ => {}
+        }
+    }
+    if !up {
+        return Ok(());
+    }
+    let real = fs::canonicalize(folder.join(file));
+    let root = fs::canonicalize(folder);
+    match (real, root) {
+        (Ok(real), Ok(root)) if real.starts_with(&root) || outside.contains(&real) => Ok(()),
+        _ => Err("out of the worker folder and of the files of its build".to_string()),
+    }
+}
+
+/// `(line, column, count, has count, region entry, gap)`.
+type Segment = (u32, u64, u64, bool, bool, bool);
+
+fn segment(value: &Value) -> Option<Segment> {
+    let list = value.as_array()?;
+    if list.len() != 6 {
+        return None;
+    }
+    Some((
+        u32::try_from(list[0].as_u64()?).ok()?,
+        list[1].as_u64()?,
+        list[2].as_u64()?,
+        list[3].as_bool()?,
+        list[4].as_bool()?,
+        list[5].as_bool()?,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROFILE_1: &str = "mode: atomic\n\
+        example.com/w/main.go:3.13,5.2 1 1\n\
+        example.com/w/main.go:7.20,8.10 2 0\n\
+        example.com/w/fx/fx.go:4.1,4.20 1 1\n\
+        example.com/w/zz_iii_fx_coverage.go:12.16,14.3 1 1\n";
+    const PROFILE_2: &str = "mode: atomic\n\
+        example.com/w/main.go:3.13,5.2 1 2\n\
+        example.com/w/main.go:7.20,8.10 2 1\n\
+        example.com/w/fx/fx.go:4.1,4.20 1 0\n";
+
+    fn counts(lines: &Lines, file: &str) -> Vec<(u32, Vec<u64>)> {
+        lines[file].iter().map(|(n, c)| (*n, c.clone())).collect()
+    }
+
+    /// A Go worker with `main.go` and `fx/fx.go` of ten lines each.
+    fn go_worker() -> tempfile::TempDir {
+        let work = tempfile::tempdir().unwrap();
+        fs::create_dir_all(work.path().join("fx")).unwrap();
+        for file in ["main.go", "fx/fx.go", "a.go"] {
+            fs::write(work.path().join(file), "x\n".repeat(10)).unwrap();
+        }
+        work
+    }
+
+    /// The forms that `go mod edit -json` of Go 1.24 reads, and some it refuses.
+    #[test]
+    fn go_module_reads_each_form_that_go_accepts() {
+        let w = Some("example.com/w".to_string());
+        for go_mod in [
+            "module example.com/w\n\ngo 1.24\n",
+            "// x\n  module   example.com/w  \n",
+            "module example.com/w // c\n",
+            "module \"example.com/w\"\n",
+            "module \"example.com/w\" // c\n",
+            "module \"example.com/\\u0077\"\n",
+            "module \"example.com/\\x77\"\n",
+            "module \"example.com/\\167\"\n",
+            "module \"example.com/\\U00000077\"\n",
+            "module (\n\texample.com/w\n)\n",
+            "module(\n\texample.com/w\n)\n",
+            "module (\n\n\t// c\n\t\"example.com/w\" // c\n)\n",
+            // An entry `module` in the block of another directive.
+            "go 1.24\n\nreplace (\n\tmodule => ./other\n)\n\nmodule example.com/w\n",
+            "require (\n\tmodule v1.0.0\n)\nmodule example.com/w\n",
+            "tool(\n\tmodule\n)\nmodule example.com/w\n",
+            "module example.com/w\nreplace (\n\tmodule v1.0.0 => ./other\n)\n",
+            "replace module => ./other\nmodule example.com/w\n",
+        ] {
+            assert_eq!(go_module(go_mod), w, "{go_mod:?}");
+        }
+        for go_mod in [
+            "",
+            "go 1.24\n",
+            "modules example.com/w\n",
+            "module\nexample.com/w\n",
+            "module `example.com/w`\n",
+            "module (example.com/w)\n",
+            "module example.com/w)\n",
+            "module \"example.com/w\"x\n",
+            "module \"example.com/\\q\"\n",
+            "module \"example.com/\\x7\"\n",
+            "module \"example.com/\\400\"\n",
+            "module \"example.com/\\\"\n",
+            "module (\n)\n",
+            "module (\n\texample.com/w\n\texample.com/v\n)\n",
+        ] {
+            assert_eq!(go_module(go_mod), None, "{go_mod:?}");
+        }
+    }
+
+    #[test]
+    fn go_lines_reads_a_textfmt_profile() {
+        let work = go_worker();
+        let mut totals = GoTotals::new();
+        let (last, total) = go_lines(PROFILE_1, "example.com/w", work.path(), &mut totals).unwrap();
+        assert_eq!(last.keys().collect::<Vec<_>>(), ["fx/fx.go", "main.go"]);
+        assert_eq!(
+            counts(&last, "main.go"),
+            [
+                (3, vec![1]),
+                (4, vec![1]),
+                (5, vec![1]),
+                (7, vec![0]),
+                (8, vec![0])
+            ]
+        );
+        assert_eq!(last, total);
+        assert_eq!(totals.len(), 3, "the coverage file is left out");
+    }
+
+    #[test]
+    fn go_totals_sum_the_counters_of_each_snapshot() {
+        let work = go_worker();
+        let mut totals = GoTotals::new();
+        go_lines(PROFILE_1, "example.com/w", work.path(), &mut totals).unwrap();
+        let (last, total) = go_lines(PROFILE_2, "example.com/w", work.path(), &mut totals).unwrap();
+        assert_eq!(counts(&last, "main.go")[3], (7, vec![1]));
+        assert_eq!(counts(&total, "main.go")[0], (3, vec![3]));
+        assert_eq!(counts(&total, "main.go")[3], (7, vec![1]));
+        assert_eq!(counts(&last, "fx/fx.go"), [(4, vec![0])]);
+        assert_eq!(counts(&total, "fx/fx.go"), [(4, vec![1])]);
+    }
+
+    #[test]
+    fn go_lines_has_a_count_per_block_on_a_line() {
+        let profile =
+            "mode: atomic\nm/a.go:2.10,2.20 1 1\nm/a.go:2.20,2.30 1 0\nbad line\nm/a.go:x,y 1 1\n";
+        let work = go_worker();
+        let (last, _) = go_lines(profile, "m", work.path(), &mut GoTotals::new()).unwrap();
+        assert_eq!(counts(&last, "a.go"), [(2, vec![1, 0])]);
+    }
+
+    /// A block to the last line that a u32 holds stops at the end of the file;
+    /// a file out of the module is left out.
+    #[test]
+    fn go_lines_stop_at_the_end_of_each_file() {
+        let work = go_worker();
+        let profile = "mode: atomic\nm/a.go:1.1,4294967295.2 1 1\nother/b.go:1.1,2.2 1 1\n";
+        let start = std::time::Instant::now();
+        let (last, total) = go_lines(profile, "m", work.path(), &mut GoTotals::new()).unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        // Ten lines, and the empty one after the last newline.
+        assert_eq!(
+            counts(&last, "a.go"),
+            (1..=11).map(|n| (n, vec![1])).collect::<Vec<_>>()
+        );
+        assert_eq!(last, total);
+        assert_eq!(last.keys().collect::<Vec<_>>(), ["a.go"]);
+    }
+
+    /// A Go name out of the worker folder leaves the snapshot out, with its
+    /// folders and before any read of a source; a good one is read after it.
+    #[cfg(unix)]
+    #[test]
+    fn go_coverage_naming_a_file_out_of_the_folder_is_left_out() {
+        let work = tempfile::tempdir().unwrap();
+        let folder = work.path().join("a/worker");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("main.go"), "package main\n\nfunc main() {\n}\n").unwrap();
+        fs::write(work.path().join("outside.txt"), "secret\n").unwrap();
+        // A go that writes the blocks of the archive as its profile.
+        let go = work.path().join("go");
+        script(
+            &go,
+            "for a; do case $a in -i=*) in=${a#-i=};; -o=*) out=${a#-o=};; esac; done\n\
+             { echo 'mode: atomic'; cat \"$in/covcounters.x\"; } > \"$out\"\n",
+        );
+        let mut host = HostCoverage::from_parts(
+            Tool::GoCover,
+            &folder,
+            &work.path().join("data"),
+            go,
+            "m".to_string(),
+        )
+        .unwrap();
+        for (bad, why) in [
+            (
+                "m/../../outside.txt:1.1,1.7 1 0",
+                "out of the worker folder and of the files of its build",
+            ),
+            ("m/./main.go:3.13,4.2 1 0", "an empty or `.` part"),
+        ] {
+            let blocks = format!("m/main.go:3.13,4.2 1 1\n{bad}\n");
+            assert_eq!(
+                host.add(&next(&host, &[("./covcounters.x", blocks.as_bytes())])),
+                None
+            );
+            let note = host.note().unwrap();
+            assert!(
+                note.starts_with("its Go coverage is left out: the Go coverage names "),
+                "{note}"
+            );
+            assert!(note.ends_with(why), "{note}");
+            assert!(!note.contains("secret"), "{note}");
+            assert!(host.pending.is_empty() && host.go_totals.is_empty());
+        }
+        let good = host
+            .add(&next(
+                &host,
+                &[("./covcounters.x", b"m/main.go:3.13,4.2 1 0\n")],
+            ))
+            .unwrap_or_else(|| panic!("{:?}", host.note()));
+        // A lone `}` is no code.
+        assert_eq!(good.total["main.go"].not_run, [(3, "func main() {".into())]);
+    }
+
+    /// A Go host with a `go` that writes the blocks of the archive as its
+    /// profile.
+    #[cfg(unix)]
+    fn go_host(work: &Path) -> HostCoverage {
+        let folder = work.join("worker");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("main.go"), "package main\n\nfunc main() {\n}\n").unwrap();
+        let go = work.join("go");
+        script(
+            &go,
+            "for a; do case $a in -i=*) in=${a#-i=};; -o=*) out=${a#-o=};; esac; done\n\
+             { echo 'mode: atomic'; cat \"$in/covcounters.x\"; } > \"$out\"\n",
+        );
+        HostCoverage::from_parts(Tool::GoCover, &folder, &work.join("data"), go, "m".into())
+            .unwrap()
+    }
+
+    /// An entry of [`raw_targz`]: `(name, kind, link, content)`.
+    type RawEntry<'a> = (&'a str, tar::EntryType, &'a str, &'a [u8]);
+
+    /// A tar.gz of entries as given. The name goes in the header as it is,
+    /// `..` and `/` too.
+    fn raw_targz(entries: &[RawEntry]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::default(),
+        ));
+        for (name, kind, link, content) in entries {
+            let mut header = tar::Header::new_old();
+            header.as_old_mut().name[..name.len()].copy_from_slice(name.as_bytes());
+            header.as_old_mut().linkname[..link.len()].copy_from_slice(link.as_bytes());
+            header.set_entry_type(*kind);
+            header.set_size(content.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append(&header, *content).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    /// A Go archive that decodes to more than the budget is left out with a
+    /// note, and nothing of it stays on the host.
+    #[cfg(unix)]
+    #[test]
+    fn go_archive_over_the_budget_is_left_out_and_cleaned() {
+        assert_eq!(ARCHIVE_BUDGET, 64 * 1024 * 1024);
+        let work = tempfile::tempdir().unwrap();
+        let mut host = go_host(work.path());
+        host.budget = 64 * 1024;
+        let big = vec![b' '; 100 * 1024];
+        assert_eq!(host.add(&next(&host, &[("./covcounters.x", &big)])), None);
+        assert_eq!(
+            host.note(),
+            Some("archive 1: its tar.gz decodes to more than ARCHIVE_BUDGET (65536 bytes)")
+        );
+        assert_eq!(host.taken(), 1);
+        assert!(!work.path().join("data/s1").exists());
+        let good = host.add(&next(
+            &host,
+            &[("./covcounters.x", b"m/main.go:3.13,4.2 1 1\n")],
+        ));
+        assert_eq!(good.unwrap().last["main.go"], [3, 4]);
+    }
+
+    /// A gzip with a bad CRC at its end, or bytes after it, does not read;
+    /// zeros after the end of the tar are its padding.
+    #[cfg(unix)]
+    #[test]
+    fn go_archive_that_does_not_read_to_its_end_is_left_out_and_cleaned() {
+        let work = tempfile::tempdir().unwrap();
+        let mut host = go_host(work.path());
+        let counters: &[u8] = b"m/main.go:3.13,4.2 1 1\n";
+        let mut bad_crc = targz(&[("./covcounters.x", counters)]);
+        let crc = bad_crc.len() - 8;
+        bad_crc[crc] ^= 0xff;
+        let mut two = targz(&[("./covcounters.x", counters)]);
+        let second = targz(&[("./other.x", b"x")]);
+        two.extend_from_slice(&second);
+        for (seq, bytes, note) in [
+            (
+                1,
+                bad_crc,
+                "archive 1: its tar.gz does not read: corrupt gzip stream does not have a matching checksum".to_string(),
+            ),
+            (
+                2,
+                two,
+                format!("archive 2: its tar.gz has {} bytes after its gzip stream", second.len()),
+            ),
+        ] {
+            assert_eq!(host.add(&[archive(seq, &bytes)]), None);
+            assert_eq!(host.note(), Some(note.as_str()));
+            assert_eq!(host.taken(), seq);
+            assert!(!work.path().join(format!("data/s{seq}")).exists());
+        }
+        // The tar of one file, with 8 KiB of zeros after its end.
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(counters.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, "./covcounters.x", counters)
+            .unwrap();
+        let mut plain = tar.into_inner().unwrap();
+        plain.extend_from_slice(&[0; 8192]);
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gzip, &plain).unwrap();
+        let padded = gzip.finish().unwrap();
+        let good = host.add(&[archive(3, &padded)]);
+        assert_eq!(good.unwrap().last["main.go"], [3, 4]);
+    }
+
+    /// A Go archive with a link, a device, or a name out of its folder is
+    /// left out with a note before the host writes any file of it.
+    #[cfg(unix)]
+    #[test]
+    fn go_archive_with_a_link_or_a_name_out_of_its_folder_is_left_out() {
+        use tar::EntryType;
+        let work = tempfile::tempdir().unwrap();
+        let mut host = go_host(work.path());
+        let counters: &[u8] = b"m/main.go:3.13,4.2 1 1\n";
+        let cases: [(&[RawEntry], &str); 5] = [
+            (
+                &[("./covmeta.x", EntryType::Symlink, "/etc/passwd", b"")],
+                "\"./covmeta.x\", which is not a regular file or a folder",
+            ),
+            (
+                &[("./covmeta.x", EntryType::Link, "../../outside", b"")],
+                "\"./covmeta.x\", which is not a regular file or a folder",
+            ),
+            (
+                &[("./null", EntryType::Char, "", b"")],
+                "\"./null\", which is not a regular file or a folder",
+            ),
+            (
+                &[("../covcounters.x", EntryType::Regular, "", counters)],
+                "\"../covcounters.x\", a name out of its folder",
+            ),
+            (
+                &[("/tmp/covcounters.x", EntryType::Regular, "", counters)],
+                "\"/tmp/covcounters.x\", a name out of its folder",
+            ),
+        ];
+        for (n, (entries, why)) in cases.into_iter().enumerate() {
+            let seq = n as u64 + 1;
+            let mut all = vec![("./covcounters.x", EntryType::Regular, "", counters)];
+            all.extend_from_slice(entries);
+            assert_eq!(host.add(&[archive(seq, &raw_targz(&all))]), None);
+            let note = host.note().unwrap();
+            assert_eq!(note, format!("archive {seq}: its tar.gz has {why}"));
+            assert_eq!(host.taken(), seq);
+            assert!(!work.path().join(format!("data/s{seq}")).exists());
+        }
+        assert!(!work.path().join("tmp").exists() && !work.path().join("outside").exists());
+        // Only regular files and folders: it is read.
+        let good = raw_targz(&[
+            ("./", EntryType::Directory, "", b""),
+            ("./covcounters.x", EntryType::Regular, "", counters),
+        ]);
+        let snapshot = host.add(&[archive(6, &good)]);
+        assert_eq!(snapshot.unwrap().last["main.go"], [3, 4]);
+    }
+
+    /// The `last` and the total of a Go snapshot each have a budget of lines.
+    #[test]
+    fn go_lines_over_the_budget_are_an_error_and_keep_the_totals() {
+        let work = go_worker();
+        let bounds = Bounds {
+            folder: work.path(),
+            outside: &BTreeSet::new(),
+            lines: 5,
+        };
+        let mut totals = GoTotals::new();
+        go_lines_in(
+            "mode: atomic\nm/a.go:1.1,3.2 1 1\n",
+            "m",
+            &bounds,
+            &mut totals,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let error = go_lines_in(
+            "mode: atomic\nm/a.go:4.1,6.2 1 1\n",
+            "m",
+            &bounds,
+            &mut totals,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the Go coverage has more than LINES_BUDGET (5) lines"
+        );
+        assert_eq!(totals.len(), 1);
+        // One span over the budget: no line of it is added.
+        let error = go_lines_in(
+            "mode: atomic\nm/a.go:1.1,4294967295.2 1 1\n",
+            "m",
+            &bounds,
+            &mut GoTotals::new(),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the Go coverage has more than LINES_BUDGET (5) lines"
+        );
+    }
+
+    fn export(files: &[(&str, &str)]) -> String {
+        let files: Vec<String> = files
+            .iter()
+            .map(|(name, segments)| {
+                format!(r#"{{"filename":"{name}","segments":{segments},"summary":{{}}}}"#)
+            })
+            .collect();
+        format!(
+            r#"{{"data":[{{"files":[{}]}}],"type":"llvm.coverage.json.export"}}"#,
+            files.join(",")
+        )
+    }
+
+    #[test]
+    fn llvm_lines_reads_the_segments_of_the_worker_files() {
+        let work = tempfile::tempdir().unwrap();
+        let w = work.path().join("w");
+        fs::create_dir_all(w.join("src")).unwrap();
+        fs::write(w.join("src/main.rs"), "x\n".repeat(9)).unwrap();
+        fs::write(w.join("src/empty.rs"), "").unwrap();
+        let main = named(&w, "src/main.rs");
+        let empty = named(&w, "src/empty.rs");
+        let json = export(&[
+            (
+                &main,
+                "[[1,1,1,true,true,false],[3,5,0,true,true,false],[3,9,1,true,false,false],[5,2,0,false,false,false],[7,1,4,true,true,true],[8,1,0,false,false,false]]",
+            ),
+            ("/elsewhere/lib.rs", "[[1,1,1,true,true,false]]"),
+            (&empty, "[]"),
+        ]);
+        let lines = llvm_lines(&json, &w.join("")).unwrap();
+        assert_eq!(
+            lines.keys().collect::<Vec<_>>(),
+            ["src/empty.rs", "src/main.rs"]
+        );
+        assert!(lines["src/empty.rs"].is_empty());
+        // Line 2 is inside the region of line 1; line 4 inside the region of
+        // [3,9]; line 7 is a gap; line 5 has no count.
+        assert_eq!(
+            counts(&lines, "src/main.rs"),
+            [(1, vec![1]), (2, vec![1]), (3, vec![0, 1]), (4, vec![1])]
+        );
+    }
+
+    /// `folder/file` as a JSON string of an export, without its quotes.
+    fn named(folder: &Path, file: &str) -> String {
+        let name = serde_json::to_string(&format!("{}/{file}", folder.display())).unwrap();
+        name[1..name.len() - 1].to_string()
+    }
+
+    /// A segment on the last line that a u32 holds: the lines stop at the end
+    /// of the file on the host.
+    #[test]
+    fn llvm_lines_stop_at_the_end_of_each_file() {
+        let work = tempfile::tempdir().unwrap();
+        fs::create_dir_all(work.path().join("src")).unwrap();
+        fs::write(work.path().join("src/main.rs"), "a\nb\nc\nd\n").unwrap();
+        let json = export(&[(
+            &named(work.path(), "src/main.rs"),
+            "[[1,1,1,true,true,false],[4294967295,1,0,false,false,false]]",
+        )]);
+        let start = std::time::Instant::now();
+        let lines = llvm_lines(&json, work.path()).unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        // Four lines, and the empty one after the last newline.
+        assert_eq!(
+            counts(&lines, "src/main.rs"),
+            (1..=5).map(|n| (n, vec![1])).collect::<Vec<_>>()
+        );
+        // A segment past the end is no line; a file not on the host has none.
+        let json = export(&[
+            (
+                &named(work.path(), "src/main.rs"),
+                "[[4294967295,1,7,true,true,false]]",
+            ),
+            (
+                &named(work.path(), "src/gone.rs"),
+                "[[1,1,1,true,true,false],[9,1,0,false,false,false]]",
+            ),
+        ]);
+        let lines = llvm_lines(&json, work.path()).unwrap();
+        assert!(lines["src/main.rs"].is_empty());
+        assert!(lines["src/gone.rs"].is_empty());
+    }
+
+    /// The lines of all the files of an export count toward its budget, a
+    /// file named again too.
+    #[test]
+    fn llvm_export_over_the_lines_budget_is_left_out_with_a_note() {
+        assert_eq!(LINES_BUDGET, 1_000_000);
+        let work = tempfile::tempdir().unwrap();
+        let (mut host, lines) = rust_worker(work.path());
+        host.lines_budget = 3;
+        let three = lines(&[(1, 1), (2, 1), (3, 1)]);
+        let good = |seq| exports(seq, &[("./last.json", &three), ("./total.json", &three)]);
+        assert!(host.add(&[good(1)]).is_some(), "{:?}", host.note());
+        let file = named(&work.path().join("worker"), "src/main.rs");
+        let segments = "[[1,1,1,true,true,false],[3,99,0,false,false,false]]";
+        let twice = export(&[(&file, segments), (&file, segments)]);
+        let archive = exports(2, &[("./last.json", &twice), ("./total.json", &three)]);
+        assert_eq!(host.add(&[archive]), None);
+        assert_eq!(
+            host.note(),
+            Some("archive 2: the llvm-cov export has more than LINES_BUDGET (3) lines")
+        );
+        assert_eq!(host.taken(), 2);
+    }
+
+    /// A name that goes out of the worker folder, by `..` or other forms,
+    /// makes the archive rejected: the host does not read that file.
+    #[test]
+    fn llvm_archive_naming_a_file_out_of_the_folder_is_rejected() {
+        let work = tempfile::tempdir().unwrap();
+        let folder = work.path().join("a/w");
+        fs::create_dir_all(folder.join("src")).unwrap();
+        fs::write(folder.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(work.path().join("outside.txt"), "secret\n").unwrap();
+        let mut host = HostCoverage::new(Tool::Llvm, &folder, &work.path().join("data")).unwrap();
+        let zero = "[[1,1,0,true,true,false],[1,9,0,false,false,false]]";
+        for (seq, file, why) in [
+            (
+                1,
+                "../../outside.txt",
+                "out of the worker folder and of the files of its build",
+            ),
+            (
+                2,
+                "src/../../../outside.txt",
+                "out of the worker folder and of the files of its build",
+            ),
+            (3, "./src/main.rs", "an empty or `.` part"),
+            (4, "src//main.rs", "an empty or `.` part"),
+            (5, "src/main.rs/", "an empty or `.` part"),
+            (6, "src/\0main.rs", "a NUL"),
+        ] {
+            let json = export(&[(&named(&folder, file), zero)]);
+            let archive = exports(seq, &[("./last.json", &json), ("./total.json", &json)]);
+            assert_eq!(host.add(&[archive]), None, "{file}");
+            let note = host.note().unwrap();
+            assert!(
+                note.starts_with(&format!("archive {seq}: the export names ")),
+                "{note}"
+            );
+            assert!(note.ends_with(why), "{note}");
+            assert!(!note.contains("secret"), "{note}");
+            assert_eq!(host.taken(), seq);
+        }
+        // A `..` that stays in the folder is a file of it.
+        let json = export(&[(&named(&folder, "src/../src/main.rs"), zero)]);
+        let archive = exports(7, &[("./last.json", &json), ("./total.json", &json)]);
+        let snapshot = host
+            .add(&[archive])
+            .unwrap_or_else(|| panic!("{:?}", host.note()));
+        assert_eq!(
+            snapshot.total["src/../src/main.rs"].not_run,
+            [(1, "fn main() {}".into())]
+        );
+    }
+
+    /// A file of the build out of the folder (a `#[path]` module) is read
+    /// when the build gave it; a folder link of the developer is followed.
+    #[cfg(unix)]
+    #[test]
+    fn llvm_reads_a_build_file_out_of_the_folder_and_through_a_folder_link() {
+        let work = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(work.path()).unwrap();
+        let folder = root.join("w");
+        fs::create_dir_all(&folder).unwrap();
+        // src -> ../shared/a/src, out of the folder.
+        fs::create_dir_all(root.join("shared/a/src")).unwrap();
+        fs::write(root.join("shared/a/src/lib.rs"), "pub fn a() {}\n").unwrap();
+        std::os::unix::fs::symlink("../shared/a/src", folder.join("src")).unwrap();
+        fs::write(root.join("shared/init.rs"), "pub fn init() {}\n").unwrap();
+        fs::create_dir_all(root.join("crates")).unwrap();
+        fs::write(root.join("crates/x.rs"), "pub fn x() {}\n").unwrap();
+        let zero = "[[1,1,0,true,true,false],[1,9,0,false,false,false]]";
+        let json = export(&[
+            // Through the link.
+            (&named(&folder, "src/lib.rs"), zero),
+            // `#[path = "../crates/x.rs"]` in the folder.
+            (&named(&folder, "../crates/x.rs"), zero),
+            // `#[path = "../../init.rs"]` in src: rustc opens shared/init.rs.
+            (&named(&folder, "src/../../init.rs"), zero),
+        ]);
+        let archive = |seq| exports(seq, &[("./last.json", &json), ("./total.json", &json)]);
+        let data = root.join("data");
+        let mut host = HostCoverage::new(Tool::Llvm, &folder, &data).unwrap();
+        assert_eq!(host.add(&[archive(1)]), None);
+        assert!(
+            host.note().unwrap().contains("crates/x.rs"),
+            "{:?}",
+            host.note()
+        );
+        let build = [
+            root.join("crates/x.rs"),
+            root.join("shared/init.rs"),
+            folder.join("Cargo.toml"),
+        ];
+        let mut host = HostCoverage::new(Tool::Llvm, &folder, &data)
+            .unwrap()
+            .with_build_files(build);
+        let snapshot = host
+            .add(&[archive(1)])
+            .unwrap_or_else(|| panic!("{:?}", host.note()));
+        let not_run = |file: &str| snapshot.total[file].not_run.clone();
+        assert_eq!(not_run("src/lib.rs"), [(1, "pub fn a() {}".into())]);
+        assert_eq!(not_run("../crates/x.rs"), [(1, "pub fn x() {}".into())]);
+        assert_eq!(
+            not_run("src/../../init.rs"),
+            [(1, "pub fn init() {}".into())]
+        );
+    }
+
+    /// A `..` after a folder link goes up from the target of the link: a
+    /// name that is in the folder as text, and out of it on disk, is
+    /// rejected, for LLVM and for Go.
+    #[cfg(unix)]
+    #[test]
+    fn a_dot_dot_after_a_folder_link_is_resolved_on_the_host() {
+        let work = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(work.path()).unwrap();
+        let folder = root.join("w");
+        fs::create_dir_all(root.join("shared/a")).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        std::os::unix::fs::symlink("../shared/a", folder.join("link")).unwrap();
+        fs::write(root.join("shared/key.rs"), "TOKEN\n").unwrap();
+        fs::write(folder.join("key.rs"), "pub fn w() {}\n").unwrap();
+        let zero = "[[1,1,0,true,true,false],[1,9,0,false,false,false]]";
+        let json = export(&[(&named(&folder, "link/../key.rs"), zero)]);
+        let mut host = HostCoverage::new(Tool::Llvm, &folder, &root.join("data"))
+            .unwrap()
+            .with_build_files([folder.join("key.rs")]);
+        let archive = exports(1, &[("./last.json", &json), ("./total.json", &json)]);
+        assert_eq!(host.add(&[archive]), None);
+        let note = host.note().unwrap();
+        assert!(
+            note.ends_with("out of the worker folder and of the files of its build"),
+            "{note}"
+        );
+        assert!(!note.contains("TOKEN"), "{note}");
+        let profile = "mode: atomic\nm/link/../key.rs:1.1,1.5 1 0\n";
+        let error = go_lines(profile, "m", &folder, &mut GoTotals::new()).unwrap_err();
+        assert!(
+            error.to_string().contains("out of the worker folder"),
+            "{error}"
+        );
+        // The same name is good when the build gave the real file.
+        let mut host = HostCoverage::new(Tool::Llvm, &folder, &root.join("data2"))
+            .unwrap()
+            .with_build_files([root.join("w/link/../key.rs")]);
+        let archive = exports(1, &[("./last.json", &json), ("./total.json", &json)]);
+        let snapshot = host
+            .add(&[archive])
+            .unwrap_or_else(|| panic!("{:?}", host.note()));
+        assert_eq!(
+            snapshot.total["link/../key.rs"].not_run,
+            [(1, "TOKEN".into())]
+        );
+    }
+
+    /// A FIFO in the folder is not opened (a read of it waits for a writer):
+    /// it has no line, and a note; the other files are read.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_is_not_a_regular_file_is_not_read() {
+        let work = tempfile::tempdir().unwrap();
+        let (host, _) = rust_worker(work.path());
+        let fifo = host.folder.join("src/pipe.rs");
+        let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(made.success());
+        let zero = "[[1,1,0,true,true,false],[3,9,0,false,false,false]]";
+        let json = export(&[
+            (&named(&host.folder, "src/main.rs"), zero),
+            (&named(&host.folder, "src/pipe.rs"), zero),
+        ]);
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut host = host;
+            let archive = exports(1, &[("./last.json", &json), ("./total.json", &json)]);
+            let snapshot = host.add(&[archive]);
+            let _ = done.send((snapshot, host.note().map(str::to_string)));
+        });
+        let (snapshot, note) = wait
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the host waits on the FIFO");
+        let snapshot = snapshot.unwrap();
+        assert_eq!(
+            note.as_deref(),
+            Some("src/pipe.rs is not a regular file: the host does not read it")
+        );
+        assert_eq!(snapshot.total["src/pipe.rs"].lines, 0);
+        assert_eq!(
+            snapshot.total["src/main.rs"].not_run,
+            [(1, "fn main() {".into()), (2, "a();".into())]
+        );
+    }
+
+    /// A file of the export with no segment that gives a count is not read,
+    /// to count its lines or to show its text.
+    #[cfg(unix)]
+    #[test]
+    fn llvm_reads_no_file_with_no_count() {
+        let work = tempfile::tempdir().unwrap();
+        let (mut host, _) = rust_worker(work.path());
+        let fifo = host.folder.join("src/pipe.rs");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let json = export(&[
+            (
+                &named(&host.folder, "src/main.rs"),
+                "[[1,1,1,true,true,false],[1,9,0,false,false,false]]",
+            ),
+            (
+                &named(&host.folder, "src/pipe.rs"),
+                "[[1,1,0,false,false,false],[2,1,5,true,true,true]]",
+            ),
+        ]);
+        let archive = exports(1, &[("./last.json", &json), ("./total.json", &json)]);
+        let snapshot = host.add(&[archive]).unwrap();
+        assert_eq!(host.note(), None);
+        assert_eq!(snapshot.total["src/pipe.rs"].lines, 0);
+        assert_eq!(snapshot.last["src/main.rs"], [1]);
+    }
+
+    /// A regular file that the host cannot read (no permission) has no line,
+    /// and one note, in a Go and an LLVM snapshot. One archive reads a file
+    /// once for all its exports.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_the_host_cannot_read_is_a_note() {
+        use std::os::unix::fs::PermissionsExt;
+        let lock = |path: &Path| {
+            fs::write(path, "package main\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+            // Root reads it: there is no error to test.
+            fs::read(path).is_err()
+        };
+        let work = tempfile::tempdir().unwrap();
+        let mut host = go_host(work.path());
+        if !lock(&host.folder.join("locked.go")) {
+            return;
+        }
+        let blocks = b"m/main.go:3.13,4.2 1 1\nm/locked.go:1.1,1.5 1 1\n";
+        let snapshot = host
+            .add(&next(&host, &[("./covcounters.x", blocks)]))
+            .unwrap();
+        assert_eq!(
+            host.note(),
+            Some("the host cannot read locked.go: Permission denied (os error 13)")
+        );
+        assert_eq!(snapshot.last["main.go"], [3, 4]);
+        assert_eq!(snapshot.total["locked.go"].lines, 0);
+
+        let (mut host, _) = rust_worker(&work.path().join("rust"));
+        assert!(lock(&host.folder.join("src/locked.rs")));
+        let json = export(&[(
+            &named(&host.folder, "src/locked.rs"),
+            "[[1,1,1,true,true,false],[1,9,0,false,false,false]]",
+        )]);
+        let files: &[(&str, &[u8])] = &[
+            ("./last.json", json.as_bytes()),
+            ("./total.json", json.as_bytes()),
+        ];
+        let bounds = Bounds {
+            folder: &host.folder,
+            outside: &host.outside,
+            lines: LINES_BUDGET,
+        };
+        let read = read_exports(&targz(files), ARCHIVE_BUDGET, &bounds).unwrap();
+        assert_eq!(
+            read.sources,
+            ["the host cannot read src/locked.rs: Permission denied (os error 13)"]
+        );
+        assert!(host.add(&[archive(1, &targz(files))]).is_some());
+        assert_eq!(
+            host.note(),
+            Some("the host cannot read src/locked.rs: Permission denied (os error 13)")
+        );
+    }
+
+    /// A Go name of the totals is checked again at each snapshot: when a
+    /// link changes and it goes out of the folder, it leaves the totals with
+    /// a note, and the new snapshot is good.
+    #[cfg(unix)]
+    #[test]
+    fn go_totals_leave_out_an_older_name_that_goes_out_of_the_folder() {
+        let work = tempfile::tempdir().unwrap();
+        let mut host = go_host(work.path());
+        let folder = host.folder.clone();
+        fs::create_dir_all(folder.join("pkg")).unwrap();
+        std::os::unix::fs::symlink("pkg", folder.join("link")).unwrap();
+        fs::write(folder.join("x.go"), "package main\n\nfunc x() {\n}\n").unwrap();
+        fs::create_dir_all(work.path().join("shared/a")).unwrap();
+        fs::write(work.path().join("shared/x.go"), "TOKEN\n\nTOKEN\n").unwrap();
+        let first = host
+            .add(&next(
+                &host,
+                &[("./covcounters.x", b"m/link/../x.go:3.13,4.2 1 1\n")],
+            ))
+            .unwrap_or_else(|| panic!("{:?}", host.note()));
+        assert_eq!(first.last["link/../x.go"], [3, 4]);
+        // link -> ../shared/a: link/../x.go is shared/x.go now.
+        fs::remove_file(folder.join("link")).unwrap();
+        std::os::unix::fs::symlink("../shared/a", folder.join("link")).unwrap();
+        let second = host
+            .add(&next(
+                &host,
+                &[("./covcounters.x", b"m/main.go:3.13,4.2 1 1\n")],
+            ))
+            .unwrap_or_else(|| panic!("{:?}", host.note()));
+        assert_eq!(
+            host.note(),
+            Some(
+                "the Go total leaves out \"link/../x.go\": out of the worker folder and of the files of its build"
+            )
+        );
+        assert_eq!(second.total.keys().collect::<Vec<_>>(), ["main.go"]);
+        assert!(host.go_totals.keys().all(|(file, _)| file == "main.go"));
+    }
+
+    /// One file over the budget: its lines are counted before they are
+    /// added.
+    #[test]
+    fn llvm_lines_of_one_file_over_the_budget_are_an_error() {
+        let work = tempfile::tempdir().unwrap();
+        fs::create_dir_all(work.path().join("src")).unwrap();
+        fs::write(work.path().join("src/main.rs"), "x\n".repeat(10)).unwrap();
+        let json: Value = serde_json::from_str(&export(&[(
+            &named(work.path(), "src/main.rs"),
+            "[[1,1,1,true,true,false],[4294967295,1,0,false,false,false]]",
+        )]))
+        .unwrap();
+        let bounds = Bounds {
+            folder: work.path(),
+            outside: &BTreeSet::new(),
+            lines: 3,
+        };
+        let error = export_lines(&json, &bounds, &mut Ends::new(work.path())).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the llvm-cov export has more than LINES_BUDGET (3) lines"
+        );
+    }
+
+    /// An LLVM archive with a bad gzip CRC, or bytes after its gzip, is left
+    /// out with a note.
+    #[test]
+    fn llvm_archive_that_does_not_read_to_its_end_is_left_out() {
+        let work = tempfile::tempdir().unwrap();
+        let (mut host, lines) = rust_worker(work.path());
+        let good = lines(&[(1, 1)]);
+        let files: &[(&str, &[u8])] = &[
+            ("./last.json", good.as_bytes()),
+            ("./total.json", good.as_bytes()),
+        ];
+        let mut bad_crc = targz(files);
+        let crc = bad_crc.len() - 8;
+        bad_crc[crc] ^= 0xff;
+        assert_eq!(host.add(&[archive(1, &bad_crc)]), None);
+        assert_eq!(
+            host.note(),
+            Some(
+                "archive 1: its tar.gz does not read: corrupt gzip stream does not have a matching checksum"
+            )
+        );
+        let mut two = targz(files);
+        two.extend_from_slice(&targz(files));
+        assert_eq!(host.add(&[archive(2, &two)]), None);
+        let note = host.note().unwrap();
+        assert!(note.contains("bytes after its gzip stream"), "{note}");
+        assert_eq!(host.taken(), 2);
+        let snapshot = host.add(&[archive(3, &targz(files))]);
+        assert_eq!(snapshot.unwrap().last["src/main.rs"], [1]);
+    }
+
+    #[test]
+    fn llvm_lines_of_no_export_is_an_error_and_of_no_file_is_empty() {
+        for export in ["", "not json", r#"{"data":[]}"#] {
+            assert!(llvm_lines(export, Path::new("/w")).is_err(), "{export}");
+        }
+        let empty = llvm_lines(r#"{"data":[{"files":[]}]}"#, Path::new("/w")).unwrap();
+        assert!(empty.is_empty());
+    }
+
+    /// A tar.gz of `(name, content)` files, as the VM makes it.
+    fn targz(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::default(),
+        ));
+        for (name, content) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, name, *content).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap()
+    }
+
+    /// An archive of the manifest, with its bytes.
+    fn archive(seq: u64, bytes: &[u8]) -> (Archive, Vec<u8>) {
+        let archive = Archive {
+            seq,
+            path: format!("/run/.iii-fx/coverage-out/{seq}.tar.gz"),
+            size: bytes.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+        };
+        (archive, bytes.to_vec())
+    }
+
+    /// The next archive of the host, a tar.gz of `files`.
+    fn next(host: &HostCoverage, files: &[(&str, &[u8])]) -> Vec<(Archive, Vec<u8>)> {
+        vec![archive(host.taken() + 1, &targz(files))]
+    }
+
+    #[cfg(unix)]
+    fn script(path: &Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, format!("#!/bin/sh\n{text}")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// The archive of a Rust snapshot, with `files` as `(name, text)`.
+    fn exports(seq: u64, files: &[(&str, &str)]) -> (Archive, Vec<u8>) {
+        let files: Vec<(&str, &[u8])> = files.iter().map(|(n, t)| (*n, t.as_bytes())).collect();
+        archive(seq, &targz(&files))
+    }
+
+    /// A worker with a `src/main.rs` of three lines of code, and the export
+    /// of its segments with the count of each line of `counts`.
+    fn rust_worker(work: &Path) -> (HostCoverage, impl Fn(&[(u32, u64)]) -> String) {
+        let folder = work.join("worker");
+        fs::create_dir_all(folder.join("src")).unwrap();
+        fs::write(
+            folder.join("src/main.rs"),
+            "fn main() {\n    a();\n    b();\n}\n",
+        )
+        .unwrap();
+        let host = HostCoverage::new(Tool::Llvm, &folder, &work.join("data")).unwrap();
+        // As a JSON string, without its quotes.
+        let file = serde_json::to_string(&format!("{}/src/main.rs", folder.display())).unwrap();
+        let file = file[1..file.len() - 1].to_string();
+        let lines = move |counts: &[(u32, u64)]| {
+            let segments: Vec<String> = counts
+                .iter()
+                .map(|(n, c)| format!("[{n},1,{c},true,true,false],[{n},99,0,false,false,false]"))
+                .collect();
+            export(&[(&file, &format!("[{}]", segments.join(",")))])
+        };
+        (host, lines)
+    }
+
+    /// A Rust snapshot is the `last` of the exports of the archives since the
+    /// last good snapshot, a line run in one of them, and the newest total.
+    /// A raw profile that LLVM rejected in the VM is a note.
+    #[test]
+    fn llvm_last_is_the_union_of_the_pending_exports_and_total_the_newest() {
+        let work = tempfile::tempdir().unwrap();
+        let (mut host, lines) = rust_worker(work.path());
+        let first = host
+            .add(&[exports(
+                1,
+                &[
+                    ("./last.json", &lines(&[(1, 1), (2, 0), (3, 0)])),
+                    ("./total.json", &lines(&[(1, 1), (2, 0), (3, 0)])),
+                    ("./notes", ""),
+                ],
+            )])
+            .unwrap_or_else(|| panic!("{:?}", host.note()));
+        assert_eq!(first.last["src/main.rs"], [1]);
+        assert_eq!(first.total["src/main.rs"].ran, 1);
+        assert_eq!(host.note(), None);
+        // Each raw profile of archive 2 was rejected.
+        let rejected = "its raw profile worker.profraw is left out: llvm-profdata merge failed: \
+                        worker.profraw: malformed";
+        assert_eq!(
+            host.add(&[exports(2, &[("./notes", &format!("{rejected}\n"))])]),
+            None
+        );
+        assert_eq!(host.note(), Some(format!("archive 2: {rejected}").as_str()));
+        assert_eq!(host.taken(), 2);
+        // Two archives in one manifest: line 2 ran in one, line 3 in the other.
+        let both = host
+            .add(&[
+                exports(
+                    3,
+                    &[
+                        ("./last.json", &lines(&[(1, 0), (2, 1), (3, 0)])),
+                        ("./total.json", &lines(&[(1, 1), (2, 1), (3, 0)])),
+                        ("./notes", &format!("{rejected}\n")),
+                    ],
+                ),
+                exports(
+                    4,
+                    &[
+                        ("./last.json", &lines(&[(1, 0), (2, 0), (3, 2)])),
+                        ("./total.json", &lines(&[(1, 1), (2, 1), (3, 2)])),
+                        ("./notes", ""),
+                    ],
+                ),
+            ])
+            .unwrap_or_else(|| panic!("{:?}", host.note()));
+        assert_eq!(both.last["src/main.rs"], [2, 3]);
+        assert_eq!(both.total["src/main.rs"].ran, 3);
+        assert_eq!(host.note(), Some(format!("archive 3: {rejected}").as_str()));
+        assert_eq!(host.taken(), 4);
+        // A cut read of 6 after a good 5: 5 stays pending, and the next
+        // snapshot has 5 and 6.
+        let five = exports(
+            5,
+            &[
+                ("./last.json", &lines(&[(1, 0), (2, 3), (3, 0)])),
+                ("./total.json", &lines(&[(1, 1), (2, 4), (3, 2)])),
+            ],
+        );
+        let six = exports(
+            6,
+            &[
+                ("./last.json", &lines(&[(1, 1), (2, 0), (3, 0)])),
+                ("./total.json", &lines(&[(1, 2), (2, 4), (3, 2)])),
+            ],
+        );
+        let cut = (six.0.clone(), six.1[..10].to_vec());
+        assert_eq!(host.add(&[five.clone(), cut]), None);
+        assert_eq!(host.taken(), 5);
+        let again = host
+            .add(&[five, six])
+            .unwrap_or_else(|| panic!("{:?}", host.note()));
+        assert_eq!(again.last["src/main.rs"], [1, 2]);
+        assert!(host.exports.is_none());
+    }
+
+    /// An archive with no export, a `last.json` with no `total.json`, an
+    /// export that is not JSON, or no tar.gz: it is left out with a note.
+    #[test]
+    fn llvm_archive_with_no_good_export_is_left_out_with_a_note() {
+        let work = tempfile::tempdir().unwrap();
+        let (mut host, lines) = rust_worker(work.path());
+        let good = lines(&[(1, 1)]);
+        for (archive, note) in [
+            (
+                exports(1, &[("./notes", "")]),
+                "archive 1 has no raw profile",
+            ),
+            (
+                exports(2, &[("./last.json", &good)]),
+                "archive 2 has a last.json and no total.json",
+            ),
+            (
+                exports(3, &[("./last.json", "{"), ("./total.json", &good)]),
+                "archive 3: the llvm-cov export is not JSON",
+            ),
+            (
+                archive(4, b"not a tar"),
+                "archive 4: its tar.gz does not read",
+            ),
+        ] {
+            assert_eq!(host.add(&[archive]), None);
+            let got = host.note().unwrap();
+            assert!(got.starts_with(note), "{got}");
+        }
+        assert_eq!(host.taken(), 4);
+        let snapshot = host.add(&[exports(
+            5,
+            &[("./last.json", &good), ("./total.json", &good)],
+        )]);
+        assert_eq!(snapshot.unwrap().last["src/main.rs"], [1]);
+    }
+
+    /// An entry that the host does not read is skipped, not kept: only its
+    /// decoded bytes count toward the budget.
+    #[test]
+    fn llvm_archive_skips_an_entry_that_it_does_not_read() {
+        let work = tempfile::tempdir().unwrap();
+        let (host, lines) = rust_worker(work.path());
+        let good = lines(&[(1, 1)]);
+        let big = vec![b'x'; 4 << 20];
+        let bytes = targz(&[
+            ("./big.bin", &big),
+            ("./last.json", good.as_bytes()),
+            ("./total.json", good.as_bytes()),
+            ("./notes", b""),
+        ]);
+        let bounds = Bounds {
+            folder: &host.folder,
+            outside: &host.outside,
+            lines: LINES_BUDGET,
+        };
+        let read = read_exports(&bytes, 5 << 20, &bounds).unwrap();
+        assert_eq!(read.last.unwrap()["src/main.rs"][&1], [1]);
+        assert_eq!(read.total.unwrap()["src/main.rs"][&1], [1]);
+        let over = read_exports(&bytes, 1 << 20, &bounds).unwrap_err();
+        assert!(over.contains("ARCHIVE_BUDGET"), "{over}");
+    }
+
+    /// An archive that decodes to more than the budget is left out with a
+    /// note, and taken: the next snapshot does not read it again.
+    #[test]
+    fn llvm_archive_over_the_budget_is_left_out_with_a_note() {
+        assert_eq!(ARCHIVE_BUDGET, 64 * 1024 * 1024);
+        let work = tempfile::tempdir().unwrap();
+        let (mut host, lines) = rust_worker(work.path());
+        host.budget = 64 * 1024;
+        let good = lines(&[(1, 1)]);
+        // Valid JSON: the spaces after it are white space.
+        let long = format!("{good}{}", " ".repeat(100 * 1024));
+        let archive = exports(1, &[("./last.json", &long), ("./total.json", &good)]);
+        assert_eq!(host.add(&[archive]), None);
+        assert_eq!(
+            host.note(),
+            Some("archive 1: its tar.gz decodes to more than ARCHIVE_BUDGET (65536 bytes)")
+        );
+        assert_eq!(host.taken(), 1);
+        let snapshot = host.add(&[exports(
+            2,
+            &[("./last.json", &good), ("./total.json", &good)],
+        )]);
+        assert_eq!(snapshot.unwrap().last["src/main.rs"], [1]);
+    }
+
+    /// V8 summaries: `add` skips the archives it took, stops at one whose bytes
+    /// are not the ones of the manifest, and gives the `last` of every summary
+    /// since the last good snapshot, with the newest total.
+    #[test]
+    fn add_takes_the_new_archives_and_stops_at_a_bad_one() {
+        let work = tempfile::tempdir().unwrap();
+        let data = work.path().join("data");
+        let mut host = HostCoverage::new(Tool::V8, work.path(), &data).unwrap();
+        let summary = |last: &str, ran: u32| {
+            format!(
+                r#"{{"last":{{"main.js":{last}}},"total":{{"main.js":{{"lines":4,"ran":{ran},"partly":[],"not_run":[]}}}}}}"#
+            )
+            .into_bytes()
+        };
+        let one = archive(1, &summary("[1]", 1));
+        let two = archive(2, &summary("[2,3]", 3));
+        let three = archive(3, &summary("[3,4]", 4));
+        assert_eq!(
+            host.add(std::slice::from_ref(&one)).unwrap().last["main.js"],
+            [1]
+        );
+        assert_eq!(host.taken(), 1);
+        // A cut read of 2: nothing of 2 or 3 is taken.
+        let cut = (two.0.clone(), two.1[..10].to_vec());
+        assert_eq!(host.add(&[one.clone(), cut, three.clone()]), None);
+        let note = host.note().unwrap();
+        assert!(
+            note.starts_with("archive 2: 10 bytes, the manifest says"),
+            "{note}"
+        );
+        assert_eq!(host.taken(), 1);
+        let mut other = two.clone();
+        other.1[2] = b'X';
+        assert_eq!(host.add(&[other]), None);
+        assert!(host.note().unwrap().contains("sha256"), "{:?}", host.note());
+        // The read again: 2 and 3 are one snapshot.
+        let snapshot = host.add(&[one, two, three]).unwrap();
+        assert_eq!(snapshot.last["main.js"], [2, 3, 4]);
+        assert_eq!(snapshot.total["main.js"].ran, 4);
+        assert_eq!(host.taken(), 3);
+        assert_eq!(host.note(), None);
+        // A summary that is no JSON is left out, with a note.
+        assert_eq!(host.add(&[archive(4, b"{")]), None);
+        assert!(
+            host.note()
+                .unwrap()
+                .starts_with("archive 4: no summary JSON")
+        );
+        assert_eq!(host.taken(), 4);
+        assert_eq!(host.add(&[]), None);
+        assert_eq!(
+            host.note(),
+            Some("no new data since the last good snapshot")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn go_add_runs_covdata_and_sums_the_counters() {
+        let work = tempfile::tempdir().unwrap();
+        let folder = work.path().join("worker");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("main.go"),
+            "package main\n\nfunc main() {\n\ta()\n}\n",
+        )
+        .unwrap();
+        // go: writes the profile of the counters file of the snapshot to -o.
+        let go = work.path().join("go");
+        script(
+            &go,
+            "for a; do case $a in -i=*) in=${a#-i=};; -o=*) out=${a#-o=};; esac; done\n\
+             printf 'mode: atomic\\nm/main.go:3.13,5.2 1 %s\\n' \"$(cat \"$in/covcounters.x\")\" > \"$out\"\n",
+        );
+        let mut host = HostCoverage::from_parts(
+            Tool::GoCover,
+            &folder,
+            &work.path().join("data"),
+            go,
+            "m".to_string(),
+        )
+        .unwrap();
+        let first = host
+            .add(&next(&host, &[("./covcounters.x", b"0")]))
+            .unwrap();
+        assert_eq!(first.last["main.go"], Vec::<u32>::new());
+        assert_eq!(first.total["main.go"].not_run.len(), 2);
+        let second = host
+            .add(&next(&host, &[("./covcounters.x", b"2")]))
+            .unwrap();
+        assert_eq!(second.last["main.go"], [3, 4, 5]);
+        assert_eq!(second.total["main.go"].ran, 2);
+        assert_eq!(host.go_totals.values().copied().collect::<Vec<_>>(), [2]);
+    }
+
+    /// The host cannot read an archive: a tool does not start, a signal stops
+    /// it, or the folder of the archive cannot be made. The archive
+    /// is not taken, nothing of it stays on the host, and the same archive is
+    /// read again with success.
+    #[cfg(unix)]
+    #[test]
+    fn add_keeps_an_archive_that_the_host_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let work = tempfile::tempdir().unwrap();
+        let folder = work.path().join("worker");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("main.go"), "package main\n\nfunc main() {\n}\n").unwrap();
+        let data = work.path().join("data");
+        let mut host = HostCoverage::from_parts(
+            Tool::GoCover,
+            &folder,
+            &data,
+            work.path().join("no-go"),
+            "m".to_string(),
+        )
+        .unwrap();
+        let archives = next(&host, &[("./covcounters.x", b"3.13,4.2 1 1")]);
+        assert_eq!(host.add(&archives), None);
+        let note = host.note().unwrap();
+        assert!(note.starts_with("archive 1: cannot run go: "), "{note}");
+        assert!(
+            note.ends_with("it stays in the VM for the next snapshot"),
+            "{note}"
+        );
+        assert_eq!(host.taken(), 0);
+        assert!(!data.join("s1").exists());
+        // A signal stops go.
+        let go = work.path().join("go");
+        script(&go, "kill -9 $$\n");
+        host.program = go.clone();
+        assert_eq!(host.add(&archives), None);
+        let note = host.note().unwrap();
+        assert!(note.contains("a signal stopped go tool covdata"), "{note}");
+        assert_eq!(host.taken(), 0);
+        script(
+            &go,
+            "for a; do case $a in -i=*) in=${a#-i=};; -o=*) out=${a#-o=};; esac; done\n\
+             printf 'mode: atomic\\nm/main.go:%s\\n' \"$(cat \"$in/covcounters.x\")\" > \"$out\"\n",
+        );
+        host.program = go;
+        let snapshot = host
+            .add(&archives)
+            .unwrap_or_else(|| panic!("{:?}", host.note()));
+        assert_eq!(snapshot.last["main.go"], [3, 4]);
+        assert_eq!(host.taken(), 1);
+
+        // The folder of the archive cannot be made.
+        let data = work.path().join("data");
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::create_dir(data.join("probe")).is_ok() {
+            // root makes folders anywhere: no failure to see.
+            fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let archives = next(&host, &[("./covcounters.x", b"3.13,4.2 1 1")]);
+        let added = host.add(&archives);
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(added, None);
+        let note = host.note().unwrap();
+        assert!(note.contains("cannot unpack it in"), "{note}");
+        assert_eq!(host.taken(), 1);
+        assert!(host.add(&archives).is_some(), "{:?}", host.note());
+        assert_eq!(host.taken(), 2);
+    }
+
+    #[test]
+    fn add_of_an_archive_that_is_no_tar_gives_a_note() {
+        let work = tempfile::tempdir().unwrap();
+        let mut host = HostCoverage::from_parts(
+            Tool::GoCover,
+            work.path(),
+            &work.path().join("data"),
+            work.path().join("no-go"),
+            "m".to_string(),
+        )
+        .unwrap();
+        assert_eq!(host.add(&[archive(1, b"not a tar")]), None);
+        assert!(
+            host.note().unwrap().starts_with("archive 1: "),
+            "{:?}",
+            host.note()
+        );
+        assert_eq!(host.taken(), 1);
+    }
+
+    #[test]
+    fn new_refuses_a_go_worker_with_no_go_mod() {
+        let work = tempfile::tempdir().unwrap();
+        let data = work.path().join("data");
+        // Rust needs no tool and no binary on the host.
+        for tool in [Tool::V8, Tool::CoveragePy, Tool::Llvm] {
+            assert!(
+                HostCoverage::new(tool, work.path(), &data).is_ok(),
+                "{tool}"
+            );
+        }
+        assert!(HostCoverage::new(Tool::GoCover, work.path(), &data).is_err());
+        fs::write(
+            work.path().join("go.mod"),
+            "// x\nmodule example.com/w\n\ngo 1.24\n",
+        )
+        .unwrap();
+        let host = HostCoverage::new(Tool::GoCover, work.path(), &data).unwrap();
+        assert_eq!(host.module, "example.com/w");
+    }
+
+    /// covdata writes no profile for a folder: it stays pending, and the next
+    /// good snapshot has its counters, added to the totals once. A folder
+    /// that covdata rejects is left out.
+    #[cfg(unix)]
+    #[test]
+    fn go_last_has_the_folders_since_the_last_good_snapshot() {
+        let work = tempfile::tempdir().unwrap();
+        let folder = work.path().join("worker");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(
+            folder.join("main.go"),
+            "package main\n\nfunc main() {\n\ta()\n\tb()\n}\n",
+        )
+        .unwrap();
+        let log = work.path().join("log");
+        let silent = work.path().join("silent");
+        // go: a profile with the block of each -i folder, in the -o file.
+        let go = work.path().join("go");
+        script(
+            &go,
+            &"for a; do case $a in -i=*) in=${a#-i=};; -o=*) out=${a#-o=};; esac; done\n\
+              echo \"$in\" >> LOG\n\
+              if [ -e SILENT ]; then exit 0; fi\n\
+              { echo 'mode: atomic'; IFS=,; for d in $in; do c=$(cat \"$d/covcounters.x\"); \
+              if [ \"$c\" = bad ]; then echo 'bad counters' >&2; exit 1; fi; \
+              echo \"m/main.go:$c\"; done; } > \"$out\"\n"
+                .replace("LOG", &log.display().to_string())
+                .replace("SILENT", &silent.display().to_string()),
+        );
+        let mut host = HostCoverage::from_parts(
+            Tool::GoCover,
+            &folder,
+            &work.path().join("data"),
+            go,
+            "m".to_string(),
+        )
+        .unwrap();
+        let block = |host: &HostCoverage, b: &[u8]| next(host, &[("./covcounters.x", b)]);
+        let first = host.add(&block(&host, b"3.13,6.2 1 0")).unwrap();
+        assert_eq!(first.last["main.go"], Vec::<u32>::new());
+        // s2: covdata writes no profile. s3 reads s2 and s3 together.
+        fs::write(&silent, "").unwrap();
+        assert_eq!(host.add(&block(&host, b"4.2,4.5 1 2")), None);
+        assert!(host.note().unwrap().starts_with("go tool covdata wrote no"));
+        fs::remove_file(&silent).unwrap();
+        let third = host
+            .add(&block(&host, b"5.2,5.5 1 1"))
+            .unwrap_or_else(|| panic!("{:?}", host.note()));
+        assert_eq!(third.last["main.go"], [4, 5]);
+        let data = work.path().join("data");
+        let dir = |n: u32| format!("{}/s{n}", data.display());
+        let log_ends = |end: String| {
+            let log = fs::read_to_string(&log).unwrap();
+            assert!(log.ends_with(&end), "{log}");
+        };
+        log_ends(format!("{}\n{},{}\n", dir(3), dir(2), dir(3)));
+        // s4: no profile again; an add with no new archive reads it again.
+        fs::write(&silent, "").unwrap();
+        assert_eq!(host.add(&block(&host, b"3.13,3.20 1 1")), None);
+        fs::remove_file(&silent).unwrap();
+        let again = host.add(&[]).unwrap_or_else(|| panic!("{:?}", host.note()));
+        assert_eq!(again.last["main.go"], [3]);
+        log_ends(format!("{}\n{}\n{}\n", dir(4), dir(4), dir(4)));
+        // s5: covdata rejects it; it is left out.
+        assert_eq!(host.add(&block(&host, b"bad")), None);
+        assert_eq!(host.note(), Some("go tool covdata failed: bad counters"));
+        assert!(host.pending.is_empty());
+        assert_eq!(
+            host.go_totals.values().copied().collect::<Vec<_>>(),
+            [1, 0, 2, 1]
+        );
+        let sixth = host.add(&block(&host, b"4.2,4.5 1 1")).unwrap();
+        assert_eq!(sixth.last["main.go"], [4]);
+    }
+}

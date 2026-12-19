@@ -84,7 +84,7 @@ fn resolve_endpoint(bound: &Mutex<Option<Endpoint>>) -> Result<Endpoint, Error> 
     if let Some(endpoint) = bound.lock_or_recover().clone() {
         return Ok(endpoint);
     }
-    let client = context::current_client()
+    let client = context::handler_client()
         .or_else(IIIClient::only_live)
         .ok_or_else(|| Error::Runtime(UNBOUND.to_string()))?;
     let endpoint = Endpoint::of(&client);
@@ -765,7 +765,7 @@ impl InputStream {
                 InputStream::from_inner(InputInner::new(Some(wire.into_ref()), None))
             }
         };
-        if let Some(client) = context::current_client() {
+        if let Some(client) = context::handler_client() {
             let mut bound = stream.inner.bound.lock_or_recover();
             if bound.is_none() {
                 *bound = Some(Endpoint::of(&client));
@@ -1185,6 +1185,10 @@ pub(crate) struct OutputInner {
     sink_failure: OnceLock<String>,
 }
 
+// An unused pipe may still need a WebSocket handshake just to send its abort.
+// Cleanup gets a short, separate budget even if the call deadline has passed.
+const PIPE_ABORT_TIMEOUT: Duration = Duration::from_secs(1);
+
 fn closed() -> Error {
     Error::StreamClosed("the stream is closed: it was closed or aborted".into())
 }
@@ -1353,10 +1357,17 @@ impl OutputInner {
             return Ok(());
         }
         let result = match &mut *io {
-            OutIo::Ws(end) => match self.writer_end(end) {
-                Ok(end) => end.abort(reason).await,
-                Err(error) => Err(error),
-            },
+            OutIo::Ws(slot) => {
+                let result = match self.writer_end(slot) {
+                    Ok(end) => tokio::time::timeout(PIPE_ABORT_TIMEOUT, end.abort(reason))
+                        .await
+                        .unwrap_or(Err(Error::Timeout)),
+                    Err(error) => Err(error),
+                };
+                // A timed-out handshake or send must not keep the socket alive.
+                slot.take();
+                result
+            }
             OutIo::Local(sink) => {
                 sink.take();
                 Ok(())
@@ -1799,7 +1810,7 @@ impl<'de> Deserialize<'de> for OutputStream {
                 )))
             }
         };
-        if let Some(client) = context::current_client() {
+        if let Some(client) = context::handler_client() {
             let mut bound = stream.inner.bound.lock_or_recover();
             if bound.is_none() {
                 *bound = Some(Endpoint::of(&client));
@@ -1863,17 +1874,28 @@ pub struct Pipe {
 /// `iii.call`, type-erased by a plain function: a call can run a handler
 /// whose result needs a pipe, so the call's future would otherwise contain
 /// itself.
-fn call_erased(iii: &IIIClient, request: CallRequest) -> BoxFuture<'_, Result<Value, Error>> {
-    Box::pin(iii.call(request))
+fn call_erased(
+    iii: &IIIClient,
+    request: CallRequest,
+    deadline: Option<tokio::time::Instant>,
+) -> BoxFuture<'_, Result<Value, Error>> {
+    match deadline {
+        Some(deadline) => Box::pin(iii.call_until(request.into(), deadline)),
+        None => Box::pin(iii.call(request)),
+    }
 }
 
-async fn create_pipe(iii: &IIIClient) -> Result<(StreamChannelRef, StreamChannelRef), Error> {
+async fn create_pipe(
+    iii: &IIIClient,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<(StreamChannelRef, StreamChannelRef), Error> {
     let mut result = call_erased(
         iii,
         CallRequest::new(
             "engine::channels::create",
             json!({ "buffer_size": Value::Null }),
         ),
+        deadline,
     )
     .await?;
     let mut end = |key: &str| -> Result<StreamChannelRef, Error> {
@@ -1889,7 +1911,7 @@ async fn create_pipe(iii: &IIIClient) -> Result<(StreamChannelRef, StreamChannel
 }
 
 pub(crate) async fn pipe(iii: &IIIClient) -> Result<Pipe, Error> {
-    let (writer, reader) = create_pipe(iii).await?;
+    let (writer, reader) = create_pipe(iii, None).await?;
     Ok(Pipe {
         input: InputStream::from_channel(reader, iii),
         output: OutputStream::from_channel(writer, iii),
@@ -2248,14 +2270,44 @@ fn failed_sink<'a>(sinks: impl IntoIterator<Item = &'a Arc<OutputInner>>) -> Opt
         .find_map(|sink| sink.sink_failure.get().map(|reason| sink_failed(reason)))
 }
 
+const NOT_DISPATCHED: &str = "stream setup did not complete";
+
 /// The pumps started for what one call or result sends.
 #[derive(Default)]
+#[must_use = "keep the pumps until dispatch succeeds, then mark them dispatched or settle them"]
 pub(crate) struct Pumps {
     sources: Vec<Pump>,
     sinks: Vec<Pump>,
+    dispatched: bool,
+    // No peer owns these sink pipes' writer refs until dispatch succeeds.
+    unsent_writers: Vec<Arc<OutputInner>>,
+}
+
+impl Drop for Pumps {
+    fn drop(&mut self) {
+        if self.dispatched {
+            return;
+        }
+        for pump in self.sources.iter_mut().chain(&mut self.sinks) {
+            if let Some(cancel) = pump.cancel.take() {
+                let _ = cancel.send(NOT_DISPATCHED.into());
+            }
+        }
+        for writer in &self.unsent_writers {
+            writer.abort_soon(NOT_DISPATCHED);
+        }
+    }
 }
 
 impl Pumps {
+    /// Call in the same poll that hands the refs to the transport, before
+    /// waiting for a reply. Dropping the caller must no longer stop the peer.
+    /// Explicit errors and timeouts can still stop pumps through `settle`.
+    pub(crate) fn mark_dispatched(&mut self) {
+        self.dispatched = true;
+        self.unsent_writers.clear();
+    }
+
     /// Settles a call that sent these pumps' streams (R4): with the result,
     /// it resolves once every sink got its whole stream. A sink that did not
     /// (`STREAM_ABORTED` for an abort) fails the call at once, and the other
@@ -2270,7 +2322,7 @@ impl Pumps {
     /// fails with a timeout. A sink that failed (its writer's error) is what
     /// the call fails with, whatever the function returned.
     pub(crate) async fn settle(
-        self,
+        mut self,
         result: Result<Value, Error>,
         detach: bool,
         deadline: tokio::time::Instant,
@@ -2278,7 +2330,12 @@ impl Pumps {
         if self.sources.is_empty() && self.sinks.is_empty() {
             return result;
         }
-        let Pumps { mut sources, sinks } = self;
+        if result.is_ok() {
+            self.mark_dispatched();
+        }
+        let mut sources = std::mem::take(&mut self.sources);
+        let sinks = std::mem::take(&mut self.sinks);
+        drop(self); // Abort any unsent writer refs before waiting for the tasks.
         if detach && result.is_ok() {
             // Dropping a pump's cancel sender detaches it: it runs to the end.
             return result;
@@ -2463,45 +2520,58 @@ fn abort_reason(error: &Error) -> String {
 /// Moves `frames` into `out` until they end (then closes it) or fail (then
 /// aborts it with the reason). A cancel aborts it with the cancel's reason.
 async fn pump(
-    mut frames: FrameStream,
+    frames: FrameStream,
     out: Arc<OutputInner>,
-    mut cancel: Option<oneshot::Receiver<String>>,
+    cancel: Option<oneshot::Receiver<String>>,
 ) -> Result<(), Error> {
-    loop {
-        let next = match cancel.as_mut() {
-            Some(signal) => tokio::select! {
-                biased;
-                reason = signal => match reason {
-                    Ok(reason) => {
-                        drop(frames);
-                        let _ = out.abort(&reason).await;
-                        return Err(Error::Runtime(format!("stream stopped: {reason}")));
-                    }
-                    // Detached: pump to the end.
-                    Err(_) => {
-                        cancel = None;
-                        continue;
-                    }
-                },
-                next = frames.next() => next,
-            },
-            None => frames.next().await,
-        };
-        match next {
-            Some(Ok(Frame::Binary(data))) => out.write(&data).await?,
-            Some(Ok(Frame::Text(text))) => out.send_text(&text).await?,
-            Some(Err(error)) => {
-                let _ = out.abort(&abort_reason(&error)).await;
-                return Err(error);
+    async fn copy(mut frames: FrameStream, out: &OutputInner) -> Result<(), Error> {
+        while let Some(frame) = frames.next().await {
+            match frame {
+                Ok(Frame::Binary(data)) => out.write(&data).await?,
+                Ok(Frame::Text(text)) => out.send_text(&text).await?,
+                Err(error) => {
+                    let _ = out.abort(&abort_reason(&error)).await;
+                    return Err(error);
+                }
             }
-            None => return out.close().await,
         }
+        out.close().await
     }
+
+    let Some(signal) = cancel else {
+        return copy(frames, &out).await;
+    };
+    let reason = {
+        let transfer = copy(frames, &out);
+        tokio::pin!(transfer);
+        tokio::select! {
+            biased;
+            reason = signal => match reason {
+                Ok(reason) => reason,
+                Err(_) => return transfer.await, // Handed off: finish normally.
+            },
+            result = &mut transfer => return result,
+        }
+    }; // Drop even a blocked write and its IO lock before trying to abort.
+    let _ = out.abort(&reason).await;
+    Err(Error::Runtime(format!("stream stopped: {reason}")))
 }
 
 enum Claimed {
     Source(FrameStream),
-    Sink(Arc<OutputInner>),
+    Sink(ClaimedSink),
+}
+
+// A cancelled allocation future never reaches the explicit error path. End
+// its claimed sink unless ownership has already moved to a pump.
+struct ClaimedSink(Option<Arc<OutputInner>>);
+
+impl Drop for ClaimedSink {
+    fn drop(&mut self) {
+        if let Some(sink) = self.0.take() {
+            sink.abort_soon(NOT_DISPATCHED);
+        }
+    }
 }
 
 /// Replaces the placeholders in `value` (what a call or a result sends) with
@@ -2509,15 +2579,60 @@ enum Claimed {
 /// of its pipe, the reader end of each pipe into its sink. The pipes are
 /// created in parallel; a failure fails before anything is sent.
 pub(crate) async fn prepare(iii: &IIIClient, value: &mut Value) -> Result<Pumps, Error> {
+    prepare_routed(iii, value, None).await
+}
+
+pub(crate) async fn prepare_until(
+    iii: &IIIClient,
+    value: &mut Value,
+    deadline: tokio::time::Instant,
+) -> Result<Pumps, Error> {
+    let result = prepare_routed(iii, value, Some(deadline)).await;
+    if result.is_err() {
+        release(value);
+    }
+    result
+}
+
+async fn prepare_routed(
+    iii: &IIIClient,
+    value: &mut Value,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<Pumps, Error> {
+    if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+        return Err(Error::Timeout);
+    }
     if !placeholders_used() {
         return Ok(Pumps::default());
     }
     // Boxed: its state (a dial among it) would otherwise grow every call's
     // future, streams or not.
-    Box::pin(prepare_streams(iii, value)).await
+    Box::pin(prepare_streams(iii, value, deadline)).await
 }
 
-async fn prepare_streams(iii: &IIIClient, value: &mut Value) -> Result<Pumps, Error> {
+// Successful allocations must be aborted if their siblings fail before any
+// of the refs can be handed off. Create responses that never arrive are left
+// to the engine's channel expiry.
+struct UnsentPipe<'a> {
+    iii: &'a IIIClient,
+    ends: Option<(StreamChannelRef, StreamChannelRef)>,
+}
+
+impl Drop for UnsentPipe<'_> {
+    fn drop(&mut self) {
+        if let Some((writer, _)) = self.ends.take() {
+            OutputStream::from_channel(writer, self.iii)
+                .inner
+                .abort_soon(NOT_DISPATCHED);
+        }
+    }
+}
+
+async fn prepare_streams(
+    iii: &IIIClient,
+    value: &mut Value,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<Pumps, Error> {
     let mut tokens = Vec::new();
     visit_placeholders(value, &mut |token, direction| {
         tokens.push((token.to_string(), direction))
@@ -2564,7 +2679,9 @@ async fn prepare_streams(iii: &IIIClient, value: &mut Value) -> Result<Pumps, Er
     for (token, entry) in entries {
         let taken = match entry {
             Local::Input(input) => input.take_source().map(Claimed::Source),
-            Local::Output(output) => output.take_sink().map(|()| Claimed::Sink(output)),
+            Local::Output(output) => output
+                .take_sink()
+                .map(|()| Claimed::Sink(ClaimedSink(Some(output)))),
         };
         match taken {
             Ok(taken) => claimed.push((token, taken)),
@@ -2575,7 +2692,13 @@ async fn prepare_streams(iii: &IIIClient, value: &mut Value) -> Result<Pumps, Er
         }
     }
 
-    let pipes = futures_util::future::try_join_all(claimed.iter().map(|_| create_pipe(iii))).await;
+    let pipes = futures_util::future::try_join_all(claimed.iter().map(|_| async {
+        Ok(UnsentPipe {
+            iii,
+            ends: Some(create_pipe(iii, deadline).await?),
+        })
+    }))
+    .await;
     let pipes = match pipes {
         Ok(pipes) => pipes,
         Err(error) => {
@@ -2586,11 +2709,17 @@ async fn prepare_streams(iii: &IIIClient, value: &mut Value) -> Result<Pumps, Er
 
     let mut refs = HashMap::with_capacity(claimed.len());
     let mut pumps = Pumps::default();
-    for ((token, taken), (writer, reader)) in claimed.into_iter().zip(pipes) {
+    for ((token, taken), mut pipe) in claimed.into_iter().zip(pipes) {
+        let (writer, reader) = pipe.ends.as_ref().expect("an allocated pipe has both ends");
+        let wire = match &taken {
+            Claimed::Source(_) => reader,
+            Claimed::Sink(_) => writer,
+        };
+        refs.insert(token, serde_json::to_value(wire)?);
+        let (writer, reader) = pipe.ends.take().expect("an allocated pipe has both ends");
         let (cancel, signal) = oneshot::channel();
         match taken {
             Claimed::Source(frames) => {
-                refs.insert(token, serde_json::to_value(&reader)?);
                 let out = OutputStream::from_channel(writer, iii).inner;
                 pumps.sources.push(Pump {
                     cancel: Some(cancel),
@@ -2598,8 +2727,11 @@ async fn prepare_streams(iii: &IIIClient, value: &mut Value) -> Result<Pumps, Er
                     sink: None,
                 });
             }
-            Claimed::Sink(sink) => {
-                refs.insert(token, serde_json::to_value(&writer)?);
+            Claimed::Sink(mut claimed) => {
+                let sink = claimed.0.take().expect("a claimed sink");
+                pumps
+                    .unsent_writers
+                    .push(OutputStream::from_channel(writer, iii).inner);
                 let endpoint = Endpoint::of(iii);
                 let frames = read_frames(channel_url(&endpoint.address, &reader), endpoint.headers);
                 pumps.sinks.push(Pump {
@@ -2618,8 +2750,11 @@ async fn prepare_streams(iii: &IIIClient, value: &mut Value) -> Result<Pumps, Er
 async fn abandon(claimed: Vec<(String, Claimed)>, error: &Error) {
     let reason = error.to_string();
     for (_, taken) in claimed {
-        if let Claimed::Sink(sink) = taken {
-            let _ = sink.abort(&reason).await;
+        if let Claimed::Sink(mut claimed) = taken {
+            if let Some(sink) = &claimed.0 {
+                let _ = sink.abort(&reason).await;
+            }
+            claimed.0.take();
         }
     }
 }
@@ -2872,6 +3007,129 @@ mod tests {
     use super::*;
     use futures_util::TryStreamExt;
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn aborting_an_unused_pipe_bounds_a_stalled_handshake() {
+        // The listener accepts TCP connections into its backlog but never replies.
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let channel = serde_json::from_value(json!({
+            "channel_id": "unused", "access_key": "test", "direction": "write"
+        }))
+        .unwrap();
+        let out = OutputInner::new(Some(channel), OutIo::Ws(None));
+        *out.bound.lock_or_recover() = Some(Endpoint {
+            address: format!("ws://{}", listener.local_addr().unwrap()),
+            headers: HashMap::new(),
+        });
+
+        let result = tokio::time::timeout(
+            PIPE_ABORT_TIMEOUT + Duration::from_secs(3),
+            out.abort("unused"),
+        )
+        .await
+        .expect("cleanup waited indefinitely for the handshake");
+        assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
+        assert_eq!(out.outcome(), Some(Outcome::Aborted("unused".into())));
+        out.abort("already ended").await.unwrap();
+    }
+
+    fn local_pump(frames: FrameStream, out: &OutputStream) -> Pump {
+        let (cancel, signal) = oneshot::channel();
+        Pump {
+            cancel: Some(cancel),
+            task: tokio::spawn(pump(frames, out.inner.clone(), Some(signal))),
+            sink: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_before_dispatch_stops_a_pending_read_and_a_blocked_write() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut pumps = Pumps::default();
+            let source_out = OutputStream::to_writer(tokio::io::sink());
+            pumps.sources.push(local_pump(
+                Box::pin(futures_util::stream::pending()),
+                &source_out,
+            ));
+            let (writer, mut peer) = tokio::io::duplex(1);
+            let sink = OutputStream::to_writer(writer);
+            let frame = Ok(Frame::Binary(Bytes::from_static(b"blocked")));
+            pumps.sinks.push(Pump {
+                sink: Some(sink.inner.clone()),
+                ..local_pump(Box::pin(futures_util::stream::iter([frame])), &sink)
+            });
+            let unsent_writer = OutputStream::to_writer(tokio::io::sink());
+            pumps.unsent_writers.push(unsent_writer.inner.clone());
+
+            let call = async move {
+                let _before_dispatch = pumps;
+                std::future::pending::<()>().await;
+            };
+            let mut first = [0];
+            tokio::select! {
+                biased;
+                () = call => unreachable!(),
+                read = peer.read_exact(&mut first) => { read.unwrap(); }
+            } // Drops the call while the rest of the frame still cannot fit.
+            assert_eq!(&first, b"b");
+            for out in [&source_out, &sink, &unsent_writer] {
+                assert_eq!(
+                    out.inner.finished().await,
+                    Outcome::Aborted(NOT_DISPATCHED.into())
+                );
+            }
+        })
+        .await
+        .expect("a pump survived the cancelled call");
+    }
+
+    #[tokio::test]
+    async fn a_handoff_or_successful_detach_keeps_the_pump_alive() {
+        let write_ref =
+            json!({ "channel_id": "returned", "access_key": "key", "direction": "write" });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for (handed_off, void, value) in [
+                (true, false, Value::Null),
+                (false, true, Value::Null),
+                (false, false, write_ref),
+            ] {
+                let (send, receive) = oneshot::channel::<Bytes>();
+                let frames =
+                    futures_util::stream::once(
+                        async move { Ok(Frame::Binary(receive.await.unwrap())) },
+                    );
+                let (writer, mut peer) = tokio::io::duplex(8);
+                let sink = OutputStream::to_writer(writer);
+                let mut pumps = Pumps::default();
+                pumps.sinks.push(Pump {
+                    sink: Some(sink.inner.clone()),
+                    ..local_pump(Box::pin(frames), &sink)
+                });
+                if handed_off {
+                    pumps.mark_dispatched();
+                    drop(pumps); // Caller left after dispatch but before the reply.
+                } else {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+                    assert_eq!(
+                        pumps
+                            .settle(Ok(value.clone()), void, deadline)
+                            .await
+                            .unwrap(),
+                        value
+                    );
+                }
+                send.send(Bytes::from_static(b"ok")).unwrap();
+                let mut bytes = Vec::new();
+                peer.read_to_end(&mut bytes).await.unwrap();
+                assert_eq!(bytes.as_slice(), b"ok");
+                assert_eq!(sink.inner.finished().await, Outcome::Closed);
+            }
+        })
+        .await
+        .expect("a handed-off pump did not finish");
+    }
 
     /// A ref as deep as any value the engine relays (serde_json refuses more
     /// than 128 levels) is found; one nested deeper than the walk is not.

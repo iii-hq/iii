@@ -56,6 +56,7 @@ pub const OBSERVABILITY_ON_SPAN: &str = "observability::on-span";
 pub const STREAM_ON_CHANGED: &str = "stream::on-changed";
 pub const STREAM_ON_JOIN: &str = "stream::on-join";
 pub const STREAM_ON_LEAVE: &str = "stream::on-leave";
+pub const ON_FX_BREACH: &str = iii_sandbox_contract::ON_FX_BREACH;
 
 impl ObserverRegistry {
     /// One call of `engine::on-observers-changed`: `observer` became `state`
@@ -143,24 +144,25 @@ pub(crate) fn payloads_built() -> usize {
 pub fn register_event_source(engine: &Engine, function_id: &str, description: &str, format: Value) {
     // The engine hosts its sources: a worker that registered the id while no
     // engine module did (iii-stream added by a config reload) loses it.
-    engine.release_to_engine(DEFAULT_NAMESPACE, function_id);
-    engine
-        .observers
-        .set_options(DEFAULT_NAMESPACE, function_id, FunctionOptions::private());
-    let refused_id = function_id.to_string();
-    engine.register_function_handler(
-        RegisterFunctionRequest {
-            function_id: function_id.to_string(),
-            description: Some(description.to_string()),
-            request_format: Some(format.clone()),
-            response_format: Some(format),
-            metadata: Some(json!({ "source": "builtin", "observe": "event" })),
-        },
-        Handler::new(move |_: Value| {
-            let refused = private_refusal(&refused_id);
-            async move { FunctionResult::Failure(refused) }
-        }),
-    );
+    engine.publish_engine_source(DEFAULT_NAMESPACE, function_id, || {
+        engine
+            .observers
+            .set_options(DEFAULT_NAMESPACE, function_id, FunctionOptions::private());
+        let refused_id = function_id.to_string();
+        engine.register_function_handler(
+            RegisterFunctionRequest {
+                function_id: function_id.to_string(),
+                description: Some(description.to_string()),
+                request_format: Some(format.clone()),
+                response_format: Some(format),
+                metadata: Some(json!({ "source": "builtin", "observe": "event" })),
+            },
+            Handler::new(move |_: Value| {
+                let refused = private_refusal(&refused_id);
+                async move { FunctionResult::Failure(refused) }
+            }),
+        );
+    });
 }
 
 /// `engine::on-functions-changed`, `engine::on-workers-changed` and
@@ -198,6 +200,15 @@ pub fn register_engine_event_sources(engine: &Engine) {
          creation, with the state it starts in, and one per state change; `reason` says why, \
          when there is one.",
         observers_changed_format(),
+    );
+    register_event_source(
+        engine,
+        ON_FX_BREACH,
+        "Engine-hosted source: a sealed worker breached its seal (iii fx). One call per refused \
+         connection (`host`, `port`), and one with `dropped` when the sandbox lost events. \
+         Every function of the worker counts as Unknown until a new package or \
+         engine::fx::clear-breach.",
+        closed(schema_of::<iii_sandbox_contract::FxBreachEvent>()),
     );
 }
 
@@ -336,7 +347,10 @@ pub(crate) mod test_support {
         engine::{Engine, EngineTrait, Handler, Outbound, RegisterFunctionRequest},
         function::FunctionResult,
         observer::ObserveRequest,
-        protocol::{ObserveSource, ObserveTarget, ObserverState},
+        protocol::{
+            FEATURE_FX_CONTEXT_V1, FEATURE_FX_PUBLICATION_V1, Message, ObserveSource,
+            ObserveTarget, ObserverState,
+        },
         worker_connections::WorkerConnection,
     };
 
@@ -379,6 +393,40 @@ pub(crate) mod test_support {
     /// (decision 60) while, as a host, the connection stays one that does not speak
     /// observe (no `observe.v1`: no `functionregistered`, no acks).
     pub const CAPTURE_ONLY: &[&str] = &["observe.capture"];
+
+    pub const FX_DELIVERY: &[&str] = &[FEATURE_FX_CONTEXT_V1, FEATURE_FX_PUBLICATION_V1];
+
+    /// Publish like a negotiated socket: one fresh ID per attempt. Consume exactly
+    /// its acceptance, not an arbitrary frame that might be a refusal or delivery.
+    pub async fn publish_fx(
+        engine: &Engine,
+        worker: &WorkerConnection,
+        rx: &mut mpsc::Receiver<Outbound>,
+        mut registration: Message,
+    ) -> uuid::Uuid {
+        assert!(worker.features.fx_publication_v1());
+        let Message::RegisterFunction {
+            id, publication_id, ..
+        } = &mut registration
+        else {
+            panic!("expected a function registration");
+        };
+        let name = id.clone();
+        let attempt = uuid::Uuid::new_v4();
+        *publication_id = Some(attempt);
+        engine.router_msg(worker, &registration).await.unwrap();
+        let ack = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("registration ACK timeout")
+            .unwrap()
+            .into_message();
+        assert!(
+            matches!(ack, Some(Message::FunctionRegistered { id, publication_id, .. })
+            if id == name && publication_id == Some(attempt)),
+            "expected acceptance of {name}"
+        );
+        attempt
+    }
 
     /// A connected observing worker whose observers follow the capture model
     /// ([`CAPTURE_ONLY`]), and its socket (keep it alive).

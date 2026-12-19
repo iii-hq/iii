@@ -1,0 +1,11 @@
+error: `bound` is set twice
+ --> tests/ui/function/options.rs:4:71
+  |
+4 | #[iii_sdk::function(function_id = "orders::get", bound = "read-only", bound = "enforced")]
+  |                                                                       ^^^^^^^^^^^^^^^^^^
+
+error: `description` is set twice
+ --> tests/ui/function/options.rs:9:69
+  |
+9 | #[iii_sdk::function(function_id = "orders::put", description = "a", description = "b")]
+  |                                                                     ^^^^^^^^^^^^^^^^^

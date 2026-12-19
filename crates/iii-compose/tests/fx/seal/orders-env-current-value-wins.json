@@ -1,0 +1,72 @@
+{
+  "about": "A keyed place reads the container env now, not the host the file recorded.",
+  "interface_file": "../orders/interface.json",
+  "env": {
+    "CARRIER_URL": "https://carrier.prod.example:8443"
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        },
+        {
+          "host": "api.fiscal.example",
+          "port": 443
+        },
+        {
+          "host": "api.shipfast.example",
+          "port": 443
+        },
+        {
+          "host": "cache.orders.internal",
+          "port": 6379
+        },
+        {
+          "host": "carrier.prod.example",
+          "port": 8443
+        },
+        {
+          "host": "pg.orders.internal",
+          "port": 5432
+        },
+        {
+          "host": "sftp.partner.example",
+          "port": 22
+        },
+        {
+          "host": "sms.gateway.example",
+          "port": 443
+        },
+        {
+          "host": "smtp.mail.example",
+          "port": 587
+        }
+      ],
+      "mounts": [
+        {
+          "host_path": "/work/data/drafts",
+          "guest_path": "/work/data/drafts",
+          "kind": "directory",
+          "read_only": false
+        },
+        {
+          "host_path": "/work/data/export.csv",
+          "guest_path": "/work/data/export.csv",
+          "kind": "file",
+          "read_only": false
+        },
+        {
+          "host_path": "/work/data/health.log",
+          "guest_path": "/work/data/health.log",
+          "kind": "file",
+          "read_only": false
+        }
+      ],
+      "digest": "sha256:eaf4d335625c87594ed81252cb53629557a23e623d181b9f696b189fa585b475",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

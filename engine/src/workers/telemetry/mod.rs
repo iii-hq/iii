@@ -1233,6 +1233,7 @@ mod tests {
                 request_format: None,
                 response_format: None,
                 metadata: None,
+                effects: None,
             },
         );
         engine.service_registry.insert_service(
@@ -2047,6 +2048,7 @@ mod tests {
                     request_format: None,
                     response_format: None,
                     metadata: None,
+                    effects: None,
                 },
             );
         }
@@ -2061,6 +2063,7 @@ mod tests {
                 request_format: None,
                 response_format: None,
                 metadata: None,
+                effects: None,
             },
         );
 
@@ -2074,6 +2077,7 @@ mod tests {
                 request_format: None,
                 response_format: None,
                 metadata: None,
+                effects: None,
             },
         );
 

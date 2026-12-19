@@ -74,8 +74,8 @@ const sentHolder = ^uint64(0)
 // =====================================================================================
 
 // liveClients are the clients of this process not yet closed: a received stream that
-// is bound to none binds to the only one. Weak, so a client dropped without Close does
-// not stay in memory for it.
+// is bound to none binds to the only one, and CurrentClient gives the only one out of a
+// handler. Weak, so a client dropped without Close does not stay in memory for it.
 var liveClients struct {
 	mu  sync.Mutex
 	set map[weak.Pointer[Client]]struct{}
@@ -96,24 +96,29 @@ func removeLiveClient(c *Client) {
 	liveClients.mu.Unlock()
 }
 
-// onlyLiveClient is the only client of this process not yet closed, if there is exactly
-// one.
-func onlyLiveClient() *Client {
+// processClients are the clients of this process not yet closed.
+func processClients() []*Client {
 	liveClients.mu.Lock()
 	defer liveClients.mu.Unlock()
-	var only *Client
+	var clients []*Client
 	for p := range liveClients.set {
 		c := p.Value()
 		if c == nil {
 			delete(liveClients.set, p)
 			continue
 		}
-		if only != nil {
-			return nil
-		}
-		only = c
+		clients = append(clients, c)
 	}
-	return only
+	return clients
+}
+
+// onlyLiveClient is the only client of this process not yet closed, if there is exactly
+// one.
+func onlyLiveClient() *Client {
+	if clients := processClients(); len(clients) == 1 {
+		return clients[0]
+	}
+	return nil
 }
 
 const unboundMessage = "the stream is not bound to a client: it was received outside a handler and " +
@@ -1689,11 +1694,14 @@ type StreamInfo struct {
 
 // createPipe asks the engine for a pipe: its writer and reader refs.
 func (c *Client) createPipe(ctx context.Context) (StreamChannelRef, StreamChannelRef, error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, c.invocationTimeout, ErrTimeout)
+	defer cancel()
 	// Straight to the engine: the pipe's refs are not a result to track.
+	namespace := invocationNamespace(FnCreateChannel, "", c.namespace)
 	res, err := c.invokeRemote(ctx, CallRequest{
 		FunctionID: FnCreateChannel,
 		Payload:    json.RawMessage(`{"buffer_size":null}`),
-	}, invocationNamespace(FnCreateChannel, "", c.namespace), nil)
+	}, namespace, nil, c.ownedPolicy(FnCreateChannel, namespace, nil), nil)
 	if err != nil {
 		return StreamChannelRef{}, StreamChannelRef{}, err
 	}

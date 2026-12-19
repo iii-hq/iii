@@ -1,0 +1,894 @@
+{
+  "worker": "notes",
+  "tool": "llvm",
+  "has_source": true,
+  "source": {
+    "Cargo.toml": "sha256:d837c94b60ad525779e9302fb89aed6d5f5714fbb2fd42c9c3c0ce7885567c70",
+    "cases.json": "sha256:811fc71401537d51081edbd2430827aea8907aa0a548db3cb0dc42ca4bfac1d0",
+    "iii.worker.yaml": "sha256:c5cc1c1a93524b825ccbfa46bbdf4d93a08ee64131b4c5e6c2ee7359db0599bb",
+    "src/fx.rs": "sha256:44efdcc79f6404708bf22e54aa0015195453e111463022fbacec146c2cbb7aa5",
+    "src/main.rs": "sha256:b311fa947166961706f7f58aeb575b8d429a55cc9c7e4cf8f318460b312e0a71"
+  },
+  "build": {},
+  "compose": {
+    "env": {
+      "III_CONFIG_NAME": "notes",
+      "FEED_URL": "https://feed.notes.example"
+    },
+    "config": {}
+  },
+  "test": {
+    "env": {
+      "FEED_URL": "http://feed.mock:8080"
+    },
+    "config": {}
+  },
+  "cases": [
+    {
+      "function": "notes::save",
+      "payload": {
+        "tenant": "42",
+        "id": "n1",
+        "text": "hello"
+      },
+      "name": "case 1",
+      "mocks": []
+    },
+    {
+      "function": "notes::save",
+      "name": "an empty note",
+      "payload": {
+        "tenant": "42",
+        "id": "n9",
+        "text": ""
+      },
+      "mocks": []
+    },
+    {
+      "function": "notes::get",
+      "payload": {
+        "tenant": "42",
+        "id": "n1"
+      },
+      "name": "case 3",
+      "mocks": []
+    },
+    {
+      "function": "notes::delete",
+      "payload": {
+        "tenant": "42",
+        "id": "n1"
+      },
+      "name": "case 4",
+      "mocks": []
+    },
+    {
+      "function": "notes::delete",
+      "name": "the note is not there",
+      "payload": {
+        "tenant": "42",
+        "id": "n7"
+      },
+      "mocks": []
+    },
+    {
+      "function": "notes::pull",
+      "name": "the feed has the note",
+      "payload": {
+        "id": "n1"
+      },
+      "mocks": [
+        {
+          "type": "http",
+          "host": "feed.mock",
+          "port": 8080,
+          "request": {
+            "method": "GET",
+            "path": "/v1/notes/n1"
+          },
+          "response": {
+            "status": 200,
+            "body": "a note from the feed"
+          }
+        }
+      ]
+    },
+    {
+      "function": "notes::pull",
+      "name": "the feed does not have the note",
+      "payload": {
+        "id": "n2"
+      },
+      "mocks": [
+        {
+          "type": "http",
+          "host": "feed.mock",
+          "port": 8080,
+          "request": {
+            "method": "GET",
+            "path": "/v1/notes/n2"
+          },
+          "response": {
+            "status": 404,
+            "body": "no such note"
+          }
+        }
+      ]
+    }
+  ],
+  "start": {
+    "mine": ["notes::delete", "notes::get", "notes::pull", "notes::save"],
+    "found": [],
+    "dns_only": [],
+    "files": [
+      {
+        "access": "write",
+        "path": "/.iii",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/.iii/run",
+        "detail": "created"
+      },
+      {
+        "access": "write",
+        "path": "/.iii/run/worker-547-1.json",
+        "detail": "created"
+      }
+    ],
+    "calls": [],
+    "snapshot": {
+      "last": {
+        "src/main.rs": [
+          98,
+          100,
+          101,
+          103,
+          104,
+          105,
+          106,
+          107,
+          110,
+          113,
+          114,
+          115,
+          116,
+          120,
+          121,
+          122,
+          123,
+          124,
+          127,
+          128,
+          129,
+          130,
+          133,
+          134,
+          135
+        ]
+      },
+      "total": {
+        "src/main.rs": {
+          "lines": 75,
+          "ran": 20,
+          "partly": [
+            [106, "RegisterFunction::new_async(move |input: GetInput| get(s.clone(), input))"],
+            [115, "RegisterFunction::new_async(move |input: SaveInput| save(s.clone(), input))"],
+            [123, "RegisterFunction::new_async(move |input: DeleteInput| delete(s.clone(), input))"],
+            [129, "RegisterFunction::new_async(|input: PullInput| pull(input))"]
+          ],
+          "not_run": [
+            [41, "async fn get(store: Store, input: GetInput) -> Result<Note, Error> {"],
+            [42, "let text = store"],
+            [44, ".await"],
+            [45, ".get(&(input.tenant.clone(), input.id.clone()))"],
+            [48, "Ok(Note {"],
+            [49, "tenant: input.tenant,"],
+            [50, "id: input.id,"],
+            [51, "text,"],
+            [55, "async fn save(store: Store, input: SaveInput) -> Result<Saved, Error> {"],
+            [56, "if input.text.is_empty() {"],
+            [58, "let request = state::GetInput {"],
+            [59, "key: input.id,"],
+            [60, "scope: \"notes\".into(),"],
+            [62, "let kept = state::get(request).await?;"],
+            [63, "return Ok(Saved::kept(kept));"],
+            [65, "store"],
+            [67, ".await"],
+            [68, ".insert((input.tenant, input.id), input.text)"],
+            [70, "Ok(Saved {"],
+            [71, "ok: true,"],
+            [72, "kept: None,"],
+            [83, "async fn delete(store: Store, input: DeleteInput) -> Result<Deleted, Error> {"],
+            [84, "let was = store"],
+            [86, ".await"],
+            [87, ".remove(&(input.tenant.clone(), input.id.clone()))"],
+            [89, "let event = json!({ \"event\": \"note-deleted\", \"tenant\": input.tenant, \"id\": input.id });"],
+            [90, "audit::record(event).await?;"],
+            [91, "Ok(Deleted {"],
+            [92, "id: input.id,"],
+            [93, "deleted: was.is_some(),"],
+            [157, "async fn pull(input: PullInput) -> Result<PullOutput, Error> {"],
+            [158, "let feed = std::env::var(\"FEED_URL\").unwrap_or_default();"],
+            [159, "let res = reqwest::get(format!(\"{feed}/v1/notes/{}\", input.id))"],
+            [160, ".await"],
+            [162, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+            [163, "if !res.status().is_success() {"],
+            [164, "return Ok(PullOutput {"],
+            [165, "id: input.id,"],
+            [166, "pulled: false,"],
+            [169, "let text = res"],
+            [171, ".await"],
+            [172, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+            [173, "std::fs::write(\"/work/pulled.txt\", text)"],
+            [175, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+            [176, "Ok(PullOutput {"],
+            [177, "id: input.id,"],
+            [178, "pulled: true,"],
+            [201, "fn kept(value: Value) -> Self {"],
+            [202, "Saved {"],
+            [203, "ok: true,"],
+            [204, "kept: Some(value),"]
+          ]
+        }
+      }
+    }
+  },
+  "catalog": {
+    "notes::delete": {
+      "description": "Delete one note",
+      "function_id": "notes::delete",
+      "namespace": "default",
+      "observer_count": 0,
+      "request_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "tenant": {
+            "type": "string"
+          }
+        },
+        "required": ["id", "tenant"],
+        "title": "DeleteInput",
+        "type": "object"
+      },
+      "response_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "The result of `notes::delete`. `deleted` is false when the note was not there.",
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": ["deleted", "id"],
+        "title": "Deleted",
+        "type": "object"
+      },
+      "worker_name": "notes"
+    },
+    "notes::get": {
+      "description": "Read one note",
+      "function_id": "notes::get",
+      "namespace": "default",
+      "observer_count": 0,
+      "request_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "tenant": {
+            "type": "string"
+          }
+        },
+        "required": ["id", "tenant"],
+        "title": "GetInput",
+        "type": "object"
+      },
+      "response_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "One note. `text` is null when the note is not there.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "tenant": {
+            "type": "string"
+          },
+          "text": {
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["id", "tenant"],
+        "title": "Note",
+        "type": "object"
+      },
+      "worker_name": "notes"
+    },
+    "notes::pull": {
+      "description": "Pull one note from the feed",
+      "function_id": "notes::pull",
+      "namespace": "default",
+      "observer_count": 0,
+      "request_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": ["id"],
+        "title": "PullInput",
+        "type": "object"
+      },
+      "response_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "The result of `notes::pull`.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "pulled": {
+            "type": "boolean"
+          }
+        },
+        "required": ["id", "pulled"],
+        "title": "PullOutput",
+        "type": "object"
+      },
+      "worker_name": "notes"
+    },
+    "notes::save": {
+      "description": "Save one note",
+      "function_id": "notes::save",
+      "namespace": "default",
+      "observer_count": 1,
+      "request_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "tenant": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": ["id", "tenant", "text"],
+        "title": "SaveInput",
+        "type": "object"
+      },
+      "response_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "The result of `notes::save`. `kept` is what `state` has, for an empty note.",
+        "properties": {
+          "kept": true,
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": ["ok"],
+        "title": "Saved",
+        "type": "object"
+      },
+      "worker_name": "notes"
+    }
+  },
+  "runs": [
+    {
+      "function": "notes::save",
+      "case": "case 1",
+      "with_mocks": false,
+      "ok": true,
+      "found": [],
+      "dns_only": [],
+      "files": [],
+      "requests": [],
+      "calls": [],
+      "delivered": [],
+      "mocked": [],
+      "used": [],
+      "snapshot": {
+        "last": {
+          "src/main.rs": [55, 56, 64, 65, 67, 68, 70, 71, 72, 74, 115]
+        },
+        "total": {
+          "src/main.rs": {
+            "lines": 75,
+            "ran": 29,
+            "partly": [
+              [106, "RegisterFunction::new_async(move |input: GetInput| get(s.clone(), input))"],
+              [123, "RegisterFunction::new_async(move |input: DeleteInput| delete(s.clone(), input))"],
+              [129, "RegisterFunction::new_async(|input: PullInput| pull(input))"]
+            ],
+            "not_run": [
+              [41, "async fn get(store: Store, input: GetInput) -> Result<Note, Error> {"],
+              [42, "let text = store"],
+              [44, ".await"],
+              [45, ".get(&(input.tenant.clone(), input.id.clone()))"],
+              [48, "Ok(Note {"],
+              [49, "tenant: input.tenant,"],
+              [50, "id: input.id,"],
+              [51, "text,"],
+              [58, "let request = state::GetInput {"],
+              [59, "key: input.id,"],
+              [60, "scope: \"notes\".into(),"],
+              [62, "let kept = state::get(request).await?;"],
+              [63, "return Ok(Saved::kept(kept));"],
+              [83, "async fn delete(store: Store, input: DeleteInput) -> Result<Deleted, Error> {"],
+              [84, "let was = store"],
+              [86, ".await"],
+              [87, ".remove(&(input.tenant.clone(), input.id.clone()))"],
+              [89, "let event = json!({ \"event\": \"note-deleted\", \"tenant\": input.tenant, \"id\": input.id });"],
+              [90, "audit::record(event).await?;"],
+              [91, "Ok(Deleted {"],
+              [92, "id: input.id,"],
+              [93, "deleted: was.is_some(),"],
+              [157, "async fn pull(input: PullInput) -> Result<PullOutput, Error> {"],
+              [158, "let feed = std::env::var(\"FEED_URL\").unwrap_or_default();"],
+              [159, "let res = reqwest::get(format!(\"{feed}/v1/notes/{}\", input.id))"],
+              [160, ".await"],
+              [162, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+              [163, "if !res.status().is_success() {"],
+              [164, "return Ok(PullOutput {"],
+              [165, "id: input.id,"],
+              [166, "pulled: false,"],
+              [169, "let text = res"],
+              [171, ".await"],
+              [172, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+              [173, "std::fs::write(\"/work/pulled.txt\", text)"],
+              [175, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+              [176, "Ok(PullOutput {"],
+              [177, "id: input.id,"],
+              [178, "pulled: true,"],
+              [201, "fn kept(value: Value) -> Self {"],
+              [202, "Saved {"],
+              [203, "ok: true,"],
+              [204, "kept: Some(value),"]
+            ]
+          }
+        }
+      }
+    },
+    {
+      "function": "notes::save",
+      "case": "an empty note",
+      "with_mocks": false,
+      "ok": true,
+      "found": [],
+      "dns_only": [],
+      "files": [],
+      "requests": [],
+      "calls": ["state::get"],
+      "delivered": [],
+      "mocked": [],
+      "used": [],
+      "snapshot": {
+        "last": {
+          "src/main.rs": [55, 56, 58, 59, 60, 62, 63, 74, 115, 201, 202, 203, 204, 206]
+        },
+        "total": {
+          "src/main.rs": {
+            "lines": 75,
+            "ran": 37,
+            "partly": [
+              [62, "let kept = state::get(request).await?;"],
+              [106, "RegisterFunction::new_async(move |input: GetInput| get(s.clone(), input))"],
+              [123, "RegisterFunction::new_async(move |input: DeleteInput| delete(s.clone(), input))"],
+              [129, "RegisterFunction::new_async(|input: PullInput| pull(input))"]
+            ],
+            "not_run": [
+              [41, "async fn get(store: Store, input: GetInput) -> Result<Note, Error> {"],
+              [42, "let text = store"],
+              [44, ".await"],
+              [45, ".get(&(input.tenant.clone(), input.id.clone()))"],
+              [48, "Ok(Note {"],
+              [49, "tenant: input.tenant,"],
+              [50, "id: input.id,"],
+              [51, "text,"],
+              [83, "async fn delete(store: Store, input: DeleteInput) -> Result<Deleted, Error> {"],
+              [84, "let was = store"],
+              [86, ".await"],
+              [87, ".remove(&(input.tenant.clone(), input.id.clone()))"],
+              [89, "let event = json!({ \"event\": \"note-deleted\", \"tenant\": input.tenant, \"id\": input.id });"],
+              [90, "audit::record(event).await?;"],
+              [91, "Ok(Deleted {"],
+              [92, "id: input.id,"],
+              [93, "deleted: was.is_some(),"],
+              [157, "async fn pull(input: PullInput) -> Result<PullOutput, Error> {"],
+              [158, "let feed = std::env::var(\"FEED_URL\").unwrap_or_default();"],
+              [159, "let res = reqwest::get(format!(\"{feed}/v1/notes/{}\", input.id))"],
+              [160, ".await"],
+              [162, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+              [163, "if !res.status().is_success() {"],
+              [164, "return Ok(PullOutput {"],
+              [165, "id: input.id,"],
+              [166, "pulled: false,"],
+              [169, "let text = res"],
+              [171, ".await"],
+              [172, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+              [173, "std::fs::write(\"/work/pulled.txt\", text)"],
+              [175, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+              [176, "Ok(PullOutput {"],
+              [177, "id: input.id,"],
+              [178, "pulled: true,"]
+            ]
+          }
+        }
+      }
+    },
+    {
+      "function": "notes::get",
+      "case": "case 3",
+      "with_mocks": false,
+      "ok": true,
+      "found": [],
+      "dns_only": [],
+      "files": [],
+      "requests": [],
+      "calls": [],
+      "delivered": [],
+      "mocked": [],
+      "used": [],
+      "snapshot": {
+        "last": {
+          "src/main.rs": [41, 42, 44, 45, 48, 49, 50, 51, 53, 106]
+        },
+        "total": {
+          "src/main.rs": {
+            "lines": 75,
+            "ran": 46,
+            "partly": [
+              [62, "let kept = state::get(request).await?;"],
+              [123, "RegisterFunction::new_async(move |input: DeleteInput| delete(s.clone(), input))"],
+              [129, "RegisterFunction::new_async(|input: PullInput| pull(input))"]
+            ],
+            "not_run": [
+              [83, "async fn delete(store: Store, input: DeleteInput) -> Result<Deleted, Error> {"],
+              [84, "let was = store"],
+              [86, ".await"],
+              [87, ".remove(&(input.tenant.clone(), input.id.clone()))"],
+              [89, "let event = json!({ \"event\": \"note-deleted\", \"tenant\": input.tenant, \"id\": input.id });"],
+              [90, "audit::record(event).await?;"],
+              [91, "Ok(Deleted {"],
+              [92, "id: input.id,"],
+              [93, "deleted: was.is_some(),"],
+              [157, "async fn pull(input: PullInput) -> Result<PullOutput, Error> {"],
+              [158, "let feed = std::env::var(\"FEED_URL\").unwrap_or_default();"],
+              [159, "let res = reqwest::get(format!(\"{feed}/v1/notes/{}\", input.id))"],
+              [160, ".await"],
+              [162, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+              [163, "if !res.status().is_success() {"],
+              [164, "return Ok(PullOutput {"],
+              [165, "id: input.id,"],
+              [166, "pulled: false,"],
+              [169, "let text = res"],
+              [171, ".await"],
+              [172, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+              [173, "std::fs::write(\"/work/pulled.txt\", text)"],
+              [175, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+              [176, "Ok(PullOutput {"],
+              [177, "id: input.id,"],
+              [178, "pulled: true,"]
+            ]
+          }
+        }
+      }
+    },
+    {
+      "function": "notes::delete",
+      "case": "case 4",
+      "with_mocks": false,
+      "ok": true,
+      "found": [],
+      "dns_only": [],
+      "files": [],
+      "requests": [],
+      "calls": ["audit::record"],
+      "delivered": [],
+      "mocked": [],
+      "used": [],
+      "snapshot": {
+        "last": {
+          "src/main.rs": [83, 84, 86, 87, 89, 90, 91, 92, 93, 95, 123]
+        },
+        "total": {
+          "src/main.rs": {
+            "lines": 75,
+            "ran": 55,
+            "partly": [
+              [62, "let kept = state::get(request).await?;"],
+              [90, "audit::record(event).await?;"],
+              [129, "RegisterFunction::new_async(|input: PullInput| pull(input))"]
+            ],
+            "not_run": [
+              [157, "async fn pull(input: PullInput) -> Result<PullOutput, Error> {"],
+              [158, "let feed = std::env::var(\"FEED_URL\").unwrap_or_default();"],
+              [159, "let res = reqwest::get(format!(\"{feed}/v1/notes/{}\", input.id))"],
+              [160, ".await"],
+              [162, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+              [163, "if !res.status().is_success() {"],
+              [164, "return Ok(PullOutput {"],
+              [165, "id: input.id,"],
+              [166, "pulled: false,"],
+              [169, "let text = res"],
+              [171, ".await"],
+              [172, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+              [173, "std::fs::write(\"/work/pulled.txt\", text)"],
+              [175, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+              [176, "Ok(PullOutput {"],
+              [177, "id: input.id,"],
+              [178, "pulled: true,"]
+            ]
+          }
+        }
+      }
+    },
+    {
+      "function": "notes::delete",
+      "case": "the note is not there",
+      "with_mocks": false,
+      "ok": true,
+      "found": [],
+      "dns_only": [],
+      "files": [],
+      "requests": [],
+      "calls": ["audit::record"],
+      "delivered": [],
+      "mocked": [],
+      "used": [],
+      "snapshot": {
+        "last": {
+          "src/main.rs": [83, 84, 86, 87, 89, 90, 91, 92, 93, 95, 123]
+        },
+        "total": {
+          "src/main.rs": {
+            "lines": 75,
+            "ran": 55,
+            "partly": [
+              [62, "let kept = state::get(request).await?;"],
+              [90, "audit::record(event).await?;"],
+              [129, "RegisterFunction::new_async(|input: PullInput| pull(input))"]
+            ],
+            "not_run": [
+              [157, "async fn pull(input: PullInput) -> Result<PullOutput, Error> {"],
+              [158, "let feed = std::env::var(\"FEED_URL\").unwrap_or_default();"],
+              [159, "let res = reqwest::get(format!(\"{feed}/v1/notes/{}\", input.id))"],
+              [160, ".await"],
+              [162, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+              [163, "if !res.status().is_success() {"],
+              [164, "return Ok(PullOutput {"],
+              [165, "id: input.id,"],
+              [166, "pulled: false,"],
+              [169, "let text = res"],
+              [171, ".await"],
+              [172, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+              [173, "std::fs::write(\"/work/pulled.txt\", text)"],
+              [175, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+              [176, "Ok(PullOutput {"],
+              [177, "id: input.id,"],
+              [178, "pulled: true,"]
+            ]
+          }
+        }
+      }
+    },
+    {
+      "function": "notes::pull",
+      "case": "the feed has the note",
+      "with_mocks": false,
+      "ok": false,
+      "found": [
+        {
+          "protocol": "tcp",
+          "host": "feed.mock",
+          "port": 8080,
+          "action": "refused",
+          "count": 1
+        }
+      ],
+      "dns_only": [],
+      "files": [],
+      "requests": [],
+      "calls": [],
+      "delivered": [],
+      "mocked": [],
+      "used": [],
+      "snapshot": {
+        "last": {
+          "src/main.rs": [129, 157, 158, 159, 160, 162, 180]
+        },
+        "total": {
+          "src/main.rs": {
+            "lines": 75,
+            "ran": 61,
+            "partly": [
+              [62, "let kept = state::get(request).await?;"],
+              [90, "audit::record(event).await?;"]
+            ],
+            "not_run": [
+              [163, "if !res.status().is_success() {"],
+              [164, "return Ok(PullOutput {"],
+              [165, "id: input.id,"],
+              [166, "pulled: false,"],
+              [169, "let text = res"],
+              [171, ".await"],
+              [172, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+              [173, "std::fs::write(\"/work/pulled.txt\", text)"],
+              [175, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+              [176, "Ok(PullOutput {"],
+              [177, "id: input.id,"],
+              [178, "pulled: true,"]
+            ]
+          }
+        }
+      }
+    },
+    {
+      "function": "notes::pull",
+      "case": "the feed has the note",
+      "with_mocks": true,
+      "ok": true,
+      "found": [
+        {
+          "protocol": "tcp",
+          "host": "feed.mock",
+          "port": 8080,
+          "action": "forwarded",
+          "count": 1
+        }
+      ],
+      "dns_only": [],
+      "files": [
+        {
+          "access": "write",
+          "path": "/work/pulled.txt",
+          "detail": "created"
+        }
+      ],
+      "requests": [
+        {
+          "type": "http",
+          "host": "feed.mock",
+          "port": 8080,
+          "method": "GET",
+          "path": "/v1/notes/n1",
+          "query": "",
+          "status": 200,
+          "mock": 0
+        }
+      ],
+      "calls": [],
+      "delivered": [],
+      "mocked": [],
+      "used": [0],
+      "snapshot": {
+        "last": {
+          "src/main.rs": [129, 157, 158, 159, 160, 163, 168, 169, 171, 173, 176, 177, 178, 180]
+        },
+        "total": {
+          "src/main.rs": {
+            "lines": 75,
+            "ran": 68,
+            "partly": [
+              [62, "let kept = state::get(request).await?;"],
+              [90, "audit::record(event).await?;"]
+            ],
+            "not_run": [
+              [164, "return Ok(PullOutput {"],
+              [165, "id: input.id,"],
+              [166, "pulled: false,"],
+              [172, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+              [175, ".map_err(|e| Error::Handler(e.to_string()))?;"]
+            ]
+          }
+        }
+      }
+    },
+    {
+      "function": "notes::pull",
+      "case": "the feed does not have the note",
+      "with_mocks": false,
+      "ok": false,
+      "found": [
+        {
+          "protocol": "tcp",
+          "host": "feed.mock",
+          "port": 8080,
+          "action": "refused",
+          "count": 1
+        }
+      ],
+      "dns_only": [],
+      "files": [],
+      "requests": [],
+      "calls": [],
+      "delivered": [],
+      "mocked": [],
+      "used": [],
+      "snapshot": {
+        "last": {
+          "src/main.rs": [129, 157, 158, 159, 160, 162, 180]
+        },
+        "total": {
+          "src/main.rs": {
+            "lines": 75,
+            "ran": 68,
+            "partly": [
+              [62, "let kept = state::get(request).await?;"],
+              [90, "audit::record(event).await?;"]
+            ],
+            "not_run": [
+              [164, "return Ok(PullOutput {"],
+              [165, "id: input.id,"],
+              [166, "pulled: false,"],
+              [172, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+              [175, ".map_err(|e| Error::Handler(e.to_string()))?;"]
+            ]
+          }
+        }
+      }
+    },
+    {
+      "function": "notes::pull",
+      "case": "the feed does not have the note",
+      "with_mocks": true,
+      "ok": true,
+      "found": [
+        {
+          "protocol": "tcp",
+          "host": "feed.mock",
+          "port": 8080,
+          "action": "forwarded",
+          "count": 1
+        }
+      ],
+      "dns_only": [],
+      "files": [],
+      "requests": [
+        {
+          "type": "http",
+          "host": "feed.mock",
+          "port": 8080,
+          "method": "GET",
+          "path": "/v1/notes/n2",
+          "query": "",
+          "status": 404,
+          "mock": 0
+        }
+      ],
+      "calls": [],
+      "delivered": [],
+      "mocked": [],
+      "used": [0],
+      "snapshot": {
+        "last": {
+          "src/main.rs": [129, 157, 158, 159, 160, 163, 164, 165, 166, 180]
+        },
+        "total": {
+          "src/main.rs": {
+            "lines": 75,
+            "ran": 71,
+            "partly": [
+              [62, "let kept = state::get(request).await?;"],
+              [90, "audit::record(event).await?;"]
+            ],
+            "not_run": [
+              [172, ".map_err(|e| Error::Handler(e.to_string()))?;"],
+              [175, ".map_err(|e| Error::Handler(e.to_string()))?;"]
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "refused": false
+}

@@ -1,8 +1,8 @@
 // Copyright Motia LLC and/or licensed to Motia LLC under one or more
 // contributor license agreements. Licensed under the Elastic License 2.0.
 
-//! Request and response types of the sixteen ephemeral `sandbox::*` operations. Handlers and
-//! runner traits live in the adapter.
+//! Request and response types of the ephemeral `sandbox::*` operations, but the two
+//! `network::*` ones, which are in `network.rs`. Handlers and runner traits live in the adapter.
 
 use crate::channel::StreamChannelRef;
 use schemars::JsonSchema;
@@ -46,6 +46,12 @@ pub struct CreateRequest {
     /// path expects before invoking the launcher.
     #[serde(default)]
     pub env: EnvShape,
+    /// The boundary of the sandbox: one of the `boundaries` that `adapter::info` lists, such as
+    /// `"vm"` or `"jail"`. The adapter's default (the first listed) when omitted. One it does not
+    /// offer on this host returns S305. Since contract 1.7; an older adapter ignores it and makes
+    /// a VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<String>,
 }
 
 fn create_request_example() -> serde_json::Value {
@@ -61,6 +67,9 @@ fn create_request_example() -> serde_json::Value {
 pub struct CreateResponse {
     pub sandbox_id: String,
     pub image: String,
+    /// The boundary the sandbox runs in. Since contract 1.7; an older adapter sends none: a VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -260,6 +269,9 @@ pub struct SandboxSummary {
     /// Execs this sandbox would admit before returning S003.
     pub exec_slots_free: u32,
     pub stopped: bool,
+    /// The boundary the sandbox runs in. Since contract 1.7; an older adapter sends none: a VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

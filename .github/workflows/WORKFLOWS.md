@@ -35,6 +35,7 @@ The workflows are organized into two categories:
    license-check.yml ◄── push to main / PRs
    supply-chain.yml ◄── push to main / PRs / weekly schedule
    checklist-checker.yml ◄── PR license agreement / comments
+   fx-release-proof.yml ◄── manual dispatch / push to fx-release-proof/**
 
    alpha-release ◄── manual dispatch from a feature branch
         │  bumps + tags iii-alpha/v* (isolated; never touches main)
@@ -67,6 +68,7 @@ Runs the full test suite across the monorepo. Cancels in-progress runs for PRs.
 | `unused-deps-python` | — | deptry in each uv project's locked environment (the `dev` extra counts as development dependencies). Warning only |
 | `unused-deps-go` | — | `go mod tidy -diff` in each Go module except `testdata/`. Warning only |
 | `engine-build-matrix` | — | Cross-platform build validation (macOS, Windows, Linux, musl) |
+| `fx-generate-e2e-linux` | — | Steps 1 to 4 of `engine/tests/fx_generate_e2e.rs` on the host, with iii-hq/workers `feat/effects` checked out and `III_FX_E2E_REQUIRED=1` (a missing input fails, not skips) |
 | `sdk-node-ci` | `engine-build` | Build + test `@iii-dev/helpers`, type check, build, start engines, run `iii-sdk` tests |
 | `sdk-node-browser-ci` | `engine-build` | Type check, build, unit tests, start engine, run `iii-browser-sdk` integration tests |
 | `sdk-python-ci` | `engine-build` | Lint (ruff), type check (mypy), start engine, run pytest. Matrix: Python 3.10/3.11/3.12 |
@@ -354,6 +356,22 @@ Dependabot (`.github/dependabot.yml`) opens weekly grouped update PRs for Cargo,
 Requires external contributors to acknowledge the Apache 2.0 contributor license agreement before merge. Contributors can satisfy the gate by checking the license box in the PR description or by replying with the exact acknowledgement phrase posted by the bot. iii organization members are skipped regardless of repository permission, but must leave the license box unchecked: an org member who checks it fails the `license-agreement` status until it is unchecked.
 
 The workflow posts a sticky PR comment and publishes the `license-agreement` commit status on the PR head SHA. Branch protection should require the `license-agreement` status context.
+
+### `fx-release-proof.yml` — Sealed Worker Release Proof
+
+**Triggers:** manual dispatch (`iii_ref`, `workers_ref`, `state_version`), push to a branch named `fx-release-proof/**`
+
+Builds iii and iii-hq/workers at the two refs and runs the release proof of sealed workers (iii fx) on GitHub-hosted runners. A push run has no inputs: it takes `PUSH_III_REF`, `PUSH_WORKERS_REF` and `PUSH_STATE_VERSION` from the workflow `env` of the pushed branch. Without a `state` version, C15 is gated and the comparison fails: a release proof needs it. `workflow_dispatch` is offered only once the file is on the default branch.
+
+| Job | What it does |
+|-----|--------------|
+| `selftest` | Offline checks of the driver: shell syntax, unit tests, a dry run of each lane |
+| `refs` | Resolves each ref to a commit with `git ls-remote` |
+| `build` | One job per arch (`ubuntu-24.04`, `ubuntu-24.04-arm`): `driver/build.sh` builds the engine, the sandbox adapter as a release build (`embed-init,embed-libkrunfw`, `III_RELEASE_BUILD=1`, with `iii-jail` and `iii-door`) and the Python SDK wheels |
+| `proof` | One job per lane: `x86_64-vm` and `x86_64-jail` are the claimed platforms; `aarch64-jail` is extra evidence and does not fail the run. `driver/fxproof.py run` uploads one JSON report and the logs |
+| `compare` | `driver/compare.py`: the claimed lanes must pass, see their own boundary, and agree on the sealed request and the decisions |
+
+The driver changes the runner (sudo, `/srv/fxproof`, the mode of `/dev/kvm`, the root step) and refuses to run outside a GitHub-hosted runner. The root step is the one a release user runs, `sudo <adapter folder>/iii-door install`, plus `--trust-key` for a signing key that the proof job makes: `driver/sign.sh` signs the adapter and `iii-jail` with stock `openssl` in the release format (`.iii-sig` files beside the adapter), and the private key is deleted before any worker runs. No secret is involved. Before the step, the driver plants the files and loaded AppArmor profiles of the v1 root step (`iii-jail install`), and C2 checks that the step unloads and removes them and that the running adapter takes the step with no restart. The driver and the test project live in `.github/fx-release-proof/`.
 
 ---
 

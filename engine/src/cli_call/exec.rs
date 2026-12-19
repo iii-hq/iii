@@ -422,12 +422,16 @@ fn report_call_error(error: Error) -> CallCliError {
             code,
             message,
             stacktrace,
+            details,
         } => {
-            let err_obj = serde_json::json!({
+            let mut err_obj = serde_json::json!({
                 "code": code,
                 "message": message,
                 "stacktrace": stacktrace,
             });
+            if let Some(details) = details {
+                err_obj["details"] = serde_json::Value::Object(*details);
+            }
             let rendered = if std::io::stderr().is_terminal() {
                 serde_json::to_string_pretty(&err_obj)
             } else {

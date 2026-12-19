@@ -158,7 +158,7 @@ iii call compose::stop    --namespace dev
 | ------------------------ | ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | `compose::up`            | `file`, `container`, `frozen`, `stderr`                                                   | An operation result; with `stderr`, its progress first.                                         |
 | `compose::down`          | `file`, `container`, `stderr`                                                             | An operation result; with `stderr`, its progress first.                                         |
-| `compose::status`        | `file`                                                                                    | Namespace, file, state directory, daemon pid, host targets, worker states.                      |
+| `compose::status`        | `file`                                                                                    | Namespace, file, state directory, daemon pid, host targets, worker states; or `PROJECT_BUSY`.   |
 | `compose::ps`            | `file`                                                                                    | The daemon pid and the operating-system processes of its projects.                              |
 | `compose::logs`          | `file`, `container`, `cursors`, `tail`, `stream`, `wait_ms`, `follow`, `stdout`, `stderr` | Bounded stdout/stderr entries and one cursor per worker; with streams, the lines as text.       |
 | `compose::list`          | nothing                                                                                   | The daemon name, namespace, pid, host targets, and every project it holds.                      |
@@ -238,6 +238,7 @@ their latest count. A client that was away reads there what it missed, warnings 
 | `waiting`                                                                      | A worker the operation will start, before anything moves.                                                                                                                                                                                                                                                                 |
 | `downloading`                                                                  | A registry artifact is arriving: `current` of `total` bytes. Sent when the download starts, then at most every 250 ms, and once more with `current` equal to `total` once its digest matched and it is unpacked. `current` never goes back, even when a download is retried. An artifact in the package cache sends none. |
 | `updating`, `installing`, `configuring`, `building`, `registering`, `starting` | A worker on its way: moving to its new version, installing, reading its configuration, building, waiting for its registration, starting.                                                                                                                                                                                  |
+| `sealing`                                                                      | A sealed worker whose run starts: the adapter prepares and boots it.                                                                                                                                                                                                                                                      |
 | `stopping`, `removing`                                                         | A worker on its way out.                                                                                                                                                                                                                                                                                                  |
 | `ready`, `updated`, `unchanged`, `built`, `skipped`, `stopped`, `removed`      | Where a worker ended.                                                                                                                                                                                                                                                                                                     |
 | `failed`, `rolled_back`                                                        | A worker failed, or was put back as it was.                                                                                                                                                                                                                                                                               |
@@ -264,10 +265,12 @@ iii call compose::up frozen=true
 | Field       | Description                                                                                  |
 | ----------- | -------------------------------------------------------------------------------------------- |
 | `file`      | The project to start.                                                                        |
-| `container` | Starts that worker and the workers it depends on, and nothing else.                          |
+| `container` | Starts that worker and the workers it depends on, and nothing else. Of an edit of the file, it restarts only those workers, and the VMs of a sandbox adapter among them; it removes every worker that the file no longer declares. |
 | `frozen`    | Requires a current lock for the selected compose file and does not resolve package selectors when `true`. |
 
-Workers that are already ready stay as they are. A container with no build yet gets
+`compose::up` reads the compose file again and applies an edit of it first: see
+[Applying an edit of the compose file](#applying-an-edit-of-the-compose-file). Workers that are
+ready and did not change stay as they are. A container with no build yet gets
 [its first build](../understanding-iii/compose#the-first-build) before it runs.
 
 #### compose::up failures
@@ -297,9 +300,24 @@ containers:
 ```
 
 A worker is not required by default: its failure is listed in `not_required_failures`, and the
-operation still returns `status: ok` with no top-level `error`. A required failure ends the operation
-with `PROJECT_DID_NOT_START` and rolls back the partial start in reverse dependency order. See
-[Saying it in the file](../understanding-iii/compose#saying-it-in-the-file).
+operation still returns `status: ok` with no top-level `error`. A required failure fails the
+operation and rolls back the partial start in reverse dependency order. The failure carries the code
+of the worker that failed, such as `STARTUP_TIMEOUT` or `FX_SEAL_CONFIG_SHARED`:
+
+- Without a stream (an SDK, the ADE, or `iii call --no-follow`), `compose::up` and a
+  `compose::restart` of the project answer `status: failed` with that code in `error`, and
+  `iii call --no-follow` exits with `0`. A `compose::restart` of one required worker answers the
+  same, rolls nothing back, and leaves the worker `failed`.
+- From `iii call` with progress, the call exits with `1` and prints that code, as
+  [Progress from `iii call`](#progress-from-iii-call) says.
+
+See [Saying it in the file](../understanding-iii/compose#saying-it-in-the-file).
+
+`PROJECT_DID_NOT_START` is only the error of `iii compose --up`, for the project it starts with
+Compose. When a required worker fails there, the command stops Compose, its workers, and the engine
+it started, and exits with `1` and `PROJECT_DID_NOT_START`. The progress above that error names the
+worker and its own code. The start of a new binary in an engine update is the exception: the update
+decides, as [Rollback](#rollback) says.
 
 #### Retrying a worker that fails
 
@@ -408,6 +426,7 @@ A container object accepts these fields:
 | `environment`     | Environment variables with string values.                                                                                     |
 | `env_file`        | List of environment file paths, relative to the compose file.                                                                 |
 | `startup_timeout` | Maximum wait for worker registration, such as `30s`.                                                                          |
+| `fx`              | `stale`: over the file's `fx.stale`. See [A stale `interface.json`](#a-stale-interfacejson).                                  |
 
 The container key is the last part of the worker name or path: `ade` for the private worker
 `@acme/ade` (see [Private workers](./workers-registry#private-workers)). A selector such as
@@ -440,6 +459,16 @@ iii call compose::up frozen=true
 Commit the lock so development, CI, and deployments use the same package content. Files that differ
 only by extension share one lock; use different stems when you need independent locks. See
 [The package lock](../understanding-iii/compose#the-package-lock).
+
+For a package of the default registry, the lock also records `author`: the handle of the
+organization that owns the worker. A lock entry without an author gives the worker the ceiling
+`self-declared` (see [`fx` fields](#fx-fields)), and each start prints a warning. `--frozen` still
+starts from it. To record the author, update the worker, then restart it:
+
+```bash
+iii call compose::update worker=state
+iii call compose::restart worker=state
+```
 
 ### Removing a worker
 
@@ -478,7 +507,7 @@ included, keep running. A restart never runs `scripts.build`.
 # Restart one worker.
 iii call compose::restart worker=state
 
-# Restart the whole project, about the same as compose::down followed by compose::up.
+# Restart the whole project: compose::down, then compose::up from the file read again.
 iii call compose::restart
 ```
 
@@ -489,6 +518,90 @@ iii call compose::restart
 
 Restarting the sandbox adapter (`worker=sandbox-libkrun`) also restarts every VM worker it runs.
 See [Restarting the sandbox adapter](../understanding-iii/compose#restarting-the-sandbox-adapter).
+
+#### Applying an edit of the compose file
+
+Compose holds a project's compose file as it read it when it loaded the project, and it does not
+watch the file. An edit of the file by hand, such as a new `environment` value, does not reach a
+running worker until a call reads the file again. To apply the edit, run `compose::up`:
+
+```bash
+iii call compose::up
+```
+
+`compose::up` reads the file again and checks all of it before it stops anything. A file that does
+not load is refused with the error of a load, such as `INVALID_COMPOSE_FILE` or
+`UNKNOWN_DEPENDENCY`, and every worker keeps running. Then `compose::up` compares each worker's
+declaration in the file with the declaration that Compose holds:
+
+| In the file on disk                      | What `compose::up` does                                                                             |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| The worker, with the same declaration    | Nothing: the worker keeps running.                                                                  |
+| The worker, with a changed declaration   | Stops the running worker, then starts it from the new declaration. Dependencies restart first.      |
+| A worker that Compose does not hold      | Starts the worker.                                                                                  |
+| No entry for a worker that Compose holds | Stops the worker and removes it from the project, as `compose::remove` does. |
+
+Then Compose holds the new file, and `compose::up` starts every declared worker that does not run.
+
+The removal of a worker that has no entry stops the worker, deletes its build folder
+`.iii/build/<key>/`, and destroys its VM. The data of the VM stays. `docker compose up` keeps such
+a container running, and removes it only with `--remove-orphans`. To keep a worker, keep its entry
+in the file.
+
+- A changed declaration is a change of any key of the worker's entry, or of a file-level value
+  that the worker takes: `startup_timeout`, `required_default`, `fx.stale`, `fx.tiers`, and the
+  grade ceiling that `fx.trust.authors` gives the worker. A changed `stop_timeout` restarts no
+  worker: it applies to the next stop.
+- A new value in an `env_file`, and a change in the worker's own files, such as its code or its
+  `interface.json`, are not a change of the declaration. They apply at the worker's next start, such
+  as `compose::restart worker=<key>`.
+- A changed worker that does not run, such as a `failed` worker, is not stopped. It starts from the
+  new declaration when `compose::up` starts it.
+- The restart of a worker does not restart the workers that start after it, as
+  `compose::restart worker=<key>` does not.
+- `compose::up container=<key>` restarts only the changed workers among that worker and the workers
+  it depends on. Another changed worker keeps running its previous declaration until a
+  `compose::up` that starts it, such as `compose::up` without a container. The removal of a worker
+  that has no entry applies all the same. When the edit restarts or removes a sandbox adapter,
+  `compose::up` also starts the VMs that the adapter hosted again.
+- When the change gives a worker a new package `version`, Compose builds the new package while the
+  worker still runs, as `compose::add` does. When that build fails, the worker keeps running on its
+  previous build and declaration, the call fails with `BUILD_FAILED`, and the next `compose::up`
+  tries again. A VM worker whose sandbox adapter restarts in the same call cannot keep running: it
+  builds when it starts again, and stays down when that build fails.
+- When the restart of a changed worker fails, the worker stays `failed`, and the same `compose::up`
+  does not start it again. A worker that is not required is named in `not_required_failures`. A
+  required worker fails the call with its code, as a `compose::restart` of that worker does, the
+  workers that start after it do not start, and nothing is rolled back.
+- When a `compose::up` is cancelled before it restarts a changed worker, that worker keeps running
+  its previous declaration, and the next `compose::up` restarts it.
+- A sealed worker that changed gets a new sealed run with a new seal: see
+  [A sealed worker](#a-sealed-worker). The live run never changes.
+
+A change that applies to the whole project and not to one worker is refused before anything stops:
+
+| Change                  | Code                       | To apply it                                            |
+| ----------------------- | -------------------------- | ------------------------------------------------------ |
+| The project `namespace` | `PROJECT_RESTART_REQUIRED` | Restart the whole project: `iii call compose::restart` |
+| The `engine:` section   | `ENGINE_RESTART_REQUIRED`, or `ENGINE_SECTION_REQUIRES_MANAGED_START` when Compose uses an engine that it did not start | Start Compose again                                    |
+
+Other calls that read the file:
+
+- `compose::restart` without a worker stops the project, reads the file again, and starts the
+  project from it. It refuses a file that is not YAML before it stops anything, but a file that
+  parses and does not load leaves the project stopped: check the file with `compose::validate`
+  first.
+- A new start of Compose, such as `iii compose --up`, also reads the file.
+- `compose::restart worker=<key>` restarts the worker from the declaration that Compose holds. It
+  does not apply an edit of the file, as `docker compose restart` does not. It reads the file only
+  to check it and to resolve its packages, and it fails when the file does not load. Each start
+  reads its `env_file` again.
+- When `compose::add` or `compose::remove` changes the file, Compose then holds the file as it is
+  on disk, with that change. The call starts, restarts, or stops the workers its change touches,
+  then starts every declared worker that is not running, from that file. An edit by hand of another
+  running worker applies at that worker's next start: as Compose then holds the edited declaration,
+  `compose::up` does not restart the worker.
+- A `compose::update` that restarts the project reads the file again.
 
 ### Updating workers
 
@@ -820,7 +933,16 @@ iii call compose::status --namespace dev file=./worker-compose.yaml
 
 Each worker has its `state`, `version` (the locked version, or `local` for a `path://` worker),
 `requested` selector, `pid`, `owned`, `log_path`, and `last_error` when there is one. `owned` is
-`false` for a worker the daemon knows about but did not start. See
+`false` for a worker the daemon knows about but did not start. A [sealed worker](#a-sealed-worker)
+with a run also has `boundary`: `vm` or `jail`, as the adapter's receipt states, until Compose
+revokes the seal of the run. With `boundary: jail`, it also has `vm_unavailable`: why the run is
+not in a VM, as the adapter said after the run became ready (see
+[In a jail and not in a VM](#in-a-jail-and-not-in-a-vm)). A worker that had a sealed run also has
+`sealed_run`: the `{vm_id, instance, seal_id}` of its last run that became ready (the
+`sealed run ready` line). It stays after that run ends or fails to register, until another run of
+the worker becomes ready, or until Compose forgets the worker (`compose::remove`, or a stop of the
+daemon). See
+[Read the refusals of a run](#read-the-refusals-of-a-run) and
 [What compose::status reports](../understanding-iii/compose#what-composestatus-reports).
 
 ```json
@@ -848,10 +970,71 @@ Each worker has its `state`, `version` (the locked version, or `local` for a `pa
       "pid": 81240,
       "owned": true,
       "log_path": "/srv/app/.iii/compose/default/logs/api.log"
+    },
+    {
+      "container": "orders",
+      "state": "ready",
+      "version": "local",
+      "owned": true,
+      "log_path": "/srv/app/.iii/compose/default/logs/orders.log",
+      "boundary": "jail",
+      "vm_unavailable": "missing KVM device",
+      "sealed_run": {
+        "vm_id": "3f1c9a0e5b7d4c2a8e6f0b1d9c7a5e3f",
+        "instance": 1,
+        "seal_id": "9a4e2c7b1f0d8e6a5c3b2a1f0e9d8c7b"
+      }
     }
   ]
 }
 ```
+
+#### While a change holds the project
+
+An `up`, another change, or a supervised restart holds the project until it ends, through the
+builds, image pulls, and starts of its workers. That can take minutes. `compose::status` waits up to
+2 seconds for a current snapshot. When the project is still held, the call fails with `PROJECT_BUSY`
+and gives no rows that are older than a current snapshot. The `details` of the error say what holds
+the project:
+
+| Field          | Description                                                                                                                                                                                                                                |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `file`         | The project's compose file.                                                                                                                                                                                                                |
+| `function`     | The change that runs on the project, such as `compose::up`. Absent when none runs, as in a supervised restart.                                                                                                                             |
+| `operation_id` | Its operation, when a client can follow it. An `up`, `down`, or `restart` called without a progress stream has none.                                                                                                                       |
+| `elapsed_ms`   | How long the operation has run. Present with `operation_id`.                                                                                                                                                                               |
+| `containers`   | Each worker's latest progress event in the operation: `container`, `phase` (see [Following an operation](#following-an-operation)), `detail`, `elapsed_ms` (when its latest event was sent), and `current` and `total` while it downloads. |
+
+```json
+{
+  "code": "PROJECT_BUSY",
+  "message": "compose::up is running on /srv/app/worker-compose.yaml (operation compose:7f1c): api ready, state building; call compose::status again, or follow the operation with compose::operation",
+  "details": {
+    "file": "/srv/app/worker-compose.yaml",
+    "function": "compose::up",
+    "operation_id": "compose:7f1c",
+    "elapsed_ms": 312480,
+    "containers": [
+      {
+        "container": "api",
+        "phase": "ready",
+        "detail": "registered with engine",
+        "elapsed_ms": 5610
+      },
+      {
+        "container": "state",
+        "phase": "building",
+        "detail": "no build yet; running scripts.build",
+        "elapsed_ms": 110
+      }
+    ]
+  }
+}
+```
+
+Call `compose::status` again: it answers with rows once the change ends. To see each step while it
+happens, follow the operation with `compose::operation operation_id=<id> events=true` or observe
+`compose::on-operation-progress`.
 
 #### Worker states
 
@@ -1050,6 +1233,7 @@ containers:
 | `stop_timeout`     | string  | `10s`   | Grace between the polite stop and the forced kill.                                            |
 | `required_default` | boolean | `false` | Fallback for workers that omit `required`. An explicit worker value wins.                     |
 | `engine`           | map     | absent  | Present when this Compose invocation owns and configures the engine.                          |
+| `fx`               | map     | absent  | What Compose trusts and compares (iii fx). See [`fx` fields](#fx-fields).                     |
 | `containers`       | map     | empty   | Project workers. May be empty only when `engine:` is present.                                 |
 
 ### Engine fields
@@ -1095,6 +1279,520 @@ and starts no engine of its own, even with `--up`. Only the compose file can giv
 to own, and only `--up` takes it: an `engine:` section carries the engine's whole configuration, not
 only an address.
 
+### `fx` fields
+
+```yaml
+fx:
+  trust:
+    authors: [acme, mozilla]
+  stale: warn
+```
+
+| Field           | Type            | Default | Description                                                                                      |
+| --------------- | --------------- | ------- | ------------------------------------------------------------------------------------------------ |
+| `trust.authors` | list of strings | empty   | Registry author handles, each matching `^[a-z0-9][a-z0-9-]{0,38}$`. `iii` is trusted without it. |
+| `stale`         | string          | `warn`  | `warn`, `refuse`, or `ignore`. See [A stale `interface.json`](#a-stale-interfacejson).           |
+
+Compose gives each worker it starts a ceiling: the highest grade (iii fx) that its functions can
+have. The engine uses the lower of a function's grade in `interface.json` and this ceiling. See
+[`interface.json`](../reference/fx-check#interfacejson) for the grades.
+
+| Worker                                                                    | Ceiling         |
+| ------------------------------------------------------------------------- | --------------- |
+| `path://`                                                                 | `confirmed`     |
+| `package://` of the default registry, lock author `iii`                   | `confirmed`     |
+| `package://` of the default registry, lock author in `fx.trust.authors`   | `confirmed`     |
+| `package://` of the default registry, another lock author or no author    | `self-declared` |
+| `package://` of another registry, any author                              | `self-declared` |
+
+The compare is exact: `anthony-iii` is not `iii`. The author is the one that the lock records. See
+[Package lock](#package-lock). A key under `fx` other than `trust.authors` and `stale`, a value of
+`trust.authors` that is not a handle, or a value of `stale` other than `warn`, `refuse`, and
+`ignore` fails with `INVALID_COMPOSE_FILE`.
+
+Compose sets the ceiling when the worker starts. After you change `fx.trust.authors`, restart the
+worker: `iii call compose::restart worker=<name>`.
+
+#### Worker tiers
+
+A worker entry's `fx.tiers` assigns named tiers to the worker. See
+[Worker tiers](../reference/engine-protocol#worker-tiers) for the tiers and how the engine applies
+them. Compose puts the tiers in `III_FX`, and the worker's SDK sends them to the engine when the
+worker registers. An SDK before iii fx ignores `III_FX`.
+
+Compose checks each worker with `fx.tiers` when it starts it: with `compose::up`, after an edit of
+the file, with `compose::restart`, and with a `restart:` attempt. After the worker registers, within
+its `startup_timeout`, Compose reads the worker's `fx` with `engine::workers::info`. When the engine
+holds no tiers for the worker, Compose stops the worker, and the start fails with
+`FX_TIERS_NOT_APPLIED`:
+
+```text
+container 'reports': FX_TIERS_NOT_APPLIED: worker reports has fx.tiers [read-only, reports-readonly] but did not apply them: its iii SDK is too old. Update the worker to an iii SDK with iii fx, or remove fx.tiers.
+```
+
+The worker is `failed`, and `compose::status` shows the error in its `last_error`. No `restart:`
+attempt follows. To start the worker, update it to an iii SDK with iii fx, or remove `fx.tiers` from
+its entry. Then run `iii call compose::up`.
+
+Compose does not check a worker without `fx.tiers`. A sealed worker passes the check: the engine
+takes its tiers from the seal, not from its SDK. An engine before iii fx holds no tiers for any
+worker, so on such an engine each worker with `fx.tiers` fails with `FX_TIERS_NOT_APPLIED`.
+
+<Warning>
+  A worker whose SDK ignores `III_FX` runs without its tiers for a short time: from its registration
+  until Compose stops it. This time is at most one readiness poll (200 ms) and two engine calls,
+  `engine::workers::list` and `engine::workers::info`, then the stop of the worker. The stop waits
+  up to `stop_timeout` for the worker, then up to `stop_timeout` again for the other processes of
+  its group. On a busy engine, each call can take up to 10 seconds. The tiers do not limit the calls
+  that the worker makes or serves in this time.
+</Warning>
+
+#### A stale `interface.json`
+
+At each start of a `path://` worker, Compose compares the [`source`](../reference/fx-check#source)
+of its `interface.json` with the files of the worker folder now. The compare runs after the build
+and `pre_run`, as they can write the file. The worker's `fx.stale`, else the file's `fx.stale`, says
+what happens when the file is older than its source, or when the compare cannot run (a file that is
+not JSON, for example):
+
+| `fx.stale` | Result                                                                                     |
+| ---------- | ------------------------------------------------------------------------------------------ |
+| `warn`     | The worker starts. The compose output shows a warning that names the changed files.        |
+| `refuse`   | The worker does not start: `INTERFACE_STALE`. When its `pre_run` ran, its `post_run` runs. |
+| `ignore`   | Compose does not compare.                                                                  |
+
+```yaml
+fx:
+  stale: refuse
+containers:
+  orders:
+    worker: path://./orders
+  notes:
+    worker: path://./notes
+    fx:
+      stale: warn
+```
+
+Here `orders` does not start with a stale file, and `notes` starts with a warning. The warning and
+`INTERFACE_STALE` give the command that writes the file again:
+`iii call fx::check file=<compose file> path=<worker folder>`. These workers are not compared:
+
+- A `package://` worker: the digest of its package is the proof of its files.
+- A `path://` worker with no `interface.json`, or with one that has no `source`.
+
+The engine gets no warning. The worker's `fx` group takes only `stale` and `sealed`: another key
+fails with `INVALID_COMPOSE_FILE`.
+
+#### A sealed worker
+
+`fx.sealed: true` runs a worker only behind a seal. The sandbox adapter starts it in a VM or a jail,
+and the adapter selects which. The seal lets the worker reach only what its `interface.json`
+declares. The worker never runs without the seal: when Compose cannot seal it, it does not start.
+The key is a worker's own; the file's `fx` group does not take it.
+
+```yaml
+engine:
+  url: ws://127.0.0.1:49134
+containers:
+  # The project's sandbox adapter. It must offer worker.seal: see the table below.
+  sandbox-libkrun:
+    worker: package://api.workers.iii.dev/sandbox-libkrun
+    version: "^0.5"
+  orders:
+    worker: path://./orders
+    start_after: [sandbox-libkrun]
+    fx:
+      sealed: true
+    scripts:
+      build: iii call sandbox::build worker=orders
+      run: iii call sandbox::start worker=orders
+```
+
+| Requirement                                                                                                                                                                                                                                           | Otherwise                      |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| The worker runs in a VM: `scripts.build` is `iii call sandbox::build`. `scripts.run` is exactly `iii call sandbox::start`, or that command with `worker=<name>`, where `<name>` is the container's key. It has no other argument, such as `command=`. | `FX_SEALED_NEEDS_VM`           |
+| The worker is not the sandbox adapter.                                                                                                                                                                                                                | `FX_SEALED_ADAPTER`            |
+| `environment` does not set `III_TOKEN`.                                                                                                                                                                                                               | `FX_SEALED_RESERVED_ENV`       |
+| The file has an `engine:` section, so Compose starts the engine.                                                                                                                                                                                      | `FX_SEAL_NEEDS_MANAGED_ENGINE` |
+| The adapter has contract 1.8 and the `worker.seal` feature.                                                                                                                                                                                           | `FX_SEAL_ADAPTER_UNSUPPORTED`  |
+
+Both sealed boundaries, VM and jail, need a delegated cgroup v2 parent on the host, with the `cpu`,
+`memory`, and `pids` controllers. Without it, the adapter does not offer `worker.seal`. The adapter
+gives its reasons in `seal_unavailable` of its `adapter::info`, and `FX_SEAL_ADAPTER_UNSUPPORTED`
+lists them, for example `cgroup: no delegated cgroup v2 parent with cpu memory pids`. The error
+shows at most 8 reasons, each one cut to 200 characters. `iii call sandbox::adapter::info` shows
+them in `info.seal_unavailable` before any start.
+
+On a Linux host that restricts unprivileged user namespaces (Ubuntu 24.04 and later), both sealed
+boundaries also need the root step, once per machine:
+`sudo <folder of the adapter>/iii-door install`. Without it, the adapter does not offer
+`worker.seal`, its reason in `seal_unavailable` gives that command, and the sealed worker fails with
+`FX_SEAL_ADAPTER_UNSUPPORTED` before its build. See
+[The root step](../creating-workers/sandboxes#the-root-step).
+
+At each start, after the build, `pre_run`, and the compare, Compose makes the seal from
+`interface.json`, the worker's variables, and its configuration:
+
+- **Network.** The addresses of the effects, IPv4 only, at most 4096, and the engine's sealed
+  listener. No other address of the engine or of the host's loopback: no port of an
+  `iii-worker-manager` listener of the engine, on any host. Such an address fails the start with
+  `FX_SEAL_OPERATOR_PLANE`, which names each one (at most 8, then a count) by its host and port, the
+  variable or configuration key that gives it (or the place in `interface.json`), and why, for
+  example `127.0.0.1:18104 from env RW_LOOP_URL (the host's loopback)`. A listener with `port: 0`
+  binds a port Compose cannot know, so a sealed start fails with `FX_SEAL_OPERATOR_PLANE`.
+- **Files and folders.** The paths of the effects. A file or a folder is read-only, or writable when
+  an effect writes or deletes in it. Compose merges the grants by path: a path that is read and
+  written is one writable grant, and a grant inside a granted folder is not sent, as the folder
+  covers it. So a read-only folder or file inside a writable folder is writable in the run, and the
+  adapter gets no grant inside another. A writable grant inside a read-only folder that Compose
+  sends, one path granted as a file and as a folder, and a path inside a file grant are refused with
+  `FX_SEAL_NOT_COMPILED`. The adapter's `adapter::info` gives its limits in
+  `seal_limits`: a writable folder needs `writable_folders`, and a cap on files or folders applies
+  only when the adapter states one. A current adapter states no fixed cap. An adapter without
+  `seal_limits` takes one read-only folder alone, or at most 64 files.
+- **Protected files.** No grant is, holds, or is in the compose file, its lock, an `env_file`,
+  `.iii`, the project's state directory when `III_COMPOSE_STATE_DIR` moves it, that state root, or
+  `~/.iii`. Compose compares the path of the grant and the identity of each file and folder on
+  that path. A grant with a symbolic link on its path is refused. A file grant that is a protected
+  file through a hard link, or that has a second hard link, is refused. Compose does not look into
+  a granted folder: a hard link in it to a protected file is not found.
+
+Compose gives the sandbox adapter container two variables that bound what a VM may mount.
+`III_SANDBOX_HOST_ROOTS` lists the host directories a VM may mount from: the compose file's
+directory, the package cache, and the directory of each `path://` VM worker.
+`III_SANDBOX_PROJECT_ROOT` is the host root that holds the project; sealed mounts must be inside it.
+An adapter that does not know it needs exactly one host root for sealed mounts. Compose leaves
+`III_SANDBOX_PROJECT_ROOT` unset when the compose file's directory is not a host root, because its
+path holds a path separator. Neither variable can be declared in the compose file.
+
+The worker gets its own variables (`environment` and `env_file`) without `III_*` names, and
+`III_COMPOSE_DIR`, `III_CONFIG_NAME`, `III_NAMESPACE`, and `III_TOKEN`. It connects to the engine
+only through the sealed listener, with `III_TOKEN`. The build runs without a seal, as for every VM
+worker.
+
+The seal opens only these functions to the worker:
+
+- The functions that workers registered in its namespace, except an HTTP function, a function of the
+  Compose daemon (`compose::*`), and a function of a sandbox adapter.
+- In `default`, what an SDK needs: `engine::workers::register`, `engine::channels::create`,
+  `engine::functions::list`, `engine::functions::info`, `engine::fx::check`, `engine::log::*`, and
+  `engine::baggage::*`.
+- `engine::workers::list`, in `default`. The worker sees every connected worker: its connection id,
+  name, description, version, namespace, runtime, OS, isolation, status, address, connect time,
+  function count, and the number of calls it runs now.
+- `configuration::get`, `configuration::ensure`, and `configuration::set`, only with `id` equal to
+  `III_CONFIG_NAME`: the worker's own entry, through the configuration functions of the engine. A
+  `configuration::ensure` whose `initial_value` holds a `${VAR}` reference is refused: a read of the
+  entry would fill it from the engine's environment. A `configuration::ensure` of an entry that
+  exists replaces its name, description, schema, and metadata, and notifies consumers. So the
+  worker sets the schema of its own entry: a later `configuration::set` must match it. A
+  `configuration::set` whose `value` holds a `${VAR}` reference that `config_override` does not
+  write, as the same string at the same path, is refused with `FX_SEAL_CONFIG_REFERENCE`, before
+  the engine checks the value against the schema. The message gives the path and the variable
+  names, never a value. So a worker that reads its value with `raw: true` and writes it back, as
+  `storage::saveBucket` does, keeps the operator's references and adds none.
+  A `configuration::ensure` or `configuration::set` of the entry through a queue (`Enqueue`) is
+  refused: the queue runs it later, with no caller to check. `configuration::register` and
+  `configuration::migrate` stay closed: a worker seeds its entry with `configuration::ensure`, and
+  Compose migrates the entry before the start.
+- `configuration::on-updated`, only as the source of an observer, never as a call. The engine
+  narrows the observer to the events of the `III_CONFIG_NAME` entry, whatever filters it gives.
+
+Every other function is refused with `FORBIDDEN`, and the refusal names the fx seal. The engine logs
+each refusal at warn with the worker, the function id, and its namespace, once per connection,
+namespace, and function each minute. A run logs at most 32 such lines in a minute, whatever its
+connections. Then one more line says that the rest are not logged for a minute.
+
+`fx::check` gives a warning before the run for each function of the worker that calls an engine
+function that the seal does not open. See
+[Calls that a seal refuses](../reference/fx-check#calls-that-a-seal-refuses).
+
+A sealed worker observes only the functions that the seal opens. So when ADE runs in another
+namespace, the seal refuses the worker's observer of `ade::ui::asset`, and the worker has no ADE
+panel.
+
+The engine fills a `${VAR}` reference in a configuration value from its own environment when the
+worker reads the value. In a sealed run, only the references that the operator writes in
+`config_override` expand, as the same string at the same path. A reference is what the configuration
+worker fills: `${NAME}` or `${NAME:default}`, also as a part of a string or in an array, and nothing
+escapes it.
+
+- At the start, Compose refuses a reference that the package ships as a default, or that the active
+  value of the entry holds (a seed of an earlier unsealed run, an earlier start's injection, or a
+  `configuration::set`), with `FX_SEAL_CONFIG_REFERENCE`, before it delivers the value. The reason
+  gives the path and the variable names, never a value, and the remedy:
+
+  ```text
+  the package default token references ${GH_TOKEN}; to pass it, write token: ${GH_TOKEN} in config_override
+  ```
+
+  So a reference that the worker wrote back (the operator's `${SECRET}` at its path, in a
+  read-modify-write) expands only while `config_override` holds it at that path: when the operator
+  removes it or moves it, the next start is refused, and a read of it in a run is refused (see
+  below). For a stored reference, the reason also says how to drop it: set the entry without it with
+  `configuration::set`. A saved set needs the schema that the worker registers after each engine
+  start, and is refused with `SCHEMA_UNAVAILABLE` before that. A set with `flush: false` needs no
+  schema, and holds until the engine stops or the saved entry changes. An engine restart drops only
+  a value that is not saved, such as the value that an earlier start injected.
+
+- During the run, the engine refuses the worker's `configuration::get` of the entry with `FORBIDDEN`
+  when the value holds another reference, for example one that a `configuration::set` wrote after
+  the start. The message names the fx seal, the path, and the variable names. A read with
+  `raw: true` fills nothing, and is not refused.
+- Compose refuses a sealed worker whose configuration name another container of the project also
+  has, with `FX_SEAL_CONFIG_SHARED`: the starts of that container would write the entry.
+- The engine refuses a sealed start whose configuration name is an entry of the engine itself,
+  the name of an engine module such as `iii-stream`, `iii-observability`, `iii-worker-manager`, or
+  `configuration`, with `FX_SEAL_INVALID`: the worker would read and write the engine's
+  configuration. The default name of container `stream` in namespace `iii` is one. Give the
+  container another `config_name`. Any other name gives the worker that entry: never give a sealed
+  worker the name of an entry that another worker reads, in this project or in another. The
+  engine refuses a second live sealed run with the same name (`FX_SEAL_INVALID`).
+- Default names of two namespaces can be equal: container `c` in namespace `a-b` and container
+  `b-c` in namespace `a` both get `a-b-c`. The first `configuration::ensure` or
+  `configuration::set` of a sealed run claims its entry for its namespace and worker, in the
+  engine entry `iii-fx-sealed-entries`, which a store that saves its entries keeps across engine
+  starts. The engine
+  refuses that write with `FORBIDDEN` while another connected worker has the name as its default
+  name, or while the entry is claimed for another namespace and worker. Once claimed, each `get`
+  (a raw read too), `ensure`, `set`, `register`, and `migrate` of the entry by a worker whose
+  default name it is, and that is not the claim's namespace and worker, gets `FORBIDDEN`, also
+  after the sealed run ends: that worker never reads what the guest wrote. A `migrate` from a
+  claimed entry is refused for every caller. Other callers, such as the operator, keep the entry.
+  The claim stays when the write that made it fails. Give one of the containers a
+  `config_name`. To give the entry back, remove its claim with a `configuration::set` of
+  `iii-fx-sealed-entries` without it. A worker that has the name by an explicit `config_name` is
+  not seen: never give it the name of a sealed worker's entry. The other direction stays: the
+  sealed worker reads what the other worker, or its Compose start, writes to the entry.
+
+A value that the entry stores never gives the seal a grant. The worker may write its own entry, so
+at each start Compose makes the seal from the configuration without the stored value: the package
+defaults, then `config_override`. The worker still gets the whole merge. When the stored value
+changes the value of a key that places a grant (a file, a folder, or an address of an effect),
+the start is refused with `FX_SEAL_NOT_COMPILED`, and the reason names the key, never its value:
+
+```text
+orders::export item 0 (orders:Data): the stored configuration entry changes configuration key `data.dir`, and a value that only the entry holds (written at run time, or left by an earlier start) places no grant; write configuration key `data.dir` in config_override, or set the entry without it
+```
+
+A value that only the entry holds can also come from an earlier start: a key removed from
+`config_override` keeps its value in the entry, and a worker that writes its whole value back saves
+the values of that start. To grant the value, write the key in `config_override`. To drop it, set
+the entry without the key. A key that places no grant, such as a bucket record that the worker
+writes, does not change the seal.
+
+The sealed listener has its own loopback port. Compose selects a free port when it starts the
+engine. When another process takes that port before the engine binds it, the engine stops, and
+Compose starts it again on a different port, at most two more times. Then the start fails with
+`ENGINE_SPAWN_FAILED`.
+
+| Start refused before the worker runs                                    | Code                                      |
+| ----------------------------------------------------------------------- | ----------------------------------------- |
+| `interface.json` does not give a seal                                   | `FX_SEAL_NOT_COMPILED`, with each reason  |
+| The stored entry changes a value that places a grant                    | `FX_SEAL_NOT_COMPILED`, with the key      |
+| An effect writes in a folder, and the adapter grants no writable folder | `FX_SEAL_WRITABLE_FOLDER`                 |
+| More files or folders than the adapter takes                            | `FX_SEAL_MOUNT_SET`                       |
+| A path or bundle worker reads the `worker-clients` folder               | `FX_SEAL_LIBRARY`                         |
+| An IPv6 address, or more than 4096 addresses                            | `FX_SEAL_NETWORK_LIMIT`                   |
+| An address of the engine or of the host's loopback                      | `FX_SEAL_OPERATOR_PLANE`                  |
+| A protected file                                                        | `FX_SEAL_PROTECTED`                       |
+| A `${VAR}` in the configuration that `config_override` does not write   | `FX_SEAL_CONFIG_REFERENCE`, with its path |
+| Another container has the configuration name                            | `FX_SEAL_CONFIG_SHARED`                   |
+| No package identity                                                     | `FX_SEAL_NO_PACKAGE`                      |
+
+These refusals, and the requirements above, are not retried: `restart` does not apply.
+
+A refusal in this table follows `required`. When the worker is not required, `compose::up` and
+`compose::restart` answer `status: ok`, the call exits with `0`, and `not_required_failures` names
+the worker. The code stays in the worker's `last_error`. Set `required: true` to make a refusal fail
+the call. An unconfirmed stop (below) fails the call whatever `required` says.
+
+`restart` applies to the failures that follow, and each attempt is a new sealed start:
+
+- The adapter does not answer `adapter::info`: it is not running, or it restarts:
+  `FX_SEAL_ADAPTER_UNAVAILABLE`. While the engine answers that `adapter::info` is not registered,
+  Compose asks again for up to 10 s before this refusal. No worker code ran.
+- The adapter refuses the sealed start: `FX_SEAL_START_REFUSED`, with the adapter's S-code. No
+  worker code ran. While the engine answers that `worker::start-sealed` is not registered, Compose
+  asks again for up to 10 s before this refusal.
+- The adapter does not answer the sealed start in time: `FX_SEAL_START_REFUSED`. The adapter's lease
+  stops a boot that started. The reason adds `FX_SEAL_STOP_UNCONFIRMED: the boot may still run`.
+  When no attempt follows, the worker stays `failed` and holds that boot as an unconfirmed stop
+  (below), and the operation fails whatever `required` says.
+- A failure after the start: `FX_SEAL_PACKAGE_CHANGED`, an engine code such as `FX_SEAL_BUSY`, or no
+  registration before `startup_timeout`. Compose takes the worker's access away, then stops the run.
+  An answer to the sealed start that does not read, or that names no run of this seal, is
+  `FX_SEAL_RECEIPT`: Compose takes the access away, and stops the run that the answer names only
+  when that run is of this seal. Else it stops nothing, as that run can be another worker's, the
+  adapter's lease stops a boot that started, and the boot is held as for a start with no answer.
+  When Compose stops the run and the adapter confirms that stop, Compose reads the evidence of the
+  run. When the engine did not take the run's receipt in time, or refused it, Compose sends that
+  evidence to the engine, as for the stop of a run (below). When the engine takes it, the failure
+  keeps its code and `restart` applies. Before that point the engine has no run for it: when the
+  evidence holds a refusal, the start fails with `FX_SEAL_EVIDENCE_UNDELIVERED`, and the reason
+  keeps the number of refusals, the first one, and the code that the start had. `restart` does not
+  apply then.
+
+A diagnostic never shows a value of a variable or of the configuration. The one exception is
+`FX_SEAL_OPERATOR_PLANE`: it shows the host and port of each address that it refuses, never the rest
+of the value (the scheme, the user, the password, the path, the query, or the fragment). The
+worker's `last_error` and `compose::status` keep that text.
+
+When the run is ready, Compose prints one line, such as
+`orders: sealed run ready: boundary jail, seal sha256:<hex>`. The boundary is `vm` or `jail`, as the
+adapter's receipt states. The digest is the sha256 of the seal: the same seal gives the same digest.
+The line shows no value of the seal: no address and no path. `compose::status` shows the same
+`boundary` until Compose revokes the seal of the run. A run in a jail on a host with KVM also gets
+a warning: see [In a jail and not in a VM](#in-a-jail-and-not-in-a-vm).
+
+While the worker runs, Compose sends the seal's evidence to the engine every 2 seconds. A call that
+does not answer in time is sent again at the next poll. The run ends, and `restart` applies, when:
+
+- The adapter loses the evidence, or a page of it is not correct: `FX_SEAL_LOST`.
+- The engine refuses a page: its code, unchanged, such as `FX_SEAL_GAP` or `FX_SEAL_INVALID`. A code
+  that Compose does not know is `FX_SEAL_CONTROL`.
+- The engine takes a page with lost events, which makes the run invalid: `FX_SEAL_INVALID`.
+
+When the worker's program ends by itself after it registered, with a code that is not 0 (a crash,
+`exit 3`, a signal), Compose first sends the last evidence of the run to the engine. Then the
+worker is `failed` with `FX_SEAL_WORKLOAD_EXITED`, and `last_error` gives the code, such as
+`ended: FX_SEAL_WORKLOAD_EXITED: the sealed workload exited with code 3`. A code from 129 to 192
+is 128 plus the signal that ended the program, and the reason names it: `exited with code 137
+(128 + signal 9)`. `restart` applies, as for any exit. The adapter gives that evidence only when
+it can prove that it holds every refusal of the run up to its end. When it cannot, for example
+after the adapter restarted, the code is `FX_SEAL_LOST`, or `FX_SEAL_EVIDENCE_UNDELIVERED` when
+Compose sees the end of the run before the page call that fails. When the evidence says that the
+adapter lost events, the code is `FX_SEAL_INVALID`.
+
+The run also ends when the engine cannot write a breach to disk, for a page that it takes or
+refuses: `FX_BREACH_NOT_PERSISTED`. The engine keeps that breach in memory only, so `restart` does
+not apply: look at the run's log, then start the worker with `compose::restart` or `compose::up`.
+Until the engine can write its breach table again, it refuses a sealed start of that worker with the
+same code.
+
+A stop first takes the worker's access away, then stops it, then sends the last evidence. When the
+last evidence does not reach the engine (no answer in time, or a refusal), the worker is `failed`
+with `FX_SEAL_EVIDENCE_UNDELIVERED` and the cause. This is also true for a worker that exits on its
+own, and for a start that fails or is interrupted after its run started: the reason then keeps the
+first cause. That evidence can hold a breach, so `restart` does not apply: look at the run's log,
+then start the worker with `compose::restart` or `compose::up`. When the engine takes or refuses the
+last evidence but cannot write a breach of the worker to disk, the code is
+`FX_BREACH_NOT_PERSISTED`, as above. Before it takes the access away, Compose sends the evidence up
+to that point; a refusal of that page ends the run with its code, as for any page. When the stop in
+`compose::down`, `compose::remove`, the rollback of a failed `up`, or a change, removal or loss of
+the sandbox adapter ends the run with `FX_SEAL_EVIDENCE_UNDELIVERED` or `FX_BREACH_NOT_PERSISTED`,
+that operation reports the code. The `up` after that adapter change still starts the worker. A
+`compose::restart` of the worker or of the adapter, and a change to the worker, also start it, and
+only the daemon log names the code. A stop that the adapter does not confirm leaves the worker
+`failed` with `FX_SEAL_STOP_UNCONFIRMED`, and `restart` does not apply. This is true for the stop of
+a run and for the stop of a start that fails or is interrupted. `compose::down` and
+`compose::remove` then fail with this code, and the rollback of a failed `up` reports the worker
+`failed` with it. A `compose::restart` of the project, and a restart or a remove of the sandbox
+adapter, do not start the worker again, nor the workers that start after it. A change to the worker
+(its entry, a variable, `config_override`, the package, or `interface.json`) restarts it with a new
+seal. When the stop before that restart is not confirmed, the new run does not start. An edit
+restarts a worker before the workers that start after it, and it does not start those again while a
+stop of the worker is unconfirmed, from this edit or from before. An edit of the file by hand
+restarts the worker at the next `compose::up`: see
+[Applying an edit of the compose file](#applying-an-edit-of-the-compose-file). Compose revokes the
+live run as reconfigured and stops it, then starts a new sealed run from the new declaration, with
+every check of a sealed start. When a check refuses the new start, the previous run does not come
+back: the worker stays `failed` with the code, and `required` applies as for a restart.
+
+An unconfirmed stop fails the operation, whatever `required` says. The stop stays unconfirmed until
+the adapter says that the run ended: a later `compose::down`, `compose::remove`, restart, or `up`
+asks the adapter first, and fails with `FX_SEAL_STOP_UNCONFIRMED` until then. The adapter registers
+its functions a moment after it connects, so this ask can come first, as in an `up` after a crash:
+while the adapter is connected and the engine answers that the function asked (`adapter::info`,
+`worker::stop` or `worker::status`) is not registered, Compose asks again for up to 10 s. When the
+function is still not registered after that wait, the reason gives its full name. `compose::remove`
+keeps the record of the worker until then, also when the worker leaves the file: when it is added
+again, its start asks the adapter first. When the adapter says that the run ended, the last evidence
+of the run was never sent: `compose::down` and `compose::remove` fail with
+`FX_SEAL_EVIDENCE_UNDELIVERED`, and a restart or an `up` starts the worker, and only the daemon log
+names the code. No `post_run` runs for that run. A sealed run is never adopted: when the daemon
+stops without stopping it, as in a crash, the next start of the daemon records the worker `failed`
+with `FX_SEAL_STOP_UNCONFIRMED`, and keeps the boot of the run for the adapter to answer for. A
+sealed start first stops a run that is left from before, and goes on only when the adapter confirms
+that stop. When the adapter cannot say that no earlier run is left (its status has no answer, or
+that run has not ended), the start fails with `FX_SEAL_START_REFUSED` and a reason that starts with
+`waiting:`, and `restart` retries it. Compose finds that run by the VM id that it derives from the
+worker's state, which only `sandbox-libkrun` gives: with another adapter, a sealed start always
+fails this way, and no stop or destroy of the worker changes that. A start that gets no answer from
+the adapter, or an answer that names no run of its seal, keeps its code but runs no `post_run`, as
+the boot may still run. A restart of the adapter, or an edit, stops a worker that starts after such
+a worker, and does not start it again.
+
+##### In a jail and not in a VM
+
+A sealed start does not choose its boundary. The adapter uses a VM when it can run one, else a jail.
+A jail shares the host's kernel, so its boundary is weaker than the boundary of a VM. On a host with
+no KVM, a jail is the expected boundary. On a host with KVM, the adapter can also use a jail, for
+example:
+
+- The host is `aarch64`. The adapter has no sealed VM there.
+- The signed door runs the jail but not the VMM: the door does not trust the signature of the
+  adapter's role `vmm`, or the adapter's file is over the door's 256 MiB payload limit.
+
+When the run is in a jail, Compose asks the adapter why it is not in a VM, after the ready line:
+`seal_vm_unavailable` of the adapter's `adapter::info`. The adapter answers for the host as it is
+when Compose asks, not for the start itself. The run does not wait for that answer.
+`compose::status` shows the reason as `vm_unavailable` from the answer on, while the run's
+`boundary` shows. When the adapter gives no reason (an adapter older than this field), or does not
+answer within 30 seconds, `vm_unavailable` says so.
+
+When Compose can open `/dev/kvm` on the host, it also prints a warning with that reason, such as the
+line below. When the run stops before the adapter answers, the warning comes with the stop, and its
+reason is `the run stopped before the adapter said why`.
+
+```text
+orders: sealed run in a jail, not in a VM, on a host that runs VMs: root step needed again: the door does not trust this adapter's key: sudo /opt/iii/iii-door install; a jail shares the host's kernel, a weaker boundary than a VM
+```
+
+The run continues in the jail. To get a VM, remove the cause that the reason names. For the
+reasons of the signed door, see [Without the door](../creating-workers/sandboxes#without-the-door).
+
+##### Read the refusals of a run
+
+To read the refusals of a sealed run as the adapter gives them, call the adapter's
+`worker::seal-events`: `<adapter>::worker::seal-events`, where `<adapter>` is
+`engine.sandbox.adapter`, `sandbox-libkrun` by default. Call it in the project's namespace, the
+`namespace` of the `compose::status` answer.
+
+| Request field | Where to get it                                                                                                                                                                      |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `auth`        | The project token: `sandbox_token` in `<state_dir>/state.json`, a file that only its owner reads. Give it in `III_CALL_DEFAULTS`, never on the command line.                         |
+| `state_key`   | The hex SHA-256 of `state_dir`, a NUL byte, and the worker's key. `state_dir` is in the `compose::status` answer.                                                                    |
+| `run`         | The worker's `sealed_run` in `compose::status`, unchanged: `{vm_id, instance, seal_id}`. `seal_id` is a new value for each start. It identifies the run, and it is not a credential. |
+| `after`       | `0` for the first page, or the `next` of the last page that you read.                                                                                                                |
+
+```bash
+STATUS=$(iii call compose::status --namespace dev file=./worker-compose.yaml)
+NS=$(jq -r .namespace <<<"$STATUS")
+STATE_DIR=$(jq -r .state_dir <<<"$STATUS")
+RUN=$(jq -c '.containers[] | select(.container == "orders") | .sealed_run' <<<"$STATUS")
+STATE_KEY=$(printf '%s\0%s' "$STATE_DIR" orders | sha256sum | cut -d' ' -f1)
+FN=sandbox-libkrun::worker::seal-events
+DEFAULTS=$(jq -c --arg ns "$NS" --arg fn "$FN" '{($ns): {($fn): {auth: .sandbox_token}}}' \
+  "$STATE_DIR/state.json")
+III_CALL_DEFAULTS=$DEFAULTS iii call "$FN" --namespace "$NS" \
+  --json "{\"state_key\": \"$STATE_KEY\", \"run\": $RUN, \"after\": 0}"
+```
+
+The answer is `{run, events, next, dropped}`. Each event has only `sequence`, `at_ms`, `host`, and
+`port`. `dropped` counts the refusals after `after` that the page does not hold. `sandbox-libkrun`
+keeps only the last 128 refusals of a run, so a run with more refusals gives a `dropped` above `0`.
+Compose sends each page to the engine every 2 seconds, and the engine counts each refusal in the
+breach of the worker: see `engine::fx::breaches` in
+[Breaches](../reference/engine-protocol#breaches). After a stop, `sandbox-libkrun` answers with the
+last page of the run until the next start of the worker, or for 120 seconds. After that it answers
+[S300](../creating-workers/sandboxes#S300), and after the next start
+[S503](../creating-workers/sandboxes#S503). When it kept no last page for the run, it answers S300
+before the 120 seconds end. Read the page soon after the stop. The adapter keeps the page in its own
+process: a `compose::down` of the whole project also stops the adapter, and a restart of the adapter
+removes the page. To read the page after a stop, stop only the worker, such as with
+`iii call compose::down --namespace dev file=./worker-compose.yaml container=orders`.
+
 ### Worker fields
 
 Each key under `containers` is the name the worker registers under. It also names the container's
@@ -1117,6 +1815,7 @@ key that is empty, holds `/` or `\`, starts with `.`, or holds a NUL fails with
 | `restart`         | string         | `no`                 | What happens after a failed start or a run-time exit. `no`, `on-failure`, or `always`.                     |
 | `scripts`         | mapping        | absent               | See below.                                                                                                 |
 | `runtime`         | mapping        | absent               | `base_image`: the image of the worker's VM. See [Binary packages in a VM](../reference/vm-workers#binary-packages).       |
+| `fx`              | mapping        | absent               | `stale`: over the file's `fx.stale`. See [A stale `interface.json`](#a-stale-interfacejson). `sealed`: see [A sealed worker](#a-sealed-worker). |
 
 A private package has a scoped name, `package://@acme/ade` or
 `package://api.workers.iii.dev/@acme/ade`, and needs a registry token. See
@@ -1179,14 +1878,14 @@ honours.
 
 ### Scripts
 
-| Field             | Type   | Default | Description                                                          |
-| ----------------- | ------ | ------- | -------------------------------------------------------------------- |
-| `pre_run`         | string | absent  | Runs to completion before the worker is spawned, after any build.    |
-| `pre_run_timeout` | string | `60s`   | Budget for `pre_run`. Rejected without a `pre_run`.                  |
-| `build`           | string | absent  | Build command. `""` declares that there is no build step. See below. |
-| `build_timeout`   | string | `20m`   | Budget for `build`, outside `startup_timeout`.                       |
-| `run`             | string | absent  | Start command. For a `binary` package, replaces its executable.      |
-| `post_run`        | string | absent  | Runs after the worker's exit is confirmed.                           |
+| Field             | Type   | Default | Description                                                                                                                                                    |
+| ----------------- | ------ | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pre_run`         | string | absent  | Runs to completion before the worker is spawned, after any build.                                                                                              |
+| `pre_run_timeout` | string | `60s`   | Budget for `pre_run`. Rejected without a `pre_run`.                                                                                                            |
+| `build`           | string | absent  | Build command. `""` declares that there is no build step. See below.                                                                                           |
+| `build_timeout`   | string | `20m`   | Budget for `build`, outside `startup_timeout`.                                                                                                                 |
+| `run`             | string | absent  | Start command. For a `binary` package, replaces its executable.                                                                                                |
+| `post_run`        | string | absent  | Runs after the worker's exit is confirmed. A sealed stop that the adapter does not confirm runs none, also when a later operation confirms that the run ended. |
 
 Both hooks run with the worker's environment, working directory, and their own process group. A
 `post_run` runs after the worker stops but before the compose daemon exits. The top-level
@@ -1227,7 +1926,10 @@ with `configuration::get` and `raw: true`, then applies the declared override. R
 the override keeps its current value; it does not restore the value from disk. Stopping a worker
 leaves the active value available. Restarting the configuration service discards unsaved memory
 values and reloads its adapter. Read or update failures stop startup with `CONFIG_FETCH_FAILED`,
-rather than silently falling back to defaults.
+rather than silently falling back to defaults. In a sealed start, a `${VAR}` reference in the merged
+result must come from `config_override`, and a configuration value that gives the seal a grant must
+come from the package defaults or `config_override`, not from the stored entry
+([a sealed worker](#a-sealed-worker)).
 
 ### Readable configuration names and migration
 
@@ -1273,7 +1975,8 @@ Compose: an absent `configuration::migrate` or unsupported adapter fails with
 Within one project, a generated name colliding with another container's explicit name is rejected
 before startup. Sharing is allowed only when both names are explicit. Across namespaces, `a-b` / `c`
 and `a` / `b-c` both produce `a-b-c`; choose unambiguous namespaces or distinct explicit
-`config_name` values. Readable names do not claim cross-project ownership.
+`config_name` values. Readable names do not claim cross-project ownership, except the entry that a
+sealed run writes (see [A sealed worker](#a-sealed-worker)).
 
 ## The worker environment
 
@@ -1308,6 +2011,17 @@ environment, credentials included. See
 | `III_COMPOSE_DIR`       | Canonical directory that contains the owning compose file.                      |
 | `III_WORKER_NAME`       | The key under `containers`.                                                     |
 | `III_CONFIG_NAME`       | The explicit configuration id or `<namespace>-<container-key>`, always present. |
+| `III_INTERFACE`         | The worker directory's `interface.json` (iii fx), empty when it has none.       |
+| `III_FX`                | The ceiling of the worker's grade (iii fx), such as `{"ceiling":"confirmed"}`.  |
+
+Compose sets `III_INTERFACE` for the worker's process only, after its build and `pre_run`, so a file
+they write counts. It does not set it for a VM container, or for a worker without a directory on
+this machine. Its SDK then looks for `interface.json` from the folder of its program.
+
+Compose sets `III_FX` for every worker, on the host and in the guest of a VM. Its `ceiling` is
+`confirmed` or `self-declared`, as [`fx` fields](#fx-fields) gives it. For a worker with `fx.tiers`,
+it also holds the tiers, and Compose checks that the worker applied them: see
+[Worker tiers](#worker-tiers).
 
 Declaring a reserved variable in `environment` or an `env_file` fails with `RESERVED_ENV_OVERRIDE`.
 
@@ -1532,6 +2246,7 @@ the worker's `startup_timeout`. When it is not, the operation fails with one of 
 | It registered under a different name in the right namespace.   | `WORKER_NAME_MISMATCH`             |
 | Its functions landed outside the project's namespace.          | `FUNCTIONS_IN_WRONG_NAMESPACE`     |
 | Another worker already held that name in the namespace.        | `CONTAINER_NAME_TAKEN`             |
+| It has `fx.tiers`, and it registered without them (iii fx).    | `FX_TIERS_NOT_APPLIED`             |
 
 See [Engine observed readiness](../understanding-iii/compose#engine-observed-readiness) for how
 Compose watches a worker after it is ready.
@@ -1548,14 +2263,14 @@ State is in `<project-dir>/.iii/compose/<namespace>/`, beside the canonical comp
 read-only project directory, set `III_COMPOSE_STATE_DIR` to a writable directory. Add
 `**/.iii/compose/` to `.gitignore`.
 
-| Path                 | Contents                                                      |
-| -------------------- | ------------------------------------------------------------- |
-| `engine.lock`        | Lock for the managed engine in this project and namespace.    |
-| `engine-config.yaml` | Generated engine configuration, removed after clean shutdown. |
-| `engine.log`         | Rotating stdout and stderr for the managed engine.            |
-| `state.json`         | Child process records for the project. Owner-only.            |
-| `config/`            | Resolved worker configuration files.                          |
-| `logs/`              | Rotating stdout and stderr for project workers.               |
+| Path                 | Contents                                                                                    |
+| -------------------- | ------------------------------------------------------------------------------------------- |
+| `engine.lock`        | Lock for the managed engine in this project and namespace.                                  |
+| `engine-config.yaml` | Generated engine configuration, removed after clean shutdown.                               |
+| `engine.log`         | Rotating stdout and stderr for the managed engine.                                          |
+| `state.json`         | Child process records for the project, and the project token (`sandbox_token`). Owner-only. |
+| `config/`            | Resolved worker configuration files.                                                        |
+| `logs/`              | Rotating stdout and stderr for project workers.                                             |
 
 See [Why state belongs to the project](../understanding-iii/compose#why-state-belongs-to-the-project)
 and [The project tree](../reference/vm-workers#the-project-tree).
@@ -1599,20 +2314,21 @@ Compose can output the following error codes. A `compose::*` call that fails ans
 error's own `code` field, beside its `message`: match on `code`, never on the message, whose words
 may change. `iii call` prints that error as `Error: {"code": …, "message": …}`; the SDKs hand it
 over with its code (`Error::Remote { code, message }` in Rust, an `InvocationError` with `code` in
-Node, Python, and Go). A request the handler cannot read at all, such as a call without a required
-argument, answers `invocation_failed` with a message that starts `handler error:` instead.
+Node, Python, and Go). A request that does not decode, such as `tail=abc`, answers `INVALID_REQUEST`
+with a message that starts `the request of compose::<name> is not valid:`.
 
-| Area                | Codes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Compose file        | `COMPOSE_FILE_UNREADABLE`, `INVALID_COMPOSE_FILE`, `EMPTY_CONTAINERS`, `INVALID_DURATION`, `UNKNOWN_DEPENDENCY`, `SELF_DEPENDENCY`, `DEPENDENCY_CYCLE`, `UNSUPPORTED_WORKER_SOURCE`, `UNDEFINED_VARIABLE`, `INVALID_REFERENCE`, `UNTERMINATED_REFERENCE`, `INVALID_CONTAINER_KEY`                                                                                                                                                                                                                                          |
-| Worker declaration  | `MISSING_VERSION_FOR_PACKAGE`, `INVALID_BASE_IMAGE`, `BASE_IMAGE_WITHOUT_VM`, `NOT_A_PACKAGE_CONTAINER`, `PRE_RUN_TIMEOUT_WITHOUT_PRE_RUN`, `RESERVED_ENV_OVERRIDE`, `MISSING_ENV_FILE`                                                                                                                                                                                                                                                                                                                                    |
-| Worker resolution   | `MISSING_WORKER_DIRECTORY`, `MISSING_START_COMMAND`, `INVALID_MANIFEST`, `INVALID_WORKER_SPEC`, `WORKER_SOURCE_CHANGED`, `ENGINE_WORKER_IS_BUILTIN`, `INCOMPATIBLE_ENGINE`                                                                                                                                                                                                                                                                                                                                                 |
-| Packages            | `REGISTRY_UNREACHABLE`, `PACKAGE_NOT_RESOLVED`, `PACKAGE_NOT_INSTALLED`, `PACKAGE_DOWNLOAD_FAILED`, `PACKAGE_DIGEST_MISMATCH`, `PACKAGE_ARTIFACT_EMPTY`, `REGISTRY_NAME_REFUSED`, `REGISTRY_AUTH_FAILED`, `REGISTRY_CREDENTIALS_INVALID`, `UNSUPPORTED_PACKAGE_KIND`, `UNSUPPORTED_PLATFORM`, `BUNDLE_NEEDS_A_VM`                                                                                                                                                                                                          |
-| Start and readiness | `SPAWN_FAILED`, `HOOK_SPAWN_FAILED`, `HOOK_FAILED`, `HOOK_TIMEOUT`, `STARTUP_TIMEOUT`, `CHILD_EXITED_BEFORE_REGISTRATION`, `WORKER_IGNORED_NAMESPACE`, `WORKER_NAME_MISMATCH`, `FUNCTIONS_IN_WRONG_NAMESPACE`, `CONTAINER_NAME_TAKEN`, `CONFIG_FETCH_FAILED`, `CONFIG_PUBLISH_FAILED`, `ENGINE_CALL_FAILED`, `PROJECT_DID_NOT_START`                                                                                                                                                                                       |
-| Managed engine      | `ENGINE_SECTION_REQUIRES_MANAGED_START`, `ENGINE_ALREADY_OWNED`, `ENGINE_RESTART_REQUIRED`, `ENGINE_WORKER_IS_INJECTED`, `UNSUPPORTED_ENGINE_WORKER`, `INVALID_ENGINE_WORKER_CONFIG`, `INVALID_MANAGED_ENGINE_URL`, `MANAGED_ENGINE_ENDPOINT_MISMATCH`, `MANAGED_ENGINE_LISTENER_UNAVAILABLE`, `ENGINE_SPAWN_FAILED`, `ENGINE_STARTUP_TIMEOUT`, `ENGINE_EXITED`                                                                                                                                                            |
-| Daemon and project  | `NO_COMPOSE_FILE`, `COMPOSE_FILE_AMBIGUOUS`, `WRONG_DAEMON`, `INVALID_NAMESPACE`, `UNKNOWN_CONTAINER`, `UNKNOWN_PROJECT`, `INVALID_STATE_FILE`, `STATE_DIR_UNAVAILABLE`, `DAEMON_ALREADY_SERVING`, `DAEMON_NAMESPACE_TAKEN`, `IO_ERROR`                                                                                                                                                                                                                                                                                    |
-| VM workers          | `VM_SCRIPTS_MISSING`, `SANDBOX_ADAPTER_NOT_DECLARED`, `SANDBOX_ADAPTER_TOO_OLD`, `SANDBOX_BUILD_UNSUPPORTED`, `SANDBOX_BINARY_UNSUPPORTED`, `SANDBOX_RUN_NOT_A_VM_WORKER`, `SANDBOX_BINARY_WITHOUT_BASE_IMAGE`, `SANDBOX_BUILD_WITHOUT_RUN`, `SANDBOX_RUN_WITHOUT_BUILD`, `SANDBOX_WORKER_MISMATCH`, `SANDBOX_UNSUPPORTED_PLATFORM`, `SANDBOX_CONTRACT_UNSUPPORTED`, `BUILD_INPUT_CHANGED`, `BUILD_FAILED`, `OPERATION_CANCELLED` |
-| Command line        | `FILE_REQUIRES_UP`, `BUILD_CONFLICTS_WITH_SERVE_OPTIONS`, `BUILD_PLAN_STALE`                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Area                | Codes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Compose file        | `COMPOSE_FILE_UNREADABLE`, `INVALID_COMPOSE_FILE`, `EMPTY_CONTAINERS`, `INVALID_DURATION`, `UNKNOWN_DEPENDENCY`, `SELF_DEPENDENCY`, `DEPENDENCY_CYCLE`, `UNSUPPORTED_WORKER_SOURCE`, `UNDEFINED_VARIABLE`, `INVALID_REFERENCE`, `UNTERMINATED_REFERENCE`, `INVALID_CONTAINER_KEY`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Worker declaration  | `MISSING_VERSION_FOR_PACKAGE`, `INVALID_BASE_IMAGE`, `BASE_IMAGE_WITHOUT_VM`, `NOT_A_PACKAGE_CONTAINER`, `PRE_RUN_TIMEOUT_WITHOUT_PRE_RUN`, `RESERVED_ENV_OVERRIDE`, `MISSING_ENV_FILE`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Worker resolution   | `MISSING_WORKER_DIRECTORY`, `MISSING_START_COMMAND`, `INVALID_MANIFEST`, `INVALID_WORKER_SPEC`, `WORKER_SOURCE_CHANGED`, `ENGINE_WORKER_IS_BUILTIN`, `INCOMPATIBLE_ENGINE`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Packages            | `REGISTRY_UNREACHABLE`, `PACKAGE_NOT_RESOLVED`, `PACKAGE_NOT_INSTALLED`, `PACKAGE_DOWNLOAD_FAILED`, `PACKAGE_DIGEST_MISMATCH`, `PACKAGE_ARTIFACT_EMPTY`, `REGISTRY_NAME_REFUSED`, `REGISTRY_AUTH_FAILED`, `REGISTRY_CREDENTIALS_INVALID`, `UNSUPPORTED_PACKAGE_KIND`, `UNSUPPORTED_PLATFORM`, `BUNDLE_NEEDS_A_VM`                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Start and readiness | `SPAWN_FAILED`, `HOOK_SPAWN_FAILED`, `HOOK_FAILED`, `HOOK_TIMEOUT`, `STARTUP_TIMEOUT`, `CHILD_EXITED_BEFORE_REGISTRATION`, `WORKER_IGNORED_NAMESPACE`, `WORKER_NAME_MISMATCH`, `FUNCTIONS_IN_WRONG_NAMESPACE`, `CONTAINER_NAME_TAKEN`, `CONFIG_FETCH_FAILED`, `CONFIG_PUBLISH_FAILED`, `ENGINE_CALL_FAILED`, `PROJECT_DID_NOT_START`, `INTERFACE_STALE`, `FX_TIERS_NOT_APPLIED`                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Managed engine      | `ENGINE_SECTION_REQUIRES_MANAGED_START`, `ENGINE_ALREADY_OWNED`, `ENGINE_RESTART_REQUIRED`, `ENGINE_WORKER_IS_INJECTED`, `UNSUPPORTED_ENGINE_WORKER`, `INVALID_ENGINE_WORKER_CONFIG`, `INVALID_MANAGED_ENGINE_URL`, `MANAGED_ENGINE_ENDPOINT_MISMATCH`, `MANAGED_ENGINE_LISTENER_UNAVAILABLE`, `ENGINE_SPAWN_FAILED`, `ENGINE_STARTUP_TIMEOUT`, `ENGINE_EXITED`                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Daemon and project  | `NO_COMPOSE_FILE`, `COMPOSE_FILE_AMBIGUOUS`, `WRONG_DAEMON`, `INVALID_REQUEST`, `INVALID_NAMESPACE`, `UNKNOWN_CONTAINER`, `UNKNOWN_PROJECT`, `PROJECT_RESTART_REQUIRED`, `INVALID_STATE_FILE`, `STATE_DIR_UNAVAILABLE`, `DAEMON_ALREADY_SERVING`, `DAEMON_NAMESPACE_TAKEN`, `PROJECT_BUSY`, `IO_ERROR`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| VM workers          | `VM_SCRIPTS_MISSING`, `SANDBOX_ADAPTER_NOT_DECLARED`, `SANDBOX_ADAPTER_TOO_OLD`, `SANDBOX_BUILD_UNSUPPORTED`, `SANDBOX_BINARY_UNSUPPORTED`, `SANDBOX_RUN_NOT_A_VM_WORKER`, `SANDBOX_BINARY_WITHOUT_BASE_IMAGE`, `SANDBOX_BUILD_WITHOUT_RUN`, `SANDBOX_RUN_WITHOUT_BUILD`, `SANDBOX_WORKER_MISMATCH`, `SANDBOX_UNSUPPORTED_PLATFORM`, `SANDBOX_CONTRACT_UNSUPPORTED`, `BUILD_INPUT_CHANGED`, `BUILD_FAILED`, `OPERATION_CANCELLED`                                                                                                                                                                                                                                                                                                                                                        |
+| Sealed workers      | `FX_SEALED_NEEDS_VM`, `FX_SEALED_ADAPTER`, `FX_SEALED_RESERVED_ENV`, `FX_SEAL_NEEDS_MANAGED_ENGINE`, `FX_SEAL_ADAPTER_UNSUPPORTED`, `FX_SEAL_ADAPTER_UNAVAILABLE`, `FX_SEAL_NOT_COMPILED`, `FX_SEAL_WRITABLE_FOLDER`, `FX_SEAL_MOUNT_SET`, `FX_SEAL_LIBRARY`, `FX_SEAL_NETWORK_LIMIT`, `FX_SEAL_OPERATOR_PLANE`, `FX_SEAL_PROTECTED`, `FX_SEAL_CONFIG_REFERENCE`, `FX_SEAL_CONFIG_SHARED`, `FX_SEAL_NO_PACKAGE`, `FX_SEAL_START_REFUSED`, `FX_SEAL_RECEIPT`, `FX_SEAL_PACKAGE_CHANGED`, `FX_SEAL_LOST`, `FX_SEAL_WORKLOAD_EXITED`, `FX_SEAL_STOP_UNCONFIRMED`, `FX_SEAL_EVIDENCE_UNDELIVERED`, `FX_SEAL_CONTROL`; from the engine, unchanged: `FX_SEAL_UNAVAILABLE`, `FX_SEAL_FORBIDDEN`, `FX_SEAL_UNBOUND`, `FX_SEAL_BUSY`, `FX_SEAL_GAP`, `FX_SEAL_INVALID`, `FX_BREACH_NOT_PERSISTED` |
+| Command line        | `FILE_REQUIRES_UP`, `BUILD_CONFLICTS_WITH_SERVE_OPTIONS`, `BUILD_PLAN_STALE`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 
 These are literal diagnostic identifiers emitted by Compose, not worker categories.
 `ENGINE_WORKER_IS_BUILTIN` reports that a worker declared under `containers` is already supplied by

@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use schemars::{JsonSchema, r#gen::SchemaGenerator, schema::Schema};
 use serde::{Deserialize, Serialize};
 
-use crate::{BaseImageRef, ContractVersion, StreamChannelRef, WorkerSource};
+use crate::{BaseImageRef, ContractVersion, StreamChannelRef, WorkerMount, WorkerSource};
 
 /// Builds a container's VM image.
 pub const SANDBOX_BUILD: &str = "sandbox::build";
@@ -63,6 +63,11 @@ pub struct SandboxBuildRequest {
     /// How long the build may take, in milliseconds. No limit when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Host folders the build VM sees, as `worker::build` takes them. Compose sends
+    /// `<project>/worker-clients` at `/worker-clients`, read-only, when the folder exists. Needs
+    /// an adapter that announces `worker.mounts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<WorkerMount>,
     /// Where the build's stdout goes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "output_stream")]
@@ -119,6 +124,10 @@ pub struct SandboxStartRequest {
     /// `path://` worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// Host folders the guest sees, as `worker::start` takes them; the same as the build's.
+    /// Needs an adapter that announces `worker.mounts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<WorkerMount>,
     /// Where the guest's stdout goes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "output_stream")]

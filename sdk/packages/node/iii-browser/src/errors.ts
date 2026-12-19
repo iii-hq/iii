@@ -47,9 +47,9 @@ export type InvocationErrorInit = {
  * socket is closed) and `payload_too_large`. Mirrors the Node SDK.
  *
  * A call the engine answers with an error rejects with the engine's error
- * body (`{ code, message, stacktrace? }`), and so does a locally dispatched
- * call whose handler or deliver hook throws: both paths reject with the same
- * value.
+ * body unchanged, including any structured `details`. A handler or deliver
+ * hook that rethrows it is a new failure: the browser reports the message
+ * and optional stacktrace, not the original details.
  */
 export class InvocationError extends Error {
   public readonly code: string

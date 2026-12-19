@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 const OLD: &str = "0.28.0";
 const NEW: &str = "0.28.1";
 /// Ports these tests must never take, even when free: the user's engine and its neighbours.
-const NEVER: &[u16] = &[49134, 3111, 3112, 3113, 49244, 49470];
+const NEVER: &[u16] = &[49134, 49190, 3111, 3112, 3113, 49244, 49470];
 
 /// A free local port that is none of [`NEVER`].
 fn free_listener() -> TcpListener {
@@ -1075,7 +1075,7 @@ async fn a_worker_that_fails_on_the_new_build_rolls_the_update_back() {
     let restart = case.call_registered("compose::restart", json!({ "container": "api" }));
     let refused = async {
         // Once `api` waits on its restart, the restart holds the project's mutation lock until
-        // it connects. (`compose::status` waits for the restart too, so it cannot tell.)
+        // it connects. (`compose::status` answers PROJECT_BUSY only after 2 s of it.)
         let deadline = Instant::now() + Duration::from_secs(30);
         while !waiting.exists() {
             assert!(
@@ -1614,23 +1614,26 @@ async fn a_double_ctrl_c_during_the_trial_restores_the_old_build_and_starts_noth
     let detail =
         format!("rolled back to {OLD}: the engine was stopped while the update was being checked");
     let deadline = Instant::now() + Duration::from_secs(30);
+    // The guard commits the terminal record before dropping its backup and
+    // writing its final message. Wait for both rather than racing those steps.
     let ended = loop {
         if let Some(record) = case.record()
             && record["phase"] == "failed"
+            && case
+                .guard_log()
+                .contains("ended the update as rolled back, starting nothing")
         {
             break record;
         }
-        assert!(Instant::now() < deadline, "never ended\n{}", case.output());
+        assert!(
+            Instant::now() < deadline,
+            "guard did not finish rollback\n{}",
+            case.output()
+        );
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
     assert_eq!(ended["no_restart"], true, "{ended}");
     assert_eq!(ended["outcome"]["detail"], detail, "{ended}");
-    assert!(
-        case.guard_log()
-            .contains("ended the update as rolled back, starting nothing"),
-        "{}",
-        case.output()
-    );
     assert_eq!(case.exe_version(), OLD, "the old build is back");
     assert_eq!(case.files(), before);
     assert!(!case.backup().exists());

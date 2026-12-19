@@ -1,0 +1,49 @@
+{
+  "about": "Guest path = host path, so a grant under a reserved guest folder is refused.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "write",
+            "name": "w:Log",
+            "place": {
+              "file": "/tmp/CANARY.log"
+            },
+            "grade": "seen"
+          },
+          {
+            "kind": "write",
+            "name": "w:Cache",
+            "place": {
+              "folder": "/workspace/CANARY"
+            },
+            "grade": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "path_reserved",
+        "under": "/tmp",
+        "function": "w::f",
+        "item": 0,
+        "effect": "w:Log"
+      },
+      {
+        "code": "path_reserved",
+        "under": "/workspace",
+        "function": "w::f",
+        "item": 1,
+        "effect": "w:Cache"
+      }
+    ]
+  }
+}

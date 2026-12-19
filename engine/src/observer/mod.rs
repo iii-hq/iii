@@ -28,6 +28,7 @@ mod context;
 mod dispatch;
 pub mod engine_owned;
 pub mod events;
+mod fx;
 mod host_view;
 mod lifecycle;
 mod owner;
@@ -76,6 +77,7 @@ pub(crate) struct Deps {
     /// The engine's `(namespace, function_id)` → owning connection map: who
     /// may report for, deliver for and ack observers of a function.
     pub function_owners: Arc<DashMap<FnKey, (Uuid, crate::engine::InvocationKind)>>,
+    pub fx: Arc<crate::engine::fx_graph::FxGraphs>,
 }
 
 /// One observer in an index, by identity: two observers under the same id
@@ -377,6 +379,9 @@ pub struct ObserverRegistry {
     /// Invocations the engine did not send because the target worker cannot
     /// receive them, newest last (see [`ObserverRegistry::refused_send`]).
     refused_sends: Mutex<std::collections::VecDeque<dispatch::RefusedSend>>,
+    /// Tests: runs once in `create`, after its checks and before its publish.
+    #[cfg(test)]
+    pub(crate) before_publish: std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
 }
 
 impl Default for ObserverRegistry {
@@ -426,6 +431,8 @@ impl ObserverRegistry {
             revision_order: Mutex::new(std::collections::VecDeque::new()),
             drop_export: std::sync::atomic::AtomicBool::new(false),
             refused_sends: Mutex::new(std::collections::VecDeque::new()),
+            #[cfg(test)]
+            before_publish: std::sync::Mutex::new(None),
         }
     }
 
@@ -435,6 +442,7 @@ impl ObserverRegistry {
         workers: Arc<WorkerConnectionRegistry>,
         invocations: Weak<InvocationHandler>,
         function_owners: Arc<DashMap<FnKey, (Uuid, crate::engine::InvocationKind)>>,
+        fx: Arc<crate::engine::fx_graph::FxGraphs>,
     ) {
         let _ = self.this.set(Arc::downgrade(self));
         let _ = self.deps.set(Deps {
@@ -442,6 +450,7 @@ impl ObserverRegistry {
             workers,
             invocations,
             function_owners,
+            fx,
         });
     }
 

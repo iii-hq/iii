@@ -33,17 +33,143 @@ const DEFAULT_WORKER_MANAGER_HOST: &str = "0.0.0.0";
 
 /// Private marker enabling the managed engine's stdin lifeline.
 const ENGINE_LIFELINE_STDIN_ENV: &str = "III_COMPOSE_ENGINE_LIFELINE_STDIN";
+/// The breach table of a managed engine, in its owner-only state directory.
+const FX_BREACHES_FILE: &str = "fx-breaches.v1.json";
 const DEFAULT_WORKER_MANAGER_PORT: u16 = 49134;
 
 /// The engine process owned by one foreground compose invocation.
 pub struct ManagedEngine {
     process: Supervised,
     logs: LogCapture,
+    /// Set once the engine's stderr says its sealed listener step ended without a port race.
+    sealed_line: tokio::sync::watch::Receiver<bool>,
     config_path: PathBuf,
     log_path: PathBuf,
     remove_config_on_stop: bool,
     _lifeline: EngineLifeline,
     _namespace_lock: Option<NamespaceLock>,
+    #[allow(dead_code)] // the sealed start reads it
+    seal_control: Option<SealControl>,
+}
+
+/// What Compose holds to seal workers on the engine it manages (iii fx): the control secret
+/// of the engine's bootstrap, the private sealed listener, and the breach table. Only in
+/// memory: the engine got it on its private stdin.
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // the sealed start reads it
+pub struct SealControl {
+    secret: iii_sandbox_contract::ControlSecret,
+    sealed_listener: std::net::SocketAddr,
+    breaches: PathBuf,
+    /// The port of each `iii-worker-manager` listener of the engine's config; `Err` names one
+    /// that does not resolve.
+    listener_ports: std::result::Result<Vec<u16>, String>,
+}
+
+#[allow(dead_code)] // the sealed start reads it
+impl SealControl {
+    /// A fresh secret, a free loopback port for the sealed listener that is no port of
+    /// `reserved`, and the breach table in `state_dir`. `listener_ports`: [`worker_manager_ports`]
+    /// of the engine's config.
+    fn mint(
+        state_dir: &Path,
+        listener_ports: std::result::Result<Vec<u16>, String>,
+        reserved: &[u16],
+    ) -> Result<Self> {
+        Self::mint_with(state_dir, listener_ports, reserved, || {
+            std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        })
+    }
+
+    /// [`Self::mint`] with `bind` as the port probe.
+    fn mint_with(
+        state_dir: &Path,
+        listener_ports: std::result::Result<Vec<u16>, String>,
+        reserved: &[u16],
+        bind: impl FnMut() -> std::io::Result<std::net::TcpListener>,
+    ) -> Result<Self> {
+        let failed = |message: String| ComposeError::EngineSpawnFailed { message };
+        let mut bytes = [0_u8; 32];
+        getrandom::getrandom(&mut bytes)
+            .map_err(|err| failed(format!("could not make the engine control secret: {err}")))?;
+        let probe = pick_sealed_port(reserved, bind).map_err(|err| {
+            failed(format!(
+                "could not pick a port for the sealed listener: {err}"
+            ))
+        })?;
+        let breaches = std::path::absolute(state_dir.join(FX_BREACHES_FILE)).map_err(|source| {
+            ComposeError::Io {
+                path: state_dir.to_path_buf(),
+                source,
+            }
+        })?;
+        Ok(Self {
+            secret: iii_sandbox_contract::ControlSecret::from_bytes(bytes),
+            sealed_listener: probe,
+            breaches,
+            listener_ports,
+        })
+    }
+
+    /// A seal control with no `iii-worker-manager` listener, for a fake engine.
+    #[cfg(test)]
+    pub(crate) fn for_tests(state_dir: &Path) -> Self {
+        Self::mint(state_dir, Ok(Vec::new()), &[]).expect("a seal control")
+    }
+
+    /// The control secret: the `control_token` of every `engine::fx::seal::*` call.
+    pub fn secret(&self) -> &iii_sandbox_contract::ControlSecret {
+        &self.secret
+    }
+
+    /// The private sealed listener. A seal grants this address, never the main listener.
+    pub fn sealed_listener(&self) -> std::net::SocketAddr {
+        self.sealed_listener
+    }
+
+    pub fn breaches(&self) -> &Path {
+        &self.breaches
+    }
+
+    /// The ports no seal grants: each `iii-worker-manager` listener of the engine and the port
+    /// of `engine_url`, never the sealed listener's. `Err` when one does not resolve.
+    pub fn operator_ports(&self, engine_url: &str) -> std::result::Result<Vec<u16>, String> {
+        let mut ports = self.listener_ports.clone()?;
+        ports.extend(
+            url::Url::parse(engine_url)
+                .ok()
+                .and_then(|url| url.port_or_known_default()),
+        );
+        ports.retain(|port| *port != self.sealed_listener.port());
+        ports.sort_unstable();
+        ports.dedup();
+        Ok(ports)
+    }
+
+    /// The first line of the engine's stdin, newline included. `Err` when the engine could not
+    /// read it: a path that does not encode, or a line over the engine's limit.
+    fn bootstrap_line(&self) -> Result<String> {
+        let failed = |message: String| ComposeError::EngineSpawnFailed { message };
+        let bootstrap = iii_sandbox_contract::EngineBootstrap {
+            fx: iii_sandbox_contract::FxBootstrap {
+                control: self.secret.clone(),
+                sealed_listener: self.sealed_listener,
+                breaches: self.breaches.clone(),
+            },
+        };
+        let mut line = serde_json::to_string(&bootstrap)
+            .map_err(|err| failed(format!("the engine bootstrap does not encode: {err}")))?;
+        line.push('\n');
+        let max = iii_sandbox_contract::ENGINE_BOOTSTRAP_MAX_BYTES;
+        if line.len() > max {
+            return Err(failed(format!(
+                "the engine bootstrap is {} bytes, over the {max} the engine reads; move the \
+                 project's state to a shorter path, for example with III_COMPOSE_STATE_DIR",
+                line.len()
+            )));
+        }
+        Ok(line)
+    }
 }
 
 impl ManagedEngine {
@@ -71,15 +197,116 @@ impl ManagedEngine {
                 })??;
         let config_path = materialize_engine_config(spec, namespace_dir, daemon_namespace)?;
         let log_path = engine_log_path(namespace_dir);
-        let mut engine = Self::spawn_with_materialized_config(
+        // The sealed listener never takes a port another listener of the engine binds.
+        let reserved: Vec<u16> = listener_ports_of(spec).into_iter().flatten().collect();
+        let mut engine = Self::spawn_sealing(
             &executable,
             &config_path,
             &log_path,
             daemon_namespace,
+            |taken| {
+                let reserved = [reserved.as_slice(), taken].concat();
+                SealControl::mint(namespace_dir, worker_manager_ports(spec), &reserved)
+            },
         )
         .await?;
         engine._namespace_lock = Some(namespace_lock);
         Ok(engine)
+    }
+
+    /// Spawns the engine with a seal control from `mint`, and spawns it again with a new one
+    /// when another process took the sealed port before the engine bound it, at most
+    /// [`SEALED_PORT_RETRIES`] times. `mint` gets the ports taken so far.
+    async fn spawn_sealing(
+        executable: &Path,
+        config_path: &Path,
+        log_path: &Path,
+        namespace: &str,
+        mut mint: impl FnMut(&[u16]) -> Result<SealControl>,
+    ) -> Result<Self> {
+        // A start cancelled while it waits for the sealed listener drops the engine, which
+        // stops it: its configuration goes with it, as a stop's does.
+        struct Pending<'a>(Option<&'a Path>);
+        impl Drop for Pending<'_> {
+            fn drop(&mut self) {
+                if let Some(path) = self.0 {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        let mut pending = Pending(Some(config_path));
+        let mut taken = Vec::new();
+        loop {
+            let seal_control = mint(&taken)?;
+            let port = seal_control.sealed_listener.port();
+            let engine = Self::spawn_with_materialized_config(
+                executable,
+                config_path,
+                log_path,
+                namespace,
+                Some(seal_control),
+            )
+            .await?;
+            if !engine.sealed_port_taken().await {
+                pending.0 = None;
+                return Ok(engine);
+            }
+            // One writer at a time on the log.
+            engine.finish_logging().await;
+            taken.push(port);
+            if taken.len() > SEALED_PORT_RETRIES {
+                let _ = std::fs::remove_file(config_path);
+                return Err(ComposeError::EngineSpawnFailed {
+                    message: format!(
+                        "another process took the sealed listener port of the engine before \
+                         it bound it, {} times (ports {taken:?}); start the project again",
+                        taken.len()
+                    ),
+                });
+            }
+        }
+    }
+
+    /// Whether the engine ended because another process took its sealed port. Waits for the
+    /// end of its sealed listener step: its stderr line, its exit, or [`SEALED_LISTENER_WITHIN`];
+    /// past that, the readiness wait of `up` goes on.
+    async fn sealed_port_taken(&self) -> bool {
+        let mut line = self.sealed_line.clone();
+        let told = async {
+            // A closed stderr without the line: the exit says what happened.
+            if line.wait_for(|told| *told).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            status = self.process.wait() => {
+                status.code() == Some(crate::fx::seal::ENGINE_EXIT_SEALED_PORT_IN_USE)
+            }
+            () = told => false,
+            () = tokio::time::sleep(SEALED_LISTENER_WITHIN) => false,
+        }
+    }
+
+    /// An engine that no compose project owns (`fx::check`'s): its config and
+    /// log in `isolated.state_dir`, with no namespace lock, since that
+    /// directory is the caller's own.
+    pub(crate) async fn start_isolated(
+        spec: &EngineSpec,
+        namespace: &str,
+        isolated: &Isolated,
+    ) -> Result<Self> {
+        ensure_listener_available(spec)?;
+        let config_path = materialize_engine_config(spec, &isolated.state_dir, namespace)?;
+        let log_path = engine_log_path(&isolated.state_dir);
+        Self::spawn_placed(
+            &isolated.executable,
+            &config_path,
+            &log_path,
+            namespace,
+            Some(isolated),
+            None,
+        )
+        .await
     }
 
     async fn spawn_with_materialized_config(
@@ -87,6 +314,26 @@ impl ManagedEngine {
         config_path: &Path,
         log_path: &Path,
         namespace: &str,
+        seal_control: Option<SealControl>,
+    ) -> Result<Self> {
+        Self::spawn_placed(
+            executable,
+            config_path,
+            log_path,
+            namespace,
+            None,
+            seal_control,
+        )
+        .await
+    }
+
+    async fn spawn_placed(
+        executable: &Path,
+        config_path: &Path,
+        log_path: &Path,
+        namespace: &str,
+        isolated: Option<&Isolated>,
+        seal_control: Option<SealControl>,
     ) -> Result<Self> {
         // Cancellation before spawn must remove the materialized configuration.
         struct PendingConfig(Option<PathBuf>);
@@ -98,7 +345,16 @@ impl ManagedEngine {
             }
         }
         let mut pending = PendingConfig(Some(config_path.to_path_buf()));
-        match Self::spawn_with_paths(executable, config_path, log_path, namespace).await {
+        match Self::spawn_at(
+            executable,
+            config_path,
+            log_path,
+            namespace,
+            isolated,
+            seal_control,
+        )
+        .await
+        {
             Ok(mut engine) => {
                 pending.0 = None;
                 engine.remove_config_on_stop = true;
@@ -111,11 +367,23 @@ impl ManagedEngine {
         }
     }
 
+    #[cfg(test)]
     async fn spawn_with_paths(
         executable: &Path,
         config_path: &Path,
         log_path: &Path,
         namespace: &str,
+    ) -> Result<Self> {
+        Self::spawn_at(executable, config_path, log_path, namespace, None, None).await
+    }
+
+    async fn spawn_at(
+        executable: &Path,
+        config_path: &Path,
+        log_path: &Path,
+        namespace: &str,
+        isolated: Option<&Isolated>,
+        seal_control: Option<SealControl>,
     ) -> Result<Self> {
         let parent = log_path.parent().unwrap_or_else(|| Path::new("."));
         std::fs::create_dir_all(parent).map_err(|source| ComposeError::Io {
@@ -140,22 +408,54 @@ impl ManagedEngine {
             source,
         })?;
 
-        let command = engine_command(executable, config_path, namespace);
-        let (process, output, lifeline) =
+        // Checked before the spawn: an engine never starts with a bootstrap it cannot read.
+        let bootstrap = seal_control
+            .as_ref()
+            .map(SealControl::bootstrap_line)
+            .transpose()?;
+        let mut command =
+            engine_command(executable, config_path, namespace, seal_control.is_some());
+        if let Some(isolated) = isolated {
+            command
+                .current_dir(&isolated.cwd)
+                .envs(isolated.env.iter().map(|(name, value)| (name, value)));
+        }
+        let (process, output, mut lifeline) =
             spawn_managed_engine(command).map_err(|err| ComposeError::EngineSpawnFailed {
                 message: format!("could not start {}: {err}", executable.display()),
             })?;
-        let logs = capture_output(output, log);
+        let (logs, sealed_line) = capture_output(output, log);
+        if let Some(line) = bootstrap {
+            use tokio::io::AsyncWriteExt;
+            let written = async {
+                lifeline._stdin.write_all(line.as_bytes()).await?;
+                lifeline._stdin.flush().await
+            };
+            if let Err(err) = written.await {
+                process.stop(DEFAULT_STOP_GRACE).await;
+                return Err(ComposeError::EngineSpawnFailed {
+                    message: format!("could not hand the managed engine its bootstrap: {err}"),
+                });
+            }
+        }
 
         Ok(Self {
             process,
             logs,
+            sealed_line,
             config_path: config_path.to_path_buf(),
             log_path: log_path.to_path_buf(),
             remove_config_on_stop: false,
             _lifeline: lifeline,
             _namespace_lock: None,
+            seal_control,
         })
+    }
+
+    /// The seal control of this engine: `None` for an engine no Compose project owns.
+    #[allow(dead_code)] // the sealed start reads it
+    pub fn seal_control(&self) -> Option<&SealControl> {
+        self.seal_control.as_ref()
     }
 
     pub fn pid(&self) -> u32 {
@@ -212,10 +512,41 @@ impl ManagedEngine {
         self.stop(DEFAULT_STOP_GRACE).await
     }
 
+    /// Stops it with no runtime, for a drop: closes its lifeline, on which it
+    /// exits, then stops its group as [`Supervised::stop_blocking`] does. Blocks.
+    pub(crate) fn stop_blocking(self, grace: Duration) {
+        let ManagedEngine {
+            process,
+            config_path,
+            remove_config_on_stop,
+            _lifeline: lifeline,
+            ..
+        } = self;
+        drop(lifeline);
+        process.stop_blocking(grace);
+        if remove_config_on_stop {
+            let _ = std::fs::remove_file(&config_path);
+        }
+    }
+
     /// Lets the output readers flush the final bytes after the child exits.
     pub async fn finish_logging(&self) {
         let _ = tokio::time::timeout(Duration::from_secs(2), self.logs.wait()).await;
     }
+}
+
+/// Where an engine that no compose project owns runs (see
+/// [`ManagedEngine::start_isolated`]).
+#[derive(Debug, Clone)]
+pub(crate) struct Isolated {
+    /// The `iii` binary. Compose's own is the running executable; a test's is not.
+    pub executable: PathBuf,
+    /// The working directory: the engine writes `./data` there.
+    pub cwd: PathBuf,
+    /// Holds the engine's config and its log.
+    pub state_dir: PathBuf,
+    /// Set in its environment, over compose's.
+    pub env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
 /// The Compose-owned endpoint whose lifetime governs only the managed engine.
@@ -226,16 +557,24 @@ struct EngineLifeline {
 /// The command that starts the managed engine. It inherits Compose's environment, except a
 /// registry credential ([`iii_registry::credentials::CREDENTIAL_ENV`]): Compose installs packages
 /// itself, and the engine has no use for the token.
+/// With `bootstrap`, the engine reads an [`iii_sandbox_contract::EngineBootstrap`] line on its
+/// stdin first.
 fn engine_command(
     executable: &Path,
     config_path: &Path,
     namespace: &str,
+    bootstrap: bool,
 ) -> tokio::process::Command {
+    let marker = if bootstrap {
+        iii_sandbox_contract::ENGINE_LIFELINE_BOOTSTRAP
+    } else {
+        "1"
+    };
     let mut command = tokio::process::Command::new(executable);
     command
         .arg("--config")
         .arg(config_path)
-        .env(ENGINE_LIFELINE_STDIN_ENV, "1")
+        .env(ENGINE_LIFELINE_STDIN_ENV, marker)
         .stdin(Stdio::piped());
     for name in iii_registry::credentials::CREDENTIAL_ENV {
         command.env_remove(name);
@@ -428,17 +767,7 @@ fn effective_listener_endpoint(spec: &EngineSpec) -> Result<EngineEndpoint> {
         }
         None => DEFAULT_WORKER_MANAGER_HOST.to_string(),
     };
-    let port = match field("port") {
-        Some(serde_yaml::Value::Number(port)) => {
-            port.as_u64().and_then(|port| u16::try_from(port).ok())
-        }
-        Some(serde_yaml::Value::String(port)) => expand_engine_env_references(port)?.parse().ok(),
-        Some(_) => None,
-        None => Some(DEFAULT_WORKER_MANAGER_PORT),
-    }
-    .ok_or_else(|| ComposeError::EngineSpawnFailed {
-        message: "iii-worker-manager port must resolve to an integer from 0 to 65535".to_string(),
-    })?;
+    let port = listener_port(mapping)?;
 
     if port != url_endpoint.port {
         return Err(ComposeError::ManagedEngineEndpointMismatch {
@@ -448,6 +777,97 @@ fn effective_listener_endpoint(spec: &EngineSpec) -> Result<EngineEndpoint> {
     }
 
     Ok(EngineEndpoint { worker_host, port })
+}
+
+/// The `port` of one `iii-worker-manager` config, as the engine reads it.
+fn listener_port(mapping: &serde_yaml::Mapping) -> Result<u16> {
+    match mapping.get(serde_yaml::Value::String("port".to_string())) {
+        Some(serde_yaml::Value::Number(port)) => {
+            port.as_u64().and_then(|port| u16::try_from(port).ok())
+        }
+        Some(serde_yaml::Value::String(port)) => expand_engine_env_references(port)?.parse().ok(),
+        Some(_) => None,
+        None => Some(DEFAULT_WORKER_MANAGER_PORT),
+    }
+    .ok_or_else(|| ComposeError::EngineSpawnFailed {
+        message: "iii-worker-manager port must resolve to an integer from 0 to 65535".to_string(),
+    })
+}
+
+/// iii fx: the port of every `iii-worker-manager` listener of the engine config that `spec`
+/// makes, the one inferred from `engine.url` included. No seal grants one.
+fn worker_manager_ports(spec: &EngineSpec) -> std::result::Result<Vec<u16>, String> {
+    let mut ports = listener_ports_of(spec)
+        .into_iter()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    ports.sort_unstable();
+    ports.dedup();
+    Ok(ports)
+}
+
+/// [`worker_manager_ports`], one by one: `Err` names a listener whose port does not resolve,
+/// or is 0, which binds a port Compose cannot know.
+fn listener_ports_of(spec: &EngineSpec) -> Vec<std::result::Result<u16, String>> {
+    let known = |name: &str, port: u16| match port {
+        0 => Err(format!(
+            "{name}: port 0 binds a port Compose cannot know; give the listener a fixed port"
+        )),
+        port => Ok(port),
+    };
+    let mut ports = Vec::new();
+    if !spec.workers.contains_key("iii-worker-manager") {
+        ports.push(
+            engine_endpoint(&spec.url)
+                .map_err(|error| error.to_string())
+                .and_then(|endpoint| known("engine.url", endpoint.port)),
+        );
+    }
+    for (name, config) in &spec.workers {
+        if crate::config::engine_worker_type(name) != "iii-worker-manager" {
+            continue;
+        }
+        let port = config
+            .as_mapping()
+            .ok_or_else(|| ComposeError::EngineSpawnFailed {
+                message: format!("{name} config must be a mapping"),
+            })
+            .and_then(listener_port)
+            .map_err(|error| match error {
+                ComposeError::EngineSpawnFailed { message } => format!("{name}: {message}"),
+                other => format!("{name}: {other}"),
+            })
+            .and_then(|port| known(name, port));
+        ports.push(port);
+    }
+    ports
+}
+
+/// Most probes for the sealed listener's port.
+const SEALED_PORT_PROBES: usize = 16;
+/// How many more times Compose starts the engine when another process took its sealed port.
+const SEALED_PORT_RETRIES: usize = 2;
+/// How long the start waits for the engine's sealed listener step.
+const SEALED_LISTENER_WITHIN: Duration = Duration::from_secs(30);
+
+/// A free loopback address from `bind` that is no port of `reserved`. A probe that gives a
+/// reserved port stays bound until the end, so the next one gets another port.
+fn pick_sealed_port(
+    reserved: &[u16],
+    mut bind: impl FnMut() -> std::io::Result<std::net::TcpListener>,
+) -> std::io::Result<std::net::SocketAddr> {
+    let mut held = Vec::new();
+    for _ in 0..SEALED_PORT_PROBES {
+        let listener = bind()?;
+        let address = listener.local_addr()?;
+        if !reserved.contains(&address.port()) {
+            return Ok(address);
+        }
+        held.push(listener);
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AddrInUse,
+        "each free port was a port of a listener of the engine",
+    ))
 }
 
 /// Expands the `${NAME:default}` syntax used by the engine config loader.
@@ -572,7 +992,12 @@ impl LogCapture {
 /// One writer owns both child streams, so rotation cannot race stderr against
 /// stdout. Readers keep draining even if disk writes fail, avoiding a full pipe
 /// that would otherwise stall the engine itself.
-fn capture_output(output: ChildOutput, log: RotatingLog) -> LogCapture {
+/// Copies the engine's output to `log`. The receiver turns true when the engine's stderr says
+/// its sealed listener step ended without a port race.
+fn capture_output(
+    output: ChildOutput,
+    log: RotatingLog,
+) -> (LogCapture, tokio::sync::watch::Receiver<bool>) {
     let (chunks_tx, mut chunks_rx) = tokio::sync::mpsc::channel::<(usize, Vec<u8>)>(64);
     for (stream_id, stream) in [
         output
@@ -605,10 +1030,15 @@ fn capture_output(output: ChildOutput, log: RotatingLog) -> LogCapture {
     drop(chunks_tx);
 
     let (done_tx, done_rx) = tokio::sync::watch::channel(false);
+    let (sealed_tx, sealed_rx) = tokio::sync::watch::channel(false);
     tokio::task::spawn_blocking(move || {
         let mut log = Some(log);
         let mut sanitizers = [TerminalSanitizer::default(), TerminalSanitizer::default()];
+        let mut sealed_line = LineStart::new(crate::fx::seal::ENGINE_SEALED_LISTENER_LINE);
         while let Some((stream_id, chunk)) = chunks_rx.blocking_recv() {
+            if stream_id == 1 && sealed_line.feed(&chunk) {
+                sealed_tx.send_replace(true);
+            }
             let chunk = sanitizers[stream_id].sanitize(&chunk);
             if let Some(sink) = log.as_mut()
                 && !chunk.is_empty()
@@ -623,7 +1053,41 @@ fn capture_output(output: ChildOutput, log: RotatingLog) -> LogCapture {
         let _ = done_tx.send(true);
     });
 
-    LogCapture(done_rx)
+    (LogCapture(done_rx), sealed_rx)
+}
+
+/// Finds a line that starts with `prefix`, across reads.
+struct LineStart {
+    prefix: &'static [u8],
+    line: Vec<u8>,
+    /// The current line already differs from `prefix`.
+    other: bool,
+}
+
+impl LineStart {
+    fn new(prefix: &'static str) -> Self {
+        Self {
+            prefix: prefix.as_bytes(),
+            line: Vec::new(),
+            other: false,
+        }
+    }
+
+    /// Whether `chunk` ends a line that starts with the prefix.
+    fn feed(&mut self, chunk: &[u8]) -> bool {
+        let mut found = false;
+        for &byte in chunk {
+            if byte == b'\n' {
+                found |= !self.other && self.line.len() == self.prefix.len();
+                self.line.clear();
+                self.other = false;
+            } else if !self.other && self.line.len() < self.prefix.len() {
+                self.other = self.prefix[self.line.len()] != byte;
+                self.line.push(byte);
+            }
+        }
+        found
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -957,12 +1421,190 @@ mod tests {
 
     use super::*;
 
+    /// iii fx: no seal grants a port of an `iii-worker-manager` listener of the managed engine's
+    /// config, nor the port of `engine_url`; the sealed listener is the one engine grant.
+    #[test]
+    fn every_worker_manager_port_is_an_operator_port_but_the_sealed_one() {
+        let spec = engine_spec();
+        assert_eq!(worker_manager_ports(&spec), Ok(vec![50_123, 50_124]));
+        let mut inferred = engine_spec();
+        inferred.workers.remove("iii-worker-manager");
+        assert_eq!(worker_manager_ports(&inferred), Ok(vec![50_123, 50_124]));
+        inferred.workers.remove("iii-worker-manager#rbac");
+        assert_eq!(worker_manager_ports(&inferred), Ok(vec![50_123]));
+        let mut unresolved = engine_spec();
+        unresolved.workers.insert(
+            "iii-worker-manager#admin".into(),
+            serde_yaml::from_str("{port: '${III_TEST_NO_SUCH_PORT_VARIABLE}'}").unwrap(),
+        );
+        assert!(worker_manager_ports(&unresolved).is_err());
+
+        let state = tempfile::tempdir().unwrap();
+        let control = SealControl::mint(state.path(), worker_manager_ports(&spec), &[]).unwrap();
+        assert_eq!(
+            control.operator_ports("ws://127.0.0.1:49134"),
+            Ok(vec![49_134, 50_123, 50_124])
+        );
+        let sealed = control.sealed_listener().port();
+        let with_sealed = SealControl {
+            listener_ports: Ok(vec![sealed, 50_124]),
+            ..control.clone()
+        };
+        assert_eq!(
+            with_sealed.operator_ports("ws://127.0.0.1:50124"),
+            Ok(vec![50_124])
+        );
+        let unresolved = SealControl {
+            listener_ports: worker_manager_ports(&unresolved),
+            ..control
+        };
+        assert!(unresolved.operator_ports("ws://127.0.0.1:49134").is_err());
+    }
+
+    /// iii fx: a listener with `port: 0` binds a port Compose cannot know, so no seal can be
+    /// checked against it.
+    #[test]
+    fn a_worker_manager_on_port_zero_does_not_resolve() {
+        let mut spec = engine_spec();
+        spec.workers.insert(
+            "iii-worker-manager#admin".into(),
+            serde_yaml::from_str("{port: 0}").unwrap(),
+        );
+        let error = worker_manager_ports(&spec).unwrap_err();
+        assert!(error.contains("iii-worker-manager#admin"), "{error}");
+    }
+
+    /// The sealed listener's probe never takes a port of a listener of the engine: the engine
+    /// binds the sealed listener first, and its main one would then fail.
+    #[test]
+    fn the_sealed_port_is_never_a_worker_manager_port() {
+        let first = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let taken = first.local_addr().unwrap().port();
+        let mut first = Some(first);
+        let mut probes = 0;
+        let picked = pick_sealed_port(&[taken], || {
+            probes += 1;
+            match first.take() {
+                Some(listener) => Ok(listener),
+                None => std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)),
+            }
+        })
+        .unwrap();
+        assert_ne!(picked.port(), taken);
+        assert!(picked.ip().is_loopback());
+        assert_eq!(probes, 2);
+
+        let reserved = |port| {
+            let state = tempfile::tempdir().unwrap();
+            let control = SealControl::mint(state.path(), Ok(vec![port]), &[port]).unwrap();
+            control.sealed_listener().port()
+        };
+        assert_ne!(reserved(taken), taken);
+    }
+
+    /// A state path the engine cannot read from its bootstrap line fails before the engine
+    /// starts, and never panics.
+    #[test]
+    fn a_bootstrap_line_the_engine_cannot_read_is_refused() {
+        let state = tempfile::tempdir().unwrap();
+        let control = SealControl::mint(state.path(), Ok(Vec::new()), &[]).unwrap();
+        let component = "\u{1}".repeat(150);
+        let deep = (0..5).fold(state.path().to_path_buf(), |path, _| path.join(&component));
+        let long = SealControl {
+            breaches: deep.join(FX_BREACHES_FILE),
+            ..control.clone()
+        };
+        let error = long.bootstrap_line().unwrap_err().to_string();
+        assert!(error.contains("bootstrap"), "{error}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let not_utf8 = SealControl {
+                breaches: state
+                    .path()
+                    .join(std::ffi::OsStr::from_bytes(b"\xff"))
+                    .join(FX_BREACHES_FILE),
+                ..control.clone()
+            };
+            assert!(not_utf8.bootstrap_line().is_err());
+        }
+        control.bootstrap_line().unwrap();
+    }
+
+    /// The bootstrap line is checked before the engine is spawned: with no executable to
+    /// spawn, the error is the bootstrap's, not the spawn's.
+    #[tokio::test]
+    async fn an_unreadable_bootstrap_fails_before_the_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("engine-config.yaml");
+        std::fs::write(&config, "workers: []\n").unwrap();
+        let control = SealControl::mint(dir.path(), Ok(Vec::new()), &[]).unwrap();
+        let control = SealControl {
+            breaches: dir.path().join("x".repeat(5_000)),
+            ..control
+        };
+        let error = ManagedEngine::spawn_with_materialized_config(
+            &dir.path().join("no-such-iii"),
+            &config,
+            &dir.path().join("logs/engine.log"),
+            "dev",
+            Some(control),
+        )
+        .await
+        .err()
+        .expect("a refused start");
+        assert_eq!(error.code(), "ENGINE_SPAWN_FAILED", "{error}");
+        assert!(error.to_string().contains("bootstrap"), "{error}");
+    }
+
+    #[test]
+    fn the_bootstrap_line_is_one_json_line_with_a_fresh_secret() {
+        let state = tempfile::tempdir().unwrap();
+        let first = SealControl::mint(state.path(), Ok(Vec::new()), &[]).unwrap();
+        let second = SealControl::mint(state.path(), Ok(Vec::new()), &[]).unwrap();
+        assert_ne!(first.secret().as_str(), second.secret().as_str());
+        assert!(first.sealed_listener().ip().is_loopback());
+        assert_eq!(first.breaches(), state.path().join(FX_BREACHES_FILE));
+
+        let line = first.bootstrap_line().unwrap();
+        assert!(line.ends_with('\n'));
+        assert_eq!(line.matches('\n').count(), 1);
+        assert!(line.len() <= iii_sandbox_contract::ENGINE_BOOTSTRAP_MAX_BYTES);
+        let bootstrap: iii_sandbox_contract::EngineBootstrap =
+            serde_json::from_str(line.trim_end()).unwrap();
+        bootstrap.fx.validate().unwrap();
+        assert!(bootstrap.fx.control.matches(first.secret().as_str()));
+        assert!(!format!("{first:?}").contains(first.secret().as_str()));
+    }
+
+    #[test]
+    fn only_a_bootstrap_engine_reads_its_first_stdin_line() {
+        let marker = |bootstrap| {
+            engine_command(
+                Path::new("/usr/bin/iii"),
+                Path::new("/tmp/engine-config.yaml"),
+                "dev",
+                bootstrap,
+            )
+            .as_std()
+            .get_envs()
+            .find(|(name, _)| *name == ENGINE_LIFELINE_STDIN_ENV)
+            .and_then(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()))
+        };
+        assert_eq!(marker(false).as_deref(), Some("1"));
+        assert_eq!(
+            marker(true).as_deref(),
+            Some(iii_sandbox_contract::ENGINE_LIFELINE_BOOTSTRAP)
+        );
+    }
+
     #[test]
     fn the_managed_engine_never_inherits_a_registry_token() {
         let command = engine_command(
             Path::new("/usr/bin/iii"),
             Path::new("/tmp/engine-config.yaml"),
             "dev",
+            false,
         );
         let removed: Vec<_> = command
             .as_std()
@@ -1502,13 +2144,14 @@ port: 60123
         write_executable(&script, "#!/bin/sh\nexit 0\n");
         std::fs::create_dir(&log).unwrap();
 
-        let error =
-            match ManagedEngine::spawn_with_materialized_config(&script, &config, &log, "test")
-                .await
-            {
-                Ok(_) => panic!("a directory cannot be opened as the engine log"),
-                Err(error) => error,
-            };
+        let error = match ManagedEngine::spawn_with_materialized_config(
+            &script, &config, &log, "test", None,
+        )
+        .await
+        {
+            Ok(_) => panic!("a directory cannot be opened as the engine log"),
+            Err(error) => error,
+        };
 
         assert_eq!(error.code(), "IO_ERROR");
         assert!(
@@ -1575,6 +2218,129 @@ port: 60123
         let _status = engine.stop(Duration::from_secs(2)).await;
 
         assert!(!crate::process::is_running(pid));
+    }
+
+    /// A fake engine that writes each bootstrap line to `runs`, exits with `taken_exit` on its
+    /// first `taken` runs, then says its sealed listener accepts and waits to be stopped.
+    #[cfg(unix)]
+    fn racing_engine(dir: &Path, taken: usize, taken_exit: i32) -> PathBuf {
+        let script = dir.join("fake-iii");
+        let runs = dir.join("runs");
+        write_executable(
+            &script,
+            &format!(
+                "#!/bin/sh\nread -r line\nprintf '%s\\n' \"$line\" >> '{runs}'\n\
+                 if [ $(wc -l < '{runs}') -le {taken} ]; then exit {taken_exit}; fi\n\
+                 printf '{line} accepting\\n' >&2\n\
+                 trap 'exit 0' TERM INT\nwhile :; do sleep 1; done\n",
+                runs = runs.display(),
+                line = crate::fx::seal::ENGINE_SEALED_LISTENER_LINE,
+            ),
+        );
+        script
+    }
+
+    /// The sealed ports of the bootstrap lines a fake engine got.
+    #[cfg(unix)]
+    fn sealed_ports(dir: &Path) -> Vec<u16> {
+        std::fs::read_to_string(dir.join("runs"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let bootstrap: iii_sandbox_contract::EngineBootstrap =
+                    serde_json::from_str(line).unwrap();
+                bootstrap.fx.sealed_listener.port()
+            })
+            .collect()
+    }
+
+    /// Holds each probed port with a real bound socket, as another process that takes it does.
+    #[cfg(unix)]
+    async fn spawn_racing(
+        dir: &Path,
+        script: &Path,
+        held: &std::sync::Mutex<Vec<std::net::TcpListener>>,
+    ) -> Result<ManagedEngine> {
+        let config = dir.join("config.yaml");
+        std::fs::write(&config, "workers: []\n").unwrap();
+        ManagedEngine::spawn_sealing(script, &config, &dir.join("engine.log"), "test", |taken| {
+            SealControl::mint_with(dir, Ok(Vec::new()), taken, || {
+                let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+                held.lock().unwrap().push(probe.try_clone()?);
+                Ok(probe)
+            })
+        })
+        .await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sealed_port_taken_before_the_engine_binds_it_is_probed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = racing_engine(
+            dir.path(),
+            2,
+            crate::fx::seal::ENGINE_EXIT_SEALED_PORT_IN_USE,
+        );
+        let held = std::sync::Mutex::new(Vec::new());
+        let engine = spawn_racing(dir.path(), &script, &held).await.unwrap();
+
+        let ports = sealed_ports(dir.path());
+        assert_eq!(ports.len(), 3, "{ports:?}");
+        let probed: Vec<u16> = held
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|socket| socket.local_addr().unwrap().port())
+            .collect();
+        assert_eq!(ports, probed);
+        assert_eq!(
+            engine.seal_control().unwrap().sealed_listener().port(),
+            ports[2]
+        );
+        assert!(matches!(engine.poll(), crate::process::Outcome::Running));
+        engine.stop(Duration::from_secs(5)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sealed_port_taken_three_times_fails_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = racing_engine(
+            dir.path(),
+            3,
+            crate::fx::seal::ENGINE_EXIT_SEALED_PORT_IN_USE,
+        );
+        let held = std::sync::Mutex::new(Vec::new());
+        let Err(err) = spawn_racing(dir.path(), &script, &held).await else {
+            panic!("the start must fail");
+        };
+        assert_eq!(err.code(), "ENGINE_SPAWN_FAILED", "{err}");
+        assert!(err.to_string().contains("sealed listener port"), "{err}");
+        assert_eq!(sealed_ports(dir.path()).len(), 3);
+        assert!(!dir.path().join("config.yaml").exists());
+    }
+
+    /// Only the sealed port code starts the engine again; `up` reports any other exit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_engine_that_exits_for_another_reason_is_not_started_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = racing_engine(dir.path(), 1, 3);
+        let held = std::sync::Mutex::new(Vec::new());
+        let engine = spawn_racing(dir.path(), &script, &held).await.unwrap();
+        assert_eq!(sealed_ports(dir.path()).len(), 1);
+        assert_eq!(engine.wait().await.code(), Some(3));
+    }
+
+    #[test]
+    fn the_sealed_listener_line_is_found_across_reads() {
+        let mut line = LineStart::new("iii-fx-sealed-listener:");
+        assert!(!line.feed(b"log one\niii-fx-sea"));
+        assert!(line.feed(b"led-listener: accepting\n"));
+        assert!(!line.feed(b"xiii-fx-sealed-listener: accepting\n"));
+        assert!(!line.feed(b"iii-fx-sealed\n"));
+        assert!(line.feed(b"iii-fx-sealed-listener: unavailable\r\n"));
     }
 
     /// Every exit Compose sees, during the initial `--up` or after it, marks

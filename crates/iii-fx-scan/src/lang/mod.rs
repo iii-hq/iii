@@ -1,0 +1,791 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The shapes of each language in its tree-sitter grammar.
+
+mod go;
+mod javascript;
+mod python;
+
+pub(crate) use javascript::string_value;
+pub(crate) use python::imports as python_imports;
+pub(crate) use python::nfkc as python_name;
+mod rust;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use anyhow::Result;
+
+use crate::Bindings;
+use crate::tree::{N, object_of, starts_upper, strip_chars, text, unquote};
+use crate::value::{Dict, Value};
+
+/// A parameter of a function, as a caller fills it.
+pub(crate) struct Param {
+    pub(crate) name: String,
+    /// Its place among the arguments of a call, or None when a caller gives it only by its name.
+    pub(crate) at: Option<usize>,
+    /// A caller can give it by its name: Python `send(id="state::get")`.
+    pub(crate) by_name: bool,
+    /// A caller can leave it out: it has a default value.
+    pub(crate) omissible: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Lang {
+    /// JavaScript, and TypeScript with its own grammar.
+    JavaScript,
+    Python,
+    Go,
+    Rust,
+}
+
+/// A key that finds a function from a name in the code.
+///
+/// JavaScript, Python and Go find a function by its name, or by a member
+/// access of its language (see [`Lang::definition_keys`]). Rust finds it as
+/// rustc does (see `rust::definition_keys`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Key {
+    Name(String),
+    /// JavaScript, Python, Go: `x.save` of that language.
+    Member(Lang, String),
+    Fn(String),
+    Method(String),
+    Path(Option<String>, String),
+}
+
+/// What the code of a worker does that lets an object hold one of its free
+/// functions (see [`Lang::definition_keys`]).
+#[derive(Default)]
+pub(crate) struct Held {
+    /// The names that the code uses as a value, and not only as the name of a
+    /// call, of a definition or of an import: `save` in `SimpleNamespace(save=save)`.
+    pub(crate) values: HashSet<(Lang, String)>,
+    /// Python: each name in an import: `app`, `helpers` and `f` in `from app.helpers import f`.
+    pub(crate) imported: HashSet<String>,
+    /// Python: an import by a computed name (`importlib`, `__import__`,
+    /// `sys.modules`, `__main__`): each module of the worker can be an object.
+    pub(crate) dynamic: bool,
+    /// The handlers of the registrations (`iii.register_function("a::b", save)`)
+    /// and the decorators of the `fn` definitions (`@fn`): there the SDK gets
+    /// the function, and no object of the worker holds it by its name. So a
+    /// handler named `environ` is not `os.environ`.
+    pub(crate) registered: HashSet<Span>,
+}
+
+/// A node by its place: (file, first byte, end byte).
+pub(crate) type Span = (usize, usize, usize);
+
+/// Where the names of the code are, for their keys (see [`Lang::reference_keys`]).
+/// One walk of each file finds them: a walk up from each name that a reach
+/// visits costs too much.
+#[derive(Default)]
+pub(crate) struct Shapes {
+    /// JavaScript, Python, Go: each member name, as `save` in `x.save`.
+    pub(crate) members: HashSet<Span>,
+    /// Python: each name in a class body, and in no function of it.
+    pub(crate) class_body: HashSet<Span>,
+}
+
+/// Each node under `root`, with its parent and the nearest node of the kinds
+/// `inside` that holds it (or None): one walk down, and no walk up from each node.
+pub(super) fn walk_down<'a>(
+    root: N<'a>,
+    inside: &[&str],
+) -> Vec<(N<'a>, Option<N<'a>>, Option<N<'a>>)> {
+    let mut out = Vec::new();
+    let mut todo = vec![(root, None, None)];
+    while let Some((node, parent, held)) = todo.pop() {
+        let held_by = if node.is(inside) { Some(node) } else { held };
+        for child in node.children() {
+            todo.push((child, Some(node), held_by));
+        }
+        out.push((node, parent, held));
+    }
+    out
+}
+
+/// `node` is the field `field` of `parent`, of the kind `kind`.
+pub(super) fn is_field(node: N, parent: Option<N>, kind: &str, field: &str) -> bool {
+    parent.is_some_and(|p| p.kind() == kind && p.field(field).is_some_and(|f| f.same(node)))
+}
+
+/// A thing that the types name: (name, kind, fields, values).
+pub(crate) type TypeDefinition = (String, String, Dict, Vec<Option<Value>>);
+
+/// How a function site gives its id.
+#[derive(Clone)]
+pub(crate) enum Id<'a> {
+    /// The id expression of a registration, or the `function_id` of an `fn` definition.
+    Written(N<'a>),
+    /// An `fn` definition without `function_id`: the name of its handler.
+    Inferred(String),
+    /// An `fn` definition whose id the scan cannot know: an anonymous handler,
+    /// or options that are not a literal.
+    Unknown,
+}
+
+/// A function site: a registration call, or an `fn` definition.
+pub(crate) struct Site<'a> {
+    /// The call, or the decorator or the attribute of the definition.
+    pub(crate) call: N<'a>,
+    pub(crate) id: Id<'a>,
+    /// The handler: where the reach of the function starts.
+    pub(crate) handler: N<'a>,
+}
+
+/// The names that a Rust function binds, by (file, start, end) of the function: one cache for each scan.
+pub(crate) type BindingsCache = RefCell<HashMap<(usize, usize, usize), Rc<HashSet<String>>>>;
+
+impl Lang {
+    pub(crate) fn of(language: &str) -> Lang {
+        match language {
+            "python" => Lang::Python,
+            "go" => Lang::Go,
+            "rust" => Lang::Rust,
+            _ => Lang::JavaScript,
+        }
+    }
+
+    pub(crate) fn function_types(self) -> &'static [&'static str] {
+        match self {
+            Lang::JavaScript => &[
+                "function_declaration",
+                "arrow_function",
+                "function_expression",
+                "method_definition",
+                "function",
+            ],
+            Lang::Python => &["function_definition", "lambda"],
+            Lang::Go => &["function_declaration", "method_declaration", "func_literal"],
+            Lang::Rust => &["function_item", "closure_expression"],
+        }
+    }
+
+    pub(crate) fn call_types(self) -> &'static [&'static str] {
+        match self {
+            Lang::Python => &["call"],
+            _ => &["call_expression"],
+        }
+    }
+
+    /// (call node, id expression node) for each engine call.
+    pub(crate) fn engine_calls<'a>(self, root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
+        match self {
+            Lang::JavaScript => javascript::engine_calls(root),
+            Lang::Python => python::engine_calls(root),
+            Lang::Go => go::engine_calls(root),
+            Lang::Rust => rust::engine_calls(root),
+        }
+    }
+
+    /// The constants of a file with a text value, in the order of the source.
+    pub(crate) fn constants(self, root: N) -> Vec<(String, String)> {
+        match self {
+            Lang::JavaScript => javascript::constants(root),
+            Lang::Python => python::constants(root),
+            Lang::Go => go::constants(root),
+            Lang::Rust => rust::constants(root),
+        }
+    }
+
+    pub(crate) fn unwrap(self, node: Option<N>) -> Option<N> {
+        match self {
+            Lang::Rust => rust::unwrap(node),
+            _ => node,
+        }
+    }
+
+    /// The name a call calls: `save` in save(x), self.save(x), mod::save(x).
+    pub(crate) fn callee_name(self, call: N) -> Option<String> {
+        let mut function = call.field("function")?;
+        // Rust `fetch::<T>(..)`, `x.get::<T>(..)`: the callee is in a `generic_function`.
+        if self == Lang::Rust && function.kind() == "generic_function" {
+            function = function.field("function")?;
+        }
+        let name = match (self, function.kind()) {
+            (_, "identifier") => return Some(function.text()),
+            (Lang::JavaScript, "member_expression") => "property",
+            (Lang::Python, "attribute") => "attribute",
+            (Lang::Go, "selector_expression") => "field",
+            (Lang::Rust, "field_expression") => "field",
+            (Lang::Rust, "scoped_identifier") => "name",
+            _ => return None,
+        };
+        Some(text(function.field(name)))
+    }
+
+    pub(crate) fn call_args(self, call: N) -> Vec<N> {
+        let skip: &[&str] = match self {
+            Lang::Python => &["comment", "keyword_argument"],
+            // `comment` also skips `line_comment` and `block_comment` (see `named_without`).
+            Lang::Rust => &["comment", "attribute_item"],
+            _ => &["comment"],
+        };
+        call.field("arguments")
+            .map(|args| args.named_without(skip))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn function_name(self, node: N) -> Option<String> {
+        if let Some(name) = node.field("name") {
+            return Some(name.text());
+        }
+        match self {
+            Lang::JavaScript => javascript::function_name(node),
+            Lang::Python => python::function_name(node),
+            Lang::Go => go::function_name(node),
+            Lang::Rust => rust::function_name(node),
+        }
+    }
+
+    /// The keys of the functions that a call can call: the keys of the name
+    /// it calls (see [`Lang::reference_keys`]).
+    /// A Rust call of a function of another crate (`events::register(..)`) has none.
+    pub(crate) fn callee_keys(
+        self,
+        call: N,
+        file: usize,
+        cache: &BindingsCache,
+        shapes: &Shapes,
+        modules: &HashSet<String>,
+    ) -> Vec<Key> {
+        let Some(mut function) = call.field("function") else {
+            return vec![];
+        };
+        if self == Lang::Rust && function.kind() == "generic_function" {
+            match function.field("function") {
+                Some(inner) => function = inner,
+                None => return vec![],
+            }
+        }
+        let name = match (self, function.kind()) {
+            (_, "identifier") => Some(function),
+            (Lang::JavaScript, "member_expression") => function.field("property"),
+            (Lang::Python, "attribute") => function.field("attribute"),
+            (Lang::Go, "selector_expression") => function.field("field"),
+            (Lang::Rust, "field_expression") => function.field("field"),
+            // Rust reads the whole path: `Store::save`, `store::save`.
+            (Lang::Rust, "scoped_identifier") if !self.foreign(function, modules) => Some(function),
+            _ => None,
+        };
+        name.map(|name| self.reference_keys(name, file, cache, shapes))
+            .unwrap_or_default()
+    }
+
+    /// The call is a member call on the object itself: `this.f()`, `self.f()`, `cls.f()`.
+    pub(crate) fn on_self(self, call: N) -> bool {
+        let Some(mut function) = call.field("function") else {
+            return false;
+        };
+        if self == Lang::Rust && function.kind() == "generic_function" {
+            match function.field("function") {
+                Some(inner) => function = inner,
+                None => return false,
+            }
+        }
+        let object = match (self, function.kind()) {
+            (Lang::JavaScript, "member_expression") => function.field("object"),
+            (Lang::Python, "attribute") => function.field("object"),
+            (Lang::Rust, "field_expression") => function.field("value"),
+            _ => None,
+        };
+        let receivers: &[&str] = match self {
+            Lang::JavaScript => &["this"],
+            Lang::Python => &["self", "cls"],
+            Lang::Rust => &["self"],
+            Lang::Go => &[],
+        };
+        object.is_some_and(|object| receivers.contains(&object.text().as_str()))
+    }
+
+    /// The keys that find a function from a name in the code.
+    ///
+    /// JavaScript, Python and Go: a free function has the key of its name,
+    /// which a bare name finds (`save()`). A method, and a free function that
+    /// an object can hold, have the key of a member too, which a member access
+    /// finds (`x.save()`). An object holds a free function when the code uses
+    /// its name as a value (`held.values`), when a Python decorator gets it,
+    /// or when it is in a module that another one imports (`exported`, and an
+    /// `export` in JavaScript).
+    /// So `Path(p).read_text()` does not find a local `def read_text`.
+    pub(crate) fn definition_keys(
+        self,
+        node: N,
+        file: usize,
+        exported: bool,
+        held: &Held,
+    ) -> Vec<Key> {
+        if self == Lang::Rust {
+            return rust::definition_keys(node);
+        }
+        let name = match self.function_name(node) {
+            Some(name) if !name.is_empty() => name,
+            _ => return vec![],
+        };
+        let (method, in_module) = match self {
+            Lang::Python => (
+                python::in_class_body(node),
+                (exported && python::at_top(node))
+                    || python::decorated(node, |decorator| {
+                        held.registered
+                            .contains(&(file, decorator.start(), decorator.end()))
+                    }),
+            ),
+            Lang::Go => (
+                node.kind() == "method_declaration",
+                exported && node.kind() == "function_declaration" && starts_upper(&name),
+            ),
+            _ => (
+                !javascript::is_declaration(node),
+                javascript::exported(node),
+            ),
+        };
+        if method {
+            // A method of JavaScript can be a bare name: `const { save } = store`.
+            return match self {
+                Lang::JavaScript => vec![Key::Name(name.clone()), Key::Member(self, name)],
+                _ => vec![Key::Member(self, name)],
+            };
+        }
+        if in_module || held.values.contains(&(self, name.clone())) {
+            return vec![Key::Name(name.clone()), Key::Member(self, name)];
+        }
+        vec![Key::Name(name)]
+    }
+
+    /// The keys of the functions that a node can name. JavaScript, Python and
+    /// Go: a member (`x.save`) finds a method or a held free function, a bare
+    /// name (`save`) a free function (see [`Lang::definition_keys`]).
+    pub(crate) fn reference_keys(
+        self,
+        node: N,
+        file: usize,
+        cache: &BindingsCache,
+        shapes: &Shapes,
+    ) -> Vec<Key> {
+        match self {
+            Lang::Rust => rust::reference_keys(node, file, cache),
+            _ if node.is(&[
+                "identifier",
+                "property_identifier",
+                "private_property_identifier",
+                "field_identifier",
+            ]) =>
+            {
+                let name = node.text();
+                let at = (file, node.start(), node.end());
+                if shapes.members.contains(&at) {
+                    vec![Key::Member(self, name)]
+                } else if shapes.class_body.contains(&at) {
+                    // A class body reads the functions of the class by their bare names.
+                    vec![Key::Name(name.clone()), Key::Member(self, name)]
+                } else {
+                    vec![Key::Name(name)]
+                }
+            }
+            _ => vec![],
+        }
+    }
+
+    /// The member names and the class-body names of a file, into `out` (see [`Shapes`]).
+    pub(crate) fn shapes(self, root: N, file: usize, out: &mut Shapes) {
+        let (access, field) = match self {
+            Lang::JavaScript => ("member_expression", "property"),
+            Lang::Python => ("attribute", "attribute"),
+            Lang::Go => ("selector_expression", "field"),
+            Lang::Rust => return,
+        };
+        for node in root.walk() {
+            if node.kind() == access
+                && let Some(member) = node.field(field)
+            {
+                out.members.insert((file, member.start(), member.end()));
+            }
+        }
+        if self == Lang::Python {
+            python::class_body_names(root, file, &mut out.class_body);
+        }
+    }
+
+    /// The names that the imports of a file bind to a module that is not the
+    /// SDK: a registration on one of them (`functions.register_function(..)`
+    /// of SQLAlchemy) does not give its handler to the SDK.
+    pub(crate) fn other_imports(self, root: N) -> HashSet<String> {
+        let mut out = HashSet::new();
+        for node in root.walk() {
+            match (self, node.kind()) {
+                (Lang::Python, "import_statement") => {
+                    for part in node.named() {
+                        let (module, bound) = match part.kind() {
+                            "aliased_import" => {
+                                (text(part.field("name")), text(part.field("alias")))
+                            }
+                            _ => {
+                                let module = part.text();
+                                let first =
+                                    module.split('.').next().unwrap_or_default().to_string();
+                                (module, first)
+                            }
+                        };
+                        if module.split('.').next() != Some(python::SDK) {
+                            out.insert(bound);
+                        }
+                    }
+                }
+                (Lang::Python, "import_from_statement") => {
+                    let module = text(node.field("module_name"));
+                    if module.split('.').next() == Some(python::SDK) {
+                        continue;
+                    }
+                    for part in node.named().into_iter().skip(1) {
+                        match part.kind() {
+                            "aliased_import" => out.insert(text(part.field("alias"))),
+                            "dotted_name" => out.insert(part.text()),
+                            _ => continue,
+                        };
+                    }
+                }
+                (Lang::JavaScript, "import_statement") => {
+                    if unquote(node.field("source")).as_deref() == Some(javascript::SDK) {
+                        continue;
+                    }
+                    for clause in node
+                        .named()
+                        .into_iter()
+                        .filter(|n| n.kind() == "import_clause")
+                    {
+                        for part in clause.walk() {
+                            if part.kind() == "identifier" {
+                                out.insert(part.text());
+                            }
+                        }
+                    }
+                }
+                (Lang::JavaScript, "variable_declarator") => {
+                    let Some(value) = node.field("value") else {
+                        continue;
+                    };
+                    let required = value.kind() == "call_expression"
+                        && text(value.field("function")) == "require";
+                    let source = value
+                        .field("arguments")
+                        .and_then(|args| args.named_without(&["comment"]).first().copied())
+                        .and_then(|first| unquote(Some(first)));
+                    if !required || source.as_deref() == Some(javascript::SDK) {
+                        continue;
+                    }
+                    for part in node.field("name").map(N::walk).into_iter().flatten() {
+                        if part.is(&["identifier", "shorthand_property_identifier_pattern"]) {
+                            out.insert(part.text());
+                        }
+                    }
+                }
+                (Lang::Go, "import_spec") => {
+                    let path = unquote(node.field("path")).unwrap_or_default();
+                    if path == go::SDK {
+                        continue;
+                    }
+                    let bound = match node.field("name") {
+                        Some(alias) => alias.text(),
+                        None => path.rsplit('/').next().unwrap_or_default().to_string(),
+                    };
+                    out.insert(bound);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The name at the start of the receiver of a call: `iii` of
+    /// `iii.register_function(..)`, `self` of `self.client.registerFunction(..)`.
+    pub(crate) fn receiver_root(self, call: N) -> Option<String> {
+        let mut part = call.field("function")?;
+        loop {
+            let object = match (self, part.kind()) {
+                (Lang::Python, "attribute") => part.field("object"),
+                (Lang::JavaScript, "member_expression") => part.field("object"),
+                (Lang::Go, "selector_expression") => part.field("operand"),
+                (Lang::Rust, "field_expression") => part.field("value"),
+                _ => return part.is(&["identifier", "this"]).then(|| part.text()),
+            };
+            part = object?;
+        }
+    }
+
+    /// The names that the code of a file uses as a value, into `out` (see
+    /// [`Held`]); not the handler of a registration (`held.registered`).
+    pub(crate) fn values(
+        self,
+        root: N,
+        file: usize,
+        registered: &HashSet<Span>,
+        out: &mut HashSet<(Lang, String)>,
+    ) {
+        let mut names = HashSet::new();
+        let handler = |node: N| registered.contains(&(file, node.start(), node.end()));
+        match self {
+            Lang::JavaScript => javascript::values(root, &handler, &mut names),
+            Lang::Python => python::values(root, &handler, &mut names),
+            Lang::Go => go::values(root, &handler, &mut names),
+            Lang::Rust => {}
+        }
+        out.extend(names.into_iter().map(|name| (self, name)));
+    }
+
+    /// The free functions at the top of the file `name` are in a module that
+    /// another one can import: Python, a module that an import names (or any
+    /// one, with `held.dynamic`, and the package of the worker folder, whose
+    /// name the scan does not know); Go, a package that is not `main`.
+    pub(crate) fn exported(self, root: N, name: &str, held: &Held) -> bool {
+        match self {
+            Lang::Python => {
+                let names = python::module_names(name);
+                held.dynamic
+                    || names.is_empty()
+                    || names.iter().any(|module| held.imported.contains(module))
+            }
+            Lang::Go => go::package_clause(root).is_none_or(|package| package != "main"),
+            _ => false,
+        }
+    }
+
+    /// The parameters of a function, in their order.
+    /// A Rust function with a `self` parameter (a method). False in other languages.
+    pub(crate) fn has_self(self, node: N) -> bool {
+        self == Lang::Rust && rust::has_self(node)
+    }
+
+    pub(crate) fn params(self, node: N) -> Vec<Param> {
+        let names = match self {
+            Lang::JavaScript => javascript::params(node),
+            Lang::Python => return python::params(node),
+            Lang::Go => go::params(node),
+            Lang::Rust => rust::params(node),
+        };
+        // Go and Rust have no default values.
+        let omissible = match self {
+            Lang::JavaScript => javascript::omissible(node),
+            _ => vec![],
+        };
+        names
+            .into_iter()
+            .enumerate()
+            .map(|(at, name)| Param {
+                name,
+                at: Some(at),
+                by_name: false,
+                omissible: omissible.get(at).copied().unwrap_or(false),
+            })
+            .collect()
+    }
+
+    /// Each registration call, then each `fn` definition.
+    pub(crate) fn registrations<'a>(self, root: N<'a>) -> Vec<Site<'a>> {
+        let mut out = Vec::new();
+        for node in root.walk() {
+            let found = match self {
+                Lang::JavaScript => {
+                    let function = node.field("function");
+                    let registers = node.kind() == "call_expression"
+                        && function.is_some_and(|f| f.kind() == "member_expression")
+                        && text(function.and_then(|f| f.field("property"))) == "registerFunction";
+                    registers.then(|| self.call_args(node)).and_then(first_two)
+                }
+                Lang::Python => {
+                    let function = node.field("function");
+                    let registers = node.kind() == "call"
+                        && function.is_some_and(|f| f.kind() == "attribute")
+                        && text(function.and_then(|f| f.field("attribute"))) == "register_function";
+                    // register_function(function_id, handler_or_invocation), by place or by name.
+                    registers
+                        .then(|| {
+                            let args = self.call_args(node);
+                            let named = |key: &str| python::keyword_argument(node, key);
+                            let id = args.first().copied().or_else(|| named("function_id"));
+                            let handler = args
+                                .get(1)
+                                .copied()
+                                .or_else(|| named("handler_or_invocation"));
+                            id.zip(handler)
+                        })
+                        .flatten()
+                }
+                // client.RegisterFunction(id, handler), iii.RegisterFunctionTyped(client, id, handler)
+                Lang::Go if node.kind() == "call_expression" => {
+                    // With one type argument, `iii.RegisterFunctionTyped[Req](..)` is an index expression.
+                    let function = node.field("function").map(|f| {
+                        if f.kind() == "index_expression" {
+                            f.field("operand").unwrap_or(f)
+                        } else {
+                            f
+                        }
+                    });
+                    let name = match function {
+                        Some(f) if f.kind() == "selector_expression" => text(f.field("field")),
+                        _ => text(function),
+                    };
+                    match name.as_str() {
+                        "RegisterFunction" => first_two(self.call_args(node)),
+                        "RegisterFunctionTyped" => {
+                            first_two(self.call_args(node).into_iter().skip(1).collect())
+                        }
+                        _ => None,
+                    }
+                }
+                Lang::Go => None,
+                Lang::Rust => {
+                    let registers = node.kind() == "call_expression"
+                        && self.callee_name(node).as_deref() == Some("register_function");
+                    registers.then(|| self.call_args(node)).and_then(first_two)
+                }
+            };
+            if let Some((id, handler)) = found {
+                out.push(Site {
+                    call: node,
+                    id: Id::Written(id),
+                    handler,
+                });
+            }
+        }
+        out.extend(match self {
+            Lang::JavaScript => javascript::fn_sites(root),
+            Lang::Python => python::fn_sites(root),
+            Lang::Go => go::fn_sites(root),
+            Lang::Rust => rust::fn_sites(root),
+        });
+        out
+    }
+
+    /// (marked expression, effect type node) for each effect type.
+    pub(crate) fn markers<'a>(self, root: N<'a>) -> Vec<(N<'a>, N<'a>)> {
+        match self {
+            Lang::JavaScript => javascript::markers(root),
+            Lang::Python => python::markers(root),
+            Lang::Go => go::markers(root),
+            Lang::Rust => rust::markers(root),
+        }
+    }
+
+    /// (name, kind, fields, values) for each thing that the types name.
+    pub(crate) fn type_definitions(self, root: N) -> Result<Vec<TypeDefinition>> {
+        match self {
+            Lang::JavaScript => javascript::type_definitions(root),
+            Lang::Python => python::type_definitions(root),
+            Lang::Go => go::type_definitions(root),
+            Lang::Rust => rust::type_definitions(root),
+        }
+    }
+
+    /// True when the node names an item of another package: it is not a local function.
+    pub(crate) fn foreign(self, node: N, modules: &HashSet<String>) -> bool {
+        match self {
+            Lang::Rust => rust::foreign(node, modules),
+            _ => false,
+        }
+    }
+
+    /// (call node, function id) for each call through a generated binding,
+    /// such as `notes.save(...)`.
+    pub(crate) fn binding_calls<'a>(
+        self,
+        root: N<'a>,
+        bindings: &Bindings,
+    ) -> Vec<(N<'a>, String)> {
+        match self {
+            Lang::JavaScript => javascript::binding_calls(root, bindings),
+            Lang::Python => python::binding_calls(root, bindings),
+            Lang::Go => go::binding_calls(root, bindings),
+            Lang::Rust => rust::binding_calls(root, bindings),
+        }
+    }
+}
+
+/// The id of an `fn` definition from its options, `key` being the key of the id
+/// (`function_id`, `FunctionID`): its value, else the name of the handler. The
+/// fields are read in order, as the object is built: the last one that can
+/// set the key gives the id. The options can hold the key when they are not a
+/// literal, or when a field spreads another value (`{ ...base }`), has a
+/// computed key (`[k]: v`) or an escape in its key, or is a method or an
+/// accessor of the key: then the id is not known, as with no name.
+fn fn_id<'a>(options: Option<N<'a>>, key: &str, name: Option<String>) -> Id<'a> {
+    let inferred = || name.clone().map_or(Id::Unknown, Id::Inferred);
+    let Some(options) = options else {
+        return inferred();
+    };
+    let Some(object) = object_of(options) else {
+        return Id::Unknown;
+    };
+    let fields = match object.field("body") {
+        Some(body) if object.kind() == "composite_literal" => body.named(),
+        _ => object.named(),
+    };
+    // A key names `key`, or another key; None when the scan cannot tell: a
+    // computed key, an escape in the name.
+    let names_key = |name: N| {
+        let written = name.text();
+        let unknown = name.kind() == "computed_property_name" || written.contains('\\');
+        (!unknown).then(|| strip_chars(&written, &['\'', '"']) == key)
+    };
+    let mut id = None;
+    for field in fields {
+        match field.kind() {
+            "spread_element" => id = Some(Id::Unknown),
+            // `{ function_id }`: the value of the name `function_id`.
+            "shorthand_property_identifier" => match names_key(field) {
+                Some(true) => id = Some(Id::Written(field)),
+                Some(false) => {}
+                None => id = Some(Id::Unknown),
+            },
+            // A method or an accessor named `function_id` computes its value.
+            "method_definition" if field.field("name").and_then(names_key) != Some(false) => {
+                id = Some(Id::Unknown);
+            }
+            "pair" | "keyed_element" => {
+                let parts = field.named_without(&["comment"]);
+                let [name, value] = parts[..] else {
+                    continue;
+                };
+                match names_key(name) {
+                    Some(true) => {
+                        // Go `FunctionID: "x"` is a literal element around the value.
+                        let value = match value.named().first() {
+                            Some(&inner) if value.kind() == "literal_element" => inner,
+                            _ => value,
+                        };
+                        id = Some(Id::Written(value));
+                    }
+                    Some(false) => {}
+                    None => id = Some(Id::Unknown),
+                }
+            }
+            _ => {}
+        }
+    }
+    id.unwrap_or_else(inferred)
+}
+
+/// The id of the names `path`, when the path is there.
+fn bound(bindings: &Bindings, path: &[String]) -> Option<String> {
+    bindings.names.get(path).cloned()
+}
+
+/// The first two arguments, when there are two or more.
+fn first_two(args: Vec<N>) -> Option<(N, N)> {
+    match args.as_slice() {
+        [first, second, ..] => Some((*first, *second)),
+        _ => None,
+    }
+}
+
+/// The value of the argument `key=value` of a Python call, or None.
+pub(crate) fn keyword_argument<'a>(call: N<'a>, key: &str) -> Option<N<'a>> {
+    python::keyword_argument(call, key)
+}

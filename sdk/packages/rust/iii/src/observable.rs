@@ -93,6 +93,7 @@ impl From<ObserveRejection> for Error {
             code: rejection.code,
             message: rejection.message,
             stacktrace: None,
+            details: None,
         }
     }
 }
@@ -102,6 +103,7 @@ pub(crate) fn coded_error(code: &str, message: impl Into<String>) -> Error {
         code: code.to_string(),
         message: message.into(),
         stacktrace: None,
+        details: None,
     }
 }
 
@@ -873,6 +875,8 @@ pub(crate) struct FunctionEntry {
     pub(crate) id: String,
     /// Declares `args_format`, `private` or `observable: false`.
     declares_v2: bool,
+    /// Carries an FX bound or a payload reference schema declaration.
+    pub(crate) function_policy: bool,
     /// Has a handler here and was not registered with `local_dispatch(false)`.
     wants_local: bool,
     /// The namespace the engine registered it in (`functionregistered`).
@@ -911,11 +915,15 @@ pub(crate) struct FunctionEntry {
     /// The connection its `registerfunction` was last sent on, or
     /// [`NOT_SENT`].
     sent_epoch: AtomicU64,
+    // The wire reply, independent of observer hooks and their confirmation.
+    policy_reply: Mutex<Option<PolicyReply>>,
 }
 
 /// [`FunctionEntry::sent_epoch`] of a registration not sent on any
 /// connection (epoch 0 is the one before the first connection).
 const NOT_SENT: u64 = u64::MAX;
+
+type PolicyReply = (u64, Result<(uuid::Uuid, String), String>);
 
 impl FunctionEntry {
     pub(crate) fn new(
@@ -931,6 +939,7 @@ impl FunctionEntry {
         Self {
             id,
             declares_v2,
+            function_policy: false,
             wants_local: has_handler && local_option,
             namespace: ArcSwapOption::empty(),
             local_dispatch: AtomicBool::new(false),
@@ -948,7 +957,14 @@ impl FunctionEntry {
             ops: Mutex::new(None),
             registered,
             sent_epoch: AtomicU64::new(NOT_SENT),
+            policy_reply: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn with_function_policy(mut self, required: bool) -> Self {
+        self.function_policy = required;
+        self.wants_local &= !required;
+        self
     }
 
     /// One atomic load.
@@ -1051,6 +1067,25 @@ impl FunctionEntry {
 
     pub(crate) fn unmark_sent(&self) {
         self.sent_epoch.store(NOT_SENT, Ordering::Release);
+    }
+
+    pub(crate) fn set_policy_reply(&self, reply: Option<PolicyReply>) {
+        *self.policy_reply.lock().unwrap_or_else(|e| e.into_inner()) = reply;
+    }
+
+    pub(crate) fn policy_reply_on(
+        &self,
+        epoch: u64,
+    ) -> Option<Result<(uuid::Uuid, String), String>> {
+        if !self.sent_on(epoch) {
+            return None;
+        }
+        self.policy_reply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|(answered, _)| *answered == epoch)
+            .map(|(_, result)| result.clone())
     }
 
     /// `register_function` returned: its observers may be acked.
@@ -1870,6 +1905,15 @@ mod tests {
         out
     }
 
+    /// The registrations the last hellos replayed, which the connection loop
+    /// writes before anything queued.
+    fn replayed(iii: &IIIClient) -> Vec<Value> {
+        std::mem::take(&mut *iii.inner.hello_frames.lock_or_recover())
+            .iter()
+            .map(|envelope| serde_json::from_str(envelope.payload.as_str()).unwrap())
+            .collect()
+    }
+
     async fn next_ack(rx: &mut UnboundedReceiver<Outbound>) -> Value {
         loop {
             let Some(Outbound::Message(envelope)) = rx.recv().await else {
@@ -1886,6 +1930,15 @@ mod tests {
         iii.handle_message(&message.to_string()).unwrap();
     }
 
+    /// The engine's hello, without features: registrations go out from here
+    /// on, and observe support stays off as before it.
+    fn plain_hello(iii: &IIIClient) {
+        feed(
+            iii,
+            json!({ "type": "workerregistered", "worker_id": "w", "features": [] }),
+        );
+    }
+
     fn echo() -> RegisterFunction {
         RegisterFunction::new(|v: Value| Ok::<_, Error>(v))
     }
@@ -1900,6 +1953,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_hook_past_its_timeout_is_owner_timeout_and_a_panic_is_rejected() {
         let (iii, mut rx) = client();
+        plain_hello(&iii);
         iii.on_observer_added_for("h::f", |obs: Observer| async move {
             match obs.id() {
                 "hangs" => std::future::pending::<()>().await,
@@ -1936,6 +1990,7 @@ mod tests {
             code: "FORBIDDEN".into(),
             message: "nope".into(),
             stacktrace: None,
+            details: None,
         };
         let rejection = ObserveRejection::from(failed_call);
         assert_eq!(rejection.code, observe_codes::OBSERVE_REJECTED);
@@ -1958,6 +2013,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_timeout_spans_both_levels() {
         let (iii, mut rx) = client();
+        plain_hello(&iii);
         iii.on_observer_added(|_obs: Observer| async move {
             tokio::time::sleep(Duration::from_secs(20)).await;
             Ok(())
@@ -1991,9 +2047,8 @@ mod tests {
                 .map(|m| m["id"].as_str().unwrap().to_string())
                 .collect()
         };
-        assert_eq!(
-            registered(&sent(&mut rx)),
-            vec!["o::plain"],
+        assert!(
+            registered(&sent(&mut rx)).is_empty(),
             "held until the hello"
         );
 
@@ -2002,6 +2057,7 @@ mod tests {
         feed(&iii, v1.clone());
         feed(&iii, v1.clone());
         assert!(registered(&sent(&mut rx)).is_empty());
+        assert_eq!(registered(&replayed(&iii)), vec!["o::plain"]);
         // registered once the engine said it has no observe.v2: warned too
         iii.register_function(
             "o::late",
@@ -2061,7 +2117,7 @@ mod tests {
             json!({ "type": "workerregistered", "worker_id": "w",
                     "features": ["observe.v1", "observe.v2", "local-dispatch.v1"] }),
         );
-        let mut ids = registered(&sent(&mut rx));
+        let mut ids = registered(&replayed(&iii));
         ids.sort();
         assert_eq!(
             ids,
@@ -2142,6 +2198,7 @@ mod tests {
         let warnings = Warnings::default();
         let _capture = tracing::subscriber::set_default(warnings.clone());
         let (iii, mut rx) = client();
+        plain_hello(&iii);
         let function = iii.register_function("late::f", echo());
         feed(
             &iii,
@@ -2820,6 +2877,7 @@ mod tests {
         let (iii, _unread) = client();
         iii.set_connection_state(IIIConnectionState::Connected);
         iii.inner.connection_epoch.store(1, Ordering::SeqCst);
+        plain_hello(&iii);
         let function =
             iii.register_function("b::f", RegisterFunction::new(|v: Value| Ok::<_, Error>(v)));
         feed(
@@ -2861,6 +2919,7 @@ mod tests {
     #[tokio::test]
     async fn a_conflict_is_ordered_after_a_queued_functionregistered() {
         let (iii, _rx) = client();
+        plain_hello(&iii);
         let function =
             iii.register_function("r::f", RegisterFunction::new(|v: Value| Ok::<_, Error>(v)));
         feed(
@@ -2990,6 +3049,7 @@ mod tests {
         let warnings = Warnings::default();
         let _capture = tracing::subscriber::set_default(warnings.clone());
         let (iii, mut rx) = client();
+        plain_hello(&iii);
         hosted(
             &iii,
             &mut rx,
@@ -3222,6 +3282,7 @@ mod tests {
     #[tokio::test]
     async fn is_observed_follows_the_compiled_set() {
         let (iii, mut rx) = client();
+        plain_hello(&iii);
         let function =
             iii.register_function("i::f", RegisterFunction::new(|v: Value| Ok::<_, Error>(v)));
         assert!(!function.is_observed());
@@ -3495,6 +3556,7 @@ mod tests {
 
         async fn observer() -> Observer {
             let (iii, mut rx) = client();
+            plain_hello(&iii);
             let function = iii.register_function("h::f", echo());
             feed(&iii, added(1, "native"));
             tokio::time::timeout(Duration::from_secs(5), next_ack(&mut rx))
@@ -3562,6 +3624,7 @@ mod tests {
         #[tokio::test]
         async fn eager_add_panic_is_rejected_and_the_next_observer_is_accepted() {
             let (iii, mut rx) = client();
+            plain_hello(&iii);
             iii.on_observer_added_for("h::f", Eager);
             iii.register_function("h::f", echo());
             feed(&iii, added(1, "panics"));

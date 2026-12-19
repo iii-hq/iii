@@ -20,11 +20,12 @@
 //! so that schema tests stay hermetic.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     time::Duration,
 };
 
+use iii_fx_policy::{Name, NamedTier};
 use indexmap::IndexMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,8 @@ use crate::{
     error::{ComposeError, Result},
     spawn::is_reserved_env,
 };
+
+mod tiers;
 
 /// Default base wait between failed replacement attempts.
 pub const DEFAULT_RESTART_DELAY: Duration = Duration::from_millis(500);
@@ -67,6 +70,7 @@ pub const CONFIGURABLE_ENGINE_WORKERS: &[&str] = &[
     "iii-worker-manager",
     "iii-http-functions",
     "iii-stream",
+    "iii-calls-record",
 ];
 
 /// Engine worker map keys may carry the engine's existing `#instance`
@@ -350,6 +354,8 @@ pub struct Container {
     /// else asks Compose to try the container again, with backoff and a capped
     /// number of attempts.
     pub restart: RestartConfig,
+    /// iii fx: its `fx` group, over the file's `fx`.
+    pub fx: ContainerFx,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -381,6 +387,49 @@ fn default_sandbox_adapter() -> String {
     iii_sandbox_contract::DEFAULT_ADAPTER.to_string()
 }
 
+/// The top-level `fx:` block (iii fx).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FxSpec {
+    /// `fx.trust.authors`: the registry authors, by handle, whose packages keep the grade of
+    /// their `interface.json` (`crate::fx::trust`). `iii` is trusted without being listed.
+    pub trusted_authors: BTreeSet<String>,
+    /// `fx.stale`: the rule of each worker whose entry sets none.
+    pub stale: FxStale,
+    tier_definitions: tiers::Definitions,
+}
+
+/// `fx.stale`: what a start does when the `interface.json` of a `path://` worker is older than
+/// its source (`crate::fx::start`). A package is not compared: its digest is the proof.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum FxStale {
+    /// Start it, with a warning in the compose output.
+    #[default]
+    Warn,
+    /// Do not start it: `INTERFACE_STALE`.
+    Refuse,
+    /// Do not compare.
+    Ignore,
+}
+
+/// The `fx` group of a worker entry (iii fx).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContainerFx {
+    /// Its `fx.stale`, else the file's.
+    pub stale: FxStale,
+    tiers: Vec<NamedTier>,
+    /// `fx.sealed`: the worker runs only behind a sealed sandbox boundary, never on the host or
+    /// unsealed (R7). A worker's own key; `false` when absent.
+    pub sealed: bool,
+}
+
+impl ContainerFx {
+    /// Resolved `fx.tiers` blocks in assignment order; empty means no tiers were assigned.
+    pub fn tiers(&self) -> &[NamedTier] {
+        &self.tiers
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ComposeFile {
     /// The namespace this project registers in, when it declares one. Nothing
@@ -401,6 +450,8 @@ pub struct ComposeFile {
     /// Present when this Compose invocation owns the engine process. Absent
     /// projects must connect to an externally managed engine.
     pub engine: Option<EngineSpec>,
+    /// iii fx: which registry authors this project trusts.
+    pub fx: FxSpec,
     pub containers: IndexMap<String, Container>,
 }
 
@@ -493,6 +544,15 @@ impl ComposeFile {
         let stop_timeout = file_duration("stop_timeout", &raw.stop_timeout, DEFAULT_STOP_TIMEOUT)?;
         let required_default = raw.required_default;
         let engine = raw.engine.map(validate_engine).transpose()?;
+        let raw_fx = raw.fx.unwrap_or_default();
+        let fx = FxSpec {
+            trusted_authors: raw_fx
+                .trust
+                .map(|trust| trust.authors.into_iter().map(|author| author.0).collect())
+                .unwrap_or_default(),
+            stale: raw_fx.stale.unwrap_or_default(),
+            tier_definitions: raw_fx.tiers,
+        };
 
         let mut containers = IndexMap::with_capacity(raw_containers.len());
         // Each key's directories, as a case-insensitive volume names them.
@@ -513,6 +573,8 @@ impl ComposeFile {
                     &base_dir,
                     startup_timeout,
                     required_default,
+                    &fx,
+                    &path,
                 )?,
             );
         }
@@ -525,6 +587,7 @@ impl ComposeFile {
             stop_timeout,
             required_default,
             engine,
+            fx,
             containers,
         };
         dag::validate_dependencies(&file)?;
@@ -773,13 +836,21 @@ pub(crate) fn effective_container(
         path: file.path.clone(),
         message: error.to_string(),
     })?;
-    validate_container(
+    let mut container = validate_container(
         &new.key,
         &raw,
         &file.base_dir,
         file.startup_timeout,
         file.required_default,
-    )
+        &file.fx,
+        &file.path,
+    )?;
+    if !new.fields.contains_key("fx")
+        && let Some(old) = file.containers.get(&new.key)
+    {
+        container.fx = old.fx.clone();
+    }
+    Ok(container)
 }
 
 fn validate_container(
@@ -788,6 +859,8 @@ fn validate_container(
     base_dir: &Path,
     file_startup_timeout: Duration,
     required_default: bool,
+    file_fx: &FxSpec,
+    path: &Path,
 ) -> Result<Container> {
     let worker = parse_worker_source(key, &raw.worker, base_dir)?;
     let is_package = matches!(worker, WorkerSource::Package { .. });
@@ -909,6 +982,25 @@ fn validate_container(
         startup_timeout,
         required: raw.required.unwrap_or(required_default),
         restart: validate_restart(key, &raw.restart)?,
+        fx: ContainerFx {
+            stale: raw
+                .fx
+                .as_ref()
+                .and_then(|fx| fx.stale)
+                .unwrap_or(file_fx.stale),
+            tiers: raw
+                .fx
+                .as_ref()
+                .and_then(|fx| fx.tiers.as_deref())
+                .map(|names| tiers::resolve(names, &file_fx.tier_definitions))
+                .transpose()
+                .map_err(|reason| ComposeError::Yaml {
+                    path: path.to_path_buf(),
+                    message: format!("containers.{key}.fx.tiers: {reason}"),
+                })?
+                .unwrap_or_default(),
+            sealed: raw.fx.as_ref().and_then(|fx| fx.sealed).unwrap_or(false),
+        },
     })
 }
 
@@ -1244,7 +1336,7 @@ fn resolve_relative(base_dir: &Path, path: &Path) -> PathBuf {
 /// Drops `.` components so diagnostics read `/srv/app/workers/api` instead of
 /// `/srv/app/./workers/api`. `..` is left alone: resolving it lexically would
 /// lie in the presence of symlinks, and these paths are shown to operators.
-fn normalize(path: &Path) -> PathBuf {
+pub(crate) fn normalize(path: &Path) -> PathBuf {
     use std::path::Component;
 
     let mut out = PathBuf::new();
@@ -1297,6 +1389,11 @@ struct RawComposeFile {
     required_default: bool,
     #[serde(default)]
     engine: Option<RawEngineSpec>,
+    /// iii fx: the registry authors whose packages keep the grade of their `interface.json`,
+    /// and what a start does when the `interface.json` of a `path://` worker is older than its
+    /// source.
+    #[serde(default)]
+    fx: Option<RawFx>,
     #[serde(default, deserialize_with = "deserialize_optional_unique_map")]
     #[schemars(with = "Option<BTreeMap<String, RawContainer>>")]
     containers: Option<IndexMap<String, RawContainer>>,
@@ -1326,6 +1423,53 @@ struct RawEngineSpec {
     workers: IndexMap<String, serde_yaml::Value>,
     #[serde(default)]
     sandbox: Option<SandboxSpec>,
+}
+
+/// `fx:`, strict like the rest of the file.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RawFx {
+    /// Custom named tier definitions. The shipped names `read-only` and `enforced` are reserved.
+    #[serde(default, deserialize_with = "tiers::deserialize_definitions")]
+    #[schemars(schema_with = "tiers::definitions_schema")]
+    tiers: tiers::Definitions,
+    #[serde(default)]
+    trust: Option<RawFxTrust>,
+    /// What a start does when the `interface.json` of a `path://` worker is older than its
+    /// source: `warn` (the default), `refuse`, or `ignore`. A worker's own `fx.stale` wins.
+    #[serde(default)]
+    stale: Option<FxStale>,
+}
+
+/// The `fx` group of a worker entry, strict like the rest of the file.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RawContainerFx {
+    /// Ordered, distinct names of built-in or top-level tiers to assign to this worker.
+    #[serde(
+        default,
+        deserialize_with = "tiers::deserialize_names",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(schema_with = "tiers::names_schema")]
+    tiers: Option<Vec<Name>>,
+    /// What its start does when its `interface.json` is older than its source: `warn`,
+    /// `refuse`, or `ignore`. Over the file's `fx.stale`.
+    #[serde(default)]
+    stale: Option<FxStale>,
+    /// Run this worker only behind a sealed sandbox boundary that enforces the addresses and
+    /// mounts of its own effects. Never on the host, never unsealed.
+    #[serde(default)]
+    sealed: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RawFxTrust {
+    /// Registry author handles (`^[a-z0-9][a-z0-9-]{0,38}$`), compared exactly. `iii` is
+    /// trusted without being listed.
+    #[serde(default)]
+    authors: Vec<crate::fx::trust::AuthorHandle>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1472,6 +1616,9 @@ pub(crate) struct RawContainer {
     #[serde(default)]
     #[schemars(default)]
     restart: RawRestart,
+    /// iii fx: this worker's own rules, over the file's `fx`.
+    #[serde(default)]
+    fx: Option<RawContainerFx>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -1621,6 +1768,17 @@ containers:
 
         assert_eq!(engine.url, "ws://127.0.0.1:49134");
         assert!(engine.workers.contains_key("iii-stream"));
+    }
+
+    #[test]
+    fn the_engine_section_takes_the_calls_record() {
+        let engine = parse_engine_section(
+            "engine:\n  url: ws://127.0.0.1:49134\n  workers:\n    iii-calls-record: {}\n",
+            Path::new("worker-compose.yaml"),
+        )
+        .expect("iii-calls-record is an engine worker compose configures")
+        .expect("engine section");
+        assert!(engine.workers.contains_key("iii-calls-record"));
     }
 
     #[test]
@@ -1776,6 +1934,166 @@ engine:
             parsed.containers["vm"].worker_dir(),
             Some(Path::new("/srv/app/api"))
         );
+    }
+
+    /// iii fx: `compose::schema` says what the parser reads under `fx`: a list of handles under
+    /// `trust.authors`, and no other key.
+    #[test]
+    fn worker_compose_schema_has_the_trusted_authors_of_fx() {
+        let validator = jsonschema::validator_for(&worker_compose_schema_json()).unwrap();
+        let document = |fx: serde_json::Value| serde_json::json!({"fx": fx, "containers": {"api": {"worker": "path://./api"}}});
+        for fx in [
+            serde_json::json!({"trust": {"authors": ["acme", "anthony-iii"]}}),
+            serde_json::json!({"trust": {}}),
+            serde_json::json!({}),
+        ] {
+            assert!(validator.is_valid(&document(fx.clone())), "{fx}");
+        }
+        for fx in [
+            serde_json::json!({"trust": {"authors": ["Acme"]}}),
+            serde_json::json!({"trust": {"authors": ["a".repeat(40)]}}),
+            serde_json::json!({"trust": {"authors": "acme"}}),
+            serde_json::json!({"trust": {"keys": []}}),
+            serde_json::json!({"ceiling": "confirmed"}),
+        ] {
+            assert!(!validator.is_valid(&document(fx.clone())), "{fx}");
+        }
+    }
+
+    /// iii fx: `fx.stale` at the top level and in the `fx` group of a worker entry. The worker's
+    /// value wins; `warn` when neither sets one. It sits beside `fx.trust`.
+    #[test]
+    fn fx_stale_is_read_at_the_top_level_and_in_a_worker_entry() {
+        let parse = |text: &str| ComposeFile::parse(text, "/srv/app/worker-compose.yaml").unwrap();
+
+        let file = parse("containers:\n  api: {worker: path://./api}\n");
+        assert_eq!(file.fx.stale, FxStale::Warn);
+        assert_eq!(file.containers["api"].fx.stale, FxStale::Warn);
+
+        let file = parse(
+            r#"
+fx: {trust: {authors: [acme]}, stale: refuse}
+containers:
+  api: {worker: path://./api}
+  web: {worker: path://./web, fx: {stale: ignore}}
+  db: {worker: path://./db, fx: {}}
+  queue: {worker: package://queue, version: 1.0.0, fx: {stale: warn}}
+"#,
+        );
+        assert_eq!(file.fx.stale, FxStale::Refuse);
+        assert_eq!(
+            file.fx.trusted_authors,
+            BTreeSet::from(["acme".to_string()])
+        );
+        for (key, stale) in [
+            ("api", FxStale::Refuse),
+            ("web", FxStale::Ignore),
+            ("db", FxStale::Refuse),
+            ("queue", FxStale::Warn),
+        ] {
+            assert_eq!(file.containers[key].fx.stale, stale, "{key}");
+        }
+
+        let file = parse("containers:\n  api: {worker: path://./api, fx: {stale: refuse}}\n");
+        assert_eq!(file.fx.stale, FxStale::Warn);
+        assert_eq!(file.containers["api"].fx.stale, FxStale::Refuse);
+    }
+
+    /// iii fx: `fx.sealed` is a worker's own key (R7 task 6), `false` when absent.
+    #[test]
+    fn fx_sealed_is_per_container_and_defaults_to_false() {
+        let file = ComposeFile::parse(
+            r#"
+containers:
+  api: {worker: path://./api}
+  web: {worker: path://./web, fx: {sealed: true}}
+  db: {worker: path://./db, fx: {sealed: false, stale: ignore}}
+"#,
+            "/srv/app/worker-compose.yaml",
+        )
+        .unwrap();
+        for (key, sealed) in [("api", false), ("web", true), ("db", false)] {
+            assert_eq!(file.containers[key].fx.sealed, sealed, "{key}");
+        }
+        for text in [
+            "fx: {sealed: true}\ncontainers:\n  api: {worker: path://./api}\n",
+            "containers:\n  api: {worker: path://./api, fx: {sealed: yes please}}\n",
+            "containers:\n  api: {worker: path://./api, fx: {sealed: [true]}}\n",
+        ] {
+            let error = ComposeFile::parse(text, "/srv/app/worker-compose.yaml").unwrap_err();
+            assert_eq!(error.code(), "INVALID_COMPOSE_FILE", "{text}");
+        }
+    }
+
+    /// iii fx: `compose::schema` has `fx.sealed`, a boolean of a worker entry only.
+    #[test]
+    fn worker_compose_schema_has_fx_sealed() {
+        let validator = jsonschema::validator_for(&worker_compose_schema_json()).unwrap();
+        let document = |fx: serde_json::Value, entry: serde_json::Value| serde_json::json!({"fx": fx, "containers": {"api": {"worker": "path://./api", "fx": entry}}});
+        for sealed in [true, false] {
+            let entry = document(serde_json::json!({}), serde_json::json!({"sealed": sealed}));
+            assert!(validator.is_valid(&entry), "{entry}");
+        }
+        for (fx, entry) in [
+            (serde_json::json!({"sealed": true}), serde_json::json!({})),
+            (serde_json::json!({}), serde_json::json!({"sealed": "true"})),
+        ] {
+            assert!(
+                !validator.is_valid(&document(fx.clone(), entry.clone())),
+                "{fx} {entry}"
+            );
+        }
+    }
+
+    /// iii fx: a key of `fx` that compose does not read, or a value of `fx.stale` other than
+    /// `warn`, `refuse` and `ignore`, fails the file. `trust` is the file's, not a worker's.
+    #[test]
+    fn an_unknown_fx_key_or_stale_value_is_refused() {
+        for text in [
+            "fx: {stale: never}\ncontainers:\n  api: {worker: path://./api}\n",
+            "fx: {stale: Refuse}\ncontainers:\n  api: {worker: path://./api}\n",
+            "fx: {stale: true}\ncontainers:\n  api: {worker: path://./api}\n",
+            "fx: {stale: [warn]}\ncontainers:\n  api: {worker: path://./api}\n",
+            "fx: {stales: warn}\ncontainers:\n  api: {worker: path://./api}\n",
+            "containers:\n  api: {worker: path://./api, fx: {stale: never}}\n",
+            "containers:\n  api: {worker: path://./api, fx: {stale: \"\"}}\n",
+            "containers:\n  api: {worker: path://./api, fx: refuse}\n",
+            "containers:\n  api: {worker: path://./api, fx: {trust: {authors: [acme]}}}\n",
+            "containers:\n  api: {worker: path://./api, fx: {tiers: [read]}}\n",
+        ] {
+            let error = ComposeFile::parse(text, "/srv/app/worker-compose.yaml").unwrap_err();
+            assert_eq!(error.code(), "INVALID_COMPOSE_FILE", "{text}");
+        }
+    }
+
+    /// iii fx: `compose::schema` gives `fx.stale` the same three values, at the top level and in a
+    /// worker entry, and no other key in the entry's `fx`.
+    #[test]
+    fn worker_compose_schema_has_fx_stale() {
+        let validator = jsonschema::validator_for(&worker_compose_schema_json()).unwrap();
+        let document = |fx: serde_json::Value, entry: serde_json::Value| serde_json::json!({"fx": fx, "containers": {"api": {"worker": "path://./api", "fx": entry}}});
+        for stale in ["warn", "refuse", "ignore"] {
+            let both = document(
+                serde_json::json!({"stale": stale}),
+                serde_json::json!({"stale": stale}),
+            );
+            assert!(validator.is_valid(&both), "{both}");
+        }
+        assert!(validator.is_valid(&document(serde_json::json!({}), serde_json::json!({}))));
+        for (fx, entry) in [
+            (serde_json::json!({"stale": "never"}), serde_json::json!({})),
+            (serde_json::json!({}), serde_json::json!({"stale": "never"})),
+            (
+                serde_json::json!({}),
+                serde_json::json!({"trust": {"authors": []}}),
+            ),
+            (serde_json::json!({}), serde_json::json!("refuse")),
+        ] {
+            assert!(
+                !validator.is_valid(&document(fx.clone(), entry.clone())),
+                "{fx} {entry}"
+            );
+        }
     }
 
     #[test]
@@ -2011,6 +2329,7 @@ containers:
             startup_timeout: Duration::from_secs(60),
             required: true,
             restart: RestartConfig::default(),
+            fx: ContainerFx::default(),
         }
     }
     #[test]
