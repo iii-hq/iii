@@ -280,3 +280,24 @@ def test_write_cancelled_before_it_ran_frees_its_bytes(engine_factory, connect) 
     assert after == before
     settle(client, engine)
     assert not calls_to(engine, "svc::never", 0)
+
+
+def test_queued_call_whose_caller_timed_out_is_not_replayed(engine_factory, connect) -> None:
+    engine = engine_factory(FEATURES)
+    engine.on_frame = answer_calls
+    client = connect(engine, reconnection_config=ReconnectionConfig(initial_delay_ms=1000, max_delay_ms=1000, jitter_factor=0.0))
+    settle(client, engine)
+    engine.drop()
+    wait_until(lambda: client._ws is None, what="the disconnect")
+    late = asyncio.run_coroutine_threadsafe(
+        client.call_async({"function_id": "other::late", "payload": {}, "timeout_ms": 200}), client._loop
+    )
+    try:
+        late.result(5)
+        raise AssertionError("the call did not time out")
+    except Exception as error:  # noqa: BLE001
+        assert getattr(error, "code", None) == "TIMEOUT", error
+    assert [f.get("function_id") for f in client._queue] == ["other::late"]
+    wait_until(lambda: len(engine.sockets) == 2 and client._registered_on_connection, what="the reconnect")
+    assert client.call({"function_id": "other::barrier", "payload": {}, "timeout_ms": 5000}) == "other::barrier"
+    assert not calls_to(engine, "other::late", 1)

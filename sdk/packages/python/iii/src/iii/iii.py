@@ -1133,6 +1133,8 @@ class III:
                 if self._waits_for_hello(queued_msg):
                     held.append(queued_msg)
                     continue
+                if self._caller_gone(queued_msg):
+                    continue
                 if self._ws:
                     try:
                         # Replay must surface a dead transport to _do_connect;
@@ -1361,11 +1363,8 @@ class III:
             invocation_id = frame.get("invocation_id")
             if frame.get("type") in _OBSERVE_FAMILY:
                 self._held_observe_frames.append(frame)
-            elif (
-                frame.get("type") == MessageType.INVOKE_FUNCTION.value
-                and isinstance(invocation_id, str) and invocation_id not in self._pending
-            ):
-                continue  # the caller stopped waiting (timeout, cancel): not sent late
+            elif self._caller_gone(frame):
+                continue
             elif (send := self._send_frame(self._prepare_json(frame), self._held_frame_failed(frame))) is None:
                 self._queue[:0] = pending[index:]  # closed: the next connection sends them
                 return
@@ -1380,6 +1379,15 @@ class III:
                 del self._held_sends[invocation_id]
 
         send.add_done_callback(done)
+
+    def _caller_gone(self, frame: dict[str, Any]) -> bool:
+        """A queued call whose caller stopped waiting (timeout, cancel): it is
+        not sent late."""
+        invocation_id = frame.get("invocation_id")
+        return (
+            frame.get("type") == MessageType.INVOKE_FUNCTION.value
+            and isinstance(invocation_id, str) and invocation_id not in self._pending
+        )
 
     def _held_frame_failed(self, frame: dict[str, Any]) -> Callable[[BaseException], None]:
         def failed(error: BaseException) -> None:
