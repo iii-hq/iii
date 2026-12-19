@@ -132,7 +132,7 @@ pub(super) fn params(node: N) -> Vec<String> {
     }
     let params = node
         .field("parameters")
-        .map(|p| p.named())
+        .map(|p| p.named_without(&["comment"]))
         .unwrap_or_default();
     params
         .into_iter()
@@ -152,7 +152,7 @@ pub(super) fn omissible(node: N) -> Vec<bool> {
     }
     let params = node
         .field("parameters")
-        .map(|p| p.named())
+        .map(|p| p.named_without(&["comment"]))
         .unwrap_or_default();
     params
         .into_iter()

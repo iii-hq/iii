@@ -273,8 +273,14 @@ pub(super) fn reference_keys(node: N, file: usize, cache: &BindingsCache) -> Vec
             {
                 return vec![Key::Fn(node.text())];
             }
-            // A function as a value, as `.map(parse)`; a variable of the same name is not one.
-            if parent.kind() == "arguments" && !bindings(node, file, cache).contains(&node.text()) {
+            // A function as a value, as `.map(parse)`, `Ctx { save: save_file }`,
+            // `let f = save_file`, `ctx.f = save_file`; a variable of the same name is not one.
+            let value = parent.kind() == "arguments"
+                || ["field_initializer", "let_declaration"].contains(&parent.kind())
+                    && parent.field("value").is_some_and(|v| v.same(node))
+                || parent.kind() == "assignment_expression"
+                    && parent.field("right").is_some_and(|v| v.same(node));
+            if value && !bindings(node, file, cache).contains(&node.text()) {
                 return vec![Key::Fn(node.text())];
             }
             vec![]
@@ -299,7 +305,7 @@ pub(super) fn reference_keys(node: N, file: usize, cache: &BindingsCache) -> Vec
 pub(super) fn params(node: N) -> Vec<String> {
     let params = node
         .field("parameters")
-        .map(|p| p.named())
+        .map(|p| p.named_without(&["comment"]))
         .unwrap_or_default();
     params
         .into_iter()

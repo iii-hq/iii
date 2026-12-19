@@ -171,6 +171,16 @@ impl<'a> Scanner<'a> {
         for (caller_file, caller, weak) in callers {
             let caller_lang = self.langs[caller_file];
             let args = caller_lang.call_args(caller);
+            // Rust has no default or rest parameter: a call with another number of
+            // arguments is a call of another function of the same name
+            // (`configuration::register(&iii, seed)`). One more is `Type::f(self, ..)`.
+            if lang == Lang::Rust
+                && caller_lang == Lang::Rust
+                && args.len() != params.len()
+                && args.len() != params.len() + 1
+            {
+                continue;
+            }
             // By its place, or by its name: Python `send(id="state::get")`.
             let by_name = || {
                 (param.by_name && caller_lang == Lang::Python)
@@ -675,8 +685,37 @@ pub(crate) fn scan(
                 line: handler.first_line(),
                 id: Some(id.clone()),
                 why: format!(
-                    "its handler `{}` is no function of the worker",
+                    "its handler `{}` is no function that the scan finds in the worker",
                     shortened(&squeeze(&handler.text()))
+                ),
+            });
+        }
+    }
+    // A Rust call through a field that holds a function, `(ctx.save)(x)`: the scan
+    // does not follow it, so the code that it runs is not in the function.
+    for (id, reached) in &s.function_reach {
+        let first = reached
+            .iter()
+            .filter(|&&(file, _)| s.langs[file] == Lang::Rust)
+            .flat_map(|&(file, node)| {
+                node.walk()
+                    .filter_map(|call| {
+                        let callee = call.field("function")?;
+                        (call.kind() == "call_expression"
+                            && callee.kind() == "parenthesized_expression")
+                            .then(|| (s.name(file), call.first_line(), callee.text()))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .min();
+        if let Some((file, line, callee)) = first {
+            unread.push(Unread {
+                file: file.to_string(),
+                line,
+                id: Some(id.clone()),
+                why: format!(
+                    "it calls the function that `{}` holds, which the scan does not follow",
+                    shortened(&squeeze(&callee))
                 ),
             });
         }

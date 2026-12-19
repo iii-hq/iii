@@ -10,7 +10,10 @@
 //! ```text
 //! storage  a `// comment` between the id and the handler: the handler was the comment
 //! kanban   register(ctx, "a::b", f) -> register_with(ctx, id, None, f) -> register_function(id, ..)
-//! unread   a handler of another crate, an id that the scan cannot read
+//! unread   a handler of another crate, an id that the scan cannot read, a call
+//!          through a field that holds a function
+//! review   a comment between the parameters of a helper; a Rust call of another
+//!          function of the same name; Python `call_async` and `CallRequest`
 //! ```
 
 use std::fs;
@@ -353,7 +356,15 @@ fn main() {
         )],
     );
     let found = scan_json(&folder);
-    assert_eq!(call(&found, "out::deep")["functions"], json!(["w::deep"]));
+    // One call: the recursive caller `relay(id, n - 1)` passes the parameter on, and
+    // is no call with an id that the scan cannot read.
+    assert_eq!(
+        found["calls"],
+        json!([{"file": "src/main.rs", "line": 12, "target": "out::deep", "how": "helper",
+                "text": "\"out::deep\"", "functions": ["w::deep"]}]),
+        "{found:#}"
+    );
+    assert_eq!(found["unread"], Value::Null, "{found:#}");
 }
 
 /// The registrations whose code the scan cannot read: a handler that is no
@@ -392,7 +403,7 @@ fn main() {
         found["unread"],
         json!([
             {"file": "src/main.rs", "line": 10, "id": "x::foreign",
-             "why": "its handler `RegisterFunction::new_async(other_crate::handle)` is no function of the worker"},
+             "why": "its handler `RegisterFunction::new_async(other_crate::handle)` is no function that the scan finds in the worker"},
             {"file": "src/main.rs", "line": 11, "id": null, "why": "the scan cannot read its id"}
         ])
     );
@@ -425,8 +436,192 @@ iii.registerFunction(`${process.env.NAME}::ui`, local)
         found["unread"],
         json!([
             {"file": "worker.js", "line": 8, "id": "x::foreign",
-             "why": "its handler `handle` is no function of the worker"},
+             "why": "its handler `handle` is no function that the scan finds in the worker"},
             {"file": "worker.js", "line": 10, "id": null, "why": "the scan cannot read its id"}
         ])
+    );
+}
+
+/// A comment between the parameters of a helper is no parameter (Rust, JavaScript).
+#[test]
+fn a_comment_between_the_parameters_of_a_helper_is_not_a_parameter() {
+    let folder = worker(
+        "comment-between-parameters",
+        &[
+            (
+                "src/main.rs",
+                r#"use iii_sdk::{CallRequest, RegisterFunction, register_worker};
+
+fn register(
+    iii: &III,
+    // the id
+    id: &'static str,
+    handler: Handler,
+) {
+    iii.register_function(id, RegisterFunction::new_async(handler));
+}
+
+fn send(/* the target */ id: &str, ns: &str) {
+    iii().call(CallRequest::new(id, json!({})).namespace(ns));
+}
+
+async fn handle_a(input: Value) -> Value {
+    send("audit::log", "default");
+    input
+}
+
+fn main() {
+    let iii = register_worker("ws://localhost:49134");
+    register(&iii, "w::a", handle_a);
+}
+"#,
+            ),
+            (
+                "worker.js",
+                r#"import { registerWorker } from 'iii-sdk'
+
+const iii = registerWorker(process.env.III_URL)
+
+async function handleJ(data) { return data }
+
+function register(/* the id */ id, handler) {
+  iii.registerFunction(id, handler)
+}
+
+register('w::j', handleJ)
+"#,
+            ),
+        ],
+    );
+    let found = scan_json(&folder);
+    assert_eq!(ids(&found), ["w::a", "w::j"], "{found:#}");
+    assert_eq!(call(&found, "audit::log")["functions"], json!(["w::a"]));
+    assert_eq!(found["unread"], Value::Null, "{found:#}");
+}
+
+/// Rust has no default parameter: `configuration::register(&iii, seed)` is no
+/// call of the helper `register(ctx, id, description, handler)` (kanban).
+#[test]
+fn rust_a_call_with_another_number_of_arguments_is_another_function() {
+    let folder = worker(
+        "rust-arity",
+        &[
+            (
+                "src/main.rs",
+                r#"mod configuration;
+use iii_sdk::{RegisterFunction, register_worker};
+
+fn register(ctx: &Ctx, id: &'static str, description: &'static str, handler: Handler) {
+    ctx.iii.register_function(id, RegisterFunction::new_async(handler));
+}
+
+async fn get(input: Value) -> Value {
+    input
+}
+
+fn main() {
+    let ctx = make_ctx();
+    register(&ctx, "w::get", "gets", get);
+    configuration::register(&ctx.iii, seed());
+}
+"#,
+            ),
+            (
+                "src/configuration.rs",
+                r#"pub async fn register(iii: &III, seed: Option<Value>) -> Result<(), String> {
+    Ok(())
+}
+"#,
+            ),
+        ],
+    );
+    let found = scan_json(&folder);
+    assert_eq!(ids(&found), ["w::get"], "{found:#}");
+    assert_eq!(found["unread"], Value::Null, "{found:#}");
+}
+
+/// A Rust call through a field that holds a function: the scan does not follow
+/// it. The function that the field holds is code of the start.
+#[test]
+fn rust_a_call_through_a_field_that_holds_a_function() {
+    let folder = worker(
+        "rust-field-function",
+        &[(
+            "src/main.rs",
+            r#"use iii_sdk::{CallRequest, RegisterFunction, register_worker};
+
+struct Ctx { save: fn(&str) -> std::io::Result<()> }
+
+fn save_file(x: &str) -> std::io::Result<()> {
+    if x == "rare" {
+        std::fs::write("/work/rare", x)?;
+        iii().call(CallRequest::new("x::saved", json!({})));
+    }
+    Ok(())
+}
+
+async fn handle(ctx: Arc<Ctx>, input: Value) -> Value {
+    (ctx.save)("x").ok();
+    input
+}
+
+fn main() {
+    let ctx = Arc::new(Ctx { save: save_file });
+    let iii = register_worker("ws://localhost:49134");
+    let c = ctx.clone();
+    iii.register_function("w::h", RegisterFunction::new_async(move |i| handle(c.clone(), i)));
+}
+"#,
+        )],
+    );
+    let found = scan_json(&folder);
+    assert_eq!(
+        found["unread"],
+        json!([{"file": "src/main.rs", "line": 14, "id": "w::h",
+                "why": "it calls the function that `(ctx.save)` holds, which the scan does not follow"}]),
+        "{found:#}"
+    );
+    assert_eq!(call(&found, "x::saved")["functions"], json!(["start"]));
+}
+
+/// Python: `call_async`, `trigger_async`, and a `CallRequest` with `function_id`.
+#[test]
+fn python_async_calls_and_a_call_request() {
+    let folder = worker(
+        "python-async-calls",
+        &[(
+            "worker.py",
+            r#"from iii import register_worker, CallRequest
+
+iii = register_worker("ws://localhost:49134")
+
+
+async def review(data):
+    await iii.call_async({"function_id": "audit::log", "payload": data})
+    await iii.trigger_async({"function_id": "audit::note", "payload": data})
+    return data
+
+
+def audit(data):
+    return iii.call(CallRequest(function_id="audit::write", payload=data))
+
+
+iii.register_function("w::review", review)
+iii.register_function("w::audit", audit)
+"#,
+        )],
+    );
+    let found = scan_json(&folder);
+    assert_eq!(
+        call(&found, "audit::log")["functions"],
+        json!(["w::review"])
+    );
+    assert_eq!(
+        call(&found, "audit::note")["functions"],
+        json!(["w::review"])
+    );
+    assert_eq!(
+        call(&found, "audit::write")["functions"],
+        json!(["w::audit"])
     );
 }

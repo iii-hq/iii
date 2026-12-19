@@ -30,19 +30,28 @@ pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
             continue;
         };
         if function.kind() != "attribute"
-            || !["call", "trigger"].contains(&text(function.field("attribute")).as_str())
+            || !["call", "trigger", "call_async", "trigger_async"]
+                .contains(&text(function.field("attribute")).as_str())
         {
             continue;
         }
         let args = Lang::Python.call_args(node);
-        let Some(first) = args.first().filter(|a| a.kind() == "dictionary") else {
+        let Some(&first) = args.first() else {
             continue;
         };
-        for pair in first.named() {
-            if pair.kind() == "pair" && unquote(pair.field("key")).as_deref() == Some("function_id")
-            {
-                out.push((node, pair.field("value")));
+        // iii.call({"function_id": "a::b", ...}), iii.call(CallRequest(function_id="a::b", ...))
+        if first.kind() == "dictionary" {
+            for pair in first.named() {
+                if pair.kind() == "pair"
+                    && unquote(pair.field("key")).as_deref() == Some("function_id")
+                {
+                    out.push((node, pair.field("value")));
+                }
             }
+        } else if first.kind() == "call"
+            && last_part(&text(first.field("function")), ".") == "CallRequest"
+        {
+            out.push((node, keyword_argument(first, "function_id")));
         }
     }
     out

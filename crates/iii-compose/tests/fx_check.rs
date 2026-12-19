@@ -541,10 +541,17 @@ async fn an_error_makes_its_function_unknown_and_the_file_is_written() {
     .await
     .expect("a result, not an error");
     let error = "state::set: write of the file /work/x.log: seen, no type on a line that ran";
-    // `state::ui-content` is registered by the path crate `console-ui`, whose code the scan does not read.
-    let unread = "state::ui-content: the check found no registration of it in the source: the worker \
-                  registers it from code that the scan does not read, as a path dependency";
-    assert_eq!(result["errors"], serde_json::json!([error, unread]));
+    // The other ERRORs of the fixture: the code that the check did not read (see check.json).
+    let mut errors = vec![Value::from(error)];
+    errors.extend(
+        Fixture::new("state").json::<Value>("check.json")["errors"]
+            .as_array()
+            .expect("errors")
+            .iter()
+            .filter(|e| !e.as_str().is_some_and(|e| e.starts_with("state::set:")))
+            .cloned(),
+    );
+    assert_eq!(result["errors"], Value::Array(errors));
     assert_eq!(result["changed"], true);
 
     let wanted = entries(
@@ -830,7 +837,7 @@ async fn a_relative_path_starts_at_the_folder_of_the_file_a_link_names() {
 // ---------------------------------------------------------------------------
 
 /// The SHA-256 of the golden `interface.json` of `state`: no test changes it.
-const STATE_GOLDEN: &str = "b378b4ceb993d6b40e6975c886cd50c37cf3cfa18b22791af7eaba6504811385";
+const STATE_GOLDEN: &str = "78bf4b6592a9fbbd256377120710283949ccc61dd1b69b8f80585c50e0173b3d";
 
 /// A bench that must not run: a relinked check runs no case and starts no VM.
 struct NoRun;

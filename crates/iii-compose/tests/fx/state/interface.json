@@ -640,7 +640,10 @@
         "title": "StateEventData",
         "type": "object"
       },
-      "grade": "declared",
+      "grade": "unknown",
+      "errors": [
+        "state::on-changed: no case calls it (src/on_changed.rs:90 did not run), and the check found no effect in its code: the check cannot read what its code does"
+      ],
       "laws": [],
       "effects": []
     },
@@ -794,9 +797,7 @@
         "type": "object"
       },
       "grade": "unknown",
-      "errors": [
-        "state::ui-content: the check found no registration of it in the source: the worker registers it from code that the scan does not read, as a path dependency"
-      ],
+      "errors": ["state::ui-content: the check found no registration of it in the code that the scan reads"],
       "laws": [],
       "effects": []
     },

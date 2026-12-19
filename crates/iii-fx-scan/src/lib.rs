@@ -223,9 +223,10 @@ pub struct Inferred {
     pub id: String,
 }
 
-/// A registration whose code the scan cannot read: an id that it cannot read,
-/// or a handler that is no function of the worker (`other_crate::handle`).
-/// The check cannot grade such a function from its code.
+/// A registration whose code the scan cannot read: an id that it cannot read, a
+/// handler that is no function that the scan finds (`other_crate::handle`), or a
+/// Rust call through a field that holds a function (`(ctx.save)(x)`). The check
+/// cannot grade such a function from its code.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unread {
     pub file: String,
