@@ -27,7 +27,9 @@
 //! ```
 //!
 //! An author that the operator does not trust gets a file or folder only from a value the
-//! operator set: see [`author_may_place`].
+//! operator set: see [`author_may_place`]. A value that the stored configuration entry sets,
+//! which a sealed worker may write itself, places no grant for any author: the key must read
+//! the same without it ([`SealInput::grant_config`]).
 
 mod address;
 pub mod checks;
@@ -110,6 +112,11 @@ pub struct SealInput<'a> {
     /// The execution configuration of the worker: package defaults, the stored value, and the
     /// override of the compose file, as compose gives it.
     pub config: &'a serde_json::Value,
+    /// The same configuration without the stored value: the package defaults with the override
+    /// of the compose file on top. A key that places a grant must have the same value here as
+    /// in `config`: a value stored at run time (by the worker itself, which may write its own
+    /// entry, or by any `configuration::set`) never places a grant.
+    pub grant_config: &'a serde_json::Value,
     /// The override of the compose file (`config:`) alone: the values the operator set. Only
     /// these, and the container env, place a file or folder of an author the operator does
     /// not trust.
@@ -269,7 +276,12 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
     };
     let mut problems = Vec::new();
     let claims = interface::parse(bytes, &mut problems).map_err(|problem| vec![problem])?;
-    let values = Values::new(input.env, input.config, input.operator_config);
+    let values = Values::new(
+        input.env,
+        input.config,
+        input.grant_config,
+        input.operator_config,
+    );
     let protected: Vec<String> = input
         .protected
         .iter()

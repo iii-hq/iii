@@ -44,7 +44,7 @@ pub const OPERATOR_PLANE: &str = "FX_SEAL_OPERATOR_PLANE";
 pub const PROTECTED: &str = "FX_SEAL_PROTECTED";
 /// The configuration of a sealed start holds a `${VAR}` reference that `config_override`
 /// does not write: only the operator's references expand in a sealed start.
-pub const CONFIG_REFERENCE: &str = "FX_SEAL_CONFIG_REFERENCE";
+pub const CONFIG_REFERENCE: &str = iii_sandbox_contract::FX_SEAL_CONFIG_REFERENCE;
 /// Another container of the project resolves to the configuration name of a sealed worker:
 /// its starts would write the sealed run's entry.
 pub const CONFIG_SHARED: &str = "FX_SEAL_CONFIG_SHARED";

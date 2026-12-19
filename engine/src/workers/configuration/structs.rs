@@ -130,6 +130,12 @@ pub struct ConfigurationSetInput {
     /// and permits delivery before the owning worker registers its schema.
     #[serde(default = "default_flush")]
     pub flush: bool,
+    /// Engine-injected id of the calling worker connection: a sealed run writes only its own
+    /// entry, with only the references of its operator (iii fx). Never serialized, and
+    /// skipped in the published request format.
+    #[serde(default, rename = "_caller_worker_id", skip_serializing)]
+    #[schemars(skip)]
+    pub caller_worker_id: Option<String>,
 }
 
 fn default_flush() -> bool {

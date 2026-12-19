@@ -314,7 +314,11 @@ fn only_the_own_configuration_entry_is_reachable() {
     };
     let own = json!({"id": "orders-orders"});
     let other = json!({"id": "billing-billing"});
-    for function in ["configuration::get", "configuration::ensure"] {
+    for function in [
+        "configuration::get",
+        "configuration::ensure",
+        "configuration::set",
+    ] {
         assert!(bond.calls_own_configuration(None, function, &own));
         assert!(bond.calls_own_configuration(Some("default"), function, &own));
         assert!(!bond.calls_own_configuration(Some("orders"), function, &own));
@@ -327,12 +331,64 @@ fn only_the_own_configuration_entry_is_reachable() {
         &json!({"id": "orders-orders", "raw": true})
     ));
     for function in [
-        "configuration::set",
         "configuration::register",
+        "configuration::migrate",
         "configuration::on-updated",
     ] {
         assert!(!bond.calls_own_configuration(None, function, &own));
     }
+    // A set writes only the operator's references, as the same string at the same path.
+    let listed = SealBond {
+        config_references: [iii_sandbox_contract::ConfigReference {
+            path: vec![iii_sandbox_contract::ConfigPathStep::Key("token".into())],
+            value: "Bearer ${HOME}".into(),
+        }]
+        .into_iter()
+        .collect(),
+        ..SealBond {
+            config_name: bond.config_name.clone(),
+            namespace: bond.namespace.clone(),
+            worker: bond.worker.clone(),
+            seal_id: bond.seal_id.clone(),
+            fx: None,
+            config_references: Default::default(),
+        }
+    };
+    let set = |value: serde_json::Value| json!({"id": "orders-orders", "value": value});
+    for value in [
+        json!({"token": "Bearer ${HOME}", "port": 1}),
+        json!({"name": "$HOME", "brace": "{HOME}", "empty": "${}"}),
+        json!(null),
+    ] {
+        assert_eq!(
+            listed.sets_unlisted_reference("configuration::set", &set(value.clone())),
+            None,
+            "{value}"
+        );
+    }
+    for (value, path) in [
+        (json!({"token": "${HOME}"}), "token"),
+        (json!({"other": "Bearer ${HOME}"}), "other"),
+        (json!({"a": [{"b": "x-${HOME:/tmp}-y"}]}), "a[0].b"),
+        (json!("${HOME}"), ""),
+    ] {
+        let unlisted = listed
+            .sets_unlisted_reference("configuration::set", &set(value.clone()))
+            .unwrap_or_else(|| panic!("refused: {value}"));
+        assert_eq!(
+            iii_sandbox_contract::shown_config_path(&unlisted.path),
+            path
+        );
+        assert_eq!(unlisted.names, ["HOME"]);
+    }
+    assert_eq!(
+        listed.sets_unlisted_reference(
+            "configuration::get",
+            &json!({"id": "orders-orders", "value": "${HOME}"})
+        ),
+        None,
+        "only a set writes a value"
+    );
 
     assert!(bond.observes_own_configuration("default", "configuration::on-updated"));
     assert!(!bond.observes_own_configuration("orders", "configuration::on-updated"));
@@ -353,6 +409,7 @@ fn only_the_own_configuration_entry_is_reachable() {
     };
     assert!(!unnamed.calls_own_configuration(None, "configuration::get", &own));
     assert!(!unnamed.calls_own_configuration(None, "configuration::ensure", &own));
+    assert!(!unnamed.calls_own_configuration(None, "configuration::set", &own));
     assert!(!unnamed.observes_own_configuration("default", "configuration::on-updated"));
     assert_eq!(unnamed.own_configuration_filters(None), None);
 }
@@ -427,15 +484,6 @@ async fn a_sealed_call_reads_only_its_own_configuration_entry() {
     )
     .await;
     assert_eq!(other, forbidden);
-    let set = call_error(
-        &engine,
-        &worker,
-        &mut rx,
-        "configuration::set",
-        json!({"id": "orders-orders", "value": {}}),
-    )
-    .await;
-    assert_eq!(set, forbidden);
     let own = call_error(
         &engine,
         &worker,
@@ -463,6 +511,14 @@ async fn a_sealed_call_ensures_only_its_own_configuration_entry() {
         ("configuration::ensure", json!({})),
         ("configuration::register", entry("orders-orders")),
         ("configuration::on-updated", entry("orders-orders")),
+        (
+            "configuration::migrate",
+            json!({"from_id": "orders-orders", "to_id": "orders-orders"}),
+        ),
+        (
+            "configuration::migrate",
+            json!({"id": "orders-orders", "from_id": "billing-billing", "to_id": "orders-orders"}),
+        ),
     ] {
         let refused = call_error(&engine, &worker, &mut rx, function, data.clone()).await;
         assert_eq!(refused, forbidden, "{function} {data}");
@@ -514,6 +570,260 @@ async fn a_sealed_call_never_seeds_an_environment_reference() {
     assert!(!logs.contents().contains(&home), "{}", logs.contents());
 }
 
+/// iii fx (owner decision "open with rules"): a sealed guest writes its own entry, never
+/// another, and never a `${VAR}` reference that its operator does not write at that path in
+/// `config_override`: a read of the entry, or the check of the value against its schema,
+/// would fill it from the engine's environment. The refusal names the path and the variable,
+/// never a value.
+#[tokio::test(flavor = "current_thread")]
+async fn a_sealed_call_sets_its_own_entry_with_only_the_operators_references() {
+    let _other_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+    let (_guard, logs) = crate::deprecation::test_support::capture();
+    let engine = engine();
+    let mut seal = testing::new_seal("orders", "orders", None);
+    seal.config_references = vec![iii_sandbox_contract::ConfigReference {
+        path: vec![iii_sandbox_contract::ConfigPathStep::Key("token".into())],
+        value: "Bearer ${HOME}".into(),
+    }];
+    testing::rearm(&engine, &seal).expect("arm");
+    let (worker, mut rx) = testing::connect(&engine, &seal).await;
+    let home = std::env::var("HOME").expect("HOME is set");
+    assert!(home.len() > 1, "a HOME to look for: {home:?}");
+    let mut sets = crate::observer::events::test_support::capture(&engine, "configuration::set");
+    let set = |value: serde_json::Value| json!({"id": "orders-orders", "value": value});
+
+    for value in [
+        json!({"token": "Bearer ${HOME}", "buckets": {"b1": {"provider": "local"}}}),
+        json!({"port": 1}),
+    ] {
+        let written =
+            call_refusal(&engine, &worker, &mut rx, "configuration::set", set(value)).await;
+        assert!(written.is_none(), "the own entry is written: {written:?}");
+    }
+    assert!(sets.try_recv().is_ok() && sets.try_recv().is_ok());
+
+    for (value, path) in [
+        (json!({"x": "${HOME}"}), "x"),
+        (json!({"token": "${HOME}"}), "token"),
+        (json!({"other": "Bearer ${HOME}"}), "other"),
+        (json!({"a": [{"b": "x-${HOME:/tmp}-y"}]}), "a[0].b"),
+        (json!("${HOME}"), "the whole value"),
+    ] {
+        let refusal = call_refusal(
+            &engine,
+            &worker,
+            &mut rx,
+            "configuration::set",
+            set(value.clone()),
+        )
+        .await
+        .unwrap_or_else(|| panic!("refused: {value}"));
+        assert_eq!(
+            refusal.code,
+            iii_sandbox_contract::FX_SEAL_CONFIG_REFERENCE,
+            "{value}"
+        );
+        assert!(
+            refusal
+                .message
+                .contains(&format!("{path} references ${{HOME}}")),
+            "{}",
+            refusal.message
+        );
+        assert!(refusal.message.contains("fx seal"), "{}", refusal.message);
+        assert!(!refusal.message.contains(&home), "{}", refusal.message);
+    }
+    for data in [
+        json!({"id": "billing-billing", "value": {"port": 1}}),
+        json!({"id": "billing-billing", "value": {"x": "${HOME}"}}),
+        json!({"value": {"port": 1}}),
+    ] {
+        let refusal = call_refusal(
+            &engine,
+            &worker,
+            &mut rx,
+            "configuration::set",
+            data.clone(),
+        )
+        .await
+        .expect("another entry is refused");
+        assert_eq!(refusal.code, crate::protocol::FORBIDDEN, "{data}");
+    }
+    // A write through a queue runs later, with no caller to check: refused, as are the
+    // reads and seeds of the entry that it is not.
+    let invocation_id = Uuid::new_v4();
+    let queued: Message = serde_json::from_value(json!({
+        "type": "invokefunction",
+        "invocation_id": invocation_id,
+        "function_id": "configuration::set",
+        "data": set(json!({"port": 2})),
+        "action": {"type": "enqueue", "queue": "default"},
+    }))
+    .unwrap();
+    engine.router_msg(&worker, &queued).await.unwrap();
+    let refusal = loop {
+        let outbound = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("an answer")
+            .expect("open");
+        if let crate::engine::Outbound::Protocol(Message::InvocationResult {
+            invocation_id: id,
+            error,
+            ..
+        }) = outbound
+            && id == invocation_id
+        {
+            break error.expect("a queued write is refused");
+        }
+    };
+    assert_eq!(refusal.code, crate::protocol::FORBIDDEN);
+    assert!(
+        refusal.message.contains("not through a queue"),
+        "{}",
+        refusal.message
+    );
+    assert!(sets.try_recv().is_err(), "no refused set reached the store");
+    let logged = refusals(&logs);
+    assert!(
+        logged.iter().all(|line| !line.contains(&home)),
+        "{logged:?}"
+    );
+}
+
+/// iii fx: the configuration worker checks a sealed write again, after the router: the entry
+/// of the caller (the stamped `_caller_worker_id`) only, and only its operator's references,
+/// before the store expands the value to check it against the schema. Any other caller writes
+/// as before.
+#[tokio::test]
+async fn a_sealed_write_is_checked_again_by_the_configuration_worker() {
+    use crate::workers::configuration::structs::{
+        ConfigurationGetInput, ConfigurationGetResult, ConfigurationSetInput,
+        ConfigurationSetResult,
+    };
+    ensure_default_meter();
+    let home = std::env::var("HOME").expect("HOME is set");
+    assert!(home.len() > 1, "a HOME to look for: {home:?}");
+    let engine = Engine::new();
+    testing::enable(&engine);
+    let mut seal = testing::new_seal("shop", "api", None);
+    seal.config_references = vec![iii_sandbox_contract::ConfigReference {
+        path: vec![iii_sandbox_contract::ConfigPathStep::Key("token".into())],
+        value: "Bearer ${HOME}".into(),
+    }];
+    testing::rearm(&engine, &seal).expect("arm");
+    let (guest, _rx) = testing::connect(&engine, &seal).await;
+    let (worker, _dir) = configuration_worker(&engine).await;
+    // The schema refuses a text at `port`: an expanded value would show in its message.
+    let schema = json!({"type": "object", "properties": {"port": {"type": "integer"}}});
+    for id in ["shop-api", "shop-other"] {
+        worker
+            .store
+            .register(
+                id.into(),
+                id.into(),
+                String::new(),
+                schema.clone(),
+                Some(json!({"port": 1})),
+                None,
+            )
+            .await
+            .expect("register");
+    }
+    let set = |id: &str, value: Value, caller: Option<Uuid>| {
+        worker.set_fn(ConfigurationSetInput {
+            id: id.into(),
+            value,
+            flush: true,
+            caller_worker_id: caller.map(|id| id.to_string()),
+        })
+    };
+    let raw = |id: &str| {
+        worker.get_fn(ConfigurationGetInput {
+            id: id.into(),
+            raw: true,
+            caller_worker_id: None,
+        })
+    };
+    let stored = |answer: FunctionResult<ConfigurationGetResult, ErrorBody>| match answer {
+        FunctionResult::Success(read) => read.value,
+        _ => panic!("raw get failed"),
+    };
+    let refused = |answer: FunctionResult<ConfigurationSetResult, ErrorBody>| match answer {
+        FunctionResult::Failure(error) => error,
+        _ => panic!("expected a refusal"),
+    };
+
+    let error = refused(set("shop-api", json!({"port": "${HOME}"}), Some(guest.id)).await);
+    assert_eq!(error.code, iii_sandbox_contract::FX_SEAL_CONFIG_REFERENCE);
+    assert!(
+        error.message.contains("port references ${HOME}"),
+        "{}",
+        error.message
+    );
+    assert!(!error.message.contains(&home), "{}", error.message);
+    let error = refused(set("shop-other", json!({"port": 2}), Some(guest.id)).await);
+    assert_eq!(error.code, crate::protocol::FORBIDDEN);
+    assert!(
+        error.message.contains("own configuration entry"),
+        "{}",
+        error.message
+    );
+    assert_eq!(stored(raw("shop-api").await), json!({"port": 1}));
+    assert_eq!(stored(raw("shop-other").await), json!({"port": 1}));
+
+    let written = set(
+        "shop-api",
+        json!({"port": 3, "token": "Bearer ${HOME}"}),
+        Some(guest.id),
+    )
+    .await;
+    assert!(matches!(written, FunctionResult::Success(_)));
+    assert_eq!(
+        stored(raw("shop-api").await),
+        json!({"port": 3, "token": "Bearer ${HOME}"})
+    );
+
+    // Not sealed: the engine, an unsealed connection, a caller that is gone. The router
+    // checked a gone sealed caller's request before it ran.
+    let (plain_worker, _plain_rx) = plain(&engine, "shop").await;
+    for caller in [None, Some(plain_worker.id), Some(Uuid::new_v4())] {
+        let written = set("shop-other", json!({"port": 4, "home": "${HOME}"}), caller).await;
+        assert!(matches!(written, FunctionResult::Success(_)), "{caller:?}");
+    }
+}
+
+/// iii fx: a sealed run never gets an entry of the engine as its own: it could read and
+/// write the engine's configuration through it. The engine's own entries, and any entry an
+/// engine worker listens to.
+#[tokio::test]
+async fn a_sealed_run_never_takes_an_engine_configuration_entry() {
+    use crate::workers::configuration::structs::ConfigurationEventType;
+    ensure_default_meter();
+    let engine = Engine::new();
+    testing::enable(&engine);
+    engine.configuration_listeners.listen(
+        "test::listener",
+        "engine-applied",
+        &[ConfigurationEventType::Updated],
+        Arc::new(|_| {}),
+    );
+    for name in [
+        "iii-stream",
+        "iii-observability",
+        "iii-worker-manager",
+        "configuration",
+        "engine-applied",
+    ] {
+        let mut seal = testing::new_seal("shop", "api", None);
+        seal.config_name = Some(name.into());
+        let refused = testing::rearm(&engine, &seal).expect_err(name);
+        assert_eq!(refused.code, FX_SEAL_INVALID, "{name}");
+        assert!(refused.message.contains(name), "{}", refused.message);
+    }
+    let seal = testing::new_seal("shop", "api", None);
+    testing::rearm(&engine, &seal).expect("its own name");
+}
+
 /// The own-entry calls reach the configuration functions the engine hosts, never a worker's
 /// functions of those names.
 #[tokio::test]
@@ -522,9 +832,14 @@ async fn a_sealed_call_never_reaches_a_worker_configuration_function() {
     let (host, _host_rx) = plain(&engine, "default").await;
     register(&engine, &host, "configuration::get").await;
     register(&engine, &host, "configuration::ensure").await;
+    register(&engine, &host, "configuration::set").await;
     let seal = testing::arm(&engine, "orders", "orders", None);
     let (worker, mut rx) = testing::connect(&engine, &seal).await;
-    for function in ["configuration::get", "configuration::ensure"] {
+    for function in [
+        "configuration::get",
+        "configuration::ensure",
+        "configuration::set",
+    ] {
         let refused = call_error(
             &engine,
             &worker,
@@ -580,7 +895,7 @@ async fn a_sealed_refusal_names_the_seal_and_is_logged_once_per_session_and_func
         &engine,
         &worker,
         &mut rx,
-        "configuration::set",
+        "configuration::register",
         json!({"id": "orders-orders", "value": {}}),
     )
     .await
@@ -590,11 +905,18 @@ async fn a_sealed_refusal_names_the_seal_and_is_logged_once_per_session_and_func
     assert!(!refusal.message.contains("rbac"), "{}", refusal.message);
     let logged = refusals(&logs);
     assert_eq!(logged.len(), 1, "{logged:?}");
-    for field in ["orders", "configuration::set", &worker.id.to_string()] {
+    for field in ["orders", "configuration::register", &worker.id.to_string()] {
         assert!(logged[0].contains(field), "{field}: {logged:?}");
     }
 
-    call_refusal(&engine, &worker, &mut rx, "configuration::set", json!({})).await;
+    call_refusal(
+        &engine,
+        &worker,
+        &mut rx,
+        "configuration::register",
+        json!({}),
+    )
+    .await;
     assert_eq!(refusals(&logs).len(), 1, "the same session and function");
     call_refusal(&engine, &worker, &mut rx, "billing::pay", json!({})).await;
     assert_eq!(refusals(&logs).len(), 2, "another function");
@@ -1344,6 +1666,7 @@ async fn write(
             id: id.into(),
             value,
             flush,
+            caller_worker_id: None,
         })
         .await;
     if let FunctionResult::Failure(error) = written {

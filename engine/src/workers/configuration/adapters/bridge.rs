@@ -176,6 +176,7 @@ impl ConfigurationAdapter for BridgeAdapter {
                     flush: true,
                     id: id.to_string(),
                     value,
+                    caller_worker_id: None,
                 },
             )
             .await?;

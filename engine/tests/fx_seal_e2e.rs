@@ -391,6 +391,191 @@ async fn a_sealed_guest_expands_only_the_operators_references() {
     control.shutdown_async().await;
 }
 
+/// iii fx (owner decision "open with rules"): a sealed guest writes its own entry, as
+/// `storage::saveBucket` does (a raw read, then the whole value back with the operator's
+/// references), and never another entry, a `${VAR}` reference the operator does not write, or
+/// through `register` or `migrate`. A write that races the operator's keeps one whole value,
+/// and a sealed read never fills an engine variable the operator did not pass.
+#[tokio::test]
+async fn a_sealed_guest_writes_its_own_entry_with_only_the_operators_references() {
+    let engine = SealedEngine::start().await;
+    let control = trusted(&engine.main, "compose");
+    let start = Start::new("orders", "orders");
+    start
+        .arm_with(
+            &control,
+            None,
+            Some(json!([{"path": ["token"], "value": "Bearer ${HOME}"}])),
+        )
+        .await
+        .unwrap();
+    let sdk = guest(&engine.sealed_url(), "orders", "orders", &start.token);
+    let home = std::env::var("HOME").expect("HOME is set");
+    assert!(home.len() > 1, "a HOME to look for: {home:?}");
+    let schema = json!({"type": "object", "properties": {"port": {"type": "integer"}}});
+    let entry = |id: &str| json!({"id": id, "name": id, "description": "", "schema": schema, "initial_value": {"port": 1}});
+    call(&control, "configuration::ensure", entry("billing-billing"))
+        .await
+        .unwrap();
+    call(&sdk, "configuration::ensure", entry("orders-orders"))
+        .await
+        .unwrap();
+    // Compose's injection before the start: the operator's reference.
+    call(
+        &control,
+        "configuration::set",
+        json!({"id": "orders-orders", "value": {"port": 1, "token": "Bearer ${HOME}"}, "flush": false}),
+    )
+    .await
+    .unwrap();
+
+    // A read-modify-write of the raw value, saved.
+    let mut raw = call(
+        &sdk,
+        "configuration::get",
+        json!({"id": "orders-orders", "raw": true}),
+    )
+    .await
+    .unwrap()["value"]
+        .clone();
+    raw["buckets"] = json!({"uploads": {"provider": "local"}});
+    call(
+        &sdk,
+        "configuration::set",
+        json!({"id": "orders-orders", "value": raw}),
+    )
+    .await
+    .unwrap();
+    let read = call(&sdk, "configuration::get", json!({"id": "orders-orders"}))
+        .await
+        .unwrap();
+    assert_eq!(read["value"]["token"], json!(format!("Bearer {home}")));
+    assert_eq!(read["value"]["buckets"]["uploads"]["provider"], "local");
+
+    let refused = |result: Result<Value, iii_sdk::Error>| match result {
+        Err(iii_sdk::Error::Remote { code, message, .. }) => (code, message),
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    for (value, path) in [
+        (json!({"port": "${HOME}"}), "port"),
+        (json!({"token": "${HOME}"}), "token"),
+        (json!({"port": 1, "x": "Bearer ${HOME}"}), "x"),
+    ] {
+        let (code, message) = refused(
+            call(
+                &sdk,
+                "configuration::set",
+                json!({"id": "orders-orders", "value": value}),
+            )
+            .await,
+        );
+        assert_eq!(code, "FX_SEAL_CONFIG_REFERENCE", "{message}");
+        assert!(
+            message.contains(&format!("{path} references ${{HOME}}")),
+            "{message}"
+        );
+        assert!(!message.contains(&home), "{message}");
+    }
+    // A caller id in the payload changes nothing: the engine stamps the real caller. The
+    // operator's write that names the guest is the operator's.
+    let listed = call(&control, "engine::workers::list", json!({}))
+        .await
+        .unwrap();
+    let guest_id = listed["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|worker| worker["name"] == "orders")
+        .expect("the guest is listed")["id"]
+        .clone();
+    call(
+        &control,
+        "configuration::set",
+        json!({"id": "orders-orders", "value": {"port": 1, "x": "${HOME}"},
+               "_caller_worker_id": guest_id}),
+    )
+    .await
+    .expect("stamped as the operator's call");
+    for (function, payload) in [
+        (
+            "configuration::set",
+            json!({"id": "billing-billing", "value": {"port": 9}}),
+        ),
+        ("configuration::register", entry("orders-orders")),
+        (
+            "configuration::migrate",
+            json!({"from_id": "billing-billing", "to_id": "orders-orders"}),
+        ),
+    ] {
+        let (code, message) = refused(call(&sdk, function, payload).await);
+        assert_eq!(code, "FORBIDDEN", "{function}: {message}");
+    }
+    let other = call(
+        &control,
+        "configuration::get",
+        json!({"id": "billing-billing", "raw": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(other["value"], json!({"port": 1}));
+
+    // The operator and the guest write at once: one whole value wins.
+    let mut writes = Vec::new();
+    for n in 0..8 {
+        let (who, value) = if n % 2 == 0 {
+            (&control, json!({"port": n, "by": "operator"}))
+        } else {
+            (
+                &sdk,
+                json!({"port": n, "by": "guest", "token": "Bearer ${HOME}"}),
+            )
+        };
+        writes.push(call(
+            who,
+            "configuration::set",
+            json!({"id": "orders-orders", "value": value}),
+        ));
+    }
+    for written in futures::future::join_all(writes).await {
+        written.unwrap();
+    }
+    let last = call(
+        &control,
+        "configuration::get",
+        json!({"id": "orders-orders", "raw": true}),
+    )
+    .await
+    .unwrap()["value"]
+        .clone();
+    let port = last["port"].as_u64().unwrap();
+    let by = if port % 2 == 0 { "operator" } else { "guest" };
+    assert_eq!(last["by"], by, "{last}");
+    assert_eq!(last.get("token").is_some(), by == "guest", "{last}");
+    let read = call(&sdk, "configuration::get", json!({"id": "orders-orders"}))
+        .await
+        .unwrap();
+    assert_eq!(read["value"]["port"], json!(port));
+
+    start.revoke(&control, "stop").await.unwrap();
+    sdk.shutdown_async().await;
+    control.shutdown_async().await;
+}
+
+/// iii fx: a run whose configuration name is an entry of the engine, as the default name of
+/// container `stream` in namespace `iii` is (`iii-stream`), is refused at the arm: the guest
+/// would read and write the engine's configuration.
+#[tokio::test]
+async fn a_sealed_run_never_takes_an_engine_configuration_entry() {
+    let engine = SealedEngine::start().await;
+    let control = trusted(&engine.main, "compose");
+    for worker in ["stream", "observability"] {
+        let start = Start::new("iii", worker);
+        let refused = start.arm(&control, None).await.map_err(code).unwrap_err();
+        assert_eq!(refused, "FX_SEAL_INVALID", "{worker}");
+    }
+    control.shutdown_async().await;
+}
+
 #[tokio::test]
 async fn a_breach_is_listed_survives_a_restart_and_the_operator_clears_it() {
     let engine = SealedEngine::start().await;
@@ -586,6 +771,7 @@ mod driver {
             ceiling: Ceiling::Confirmed,
             env: &empty,
             config: &Value::Null,
+            grant_config: &Value::Null,
             operator_config: &Value::Null,
             paths: PathBase {
                 compose_dir: "/srv/app",

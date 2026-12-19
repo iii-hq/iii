@@ -86,6 +86,7 @@ pub(crate) fn sealed_may_register(function_id: &str) -> bool {
 pub(crate) use iii_sandbox_contract::SEALED_ENGINE_FUNCTIONS;
 use iii_sandbox_contract::SEALED_OWN_CONFIGURATION_CALLS as OWN_CONFIGURATION_CALLS;
 const CONFIGURATION_ENSURE: &str = "configuration::ensure";
+const CONFIGURATION_SET: &str = "configuration::set";
 
 /// What a bound connection carries: the run it belongs to and the operator's fx.
 #[derive(Debug, PartialEq)]
@@ -104,8 +105,9 @@ pub struct SealBond {
 
 impl SealBond {
     /// Whether calling `function_id` with `data` reaches only the run's own configuration
-    /// entry: `configuration::get` or `configuration::ensure` in `default` with `id` =
-    /// `III_CONFIG_NAME`. Only a call checks this; a trigger or a listing never opens them.
+    /// entry: `configuration::get`, `configuration::ensure` or `configuration::set` in `default`
+    /// with `id` = `III_CONFIG_NAME`. Only a call checks this; a trigger or a listing never
+    /// opens them.
     pub(crate) fn calls_own_configuration(
         &self,
         namespace: Option<&str>,
@@ -128,6 +130,21 @@ impl SealBond {
             && data
                 .get("initial_value")
                 .is_some_and(crate::workers::configuration::store::holds_placeholder)
+    }
+
+    /// The first `${VAR}` reference in the value of a `configuration::set` that the operator
+    /// does not write at its path in `config_override` (the bond's `config_references`): a read
+    /// of the entry would fill it from the engine's environment, and a check of the value
+    /// against the schema would too. `None` for any other call.
+    pub(crate) fn sets_unlisted_reference(
+        &self,
+        function_id: &str,
+        data: &Value,
+    ) -> Option<iii_sandbox_contract::UnlistedReference> {
+        if function_id != CONFIGURATION_SET {
+            return None;
+        }
+        iii_sandbox_contract::first_unlisted_reference(data.get("value")?, &self.config_references)
     }
 
     /// Whether `function_id` in `namespace` is `configuration::on-updated`, which an
@@ -603,6 +620,45 @@ fn blank(value: &str) -> bool {
     value.trim().is_empty()
 }
 
+/// The refusal of a sealed run's `configuration::set` whose value holds `unlisted`, a `${VAR}`
+/// reference that the operator does not write at that path: by path and names, never a value.
+pub(crate) fn unlisted_write_refusal(
+    unlisted: &iii_sandbox_contract::UnlistedReference,
+) -> ErrorBody {
+    let path = if unlisted.path.is_empty() {
+        "the whole value".to_owned()
+    } else {
+        iii_sandbox_contract::shown_config_path(&unlisted.path)
+    };
+    ErrorBody::new(
+        iii_sandbox_contract::FX_SEAL_CONFIG_REFERENCE,
+        format!(
+            "function 'configuration::set' not allowed (the fx seal of this sealed run writes \
+             only the references of config_override, as the same string at the same path, and \
+             {path} references {})",
+            iii_sandbox_contract::shown_config_names(&unlisted.names)
+        ),
+    )
+}
+
+/// Whether `name` is a configuration entry of the engine: the name of a module the engine
+/// can run (its value replaces the module's `config:` block at the next boot, as `iii-stream`
+/// and `iii-observability` seed theirs), or an id that an in-process listener applies. A sealed
+/// run never gets one as its own entry: it could read and write the engine's configuration.
+fn is_engine_configuration(engine: &Engine, name: &str) -> bool {
+    inventory::iter::<crate::workers::registry::WorkerRegistration>
+        .into_iter()
+        .any(|registration| registration.name == name)
+        || engine.configuration_listeners.listens_to(name)
+}
+
+/// Whether a sealed connection's call of `function_id` would write its entry through a queue:
+/// the queue's consumer runs it later, maybe after the run ends, with no caller the
+/// configuration worker can check. The seal opens a write by a call only.
+pub(crate) fn queues_own_write(function_id: &str, queued: bool) -> bool {
+    queued && function_id == CONFIGURATION_SET
+}
+
 impl Engine {
     /// Whether a connection bound to `bond` may reach `function_id` in `requested_ns`.
     /// Must not run under a lock of the function registry: it reads `function_owners`.
@@ -643,7 +699,9 @@ impl Engine {
     /// Whether a connection bound to `bond` may call `function_id` with `data` as a call of
     /// its own configuration entry ([`SealBond::calls_own_configuration`]), to the function
     /// the engine hosts now (a worker cannot take an id the engine hosts), never a worker's
-    /// function of that name, and with no `${VAR}` seed ([`SealBond::seeds_placeholder`]).
+    /// function of that name, with no `${VAR}` seed ([`SealBond::seeds_placeholder`]), and
+    /// with no `${VAR}` written that the operator does not write
+    /// ([`SealBond::sets_unlisted_reference`]).
     pub(crate) fn sealed_calls_own_configuration(
         &self,
         bond: &SealBond,
@@ -653,6 +711,7 @@ impl Engine {
     ) -> bool {
         bond.calls_own_configuration(namespace, function_id, data)
             && !SealBond::seeds_placeholder(function_id, data)
+            && bond.sets_unlisted_reference(function_id, data).is_none()
             && !self
                 .function_owners
                 .contains_key(&(DEFAULT_NAMESPACE.to_owned(), function_id.to_owned()))
@@ -773,6 +832,46 @@ impl Engine {
                 iii_sandbox_contract::shown_config_names(&unlisted.names)
             ),
         ))
+    }
+
+    /// The refusal of a `configuration::set` by the configuration worker itself, a second
+    /// check after the router's ([`Self::sealed_calls_own_configuration`]): when its caller,
+    /// the engine-injected `_caller_worker_id`, is a sealed connection, the write must be of
+    /// its own entry and hold no `${VAR}` reference that its operator does not write. Shows
+    /// the path and the variable names, never a value. `None` for any other caller, and for a
+    /// caller that is gone: the router checked the same request before it ran.
+    pub(crate) fn sealed_write_refusal(
+        &self,
+        caller_worker_id: Option<&str>,
+        id: &str,
+        value: &Value,
+    ) -> Option<ErrorBody> {
+        let caller = caller_worker_id.and_then(|id| Uuid::parse_str(id).ok())?;
+        let bond = self.worker_registry.get_worker(&caller)?.fx_seal?;
+        if bond.config_name.as_deref() != Some(id) {
+            self.log_sealed_refusal(
+                &bond,
+                caller,
+                Some(DEFAULT_NAMESPACE),
+                CONFIGURATION_SET,
+                "configuration entry",
+            );
+            return Some(ErrorBody::new(
+                crate::protocol::FORBIDDEN,
+                "function 'configuration::set' not allowed (the fx seal of this sealed run opens \
+                 its own configuration entry only)",
+            ));
+        }
+        let unlisted =
+            iii_sandbox_contract::first_unlisted_reference(value, &bond.config_references)?;
+        self.log_sealed_refusal(
+            &bond,
+            caller,
+            Some(DEFAULT_NAMESPACE),
+            CONFIGURATION_SET,
+            "configuration reference",
+        );
+        Some(unlisted_write_refusal(&unlisted))
     }
 
     /// The connection that registered `function_id` in `namespace`: the owner the fx
@@ -931,6 +1030,17 @@ impl Engine {
                 FX_SEAL_INVALID,
                 "worker must be a name a worker can register: no control characters and no \
                  spaces at either end",
+            ));
+        }
+        if let Some(name) = request.config_name.as_deref()
+            && is_engine_configuration(self, name)
+        {
+            return Err(ErrorBody::new(
+                FX_SEAL_INVALID,
+                format!(
+                    "config_name {name} is a configuration entry of the engine: a sealed worker \
+                     would read and write the engine's own configuration; give it another name"
+                ),
             ));
         }
         let invalid_fx =

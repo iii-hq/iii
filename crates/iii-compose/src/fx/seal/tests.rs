@@ -38,6 +38,7 @@ fn compile_with(
         ceiling,
         env,
         config: &config,
+        grant_config: &config,
         operator_config: &config,
         paths: PathBase {
             compose_dir: "/home/op/shop",
@@ -127,7 +128,7 @@ fn a_path_to_keep_clear_of_folds_its_parent_parts() {
 fn only_the_override_of_the_compose_file_is_an_operator_value() {
     let values = |config: serde_json::Value, operator: serde_json::Value| {
         let env = BTreeMap::new();
-        let values = address::Values::new(&env, &config, &operator);
+        let values = address::Values::new(&env, &config, &config, &operator);
         let source = interface::Source::Keyed {
             key: KeyRef::Config("a.dir".into()),
             default: Some("fallback".into()),
@@ -164,6 +165,58 @@ fn only_the_override_of_the_compose_file_is_an_operator_value() {
     for empty in [json!({"a": {"dir": {}}}), json!({"a": {"dir": {"x": {}}}})] {
         assert_eq!(values(empty, json!({})), Err(DiagnosticCode::ValueNotText));
     }
+}
+
+/// A value that the stored entry sets, which a sealed worker may write itself, places no grant:
+/// a key reads a value only when the configuration without the stored value (package defaults
+/// and config_override) gives the same one, the type's default applied.
+#[test]
+fn a_stored_value_never_places_a_grant() {
+    let values = |config: serde_json::Value, grant: serde_json::Value| {
+        let env = BTreeMap::new();
+        let operator = json!({});
+        let values = address::Values::new(&env, &config, &grant, &operator);
+        let source = interface::Source::Keyed {
+            key: KeyRef::Config("a.dir".into()),
+            default: Some("fallback".into()),
+        };
+        values.get(&source)
+    };
+    let stored = DiagnosticCode::StoredValue;
+    let set = |dir: serde_json::Value| json!({"a": {"dir": dir}, "buckets": {"b1": {"x": 1}}});
+    // A key the stored value adds, changes, empties, removes to null, or makes a mapping.
+    for (config, grant) in [
+        (set(json!("/srv/x")), json!({})),
+        (set(json!("/srv/x")), set(json!("/srv/y"))),
+        (set(json!("")), json!({})),
+        (set(json!(null)), set(json!("/srv/y"))),
+        (set(json!({"x": "y"})), set(json!("/srv/y"))),
+        (json!("scalar"), set(json!("/srv/y"))),
+    ] {
+        assert_eq!(
+            values(config.clone(), grant.clone()),
+            Err(stored.clone()),
+            "{config} {grant}"
+        );
+    }
+    // The same value, the stored one equal to the type's default, or another key of the entry.
+    assert_eq!(
+        values(set(json!("/srv/x")), json!({"a": {"dir": "/srv/x"}})),
+        Ok(("/srv/x".into(), Origin::Default))
+    );
+    assert_eq!(
+        values(set(json!("fallback")), json!({})),
+        Ok(("fallback".into(), Origin::Default))
+    );
+    assert_eq!(
+        values(json!({"buckets": {"b1": {"x": 1}}}), json!({})),
+        Ok(("fallback".into(), Origin::Default))
+    );
+    // Both not a text: the old diagnostic, not this one.
+    assert_eq!(
+        values(set(json!(["/x"])), set(json!(["/x"]))),
+        Err(DiagnosticCode::ValueNotText)
+    );
 }
 
 #[test]
@@ -219,6 +272,7 @@ fn no_text_of_a_diagnostic_or_a_seal_holds_a_value() {
         ceiling: Ceiling::Confirmed,
         env: &env,
         config: &config,
+        grant_config: &config,
         operator_config: &config,
         paths: PathBase {
             compose_dir: "/p",
@@ -251,6 +305,7 @@ fn every_diagnostic_has_a_one_line_text() {
         DiagnosticCode::KeyReserved,
         DiagnosticCode::ValueEmpty,
         DiagnosticCode::ValueNotText,
+        DiagnosticCode::StoredValue,
         DiagnosticCode::NotAnAddress,
         DiagnosticCode::NoPort,
         DiagnosticCode::HostNotSealable,
@@ -292,6 +347,7 @@ fn a_non_text_configuration_value_is_a_diagnostic() {
         ceiling: Ceiling::Confirmed,
         env: &env,
         config: &config,
+        grant_config: &config,
         operator_config: &config,
         paths: PathBase {
             compose_dir: "/p",

@@ -456,6 +456,14 @@ impl ConfigurationWorker {
         &self,
         input: ConfigurationSetInput,
     ) -> FunctionResult<ConfigurationSetResult, ErrorBody> {
+        // Before the store expands the value to check it against the schema.
+        if let Some(refused) = self.engine.sealed_write_refusal(
+            input.caller_worker_id.as_deref(),
+            &input.id,
+            &input.value,
+        ) {
+            return FunctionResult::Failure(refused);
+        }
         let result = if input.flush {
             self.store.set(&input.id, input.value).await
         } else {
@@ -694,6 +702,7 @@ mod tests {
                 id: "iii-stream".into(),
                 value: json!({ "port": 2 }),
                 flush: true,
+                caller_worker_id: None,
             })
             .await;
         assert_eq!(rx.recv().await.as_deref(), Some("iii-stream"));
@@ -727,6 +736,7 @@ mod tests {
                 id: "iii-stream".into(),
                 value: json!({ "port": 4242 }),
                 flush: true,
+                caller_worker_id: None,
             })
             .await;
         for event_type in ["configuration:registered", "configuration:updated"] {
@@ -964,6 +974,7 @@ mod tests {
                 flush: true,
                 id: "iii-stream".into(),
                 value: json!({ "port": "wrong" }),
+                caller_worker_id: None,
             })
             .await;
         match bad {
@@ -976,6 +987,7 @@ mod tests {
                 flush: true,
                 id: "iii-stream".into(),
                 value: json!({ "port": 4242 }),
+                caller_worker_id: None,
             })
             .await;
         match good {
@@ -995,6 +1007,7 @@ mod tests {
                 flush: true,
                 id: "missing".into(),
                 value: json!({}),
+                caller_worker_id: None,
             })
             .await;
         match result {
@@ -1023,6 +1036,7 @@ mod tests {
                 flush: true,
                 id: "iii-stream".into(),
                 value: json!({ "port": 4242 }),
+                caller_worker_id: None,
             })
             .await;
         match result {

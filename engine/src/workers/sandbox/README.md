@@ -261,14 +261,23 @@ Compose ── one engine::fx::seal::events {"final": true} after revoke ──�
   `fx::check`, `log::*`, `baggage::*`), `engine::workers::list` (a read: a sealed worker sees each
   connected worker's `WorkerSummary`: id, name, description, version, namespace, runtime, os,
   status, function count, connect time, running invocations, isolation, and IP address), and its
-  own `config_name` entry only: `configuration::get` and `configuration::ensure` with that `id`,
-  and an observer of `configuration::on-updated`, each as the engine hosts it
-  (`Engine::sealed_calls_own_configuration`, `Engine::sealed_observes_own_configuration`). The
-  engine narrows that observer's filters to the events of the own entry
-  (`SealBond::own_configuration_filters`), so it never gets the events of another entry. A sealed
-  `configuration::ensure` whose `initial_value` holds a `${VAR}` reference is refused:
-  `configuration::get` would fill it from the engine's environment. An `ensure` of the existing own
-  entry replaces its name, description, schema, and metadata (accepted).
+  own `config_name` entry only: `configuration::get`, `configuration::ensure`, and
+  `configuration::set` with that `id`, and an observer of `configuration::on-updated`, each as the
+  engine hosts it (`Engine::sealed_calls_own_configuration`,
+  `Engine::sealed_observes_own_configuration`). The engine narrows that observer's filters to the
+  events of the own entry (`SealBond::own_configuration_filters`), so it never gets the events of
+  another entry. A sealed `configuration::ensure` whose `initial_value` holds a `${VAR}` reference
+  is refused: `configuration::get` would fill it from the engine's environment. An `ensure` of the
+  existing own entry replaces its name, description, schema, and metadata (accepted). A sealed
+  `configuration::set` whose `value` holds a `${VAR}` reference that is not one of the arm's
+  `config_references` (the same string at the same path) is refused with
+  `FX_SEAL_CONFIG_REFERENCE`, by path and variable names only, before the store expands the value
+  for its schema check (`SealBond::sets_unlisted_reference`); the configuration worker checks the
+  id and the references again from the engine-injected `_caller_worker_id`
+  (`Engine::sealed_write_refusal`). A `configuration::set` through a queue (`Enqueue`) is refused:
+  its consumer runs it later, with no caller to check. `configuration::register` and
+  `configuration::migrate` stay closed. The arm refuses a `config_name` that is the name of an
+  engine module or an id an in-process configuration listener applies (`FX_SEAL_INVALID`).
 - A bound connection's `configuration::get` (not `raw`) expands only the references of the
   operator's `config_override`: the arm's `config_references`, each a string at its path
   (`iii_sandbox_contract::ConfigReference`). When the active value holds any other `${VAR}`
