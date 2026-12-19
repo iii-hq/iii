@@ -1021,9 +1021,14 @@ fn export_lines(json: &Value, bounds: &Bounds, ends: &mut Ends) -> Result<Lines>
         let Some(name) = entry.get("filename").and_then(Value::as_str) else {
             continue;
         };
-        let Some(file) = name.strip_prefix(&prefix) else {
-            continue;
+        let file = match name.strip_prefix(&prefix) {
+            Some(file) => file.to_string(),
+            None => match build_file(&folder, name, bounds.outside) {
+                Some(file) => file,
+                None => continue,
+            },
         };
+        let file = file.as_str();
         worker_file(&folder, file, bounds.outside)
             .map_err(|why| anyhow::anyhow!("the export names {name:?}: {why}"))?;
         let segments: Vec<Segment> = entry
@@ -1060,6 +1065,33 @@ fn export_lines(json: &Value, bounds: &Bounds, ends: &mut Ends) -> Result<Lines>
         }
     }
     Ok(out)
+}
+
+/// A name of an LLVM export out of `folder` that is the exact real path of a
+/// Rust file of the build (`outside`), as cargo names a file of a path dependency:
+/// `/w/crates/x/src/lib.rs` for the worker `/w/state`. Its name is the path of
+/// its real file from the real folder, `../crates/x/src/lib.rs`, as the scan
+/// names it. None for another name: the export leaves it out.
+fn build_file(folder: &Path, name: &str, outside: &BTreeSet<PathBuf>) -> Option<String> {
+    // The exact name of a Rust file of the build: the host resolves no name of the VM here.
+    let path = Path::new(name);
+    if !path.is_absolute() || !name.ends_with(".rs") || !outside.contains(path) {
+        return None;
+    }
+    let real = path.to_path_buf();
+    let root = fs::canonicalize(folder).ok()?;
+    let from: Vec<_> = root.components().collect();
+    let to: Vec<_> = real.components().collect();
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let parts: Vec<String> = std::iter::repeat_n("..".to_string(), from.len() - common)
+        .chain(
+            to[common..]
+                .iter()
+                .map(|part| part.as_os_str().to_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()?,
+        )
+        .collect();
+    Some(parts.join("/"))
 }
 
 /// Checks `file`, the name of a file of an export after the worker folder:
@@ -1662,6 +1694,54 @@ mod tests {
         assert_eq!(
             snapshot.total["src/../src/main.rs"].not_run,
             [(1, "fn main() {}".into())]
+        );
+    }
+
+    /// cargo names a file of a path dependency by its own path, out of the
+    /// worker folder: `/w/crates/x/src/lib.rs`. A Rust file of the build, by
+    /// its exact path, keeps its lines, named from the real folder as the scan
+    /// names it; another name out of the folder is left out, with no error.
+    #[cfg(unix)]
+    #[test]
+    fn llvm_reads_a_path_dependency_by_its_own_path() {
+        let work = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(work.path()).unwrap();
+        let folder = root.join("w");
+        fs::create_dir_all(folder.join("src")).unwrap();
+        fs::write(folder.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::create_dir_all(root.join("crates/x/src")).unwrap();
+        fs::write(root.join("crates/x/src/lib.rs"), "pub fn x() {}\n").unwrap();
+        fs::write(root.join("secret.rs"), "pub fn s() {}\n").unwrap();
+        fs::write(root.join("crates/x/Cargo.toml"), "token = 1\n").unwrap();
+        let zero = "[[1,1,0,true,true,false],[1,9,0,false,false,false]]";
+        let dependency = root.join("crates/x/src/lib.rs").display().to_string();
+        let secret = root.join("secret.rs").display().to_string();
+        let manifest = root.join("crates/x/Cargo.toml").display().to_string();
+        let spelled = format!("{}/../x/src/lib.rs", root.join("crates/x").display());
+        let json = export(&[
+            (&named(&folder, "src/main.rs"), zero),
+            (&dependency, zero),
+            (&secret, zero),
+            // A file of the build that is not Rust, and a name that the host would resolve.
+            (&manifest, zero),
+            (&spelled, zero),
+        ]);
+        let archive = exports(1, &[("./last.json", &json), ("./total.json", &json)]);
+        let data = root.join("data");
+        let mut host = HostCoverage::new(Tool::Llvm, &folder, &data)
+            .unwrap()
+            .with_build_files([
+                root.join("crates/x/src/lib.rs"),
+                root.join("crates/x/Cargo.toml"),
+            ]);
+        let snapshot = host
+            .add(&[archive])
+            .unwrap_or_else(|| panic!("{:?}", host.note()));
+        let names: Vec<&String> = snapshot.total.keys().collect();
+        assert_eq!(names, ["../crates/x/src/lib.rs", "src/main.rs"]);
+        assert_eq!(
+            snapshot.total["../crates/x/src/lib.rs"].not_run,
+            [(1, "pub fn x() {}".into())]
         );
     }
 

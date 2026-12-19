@@ -65,8 +65,17 @@
 //! Rust        use worker_clients::state;                 state::set(x), with_client(&c).state().set(x)
 //! ```
 //!
+//! The code of a Rust worker is the code of its folder and of its local path
+//! dependencies (`iii-console-ui = { path = "../crates/console-ui" }`), with
+//! the bounds of [`MOST_DEPENDENCIES`]: a file of a dependency is named from
+//! the worker folder, `../crates/console-ui/src/lib.rs`.
+//!
 //! The registered functions: a registration call with its id, or an `fn`
 //! definition, whose id is its `function_id`, else `<worker>::<handler name>`.
+//! A Rust id can also be a `format!` of fixed texts, constants and one
+//! parameter (`format!("{worker}::configuration-id")`), or a field of `self`
+//! that the code sets to such a value (`ConsoleUi::new("state")` sets
+//! `content_function_id` to `format!("{worker}::ui-content")`).
 //!
 //! ```text
 //! JavaScript  iii.registerFunction('orders::create', handler)
@@ -104,6 +113,7 @@
 //! reference. `scan.py` finds a local function by its bare name, also from a
 //! member call; this crate does not (see above).
 
+mod deps;
 mod lang;
 mod scan;
 mod schema;
@@ -116,6 +126,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+pub use deps::MOST_DEPENDENCIES;
 pub use schema::{Derived, Schemas};
 pub use source::{
     LANGUAGES, Source, language_of, path_modules, path_modules_declared, source_files, sources,
