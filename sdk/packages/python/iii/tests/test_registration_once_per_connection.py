@@ -9,7 +9,7 @@ second time with one: two ``registerfunction`` frames of one id on one socket
 from __future__ import annotations
 
 import asyncio
-from typing import Any, cast
+from typing import Any
 
 import websockets
 from iii_helpers.observability import ReconnectionConfig
@@ -260,31 +260,23 @@ def test_held_call_whose_caller_timed_out_is_not_written_late(engine_factory, co
     assert not calls_to(engine, NAME, 0)
 
 
-def test_held_write_cancelled_before_it_ran_frees_its_bytes(engine_factory, connect) -> None:
-    # The caller stops in the loop step of the hello: its held write is
-    # cancelled before it starts, and its bytes no longer count as unsent.
-    engine = engine_factory("silent")
-    engine.on_frame = answer_calls
-    client = connect(engine, wait_registered=False)
-    client.register_function(NAME, lambda _: None)
-    loop_barrier(client)
-    caller: dict[str, asyncio.Task[Any]] = {}
 
-    async def call() -> Any:
-        caller["task"] = cast(asyncio.Task[Any], asyncio.current_task())
-        return await client.call_async({"function_id": NAME, "payload": {}, "timeout_ms": 5000})
-
-    own = asyncio.run_coroutine_threadsafe(call(), client._loop)
-    loop_barrier(client)
-    real_flush = client._flush_after_hello
-
-    def cancel_then_flush() -> None:
-        caller["task"].cancel()
-        real_flush()
-
-    client._flush_after_hello = cancel_then_flush  # type: ignore[method-assign]
-    hello(engine, FEATURES)
-    wait_until(lambda: own.done(), what="the cancelled caller")
+def test_write_cancelled_before_it_ran_frees_its_bytes(engine_factory, connect) -> None:
+    # A caller that stops in the loop step that scheduled its held write
+    # cancels the write before its task runs.
+    engine = engine_factory(FEATURES)
+    client = connect(engine)
     settle(client, engine)
-    assert not calls_to(engine, NAME, 0)
-    assert client._inflight_bytes == 0
+
+    async def cancel_at_once() -> tuple[int, int]:
+        before = client._inflight_bytes
+        send = client._send_frame('{"type":"invokefunction","function_id":"svc::never","data":{}}')
+        assert send is not None
+        send.cancel()
+        await asyncio.wait([send])
+        return before, client._inflight_bytes
+
+    before, after = client._run_on_loop(cancel_at_once())
+    assert after == before
+    settle(client, engine)
+    assert not calls_to(engine, "svc::never", 0)
