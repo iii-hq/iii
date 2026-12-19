@@ -1594,19 +1594,19 @@ engine. When another process takes that port before the engine binds it, the eng
 Compose starts it again on a different port, at most two more times. Then the start fails with
 `ENGINE_SPAWN_FAILED`.
 
-| Start refused before the worker runs                                    | Code                                      |
-| ----------------------------------------------------------------------- | ----------------------------------------- |
-| `interface.json` does not give a seal                                   | `FX_SEAL_NOT_COMPILED`, with each reason  |
-| The stored entry changes a value that places a grant                    | `FX_SEAL_NOT_COMPILED`, with the key      |
-| An effect writes in a folder, and the adapter grants no writable folder | `FX_SEAL_WRITABLE_FOLDER`                 |
-| More files or folders than the adapter takes                            | `FX_SEAL_MOUNT_SET`                       |
-| A path or bundle worker reads the `worker-clients` folder               | `FX_SEAL_LIBRARY`                         |
-| An IPv6 address, or more than 4096 addresses                            | `FX_SEAL_NETWORK_LIMIT`                   |
-| An address of the engine or of the host's loopback                      | `FX_SEAL_OPERATOR_PLANE`                  |
-| A protected file                                                        | `FX_SEAL_PROTECTED`                       |
-| A `${VAR}` in the configuration that `config_override` does not write   | `FX_SEAL_CONFIG_REFERENCE`, with its path |
-| Another container has the configuration name                            | `FX_SEAL_CONFIG_SHARED`                   |
-| No package identity                                                     | `FX_SEAL_NO_PACKAGE`                      |
+| Start refused before the worker runs                                                    | Code                                      |
+| --------------------------------------------------------------------------------------- | ----------------------------------------- |
+| `interface.json` does not give a seal                                                   | `FX_SEAL_NOT_COMPILED`, with each reason  |
+| The stored entry changes a value that places a grant                                    | `FX_SEAL_NOT_COMPILED`, with the key      |
+| An effect writes in a folder, and the adapter grants no writable folder                 | `FX_SEAL_WRITABLE_FOLDER`                 |
+| More files or folders than the adapter takes                                            | `FX_SEAL_MOUNT_SET`                       |
+| A path or bundle worker reads the `worker-clients` folder                               | `FX_SEAL_LIBRARY`                         |
+| An IPv6 address, or more than 4096 addresses                                            | `FX_SEAL_NETWORK_LIMIT`                   |
+| An address of the engine or of the host's loopback                                      | `FX_SEAL_OPERATOR_PLANE`                  |
+| A protected file, or on macOS a grant in a folder that privacy (TCC) keeps from Compose | `FX_SEAL_PROTECTED`                       |
+| A `${VAR}` in the configuration that `config_override` does not write                   | `FX_SEAL_CONFIG_REFERENCE`, with its path |
+| Another container has the configuration name                                            | `FX_SEAL_CONFIG_SHARED`                   |
+| No package identity                                                                     | `FX_SEAL_NO_PACKAGE`                      |
 
 These refusals, and the requirements above, are not retried: `restart` does not apply.
 
