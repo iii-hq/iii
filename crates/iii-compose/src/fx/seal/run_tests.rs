@@ -779,6 +779,25 @@ async fn a_stop_before_the_answer_still_warns_once() {
     );
 }
 
+/// An adapter that has not registered `adapter::info` yet when the run is ready gives its reason
+/// once it registers it.
+#[tokio::test]
+async fn the_reason_waits_for_a_late_adapter_info() {
+    let fake = Fake::with(|name, _, seen| match name {
+        "adapter::info" if seen < 3 => Some(refused("function_not_found", false).unwrap()),
+        "adapter::info" => Some(Ok(json!({
+            "adapter": "sandbox-libkrun", "adapter_version": "0.6.0",
+            "contract": {"major": 1, "minor": 8}, "features": [FEATURE_WORKER_SEAL],
+            "seal_vm_unavailable": DOOR_REASON,
+        }))),
+        _ => None,
+    });
+    let (why, _) =
+        crate::report::capture_daemon_lines(why_not_vm(fake.as_ref(), "api", false)).await;
+    assert_eq!(why, DOOR_REASON);
+    assert_eq!(fake.count("adapter::info"), 4);
+}
+
 /// On a host that runs VMs, the reason comes with a warning in the daemon's log; on a host with no
 /// KVM the jail is the boundary a sealed run is meant to have: the reason, no warning.
 #[tokio::test]

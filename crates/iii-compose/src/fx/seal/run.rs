@@ -271,13 +271,15 @@ pub(crate) fn unavailable_reasons(reasons: &[String]) -> Option<String> {
 /// Why run `worker` is in a jail and not in a VM: the adapter's `seal_vm_unavailable`, asked
 /// once the run is ready, or what Compose knows when the adapter does not say; bounded as a
 /// refusal's reasons. On a host that runs VMs, a warning in the daemon's log names it: a jail
-/// shares the host's kernel.
+/// shares the host's kernel. An adapter that has not registered `adapter::info` yet is asked
+/// again (see [`crate::sandbox::until_registered`]).
 async fn why_not_vm(transport: &dyn SealTransport, worker: &str, host_runs_vms: bool) -> String {
     let payload = serde_json::to_value(AdapterInfoRequest {}).expect("an empty request");
-    let why = match transport
-        .adapter(ADAPTER_INFO_SUFFIX, payload, VM_REASON_TIMEOUT)
-        .await
-    {
+    let reply = crate::sandbox::until_registered(crate::sandbox::INFO_RETRY, unregistered, || {
+        transport.adapter(ADAPTER_INFO_SUFFIX, payload.clone(), VM_REASON_TIMEOUT)
+    })
+    .await;
+    let why = match reply {
         Ok(reply) => match serde_json::from_value::<AdapterInfo>(reply) {
             Ok(info) => info
                 .seal_vm_unavailable
