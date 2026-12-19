@@ -369,6 +369,11 @@ impl EngineClient {
     /// A child that exits while we wait short-circuits: reporting a readiness
     /// timeout for a process that is already gone sends the operator looking in
     /// the wrong place.
+    ///
+    /// iii fx: `tiers` are the names of its `fx.tiers`. With some, it is ready only once the
+    /// engine holds tiers for it; one that registered without them is
+    /// [`ComposeError::FxTiersNotApplied`].
+    #[allow(clippy::too_many_arguments)]
     pub async fn wait_until_ready(
         &self,
         namespace: &str,
@@ -377,10 +382,13 @@ impl EngineClient {
         timeout: Duration,
         baseline: &ReadinessBaseline,
         log_dir: &std::path::Path,
+        tiers: &[String],
     ) -> Result<()> {
         match tokio::time::timeout(
             timeout,
-            self.wait_until_ready_inner(namespace, container, child, timeout, baseline, log_dir),
+            self.wait_until_ready_inner(
+                namespace, container, child, timeout, baseline, log_dir, tiers,
+            ),
         )
         .await
         {
@@ -392,6 +400,7 @@ impl EngineClient {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn wait_until_ready_inner(
         &self,
         namespace: &str,
@@ -400,6 +409,7 @@ impl EngineClient {
         timeout: Duration,
         baseline: &ReadinessBaseline,
         log_dir: &std::path::Path,
+        tiers: &[String],
     ) -> Result<()> {
         let deadline = tokio::time::Instant::now() + timeout;
         let ReadinessBaseline {
@@ -419,8 +429,25 @@ impl EngineClient {
             }
 
             let namespaces = self.registered_namespaces(container).await?;
+            let here = namespaces.iter().any(|found| found == namespace);
 
-            if namespaces.iter().any(|found| found == namespace) {
+            if here {
+                // iii fx: the SDK sends the `III_FX` tiers in the same registration that names
+                // the worker, and the engine records them before the name, so a worker listed
+                // here without them never had them: its SDK predates iii fx. Asked first, as
+                // the worker runs without them until Compose stops it. No answer is a worker
+                // gone since the list, as on a reconnect: the next poll asks again.
+                let tiers_held = if tiers.is_empty() {
+                    Some(true)
+                } else {
+                    self.holds_tiers(namespace, container).await?
+                };
+                if tiers_held == Some(false) {
+                    return Err(ComposeError::FxTiersNotApplied {
+                        container: container.to_string(),
+                        tiers: tiers.to_vec(),
+                    });
+                }
                 // The worker is where it should be. Its functions are a
                 // separate fact: they travel as their own messages, and the
                 // engine can only file them once it knows the connection's
@@ -441,7 +468,9 @@ impl EngineClient {
                         expected: namespace.to_string(),
                     });
                 }
-                return Ok(());
+                if tiers_held.is_some() {
+                    return Ok(());
+                }
             }
 
             // A worker built against an SDK older than namespace routing never
@@ -449,7 +478,7 @@ impl EngineClient {
             // perfectly healthy — just not where this project can see it. Once it
             // shows up there, waiting out the timeout only delays a verdict we
             // already have; it will never register where we are watching.
-            if !stray_before && namespaces.iter().any(|found| found == DEFAULT_NAMESPACE) {
+            if !here && !stray_before && namespaces.iter().any(|found| found == DEFAULT_NAMESPACE) {
                 return Err(ComposeError::WorkerIgnoredNamespace {
                     container: container.to_string(),
                     found_in: DEFAULT_NAMESPACE.to_string(),
@@ -496,6 +525,35 @@ impl EngineClient {
             .await?
             .iter()
             .any(|found| found == namespace))
+    }
+
+    /// iii fx: whether the engine holds tiers for the worker named `container` in `namespace`:
+    /// the `fx` its SDK sent when it registered, or the one of its sealed run. `None`: no such
+    /// worker now.
+    async fn holds_tiers(&self, namespace: &str, container: &str) -> Result<Option<bool>> {
+        let response = match self
+            .client
+            .call(
+                CallRequest {
+                    function_id: "engine::workers::info".to_string(),
+                    payload: json!({ "name": container, "namespace": namespace }),
+                    action: None,
+                    timeout_ms: Some(CALL_TIMEOUT_MS),
+                }
+                .namespace(DEFAULT_NAMESPACE),
+            )
+            .await
+        {
+            Ok(response) => response,
+            Err(source) if is_not_found(&source) => return Ok(None),
+            Err(source) => {
+                return Err(ComposeError::EngineCallFailed {
+                    function: "engine::workers::info".to_string(),
+                    message: source.to_string(),
+                });
+            }
+        };
+        Ok(Some(has_tiers(&response)))
     }
 
     /// Every worker name currently connected in `namespace`.
@@ -620,6 +678,13 @@ impl EngineClient {
     }
 }
 
+/// iii fx: whether an `engine::workers::info` answer shows a nonempty `fx.tiers`.
+fn has_tiers(info: &Value) -> bool {
+    info.pointer("/worker/fx/tiers")
+        .and_then(Value::as_array)
+        .is_some_and(|tiers| !tiers.is_empty())
+}
+
 /// First function that appeared outside `expected` while this container was
 /// starting.
 ///
@@ -706,6 +771,21 @@ mod tests {
         // where no worker of that name lives are nobody else's.
         let orphaned = functions(&[("state::get", "default")]);
         assert!(first_misplaced(&orphaned, "shop-b", &[], &occupied).is_some());
+    }
+
+    /// iii fx: only a nonempty `fx.tiers` in `engine::workers::info` counts as applied tiers;
+    /// a ceiling alone, or no `fx`, is what an SDK before iii fx leaves.
+    #[test]
+    fn only_a_nonempty_fx_tiers_counts_as_applied() {
+        use serde_json::json;
+        let info = |fx: serde_json::Value| json!({ "worker": { "name": "api", "fx": fx } });
+        assert!(super::has_tiers(&info(json!({
+            "ceiling": "confirmed",
+            "tiers": [{ "name": "read-only" }]
+        }))));
+        assert!(!super::has_tiers(&info(json!({ "ceiling": "confirmed" }))));
+        assert!(!super::has_tiers(&info(json!({ "tiers": [] }))));
+        assert!(!super::has_tiers(&json!({ "worker": { "name": "api" } })));
     }
 
     #[test]

@@ -3620,11 +3620,11 @@ mod sealed_tests {
         );
     }
 
-    type Seen = BTreeMap<String, Vec<(ChildStatus, Option<String>)>>;
+    pub(super) type Seen = BTreeMap<String, Vec<(ChildStatus, Option<String>)>>;
 
     /// Each state and `last_error` of `keys` that `compose::status` shows while `work` runs,
     /// once per change. The reader asks again as soon as the lock is free.
-    async fn states_seen_during(
+    pub(super) async fn states_seen_during(
         project: &Arc<Project>,
         keys: &[&str],
         work: impl std::future::Future<Output = ()>,
@@ -3662,7 +3662,7 @@ mod sealed_tests {
 
     /// Whether the first final state in `states` is the last one seen: no `stopped` or `failed`
     /// that a later state or error replaces.
-    fn settles_once(states: &[(ChildStatus, Option<String>)]) -> bool {
+    pub(super) fn settles_once(states: &[(ChildStatus, Option<String>)]) -> bool {
         states
             .iter()
             .position(|(state, _)| matches!(state, ChildStatus::Stopped | ChildStatus::Failed))
@@ -6369,3 +6369,6 @@ mod adapter_restart_tests {
 
 #[cfg(test)]
 mod status_tests;
+
+#[cfg(test)]
+mod tiers_tests;

@@ -1653,10 +1653,9 @@ fn retry_wait_detail(key: &str, next_attempt: u32, total: u32, error: &ComposeEr
 /// that exits successfully before registration. Every other startup error is a
 /// failed attempt, including a rejected `pre_run` hook.
 fn retries_start_failure(policy: RestartPolicy, error: &ComposeError) -> bool {
-    // iii fx: a sealed start refused before launch fails the same way on every attempt.
-    if let ComposeError::SealRefused { code, .. } = error
-        && crate::fx::seal::checks::PERMANENT.contains(code)
-    {
+    // iii fx: a sealed start refused before launch, or a worker whose SDK did not apply its
+    // fx.tiers, fails the same way on every attempt.
+    if crate::fx::seal::checks::PERMANENT.contains(&error.code()) {
         return false;
     }
     match policy {
@@ -2033,7 +2032,8 @@ async fn start_one_until_shutdown(
     Ok((record, child))
 }
 
-/// Waits for `child` to register. One that does not, or that `shutdown` interrupts, stops.
+/// Waits for `child` to register, with its `fx.tiers` when it has some. One that does not, or
+/// that `shutdown` interrupts, stops.
 async fn await_ready(
     ctx: &LifecycleCtx<'_>,
     spawn_ctx: &SpawnCtx<'_>,
@@ -2043,6 +2043,12 @@ async fn await_ready(
     baseline: &crate::engine::ReadinessBaseline,
     shutdown: Option<&mut crate::shutdown::ShutdownSignal>,
 ) -> std::result::Result<(), StartFailure> {
+    let tiers: Vec<String> = container
+        .fx
+        .tiers()
+        .iter()
+        .map(|tier| tier.name().as_str().to_string())
+        .collect();
     let ready = ctx.engine.wait_until_ready(
         ctx.project_namespace,
         key,
@@ -2050,6 +2056,7 @@ async fn await_ready(
         container.startup_timeout,
         baseline,
         ctx.logs.dir(),
+        &tiers,
     );
     let failure = match shutdown {
         Some(signal) => tokio::select! {
