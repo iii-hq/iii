@@ -420,3 +420,138 @@ async fn observe_checks_source_and_target_then_uses_the_creators_current_limit()
     .expect("authorization was checked before delivery");
     assert!(sink_inbound.try_recv().is_err());
 }
+
+/// The SDKs send `engine::*` and `configuration::*` to `default`, where the
+/// engine hosts them. A declared call to one joins no sum in any namespace, while
+/// that namespace holds no function of the same id.
+#[tokio::test]
+async fn a_declared_call_to_an_engine_hosted_function_passes_in_any_namespace() {
+    ensure_default_meter();
+    let engine = Engine::new();
+    let ns = "shop";
+    let host = || {
+        engine.register_function_handler_ns(
+            DEFAULT_NAMESPACE,
+            make_request("configuration::get"),
+            Handler::new(|_: Value| async { FunctionResult::Success(Some(json!({"value": 1}))) }),
+        )
+    };
+    host();
+    let (support, mut replies) = connect(&engine, ns).await;
+    let (watcher, mut delivered) = connect(&engine, ns).await;
+    enable_fx_delivery(&watcher);
+    set_tier(&engine, &support, json!({"read":"all","connects":"all"}));
+    register_fx(
+        &engine,
+        &watcher,
+        &mut delivered,
+        "config::watch",
+        effects(json!([{"kind":"call","function":"configuration::get"}])),
+    )
+    .await;
+
+    engine
+        .router_msg(&support, &call("config::watch", Some(ns), None))
+        .await
+        .unwrap();
+    let Message::InvokeFunction {
+        function_id,
+        invocation_id: Some(delivery),
+        fx_context: Some(reference),
+        ..
+    } = next_protocol_frame(&mut delivered).await
+    else {
+        panic!("expected a restricted delivery")
+    };
+    assert_eq!(function_id, "config::watch");
+    // The routed hop to `default` passes too.
+    let mut hop = call(
+        "configuration::get",
+        Some(DEFAULT_NAMESPACE),
+        Some(("config::watch", &watcher)),
+    );
+    let Message::InvokeFunction { fx_context, .. } = &mut hop else {
+        unreachable!()
+    };
+    *fx_context = Some(reference);
+    engine.router_msg(&watcher, &hop).await.unwrap();
+    assert!(matches!(
+        next_protocol_frame(&mut delivered).await,
+        Message::InvocationResult { error: None, result: Some(value), .. } if value == json!({"value": 1})
+    ));
+    let answer = serde_json::from_value(json!({"type":"invocationresult","function_id":"config::watch","invocation_id":delivery,"result":true})).unwrap();
+    engine.router_msg(&watcher, &answer).await.unwrap();
+    assert!(matches!(
+        next_protocol_frame(&mut replies).await,
+        Message::InvocationResult { error: None, .. }
+    ));
+
+    // A module reload in `default`: while the engine hosts no such function,
+    // the call is unknown, and the other namespace has a new graph version.
+    let before = engine.fx_graphs.snapshot(ns).unwrap();
+    engine
+        .functions
+        .remove(DEFAULT_NAMESPACE, "configuration::get");
+    let during = engine.fx_graphs.snapshot(ns).unwrap();
+    assert_ne!(during.version(), before.version());
+    assert_eq!(
+        view(&engine, ns, "config::watch").unwrap().entry.unknown(),
+        [id("configuration::get")]
+    );
+    engine
+        .router_msg(&support, &call("config::watch", Some(ns), None))
+        .await
+        .unwrap();
+    let details = denied(&mut replies, "config::watch").await.details.unwrap();
+    assert_eq!(details["graph_version"], during.version());
+    assert!(delivered.try_recv().is_err());
+    host();
+    assert_eq!(
+        engine.fx_graphs.snapshot(ns).unwrap().version(),
+        before.version()
+    );
+    engine
+        .router_msg(&support, &call("config::watch", Some(ns), None))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_protocol_frame(&mut delivered).await,
+        Message::InvokeFunction { function_id, .. } if function_id == "config::watch"
+    ));
+
+    // A worker function of the same id in this namespace wins: its write counts.
+    let (shadow, _shadow_inbound) = connect(&engine, ns).await;
+    register(
+        &engine,
+        &shadow,
+        "configuration::get",
+        effects(json!([{"kind":"write","name":"shadow:Config"}])),
+    )
+    .await;
+    engine
+        .router_msg(&support, &call("config::watch", Some(ns), None))
+        .await
+        .unwrap();
+    let details = denied(&mut replies, "config::watch").await.details.unwrap();
+    assert_eq!(
+        details["missing"],
+        json!([{"kind":"write","name":"shadow:Config"}])
+    );
+    // Retained after its worker leaves, it still wins.
+    engine.cleanup_worker(&shadow).await;
+    assert!(
+        view(&engine, ns, "config::watch")
+            .unwrap()
+            .retained
+            .contains(&id("configuration::get"))
+    );
+    engine
+        .router_msg(&support, &call("config::watch", Some(ns), None))
+        .await
+        .unwrap();
+    let details = denied(&mut replies, "config::watch").await.details.unwrap();
+    assert_eq!(
+        details["missing"],
+        json!([{"kind":"write","name":"shadow:Config"}])
+    );
+}

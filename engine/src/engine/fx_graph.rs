@@ -7,14 +7,18 @@
 //! Mirror publication and removal, not registration requests. A worker commit
 //! takes the owner lease before pinning the publication and writing the graph;
 //! a hosted commit never needs an owner lease.
+//!
+//! Workers of every namespace call the functions that the engine hosts in
+//! `default` there. Each other graph gets a copy of the ids `default` hosts; a
+//! local registration of the same id wins over it.
 
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     sync::{
-        Arc, OnceLock, Weak,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock, PoisonError, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -37,7 +41,7 @@ use crate::{
         seal::SealRegistry,
     },
     observer::ObserverRegistry,
-    protocol::ErrorBody,
+    protocol::{DEFAULT_NAMESPACE, ErrorBody},
     worker_connections::{WorkerConnection, WorkerConnectionRegistry},
 };
 
@@ -67,6 +71,28 @@ pub(crate) struct FxGraphs {
     has_policy: AtomicBool,
     // The engine's seal evidence: the Enforced grade and breach explanations.
     seals: OnceLock<SealLink>,
+    // The ids `default` hosts. Written under the `default` shard; read under the
+    // shard of a new graph. Never held while a shard is taken.
+    engine_hosted: Mutex<EngineHosted>,
+    // The last generation that `spread_engine_hosted` gave to every graph.
+    spread: AtomicU64,
+}
+
+/// The ids that the engine hosts in `default`, by generation. A generation
+/// orders the copies of concurrent changes: a graph never takes an older one.
+#[derive(Default)]
+struct EngineHosted {
+    generation: u64,
+    ids: Arc<BTreeSet<FunctionId>>,
+}
+
+/// The namespaces whose graph a publication changed.
+#[derive(Default)]
+pub(super) struct Changed {
+    /// The namespace of the publication.
+    pub(super) own: bool,
+    /// Other namespaces: the ids `default` hosts changed their calls.
+    pub(super) others: Vec<String>,
 }
 
 struct SealLink {
@@ -81,6 +107,8 @@ struct PublishedGraph {
     /// without a breach. A breach recorded after it left lowers them too (C15), and its
     /// clear gives that ceiling back.
     retired: HashMap<String, Retired>,
+    /// The generation of the ids of `default` that the graph has.
+    engine_hosted: u64,
 }
 
 /// An owner that left, in [`PublishedGraph::retired`].
@@ -176,7 +204,22 @@ impl PublishedGraph {
             graph: NamespaceGraph::new(namespace),
             publications: HashMap::new(),
             retired: HashMap::new(),
+            engine_hosted: 0,
         }
+    }
+
+    fn is_default(&self) -> bool {
+        self.graph.namespace().as_str() == DEFAULT_NAMESPACE
+    }
+
+    /// Takes the ids of `default` at `generation`, unless it has a newer copy.
+    /// Returns whether the graph changed.
+    fn take_engine_hosted(&mut self, generation: u64, ids: &Arc<BTreeSet<FunctionId>>) -> bool {
+        if self.is_default() || self.engine_hosted >= generation {
+            return false;
+        }
+        self.engine_hosted = generation;
+        self.graph.set_engine_hosted(Arc::clone(ids))
     }
 
     /// Sets the retained nodes of each retired owner to its ceiling, `unknown` while its
@@ -308,6 +351,56 @@ impl FxGraphs {
         })
     }
 
+    /// A graph for `namespace`, with the ids `default` hosts now. The caller
+    /// holds its shard.
+    fn new_graph(&self, namespace: Namespace) -> PublishedGraph {
+        let mut state = PublishedGraph::new(namespace);
+        let hosted = self
+            .engine_hosted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.take_engine_hosted(hosted.generation, &hosted.ids);
+        state
+    }
+
+    /// Records the ids `default` hosts after a hosted mark of it changed. The
+    /// caller holds the `default` shard, so generations follow the changes.
+    fn record_engine_hosted(&self, state: &PublishedGraph) {
+        if !state.is_default() {
+            return;
+        }
+        let mut hosted = self
+            .engine_hosted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        hosted.generation += 1;
+        hosted.ids = Arc::new(state.graph.hosted_ids().clone());
+    }
+
+    /// Gives every other graph the ids `default` hosts now. Takes one shard at
+    /// a time and no shard may be held by the caller. Returns the namespaces
+    /// whose graph changed.
+    fn spread_engine_hosted(&self) -> Vec<String> {
+        let (generation, ids) = {
+            let hosted = self
+                .engine_hosted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (hosted.generation, Arc::clone(&hosted.ids))
+        };
+        if self.spread.load(Ordering::Acquire) >= generation {
+            return Vec::new();
+        }
+        let mut changed = Vec::new();
+        for mut state in self.namespaces.iter_mut() {
+            if state.take_engine_hosted(generation, &ids) {
+                changed.push(state.key().clone());
+            }
+        }
+        self.spread.fetch_max(generation, Ordering::AcqRel);
+        changed
+    }
+
     pub(super) fn enable_policy(&self) {
         self.has_policy.store(true, Ordering::Release);
     }
@@ -380,7 +473,7 @@ impl FxGraphs {
         namespace: &str,
         function_id: &str,
         handler: &Arc<HandlerFn>,
-    ) -> bool {
+    ) -> Changed {
         // This callback can run under the owner CAS. Never read owners here.
         let mut changed = false;
         self.namespaces.remove_if_mut(namespace, |_, state| {
@@ -394,11 +487,27 @@ impl FxGraphs {
                     // Removing a hosted mark can expose retained worker facts,
                     // including connections that relax an absence proof.
                     changed = state.graph.set_hosted(&id, false);
+                    if changed {
+                        self.record_engine_hosted(state);
+                    }
                 }
             }
             state.is_empty()
         });
-        changed
+        self.changed(namespace, changed)
+    }
+
+    /// The change of a publication in `namespace`, and of the other graphs when
+    /// it changed what `default` hosts. No shard is held here.
+    fn changed(&self, namespace: &str, own: bool) -> Changed {
+        Changed {
+            own,
+            others: if namespace == DEFAULT_NAMESPACE {
+                self.spread_engine_hosted()
+            } else {
+                Vec::new()
+            },
+        }
     }
 
     pub(super) fn publish(
@@ -409,9 +518,9 @@ impl FxGraphs {
         functions: &FunctionsRegistry,
         owners: &Owners,
         workers: &WorkerConnectionRegistry,
-    ) -> bool {
+    ) -> Changed {
         let Ok(ns) = Namespace::new(namespace) else {
-            return false;
+            return Changed::default();
         };
         let commit = |worker: Option<&WorkerPublication>| {
             functions
@@ -440,7 +549,8 @@ impl FxGraphs {
             })
             .ok()
             .flatten();
-        worker_changed.unwrap_or_else(|| commit(None))
+        let changed = worker_changed.unwrap_or_else(|| commit(None));
+        self.changed(namespace, changed)
     }
 
     fn commit(
@@ -454,8 +564,8 @@ impl FxGraphs {
         let mut state = self
             .namespaces
             .entry(namespace.as_str().to_owned())
-            .or_insert_with(|| PublishedGraph::new(namespace));
-        let changed = match (id, worker) {
+            .or_insert_with(|| self.new_graph(namespace));
+        let (changed, hosted) = match (id, worker) {
             (Some(id), Some((worker, workers))) => {
                 let effects = worker.effects.as_deref();
                 // Read under the shard that `sync_owners` takes: no change of the
@@ -469,16 +579,25 @@ impl FxGraphs {
                 );
                 registration.sealed = self.owner_sealed(&worker.owner);
                 match state.graph.register_changed(registration) {
-                    Ok((_, changed)) => state.graph.set_hosted(&id, false) || changed,
+                    Ok((_, changed)) => {
+                        let hosted = state.graph.set_hosted(&id, false);
+                        (hosted || changed, hosted)
+                    }
                     Err(err) => {
                         tracing::warn!(namespace = %state.graph.namespace().as_str(), %function_id, %err, "fx: published registration not represented");
                         return false;
                     }
                 }
             }
-            (Some(id), None) => state.graph.set_hosted(&id, true),
-            (None, _) => false,
+            (Some(id), None) => {
+                let hosted = state.graph.set_hosted(&id, true);
+                (hosted, hosted)
+            }
+            (None, _) => (false, false),
         };
+        if hosted {
+            self.record_engine_hosted(&state);
+        }
         state.publications.insert(
             function_id.to_owned(),
             Publication {
@@ -505,12 +624,13 @@ impl FxGraphs {
         use crate::function::FunctionChange;
         match change {
             FunctionChange::Registered => {
-                self.commit(
+                let changed = self.commit(
                     Namespace::new(namespace).unwrap(),
                     function_id,
                     handler,
                     None,
                 );
+                self.changed(namespace, changed);
             }
             FunctionChange::Unregistered => {
                 self.unpublish(namespace, function_id, handler);
@@ -1107,6 +1227,45 @@ mod tests {
     use super::*;
     use crate::function::{Function, FunctionResult};
     use serde_json::{Value, json};
+
+    /// Concurrent spreads can arrive out of order: a graph keeps the newest copy,
+    /// and `default` never takes one.
+    #[test]
+    fn a_graph_never_takes_an_older_copy_of_the_engine_hosted_ids() {
+        let id = |value| FunctionId::new(value).unwrap();
+        let mut state = PublishedGraph::new(Namespace::new("shop").unwrap());
+        let calls = [json!({"kind": "call", "function": "configuration::get"})];
+        let registration = project_registration(
+            id("app::run"),
+            "owner".into(),
+            EarnedGrade::Confirmed,
+            EarnedGrade::Confirmed,
+            Some(&calls[..]),
+        );
+        state.graph.register(registration).unwrap();
+        let newer = Arc::new(BTreeSet::from([id("configuration::get")]));
+        let older = Arc::default();
+        let unknown = |state: &PublishedGraph| {
+            state
+                .graph
+                .snapshot()
+                .function(&id("app::run"))
+                .unwrap()
+                .entry
+                .unknown()
+                .to_vec()
+        };
+        assert!(state.take_engine_hosted(2, &newer));
+        assert!(unknown(&state).is_empty());
+        assert!(!state.take_engine_hosted(1, &older));
+        assert!(!state.take_engine_hosted(2, &older));
+        assert!(unknown(&state).is_empty());
+        assert!(state.take_engine_hosted(3, &older));
+        assert_eq!(unknown(&state), [id("configuration::get")]);
+
+        let mut default = PublishedGraph::new(Namespace::new(DEFAULT_NAMESPACE).unwrap());
+        assert!(!default.take_engine_hosted(4, &newer));
+    }
 
     #[tokio::test]
     async fn late_hosted_callback_does_not_replace_newer_fx_evidence() {

@@ -68,7 +68,7 @@ impl NamespaceGraph {
         // stay out; a declared call to a missing function is a refusal.
         let mut hop = own_into(CallBuilder::new(id.clone()), id, node);
         for target in &node.items.calls {
-            if !self.hosted.contains(target) && !self.nodes.contains_key(target) {
+            if !self.hosts(target) && !self.nodes.contains_key(target) {
                 hop = hop.unknown(target.clone());
             }
         }
@@ -145,7 +145,7 @@ impl NamespaceGraph {
             {
                 continue;
             }
-            if self.hosted.contains(&id) {
+            if self.hosts(&id) {
                 walk.hosted.insert(id);
                 continue;
             }
@@ -200,7 +200,7 @@ impl NamespaceGraph {
             .get(&copy.from)
             .is_some_and(|node| node.run_grade() == EarnedGrade::Enforced);
         let mut builder = builder.link_sealed(&copy.from, copy.grade, copy.grade, from_enforced);
-        if !self.nodes.contains_key(&copy.from) && !self.hosted.contains(&copy.from) {
+        if !self.nodes.contains_key(&copy.from) && !self.hosts(&copy.from) {
             builder = builder.unknown(copy.from.clone());
         }
         match &copy.fact {
@@ -209,7 +209,7 @@ impl NamespaceGraph {
             Fact::UnnamedConnection => builder.unnamed_connection(),
             Fact::Io => builder.io(),
             Fact::Call(target) => {
-                if self.hosted.contains(target) {
+                if self.hosts(target) {
                     builder
                 } else if let Some(node) = self.nodes.get(target) {
                     link_node(builder, target, node)

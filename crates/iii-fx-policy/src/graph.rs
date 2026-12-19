@@ -194,7 +194,8 @@ pub struct FunctionView {
     pub foreign: BTreeSet<(Namespace, FunctionId)>,
     /// This caller reached a worker function outside the policy id grammar.
     pub opaque_target: bool,
-    /// Hosted functions reached by the closure. They join no sum.
+    /// Hosted functions reached by the closure, local or of the engine's set.
+    /// They join no sum.
     pub hosted: BTreeSet<FunctionId>,
     /// Own items and own grade only: no grade of a downstream target.
     pub hop: CallSummary,
@@ -330,7 +331,8 @@ impl Snapshot {
         &self.namespace
     }
 
-    /// `sha256:` of the namespace, the hosted marks and each function version.
+    /// `sha256:` of the namespace, the hosted marks, each function version and
+    /// the engine's hosted ids that the namespace calls.
     pub fn version(&self) -> &str {
         &self.version
     }
@@ -340,8 +342,9 @@ impl Snapshot {
         self.functions.get(id)
     }
 
-    /// Whether the origin of `id` is proven to be the engine. A missing id is
-    /// not hosted: it is unknown.
+    /// Whether the origin of `id` in this namespace is proven to be the engine.
+    /// A missing id is not hosted: it is unknown. A call to an id of the
+    /// engine's set is in the caller's `FunctionView::hosted`, not here.
     pub fn is_hosted(&self, id: &FunctionId) -> bool {
         self.hosted.contains(id)
     }
