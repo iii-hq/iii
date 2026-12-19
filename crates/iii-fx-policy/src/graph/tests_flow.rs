@@ -438,3 +438,166 @@ fn hosted_functions_join_no_sum_and_absent_ids_stay_unknown() {
     assert_eq!(names(&view(&graph, "a::run").entry, Access::Write), ["h:H"]);
     assert_matches_rebuild(&graph);
 }
+
+fn engine_hosted(ids: &[&str]) -> std::sync::Arc<BTreeSet<FunctionId>> {
+    std::sync::Arc::new(ids.iter().map(|id| f(id)).collect())
+}
+
+#[test]
+fn engine_hosted_ids_join_no_sum_in_a_namespace_that_holds_no_function_of_them() {
+    let mut graph = graph_of("shop");
+    let mut a = calls(reg("a::run", "a", G::Confirmed), &["configuration::get"]);
+    a.items.copies.insert(CopyItem {
+        from: f("engine::functions::info"),
+        grade: G::Confirmed,
+        fact: Fact::Call(f("configuration::get")),
+    });
+    graph.register(a).unwrap();
+    let before = graph.snapshot();
+    let v = view(&graph, "a::run");
+    assert_eq!(v.hop.unknown(), [f("configuration::get")]);
+    assert_eq!(v.entry.unknown(), [f("configuration::get")]);
+    let guard = v.summaries_with_refs(SummaryMode::Entry, &[]).1;
+    assert_eq!(
+        guard.unknown(),
+        [f("configuration::get"), f("engine::functions::info")]
+    );
+
+    let ids = ["configuration::get", "engine::functions::info"];
+    assert!(graph.set_engine_hosted(engine_hosted(&ids)));
+    let v = view(&graph, "a::run");
+    assert!(v.hop.unknown().is_empty());
+    assert!(v.entry.unknown().is_empty());
+    assert_eq!(v.entry.effective_grade(), G::Confirmed);
+    assert!(v.hosted.contains(&f("configuration::get")));
+    // A copy from a hosted id, or of a call to one, adds no placeholder.
+    let guard = v.summaries_with_refs(SummaryMode::Entry, &[]).1;
+    assert!(guard.unknown().is_empty());
+    let after = graph.snapshot();
+    // This namespace does not host it: the engine does, in its own namespace.
+    assert!(!after.is_hosted(&f("configuration::get")));
+    assert!(after.function(&f("configuration::get")).is_none());
+    assert_ne!(after.version(), before.version());
+    assert_matches_rebuild(&graph);
+
+    // The same set changes nothing, and the snapshot stays.
+    assert!(!graph.set_engine_hosted(engine_hosted(&ids)));
+    assert!(Arc::ptr_eq(&after, &graph.snapshot()));
+
+    // The engine stops hosting it: the call is unknown again.
+    assert!(graph.set_engine_hosted(engine_hosted(&["engine::functions::info"])));
+    let v = view(&graph, "a::run");
+    assert_eq!(v.entry.unknown(), [f("configuration::get")]);
+    assert!(!v.hosted.contains(&f("configuration::get")));
+    assert_matches_rebuild(&graph);
+}
+
+#[test]
+fn only_the_engine_ids_that_a_namespace_calls_are_in_its_version() {
+    let mut graph = graph_of("shop");
+    graph.register(reg("a::run", "a", G::Confirmed)).unwrap();
+    let before = graph.snapshot();
+    // No function here calls it: the snapshot and its version stay.
+    assert!(!graph.set_engine_hosted(engine_hosted(&["engine::workers::list"])));
+    assert!(Arc::ptr_eq(&before, &graph.snapshot()));
+
+    let mut b = calls(reg("b::run", "b", G::Confirmed), &["engine::workers::list"]);
+    b.items.copies.insert(CopyItem {
+        from: f("engine::functions::info"),
+        grade: G::Confirmed,
+        fact: Fact::Io,
+    });
+    graph.register(b).unwrap();
+    let calling = graph.snapshot();
+    let a_view = view(&graph, "a::run");
+    // A reload: the engine stops hosting a called id, then hosts it again.
+    assert!(graph.set_engine_hosted(engine_hosted(&[])));
+    let reloading = graph.snapshot();
+    assert_ne!(reloading.version(), calling.version());
+    assert_eq!(
+        view(&graph, "b::run").entry.unknown(),
+        [f("engine::workers::list")]
+    );
+    // A view that calls none of them is shared with the earlier snapshot.
+    assert!(Arc::ptr_eq(
+        &a_view,
+        reloading.function(&f("a::run")).unwrap()
+    ));
+    assert!(graph.set_engine_hosted(engine_hosted(&["engine::workers::list"])));
+    assert_eq!(graph.snapshot().version(), calling.version());
+    // The source of a copy is called too.
+    let both = ["engine::functions::info", "engine::workers::list"];
+    assert!(graph.set_engine_hosted(engine_hosted(&both)));
+    let snapshot = graph.snapshot();
+    let guard = view(&graph, "b::run")
+        .summaries_with_refs(SummaryMode::Entry, &[])
+        .1
+        .unknown()
+        .to_vec();
+    assert!(guard.is_empty());
+    assert!(!graph.set_engine_hosted(engine_hosted(&[both[0], both[1], "engine::other"])));
+    assert!(Arc::ptr_eq(&snapshot, &graph.snapshot()));
+    assert_matches_rebuild(&graph);
+
+    // No local evidence: the graph is empty with only engine-hosted ids.
+    let mut empty = graph_of("other");
+    empty.set_engine_hosted(engine_hosted(&["engine::workers::list"]));
+    assert!(empty.is_empty());
+}
+
+#[test]
+fn a_local_function_wins_over_an_engine_hosted_id_of_the_same_name() {
+    let mut graph = graph_of("shop");
+    graph.set_engine_hosted(engine_hosted(&["configuration::get"]));
+    graph
+        .register(calls(
+            reg("a::run", "a", G::Confirmed),
+            &["configuration::get"],
+        ))
+        .unwrap();
+    assert!(view(&graph, "a::run").entry.unknown().is_empty());
+
+    // A worker of this namespace registers the same id: its effects count.
+    graph
+        .register(effect(
+            reg("configuration::get", "shadow", G::Declared),
+            Access::Write,
+            "shadow:Config",
+        ))
+        .unwrap();
+    let v = view(&graph, "a::run");
+    assert_eq!(names(&v.entry, Access::Write), ["shadow:Config"]);
+    assert_eq!(v.entry.effective_grade(), G::Declared);
+    assert!(!v.hosted.contains(&f("configuration::get")));
+    assert!(
+        graph
+            .snapshot()
+            .function(&f("configuration::get"))
+            .is_some()
+    );
+    assert_matches_rebuild(&graph);
+
+    // Retained after a disconnect, it still wins: the facts stay for callers.
+    assert_eq!(
+        graph.disconnect(&f("configuration::get"), "shadow"),
+        Ok(true)
+    );
+    let v = view(&graph, "a::run");
+    assert_eq!(names(&v.entry, Access::Write), ["shadow:Config"]);
+    assert!(v.retained.contains(&f("configuration::get")));
+    assert!(!v.hosted.contains(&f("configuration::get")));
+    assert_matches_rebuild(&graph);
+
+    // An unknown local registration wins too: it never becomes hosted.
+    graph
+        .register(reg("configuration::get", "shadow", G::Unknown))
+        .unwrap();
+    assert_eq!(view(&graph, "a::run").entry.effective_grade(), G::Unknown);
+    // The local registration also wins when the set changes after it.
+    let snapshot = graph.snapshot();
+    assert!(!graph.set_engine_hosted(engine_hosted(&[])));
+    assert!(!graph.set_engine_hosted(engine_hosted(&["configuration::get"])));
+    assert!(Arc::ptr_eq(&snapshot, &graph.snapshot()));
+    assert_eq!(view(&graph, "a::run").entry.effective_grade(), G::Unknown);
+    assert_matches_rebuild(&graph);
+}

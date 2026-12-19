@@ -318,8 +318,11 @@ async fn a_late_transitive_target_dependency_activates_a_pending_observer() {
     assert_fx_pending(&engine);
     next_fx_denial(&mut replies).await;
 
-    // A publication with the same ID in the creator's namespace is not the dependency.
-    let _other_namespace_leaf = test_support::capture(&engine, LEAF);
+    // A worker publication with the same ID in the creator's namespace is not
+    // the dependency. (A function the engine hosts in `default` would be: see
+    // `an_engine_function_in_default_activates_a_pending_observer_of_another_namespace`.)
+    let (other, _other_socket) = worker(&engine, "other", &[]);
+    register(&engine, &other, LEAF, json!([])).await;
     assert_fx_pending(&engine);
     assert!(matches!(
         replies.try_recv(),
@@ -327,6 +330,49 @@ async fn a_late_transitive_target_dependency_activates_a_pending_observer() {
     ));
 
     register(&engine, &dependency, LEAF, json!([])).await;
+
+    assert_state(&engine, ObserverState::Active);
+    assert!(matches!(
+        next(&mut replies).await,
+        Message::ObserverStateChanged {
+            state: ObserverState::Active,
+            reason: None,
+            ..
+        }
+    ));
+    emit(&engine, ON_WORKERS_CHANGED);
+    assert!(
+        matches!(next(&mut sink).await, Message::InvokeFunction { function_id, fx_context: Some(_), publication_id, .. }
+        if function_id == TARGET && publication_id == Some(publication))
+    );
+}
+
+/// The SDKs route `engine::*` and `configuration::*` to `default`. A target in
+/// another namespace that calls a function the engine hosts there stays pending
+/// while the engine does not host it; a change in `default` refreshes the
+/// target's namespace, and the observer becomes active.
+#[tokio::test]
+async fn an_engine_function_in_default_activates_a_pending_observer_of_another_namespace() {
+    const TARGET_NAMESPACE: &str = "target-namespace";
+    const HOSTED: &str = "configuration::get";
+    let engine = Arc::new(Engine::new());
+    let (_creator, mut replies) = observe_missing_target(&engine, Some(TARGET_NAMESPACE)).await;
+    let (target, mut sink) = worker(&engine, "sink", test_support::FX_DELIVERY);
+    engine.begin_namespace_resolution(&target);
+    engine
+        .resolve_connection_namespace(&target, TARGET_NAMESPACE)
+        .await;
+    let publication = test_support::publish_fx(
+        &engine,
+        &target,
+        &mut sink,
+        registration(TARGET, json!([{"kind":"call", "function":HOSTED}]), None),
+    )
+    .await;
+    assert_fx_pending(&engine);
+    next_fx_denial(&mut replies).await;
+
+    let _hosted = test_support::capture(&engine, HOSTED);
 
     assert_state(&engine, ObserverState::Active);
     assert!(matches!(

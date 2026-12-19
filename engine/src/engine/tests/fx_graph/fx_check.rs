@@ -648,3 +648,64 @@ async fn only_engine_owned_and_private_host_routes_bypass_middleware() {
         preview["decisions"][1]["error"]
     );
 }
+
+/// The preview, `engine::functions::info` and dispatch agree on a function in a
+/// namespace other than `default` that calls functions the engine hosts there.
+#[tokio::test]
+async fn preview_info_and_dispatch_agree_on_a_call_to_an_engine_function() {
+    let engine = engine().await;
+    let (caller, mut replies) = connect(&engine, "shop").await;
+    let (host, mut deliveries) = connect(&engine, "shop").await;
+    enable_fx_delivery(&host);
+    tier(
+        &engine,
+        &caller,
+        "reader",
+        json!({"read": "all", "connects": "all"}),
+    );
+    register_fx(
+        &engine,
+        &host,
+        &mut deliveries,
+        "app::claim",
+        effects(json!([
+            {"kind":"read", "name":"app:Entry"},
+            {"kind":"call", "function":"engine::workers::list"},
+            {"kind":"call", "function":"engine::functions::info"},
+        ])),
+    )
+    .await;
+
+    let calls = json!({"calls": [{"function_id":"app::claim", "namespace":"shop"}]});
+    engine
+        .router_msg(&caller, &query(calls, None, None))
+        .await
+        .unwrap();
+    let preview = result(&mut replies).await.unwrap();
+    assert_eq!(
+        preview["decisions"],
+        json!([{"function_id":"app::claim", "namespace":"shop", "allowed":true}])
+    );
+    let info = engine
+        .call(
+            "engine::functions::info",
+            json!({"function_id": "app::claim", "namespace": "shop"}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    // The function's own grade; before the fix the preview found `unknown`.
+    assert_eq!(info["grade"], "confirmed");
+    let view = view(&engine, "shop", "app::claim").unwrap();
+    assert_eq!(view.entry.effective_grade(), EarnedGrade::Confirmed);
+    assert!(view.entry.unknown().is_empty());
+
+    engine
+        .router_msg(&caller, &call("app::claim", Some("shop"), None))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_protocol_frame(&mut deliveries).await,
+        Message::InvokeFunction { function_id, .. } if function_id == "app::claim"
+    ));
+}

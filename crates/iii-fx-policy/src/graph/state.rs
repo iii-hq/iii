@@ -5,7 +5,8 @@
 // See LICENSE and PATENTS files for details.
 
 //! The mutable side of a namespace graph: registrations, learned calls, ceilings,
-//! hosted marks and disconnects. Writes mark changed roots; readers rebuild only affected views.
+//! hosted marks, the engine's hosted ids and disconnects. Writes mark changed roots;
+//! readers rebuild only affected views.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -68,13 +69,18 @@ struct ViewCache {
     dirty: BTreeSet<FunctionId>,
 }
 
-/// The call graph of one namespace. It never reads another namespace.
+/// The call graph of one namespace. It never reads another namespace: the
+/// engine's hosted ids are given to it.
 #[derive(Debug)]
 pub struct NamespaceGraph {
     pub(super) namespace: Namespace,
     pub(super) nodes: BTreeMap<FunctionId, Node>,
-    /// Functions whose origin is proven to be the engine.
+    /// Functions of this namespace whose origin is proven to be the engine.
     pub(super) hosted: BTreeSet<FunctionId>,
+    /// The ids the engine hosts in its own namespace, which workers of this one
+    /// call there. Each counts only for an id that this namespace holds no
+    /// registration of (`hosts`).
+    pub(super) engine_hosted: Arc<BTreeSet<FunctionId>>,
     reverse: BTreeMap<FunctionId, BTreeSet<FunctionId>>,
     cache: Mutex<ViewCache>,
     current: OnceLock<Arc<Snapshot>>,
@@ -89,6 +95,7 @@ impl NamespaceGraph {
             namespace,
             nodes: BTreeMap::new(),
             hosted: BTreeSet::new(),
+            engine_hosted: Arc::default(),
             reverse: BTreeMap::new(),
             cache: Mutex::default(),
             current: OnceLock::new(),
@@ -108,9 +115,27 @@ impl NamespaceGraph {
         Arc::clone(self.current.get_or_init(|| self.build_snapshot()))
     }
 
-    /// Whether the graph holds neither worker nor hosted function evidence.
+    /// Whether the graph holds neither worker nor hosted function evidence of
+    /// its own. The engine's hosted ids are not evidence of this namespace.
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty() && self.hosted.is_empty()
+    }
+
+    /// The ids that this namespace marks as hosted by the engine.
+    pub fn hosted_ids(&self) -> &BTreeSet<FunctionId> {
+        &self.hosted
+    }
+
+    /// Whether a call to `id` reaches a function that the engine hosts: a local
+    /// hosted mark, or an id of the engine's set when this namespace holds no
+    /// registration of it, live or retained. A local worker function always wins.
+    pub(super) fn hosts(&self, id: &FunctionId) -> bool {
+        self.hosted.contains(id) || self.engine_hosts(id)
+    }
+
+    /// Whether `id` is hosted only by the engine's set.
+    fn engine_hosts(&self, id: &FunctionId) -> bool {
+        !self.hosted.contains(id) && !self.nodes.contains_key(id) && self.engine_hosted.contains(id)
     }
 
     /// Whether an id is a live worker registration rather than a hosted function.
@@ -314,6 +339,33 @@ impl NamespaceGraph {
         changed
     }
 
+    /// Sets the ids that the engine hosts in its own namespace. A call to one
+    /// joins no sum, as a call to a local hosted function does, while this
+    /// namespace holds no registration and no hosted mark of that id. The ids
+    /// that this namespace calls are part of the snapshot version. Returns
+    /// whether a call of this namespace changed: a change of an id that no
+    /// function here calls or copies keeps the snapshot.
+    pub fn set_engine_hosted(&mut self, ids: Arc<BTreeSet<FunctionId>>) -> bool {
+        if self.engine_hosted == ids {
+            return false;
+        }
+        let called: Vec<_> = self
+            .engine_hosted
+            .symmetric_difference(&ids)
+            .filter(|id| {
+                self.reverse.contains_key(*id)
+                    && !self.hosted.contains(*id)
+                    && !self.nodes.contains_key(*id)
+            })
+            .cloned()
+            .collect();
+        self.engine_hosted = ids;
+        for id in &called {
+            self.invalidate(id);
+        }
+        !called.is_empty()
+    }
+
     /// Marks `id` as not routable when `owner` is its current owner. The facts
     /// stay in the graph, so callers keep the last contribution until the
     /// function registers again. A stale owner changes nothing: `Ok(false)`.
@@ -494,6 +546,21 @@ impl NamespaceGraph {
         for (id, view) in &functions {
             enc.str(id.as_str());
             enc.str(&view.version);
+        }
+        // The engine's ids that this namespace calls, as an optional trailing
+        // field: the counts above end the earlier fields, and a graph that calls
+        // none keeps its version.
+        let called: Vec<_> = self
+            .reverse
+            .keys()
+            .filter(|id| self.engine_hosts(id))
+            .collect();
+        if !called.is_empty() {
+            enc.str("engine-hosted");
+            enc.len(called.len());
+            for id in called {
+                enc.str(id.as_str());
+            }
         }
         let version = format!("sha256:{}", hex::encode(Sha256::digest(enc.finish())));
         Arc::new(Snapshot {

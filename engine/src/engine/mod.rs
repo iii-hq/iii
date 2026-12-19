@@ -857,8 +857,10 @@ impl Engine {
                 let workers = workers.upgrade();
                 let changed = match change {
                     FunctionChange::Registered => {
-                        let changed = registry.upgrade().zip(workers.as_ref()).is_some_and(
-                            |(functions, workers)| {
+                        let changed = registry
+                            .upgrade()
+                            .zip(workers.as_ref())
+                            .map(|(functions, workers)| {
                                 graph_listener.publish(
                                     namespace,
                                     function_id,
@@ -867,8 +869,8 @@ impl Engine {
                                     &owners,
                                     workers,
                                 )
-                            },
-                        );
+                            })
+                            .unwrap_or_default();
                         FunctionsRegistry::finish_fx_publication(handler);
                         changed
                     }
@@ -878,13 +880,19 @@ impl Engine {
                 };
                 if let Some(observers) = listener.upgrade() {
                     observers.on_function_change(change, namespace, function_id);
-                    if changed && let Some(workers) = workers {
-                        fx_graph::refresh_namespace(
-                            &observers,
-                            &workers,
-                            &graph_listener,
-                            namespace,
-                        );
+                    if let Some(workers) = workers {
+                        let own = changed.own.then_some(namespace);
+                        for namespace in own
+                            .into_iter()
+                            .chain(changed.others.iter().map(String::as_str))
+                        {
+                            fx_graph::refresh_namespace(
+                                &observers,
+                                &workers,
+                                &graph_listener,
+                                namespace,
+                            );
+                        }
                     }
                 }
             },
