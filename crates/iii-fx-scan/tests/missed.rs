@@ -715,6 +715,7 @@ async def review(data):
 def audit(data):
     iii.call(request=CallRequest(function_id="audit::keyed", payload=data))
     iii.call(CallRequest(observer=OBSERVER, payload=data))
+    iii.call(CallRequest(observer=OBSERVER, function_id=None, payload=data))
     return iii.call(CallRequest(function_id="audit::write", payload=data))
 
 

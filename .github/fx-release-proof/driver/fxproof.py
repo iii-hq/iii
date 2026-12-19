@@ -122,14 +122,18 @@ FXPROOF_FUNCTIONS = ["fxproof::allowed", "fxproof::whoami", "fxproof::thread", "
                      "fxproof::config", "fxproof::denied_net",
                      "fxproof::denied_mount", "fxproof::denied_ops"]
 CONFIRMED = ["fxproof::allowed", "fxproof::whoami"]
-# No case and no effect in their code: fx::check cannot read what they do. Each has one ERROR,
-# and `unknown` in interface.json and in the engine. fxproof::config calls configuration::get.
-UNREAD = ["fxproof::thread", "fxproof::start_info", "fxproof::denied_net", "fxproof::denied_mount",
-          "fxproof::denied_ops"]
-UNREAD_RE = re.compile(r"^(fxproof::\w+): no case calls it(?: \([^()]*\))?, and the check found no effect "
+# By worker: the functions with no case and no effect in their code. fx::check cannot read what
+# they do: each has one ERROR, and `unknown` in interface.json and in the engine.
+# fxproof::config has no case, and calls configuration::get.
+UNREAD = {
+    "fxproof": ["fxproof::thread", "fxproof::start_info", "fxproof::denied_net", "fxproof::denied_mount",
+                "fxproof::denied_ops"],
+    "fxmixed": ["fxmixed::denied"],
+}
+UNREAD_RE = re.compile(r"^(\w+::\w+): no case calls it(?: \([^()]*\))?, and the check found no effect "
                        r"in its code: the check cannot read what its code does$")
-# The grade of each function with no case, in interface.json and in the engine.
-NO_CASE_GRADES = {**{f: "unknown" for f in UNREAD}, "fxproof::config": "declared"}
+# The grade of each fxproof function with no case, in interface.json and in the engine.
+NO_CASE_GRADES = {**{f: "unknown" for f in UNREAD["fxproof"]}, "fxproof::config": "declared"}
 CODE_RE = re.compile(r"\b(FX_[A-Z_]+|FORBIDDEN|S\d{3})\b")
 # The adapter's INFO line when its jail check fails. Expected only before the root step, with a
 # reason that names it (`<adapter dir>/iii-door install`): with
@@ -330,8 +334,8 @@ def unread_of(worker, errors):
     """The ERRORs of fx::check of `worker`: (the UNREAD ids that have their ERROR, the other ERRORs)."""
     ids, other = [], []
     for error in errors or []:
-        match = UNREAD_RE.match(error) if worker == "fxproof" else None
-        if match and match.group(1) in UNREAD:
+        match = UNREAD_RE.match(error)
+        if match and match.group(1) in UNREAD.get(worker, []):
             ids.append(match.group(1))
         else:
             other.append(error)
@@ -1319,14 +1323,15 @@ class Proof:
             unread, other = unread_of(worker, res.get("errors"))
             if other:
                 fails.append(f"{worker}: check errors {other}")
-            if worker == "fxproof" and sorted(unread) != sorted(UNREAD):
-                fails.append(f"fxproof: one ERROR for each of {UNREAD} expected, found {unread}")
+            if sorted(unread) != sorted(UNREAD[worker]):
+                fails.append(f"{worker}: one ERROR for each of {UNREAD[worker]} expected, found {unread}")
             if res.get("boundary") != self.lane["seal"]:
                 fails.append(f"{worker}: check boundary {res.get('boundary')}, expected {self.lane['seal']}")
         # fx::check lists the functions with a case, and a function with an effect in code
         # (fxproof::config calls configuration::get); interface.json has every function.
         want = {"fxproof::allowed": "confirmed", "fxproof::whoami": "confirmed"}
-        listed = {f: g for f, g in out["fxproof"]["grades"].items() if not (f in UNREAD and g == "unknown")}
+        listed = {f: g for f, g in out["fxproof"]["grades"].items()
+                  if not (f in UNREAD["fxproof"] and g == "unknown")}
         if listed != dict(want, **{"fxproof::config": "declared"}):
             fails.append(f"fxproof grades {out['fxproof']['grades']}")
         rows = json.loads((PROJECT / "fxproof" / "interface.json").read_text()).get("functions") or []

@@ -821,7 +821,13 @@ fn unread_faults(plan: &Plan, run: &RunResult, listed: &Obj, errors: &[Fault]) -
                     (file, left)
                 })
                 .collect();
-            let first = first_unrun(lines, run.coverage.as_ref(), &elsewhere, &owners);
+            let first = first_unrun(
+                lines,
+                run.coverage.as_ref(),
+                &elsewhere,
+                &plan.no_code,
+                &owners,
+            );
             let why = match (called, run.coverage.is_some(), first) {
                 (true, true, None) => continue, // its cases ran each line: the run saw it all
                 (_, false, _) => "the run measured no coverage of it".to_string(),
@@ -845,11 +851,12 @@ fn unread_faults(plan: &Plan, run: &RunResult, listed: &Obj, errors: &[Fault]) -
 /// is not in the coverage`: the first such line of the span that the fewest
 /// functions reach (then by file and line). A line did not run when the
 /// coverage says so, or when only the cases of other functions ran it
-/// (`elsewhere`). A line that ran in part ran.
+/// (`elsewhere`) and it has code. A line that ran in part ran.
 fn first_unrun(
     lines: &[(String, usize, usize)],
     coverage: Option<&Coverage>,
     elsewhere: &BTreeMap<&str, BTreeSet<u32>>,
+    no_code: &super::run::NoCode,
     owners: &HashMap<&(String, usize, usize), usize>,
 ) -> Option<String> {
     let coverage = coverage?;
@@ -860,15 +867,15 @@ fn first_unrun(
             return Some(format!("{file} is not in the coverage"));
         };
         let in_span = |n: &u32| (*first..=*last).contains(&(*n as usize));
-        // The `}` that ends a Rust function is no code line of the coverage,
-        // and a case that returns early with `?` does not run it.
-        let closing = |n: &u32| file.ends_with(".rs") && last > first && *n as usize == *last;
+        // A line with no code (`})`) is no line of the totals, and a case that
+        // returns early with `?` does not run it.
+        let code = |n: &u32| !no_code.get(file).is_some_and(|lines| lines.contains(n));
         let other_cases = elsewhere.get(file.as_str()).into_iter().flatten();
         total
             .not_run
             .iter()
             .map(|(n, _)| *n)
-            .chain(other_cases.copied().filter(|n| !closing(n)))
+            .chain(other_cases.copied().filter(code))
             .filter(in_span)
             .min()
             .map(|n| format!("{file}:{n} did not run"))
@@ -1945,25 +1952,27 @@ mod tests {
     }
 
     /// A Rust helper whose last `?` returns early in the case of `w::err`: its
-    /// closing `}` (line 4) ran only in the case of `w::ok`, and is no line that
-    /// did not run. In Python the last line of a function is code.
+    /// closing lines `})` and `}` (4 and 5) ran only in the case of `w::ok`. They
+    /// are no code, so no line that did not run. Line 3 of `t.rs` has code and
+    /// ran only in the case of `w::all`: it did not run for `w::tail`.
     #[test]
-    fn the_closing_bracket_of_a_rust_function_is_no_line_that_did_not_run() {
+    fn a_line_with_no_code_that_another_case_ran_is_no_line_that_did_not_run() {
         use iii_fx_coverage::{FileTotal, Tool};
         let span = |file: &str, last| vec![(file.to_string(), 1, last)];
         let plan = Plan {
             name: "w".into(),
             handlers: Some(
                 [
-                    ("w::err", span("src/h.rs", 4)),
-                    ("w::ok", span("src/h.rs", 4)),
-                    ("w::py", span("h.py", 3)),
-                    ("w::py-all", span("h.py", 3)),
+                    ("w::err", span("src/h.rs", 5)),
+                    ("w::ok", span("src/h.rs", 5)),
+                    ("w::tail", span("src/t.rs", 3)),
+                    ("w::all", span("src/t.rs", 3)),
                 ]
                 .into_iter()
                 .map(|(id, lines)| (id.to_string(), lines))
                 .collect(),
             ),
+            no_code: [("src/h.rs".to_string(), [4, 5].into())].into(),
             ..Plan::default()
         };
         let ran = |file: &str, lines: &str| super::super::run::Function {
@@ -1980,9 +1989,9 @@ mod tests {
         let run = RunResult {
             functions: [
                 ("w::err", ran("src/h.rs", "1-3")),
-                ("w::ok", ran("src/h.rs", "1-4")),
-                ("w::py", ran("h.py", "1-2")),
-                ("w::py-all", ran("h.py", "1-3")),
+                ("w::ok", ran("src/h.rs", "1-5")),
+                ("w::tail", ran("src/t.rs", "1-2")),
+                ("w::all", ran("src/t.rs", "1-3")),
             ]
             .into_iter()
             .map(|(id, function)| (id.to_string(), function))
@@ -1991,11 +2000,11 @@ mod tests {
                 tool: Tool::Llvm,
                 files: [
                     ("src/h.rs".to_string(), total(3)),
-                    ("h.py".to_string(), total(3)),
+                    ("src/t.rs".to_string(), total(3)),
                 ]
                 .into(),
             }),
-            catalog: ["w::err", "w::ok", "w::py", "w::py-all"]
+            catalog: ["w::err", "w::ok", "w::tail", "w::all"]
                 .into_iter()
                 .map(|id| (id.to_string(), Json::Object(Obj::new())))
                 .collect(),
@@ -2006,8 +2015,33 @@ mod tests {
         assert_eq!(
             texts,
             [
-                "w::py: h.py:3 did not run, and the worker states no effect type: the check cannot read what its code does"
+                "w::tail: src/t.rs:3 did not run, and the worker states no effect type: the check cannot read what its code does"
             ]
+        );
+    }
+
+    /// The lines with no code of the spans of the functions, from the files.
+    #[test]
+    fn no_code_lines_are_blank_comments_and_closing_brackets() {
+        let folder = tempfile::tempdir().expect("a folder");
+        std::fs::create_dir(folder.path().join("src")).expect("src");
+        std::fs::write(
+            folder.path().join("src/h.rs"),
+            "fn h() -> R {\n    // a note\n    Ok(Out {\n\n        a: x()?,\n    })\n}\nfn other() {}\n",
+        )
+        .expect("h.rs");
+        let functions = [
+            ("w::h".to_string(), vec![("src/h.rs".to_string(), 1, 7)]),
+            (
+                "w::gone".to_string(),
+                vec![("src/gone.rs".to_string(), 1, 3)],
+            ),
+        ]
+        .into();
+        let no_code = super::super::run::no_code_lines(folder.path(), &functions);
+        assert_eq!(
+            no_code,
+            [("src/h.rs".to_string(), [2, 4, 6, 7].into())].into()
         );
     }
 

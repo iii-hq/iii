@@ -172,9 +172,10 @@ function: its types, its calls, and its grade.
 `<why>` is `src/store.rs:320 did not run`, `src/lazy.rs is not in the coverage`,
 `no case calls it (src/store.rs:320 did not run)`, `no case calls it`, or
 `the run measured no coverage of it`. Here a line ran when a case of the function, or the start, ran
-it: a line that only the case of another function ran did not run. A line that ran in part ran,
-and the `}` that ends a Rust function is no line of code. The line is in the code that the fewest functions reach: the function's own code before a helper that
-many functions share.
+it: a line of code that only the case of another function ran did not run. A line that ran in part
+ran. A line with no code (blank, a comment, or only closing brackets such as `})`) is not counted.
+The line is in the code that the fewest functions reach: the function's own code before a helper
+that many functions share.
 
 A function of a worker that states effect types, with an item, keeps `declared` for a line that did
 not run: its types state what its code does (see [Limits](#limits)). A function that another ERROR

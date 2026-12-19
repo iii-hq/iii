@@ -97,6 +97,7 @@ impl Fixture {
                     config: worker.config,
                 },
                 test: Given::default(),
+                no_code: Default::default(),
             })
             .collect();
         if let Some(scan) = scan {
@@ -105,6 +106,7 @@ impl Fixture {
                 scan,
                 compose: observed.compose.clone(),
                 test: observed.test.clone(),
+                no_code: Default::default(),
             });
         }
         let mut plan = Plan::new(

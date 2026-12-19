@@ -81,6 +81,11 @@ class CheckErrorsTest(unittest.TestCase):
                   f"fxproof::start_info: no case calls it{self.TAIL}"]
         self.assertEqual(fxproof.unread_of("fxproof", errors), (["fxproof::thread", "fxproof::start_info"], []))
 
+    def test_the_error_of_fxmixed_denied(self):
+        errors = [f"fxmixed::denied: no case calls it (main.py:108 did not run){self.TAIL}"]
+        self.assertEqual(fxproof.unread_of("fxmixed", errors), (["fxmixed::denied"], []))
+        self.assertEqual(fxproof.unread_of("fxproof", errors), ([], errors))
+
     def test_other_errors_stay(self):
         errors = [f"fxproof::allowed: no case calls it{self.TAIL}",
                   "fxproof::thread: write of the file /x: seen, no type on a line that ran",
