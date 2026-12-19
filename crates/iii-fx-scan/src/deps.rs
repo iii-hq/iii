@@ -1,0 +1,265 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The local path dependencies of a Rust worker: their code runs in the worker,
+//! so the scan reads it too.
+//!
+//! ```text
+//! read      [dependencies] and [target.*.dependencies] with `path = "..."`, or with
+//!           `workspace = true` and a `path` in [workspace.dependencies] of the root
+//!           (`package.workspace`, else the nearest [workspace] above); and theirs
+//! not read  a registry or git dependency, a dev- or build-dependency, a folder out of
+//!           the repository of the worker (its real path, links followed), a folder
+//!           with no Cargo.toml, a package of `fx::generate` (`# iii:generated`)
+//! bounded   each folder once; at most MOST_DEPENDENCIES folders
+//! ```
+//!
+//! The repository is the nearest folder at or above the worker with a `.git`.
+//! A worker in no repository reads no dependency. Code that the scan does not
+//! read stays out of the scan: the check gives no grade from it.
+
+use std::collections::{BTreeSet, VecDeque};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, Result};
+
+/// The most path dependencies that the scan reads for one worker.
+pub const MOST_DEPENDENCIES: usize = 64;
+
+/// The tables of a Cargo.toml whose dependencies run in the worker.
+const TABLES: [&str; 1] = ["dependencies"];
+
+/// A local path dependency of the worker.
+pub(crate) struct Dependency {
+    /// Its real folder.
+    pub folder: PathBuf,
+    /// Its folder from the real folder of the worker: `../crates/x`.
+    pub prefix: String,
+    /// The names that the code calls it by: `iii_console_ui`.
+    pub names: Vec<String>,
+    /// The files of its build script and its binaries that its Cargo.toml
+    /// names, from its folder: they do not run in the worker.
+    pub not_lib: Vec<String>,
+    /// The real folder of the repository of the worker.
+    pub repository: PathBuf,
+}
+
+/// The repository of `folder` (a real path): the nearest folder at or above it
+/// with a `.git` file or folder.
+fn repository(folder: &Path) -> Option<PathBuf> {
+    folder
+        .ancestors()
+        .find(|dir| fs::symlink_metadata(dir.join(".git")).is_ok())
+        .map(Path::to_path_buf)
+}
+
+/// `path` with no `.`, and each `..` taken out with the name before it, as
+/// cargo joins the path of a dependency.
+fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            part => out.push(part),
+        }
+    }
+    out
+}
+
+/// `to` from `from`, two real folders: `../crates/x`.
+fn relative(from: &Path, to: &Path) -> String {
+    let from: Vec<Component> = from.components().collect();
+    let to: Vec<Component> = to.components().collect();
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let parts: Vec<String> = std::iter::repeat_n("..".to_string(), from.len() - common)
+        .chain(
+            to[common..]
+                .iter()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned()),
+        )
+        .collect();
+    parts.join("/")
+}
+
+fn read_toml(path: &Path) -> Result<toml::Table> {
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    text.parse::<toml::Table>()
+        .with_context(|| format!("{} is not TOML", path.display()))
+}
+
+/// The name of a crate in Rust code: `iii-console-ui` is `iii_console_ui`.
+fn crate_name(name: &str) -> String {
+    name.replace('-', "_")
+}
+
+/// The root of the workspace of the crate in `dir` (a real folder), with its
+/// Cargo.toml: the folder of `package.workspace` of `manifest`, else the
+/// nearest folder at or above `dir` whose Cargo.toml has a `[workspace]`. In
+/// `repository` only.
+fn workspace_of(
+    dir: &Path,
+    manifest: &toml::Table,
+    repository: &Path,
+) -> Result<Option<(PathBuf, toml::Table)>> {
+    let named = manifest
+        .get("package")
+        .and_then(|p| p.get("workspace"))
+        .and_then(toml::Value::as_str);
+    if let Some(named) = named {
+        let Ok(root) = fs::canonicalize(lexical(&dir.join(named))) else {
+            return Ok(None);
+        };
+        let file = root.join("Cargo.toml");
+        if !root.starts_with(repository) || !file.is_file() {
+            return Ok(None);
+        }
+        return Ok(Some((root, read_toml(&file)?)));
+    }
+    for folder in dir.ancestors() {
+        if !folder.starts_with(repository) {
+            break;
+        }
+        let manifest = folder.join("Cargo.toml");
+        if !manifest.is_file() {
+            continue;
+        }
+        let table = read_toml(&manifest)?;
+        if table.get("workspace").is_some_and(toml::Value::is_table) {
+            return Ok(Some((folder.to_path_buf(), table)));
+        }
+    }
+    Ok(None)
+}
+
+/// The dependency tables of a Cargo.toml: [`TABLES`], also under each `[target.*]`.
+fn tables(manifest: &toml::Table) -> Vec<&toml::Table> {
+    let mut out: Vec<&toml::Table> = TABLES
+        .iter()
+        .filter_map(|key| manifest.get(*key).and_then(toml::Value::as_table))
+        .collect();
+    let targets = manifest.get("target").and_then(toml::Value::as_table);
+    for target in targets.into_iter().flat_map(|t| t.values()) {
+        out.extend(
+            TABLES
+                .iter()
+                .filter_map(|key| target.get(*key).and_then(toml::Value::as_table)),
+        );
+    }
+    out
+}
+
+/// The local path dependencies of the Rust worker in `folder`, and theirs in
+/// turn, each once, in the order that they are found. A Cargo.toml that is
+/// not TOML is an error, as a file that the scan cannot read.
+pub(crate) fn path_dependencies(folder: &Path) -> Result<Vec<Dependency>> {
+    if !folder.join("Cargo.toml").is_file() {
+        return Ok(Vec::new());
+    }
+    let worker = fs::canonicalize(folder)
+        .with_context(|| format!("read the folder {}", folder.display()))?;
+    let Some(repository) = repository(&worker) else {
+        return Ok(Vec::new());
+    };
+    let mut seen = BTreeSet::from([worker.clone()]);
+    let mut out = Vec::new();
+    let mut todo = VecDeque::from([worker.clone()]);
+    while let Some(dir) = todo.pop_front() {
+        let manifest = read_toml(&dir.join("Cargo.toml"))?;
+        // Read once, at the first `{ workspace = true }`.
+        let mut workspace: Option<Option<(PathBuf, toml::Table)>> = None;
+        for (key, spec) in tables(&manifest).into_iter().flatten() {
+            let Some(spec) = spec.as_table() else {
+                continue; // a version
+            };
+            let (from, declared) = match spec.get("path").and_then(toml::Value::as_str) {
+                Some(path) => (dir.clone(), path.to_string()),
+                None if spec.get("workspace").and_then(toml::Value::as_bool) == Some(true) => {
+                    if workspace.is_none() {
+                        workspace = Some(workspace_of(&dir, &manifest, &repository)?);
+                    }
+                    let Some(Some((root, table))) = &workspace else {
+                        continue;
+                    };
+                    let path = table
+                        .get("workspace")
+                        .and_then(|w| w.get("dependencies"))
+                        .and_then(|d| d.get(key))
+                        .and_then(|d| d.get("path"))
+                        .and_then(toml::Value::as_str);
+                    match path {
+                        Some(path) => (root.clone(), path.to_string()),
+                        None => continue,
+                    }
+                }
+                None => continue, // a registry or git dependency
+            };
+            // Its real folder, in the repository: a link out of it is not followed.
+            let Ok(real) = fs::canonicalize(lexical(&from.join(&declared))) else {
+                continue;
+            };
+            if !real.starts_with(&repository) || !real.join("Cargo.toml").is_file() {
+                continue;
+            }
+            let dependency = real.join("Cargo.toml");
+            let bytes =
+                fs::read(&dependency).with_context(|| format!("read {}", dependency.display()))?;
+            if crate::source::generated(&bytes) {
+                continue; // a package of `fx::generate`: its calls are bindings
+            }
+            if !seen.insert(real.clone()) {
+                continue;
+            }
+            if out.len() == MOST_DEPENDENCIES {
+                return Ok(out);
+            }
+            let table = read_toml(&dependency)?;
+            let mut names = vec![crate_name(key)];
+            let package = table
+                .get("package")
+                .and_then(|p| p.get("name"))
+                .and_then(toml::Value::as_str);
+            let lib = table
+                .get("lib")
+                .and_then(|l| l.get("name"))
+                .and_then(toml::Value::as_str);
+            names.extend(package.into_iter().chain(lib).map(crate_name));
+            names.sort();
+            names.dedup();
+            let build = table
+                .get("package")
+                .and_then(|p| p.get("build"))
+                .and_then(toml::Value::as_str);
+            let bins = table
+                .get("bin")
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|bin| bin.get("path").and_then(toml::Value::as_str));
+            let not_lib = build
+                .into_iter()
+                .chain(bins)
+                .map(|path| {
+                    lexical(Path::new(path))
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                })
+                .collect();
+            out.push(Dependency {
+                prefix: relative(&worker, &real),
+                folder: real.clone(),
+                names,
+                not_lib,
+                repository: repository.clone(),
+            });
+            todo.push_back(real);
+        }
+    }
+    Ok(out)
+}

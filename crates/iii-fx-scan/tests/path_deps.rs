@@ -1,0 +1,603 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The local path dependencies of a Rust worker: the scan reads their code, so
+//! a registration in one of them (`<worker>::ui-content` of `crates/console-ui`)
+//! and the code that a handler reaches there are the worker's. A dependency
+//! that is not local, out of the repository, or behind a link out of it is not
+//! read.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use iii_fx_scan::scan;
+use serde_json::{Value, json};
+
+/// A temp folder out of any repository (not the `target` of this one).
+fn base() -> tempfile::TempDir {
+    tempfile::tempdir().expect("a temp folder")
+}
+
+/// A new folder `name` of `base` with these files; a repository when `files`
+/// has `.git/`.
+fn repository(base: &tempfile::TempDir, name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let root = fs::canonicalize(base.path())
+        .expect("the real path")
+        .join(name);
+    for (file, text) in files {
+        let path = root.join(file);
+        if file.ends_with('/') {
+            fs::create_dir_all(&path).expect("make the folder");
+            continue;
+        }
+        fs::create_dir_all(path.parent().expect("a parent")).expect("make the folder");
+        fs::write(path, text).expect("write the file");
+    }
+    root
+}
+
+fn scan_json(folder: &Path) -> Value {
+    serde_json::to_value(scan(folder, None).expect("the scan")).expect("JSON")
+}
+
+/// The functions of the engine call to `target`, or None with no such call.
+fn callers(scan: &Value, target: &str) -> Option<Value> {
+    scan["calls"]
+        .as_array()
+        .expect("the calls")
+        .iter()
+        .find(|call| call["target"] == target)
+        .map(|call| call["functions"].clone())
+}
+
+const WORKER_TOML: &str = r#"[package]
+name = "w"
+version = "0.1.0"
+
+[dependencies]
+iii-sdk = "1"
+my-ui = { path = "../crates/ui" }
+"#;
+
+const WORKER_MAIN: &str = r#"use iii_sdk::{CallRequest, RegisterFunction};
+
+fn main() {
+    let iii = iii_sdk::register_worker("ws://x", Default::default());
+    iii.register_function("w::own", RegisterFunction::new(own));
+    my_ui::register(&iii);
+}
+
+fn own(input: In) -> Out {
+    my_ui::fetch(input)
+}
+"#;
+
+const UI_TOML: &str = r#"[package]
+name = "my-ui"
+version = "0.1.0"
+"#;
+
+const UI_LIB: &str = r#"use iii_sdk::{CallRequest, IIIClient, RegisterFunction};
+
+pub fn register(iii: &IIIClient) {
+    iii.register_function("w::ui-content", RegisterFunction::new(content));
+}
+
+fn content(input: In) -> Out {
+    iii.call(CallRequest::new("assets::read", input))
+}
+
+pub fn fetch(input: In) -> Out {
+    iii.call(CallRequest::new("state::get", input))
+}
+"#;
+
+fn console_ui_files() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (".git/", ""),
+        ("w/Cargo.toml", WORKER_TOML),
+        ("w/src/main.rs", WORKER_MAIN),
+        ("crates/ui/Cargo.toml", UI_TOML),
+        ("crates/ui/src/lib.rs", UI_LIB),
+    ]
+}
+
+/// The shape of `state::ui-content`: the registration is in the path
+/// dependency `crates/console-ui`. Its handler, and a function of the
+/// dependency that a handler of the worker calls, are code of the worker.
+#[test]
+fn a_registration_and_the_reach_in_a_path_dependency_are_read() {
+    let base = base();
+    let root = repository(&base, "console-ui", &console_ui_files());
+    let found = scan_json(&root.join("w"));
+    assert_eq!(
+        found["functions"],
+        json!({
+            "w::own": [
+                ["../crates/ui/src/lib.rs", 11, 13],
+                ["src/main.rs", 5, 5],
+                ["src/main.rs", 9, 11]
+            ],
+            "w::ui-content": [["../crates/ui/src/lib.rs", 4, 4], ["../crates/ui/src/lib.rs", 7, 9]]
+        }),
+        "{found:#}"
+    );
+    assert_eq!(callers(&found, "state::get"), Some(json!(["w::own"])));
+    assert_eq!(
+        callers(&found, "assets::read"),
+        Some(json!(["w::ui-content"]))
+    );
+    assert_eq!(found.get("unread"), None, "{found:#}");
+}
+
+/// A dependency of a dependency, one by `{ workspace = true }`, and a cycle
+/// of two crates: each is read once.
+#[test]
+fn a_workspace_dependency_and_a_cycle_are_read_once() {
+    let base = base();
+    let root = repository(
+        &base,
+        "workspace",
+        &[
+            (".git/", ""),
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"w\"]\n\n[workspace.dependencies]\nmy-ui = { path = \"crates/ui\" }\n",
+            ),
+            (
+                "w/Cargo.toml",
+                "[package]\nname = \"w\"\n\n[dependencies]\nmy-ui = { workspace = true }\n",
+            ),
+            ("w/src/main.rs", WORKER_MAIN),
+            (
+                "crates/ui/Cargo.toml",
+                "[package]\nname = \"my-ui\"\n\n[dependencies]\nhelpers = { path = \"../helpers\" }\n",
+            ),
+            ("crates/ui/src/lib.rs", UI_LIB),
+            (
+                "crates/helpers/Cargo.toml",
+                "[package]\nname = \"helpers\"\n\n[target.'cfg(unix)'.dependencies]\nmy-ui = { path = \"../ui\" }\n",
+            ),
+            (
+                "crates/helpers/src/lib.rs",
+                "use iii_sdk::RegisterFunction;\n\npub fn more(iii: &IIIClient) {\n    iii.register_function(\"w::more\", RegisterFunction::new(|x| x));\n}\n",
+            ),
+        ],
+    );
+    let found = scan_json(&root.join("w"));
+    let functions: Vec<&String> = found["functions"]
+        .as_object()
+        .expect("the functions")
+        .keys()
+        .collect();
+    assert_eq!(
+        functions,
+        ["w::more", "w::own", "w::ui-content"],
+        "{found:#}"
+    );
+    assert_eq!(
+        found["functions"]["w::more"],
+        json!([["../crates/helpers/src/lib.rs", 4, 4]])
+    );
+}
+
+/// What does not run in the worker is not read: a dev- or build-dependency,
+/// the binaries and the build script of a dependency, a package in a folder
+/// of it, and a package of `fx::generate`.
+#[test]
+fn only_the_library_of_a_runtime_path_dependency_is_read() {
+    let register = |id: &str| {
+        format!(
+            "fn main() {{\n    iii.register_function(\"{id}\", RegisterFunction::new(|x| x));\n}}\n"
+        )
+    };
+    let dev = register("w::dev");
+    let build = register("w::build");
+    let bin = register("w::bin");
+    let named_bin = register("w::named-bin");
+    let script = register("w::script");
+    let nested = register("w::nested");
+    let generated = register("w::generated");
+    let base = base();
+    let root = repository(
+        &base,
+        "not-lib",
+        &[
+            (".git/", ""),
+            (
+                "w/Cargo.toml",
+                "[package]\nname = \"w\"\n\n[dependencies]\nmy-ui = { path = \"../crates/ui\" }\nclients = { path = \"../crates/clients\" }\n\n[dev-dependencies]\ndev = { path = \"../crates/dev\" }\n\n[build-dependencies]\nbuild = { path = \"../crates/build\" }\n",
+            ),
+            ("w/src/main.rs", WORKER_MAIN),
+            (
+                "crates/ui/Cargo.toml",
+                "[package]\nname = \"my-ui\"\nbuild = \"gen.rs\"\n\n[[bin]]\nname = \"tool\"\npath = \"tools/tool.rs\"\n",
+            ),
+            ("crates/ui/src/lib.rs", UI_LIB),
+            ("crates/ui/src/main.rs", &bin),
+            ("crates/ui/src/bin/x.rs", &bin),
+            ("crates/ui/build.rs", &script),
+            ("crates/ui/gen.rs", &script),
+            ("crates/ui/tools/tool.rs", &named_bin),
+            (
+                "crates/ui/inner/Cargo.toml",
+                "[package]\nname = \"inner\"\n",
+            ),
+            ("crates/ui/inner/src/lib.rs", &nested),
+            ("crates/dev/Cargo.toml", "[package]\nname = \"dev\"\n"),
+            ("crates/dev/src/lib.rs", &dev),
+            ("crates/build/Cargo.toml", "[package]\nname = \"build\"\n"),
+            ("crates/build/src/lib.rs", &build),
+            (
+                "crates/clients/Cargo.toml",
+                "# iii:generated\n[package]\nname = \"worker-clients\"\n",
+            ),
+            ("crates/clients/src/lib.rs", &generated),
+        ],
+    );
+    let found = scan_json(&root.join("w"));
+    let functions: Vec<&String> = found["functions"]
+        .as_object()
+        .expect("the functions")
+        .keys()
+        .collect();
+    assert_eq!(functions, ["w::own", "w::ui-content"], "{found:#}");
+}
+
+/// The bound: a dependency out of the repository of the worker, by its path
+/// or through a link, and a file of a dependency that links out of it, are
+/// not read. A worker in no repository reads no dependency. The registration
+/// stays unread: the check gives its function no grade from code.
+#[cfg(unix)]
+#[test]
+fn a_dependency_out_of_the_repository_is_not_read() {
+    use std::os::unix::fs::symlink;
+
+    let base = base();
+    let outside = repository(
+        &base,
+        "outside",
+        &[
+            ("ui/Cargo.toml", UI_TOML),
+            ("ui/src/lib.rs", UI_LIB),
+            (
+                "secret.rs",
+                "pub fn leaked(iii: &IIIClient) {\n    iii.register_function(\"w::leaked\", RegisterFunction::new(|x| x));\n}\n",
+            ),
+        ],
+    );
+    let outside = fs::canonicalize(outside).expect("the real path");
+    let toml = |path: &str| {
+        format!("[package]\nname = \"w\"\n\n[dependencies]\nmy-ui = {{ path = \"{path}\" }}\n")
+    };
+
+    // By its path: `../../outside/ui` from the worker.
+    let up = repository(
+        &base,
+        "escape-by-path",
+        &[(".git/", ""), ("w/src/main.rs", WORKER_MAIN)],
+    );
+    let relative = "../../outside/ui";
+    fs::write(up.join("w/Cargo.toml"), toml(relative)).expect("write");
+    assert!(up.join("w").join(relative).join("Cargo.toml").is_file());
+    // By an absolute path.
+    let absolute = repository(
+        &base,
+        "escape-absolute",
+        &[(".git/", ""), ("w/src/main.rs", WORKER_MAIN)],
+    );
+    fs::write(
+        absolute.join("w/Cargo.toml"),
+        toml(&outside.join("ui").display().to_string()),
+    )
+    .expect("write");
+    // Through a link in the repository: crates/ui -> <outside>/ui.
+    let linked = repository(
+        &base,
+        "escape-by-link",
+        &[(".git/", ""), ("w/src/main.rs", WORKER_MAIN)],
+    );
+    fs::write(linked.join("w/Cargo.toml"), toml("../crates/ui")).expect("write");
+    fs::create_dir_all(linked.join("crates")).expect("mkdir");
+    symlink(outside.join("ui"), linked.join("crates/ui")).expect("link");
+    // A worker in no repository: `crates/ui` is beside it, and not read.
+    let loose = repository(
+        &base,
+        "no-repository",
+        &[
+            ("w/Cargo.toml", WORKER_TOML),
+            ("w/src/main.rs", WORKER_MAIN),
+            ("crates/ui/Cargo.toml", UI_TOML),
+            ("crates/ui/src/lib.rs", UI_LIB),
+        ],
+    );
+    for root in [&up, &absolute, &linked, &loose] {
+        let found = scan_json(&root.join("w"));
+        assert_eq!(
+            found["functions"],
+            json!({ "w::own": [["src/main.rs", 5, 5], ["src/main.rs", 9, 11]] }),
+            "{}: {found:#}",
+            root.display()
+        );
+        assert_eq!(callers(&found, "state::get"), None, "{}", root.display());
+    }
+
+    // A file of a dependency in the repository that links out of it.
+    let file_link = repository(&base, "escape-by-file-link", &console_ui_files());
+    symlink(
+        outside.join("secret.rs"),
+        file_link.join("crates/ui/src/secret.rs"),
+    )
+    .expect("link");
+    let found = scan_json(&file_link.join("w"));
+    assert!(
+        found["functions"].get("w::ui-content").is_some(),
+        "{found:#}"
+    );
+    assert!(found["functions"].get("w::leaked").is_none(), "{found:#}");
+}
+
+/// A dependency is read with the bound of the repository of the worker: it
+/// is the nearest `.git` above the worker, also when the worker is a link.
+#[cfg(unix)]
+#[test]
+fn a_worker_through_a_link_reads_its_dependencies() {
+    let base = base();
+    let root = repository(&base, "worker-link", &console_ui_files());
+    let link = root.with_file_name("worker-link-alias");
+    std::os::unix::fs::symlink(root.join("w"), &link).expect("link");
+    let found = scan_json(&link);
+    assert_eq!(
+        found["functions"]["w::ui-content"],
+        json!([
+            ["../crates/ui/src/lib.rs", 4, 4],
+            ["../crates/ui/src/lib.rs", 7, 9]
+        ]),
+        "{found:#}"
+    );
+}
+
+const CONSOLE_UI_TOML: &str = r#"[package]
+name = "iii-console-ui"
+version = "0.1.0"
+"#;
+
+/// The shape of `crates/console-ui` of the workers repository: the id is a
+/// `format!` of the worker name, kept in a field until `register`.
+const CONSOLE_UI_LIB: &str = r#"use iii_sdk::{IIIClient, RegisterFunction};
+
+pub fn register_configuration_identity(iii: &IIIClient, worker: &str, id: &'static str) {
+    iii.register_function(
+        format!("{worker}::configuration-id"),
+        RegisterFunction::new(move |_request: Request| identity(id)),
+    );
+}
+
+fn identity(id: &str) -> Out {
+    Out { id }
+}
+
+pub struct ConsoleUi {
+    worker: String,
+    content_function_id: String,
+}
+
+impl ConsoleUi {
+    pub fn new(worker: impl Into<String>) -> Self {
+        let worker = worker.into();
+        Self {
+            content_function_id: format!("{worker}::ui-content"),
+            worker,
+        }
+    }
+
+    pub fn content_function_id(mut self, id: impl Into<String>) -> Self {
+        self.content_function_id = id.into();
+        self
+    }
+
+    pub fn register(self, iii: &Arc<IIIClient>) {
+        let Self {
+            worker,
+            content_function_id,
+        } = self;
+        iii.register_function(
+            content_function_id.clone(),
+            RegisterFunction::new_async(move |input: UiContentInput| async move { serve(&input.path) }),
+        );
+    }
+}
+
+fn serve(path: &str) -> Out {
+    Out { path }
+}
+"#;
+
+fn console_ui(main: &str) -> Vec<(&'static str, String)> {
+    vec![
+        (".git/", String::new()),
+        (
+            "state/Cargo.toml",
+            "[package]\nname = \"iii-state\"\n\n[dependencies]\niii-console-ui = { path = \"../crates/console-ui\" }\n".into(),
+        ),
+        ("state/src/main.rs", main.into()),
+        ("crates/console-ui/Cargo.toml", CONSOLE_UI_TOML.into()),
+        ("crates/console-ui/src/lib.rs", CONSOLE_UI_LIB.into()),
+    ]
+}
+
+/// The lines of the registrations whose id the scan cannot read.
+fn unread_lines(found: &Value) -> Vec<u64> {
+    found["unread"]
+        .as_array()
+        .map(|unread| unread.iter().filter_map(|u| u["line"].as_u64()).collect())
+        .unwrap_or_default()
+}
+
+fn owned<'a>(files: &'a [(&'static str, String)]) -> Vec<(&'static str, &'a str)> {
+    files
+        .iter()
+        .map(|(name, text)| (*name, text.as_str()))
+        .collect()
+}
+
+/// `state::ui-content` and `<worker>::configuration-id` of the workers
+/// repository: the scan reads the id through the `format!` and the field, and
+/// the handler in the dependency is the code of the function.
+#[test]
+fn the_console_ui_ids_are_read_through_format_and_a_field() {
+    let main = r#"use iii_console_ui::ConsoleUi;
+
+fn main() {
+    let iii = register_worker();
+    ConsoleUi::new("state").register(&iii);
+    iii_console_ui::register_configuration_identity(&iii, "state", "state-config");
+}
+"#;
+    let base = base();
+    let root = repository(&base, "console-ui-ids", &owned(&console_ui(main)));
+    let found = scan_json(&root.join("state"));
+    assert_eq!(
+        found["functions"],
+        json!({
+            "state::configuration-id": [
+                ["../crates/console-ui/src/lib.rs", 3, 8],
+                ["../crates/console-ui/src/lib.rs", 10, 12],
+                ["src/main.rs", 6, 6]
+            ],
+            "state::ui-content": [
+                ["../crates/console-ui/src/lib.rs", 40, 40],
+                ["../crates/console-ui/src/lib.rs", 45, 47]
+            ]
+        }),
+        "{found:#}"
+    );
+    assert_eq!(found.get("unread"), None, "{found:#}");
+}
+
+/// A setter that the worker calls gives the field its id too; an id that the
+/// scan cannot read leaves the registration unread, with the ids that it reads.
+#[test]
+fn a_field_with_an_id_that_the_scan_cannot_read_is_unread() {
+    let set = r#"use iii_console_ui::ConsoleUi;
+
+fn main() {
+    ConsoleUi::new("state").content_function_id("state::page").register(&iii);
+}
+"#;
+    let base = base();
+    let root = repository(&base, "setter", &owned(&console_ui(set)));
+    let found = scan_json(&root.join("state"));
+    let functions: Vec<&String> = found["functions"]
+        .as_object()
+        .expect("the functions")
+        .keys()
+        .collect();
+    assert_eq!(functions, ["state::page", "state::ui-content"], "{found:#}");
+    // No caller of `register_configuration_identity`: its id is not known.
+    assert_eq!(unread_lines(&found), [5], "{found:#}");
+
+    let unknown = r#"use iii_console_ui::ConsoleUi;
+
+fn main() {
+    ConsoleUi::new(std::env::var("NAME").unwrap()).register(&iii);
+}
+"#;
+    let root = repository(&base, "unknown", &owned(&console_ui(unknown)));
+    let found = scan_json(&root.join("state"));
+    assert!(
+        found["functions"].get("state::ui-content").is_none(),
+        "{found:#}"
+    );
+    assert_eq!(unread_lines(&found), [5, 38], "{found:#}");
+    assert_eq!(
+        found["unread"][1],
+        json!({
+            "file": "../crates/console-ui/src/lib.rs",
+            "line": 38,
+            "id": null,
+            "why": "the scan cannot read its id"
+        }),
+        "{found:#}"
+    );
+}
+
+/// The forms of `format!` that the scan reads, and one that it does not.
+#[test]
+fn format_ids_in_the_worker() {
+    let base = base();
+    let root = repository(
+        &base,
+        "format",
+        &[(
+            "w/src/main.rs",
+            r#"const WORKER: &str = "w";
+
+fn main() {
+    iii.register_function(format!("{WORKER}::inline"), RegisterFunction::new(|x| x));
+    iii.register_function(format!("{}::{}", WORKER, "place"), RegisterFunction::new(|x| x));
+    iii.register_function(format!("{w}::named{{x}}", w = WORKER), RegisterFunction::new(|x| x));
+    iii.register_function(format!("{WORKER:?}::spec"), RegisterFunction::new(|x| x));
+    iii.register_function(format!("{}::{}", WORKER, name()), RegisterFunction::new(|x| x));
+    iii.register_function(format!("{a}::{b}"), RegisterFunction::new(|x| x));
+}
+"#,
+        )],
+    );
+    let found = scan_json(&root.join("w"));
+    let functions: Vec<&String> = found["functions"]
+        .as_object()
+        .expect("the functions")
+        .keys()
+        .collect();
+    assert_eq!(
+        functions,
+        ["w::inline", "w::named{x}", "w::place"],
+        "{found:#}"
+    );
+    assert_eq!(unread_lines(&found), [7, 8, 9], "{found:#}");
+}
+
+/// `package.workspace` names the workspace root of a `{ workspace = true }`
+/// dependency; a root out of the repository is not read.
+#[test]
+fn package_workspace_names_the_root() {
+    let base = base();
+    let files = |root: &'static str| {
+        vec![
+            (".git/", String::new()),
+            (
+                "w/Cargo.toml",
+                format!(
+                    "[package]\nname = \"w\"\nworkspace = \"{root}\"\n\n[dependencies]\nmy-ui = {{ workspace = true }}\n"
+                ),
+            ),
+            ("w/src/main.rs", WORKER_MAIN.to_string()),
+            (
+                "ws/Cargo.toml",
+                "[workspace]\nmembers = [\"../w\"]\n\n[workspace.dependencies]\nmy-ui = { path = \"../crates/ui\" }\n".to_string(),
+            ),
+            ("crates/ui/Cargo.toml", UI_TOML.to_string()),
+            ("crates/ui/src/lib.rs", UI_LIB.to_string()),
+        ]
+    };
+    let named = files("../ws");
+    let root = repository(&base, "named", &owned(&named));
+    let found = scan_json(&root.join("w"));
+    assert!(
+        found["functions"].get("w::ui-content").is_some(),
+        "{found:#}"
+    );
+
+    // `../../named/ws` leaves the repository `outside`: not read.
+    let outside = files("../../named/ws");
+    let root = repository(&base, "outside", &owned(&outside));
+    let found = scan_json(&root.join("w"));
+    assert!(
+        found["functions"].get("w::ui-content").is_none(),
+        "{found:#}"
+    );
+}
