@@ -65,7 +65,8 @@ effect.
 | A sealed start | A `vm`, else a `jail`, never unsealed. No boundary: `S305`. |
 | A sealed start in a `jail` on a host that could run a `vm` (the door refuses the VMM, or KVM is closed) | The fallback is visible: Compose writes a warning to its log when it can open `/dev/kvm` itself (not when KVM is closed to it), `compose::status` shows `boundary: jail` and `vm_unavailable` with the reason, and `adapter::info` names the reason in `seal_vm_unavailable`. |
 | A way to require a `vm` | None. A tier requires a grade, never a boundary. |
-| A refused sealed start | Compose records `FX_SEAL_START_REFUSED` with the adapter's S-code payload in the worker's `last_error`, and never retries the worker unsealed. |
+| An adapter that answers `adapter::info` without `worker.seal` | The sealed start fails in the preflight, before any start request, with `FX_SEAL_ADAPTER_UNSUPPORTED`. |
+| A sealed start that the adapter refuses | Compose records `FX_SEAL_START_REFUSED` with the adapter's S-code payload in the worker's `last_error`, and never retries the worker unsealed. |
 
 ### Host requirements of a sealed worker (Linux)
 
@@ -273,7 +274,8 @@ namespace, unless a local node of the namespace holds that id.
 | Limit | Effect |
 |---|---|
 | A function with no `interface.json` (all public registry packages today) | Its grade is `unknown`. A tier counts it as `unknown`. |
-| A caller under any tier that calls such a function | `FX_DENIED`. A custom tier that lists the function under `unknown` is also refused: "restricted deliveries require fx.context.v1". |
+| A caller under a tier that calls such a function | `FX_DENIED`, unless the tier lists the function under `unknown`. |
+| A restricted delivery to a worker whose SDK lacks the capability `fx.context.v1` (every SDK before iii fx) | Refused, also when the tier lists the function under `unknown`: "Upgrade the worker hosting X: restricted deliveries require fx.context.v1". |
 | An SDK before iii fx (the public Node, Python, Rust and Go SDKs 0.27 and 0.28.0) | It ignores `III_FX`: the worker sends no tiers. |
 | A worker with `fx.tiers` and an SDK that ignores `III_FX` | Compose stops it with `FX_TIERS_NOT_APPLIED` and starts it again for no `restart:` attempt. The worker runs without its tiers from its registration until the stop: one readiness poll (200 ms), two engine calls (each up to 10 s on a busy engine), and the stop (up to `stop_timeout`, then again for the other processes). See [Compose worker tiers](../using-iii/compose#worker-tiers). |
 | A worker without `fx.tiers` | Compose does not check it. |
