@@ -292,8 +292,12 @@ func TestHelloFramesReturnOnTeardown(t *testing.T) {
 		c.onWorkerRegistered(&WorkerRegisteredMessage{})
 		c.observeMu.Lock()
 		c.mu.Lock()
-		if len(c.helloFrames) != 2 || !c.helloPending.Load() {
-			t.Fatalf("%d frames at WorkerRegistered, want a registration and a call", len(c.helloFrames))
+		queued, pending := len(c.helloFrames), c.helloPending.Load()
+		if queued != 2 || !pending {
+			// Close in the cleanup takes mu.
+			c.mu.Unlock()
+			c.observeMu.Unlock()
+			t.Fatalf("%d frames at WorkerRegistered, want a registration and a call", queued)
 		}
 		c.discardObserveFramesLocked(true)
 		kept := len(c.offline) == 1 && c.offline[0].target == "plain" && c.offline[0].candidate != nil
