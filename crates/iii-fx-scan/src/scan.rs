@@ -154,10 +154,18 @@ fn crate_sees(folder: &Path, dependencies: &[crate::deps::Dependency]) -> Vec<Ha
                 break;
             }
             for used in &dependencies[current - 1].uses {
-                if let Some(next) = crate_of(used)
-                    && seen.insert(next)
-                {
-                    todo.push(next);
+                match crate_of(used) {
+                    Some(next) => {
+                        if seen.insert(next) {
+                            todo.push(next);
+                        }
+                    }
+                    // Through a crate that the scan does not read (vendor, SDK,
+                    // out of the bounds), it can name any code: no limit.
+                    None => {
+                        seen.extend(0..=dependencies.len());
+                        todo.clear();
+                    }
                 }
             }
         }
@@ -260,13 +268,25 @@ impl<'a> Scanner<'a> {
         if sees.contains(&owner) {
             return true;
         }
-        match crate::lang::impl_trait(definition) {
-            Some(name) => self
-                .traits
+        // Dropped only when the impl surely names a trait of a crate that the
+        // caller cannot see: a local path (`Trait`, `crate::`, `self::`, `super::`)
+        // to a trait that the impl's own crate defines. `tower::Service` or
+        // `my_ui::Store` can be another trait of the same name.
+        let Some(path) = crate::lang::impl_trait_path(definition) else {
+            return false;
+        };
+        let name = last_part(&path, "::").to_string();
+        let local = !path.contains("::")
+            || ["crate::", "self::", "super::"]
+                .iter()
+                .any(|prefix| path.starts_with(prefix));
+        let defined = |c: &usize| {
+            self.traits
                 .get(&name)
-                .is_none_or(|crates| crates.iter().any(|c| sees.contains(c))),
-            None => false,
-        }
+                .is_some_and(|crates| crates.contains(c))
+        };
+        let surely_unseen = local && defined(&owner) && !sees.iter().any(|c| defined(c));
+        !surely_unseen
     }
 
     /// The value of the constant `name` for code in `file`: the one of its own

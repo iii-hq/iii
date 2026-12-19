@@ -1048,3 +1048,97 @@ fn content(input: In) -> Out {
         "{found:#}"
     );
 }
+
+/// An impl of a trait by a path out of its crate (`tower::Service`,
+/// `my_ui::UiStore`) can be of another trait than the worker's own trait of
+/// the same name: a dependency still reaches it. A dependency that uses a
+/// crate that the scan does not read (`vendor/`) can name any code.
+#[test]
+fn a_trait_of_the_same_name_or_an_unread_crate_keeps_the_reach() {
+    let base = base();
+    let worker = r#"fn main() {
+    my_ui::register(&iii);
+}
+
+trait Service {
+    fn other(&self);
+}
+
+trait UiStore {
+    fn other(&self);
+}
+
+impl tower::Service<Req> for Api {
+    fn call(&self, req: Req) -> Out {
+        iii.call(CallRequest::new("api::call", req))
+    }
+}
+
+impl my_ui::UiStore for Kv {
+    fn load(&self) -> Out {
+        iii.call(CallRequest::new("kv::load", x))
+    }
+}
+
+fn helper() -> Out {
+    iii.call(CallRequest::new("helper::run", x))
+}
+"#;
+    let ui = r#"pub use core::Store as UiStore;
+
+pub fn register(iii: &IIIClient) {
+    iii.register_function("w::ui-content", RegisterFunction::new(content));
+}
+
+fn content(input: In) -> Out {
+    svc.call(input);
+    store.load();
+    helper();
+}
+"#;
+    let root = repository(
+        &base,
+        "same-name",
+        &[
+            (".git/", ""),
+            ("w/Cargo.toml", WORKER_TOML),
+            ("w/src/main.rs", worker),
+            ("crates/ui/Cargo.toml", UI_TOML),
+            ("crates/ui/src/lib.rs", ui),
+        ],
+    );
+    let found = scan_json(&root.join("w"));
+    assert_eq!(
+        callers(&found, "api::call"),
+        Some(json!(["w::ui-content"])),
+        "{found:#}"
+    );
+    assert_eq!(
+        callers(&found, "kv::load"),
+        Some(json!(["w::ui-content"])),
+        "{found:#}"
+    );
+    assert_eq!(callers(&found, "helper::run"), Some(json!([])), "{found:#}");
+
+    let unread = repository(
+        &base,
+        "unread-edge",
+        &[
+            (".git/", ""),
+            ("w/Cargo.toml", WORKER_TOML),
+            ("w/src/main.rs", worker),
+            (
+                "crates/ui/Cargo.toml",
+                "[package]\nname = \"my-ui\"\n\n[dependencies]\nv = { path = \"../../vendor/v\" }\n",
+            ),
+            ("crates/ui/src/lib.rs", ui),
+            ("vendor/v/Cargo.toml", "[package]\nname = \"v\"\n"),
+        ],
+    );
+    let found = scan_json(&unread.join("w"));
+    assert_eq!(
+        callers(&found, "helper::run"),
+        Some(json!(["w::ui-content"])),
+        "{found:#}"
+    );
+}

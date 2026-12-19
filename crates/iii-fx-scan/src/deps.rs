@@ -54,8 +54,8 @@ pub(crate) struct Dependency {
     pub not_lib: Vec<String>,
     /// The real folder of the repository of the worker.
     pub repository: PathBuf,
-    /// The real folders of its own path dependencies in the bounds: the crates
-    /// whose code its code can name.
+    /// The real folders of its own path dependencies, also the ones that the
+    /// scan does not read: the crates whose code its code can name.
     pub uses: Vec<PathBuf>,
 }
 
@@ -263,6 +263,8 @@ fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Vec<Dependency>> {
             let Ok(real) = fs::canonicalize(join(&from, &declared)) else {
                 continue;
             };
+            // Each edge, also to a crate that the scan does not read.
+            uses.entry(dir.clone()).or_default().push(real.clone());
             // A folder that the scan skips in a worker, on the way from the worker:
             // `vendor/`, `examples/`, a hidden folder.
             let prefix = relative(&worker, &real);
@@ -275,7 +277,6 @@ fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Vec<Dependency>> {
             let Some(dependency) = manifest_in(&real, &repository) else {
                 continue;
             };
-            uses.entry(dir.clone()).or_default().push(real.clone());
             if seen.contains(&real) {
                 // Read once; another crate can call it by another name.
                 if let Some(read) = out.iter_mut().find(|d: &&mut Dependency| d.folder == real) {

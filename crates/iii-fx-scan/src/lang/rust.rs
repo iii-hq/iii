@@ -135,16 +135,17 @@ fn impl_of(node: N) -> Option<String> {
     }))
 }
 
-/// The trait of the nearest `impl Trait for T` around a node: `StateAdapter`
-/// of `impl crate::StateAdapter for Kv`. None in an `impl T`, out of an
-/// `impl`, or in a `trait` body.
-pub(crate) fn impl_trait(node: N) -> Option<String> {
+/// The trait path of the nearest `impl Trait for T` around a node, with no
+/// generics: `crate::StateAdapter` of `impl crate::StateAdapter<X> for Kv`.
+/// None in an `impl T`, out of an `impl`, or in a `trait` body.
+pub(crate) fn impl_trait_path(node: N) -> Option<String> {
     let mut parent = node.parent();
     while let Some(p) = parent.filter(|p| !p.is(&["impl_item", "trait_item"])) {
         parent = p.parent();
     }
     let parent = parent.filter(|p| p.kind() == "impl_item")?;
-    type_name(parent.field("trait"))
+    let text = parent.field("trait")?.text();
+    Some(strip(&GENERICS.replace_all(&text, "")).trim().to_string())
 }
 
 // A name finds a function by how the code calls it, as rustc does:

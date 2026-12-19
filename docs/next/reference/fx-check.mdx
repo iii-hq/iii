@@ -162,7 +162,10 @@ function: its types, its calls, and its grade.
   worker: the first folder at or above the worker with a `.git`. A worker in no repository reads no
   path dependency. A Cargo.toml that links out of the repository is not read. A dependency in the
   worker folder is code of the worker; its path dependencies are read. At most 64 dependency
-  folders. A constant has the value of its own crate first. A file of a dependency has the path of its real file from the
+  folders. A constant has the value of its own crate first. Code of a dependency reaches the code of
+  its own crate and of its path dependencies, and a method of an `impl` of a trait that it can see;
+  not the worker's other code. A dependency that uses a crate that the scan does not read reaches
+  all code. A file of a dependency has the path of its real file from the
   real worker folder: `../crates/console-ui/src/lib.rs`. A module named `tests` or `test`, or under
   `#[cfg(test)]`, is test code.
 - The id of a registration, and of a call to another function, is a fixed text, a constant, or a
