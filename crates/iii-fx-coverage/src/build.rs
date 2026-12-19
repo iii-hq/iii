@@ -66,8 +66,9 @@ impl GoBuild {
 }
 
 /// Rust: a C object linked into the binary, and `-C instrument-coverage` on the
-/// crates of the worker's workspace only (`RUSTC_WORKSPACE_WRAPPER`): the
-/// coverage is of the worker's code, and the data stays small.
+/// crates of the worker's workspace (`RUSTC_WORKSPACE_WRAPPER`), and on its
+/// path dependencies ([`RustBuild::with_path_dependencies`]): the coverage is of
+/// the worker's code, and the data stays small.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustBuild {
     /// Go into the build folder: `coverage.c`, and the wrapper `rustc-coverage`.

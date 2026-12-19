@@ -12,7 +12,8 @@
 //!  the toolchain file above the worker ──▶ the image (and the VM image of the worker)
 //!  the closure of each worker ──tar.gz──▶  <host path>              the same paths, and
 //!                                          the links of the host on the way to them
-//!  coverage.c, rustc-coverage, build.sh ─▶ /fx/build/<name>/
+//!  coverage.c, rustc-coverage(-paths),   ─▶ /fx/build/<name>/
+//!  build.sh
 //!                                          sh build.sh: cc, then cargo rustc (the worker
 //!                                          under test) or cargo build (another worker)
 //!                                          /fx/target/<name>/       CARGO_TARGET_DIR
