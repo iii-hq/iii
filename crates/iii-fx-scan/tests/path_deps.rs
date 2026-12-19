@@ -475,7 +475,8 @@ fn main() {
         }),
         "{found:#}"
     );
-    assert_eq!(found.get("unread"), None, "{found:#}");
+    // The setter `content_function_id` has no caller here: it could set any id.
+    assert_eq!(unread_lines(&found), [38], "{found:#}");
 }
 
 /// A setter that the worker calls gives the field its id too; an id that the
@@ -599,5 +600,145 @@ fn package_workspace_names_the_root() {
     assert!(
         found["functions"].get("w::ui-content").is_none(),
         "{found:#}"
+    );
+}
+
+fn ids(found: &Value) -> Vec<&String> {
+    found["functions"]
+        .as_object()
+        .expect("the functions")
+        .keys()
+        .collect()
+}
+
+/// A helper that registers two functions from one parameter: each keeps its
+/// own handler, as the handlers name no parameter of the helper.
+#[test]
+fn a_format_helper_with_two_registrations_keeps_each_handler() {
+    let base = base();
+    let root = repository(
+        &base,
+        "two",
+        &[(
+            "w/src/main.rs",
+            r#"fn main() {
+    register_all(&iii, "w");
+}
+
+fn register_all(iii: &IIIClient, worker: &str) {
+    iii.register_function(format!("{worker}::a"), RegisterFunction::new(handle_a));
+    iii.register_function(format!("{worker}::b"), RegisterFunction::new(handle_b));
+}
+
+fn handle_a(x: In) -> Out {
+    iii.call(CallRequest::new("state::get", x))
+}
+
+fn handle_b(x: In) -> Out {
+    iii.call(CallRequest::new("http::post", x))
+}
+"#,
+        )],
+    );
+    let found = scan_json(&root.join("w"));
+    assert_eq!(
+        found["functions"],
+        json!({
+            "w::a": [["src/main.rs", 6, 6], ["src/main.rs", 10, 12]],
+            "w::b": [["src/main.rs", 7, 7], ["src/main.rs", 14, 16]]
+        }),
+        "{found:#}"
+    );
+    assert_eq!(callers(&found, "state::get"), Some(json!(["w::a"])));
+    assert_eq!(callers(&found, "http::post"), Some(json!(["w::b"])));
+}
+
+/// A parameter that a `let` gives another value is not known; a conversion of
+/// it (`let worker = worker.into()`) keeps it.
+#[test]
+fn a_rebound_parameter_is_not_known() {
+    let base = base();
+    let root = repository(
+        &base,
+        "rebound",
+        &[(
+            "w/src/main.rs",
+            r#"fn main() {
+    reg(&iii, "w");
+    keep(&iii, "w");
+}
+
+fn reg(iii: &IIIClient, worker: &str) {
+    let worker = format!("{worker}-x");
+    iii.register_function(format!("{worker}::a"), RegisterFunction::new(|x| x));
+}
+
+fn keep(iii: &IIIClient, worker: &str) {
+    let worker: String = worker.into();
+    iii.register_function(format!("{worker}::b"), RegisterFunction::new(|x| x));
+}
+"#,
+        )],
+    );
+    let found = scan_json(&root.join("w"));
+    assert_eq!(ids(&found), ["w::b"], "{found:#}");
+    assert_eq!(unread_lines(&found), [8], "{found:#}");
+}
+
+/// A path dependency in the worker folder is read once, with the worker; one
+/// under a folder that the scan skips (`vendor/`) is not read; its own path
+/// dependencies are. The SDK as a path dependency is not read, and a
+/// `#[cfg(test)]` module of a dependency is test code.
+#[test]
+fn inner_vendored_sdk_and_test_code_of_dependencies() {
+    let register = |id: &str| {
+        format!(
+            "pub fn r(iii: &IIIClient) {{\n    iii.register_function(\"{id}\", RegisterFunction::new(|x| x));\n}}\n"
+        )
+    };
+    let inner = register("w::inner");
+    let vendored = register("w::vendored");
+    let sdk = register("w::sdk");
+    let far = register("w::far");
+    let tested = format!(
+        "{}\n#[cfg(test)]\nmod checks {{\n    fn t() {{ iii.register_function(\"w::test\", RegisterFunction::new(|x| x)); }}\n}}\n",
+        register("w::tested")
+    );
+    let base = base();
+    let root = repository(
+        &base,
+        "inner",
+        &[
+            (".git/", ""),
+            (
+                "w/Cargo.toml",
+                "[package]\nname = \"w\"\n\n[dependencies]\ninner = { path = \"crates/inner\" }\nvend = { path = \"../vendor/vend\" }\niii-sdk = { path = \"../sdk/rust\" }\ntested = { path = \"../crates/tested\" }\n",
+            ),
+            ("w/src/main.rs", "fn main() {}\n"),
+            (
+                "w/crates/inner/Cargo.toml",
+                "[package]\nname = \"inner\"\n\n[dependencies]\nfar = { path = \"../../../crates/far\" }\n",
+            ),
+            ("w/crates/inner/src/lib.rs", &inner),
+            ("crates/far/Cargo.toml", "[package]\nname = \"far\"\n"),
+            ("crates/far/src/lib.rs", &far),
+            ("vendor/vend/Cargo.toml", "[package]\nname = \"vend\"\n"),
+            ("vendor/vend/src/lib.rs", &vendored),
+            ("sdk/rust/Cargo.toml", "[package]\nname = \"iii-sdk\"\n"),
+            ("sdk/rust/src/lib.rs", &sdk),
+            ("crates/tested/Cargo.toml", "[package]\nname = \"tested\"\n"),
+            ("crates/tested/src/lib.rs", &tested),
+        ],
+    );
+    let found = scan_json(&root.join("w"));
+    assert_eq!(
+        ids(&found),
+        ["w::far", "w::inner", "w::tested"],
+        "{found:#}"
+    );
+    assert_eq!(
+        found["functions"]["w::inner"],
+        json!([["crates/inner/src/lib.rs", 2, 2]]),
+        "read once, as the worker's: {found:#}"
     );
 }

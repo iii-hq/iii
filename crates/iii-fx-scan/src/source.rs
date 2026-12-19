@@ -46,7 +46,7 @@ pub fn language_of(suffix: &str) -> Option<(&'static str, Language)> {
 }
 
 /// A folder or a file of one of these names is not the worker's source.
-const SKIP: [&str; 13] = [
+pub(crate) const SKIP: [&str; 13] = [
     "node_modules",
     "target",
     ".git",
@@ -332,6 +332,11 @@ fn test_item(attributes: &[N]) -> bool {
 /// A module of tests: `mod tests`, `mod test`, or `#[cfg(test)]`.
 fn test_module(item: N, attributes: &[N]) -> bool {
     ["tests", "test"].contains(&text(item.field("name")).as_str()) || test_item(attributes)
+}
+
+/// [`test_module`] of a `mod` item, with its attributes.
+pub(crate) fn is_test_module(item: N) -> bool {
+    test_module(item, &attributes(item))
 }
 
 /// The text of a Rust string literal, as rustc reads it: `"a\x62"` is `ab`,

@@ -12,8 +12,10 @@
 //!           `workspace = true` and a `path` in [workspace.dependencies] of the root
 //!           (`package.workspace`, else the nearest [workspace] above); and theirs
 //! not read  a registry or git dependency, a dev- or build-dependency, a folder out of
-//!           the repository of the worker (its real path, links followed), a folder
-//!           with no Cargo.toml, a package of `fx::generate` (`# iii:generated`)
+//!           the repository of the worker (its real path, links followed), a folder in
+//!           the worker folder (the worker's code), a folder under a skipped or hidden
+//!           folder (`vendor/`, `examples/`, `.x/`), a folder with no Cargo.toml, a
+//!           package of `fx::generate` (`# iii:generated`), a package of the SDK
 //! bounded   each folder once; at most MOST_DEPENDENCIES folders
 //! ```
 //!
@@ -27,11 +29,17 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use crate::source::SKIP;
+
 /// The most path dependencies that the scan reads for one worker.
 pub const MOST_DEPENDENCIES: usize = 64;
 
 /// The tables of a Cargo.toml whose dependencies run in the worker.
 const TABLES: [&str; 1] = ["dependencies"];
+
+/// The packages of the iii SDK (`sdk/packages/rust`): the scan knows their
+/// calls, as it does from a registry, and does not read their code.
+const SDK_PACKAGES: [&str; 3] = ["iii-sdk", "iii-helpers", "iii-observability"];
 
 /// A local path dependency of the worker.
 pub(crate) struct Dependency {
@@ -204,7 +212,13 @@ pub(crate) fn path_dependencies(folder: &Path) -> Result<Vec<Dependency>> {
             let Ok(real) = fs::canonicalize(lexical(&from.join(&declared))) else {
                 continue;
             };
-            if !real.starts_with(&repository) || !real.join("Cargo.toml").is_file() {
+            // A folder that the scan skips in a worker, on the way from the worker:
+            // `vendor/`, `examples/`, a hidden folder.
+            let prefix = relative(&worker, &real);
+            let skipped = prefix
+                .split('/')
+                .any(|part| SKIP.contains(&part) || (part.starts_with('.') && part != ".."));
+            if !real.starts_with(&repository) || skipped || !real.join("Cargo.toml").is_file() {
                 continue;
             }
             let dependency = real.join("Cargo.toml");
@@ -216,15 +230,23 @@ pub(crate) fn path_dependencies(folder: &Path) -> Result<Vec<Dependency>> {
             if !seen.insert(real.clone()) {
                 continue;
             }
-            if out.len() == MOST_DEPENDENCIES {
-                return Ok(out);
-            }
             let table = read_toml(&dependency)?;
-            let mut names = vec![crate_name(key)];
             let package = table
                 .get("package")
                 .and_then(|p| p.get("name"))
                 .and_then(toml::Value::as_str);
+            if package.is_some_and(|name| SDK_PACKAGES.contains(&name)) {
+                continue;
+            }
+            if real.starts_with(&worker) {
+                // In the worker folder: the scan reads its code with the worker's.
+                todo.push_back(real);
+                continue;
+            }
+            if out.len() == MOST_DEPENDENCIES {
+                return Ok(out);
+            }
+            let mut names = vec![crate_name(key)];
             let lib = table
                 .get("lib")
                 .and_then(|l| l.get("name"))
@@ -252,7 +274,7 @@ pub(crate) fn path_dependencies(folder: &Path) -> Result<Vec<Dependency>> {
                 })
                 .collect();
             out.push(Dependency {
-                prefix: relative(&worker, &real),
+                prefix,
                 folder: real.clone(),
                 names,
                 not_lib,

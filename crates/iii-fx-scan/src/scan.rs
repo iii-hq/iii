@@ -72,16 +72,37 @@ fn enclosing_function<'a>(node: N<'a>, lang: Lang) -> Option<N<'a>> {
     None
 }
 
-/// Inside a Rust `mod tests`: test code, not the worker's.
+/// Inside a Rust `mod tests`, `mod test` or `#[cfg(test)]` module: test code, not the worker's.
 fn in_tests(node: N) -> bool {
     let mut parent = node.parent();
     while let Some(p) = parent {
-        if p.kind() == "mod_item" && ["tests", "test"].contains(&text(p.field("name")).as_str()) {
+        if p.kind() == "mod_item" && crate::source::is_test_module(p) {
             return true;
         }
         parent = p.parent();
     }
     false
+}
+
+/// A `let` of `function` before `at` binds `name` to another value than the
+/// parameter itself (`let worker = format!("{worker}-x")`). A conversion of
+/// the parameter, `let worker = worker.into()`, keeps it.
+fn rebound(function: N, at: N, name: &str, lang: Lang) -> bool {
+    function.walk().any(|node| {
+        node.kind() == "let_declaration"
+            && node.start() < at.start()
+            && node.field("pattern").is_some_and(|pattern| {
+                pattern
+                    .walk()
+                    .any(|n| n.kind() == "identifier" && n.text() == name)
+            })
+            && !(node
+                .field("pattern")
+                .is_some_and(|p| p.kind() == "identifier")
+                && lang
+                    .unwrap(node.field("value"))
+                    .is_some_and(|v| v.kind() == "identifier" && v.text() == name))
+    })
 }
 
 /// `bool(text)`: a text that is there and not empty.
@@ -305,7 +326,8 @@ impl<'a> Scanner<'a> {
     /// ```text
     /// format!("{worker}::configuration-id")   a `format!` of fixed texts, constants, and at most one
     ///                                         parameter of its function: one id for each caller of
-    ///                                         the function, whose call is the handler, as a helper's
+    ///                                         the function; a handler that names a parameter of the
+    ///                                         function is the caller's call, as a helper's
     /// self.id, let Self { id, .. } = self     a field of `self`: each value that the code gives the
     ///                                         field of that type (see `field_values`), each one read
     ///                                         as above; the handler is the registration's
@@ -315,13 +337,27 @@ impl<'a> Scanner<'a> {
     /// `format!("{worker}::ui-content")`, gives `state::ui-content` to the
     /// registration of that field in `ConsoleUi::register`. A value that the scan
     /// cannot read is in `unknown`: (file, node) where the scan cannot read the id.
-    fn rust_ids(&self, file: usize, call: N<'a>, expression: N<'a>) -> Option<Ids<'a>> {
-        if self.langs[file] != Lang::Rust {
+    fn rust_ids(
+        &self,
+        file: usize,
+        call: N<'a>,
+        expression: N<'a>,
+        handler: N<'a>,
+    ) -> Option<Ids<'a>> {
+        let lang = self.langs[file];
+        if lang != Lang::Rust {
             return None;
         }
-        let value = self.langs[file].unwrap(Some(expression))?;
+        let value = lang.unwrap(Some(expression))?;
         if crate::lang::format_pieces(value).is_some() {
-            return Some(self.rust_values(file, value, true));
+            // A handler that names a parameter comes from the caller, as with a helper.
+            let params: Vec<String> = enclosing_function(call, lang)
+                .map(|function| lang.params(function).into_iter().map(|p| p.name).collect())
+                .unwrap_or_default();
+            let from_caller = handler
+                .walk()
+                .any(|node| node.kind() == "identifier" && params.contains(&node.text()));
+            return Some(self.rust_values(file, value, from_caller));
         }
         let (owner, field) = crate::lang::self_field(value)?;
         let mut ids = Ids::default();
@@ -350,7 +386,8 @@ impl<'a> Scanner<'a> {
     /// `format!` of them and of at most one parameter of the function around;
     /// or that parameter alone: then one id for each caller of the function
     /// (see [`Self::helper_steps`]). `at_caller`: the handler of such an id is
-    /// the call of its caller. A parameter that no caller passes gives no id.
+    /// the call of its caller. A parameter that no caller passes, or that a
+    /// `let` gives another value before the `format!`, is not known.
     fn rust_values(&self, file: usize, value: N<'a>, at_caller: bool) -> Ids<'a> {
         let mut ids = Ids::default();
         let lang = self.langs[file];
@@ -404,9 +441,10 @@ impl<'a> Scanner<'a> {
                 return ids;
             }
         };
-        let parameter = enclosing_function(value, lang)
-            .is_some_and(|function| lang.params(function).iter().any(|p| p.name == name));
-        if !parameter {
+        let function = enclosing_function(value, lang);
+        let parameter =
+            function.is_some_and(|function| lang.params(function).iter().any(|p| p.name == name));
+        if !parameter || function.is_some_and(|function| rebound(function, value, &name, lang)) {
             ids.unknown.push((file, value));
             return ids;
         }
@@ -425,7 +463,7 @@ impl<'a> Scanner<'a> {
                 None => {}
             }
         }
-        if steps.is_empty() && at_caller {
+        if steps.is_empty() {
             ids.unknown.push((file, value));
         }
         ids
@@ -762,7 +800,7 @@ pub(crate) fn scan(
                     sites.push((id, file, handler));
                 }
             } else if let Id::Written(expression) = id_of
-                && let Some(read) = s.rust_ids(file, call, expression)
+                && let Some(read) = s.rust_ids(file, call, expression, handler)
             {
                 // A Rust `format!`, or a field of `self` (see `rust_ids`).
                 let mut ids = BTreeSet::new();
@@ -773,7 +811,8 @@ pub(crate) fn scan(
                         .or_default()
                         .push((handler_file, handler));
                     let span = span_of(handler_file, handler);
-                    if weak {
+                    // The registration's own handler is strong; a caller's call can be weak.
+                    if weak && at.is_some() {
                         weak_handlers.insert(span);
                     } else {
                         strong_handlers.insert(span);
