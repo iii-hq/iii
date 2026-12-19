@@ -1410,12 +1410,20 @@ containers:
 | The file has an `engine:` section, so Compose starts the engine.                                                                                                                                                                                      | `FX_SEAL_NEEDS_MANAGED_ENGINE` |
 | The adapter has contract 1.8 and the `worker.seal` feature.                                                                                                                                                                                           | `FX_SEAL_ADAPTER_UNSUPPORTED`  |
 
-Both sealed boundaries, VM and jail, need a delegated cgroup v2 parent on the host, with the `cpu`,
-`memory`, and `pids` controllers. Without it, the adapter does not offer `worker.seal`. The adapter
-gives its reasons in `seal_unavailable` of its `adapter::info`, and `FX_SEAL_ADAPTER_UNSUPPORTED`
-lists them, for example `cgroup: no delegated cgroup v2 parent with cpu memory pids`. The error
-shows at most 8 reasons, each one cut to 200 characters. `iii call sandbox::adapter::info` shows
-them in `info.seal_unavailable` before any start.
+On Linux, both sealed boundaries, VM and jail, need a delegated cgroup v2 parent on the host, with
+the `cpu`, `memory`, and `pids` controllers. Without it, the adapter does not offer `worker.seal`.
+The adapter gives its reasons in `seal_unavailable` of its `adapter::info`, and
+`FX_SEAL_ADAPTER_UNSUPPORTED` lists them, for example
+`cgroup: no delegated cgroup v2 parent with cpu memory pids`. The error shows at most 8 reasons,
+each one cut to 200 characters. `iii call sandbox::adapter::info` shows them in
+`info.seal_unavailable` before any start.
+
+On a Mac with Apple Silicon, a sealed worker runs in a VM on Hypervisor.framework. A Mac has no
+jail, and needs no cgroup and no root step. Without Hypervisor.framework (`sysctl kern.hv_support`
+is not `1`, as in a macOS VM), the adapter does not offer `worker.seal`, and its first reason is a
+`vm: ` line. An Intel Mac has no adapter build: Compose fails with `UNSUPPORTED_PLATFORM`. What a
+sealed VM on macOS does differently is in
+[Sealed workers on macOS](../creating-workers/sandboxes#sealed-workers-on-macos).
 
 On a Linux host that restricts unprivileged user namespaces (Ubuntu 24.04 and later), both sealed
 boundaries also need the root step, once per machine:
@@ -1529,18 +1537,18 @@ engine. When another process takes that port before the engine binds it, the eng
 Compose starts it again on a different port, at most two more times. Then the start fails with
 `ENGINE_SPAWN_FAILED`.
 
-| Start refused before the worker runs                                    | Code                                      |
-| ----------------------------------------------------------------------- | ----------------------------------------- |
-| `interface.json` does not give a seal                                   | `FX_SEAL_NOT_COMPILED`, with each reason  |
-| An effect writes in a folder, and the adapter grants no writable folder | `FX_SEAL_WRITABLE_FOLDER`                 |
-| More files or folders than the adapter takes                            | `FX_SEAL_MOUNT_SET`                       |
-| A path or bundle worker reads the `worker-clients` folder               | `FX_SEAL_LIBRARY`                         |
-| An IPv6 address, or more than 4096 addresses                            | `FX_SEAL_NETWORK_LIMIT`                   |
-| An address of the engine or of the host's loopback                      | `FX_SEAL_OPERATOR_PLANE`                  |
-| A protected file                                                        | `FX_SEAL_PROTECTED`                       |
-| A `${VAR}` in the configuration that `config_override` does not write   | `FX_SEAL_CONFIG_REFERENCE`, with its path |
-| Another container has the configuration name                            | `FX_SEAL_CONFIG_SHARED`                   |
-| No package identity                                                     | `FX_SEAL_NO_PACKAGE`                      |
+| Start refused before the worker runs                                                    | Code                                      |
+| --------------------------------------------------------------------------------------- | ----------------------------------------- |
+| `interface.json` does not give a seal                                                   | `FX_SEAL_NOT_COMPILED`, with each reason  |
+| An effect writes in a folder, and the adapter grants no writable folder                 | `FX_SEAL_WRITABLE_FOLDER`                 |
+| More files or folders than the adapter takes                                            | `FX_SEAL_MOUNT_SET`                       |
+| A path or bundle worker reads the `worker-clients` folder                               | `FX_SEAL_LIBRARY`                         |
+| An IPv6 address, or more than 4096 addresses                                            | `FX_SEAL_NETWORK_LIMIT`                   |
+| An address of the engine or of the host's loopback                                      | `FX_SEAL_OPERATOR_PLANE`                  |
+| A protected file, or on macOS a grant in a folder that privacy (TCC) keeps from Compose | `FX_SEAL_PROTECTED`                       |
+| A `${VAR}` in the configuration that `config_override` does not write                   | `FX_SEAL_CONFIG_REFERENCE`, with its path |
+| Another container has the configuration name                                            | `FX_SEAL_CONFIG_SHARED`                   |
+| No package identity                                                                     | `FX_SEAL_NO_PACKAGE`                      |
 
 These refusals, and the requirements above, are not retried: `restart` does not apply.
 

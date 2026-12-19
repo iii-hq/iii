@@ -229,7 +229,8 @@ pub async fn check_adapter_registered(
     }
     let mut reason = format!(
         "sandbox adapter {} {} cannot seal a worker here: a sealed worker needs contract 1.8 \
-         with worker.seal, which a Linux host with a VM or jail boundary has",
+         with worker.seal, which a Linux host with a VM or jail boundary, or an Apple Silicon \
+         Mac with Hypervisor.framework, has",
         info.adapter, info.adapter_version
     );
     if let Some(said) = unavailable_reasons(info.seal_unavailable.as_deref().unwrap_or_default()) {
