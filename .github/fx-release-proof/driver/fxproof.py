@@ -1098,11 +1098,9 @@ class Proof:
         if step is not None and step.returncode == 0:
             self.root_step_at = datetime.now(timezone.utc)
         step_done = time.monotonic()
-        door, door_fails = self.door_installed()
-        door["v1_planted"] = v1
-        fails += door_fails
         # The running adapter takes the step with no restart, within 45 s of it: a failed check
         # is retried after 10 s, and the jail probe through the door can take up to 10 s more.
+        # This runs before the slower checks of the installed door, which would eat the time.
         deadline = step_done + 45
         time.sleep(max(0.0, step_done + 11 - time.monotonic()))
         while True:
@@ -1111,7 +1109,10 @@ class Proof:
             if adopted or time.monotonic() > deadline:
                 break
             time.sleep(5)
+        door, door_fails = self.door_installed()
+        door["v1_planted"] = v1
         door["adopted_without_restart"] = adopted
+        fails += door_fails
         if not adopted:
             if step is not None and step.returncode == 0:
                 fails.append("the running adapter did not take the root step within 45 s")
