@@ -652,9 +652,10 @@ class Proof:
         cmd += ["/bin/bash", str(BIN / "delegate.sh"), str(BIN / "iii"), "compose", "--up", "-f", str(COMPOSE)]
         self.host.sudo(cmd, check=True)
         self.current = (phase, dict(overrides or {}), controllers)
-        # compose::status may not answer until the initial up (and its builds) is done.
+        # compose::status answers PROJECT_BUSY while the initial up (and its builds) holds the
+        # project, so the engine answers early: the wait for the adapter carries the timeout.
         self.wait_engine(timeout)
-        self.wait_state("sandbox-libkrun", {"ready"}, 300)
+        self.wait_state("sandbox-libkrun", {"ready"}, timeout)
         if self.report["service"]["adapter_groups"] is None:
             adapter = [r for r in self.host_processes()
                        if r["comm"] == "sandbox-libkrun" and not any(a.startswith("__") for a in r["argv"])]
@@ -1070,6 +1071,10 @@ class Proof:
         kvm = self.kvm(self.lane["kvm"])
         fails = [] if kvm == self.lane["kvm"] else [f"/dev/kvm usable: {kvm}, expected {self.lane['kvm']}"]
         restricted = self.report["platform"]["apparmor_restrict_unprivileged_userns"] == "1"
+        if not restricted:
+            # The adapter writes and uses the door only on a host that restricts user namespaces.
+            fails.append("the host does not restrict unprivileged user namespaces: the root step "
+                         "(iii-door) cannot be proved here")
         # A machine that ran the v1 root step: the door's install must retire it.
         v1 = self.plant_v1_root_step() if restricted else {"planted": False, "why": "no restriction"}
         if restricted and not v1["planted"]:

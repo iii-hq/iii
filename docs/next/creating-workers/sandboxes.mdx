@@ -961,8 +961,9 @@ A build of `sandbox-libkrun` from source has no signature files. Use one of thes
   `sudo <folder of your build>/iii-door install --trust-build <folder of your build>`. Each rebuild
   needs this step again.
 
-A release build (`III_RELEASE_BUILD=1`) does neither: it never signs itself, and it does not use a
-pin. Without good signature files, it refuses to run a sealed worker or a jail.
+A release build (`III_RELEASE_BUILD=1`) never signs itself, and it never asks the door to run a
+program with no signature file. With no signature file that it can read, it refuses to run a sealed
+worker or a jail.
 
 A trusted dev key lets each program of that user sign programs for the door: see
 [What the root step allows](#what-the-root-step-allows).
@@ -979,6 +980,8 @@ programs, the adapter refuses early, in the same way for `vm` and `jail`:
 - `info.features` has no `worker.seal`, and `info.seal_unavailable` gives the reason. A sealed
   worker fails before its build with `FX_SEAL_ADAPTER_UNSUPPORTED` and that reason (see
   [A sealed worker](../using-iii/compose#a-sealed-worker)).
+
+A door reason in `seal_unavailable` starts with its boundary (`vm: ` or `jail: `):
 
 | The reason starts with                                                        | Fix                                                                                                                     |
 | ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
@@ -1010,7 +1013,7 @@ The door refuses an adapter that runs under any seccomp filter, because the resu
 are not reliable under a filter. A systemd unit installs a filter with `SystemCallFilter=` and with
 other directives that imply one, and the default profiles of Docker and Podman are filters too. For
 the list of systemd directives to leave out, see the
-[sandbox-libkrun README](https://github.com/iii-hq/workers/blob/main/sandbox-libkrun/README.md#a-sealed-vm-on-a-host-that-restricts-user-namespaces).
+[sandbox-libkrun README](https://github.com/iii-hq/workers/blob/2e3303f9b835d7936b20f7638383829d9866d63e/sandbox-libkrun/README.md#a-sealed-vm-on-a-host-that-restricts-user-namespaces).
 
 The adapter checks the door again 10 s after a failed check, so the root step takes effect with no
 restart of the adapter.
@@ -1019,19 +1022,23 @@ restart of the adapter.
 
 The restriction keeps unprivileged programs out of user namespaces, where a process holds root
 capabilities over its own namespaces and reaches more of the kernel. The door gives that right back,
-but only to the programs that it runs. A plain program cannot use the door: the door refuses a
-program that does not match a signature by a trusted key or a pin, and on such a host a jail refuses
-new namespaces (`unshare`, `clone` with a new namespace, `setns`) to the commands in it.
+but only to the programs that it runs. A plain program cannot run its own code through the door: the
+door refuses a program that does not match a signature by a trusted key or a pin, and on such a host
+a jail refuses new namespaces (`unshare`, `clone` with a new namespace, `setns`) to the commands in
+it.
 
-The door protects the host from the workload: the code in a jail or a sealed worker, which runs
-under seccomp filters that refuse those namespace calls. It gives no protection against other
-programs of the same user. Any of them can join, with `setns`, a user namespace that the user owns,
-for example one that a jail, a browser sandbox or rootlesskit made, and it has all capabilities in
-that namespace. With `ptrace` or a seccomp supervisor, such a program can also drive the door
-itself.
+The door protects the host from the workload: the code in a jail, which runs under seccomp filters
+that refuse those namespace calls, and the code in a sealed VM, which runs on the kernel of the
+guest. It gives no protection against other programs of the same user. Any of them can join, with
+`setns`, a user namespace that the user owns, for example one that a jail, a browser sandbox or
+rootlesskit made, and it has all capabilities in that namespace. With `ptrace` or a seccomp
+supervisor, such a program can also drive the door itself.
 
 A local user who sets out to get user namespaces through the door can still do it:
 
+- **A jail of their own.** Any local user can run the door. A user can start a jail through the door
+  with the signed launcher of a release, and then join the user namespace of that jail with `setns`
+  from another program, with all capabilities in it. This needs no tracer.
 - **A tracer or a seccomp supervisor.** A user who starts the door can prepare its process before
   the door starts: attach with `ptrace`, or install a seccomp filter that sends the door's system
   calls to a supervisor process (seccomp user notification). Either one can take control of the door
