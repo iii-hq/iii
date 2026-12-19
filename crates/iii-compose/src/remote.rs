@@ -492,11 +492,15 @@ fn register_matching(daemon: &Arc<Daemon>, include: impl Fn(Operation) -> bool) 
         let daemon = Arc::clone(daemon);
         let function = format!("compose::{name}");
         let guard_name = name.to_string();
+        let function_id = function.clone();
 
-        let registration = RegisterFunction::new_async(move |request: ComposeRequest| {
+        let registration = RegisterFunction::new_async(move |input: Value| {
             let daemon = Arc::clone(&daemon);
             let guard_name = guard_name.clone();
+            let request = crate::request::decode::<ComposeRequest>(&function_id, input)
+                .map_err(invalid_request);
             async move {
+                let request = request?;
                 let Some(op) = reported_op(kind) else {
                     return dispatch(daemon, kind, guard_name, request).await;
                 };
@@ -2433,6 +2437,16 @@ fn compose_error(error: &ComposeError) -> Error {
     }
 }
 
+/// A `compose::*` request that does not decode. As a Remote error it carries no stacktrace.
+fn invalid_request(message: String) -> Error {
+    Error::Remote {
+        code: "INVALID_REQUEST".to_string(),
+        message,
+        stacktrace: None,
+        details: None,
+    }
+}
+
 /// Handler failures must be Remote to preserve TIMEOUT in the wire ErrorBody.
 fn read_timeout(_: tokio::time::error::Elapsed) -> Error {
     Error::Remote {
@@ -3135,6 +3149,40 @@ mod tests {
             .iter()
             .find(|(entry_id, _, _)| *entry_id == id)
             .unwrap_or_else(|| panic!("schema_table is missing {id}"))
+    }
+
+    /// The payload as the engine delivers it decodes, and one that does not decode is
+    /// `INVALID_REQUEST` with no stacktrace.
+    #[test]
+    fn a_compose_request_decodes_with_the_engine_caller_field() {
+        let caller = crate::request::ENGINE_CALLER_FIELD;
+        let request: ComposeRequest =
+            crate::request::decode("compose::ps", json!({ "file": "a.yaml", caller: "w" }))
+                .unwrap();
+        assert_eq!(request.file.as_deref(), Some("a.yaml"));
+
+        let error = crate::request::decode::<ComposeRequest>(
+            "compose::ps",
+            json!({ "tail": "abc", caller: "w" }),
+        )
+        .map_err(invalid_request)
+        .unwrap_err();
+        match error {
+            Error::Remote {
+                code,
+                message,
+                stacktrace,
+                ..
+            } => {
+                assert_eq!(code, "INVALID_REQUEST");
+                assert!(
+                    message.starts_with("the request of compose::ps is not valid: "),
+                    "{message}"
+                );
+                assert_eq!(stacktrace, None);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

@@ -1247,3 +1247,48 @@ containers:
     assert_eq!(decision["status"], "denied", "{decision}");
     assert_eq!(decision["error"]["details"]["grade_found"], "self-declared");
 }
+
+/// The payload as the engine delivers it: with its `_caller_worker_id`.
+#[test]
+fn the_request_decodes_with_the_engine_caller_field_and_refuses_a_real_unknown_field() {
+    let caller = crate::request::ENGINE_CALLER_FIELD;
+    for payload in [
+        json!({ caller: "550e8400-e29b-41d4-a716-446655440000" }),
+        json!({ "file": "a.yaml", "container": "web", caller: "w" }),
+    ] {
+        let request = super::super::decode_request::<TiersRequest>(FUNCTION_ID, payload.clone())
+            .unwrap_or_else(|error| panic!("{payload}: {error}"));
+        assert_eq!(request.file.as_deref(), payload["file"].as_str());
+        assert_eq!(request.container.as_deref(), payload["container"].as_str());
+    }
+
+    for (payload, needle) in [
+        (
+            json!({ "fil": "a.yaml", caller: "w" }),
+            "unknown field `fil`",
+        ),
+        (
+            json!({ "worker": "web", caller: "w" }),
+            "unknown field `worker`",
+        ),
+        (json!({ "container": 42, caller: "w" }), "invalid type"),
+    ] {
+        match super::super::decode_request::<TiersRequest>(FUNCTION_ID, payload.clone()) {
+            Err(iii_sdk::Error::Remote {
+                code,
+                message,
+                stacktrace,
+                ..
+            }) => {
+                assert_eq!(code, "FX_BAD_REQUEST", "{payload}");
+                assert!(
+                    message.starts_with("the request of fx::tiers is not valid: "),
+                    "{message}"
+                );
+                assert!(message.contains(needle), "{message}");
+                assert_eq!(stacktrace, None);
+            }
+            other => panic!("{payload}: {other:?}"),
+        }
+    }
+}

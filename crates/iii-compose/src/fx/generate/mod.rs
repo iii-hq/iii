@@ -809,9 +809,10 @@ static GENERATING: Mutex<()> = Mutex::new(());
 /// Registers `fx::generate` on the daemon's engine.
 pub fn register(daemon: &Arc<Daemon>) {
     let shared = Arc::clone(daemon);
-    let mut registration = RegisterFunction::new_async(move |request: GenerateRequest| {
+    let mut registration = RegisterFunction::new_async(move |input: Value| {
         let daemon = Arc::clone(&shared);
-        async move { handle(daemon, request).await }
+        let request = super::decode_request::<GenerateRequest>(FUNCTION_ID, input);
+        async move { handle(daemon, request?).await }
     })
     .description(DESCRIPTION)
     .metadata(json!({ "default_timeout_ms": 60_000, "idempotent": true }));

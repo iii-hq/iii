@@ -11,6 +11,9 @@ use schemars::{JsonSchema, r#gen::SchemaGenerator, schema::Schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+// Strict: an unknown field is refused. The handler decodes it with `crate::request::decode`,
+// which drops the field that the engine adds to each call. (Not a doc comment: it would be the
+// schema's description.)
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TiersRequest {

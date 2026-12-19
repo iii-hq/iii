@@ -50,6 +50,7 @@ pub mod ps;
 pub mod registry;
 pub mod remote;
 pub mod report;
+mod request;
 mod restart;
 pub mod sandbox;
 mod shutdown;

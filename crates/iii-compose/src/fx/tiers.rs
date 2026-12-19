@@ -283,9 +283,10 @@ fn denial_can_depend_on_payload(denial: &Denial, scopes: &[ScopeLimit]) -> bool 
 /// Register the read-only inspector with the Compose daemon.
 pub fn register(daemon: &Arc<Daemon>) {
     let shared = Arc::clone(daemon);
-    let mut registration = RegisterFunction::new_async(move |request: TiersRequest| {
+    let mut registration = RegisterFunction::new_async(move |input: Value| {
         let daemon = Arc::clone(&shared);
-        async move { handle(daemon, request).await }
+        let request = super::decode_request::<TiersRequest>(FUNCTION_ID, input);
+        async move { handle(daemon, request?).await }
     })
     .description(DESCRIPTION)
     .metadata(json!({"idempotent": true, "default_timeout_ms": 60_000}));

@@ -523,9 +523,10 @@ fn to_value(value: &Json) -> Value {
 /// Registers `fx::check` on the daemon's engine.
 pub fn register(daemon: &Arc<Daemon>) {
     let shared = Arc::clone(daemon);
-    let mut registration = RegisterFunction::new_async(move |request: CheckRequest| {
+    let mut registration = RegisterFunction::new_async(move |input: Value| {
         let daemon = Arc::clone(&shared);
-        async move { handle(daemon, request).await }
+        let request = decode_request::<CheckRequest>(FUNCTION_ID, input);
+        async move { handle(daemon, request?).await }
     })
     .description(DESCRIPTION)
     .metadata(json!({ "default_timeout_ms": TIMEOUT_MS, "idempotent": false }));
@@ -541,6 +542,15 @@ pub fn register(daemon: &Arc<Daemon>) {
         .engine()
         .client()
         .register_function(FUNCTION_ID, registration);
+}
+
+/// The payload of a call to an `fx::*` function as its request, without the engine's caller
+/// field (see [`crate::request`]). A request that does not decode is `FX_BAD_REQUEST`.
+pub(crate) fn decode_request<T: serde::de::DeserializeOwned>(
+    function_id: &str,
+    input: Value,
+) -> Result<T, iii_sdk::Error> {
+    crate::request::decode(function_id, input).map_err(|message| FxError::bad(message).to_remote())
 }
 
 /// The compose file of the daemon (D5), unless the request names one (`file`).
@@ -713,6 +723,60 @@ async fn cancelled(operation: &Operation) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `fx::check` and `fx::generate` take the payload as the engine delivers it, and a request
+    /// that does not decode is `FX_BAD_REQUEST` with no stacktrace.
+    #[test]
+    fn the_requests_decode_with_the_engine_caller_field() {
+        let caller = crate::request::ENGINE_CALLER_FIELD;
+        let check: CheckRequest =
+            decode_request(FUNCTION_ID, json!({ "path": "./state", caller: "w" })).unwrap();
+        assert_eq!(check.path, "./state");
+        let generate: generate::GenerateRequest = decode_request(
+            generate::FUNCTION_ID,
+            json!({ "target": "rust", caller: "w" }),
+        )
+        .unwrap();
+        assert_eq!(generate.target, "rust");
+
+        let bad = [
+            (
+                FUNCTION_ID,
+                decode_request::<CheckRequest>(
+                    FUNCTION_ID,
+                    json!({ "verify": "maybe", caller: "w" }),
+                )
+                .map(drop),
+            ),
+            (
+                generate::FUNCTION_ID,
+                decode_request::<generate::GenerateRequest>(
+                    generate::FUNCTION_ID,
+                    json!({ "verify": "maybe", caller: "w" }),
+                )
+                .map(drop),
+            ),
+        ];
+        for (function_id, result) in bad {
+            match result {
+                Err(iii_sdk::Error::Remote {
+                    code,
+                    message,
+                    stacktrace,
+                    ..
+                }) => {
+                    assert_eq!(code, "FX_BAD_REQUEST");
+                    assert!(
+                        message
+                            .starts_with(&format!("the request of {function_id} is not valid: ")),
+                        "{message}"
+                    );
+                    assert_eq!(stacktrace, None);
+                }
+                other => panic!("{function_id}: {other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn a_failed_write_leaves_no_temp_file() {
