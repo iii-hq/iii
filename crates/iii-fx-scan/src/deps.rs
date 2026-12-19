@@ -65,6 +65,26 @@ fn repository(folder: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// `declared` (a path of a Cargo.toml, with `/` or `\\`) from the folder `from`,
+/// as cargo joins it: with no `.`, and each `..` taken out with the name before it.
+/// Each part is pushed alone: a real Windows path (`\\?\\C:\\w`) reads no `/`.
+fn join(from: &Path, declared: &str) -> PathBuf {
+    if Path::new(declared).is_absolute() {
+        return lexical(Path::new(declared));
+    }
+    let mut out = from.to_path_buf();
+    for part in declared.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            part => out.push(part),
+        }
+    }
+    out
+}
+
 /// `path` with no `.`, and each `..` taken out with the name before it, as
 /// cargo joins the path of a dependency.
 fn lexical(path: &Path) -> PathBuf {
@@ -121,7 +141,7 @@ fn workspace_of(
         .and_then(|p| p.get("workspace"))
         .and_then(toml::Value::as_str);
     if let Some(named) = named {
-        let Ok(root) = fs::canonicalize(lexical(&dir.join(named))) else {
+        let Ok(root) = fs::canonicalize(join(dir, named)) else {
             return Ok(None);
         };
         let file = root.join("Cargo.toml");
@@ -209,7 +229,7 @@ pub(crate) fn path_dependencies(folder: &Path) -> Result<Vec<Dependency>> {
                 None => continue, // a registry or git dependency
             };
             // Its real folder, in the repository: a link out of it is not followed.
-            let Ok(real) = fs::canonicalize(lexical(&from.join(&declared))) else {
+            let Ok(real) = fs::canonicalize(join(&from, &declared)) else {
                 continue;
             };
             // A folder that the scan skips in a worker, on the way from the worker:

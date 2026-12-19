@@ -1701,6 +1701,7 @@ mod tests {
     /// worker folder: `/w/crates/x/src/lib.rs`. A Rust file of the build, by
     /// its exact path, keeps its lines, named from the real folder as the scan
     /// names it; another name out of the folder is left out, with no error.
+    #[cfg(unix)]
     #[test]
     fn llvm_reads_a_path_dependency_by_its_own_path() {
         let work = tempfile::tempdir().unwrap();
