@@ -5,7 +5,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 project=$here/../project
 
 # bash -n parses its first file only: one call per script.
-for script in build.sh collect-logs.sh selftest.sh; do
+for script in build.sh collect-logs.sh selftest.sh sign.sh; do
   bash -n "$here/$script"
 done
 # Parse every Python file without writing __pycache__.

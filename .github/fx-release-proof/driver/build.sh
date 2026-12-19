@@ -4,12 +4,15 @@
 # usage: build.sh <iii-src> <workers-src> <out-dir>
 #   <iii-src>      iii checkout (engine + Compose, Python SDK)
 #   <workers-src>  iii-hq/workers checkout (sandbox-libkrun, iii-jail)
-#   <out-dir>      gets bin/iii, adapter/sandbox-libkrun, adapter/iii-jail.built, wheels/*.whl,
-#                  fxproof/fxthread, build.json
+#   <out-dir>      gets bin/iii, adapter/sandbox-libkrun, adapter/iii-jail.built,
+#                  adapter/iii-door.built, wheels/*.whl, fxproof/fxthread, build.json (with
+#                  door_epoch, the EPOCH of iii-door that the proof signs the payloads of the door
+#                  with, as the release does)
 #
 # The adapter is built as the release builds it (.deploy/workers.yaml of workers: features
 # embed-init and embed-libkrunfw, scripts/build-init.sh first, the toolchain of
-# rust-toolchain.toml). FXPROOF_PROFILE: `fast` (default: release without LTO, to fit the job
+# rust-toolchain.toml, III_RELEASE_BUILD=1 as deployment_train.py sets it: no dev self-sign, so
+# the adapter needs its signature files as a release does). FXPROOF_PROFILE: `fast` (default: release without LTO, to fit the job
 # time), `release` (the release profile as is) or `debug`. Run on a disposable runner only.
 set -euo pipefail
 
@@ -50,16 +53,20 @@ install -m 0755 "$iii_src/target/$dir/iii" "$out/bin/iii"
 iii_toolchain=$(rustc +stable --version)
 echo "::endgroup::"
 
-echo "::group::adapter (sandbox-libkrun, iii-jail)"
+echo "::group::adapter (sandbox-libkrun, iii-jail, iii-door)"
 (
   cd "$workers_src/sandbox-libkrun"
+  export III_RELEASE_BUILD=1
   BUILD_TARGET="$arch-unknown-linux-gnu" bash scripts/build-init.sh
   cargo build --locked --features "$features" --bin sandbox-libkrun "${cargo_profile[@]}"
 )
 target=${CARGO_TARGET_DIR:-$workers_src/sandbox-libkrun/target}
 install -m 0755 "$target/$dir/sandbox-libkrun" "$out/adapter/sandbox-libkrun"
-# The adapter writes iii-jail beside itself at run time; this copy is for the build record only.
+# The adapter writes iii-jail beside itself at run time and runs its embedded copy through the
+# door: this copy is the payload that the proof signs (role jail), and the build record.
 install -m 0644 "$target/$arch-unknown-linux-musl/release/iii-jail" "$out/adapter/iii-jail.built"
+# The door that the adapter embeds and writes beside itself (the root step installs it): a record.
+install -m 0644 "$target/$arch-unknown-linux-musl/release/iii-door" "$out/adapter/iii-door.built"
 echo "::endgroup::"
 
 echo "::group::fxthread (static musl, one thread)"
@@ -76,8 +83,18 @@ python3 -m pip wheel --no-deps --wheel-dir "$out/wheels" \
 echo "::endgroup::"
 
 python3 -I - "$out" "$iii_src" "$workers_src" "$profile" "$features" "$iii_toolchain" "$workers_toolchain" <<'PY'
-import hashlib, json, os, subprocess, sys
+import hashlib, json, os, re, subprocess, sys
 out, iii_src, workers_src, profile, features, iii_tc, workers_tc = sys.argv[1:]
+def door_epoch():
+    # The release signs at the EPOCH of the source commit; null when the commit has no door.
+    try:
+        with open(os.path.join(workers_src, "sandbox-libkrun", "crates", "iii-door", "EPOCH")) as handle:
+            text = handle.read().strip()
+    except FileNotFoundError:
+        return None
+    if not re.fullmatch(r"0|[1-9][0-9]{0,9}", text) or int(text) > 0xFFFFFFFF:
+        sys.exit(f"build.sh: iii-door EPOCH is not a u32: {text!r}")
+    return int(text)
 def sha(path):
     with open(path, "rb") as handle:
         return hashlib.sha256(handle.read()).hexdigest()
@@ -89,7 +106,7 @@ for root, _, names in os.walk(out):
         path = os.path.join(root, name)
         if name != "build.json":
             files[os.path.relpath(path, out)] = sha(path)
-record = {"iii": head(iii_src), "workers": head(workers_src), "profile": profile,
+record = {"iii": head(iii_src), "workers": head(workers_src), "profile": profile, "door_epoch": door_epoch(),
           "toolchains": {"iii": iii_tc, "workers": workers_tc}, "adapter_features": features,
           "arch": os.uname().machine, "sha256": files}
 with open(os.path.join(out, "build.json"), "w") as handle:

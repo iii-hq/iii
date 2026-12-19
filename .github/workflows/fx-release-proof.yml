@@ -9,7 +9,8 @@
 #     only for a workflow file on the default branch.
 #   - a push to a branch named fx-release-proof/**. A push has no inputs: the refs are
 #     PUSH_III_REF, PUSH_WORKERS_REF and PUSH_STATE_VERSION below; edit them on the pushed branch.
-# No secret, no paid or self-hosted runner, read-only token.
+# No secret, no paid or self-hosted runner, read-only token. The root step (`iii-door install`)
+# trusts a signing key that each proof job makes and deletes (driver/sign.sh).
 name: fx release proof
 
 on:
