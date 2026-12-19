@@ -34,6 +34,7 @@ def client():
     sdk = III.__new__(III)
     sdk._fatal_error = None
     sdk._queue = []
+    sdk._held_sends = {}
     sdk._ws = SimpleNamespace(state=SimpleNamespace(name="OPEN"), send=AsyncMock())
     # observe state (a bare instance skips __init__)
     sdk._functions = {}

@@ -270,6 +270,7 @@ def test_pending_entry_released_when_send_does_not_complete(failure: str) -> Non
         client._options = InitOptions()
         client._fatal_error = None
         client._pending = {}
+        client._held_sends = {}
         client._loop = asyncio.get_running_loop()
         client._inject_traceparent = lambda: None
         client._inject_baggage = lambda: None

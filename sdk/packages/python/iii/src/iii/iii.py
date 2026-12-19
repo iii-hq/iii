@@ -768,6 +768,9 @@ class III:
         # Bytes of frames handed to the socket and not written yet, and their writes.
         self._inflight_bytes = 0
         self._frame_sends: set[asyncio.Future[Any]] = set()
+        # The writes of calls held for a WorkerRegistered, by invocation id: the
+        # caller that stops waiting cancels its write if still pending.
+        self._held_sends: dict[str, asyncio.Future[None]] = {}
         # User callbacks that must not run on the event loop (observer state
         # listeners): one thread, so they run in order.
         self._callbacks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="iii-callbacks")
@@ -1363,9 +1366,20 @@ class III:
                 and isinstance(invocation_id, str) and invocation_id not in self._pending
             ):
                 continue  # the caller stopped waiting (timeout, cancel): not sent late
-            elif self._send_frame(self._prepare_json(frame), self._held_frame_failed(frame)) is None:
+            elif (send := self._send_frame(self._prepare_json(frame), self._held_frame_failed(frame))) is None:
                 self._queue[:0] = pending[index:]  # closed: the next connection sends them
                 return
+            elif frame.get("type") == MessageType.INVOKE_FUNCTION.value and isinstance(invocation_id, str):
+                self._track_held_send(invocation_id, send)
+
+    def _track_held_send(self, invocation_id: str, send: asyncio.Future[None]) -> None:
+        self._held_sends[invocation_id] = send
+
+        def done(_: asyncio.Future[None]) -> None:
+            if self._held_sends.get(invocation_id) is send:
+                del self._held_sends[invocation_id]
+
+        send.add_done_callback(done)
 
     def _held_frame_failed(self, frame: dict[str, Any]) -> Callable[[BaseException], None]:
         def failed(error: BaseException) -> None:
@@ -2012,8 +2026,11 @@ class III:
             return None
         size = len(data.encode("utf-8", "surrogatepass"))
         self._inflight_bytes += size
+        started = False
 
         async def send() -> None:
+            nonlocal started
+            started = True
             try:
                 await self._send_json(ws, data)
             except Exception as error:
@@ -2025,8 +2042,13 @@ class III:
             if on_sent is not None:
                 on_sent()
 
+        def cancelled_before_it_ran(_: asyncio.Future[None]) -> None:
+            if not started:  # send() never ran, nor its finally
+                self._inflight_bytes -= size
+
         task = asyncio.ensure_future(send())
         self._frame_sends.add(task)
+        task.add_done_callback(cancelled_before_it_ran)
         task.add_done_callback(self._frame_sends.discard)
         task.add_done_callback(self._background_done)
         return task
@@ -3861,6 +3883,9 @@ class III:
             # (e.g. an outer asyncio.wait_for shorter than this timeout), so a
             # late result finds nothing left to settle.
             self._pending.pop(invocation_id, None)
+            held_send = self._held_sends.pop(invocation_id, None)
+            if held_send is not None and not held_send.done():
+                held_send.cancel()  # a held write still waiting: not sent late
             if not future.done():
                 future.cancel()
             elif not future.cancelled():

@@ -9,7 +9,7 @@ second time with one: two ``registerfunction`` frames of one id on one socket
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import Any, cast
 
 import websockets
 from iii_helpers.observability import ReconnectionConfig
@@ -221,3 +221,70 @@ def test_refused_registration_is_not_sent_again_by_a_call(engine_factory, connec
         assert client.call({"function_id": NAME, "payload": {}, "timeout_ms": 5000}) == NAME
     settle(client, engine)
     assert len(sent(engine, 0)) == 1
+
+
+def test_held_call_whose_caller_timed_out_is_not_written_late(engine_factory, connect) -> None:
+    # The held call waits behind its registration's write (as behind a fragmented
+    # message); the caller times out meanwhile.
+    engine = engine_factory("silent")
+    engine.on_frame = answer_calls
+    client = connect(engine, wait_registered=False)
+    client.register_function(NAME, lambda _: None)
+    loop_barrier(client)
+    real_send_json = client._send_json
+    one_at_a_time = asyncio.Lock()
+    release = asyncio.Event()
+
+    async def slow_registration(ws: Any, payload: str) -> None:
+        async with one_at_a_time:
+            if '"registerfunction"' in payload:
+                await release.wait()
+            await real_send_json(ws, payload)
+
+    client._send_json = slow_registration  # type: ignore[method-assign]
+    own = asyncio.run_coroutine_threadsafe(
+        client.call_async({"function_id": NAME, "payload": {}, "timeout_ms": 2000}), client._loop
+    )
+    loop_barrier(client)
+    hello(engine, FEATURES)
+    # The write was scheduled while the caller waited.
+    wait_until(lambda: client._held_sends, what="the held write")
+    try:
+        own.result(5)
+        raise AssertionError("the call did not time out")
+    except Exception as error:  # noqa: BLE001
+        assert getattr(error, "code", None) == "TIMEOUT", error
+    client._loop.call_soon_threadsafe(release.set)
+    wait_until(lambda: sent(engine, 0), what="the registration")
+    settle(client, engine)
+    assert not calls_to(engine, NAME, 0)
+
+
+def test_held_write_cancelled_before_it_ran_frees_its_bytes(engine_factory, connect) -> None:
+    # The caller stops in the loop step of the hello: its held write is
+    # cancelled before it starts, and its bytes no longer count as unsent.
+    engine = engine_factory("silent")
+    engine.on_frame = answer_calls
+    client = connect(engine, wait_registered=False)
+    client.register_function(NAME, lambda _: None)
+    loop_barrier(client)
+    caller: dict[str, asyncio.Task[Any]] = {}
+
+    async def call() -> Any:
+        caller["task"] = cast(asyncio.Task[Any], asyncio.current_task())
+        return await client.call_async({"function_id": NAME, "payload": {}, "timeout_ms": 5000})
+
+    own = asyncio.run_coroutine_threadsafe(call(), client._loop)
+    loop_barrier(client)
+    real_flush = client._flush_after_hello
+
+    def cancel_then_flush() -> None:
+        caller["task"].cancel()
+        real_flush()
+
+    client._flush_after_hello = cancel_then_flush  # type: ignore[method-assign]
+    hello(engine, FEATURES)
+    wait_until(lambda: own.done(), what="the cancelled caller")
+    settle(client, engine)
+    assert not calls_to(engine, NAME, 0)
+    assert client._inflight_bytes == 0
