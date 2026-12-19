@@ -2049,15 +2049,21 @@ async fn await_ready(
         .iter()
         .map(|tier| tier.name().as_str().to_string())
         .collect();
-    let ready = ctx.engine.wait_until_ready(
-        ctx.project_namespace,
-        key,
-        child,
-        container.startup_timeout,
-        baseline,
-        ctx.logs.dir(),
-        &tiers,
-    );
+    let ready = async {
+        ctx.engine
+            .wait_until_ready(
+                ctx.project_namespace,
+                key,
+                child,
+                container.startup_timeout,
+                baseline,
+                ctx.logs.dir(),
+                &tiers,
+            )
+            .await?;
+        crate::sandbox::await_adapter_functions(ctx, key).await;
+        Ok::<(), ComposeError>(())
+    };
     let failure = match shutdown {
         Some(signal) => tokio::select! {
             biased;

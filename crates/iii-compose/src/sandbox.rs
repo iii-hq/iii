@@ -1492,6 +1492,51 @@ fn boot_probe(ctx: &LifecycleCtx<'_>, key: &str) -> VmRecord {
     }
 }
 
+/// The functions of an adapter that Compose calls as soon as the adapter is ready.
+const CALLED_WHEN_READY: [&str; 3] = [contract::ADAPTER_INFO_SUFFIX, WORKER_STATUS, WORKER_STOP];
+
+/// When container `key` is the project's adapter, waits up to [`INFO_RETRY`] for it to register
+/// the functions that Compose calls as soon as it is ready: a worker is ready once it connects,
+/// and an adapter registers its functions one by one after that. The daemon log names one still
+/// not registered then, and each call of it waits again (see [`until_registered`]).
+pub(crate) async fn await_adapter_functions(ctx: &LifecycleCtx<'_>, key: &str) {
+    let adapter = adapter_name(ctx.file);
+    if !matches!(adapter_key(ctx.file, adapter), Ok(Some(found)) if found == key) {
+        return;
+    }
+    let wanted: Vec<String> = CALLED_WHEN_READY
+        .iter()
+        .map(|suffix| adapter_function_id(adapter, suffix))
+        .collect();
+    let deadline = tokio::time::Instant::now() + INFO_RETRY;
+    loop {
+        // No answer from the engine: each call waits for itself.
+        let Ok(missing) = ctx
+            .engine
+            .unregistered(ctx.project_namespace, key, &wanted)
+            .await
+        else {
+            return;
+        };
+        if missing.is_empty() {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            crate::report::daemon_line(
+                &format!(
+                    "{key}: the adapter has not registered {} {}s after it connected; each call \
+                     of Compose waits for it again",
+                    missing.join(", "),
+                    INFO_RETRY.as_secs()
+                ),
+                true,
+            );
+            return;
+        }
+        tokio::time::sleep(REGISTER_POLL).await;
+    }
+}
+
 /// The boot of container `key`, one that [`runs_own_vm`], that is running at its adapter: the VM
 /// outlived the `iii call sandbox::start` that ran it, and the next one reattaches. Its guest is not a
 /// stranger holding the worker's name. A boot still preparing cannot hold that name yet.
@@ -3825,6 +3870,100 @@ pub(crate) mod tests {
             ),
             "web: no engine connection for sandbox-libkrun::worker::start; waiting up to 4s \
              for it to come back"
+        );
+    }
+
+    /// [`await_adapter_functions`] of container `key` in [`vm_project`], whose adapter is `sb`,
+    /// against an engine whose `engine::functions::list` gives `listed(ask)`. How many lists it
+    /// asked, and the daemon lines it printed.
+    async fn adapter_functions_wait(
+        key: &str,
+        listed: impl Fn(usize) -> Vec<&'static str> + Send + Sync + 'static,
+    ) -> (usize, Vec<String>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asks = std::sync::Arc::new(AtomicUsize::new(0));
+        let asked = asks.clone();
+        let (url, _called) = fake_engine_url(move |function, _| match function {
+            "engine::functions::list" => {
+                let functions = listed(asked.fetch_add(1, Ordering::SeqCst))
+                    .into_iter()
+                    .map(|id| serde_json::json!({ "function_id": id, "worker_name": "sb", "namespace": "shop" }))
+                    .collect::<Vec<_>>();
+                answered(serde_json::json!({ "functions": functions }))
+            }
+            _ => not_found(),
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = vm_project(dir.path());
+        let engine = EngineClient::connect(&url, "t", "t");
+        while !engine.is_connected() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (shutdown, post_runs, diagnostics) = Default::default();
+        let logs = crate::logs::LogStore::open(dir.path().join("logs")).unwrap();
+        let ctx = LifecycleCtx {
+            shutdown: &shutdown,
+            file: &file,
+            engine: &engine,
+            post_runs: &post_runs,
+            compose_namespace: "t",
+            project_namespace: "shop",
+            engine_url: &url,
+            package_cache: dir.path(),
+            logs: &logs,
+            state_dir: dir.path(),
+            sandbox_token: "t",
+            empty_env_diagnostics: &diagnostics,
+            legacy_vms: &Default::default(),
+        };
+        let ((), lines) =
+            crate::report::capture_daemon_lines(await_adapter_functions(&ctx, key)).await;
+        (asks.load(Ordering::SeqCst), lines)
+    }
+
+    /// Compose reports a worker ready once it connects, and an adapter registers its functions
+    /// one by one after that: the adapter is ready once it registered those that Compose calls
+    /// at once. Another container does not wait.
+    #[tokio::test]
+    async fn an_adapter_is_ready_once_it_registers_the_functions_compose_calls() {
+        let (asks, lines) = adapter_functions_wait("sb", |ask| {
+            let mut listed = vec![
+                "sandbox-libkrun::adapter::info",
+                "sandbox-libkrun::worker::status",
+            ];
+            // `worker::stop` registers after the third list.
+            if ask >= 3 {
+                listed.push("sandbox-libkrun::worker::stop");
+            }
+            listed
+        })
+        .await;
+        assert_eq!((asks, lines), (4, Vec::new()));
+
+        let (asks, _) = adapter_functions_wait("app", |_| Vec::new()).await;
+        assert_eq!(asks, 0);
+    }
+
+    /// The wait is bounded: an adapter that never registers a function that Compose calls is
+    /// ready after [`INFO_RETRY`], and the daemon log names the function.
+    #[tokio::test]
+    async fn an_adapter_that_never_registers_a_called_function_is_named() {
+        let began = std::time::Instant::now();
+        let (asks, lines) = adapter_functions_wait("sb", |_| {
+            vec![
+                "sandbox-libkrun::adapter::info",
+                "sandbox-libkrun::worker::status",
+            ]
+        })
+        .await;
+        assert!(began.elapsed() >= INFO_RETRY);
+        assert!(asks > 1);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0]
+                .starts_with("sb: the adapter has not registered sandbox-libkrun::worker::stop"),
+            "{lines:?}"
         );
     }
 

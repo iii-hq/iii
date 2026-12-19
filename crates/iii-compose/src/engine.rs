@@ -582,6 +582,25 @@ impl EngineClient {
             .collect())
     }
 
+    /// The ids of `functions` that worker `container` has not registered in `namespace`.
+    pub(crate) async fn unregistered(
+        &self,
+        namespace: &str,
+        container: &str,
+        functions: &[String],
+    ) -> Result<Vec<String>> {
+        let registered = self.functions_of(container).await?;
+        Ok(functions
+            .iter()
+            .filter(|id| {
+                !registered
+                    .iter()
+                    .any(|(found, found_in)| found == *id && found_in == namespace)
+            })
+            .cloned()
+            .collect())
+    }
+
     /// A function owned by `container` that is registered somewhere other than
     /// `namespace`, if there is one.
     ///
