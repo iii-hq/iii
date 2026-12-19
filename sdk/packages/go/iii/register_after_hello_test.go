@@ -3,7 +3,9 @@ package iii
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -814,5 +816,34 @@ func TestWriterGivesBackUntriedOutboundCall(t *testing.T) {
 	c.observeMu.Unlock()
 	if !kept || !waiting {
 		t.Fatalf("call back in the offline buffer %v, caller waiting %v", kept, waiting)
+	}
+}
+
+// A registration that fits only without a publication_id is refused when it is
+// made: an engine with fx.publication.v1 gets no frame of it without the id.
+func TestRegistrationLeavesRoomForThePublicationID(t *testing.T) {
+	c := New("ws://127.0.0.1:0")
+	t.Cleanup(func() { _ = c.Close() })
+	const id = "size::tagged"
+	described := func(n int) RegisterFunctionOptions {
+		return RegisterFunctionOptions{Description: strings.Repeat("x", n)}
+	}
+	msg, err := registerFunctionMessage("RegisterFunction", id, described(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame, err := prepareJSON(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 10 bytes under the limit without the id
+	opts := described(maxJSONMessageBytes - 10 - len(frame) + 1)
+	_, err = c.RegisterFunction(id, echoHandler, opts)
+	var sizeErr *InvocationError
+	if !errors.As(err, &sizeErr) || sizeErr.Code != "payload_too_large" {
+		t.Fatalf("registration error = %v, want payload_too_large", err)
+	}
+	if c.functionObservers(id) != nil {
+		t.Fatal("the refused registration was kept")
 	}
 }

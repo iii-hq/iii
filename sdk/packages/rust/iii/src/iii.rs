@@ -123,6 +123,23 @@ mod json_size_tests {
         );
     }
 
+    #[test]
+    fn a_registration_without_room_for_its_publication_id_is_refused() {
+        let sdk = IIIClient::new("ws://127.0.0.1:0");
+        sdk.inner.running.store(true, Ordering::SeqCst);
+        let described = |n: usize| {
+            RegisterFunctionMessage::with_id("size::tagged".into()).with_description("x".repeat(n))
+        };
+        let base = serde_json::to_string(&described(0).to_message())
+            .unwrap()
+            .len();
+        // 10 bytes under the limit without the id
+        let message = described(MAX_JSON_MESSAGE_BYTES - 10 - base);
+        assert!(IIIClient::prepare_envelope(&message.to_message()).is_ok());
+        sdk.register_function_inner(message, None);
+        assert!(sdk.inner.functions.lock_or_recover().is_empty());
+    }
+
     #[tokio::test]
     async fn a_published_policy_call_cannot_enter_the_queue_after_shutdown() {
         let sdk = IIIClient::new("ws://127.0.0.1:0");
@@ -2971,7 +2988,16 @@ impl IIIClient {
                 .with_function_policy(function_policy),
             )
         };
-        let envelope = match Self::prepare_envelope(&message.to_message()) {
+        // After the hello of an engine with `fx.publication.v1` the
+        // registration goes out only with a `publication_id`: it must fit
+        // with one.
+        let mut tagged = message.to_message();
+        if let Message::RegisterFunction { publication_id, .. } = &mut tagged {
+            *publication_id = Some(Uuid::nil());
+        }
+        let envelope = match Self::prepare_envelope(&tagged)
+            .and_then(|_| Self::prepare_envelope(&message.to_message()))
+        {
             Ok(envelope) => envelope,
             Err(error) => {
                 tracing::warn!(error = %error, "Function registration rejected locally");

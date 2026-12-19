@@ -690,6 +690,11 @@ func (c *Client) storeFunction(name, id string, msg *RegisterFunctionMessage, ha
 	if err != nil {
 		return nil, err
 	}
+	// After the hello of an engine with fx.publication.v1 this frame goes out only
+	// with a publication_id: it must fit with one.
+	if _, err := publicationFrame(frame, uuid.Nil.String()); err != nil {
+		return nil, err
+	}
 	policy := len(msg.Bound) != 0 || hasFunctionRefSchema(msg.RequestFormat)
 	// Policy-bearing functions must reach the engine to check their input contract.
 	// A function without a local handler (RegisterHTTPFunction) never runs in-process.

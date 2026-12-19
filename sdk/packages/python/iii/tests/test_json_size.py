@@ -22,7 +22,7 @@ from iii.iii import (
     _ObserveHost,
 )
 
-from iii.iii_types import CallActionVoid
+from iii.iii_types import CallActionVoid, RegisterFunctionMessage
 
 
 def compact(value):
@@ -972,4 +972,18 @@ def test_a_registration_too_large_to_send_is_refused_and_not_kept():
     with pytest.raises(InvocationError, match="payload_too_large"):
         sdk.register_function("size::huge", lambda value: value, description="x" * (_MAX_JSON_OUTBOUND_BYTES + 1))
     assert "size::huge" not in sdk._functions
+    assert sdk._queue == []
+
+
+def test_a_registration_without_room_for_its_publication_id_is_refused():
+    # After the hello of an engine with fx.publication.v1 its only frame carries the id.
+    sdk = registration_client()
+    base = len(compact({"type": "registerfunction", "id": "size::tagged", "description": ""}).encode())
+    description = "x" * (_MAX_JSON_OUTBOUND_BYTES - 10 - base)  # 10 bytes under the limit without the id
+    assert len(sdk._prepare_json(RegisterFunctionMessage(id="size::tagged", description=description))) < (
+        _MAX_JSON_OUTBOUND_BYTES
+    )
+    with pytest.raises(InvocationError, match="payload_too_large"):
+        sdk.register_function("size::tagged", lambda value: value, description=description)
+    assert "size::tagged" not in sdk._functions
     assert sdk._queue == []

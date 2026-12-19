@@ -170,6 +170,8 @@ _MAX_JSON_FRAME_BYTES = 16 * 1024 * 1024
 # Outbound and inbound JSON message limit (67,108,864 bytes).
 _MAX_JSON_OUTBOUND_BYTES = 64 * 1024 * 1024
 _MAX_JSON_MESSAGE_BYTES = 64 * 1024 * 1024
+# A publication_id of the length of every one: a registration must fit with it.
+_PUBLICATION_ID_SIZE_PROBE = "00000000-0000-0000-0000-000000000000"
 # Python websockets takes strings per fragment, so boundaries are UTF-8 safe.
 _JSON_FRAGMENT_BYTES = 1024 * 1024
 
@@ -2880,7 +2882,9 @@ class III:
         )
         # Isolate retained JSON fields from later caller mutations.
         msg = msg.model_copy(deep=True)
-        self._prepare_json(msg)
+        # After the hello of an engine with fx.publication.v1 it goes out only
+        # with a publication_id: it must fit with one.
+        self._prepare_json(msg.model_copy(update={"publication_id": _PUBLICATION_ID_SIZE_PROBE}))
         needs_v2 = resolved_args_format is not None or private or not observable
         # Inspect JSON arrays and aliases as the engine receives them. A Python
         # tuple under a schema applicator has the same wire form as a list.
