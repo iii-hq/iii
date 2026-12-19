@@ -2166,8 +2166,22 @@ pub(crate) fn holds_unconfirmed_stop(record: Option<&ChildRecord>) -> bool {
             && record
                 .last_error
                 .as_deref()
-                .is_some_and(|error| error.contains(crate::fx::seal::checks::STOP_UNCONFIRMED))
+                .is_some_and(names_unconfirmed_stop)
     })
+}
+
+/// iii fx: whether the text of a `last_error` says that a sealed stop was not confirmed, as
+/// Compose writes it: the code first (`FX_SEAL_STOP_UNCONFIRMED: ...`, also after
+/// `container '<key>': sealed start: `), or the end that [`boot_may_still_run`] adds. The code
+/// inside another message, such as a name that a refusal quotes, is not.
+fn names_unconfirmed_stop(error: &str) -> bool {
+    let head = error
+        .strip_prefix("container '")
+        .and_then(|rest| rest.split_once("': sealed start: "))
+        .map_or(error, |(_, rest)| rest);
+    head.strip_prefix(crate::fx::seal::checks::STOP_UNCONFIRMED)
+        .is_some_and(|rest| rest.starts_with(':'))
+        || error.ends_with(&boot_may_still_run_text())
 }
 
 /// iii fx: settles a sealed stop of container `key` that the adapter did not confirm: stops the
@@ -3984,6 +3998,48 @@ containers:
             &boot_may_still_run(failed(START_REFUSED)),
         );
         assert!(holds_unconfirmed_stop(records.get("api")), "{records:?}");
+    }
+
+    /// iii fx: only the code where Compose writes it holds a stop: not the same text as a name
+    /// inside another refusal, such as an env name that `FX_SEAL_OPERATOR_PLANE` quotes.
+    #[test]
+    fn a_quoted_code_in_a_refusal_holds_no_stop() {
+        use crate::fx::seal::checks::{OPERATOR_PLANE, Refusal, START_REFUSED, STOP_UNCONFIRMED};
+        let failed = |error: String| ChildRecord {
+            pid: None,
+            birth: None,
+            vm: None,
+            status: ChildStatus::Failed,
+            started_at: 0,
+            last_error: Some(error),
+            sealed_run: None,
+            last_sealed_run: None,
+        };
+        let refusal =
+            |code, reason: String| sealed_refusal("api", Refusal::new(code, reason)).to_string();
+        let quoted = refusal(
+            OPERATOR_PLANE,
+            format!(
+                "1 destination(s) of the seal reach the engine or the host's loopback: \
+                 localhost:5432 from env {STOP_UNCONFIRMED} (the host's loopback). A sealed \
+                 worker reaches the engine through its sealed listener only"
+            ),
+        );
+        assert!(!holds_unconfirmed_stop(Some(&failed(quoted))));
+        for held in [
+            refusal(STOP_UNCONFIRMED, "the attempt failed".into()),
+            refusal(
+                START_REFUSED,
+                format!("no answer{}", boot_may_still_run_text()),
+            ),
+            format!("{STOP_UNCONFIRMED}: the adapter did not confirm the stop"),
+            format!("{START_REFUSED}: no answer; {STOP_UNCONFIRMED}: the boot may still run"),
+        ] {
+            assert!(
+                holds_unconfirmed_stop(Some(&failed(held.clone()))),
+                "{held}"
+            );
+        }
     }
 
     /// iii fx: a boot that may still run fails the operation for any container, as an

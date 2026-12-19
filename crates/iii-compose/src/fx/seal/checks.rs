@@ -5,14 +5,19 @@
 // See LICENSE and PATENTS files for details.
 
 //! What a compiled seal must also pass before a sealed start (R7 task 6): the mount sets and
-//! network limits the adapter takes, and the operator plane, which no seal grants. A refusal
-//! names no host, port or path: a value of the seal can come from a secret.
+//! network limits the adapter takes, and the operator plane, which no seal grants. A value of
+//! the seal can come from a secret: a refusal names no path, and no host or port, except the
+//! operator plane refusal. That one names the host and port of each destination it refuses,
+//! and the env name or configuration key it comes from, so the operator can find it; never the
+//! rest of the value (scheme, user, password, path, query, fragment).
 
 use std::net::{IpAddr, Ipv6Addr};
 
 use iii_sandbox_contract::{
     SEALED_ENGINE_GATEWAY, SealDestination, SealLimits, SealMount, SealMountKind,
 };
+
+use super::AddressSources;
 
 /// Most destinations the adapter's network seal takes.
 pub const MAX_DESTINATIONS: usize = 4096;
@@ -88,7 +93,8 @@ pub const PERMANENT: [&str; 16] = [
 ];
 
 /// Why a sealed start does not go on. `code` is one of the constants of this module or an
-/// engine control code; `reason` holds no value of the seal.
+/// engine control code; `reason` holds no value of the seal, but the host and port of each
+/// destination of an [`OPERATOR_PLANE`] refusal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     pub code: &'static str,
@@ -169,39 +175,89 @@ pub fn network_limits(network: &[SealDestination]) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Most refused destinations that an operator plane refusal lists; it counts the others.
+const MAX_LISTED: usize = 8;
+/// Most sources of one refused destination that the refusal names; it counts the others.
+const MAX_SOURCES: usize = 4;
+
+/// Why a destination reaches the engine or the host's loopback, or `None`.
+fn plane_reason(destination: &SealDestination, listener_ports: &[u16]) -> Option<&'static str> {
+    let host = destination.host.as_str();
+    let ip = host.parse::<IpAddr>().ok();
+    if host == SEALED_ENGINE_GATEWAY {
+        Some("the engine gateway of a sealed guest")
+    } else if host == "localhost"
+        || host.ends_with(".localhost")
+        || ip.is_some_and(|ip| ip.is_loopback())
+    {
+        Some("the host's loopback")
+    } else if ip.is_some_and(|ip| ip.is_unspecified()) {
+        Some("an unspecified address, which reaches the host")
+    } else if listener_ports.contains(&destination.port.get()) {
+        Some("a listener port of the engine")
+    } else {
+        None
+    }
+}
+
 /// No destination but `engine` reaches the engine or the host's loopback: not the gateway at
 /// any port, not a loopback or unspecified address, not `localhost`, and not a port of a
 /// listener of the engine other than the sealed one, on any host (the main listener binds every
-/// address by default, and a name can resolve to the host).
+/// address by default, and a name can resolve to the host). The refusal names each such
+/// destination by its host and port, with where it comes from in `sources`.
 pub fn operator_plane(
     network: &[SealDestination],
+    sources: &AddressSources,
     engine: &SealDestination,
     listener_ports: &[u16],
 ) -> Result<(), Refusal> {
-    let reserved = network
+    let reserved: Vec<String> = network
         .iter()
         .filter(|destination| !(destination.host == engine.host && destination.port == engine.port))
-        .filter(|destination| {
-            let host = destination.host.as_str();
-            host == SEALED_ENGINE_GATEWAY
-                || host == "localhost"
-                || host.ends_with(".localhost")
-                || host
-                    .parse::<IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
-                || listener_ports.contains(&destination.port.get())
+        .filter_map(|destination| {
+            let why = plane_reason(destination, listener_ports)?;
+            let (host, port) = (destination.host.as_str(), destination.port.get());
+            let place = if host.contains(':') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            };
+            let from = sources
+                .get(&(host.to_string(), port))
+                .filter(|from| !from.is_empty())
+                .map(|from| {
+                    let mut names: Vec<String> = from
+                        .iter()
+                        .take(MAX_SOURCES)
+                        .map(ToString::to_string)
+                        .collect();
+                    if from.len() > MAX_SOURCES {
+                        names.push(format!("{} more", from.len() - MAX_SOURCES));
+                    }
+                    format!(" from {}", names.join(", "))
+                })
+                .unwrap_or_default();
+            Some(format!("{place}{from} ({why})"))
         })
-        .count();
-    if reserved > 0 {
-        return Err(Refusal::new(
-            OPERATOR_PLANE,
-            format!(
-                "{reserved} destination(s) of the seal reach the engine or the host's loopback; \
-                 a sealed worker reaches the engine through its sealed listener only"
-            ),
-        ));
+        .collect();
+    if reserved.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let mut listed = reserved[..reserved.len().min(MAX_LISTED)].join("; ");
+    if reserved.len() > MAX_LISTED {
+        listed.push_str(&format!("; and {} more", reserved.len() - MAX_LISTED));
+    }
+    Err(Refusal::new(
+        OPERATOR_PLANE,
+        format!(
+            "{} destination(s) of the seal reach the engine or the host's loopback: {listed}. \
+             A sealed worker reaches the engine through its sealed listener only: set each \
+             variable or key above to an address off this host whose port is not a listener port \
+             of the engine, remove the variable from the container's environment, or run the \
+             worker without fx.sealed",
+            reserved.len()
+        ),
+    ))
 }
 
 #[cfg(test)]
@@ -211,6 +267,7 @@ mod tests {
     use iii_sandbox_contract::{SealHost, sealed_engine_destination};
 
     use super::*;
+    use crate::fx::seal::{AddressFrom, KeyRef};
 
     fn to(host: &str, port: u16) -> SealDestination {
         SealDestination {
@@ -346,28 +403,152 @@ mod tests {
     fn gateway_loopback_localhost_and_main_listener_ports_are_refused() {
         let engine = sealed_engine_destination(NonZeroU16::new(50_001).unwrap());
         let ports = [49_134, 49_135];
+        let none = AddressSources::new();
         operator_plane(
             &[engine.clone(), to("api.example.com", 443)],
+            &none,
             &engine,
             &ports,
         )
         .unwrap();
-        for reserved in [
-            to(SEALED_ENGINE_GATEWAY, 49_134),
-            to(SEALED_ENGINE_GATEWAY, 5432),
-            to("127.0.0.1", 50_001),
-            to("127.1.2.3", 80),
-            to("0.0.0.0", 80),
-            to("::1", 80),
-            to("localhost", 5432),
-            to("db.localhost", 5432),
-            to("192.168.1.10", 49_134),
-            to("engine.example.com", 49_135),
+        for (reserved, place, why) in [
+            (
+                to(SEALED_ENGINE_GATEWAY, 49_134),
+                "100.96.0.1:49134",
+                "engine gateway",
+            ),
+            (
+                to(SEALED_ENGINE_GATEWAY, 5432),
+                "100.96.0.1:5432",
+                "engine gateway",
+            ),
+            (to("127.0.0.1", 50_001), "127.0.0.1:50001", "loopback"),
+            (to("127.1.2.3", 80), "127.1.2.3:80", "loopback"),
+            (to("0.0.0.0", 80), "0.0.0.0:80", "unspecified"),
+            (to("::1", 80), "[::1]:80", "loopback"),
+            (to("localhost", 5432), "localhost:5432", "loopback"),
+            (to("db.localhost", 5432), "db.localhost:5432", "loopback"),
+            (
+                to("192.168.1.10", 49_134),
+                "192.168.1.10:49134",
+                "listener port of the engine",
+            ),
+            (
+                to("engine.example.com", 49_135),
+                "engine.example.com:49135",
+                "listener port of the engine",
+            ),
         ] {
-            let error =
-                operator_plane(&[engine.clone(), reserved.clone()], &engine, &ports).unwrap_err();
+            let error = operator_plane(&[engine.clone(), reserved.clone()], &none, &engine, &ports)
+                .unwrap_err();
             assert_eq!(error.code, OPERATOR_PLANE, "{}", reserved.host.as_str());
-            assert!(!error.reason.contains(reserved.host.as_str()));
+            assert!(error.reason.starts_with("1 destination(s)"), "{error:?}");
+            assert!(error.reason.contains(place), "{error:?}");
+            assert!(error.reason.contains(why), "{error:?}");
+            // The engine's own grant is not refused, so not named.
+            assert!(!error.reason.contains("100.96.0.1:50001"), "{error:?}");
         }
+    }
+
+    #[test]
+    fn the_operator_plane_refusal_names_each_destination_and_its_source() {
+        let engine = sealed_engine_destination(NonZeroU16::new(50_001).unwrap());
+        let loopback = to("127.0.0.1", 18_104);
+        let listener = to("db.internal", 49_134);
+        let sources = AddressSources::from([
+            (
+                ("127.0.0.1".to_string(), 18_104),
+                [
+                    AddressFrom::Key(KeyRef::Env("RW_LOOP_URL".into())),
+                    AddressFrom::Key(KeyRef::Config("upstream.url".into())),
+                ]
+                .into(),
+            ),
+            (
+                ("db.internal".to_string(), 49_134),
+                [AddressFrom::Default {
+                    key: KeyRef::Env("DB".into()),
+                    function: "api::f".into(),
+                    item: 2,
+                }]
+                .into(),
+            ),
+        ]);
+        let network = [
+            engine.clone(),
+            loopback,
+            listener,
+            to("api.example.com", 443),
+        ];
+        let error = operator_plane(&network, &sources, &engine, &[49_134]).unwrap_err();
+        assert_eq!(error.code, OPERATOR_PLANE);
+        assert_eq!(
+            error.reason,
+            "2 destination(s) of the seal reach the engine or the host's loopback: \
+             127.0.0.1:18104 from env RW_LOOP_URL, configuration key `upstream.url` \
+             (the host's loopback); db.internal:49134 from the default of env DB (not set) in \
+             interface.json, api::f item 2 (a listener port of the engine). A sealed worker \
+             reaches the engine through its sealed listener only: set each variable or key above \
+             to an address off this host whose port is not a listener port of the engine, remove \
+             the variable from the container's environment, or run the worker without fx.sealed"
+        );
+        assert!(!error.reason.contains("api.example.com"), "{error:?}");
+    }
+
+    #[test]
+    fn a_long_operator_plane_refusal_lists_eight_and_counts_the_rest() {
+        let engine = sealed_engine_destination(NonZeroU16::new(50_001).unwrap());
+        let mut network = vec![engine.clone()];
+        network.extend((1..=10).map(|port| to("127.0.0.1", 9_000 + port)));
+        let error = operator_plane(&network, &AddressSources::new(), &engine, &[]).unwrap_err();
+        assert!(error.reason.starts_with("10 destination(s)"), "{error:?}");
+        assert!(error.reason.contains("127.0.0.1:9008 "), "{error:?}");
+        assert!(!error.reason.contains("127.0.0.1:9009"), "{error:?}");
+        assert!(error.reason.contains("; and 2 more."), "{error:?}");
+    }
+
+    #[test]
+    fn a_name_that_is_not_plain_is_quoted_in_the_refusal() {
+        let engine = sealed_engine_destination(NonZeroU16::new(50_001).unwrap());
+        let function = "api::f; 127.0.0.1:80 (the host's loopback)".to_string();
+        let sources = AddressSources::from([(
+            ("localhost".to_string(), 80),
+            [
+                AddressFrom::Fixed { function, item: 0 },
+                AddressFrom::Key(KeyRef::Config("a` b".into())),
+            ]
+            .into(),
+        )]);
+        let network = [engine.clone(), to("localhost", 80)];
+        let error = operator_plane(&network, &sources, &engine, &[]).unwrap_err();
+        assert!(
+            error.reason.contains(
+                "localhost:80 from configuration key \"a` b\", interface.json, \
+                 \"api::f; 127.0.0.1:80 (the host's loopback)\" item 0 (the host's loopback)."
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_destination_names_four_sources_and_counts_the_rest() {
+        let engine = sealed_engine_destination(NonZeroU16::new(50_001).unwrap());
+        let from = (0..6)
+            .map(|item| AddressFrom::Fixed {
+                function: "api::f".into(),
+                item,
+            })
+            .collect();
+        let sources = AddressSources::from([(("localhost".to_string(), 80), from)]);
+        let network = [engine.clone(), to("localhost", 80)];
+        let error = operator_plane(&network, &sources, &engine, &[]).unwrap_err();
+        assert!(
+            error.reason.contains(
+                "localhost:80 from interface.json, api::f item 0, interface.json, api::f item 1, \
+                 interface.json, api::f item 2, interface.json, api::f item 3, 2 more \
+                 (the host's loopback)"
+            ),
+            "{error:?}"
+        );
     }
 }

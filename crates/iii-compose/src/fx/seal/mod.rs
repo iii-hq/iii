@@ -44,7 +44,7 @@ pub mod start;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use iii_sandbox_contract::{SealDestination, SealId, SealMount, WorkerMount, WorkerSeal};
@@ -132,12 +132,79 @@ pub enum SealSource {
     NoInterface,
 }
 
+/// Where a destination of the seal comes from: names only, never a value.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AddressFrom {
+    /// The value of an env name or of a configuration key.
+    Key(KeyRef),
+    /// The default that `interface.json` gives a key that is not set.
+    Default {
+        key: KeyRef,
+        function: String,
+        item: usize,
+    },
+    /// An address written in `interface.json`.
+    Fixed { function: String, item: usize },
+}
+
+impl fmt::Display for AddressFrom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let key = |key: &KeyRef| match key {
+            KeyRef::Env(name) => format!("env {}", shown(name)),
+            KeyRef::Config(dotted) if plain(dotted) => format!("configuration key `{dotted}`"),
+            KeyRef::Config(dotted) => format!("configuration key {dotted:?}"),
+        };
+        match self {
+            AddressFrom::Key(name) => f.write_str(&key(name)),
+            AddressFrom::Default {
+                key: name,
+                function,
+                item,
+            } => write!(
+                f,
+                "the default of {} (not set) in interface.json, {} item {item}",
+                key(name),
+                shown(function)
+            ),
+            AddressFrom::Fixed { function, item } => {
+                write!(f, "interface.json, {} item {item}", shown(function))
+            }
+        }
+    }
+}
+
+/// A name of letters, digits, `_`, `-`, `.` and `:` only.
+fn plain(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+}
+
+/// A name of the env, the configuration or `interface.json` in a refusal: as it is when it is
+/// plain, else quoted and escaped, so that it cannot read as more of the refusal.
+fn shown(name: &str) -> String {
+    if plain(name) {
+        name.to_string()
+    } else {
+        format!("{name:?}")
+    }
+}
+
+/// Where each destination of a seal comes from, by host and port. The engine's own grant has
+/// no source.
+pub type AddressSources = BTreeMap<(String, u16), BTreeSet<AddressFrom>>;
+
 /// A seal with no `seal_id`: one is made for each start. Its JSON holds hosts and paths that can
 /// come from secret values: do not log it.
 #[derive(Clone, Serialize)]
 pub struct CompiledSeal {
     /// By host, then port; the engine is one of them.
     pub network: Vec<SealDestination>,
+    /// Where each destination but the engine comes from, for a refusal that names it. Not
+    /// part of the seal or its digest.
+    #[serde(skip)]
+    pub sources: AddressSources,
     /// By guest path.
     pub mounts: Vec<SealMount>,
     /// `sha256:<hex>` of the network and the mounts: one configuration, one digest.
@@ -209,12 +276,27 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
         .map(|path| path::fold(&base.compose_dir, path))
         .collect();
     let mut network = engine_only(input.engine);
+    let mut sources = AddressSources::new();
     let mut wants = Vec::new();
     for Claim { at, want } in claims {
         match want {
             Want::Address(source) => match values.destination(&source) {
-                Ok(destination) => {
-                    network.insert(key_of(&destination), destination);
+                Ok((destination, defaulted)) => {
+                    let from = match source.key() {
+                        None => AddressFrom::Fixed {
+                            function: at.function.clone(),
+                            item: at.item,
+                        },
+                        Some(key) if defaulted => AddressFrom::Default {
+                            key: key.clone(),
+                            function: at.function.clone(),
+                            item: at.item,
+                        },
+                        Some(key) => AddressFrom::Key(key.clone()),
+                    };
+                    let key = key_of(&destination);
+                    sources.entry(key.clone()).or_default().insert(from);
+                    network.insert(key, destination);
                 }
                 Err(code) => problems.push(at.diagnostic(code, source.key())),
             },
@@ -245,7 +327,13 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
         problems.dedup();
         return Err(problems);
     }
-    Ok(sealed(network, mounts, SealSource::Interface, notes))
+    Ok(sealed(
+        network,
+        sources,
+        mounts,
+        SealSource::Interface,
+        notes,
+    ))
 }
 
 /// Whether the author of a worker may place a file or folder grant, by the trust of the
@@ -284,6 +372,7 @@ fn grant_path(
 /// container env that is an address, and the library. Compose's own names are not read.
 fn no_interface(input: &SealInput<'_>, base: &Base) -> CompiledSeal {
     let mut network = engine_only(input.engine);
+    let mut sources = AddressSources::new();
     let mut names = Vec::new();
     for (name, value) in input.env {
         if address::reserved(name) {
@@ -293,7 +382,10 @@ fn no_interface(input: &SealInput<'_>, base: &Base) -> CompiledSeal {
             continue;
         };
         if let Ok(destination) = address::sealable(host, port) {
-            network.insert(key_of(&destination), destination);
+            let key = key_of(&destination);
+            let from = AddressFrom::Key(KeyRef::Env(name.clone()));
+            sources.entry(key.clone()).or_default().insert(from);
+            network.insert(key, destination);
             names.push(name.clone());
         }
     }
@@ -301,7 +393,7 @@ fn no_interface(input: &SealInput<'_>, base: &Base) -> CompiledSeal {
     // Library mounts only: no grant to merge, so no conflict.
     let mounts = merge::mounts(Vec::new(), input.library, &base.compose_dir, &mut problems);
     let notes = vec![SealNote::EnvAddresses { names }];
-    sealed(network, mounts, SealSource::NoInterface, notes)
+    sealed(network, sources, mounts, SealSource::NoInterface, notes)
 }
 
 type Network = BTreeMap<(String, u16), SealDestination>;
@@ -319,6 +411,7 @@ fn key_of(destination: &SealDestination) -> (String, u16) {
 
 fn sealed(
     network: Network,
+    sources: AddressSources,
     mounts: Vec<SealMount>,
     source: SealSource,
     notes: Vec<SealNote>,
@@ -327,6 +420,7 @@ fn sealed(
     CompiledSeal {
         digest: merge::digest(&network, &mounts),
         network,
+        sources,
         mounts,
         source,
         notes,

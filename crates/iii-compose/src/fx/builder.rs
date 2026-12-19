@@ -84,8 +84,11 @@ pub const SYSTEM_FOLDERS: [&str; 25] = [
     "/var/tmp",
 ];
 
-/// The env of each build in the VM, over the daemon's: the Rust of the image.
-pub const VM_ENV: [(&str, &str); 4] = [
+/// The env of each build in the VM, over the daemon's: the Rust of the image, and no rustc
+/// wrapper. Cargo reads an empty wrapper as none, also over the `build.rustc-wrapper` and
+/// `build.rustc-workspace-wrapper` of a cargo config of the upload: a tool of the host, such
+/// as `sccache`, that the VM does not have. A step can set its own (the coverage wrapper).
+pub const VM_ENV: [(&str, &str); 6] = [
     (
         "PATH",
         "/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -93,6 +96,8 @@ pub const VM_ENV: [(&str, &str); 4] = [
     ("HOME", "/root"),
     ("RUSTUP_HOME", "/usr/local/rustup"),
     ("CARGO_HOME", "/usr/local/cargo"),
+    ("RUSTC_WRAPPER", ""),
+    ("RUSTC_WORKSPACE_WRAPPER", ""),
 ];
 
 /// The names of the daemon's env that are of the host, its places and its
@@ -1129,6 +1134,77 @@ mod tests {
         );
     }
 
+    /// An upload takes each `.cargo/config.toml` from the worker folder up, and one can name a
+    /// rustc wrapper of the host, such as `sccache`, that the VM does not have.
+    const WRAPPER_CONFIG: &str = "[build]\nrustc-wrapper = \"/no/such/sccache\"\n\
+                                  rustc-workspace-wrapper = \"/no/such/wrapper\"\n";
+
+    #[test]
+    fn the_build_env_sets_no_rustc_wrapper_after_the_daemon_env() {
+        let plan = plan_of(&request("notes", false));
+        let env = vec![("SKIP_UI_BUILD".to_string(), "1".to_string())];
+        let script = build_script(&plan, &env);
+        let exports: Vec<&str> = script
+            .lines()
+            .filter(|line| line.starts_with("export "))
+            .collect();
+        assert_eq!(exports.first(), Some(&"export SKIP_UI_BUILD='1'"));
+        for wrapper in ["RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"] {
+            let line = format!("export {wrapper}=''");
+            let at = exports.iter().position(|export| *export == line);
+            assert!(at.is_some_and(|at| at > 0), "{script}");
+        }
+        // The coverage wrapper of a worker under test is set on its own step.
+        let coverage = build_script(&plan_of(&request("state", true)), &[]);
+        assert!(
+            coverage.contains("RUSTC_WORKSPACE_WRAPPER='/fx/build/state/rustc-coverage' "),
+            "{coverage}"
+        );
+    }
+
+    /// Cargo reads an empty wrapper as no wrapper, over the config: the build env of the VM
+    /// builds a crate whose cargo config names wrappers that do not exist.
+    #[cfg(unix)]
+    #[test]
+    fn a_rustc_wrapper_of_an_uploaded_cargo_config_does_not_run() {
+        let root = tempfile::tempdir().expect("dir");
+        let worker = root.path().join("ws/w");
+        std::fs::create_dir_all(worker.join("src")).expect("mkdir");
+        std::fs::create_dir_all(root.path().join("ws/.cargo")).expect("mkdir");
+        std::fs::write(root.path().join("ws/.cargo/config.toml"), WRAPPER_CONFIG).expect("write");
+        std::fs::write(
+            worker.join("Cargo.toml"),
+            "[package]\nname = \"w\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .expect("write");
+        std::fs::write(worker.join("src/main.rs"), "fn main() {}\n").expect("write");
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let mut command = std::process::Command::new(cargo);
+        command
+            .args(["build", "--offline", "--quiet"])
+            .current_dir(&worker)
+            .env("CARGO_TARGET_DIR", root.path().join("target"));
+        // As in the VM: no wrapper of the daemon's env, then the wrappers of the build env.
+        for key in [
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        ] {
+            assert!(is_host_name(key), "{key}");
+            command.env_remove(key);
+        }
+        for (key, value) in VM_ENV.iter().filter(|(key, _)| key.ends_with("WRAPPER")) {
+            command.env(key, value);
+        }
+        let out = command.output().expect("cargo");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     fn request(name: &str, coverage: bool) -> Request {
         Request {
             name: name.into(),
@@ -1170,6 +1246,8 @@ mod tests {
              export HOME='/root'\n\
              export RUSTUP_HOME='/usr/local/rustup'\n\
              export CARGO_HOME='/usr/local/cargo'\n\
+             export RUSTC_WRAPPER=''\n\
+             export RUSTC_WORKSPACE_WRAPPER=''\n\
              mkdir -p '/fx/build/state' '/fx/build/state/profiles' || exit $?\n\
              chmod 755 '/fx/build/state/rustc-coverage' || exit $?\n\
              printf '%s\\n' '$ cd /fx/build/state && cc -c -fPIC -O2 -o /fx/build/state/coverage.o /fx/build/state/coverage.c'\n\
@@ -1192,7 +1270,7 @@ mod tests {
     fn the_script_of_another_worker_builds_without_coverage() {
         let plan = plan_of(&request("notes", false));
         let script = build_script(&plan, &[]);
-        let lines: Vec<&str> = script.lines().skip(5).collect();
+        let lines: Vec<&str> = script.lines().skip(7).collect();
         assert_eq!(
             lines,
             [

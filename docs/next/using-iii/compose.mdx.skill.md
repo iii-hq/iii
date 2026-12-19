@@ -1391,8 +1391,11 @@ At each start, after the build, `pre_run`, and the compare, Compose makes the se
 
 - **Network.** The addresses of the effects, IPv4 only, at most 4096, and the engine's sealed
   listener. No other address of the engine or of the host's loopback: no port of an
-  `iii-worker-manager` listener of the engine, on any host. A listener with `port: 0` binds a port
-  Compose cannot know, so a sealed start fails with `FX_SEAL_OPERATOR_PLANE`.
+  `iii-worker-manager` listener of the engine, on any host. Such an address fails the start with
+  `FX_SEAL_OPERATOR_PLANE`, which names each one (at most 8, then a count) by its host and port, the
+  variable or configuration key that gives it (or the place in `interface.json`), and why, for
+  example `127.0.0.1:18104 from env RW_LOOP_URL (the host's loopback)`. A listener with `port: 0`
+  binds a port Compose cannot know, so a sealed start fails with `FX_SEAL_OPERATOR_PLANE`.
 - **Files and folders.** The paths of the effects. A file or a folder is read-only, or writable when
   an effect writes or deletes in it. Compose merges the grants by path: a path that is read and
   written is one writable grant, and a grant inside a granted folder is not sent, as the folder
@@ -1529,7 +1532,10 @@ the call. An unconfirmed stop (below) fails the call whatever `required` says.
   keeps the number of refusals, the first one, and the code that the start had. `restart` does not
   apply then.
 
-A diagnostic never shows a value of a variable or of the configuration.
+A diagnostic never shows a value of a variable or of the configuration. The one exception is
+`FX_SEAL_OPERATOR_PLANE`: it shows the host and port of each address that it refuses, never the rest
+of the value (the scheme, the user, the password, the path, the query, or the fragment). The
+worker's `last_error` and `compose::status` keep that text.
 
 When the run is ready, Compose prints one line, such as
 `orders: sealed run ready: boundary jail, seal sha256:<hex>`. The boundary is `vm` or `jail`, as the
