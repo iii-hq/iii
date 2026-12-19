@@ -2061,8 +2061,7 @@ async fn await_ready(
                 &tiers,
             )
             .await?;
-        crate::sandbox::await_adapter_functions(ctx, key, child).await;
-        Ok::<(), ComposeError>(())
+        crate::sandbox::await_adapter_functions(ctx, key, child).await
     };
     let failure = match shutdown {
         Some(signal) => tokio::select! {

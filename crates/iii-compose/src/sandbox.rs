@@ -1499,35 +1499,42 @@ const CALLED_WHEN_READY: [&str; 3] = [contract::ADAPTER_INFO_SUFFIX, WORKER_STAT
 /// the functions that Compose calls as soon as it is ready: a worker is ready once it connects,
 /// and an adapter registers its functions one by one after that. The daemon log names one still
 /// not registered then; a sealed start or settle waits for it again (see [`registering`]). An
-/// adapter `child` that exits ends the wait: its supervision sees the exit.
+/// adapter `child` that exits in the wait did not get ready.
 pub(crate) async fn await_adapter_functions(
     ctx: &LifecycleCtx<'_>,
     key: &str,
     child: &crate::lifecycle::Child,
-) {
+) -> crate::error::Result<()> {
     let adapter = adapter_name(ctx.file);
     if !matches!(adapter_key(ctx.file, adapter), Ok(Some(found)) if found == key) {
-        return;
+        return Ok(());
     }
     let wanted: Vec<String> = CALLED_WHEN_READY
         .iter()
         .map(|suffix| adapter_function_id(adapter, suffix))
         .collect();
     let deadline = tokio::time::Instant::now() + INFO_RETRY;
+    let mut missing = wanted.clone();
     loop {
-        if matches!(child.poll(), Outcome::Exited(_)) {
-            return;
+        if let Outcome::Exited(status) = child.poll() {
+            return Err(ComposeError::ChildExitedBeforeReady {
+                container: key.to_string(),
+                code: status.code().unwrap_or(-1),
+                tail: crate::engine::log_tail(ctx.logs.dir(), key),
+            });
         }
-        // No answer from the engine: each call waits for itself.
-        let Ok(missing) = ctx
-            .engine
-            .unregistered(ctx.project_namespace, key, &wanted)
-            .await
-        else {
-            return;
-        };
-        if missing.is_empty() {
-            return;
+        let listed = tokio::time::timeout_at(
+            deadline,
+            ctx.engine.unregistered(ctx.project_namespace, key, &wanted),
+        )
+        .await;
+        match listed {
+            // No answer from the engine: each call waits for itself.
+            Ok(Err(_)) => return Ok(()),
+            Ok(Ok(now_missing)) if now_missing.is_empty() => return Ok(()),
+            Ok(Ok(now_missing)) => missing = now_missing,
+            // A list still out at the deadline: the last one names what is missing.
+            Err(_) => {}
         }
         if tokio::time::Instant::now() >= deadline {
             crate::report::daemon_line(
@@ -1539,7 +1546,7 @@ pub(crate) async fn await_adapter_functions(
                 ),
                 true,
             );
-            return;
+            return Ok(());
         }
         tokio::time::sleep(REGISTER_POLL).await;
     }
@@ -1752,6 +1759,10 @@ where
                 if unregistered(error) && now < *missing_since.get_or_insert(now) + registering =>
             {
                 tokio::time::sleep(REGISTER_POLL).await;
+                // `unregistered` can also stop the wait, such as on a shutdown: no ask after it.
+                if !unregistered(error) {
+                    return reply;
+                }
             }
             _ => return reply,
         }
@@ -3920,7 +3931,7 @@ pub(crate) mod tests {
         key: &str,
         child: &crate::lifecycle::Child,
         listed: impl Fn(usize) -> Vec<&'static str> + Send + Sync + 'static,
-    ) -> (usize, Vec<String>) {
+    ) -> (crate::error::Result<()>, usize, Vec<String>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let asks = std::sync::Arc::new(AtomicUsize::new(0));
         let asked = asks.clone();
@@ -3958,9 +3969,9 @@ pub(crate) mod tests {
             empty_env_diagnostics: &diagnostics,
             legacy_vms: &Default::default(),
         };
-        let ((), lines) =
+        let (ready, lines) =
             crate::report::capture_daemon_lines(await_adapter_functions(&ctx, key, child)).await;
-        (asks.load(Ordering::SeqCst), lines)
+        (ready, asks.load(Ordering::SeqCst), lines)
     }
 
     /// Compose reports a worker ready once it connects, and an adapter registers its functions
@@ -3969,7 +3980,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_adapter_is_ready_once_it_registers_the_functions_compose_calls() {
         let child = running_child().await;
-        let (asks, lines) = adapter_functions_wait("sb", &child, |ask| {
+        let (ready, asks, lines) = adapter_functions_wait("sb", &child, |ask| {
             let mut listed = vec![
                 "sandbox-libkrun::adapter::info",
                 "sandbox-libkrun::worker::status",
@@ -3981,15 +3992,39 @@ pub(crate) mod tests {
             listed
         })
         .await;
+        assert!(ready.is_ok(), "{ready:?}");
         assert_eq!((asks, lines), (4, Vec::new()));
 
-        let (asks, _) = adapter_functions_wait("app", &child, |_| Vec::new()).await;
+        let (ready, asks, _) = adapter_functions_wait("app", &child, |_| Vec::new()).await;
+        assert!(ready.is_ok(), "{ready:?}");
         assert_eq!(asks, 0);
 
-        // An adapter that exited is not waited for: its supervision sees the exit.
+        // An adapter that exits in the wait did not get ready.
         child.stop(Duration::ZERO).await;
-        let (asks, lines) = adapter_functions_wait("sb", &child, |_| Vec::new()).await;
+        let (ready, asks, lines) = adapter_functions_wait("sb", &child, |_| Vec::new()).await;
+        assert!(
+            matches!(&ready, Err(ComposeError::ChildExitedBeforeReady { container, .. }) if container == "sb"),
+            "{ready:?}"
+        );
         assert_eq!((asks, lines), (0, Vec::new()));
+    }
+
+    /// A wait that `unregistered` ends during the pause, as a shutdown does, asks no more.
+    #[tokio::test]
+    async fn a_wait_ended_during_its_pause_asks_no_more() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (asks, checks) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let reply: std::result::Result<(), &str> = until_registered(
+            INFO_RETRY,
+            |_| checks.fetch_add(1, Ordering::SeqCst) == 0,
+            || {
+                asks.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Err("function_not_found"))
+            },
+        )
+        .await;
+        assert_eq!(reply, Err("function_not_found"));
+        assert_eq!(asks.load(Ordering::SeqCst), 1);
     }
 
     /// A child that runs until it is stopped.
@@ -4004,13 +4039,15 @@ pub(crate) mod tests {
     async fn an_adapter_that_never_registers_a_called_function_is_named() {
         let child = running_child().await;
         let began = std::time::Instant::now();
-        let (asks, lines) = adapter_functions_wait("sb", &child, |_| {
+        let (ready, asks, lines) = adapter_functions_wait("sb", &child, |_| {
             vec![
                 "sandbox-libkrun::adapter::info",
                 "sandbox-libkrun::worker::status",
             ]
         })
         .await;
+        // The adapter goes on: each sealed call waits for its function again.
+        assert!(ready.is_ok(), "{ready:?}");
         assert!(began.elapsed() >= INFO_RETRY);
         assert!(asks > 1);
         assert_eq!(lines.len(), 1, "{lines:?}");

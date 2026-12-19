@@ -486,6 +486,25 @@ async fn a_failed_start_waits_for_a_late_worker_stop() {
     .unwrap();
     assert_eq!(refusal.code, PACKAGE_CHANGED, "{refusal:?}");
     assert_eq!(fake.count(WORKER_STOP), 4);
+
+    // One never registered: the stop stays unconfirmed, and the refusal names it.
+    let fake = Fake::with(|name, _, _| {
+        (name == WORKER_STOP).then(|| refused("function_not_found", false).unwrap())
+    });
+    let refusal = SealedRun::start(fake.clone(), sealed_start(), || {
+        Ok(ContentDigest::try_from(OTHER.to_string()).unwrap())
+    })
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(refusal.code, STOP_UNCONFIRMED, "{refusal:?}");
+    assert!(
+        refusal
+            .reason
+            .contains("the engine had no worker::stop of the adapter"),
+        "{refusal:?}"
+    );
+    assert!(fake.count(WORKER_STOP) > 1);
 }
 
 #[tokio::test]

@@ -60,7 +60,7 @@ pub struct EngineClient {
 /// Bounded on both axes — a handful of lines, and each one cut — because this
 /// travels inside an error message that a caller will see on one terminal
 /// line. The whole log stays on disk; `compose::status` says where.
-fn log_tail(log_dir: &std::path::Path, container: &str) -> Option<String> {
+pub(crate) fn log_tail(log_dir: &std::path::Path, container: &str) -> Option<String> {
     const LINES: usize = 5;
     const WIDTH: usize = 200;
 

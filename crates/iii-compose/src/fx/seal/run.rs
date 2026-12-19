@@ -373,11 +373,18 @@ async fn failed(
     )
     .await;
     if !matches!(&stopped, Ok(status) if ended(status)) {
+        let note = match &stopped {
+            Err(error) if unregistered(error) => format!(
+                " (the engine had no {WORKER_STOP} of the adapter: the adapter does not run, or \
+                 does not serve it)"
+            ),
+            _ => String::new(),
+        };
         return Refusal::new(
             STOP_UNCONFIRMED,
             format!(
-                "{}: {}; the adapter did not confirm the stop of the sealed run, so it is not \
-                 started again until a start stops it",
+                "{}: {}; the adapter did not confirm the stop of the sealed run{note}, so it is \
+                 not started again until a start stops it",
                 refusal.code, refusal.reason
             ),
         );
