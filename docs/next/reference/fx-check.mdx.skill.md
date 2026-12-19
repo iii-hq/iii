@@ -428,7 +428,7 @@ The check and the engine read one list of the functions that the seal opens: a c
 changes the warnings. A call outside a handler has no function: the warning names the worker. The
 calls of one function of the worker to one function of the engine give one warning. It names each
 other entry and each other namespace of these calls, and gives the rule of the function in
-`default`. A function that the seal does not open in `default` gets the short text.
+`default`.
 
 The own entry is `III_CONFIG_NAME` of the worker in the run: the `env` of `cases.json`, else
 `config_name` of the compose entry, else the container key. See [The compose run](#the-compose-run).
