@@ -136,9 +136,29 @@ async fn adapter_call<T: DeserializeOwned>(
     request: &impl Serialize,
     timeout: Duration,
 ) -> Result<T, CallError> {
+    registered_call(transport, suffix, request, timeout, Duration::ZERO).await
+}
+
+/// [`adapter_call`], with a function that the adapter has not registered asked again for up to
+/// `registering` (see [`crate::sandbox::until_registered`]).
+async fn registered_call<T: DeserializeOwned>(
+    transport: &dyn SealTransport,
+    suffix: &'static str,
+    request: &impl Serialize,
+    timeout: Duration,
+    registering: Duration,
+) -> Result<T, CallError> {
     let payload = serde_json::to_value(request).map_err(invalid)?;
-    let reply = transport.adapter(suffix, payload, timeout).await?;
+    let reply = crate::sandbox::until_registered(registering, unregistered, || {
+        transport.adapter(suffix, payload.clone(), timeout)
+    })
+    .await?;
     serde_json::from_value(reply).map_err(invalid)
+}
+
+/// Whether the engine answered that no worker registered the function.
+fn unregistered(error: &CallError) -> bool {
+    error.is("function_not_found")
 }
 
 async fn engine_call(
@@ -352,7 +372,9 @@ async fn failed(
     let Some(boot) = boot else {
         return refusal;
     };
-    let stopped = adapter_call::<WorkerStatus>(
+    // A start can come right after the adapter starts: a function that it has not registered yet
+    // is asked again.
+    let stopped = registered_call::<WorkerStatus>(
         transport,
         WORKER_STOP,
         &WorkerStopRequest {
@@ -362,6 +384,7 @@ async fn failed(
             grace_ms: 0,
         },
         stop_wait(Duration::ZERO),
+        crate::sandbox::INFO_RETRY,
     )
     .await;
     if !matches!(&stopped, Ok(status) if ended(status)) {
@@ -380,7 +403,13 @@ async fn failed(
         run: boot.run.clone(),
         after: 0,
     };
-    let page = fetch_events(transport, &request, FINAL_PAGE_TIMEOUT).await;
+    let page = fetch_events(
+        transport,
+        &request,
+        FINAL_PAGE_TIMEOUT,
+        crate::sandbox::INFO_RETRY,
+    )
+    .await;
     if !boot.ready_sent {
         // The engine never bound the run: no page goes there, so a refusal is never a breach.
         return match page {
@@ -452,14 +481,15 @@ fn refused_before_bind(worker: &str, page: &WorkerSealEventsResponse, refusal: R
 }
 
 /// Reads the run's events after `request.after`. `Ok(None)` when the adapter did not answer; `Err`
-/// when it lost them, or the page does not hold.
+/// when it lost them, or the page does not hold. `registering` as for [`registered_call`].
 async fn fetch_events(
     transport: &dyn SealTransport,
     request: &WorkerSealEventsRequest,
     budget: Duration,
+    registering: Duration,
 ) -> Result<Option<WorkerSealEventsResponse>, Refusal> {
     let page: WorkerSealEventsResponse =
-        match adapter_call(transport, WORKER_SEAL_EVENTS, request, budget).await {
+        match registered_call(transport, WORKER_SEAL_EVENTS, request, budget, registering).await {
             Ok(page) => page,
             Err(error) if error.transient => return Ok(None),
             Err(error) => {
@@ -726,7 +756,15 @@ impl SealedRun {
                 format!("the sealed start does not encode: {error}"),
             )
         })?;
-        let reply = t.adapter(WORKER_START_SEALED, payload, START_TIMEOUT).await;
+        // An adapter that just started may not have registered the start yet: the engine then
+        // ran nothing, so it is asked again, all within the start's budget.
+        let deadline = tokio::time::Instant::now() + START_TIMEOUT;
+        let reply =
+            crate::sandbox::until_registered(crate::sandbox::INFO_RETRY, unregistered, || {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                t.adapter(WORKER_START_SEALED, payload.clone(), left)
+            })
+            .await;
         if requested(&shutdown) {
             let run = reply
                 .as_ref()
@@ -1057,7 +1095,7 @@ impl Inner {
         } else {
             CALL_TIMEOUT
         };
-        let Some(page) = fetch_events(transport, &request, budget).await? else {
+        let Some(page) = fetch_events(transport, &request, budget, Duration::ZERO).await? else {
             return Ok(false);
         };
         let next = page.next;
