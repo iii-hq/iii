@@ -4,7 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! `iii cloud login | logout | whoami | deploy | rollback | package | unpack`: the CLI of iii cloud.
+//! `iii cloud login | logout | whoami | deploy | plan | status | rollback | package | unpack`: the CLI of iii cloud.
 //!
 //! iii cloud's API is iii functions on `wss://<host>/_iii/ws`, one per OpenAPI operation
 //! (`deployments.create` is `cloud::deployments::create`), called with the session or API key
@@ -24,8 +24,10 @@ mod oidc;
 mod out;
 mod pack;
 mod package;
+mod plan;
 mod rollback;
 mod session;
+mod status;
 mod unpack;
 
 use std::collections::HashMap;
@@ -42,9 +44,11 @@ use serde_json::Value;
 
 pub use deploy::{BuiltFrom, DeployArgs, Team, pick_team};
 pub use package::PackageArgs;
+pub use plan::PlanArgs;
 pub use rollback::RollbackArgs;
 use session::Source;
 pub use session::{Session, TOKEN_ENV, path_in as session_file, saved as saved_session};
+pub use status::StatusArgs;
 pub use unpack::UnpackArgs;
 
 #[derive(Args, Debug, Clone)]
@@ -140,6 +144,32 @@ pub enum CloudCommand {
     /// printed), 4 --wait timed out.
     Rollback(RollbackArgs),
 
+    /// Show what iii cloud would deploy, without deploying: blocks, warnings, cost, changes and risks
+    ///
+    /// iii cloud's server reads the code and answers; nothing is deployed or approved. By default
+    /// it plans the environment's branch head; `--commit <sha>` plans a commit of the project's
+    /// GitHub repository, `--upload <id>` code already sent, and `--dir <folder>` the folder: it
+    /// is sent as `iii cloud deploy` sends it (the key needs `deploy` for that) and the server
+    /// analyses that upload. It prints the estimate of a month, what changes since the last
+    /// deployment, the risks (a resource that leaves the file keeps its data), and whether a
+    /// person must approve the deployment. It shows no setting value, command or secret.
+    ///
+    /// Where, as for `iii cloud deploy`: an API key (`III_TOKEN`, with the `read` permission) names
+    /// its environment, or `--env` picks one of a key's several; otherwise the saved session and
+    /// `--env`.
+    ///
+    /// Exit codes: 0 no blocking issue, 1 the API failed, 2 bad usage or a credential that is
+    /// missing, not valid or lacks a permission, 3 the plan has a blocking issue.
+    Plan(PlanArgs),
+
+    /// Show a deployment: its status, stage, error and what to do next
+    ///
+    /// Reads one deployment once, by its number (45 or #45) or its id; without one, the newest of
+    /// the environment. A deployment that failed is still a good read: exit 0. To follow a
+    /// deployment as it runs, use `iii cloud deploy --wait`. Where, as for `iii cloud deploy`; the
+    /// key needs `read`.
+    Status(StatusArgs),
+
     /// Show, on this machine, the package `iii cloud deploy` would send from a folder
     ///
     /// Packs the folder exactly as `deploy` does (the same files, `.gitignore` and
@@ -196,6 +226,8 @@ pub async fn run_cloud(args: &CloudArgs) -> i32 {
         CloudCommand::Whoami(whoami) => finish(self::whoami(whoami).await),
         CloudCommand::Deploy(deploy) => finish(deploy::run(deploy).await),
         CloudCommand::Rollback(rollback) => finish(rollback::run(rollback).await),
+        CloudCommand::Plan(plan) => finish(plan::run(plan).await),
+        CloudCommand::Status(status) => finish(status::run(status).await),
         CloudCommand::Package(package) => {
             finish(package::run(&Out::from_env(package.json), package).map(|exit| exit as i32))
         }

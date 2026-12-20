@@ -288,6 +288,8 @@ fn cli_usage_command_path(cli: &Cli) -> String {
             cli::cloud::CloudCommand::Whoami(_) => "cloud whoami".to_string(),
             cli::cloud::CloudCommand::Deploy(_) => "cloud deploy".to_string(),
             cli::cloud::CloudCommand::Rollback(_) => "cloud rollback".to_string(),
+            cli::cloud::CloudCommand::Plan(_) => "cloud plan".to_string(),
+            cli::cloud::CloudCommand::Status(_) => "cloud status".to_string(),
             cli::cloud::CloudCommand::Package(_) => "cloud package".to_string(),
             cli::cloud::CloudCommand::Unpack(_) => "cloud unpack".to_string(),
         },
@@ -1064,7 +1066,7 @@ mod tests {
     }
 
     #[test]
-    fn cloud_package_and_unpack_parse_their_flags() {
+    fn cloud_plan_status_package_and_unpack_parse_their_flags() {
         let parse = |args: &[&str]| {
             let mut all = vec!["iii", "cloud"];
             all.extend_from_slice(args);
@@ -1073,6 +1075,49 @@ mod tests {
                 _ => panic!("expected Cloud subcommand"),
             })
         };
+        let cli::cloud::CloudCommand::Plan(plan) = parse(&[
+            "plan",
+            "--env",
+            "staging",
+            "--dir",
+            "app",
+            "--manifest",
+            "a.yaml",
+            "--json",
+        ])
+        .unwrap() else {
+            panic!("expected plan")
+        };
+        assert_eq!(plan.env.as_deref(), Some("staging"));
+        assert_eq!(plan.dir, Some(std::path::PathBuf::from("app")));
+        assert_eq!(plan.manifest.as_deref(), Some("a.yaml"));
+        assert!(plan.json);
+        assert!(parse(&["plan"]).is_ok(), "the branch head is the default");
+        assert!(parse(&["plan", "--commit", "abc1234", "--dir", "."]).is_err());
+        assert!(parse(&["plan", "--commit", "xyz"]).is_err());
+        assert!(
+            parse(&[
+                "plan",
+                "--upload",
+                "9f8e7d6c-5b4a-4c3d-8e2f-1a0b9c8d7e6f",
+                "--dir",
+                "."
+            ])
+            .is_err()
+        );
+
+        let cli::cloud::CloudCommand::Status(status) = parse(&["status", "#45", "--json"]).unwrap()
+        else {
+            panic!("expected status")
+        };
+        assert_eq!(format!("{:?}", status.deployment), "Some(Number(45))");
+        assert!(
+            parse(&["status"]).is_ok(),
+            "the newest deployment is the default"
+        );
+        assert!(parse(&["status", "1f0c2b9a-5b1d-4e7a-9c3f-2d6b8a1e4f90"]).is_ok());
+        assert!(parse(&["status", "latest"]).is_err());
+
         let cli::cloud::CloudCommand::Package(package) =
             parse(&["package", "--dir", "app", "--output-file", "../app.tar.gz"]).unwrap()
         else {
@@ -1098,6 +1143,10 @@ mod tests {
         assert!(parse(&["unpack", "--file", "f", "--digest", "abc", "--dir", "d"]).is_err());
         assert!(parse(&["unpack", "--file", "f", "--dir", "d"]).is_err());
 
+        // A preview only reads: it neither asks nor follows.
+        assert!(parse(&["rollback", "--preview", "--json"]).is_ok());
+        assert!(parse(&["rollback", "--preview", "--yes"]).is_err());
+        assert!(parse(&["rollback", "--preview", "--wait"]).is_err());
     }
 
     #[test]

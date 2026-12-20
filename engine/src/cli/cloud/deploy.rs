@@ -652,6 +652,19 @@ async fn upload_packed(
     Ok((id, upload))
 }
 
+/// Sends the folder `sent` names, as `deploy` does, and returns the upload's id.
+pub(super) async fn send_folder(
+    cloud: &Cloud,
+    out: &Out,
+    target: &Target,
+    sent: Sent,
+) -> Result<String, CliError> {
+    match pack_sent(out, sent)? {
+        Some(packed) => Ok(upload_packed(cloud, out, target, packed).await?.0),
+        None => Err(CliError::failed("there is no folder to send")),
+    }
+}
+
 /// A path inside the repository as iii cloud keeps one: `/` separated, with no empty, `.` or `..`
 /// segment.
 fn repository_path(path: &str) -> bool {
