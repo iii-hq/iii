@@ -268,6 +268,14 @@ fn type_base(names: &[String]) -> String {
 pub fn worker_files(interface: &Interface) -> Result<(Vec<File>, Exports), FxError> {
     let worker = &interface.worker;
     let tree = calls::tree(interface, NAMES, ".")?;
+    // The files are `<worker>.js` and `<worker>.d.ts`: Windows reads the name
+    // before the first dot as a device.
+    let stem = worker.split('.').next().unwrap_or("").to_lowercase();
+    if super::rust::WINDOWS.contains(&stem.as_str()) {
+        return Err(bad(format!(
+            "`{worker}`: Windows does not give a file the name `{worker}.js`."
+        )));
+    }
     for name in tree.keys() {
         if !IDENTIFIER.is_match(name)
             || RESERVED.contains(&name.as_str())
@@ -606,10 +614,9 @@ fn js_string(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            '\u{2028}' | '\u{2029}' => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c if c.is_control() => {
+            c if c.is_control()
+                || matches!(c, '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') =>
+            {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
@@ -719,6 +726,22 @@ mod tests {
             &Types::new(&schema, Budget::new(), &TypeScript).of(&schema),
             "",
         )
+    }
+
+    #[test]
+    fn a_js_string_escapes_invisible_and_bidi_characters() {
+        let text = js_string("a\u{feff}b\u{202e}c\u{2066}d\u{2069}e\u{2028}");
+        assert_eq!(text, "'a\\ufeffb\\u202ec\\u2066d\\u2069e\\u2028'");
+    }
+
+    #[test]
+    fn a_windows_device_name_cannot_name_a_worker_file() {
+        for worker in ["con", "CON", "nul", "com1", "con.x"] {
+            let error = worker_files(&interface(worker, serde_json::json!([{ "id": "a::b" }])))
+                .expect_err(worker);
+            assert!(error.to_string().contains("Windows"), "{error}");
+        }
+        assert!(worker_files(&interface("console", serde_json::json!([{ "id": "a::b" }]))).is_ok());
     }
 
     #[test]

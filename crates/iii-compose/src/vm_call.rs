@@ -319,7 +319,7 @@ pub(crate) fn library_mounts(
     } else {
         mounts.push(mount(place));
     }
-    let language = worker_language(&worker);
+    let language = crate::fx::target::worker_language(&worker);
     let alias = clients::alias_in(WORKSPACE, &library, name, &worker, language.as_deref())
         .map_err(|error| error.to_string())?;
     if let Some(alias) = alias {
@@ -337,17 +337,6 @@ pub(crate) fn library_mounts(
         )
     })?;
     Ok(mounts)
-}
-
-/// The language of the worker in `folder`: `language` of its `iii.worker.yaml`, else
-/// `runtime.kind`.
-fn worker_language(folder: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(folder.join("iii.worker.yaml")).ok()?;
-    let manifest: serde_yaml::Value = serde_yaml::from_str(&text).ok()?;
-    let language = manifest
-        .get("language")
-        .or_else(|| manifest.get("runtime")?.get("kind"))?;
-    language.as_str().map(str::to_string)
 }
 
 /// Why a path does not read as a folder in the copy at [`WORKSPACE`].

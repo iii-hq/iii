@@ -581,7 +581,7 @@ fn check_scripts(file: &ComposeFile, no_vm_here: bool) -> Result<()> {
 }
 
 /// The rules of `fx.sealed` (R7 task 6): a sealed worker runs in a VM, the adapter is never one,
-/// and Compose alone sets `III_TOKEN` of the guest.
+/// and Compose alone sets the `III_*` variables of the guest.
 fn check_sealed(file: &ComposeFile) -> Result<()> {
     let sealed: Vec<(&String, &Container)> = file
         .containers
@@ -603,10 +603,14 @@ fn check_sealed(file: &ComposeFile) -> Result<()> {
                 container: key.clone(),
             });
         }
-        if container.environment.contains_key("III_TOKEN") {
+        if let Some(name) = container
+            .environment
+            .keys()
+            .find(|name| crate::fx::seal::guest_env::is_reserved_sealed_env(name))
+        {
             return Err(ComposeError::FxSealedReservedEnv {
                 container: key.clone(),
-                name: "III_TOKEN".to_string(),
+                name: name.clone(),
             });
         }
     }
@@ -4490,6 +4494,13 @@ pub(crate) mod tests {
             (
                 format!(
                     "{sb}  vm: {{worker: path://./vm, fx: {{sealed: true}}, environment: {{III_TOKEN: x}}, {vm}}}\n"
+                ),
+                Some("FX_SEALED_RESERVED_ENV"),
+            ),
+            // The seal drops every user `III_*` variable: it is refused, not lost.
+            (
+                format!(
+                    "{sb}  vm: {{worker: path://./vm, fx: {{sealed: true}}, environment: {{III_CUSTOM: x}}, {vm}}}\n"
                 ),
                 Some("FX_SEALED_RESERVED_ENV"),
             ),

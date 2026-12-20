@@ -2175,11 +2175,22 @@ pub(crate) fn holds_permanent_error(record: Option<&ChildRecord>) -> bool {
     record.is_some_and(|record| {
         record.status == ChildStatus::Failed
             && record.last_error.as_deref().is_some_and(|error| {
-                crate::fx::seal::checks::PERMANENT
-                    .iter()
-                    .any(|code| error.contains(code))
+                leading_code(error)
+                    .is_some_and(|head| crate::fx::seal::checks::PERMANENT.contains(&head))
+                    || error.ends_with(&boot_may_still_run_text())
             })
     })
+}
+
+/// The code that a `last_error` starts with, as Compose writes it: `CODE: reason`, also after
+/// `container '<key>': ` and `sealed start: `. A code quoted inside the reason is not one.
+fn leading_code(error: &str) -> Option<&str> {
+    let rest = match error.strip_prefix("container '") {
+        Some(rest) => rest.split_once("': ").map_or(error, |(_, rest)| rest),
+        None => error,
+    };
+    let rest = rest.strip_prefix("sealed start: ").unwrap_or(rest);
+    rest.split_once(':').map(|(code, _)| code)
 }
 
 /// iii fx: whether `record` holds a sealed stop that the adapter did not confirm.
@@ -2198,12 +2209,7 @@ pub(crate) fn holds_unconfirmed_stop(record: Option<&ChildRecord>) -> bool {
 /// `container '<key>': sealed start: `), or the end that [`boot_may_still_run`] adds. The code
 /// inside another message, such as a name that a refusal quotes, is not.
 fn names_unconfirmed_stop(error: &str) -> bool {
-    let head = error
-        .strip_prefix("container '")
-        .and_then(|rest| rest.split_once("': sealed start: "))
-        .map_or(error, |(_, rest)| rest);
-    head.strip_prefix(crate::fx::seal::checks::STOP_UNCONFIRMED)
-        .is_some_and(|rest| rest.starts_with(':'))
+    leading_code(error) == Some(crate::fx::seal::checks::STOP_UNCONFIRMED)
         || error.ends_with(&boot_may_still_run_text())
 }
 
@@ -2452,6 +2458,18 @@ async fn start_sealed_inner(
     use crate::fx::seal::{guest_env, package::package_identity, run, start};
 
     let refused = |refusal| sealed_refusal(key, refusal);
+    // `env_file` and the machine add names after validation: the guest never gets an `III_*`
+    // name of the user, and the start says so.
+    if let Some(name) = user_env
+        .keys()
+        .find(|name| guest_env::is_reserved_sealed_env(name))
+    {
+        return Err(ComposeError::FxSealedReservedEnv {
+            container: key.to_string(),
+            name: name.clone(),
+        }
+        .into());
+    }
     let control = ctx.engine.seal_control().ok_or_else(|| {
         refused(Refusal::new(
             NEEDS_MANAGED_ENGINE,
@@ -4103,6 +4121,38 @@ containers:
                 holds_unconfirmed_stop(Some(&failed(held.clone()))),
                 "{held}"
             );
+        }
+    }
+
+    /// iii fx: only the code that an error starts with makes it permanent, not one that a reason
+    /// quotes (an env name, for one).
+    #[test]
+    fn a_quoted_code_in_a_refusal_is_no_permanent_error() {
+        use crate::fx::seal::checks::{OPERATOR_PLANE, Refusal, START_REFUSED, STOP_UNCONFIRMED};
+        let failed = |error: String| ChildRecord {
+            pid: None,
+            birth: None,
+            vm: None,
+            status: ChildStatus::Failed,
+            started_at: 0,
+            last_error: Some(error),
+            sealed_run: None,
+            last_sealed_run: None,
+        };
+        let refusal =
+            |code, reason: String| sealed_refusal("api", Refusal::new(code, reason)).to_string();
+        let quoted = refusal(
+            START_REFUSED,
+            format!("the adapter said {OPERATOR_PLANE}: not a real refusal"),
+        );
+        assert!(!holds_permanent_error(Some(&failed(quoted))));
+        for held in [
+            refusal(OPERATOR_PLANE, "reach the host".into()),
+            refusal(STOP_UNCONFIRMED, "the attempt failed".into()),
+            format!("{OPERATOR_PLANE}: reach the host"),
+            format!("{START_REFUSED}: no answer{}", boot_may_still_run_text()),
+        ] {
+            assert!(holds_permanent_error(Some(&failed(held.clone()))), "{held}");
         }
     }
 
