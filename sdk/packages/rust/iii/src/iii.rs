@@ -2576,8 +2576,21 @@ impl IIIClient {
                 ENGINE_WITH_OBSERVE_V2 => envelope.v2_registration(),
                 ENGINE_FEATURES_UNKNOWN => return,
                 _ => {
+                    // A plain send may have won the race while a hook was
+                    // being installed. Order its withdrawal with replacement
+                    // and replay, using the same entry and connection.
+                    let sent = entry.sent_on(epoch);
+                    if sent {
+                        entry.unmark_sent();
+                        let _ = self.send_message(Message::UnregisterFunction {
+                            id: entry.id.clone(),
+                        });
+                    }
+                    if sent || !entry.is_revoked() {
+                        self.release_function(entry);
+                    }
                     drop(functions);
-                    self.warn_unsupported(vec![entry.id.clone()]);
+                    self.warn_unsupported(&entry.id);
                     return;
                 }
             }
@@ -2596,17 +2609,11 @@ impl IIIClient {
     /// connection's engine said what it supports, its `workerregistered`
     /// decides.
     pub(crate) fn reconcile_registration(&self, entry: &Arc<FunctionEntry>) {
-        let features = self.inner.engine_features.load(Ordering::SeqCst);
-        if features == ENGINE_FEATURES_UNKNOWN {
+        if self.inner.engine_features.load(Ordering::SeqCst) == ENGINE_FEATURES_UNKNOWN {
             return;
         }
-        if entry.sent_on(self.connection_epoch()) {
-            if entry.needs_v2() && features != ENGINE_WITH_OBSERVE_V2 {
-                self.withdraw_registration(entry);
-                self.warn_unsupported(vec![entry.id.clone()]);
-            }
-            return;
-        }
+        // Preparing the message can take time. Only send_registration
+        // decides whether to send, withdraw or leave the entry alone.
         let message = match self.functions().get(&entry.id) {
             Some(data) if Arc::ptr_eq(&data.observe, entry) => data.message.to_message(),
             _ => return,
@@ -4335,72 +4342,35 @@ impl IIIClient {
         self.inner.reporter.wake.notify_one();
     }
 
-    /// The functions that need `observe.v2`, on a connection whose engine
-    /// just said whether it has it: registered when it does; otherwise left
-    /// unregistered, with one `UNSUPPORTED` warning. The engine does not host
-    /// them on such a connection: one whose registration went out on it is
-    /// withdrawn, and what one kept from an earlier connection (local
-    /// dispatch, its observers, its held reports) is released.
+    /// Recheck the current hooks after feature negotiation. A deferred
+    /// function may have lost its last v2 hook, or a plain registration
+    /// may now need v2. Neither decision survives releasing the map lock.
     fn register_v2_functions(&self, v2: bool) {
+        if v2 {
+            self.inner.warned_unsupported.lock_or_recover().clear();
+        }
         let epoch = self.connection_epoch();
-        let (pending, plain): (Vec<_>, Vec<_>) = self
+        let pending: Vec<_> = self
             .functions()
             .values()
             .filter(|data| data.observe.needs_v2() || !data.observe.sent_on(epoch))
-            .map(|data| (data.observe.clone(), data.message.to_message()))
-            .partition(|(entry, _)| entry.needs_v2());
-        // A deferred function may have lost its last v2 hook while the
-        // connection was waiting for WorkerRegistered.
-        for (entry, _) in plain {
+            .map(|data| data.observe.clone())
+            .collect();
+        for entry in pending {
             self.reconcile_registration(&entry);
         }
-        if v2 {
-            self.inner.warned_unsupported.lock_or_recover().clear();
-            for (entry, message) in pending {
-                match Self::prepare_envelope(&message) {
-                    Ok(envelope) => self.send_registration(&entry, envelope),
-                    Err(error) => tracing::warn!(error = %error, "registration rejected locally"),
-                }
-            }
-            return;
-        }
-        let mut unsupported = Vec::with_capacity(pending.len());
-        for (entry, _) in pending {
-            if entry.sent_on(epoch) {
-                self.withdraw_registration(&entry);
-            } else if !entry.is_revoked() {
-                // what it kept from an earlier connection, released once
-                self.release_function(&entry);
-            }
-            unsupported.push(entry.id.clone());
-        }
-        self.warn_unsupported(unsupported);
     }
 
-    /// Unregisters a function sent on this connection to an engine that
-    /// lacks `observe.v2`, which the function needs: it stays unregistered,
-    /// with local dispatch off and its observers removed here.
-    fn withdraw_registration(&self, entry: &Arc<FunctionEntry>) {
-        entry.unmark_sent();
-        let _ = self.send_message(Message::UnregisterFunction {
-            id: entry.id.clone(),
-        });
-        self.release_function(entry);
-    }
-
-    /// Warns, once per function, that the engine lacks `observe.v2`, which
-    /// these functions need: they stay unregistered.
-    fn warn_unsupported(&self, functions: Vec<String>) {
-        let fresh: Vec<String> = {
-            let mut warned = self.inner.warned_unsupported.lock_or_recover();
-            functions
-                .into_iter()
-                .filter(|id| warned.insert(id.clone()))
-                .collect()
-        };
-        for function_id in fresh {
+    /// Warn once per function until an engine supports it.
+    fn warn_unsupported(&self, function_id: &str) {
+        let fresh = self
+            .inner
+            .warned_unsupported
+            .lock_or_recover()
+            .insert(function_id.to_owned());
+        if fresh {
             tracing::warn!(
-                function_id = %function_id,
+                function_id,
                 code = observe_codes::UNSUPPORTED,
                 "{}: {function_id} needs `observe.v2` (args_format, private, observable: false, \
                  on_observation_match or on_observation_deliver), which the engine does not advertise; it \
@@ -5784,6 +5754,64 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn restoring_a_hook_withdraws_a_plain_replay_on_v1() {
+        let iii = IIIClient::new("ws://127.0.0.1:0");
+        let mut rx = iii.inner.receiver.lock().unwrap().take().unwrap();
+        iii.inner.running.store(true, Ordering::SeqCst);
+        iii.next_connection_epoch();
+        iii.on_observation_match_for("x", crate::Match::predicate(|_, _| true));
+        let function =
+            iii.register_function_inner(RegisterFunctionMessage::with_id("x".into()), None);
+        let mut queue = Vec::new();
+        iii.collect_registrations(&rx, &mut queue);
+        assert!(queue.is_empty());
+        iii.clear_observation_match_for("x");
+
+        // Hook reconciliation can prepare a send while the entry is still
+        // unsent. Replay wins the race to queue the plain registration.
+        let delayed = IIIClient::prepare_envelope(&make_register_function("x")).unwrap();
+        iii.on_engine_features(true, false);
+        assert!(function.state.sent_on(iii.connection_epoch()));
+        function
+            .state
+            .set_match(|| Some(crate::Match::predicate(|_, _| true)));
+        iii.send_registration(&function.state, delayed);
+
+        assert!(!function.state.sent_on(iii.connection_epoch()));
+        assert!(function.state.is_revoked());
+        for expected in [
+            make_register_function("x"),
+            Message::UnregisterFunction { id: "x".into() },
+        ] {
+            let Ok(Outbound::Message(frame)) = rx.try_recv() else {
+                panic!("missing change")
+            };
+            assert_eq!(frame.payload, serde_json::to_string(&expected).unwrap());
+        }
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn a_stale_hook_cannot_withdraw_a_replacement_on_v1() {
+        let iii = IIIClient::new("ws://127.0.0.1:0");
+        let rx = iii.inner.receiver.lock().unwrap().take().unwrap();
+        iii.inner.running.store(true, Ordering::SeqCst);
+        iii.next_connection_epoch();
+        iii.on_engine_features(true, false);
+        let register =
+            || iii.register_function_inner(RegisterFunctionMessage::with_id("x".into()), None);
+        let old = register();
+        old.unregister();
+        let replacement = register();
+        let before = rx.len();
+        old.state
+            .set_match(|| Some(crate::Match::predicate(|_, _| true)));
+        iii.reconcile_registration(&old.state);
+        assert_eq!(rx.len(), before);
+        assert!(replacement.state.sent_on(iii.connection_epoch()));
     }
 
     #[test]
