@@ -1421,7 +1421,7 @@ the `cpu`, `memory`, and `pids` controllers. Without it, the adapter does not of
 The adapter gives its reasons in `seal_unavailable` of its `adapter::info`, and
 `FX_SEAL_ADAPTER_UNSUPPORTED` lists them, for example
 `cgroup: no delegated cgroup v2 parent with cpu memory pids`. The error shows at most 8 reasons,
-each one cut to 200 characters. `iii call sandbox::adapter::info` shows them in
+each one cut to 400 characters. `iii call sandbox::adapter::info` shows them in
 `info.seal_unavailable` before any start.
 
 On a Mac with Apple Silicon, a sealed worker runs in a VM on Hypervisor.framework. A Mac has no

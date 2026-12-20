@@ -227,23 +227,27 @@ pub async fn check_adapter_registered(
     if info.supports_worker_seal() {
         return Ok((info.seal_mount_limits(), info.adapter));
     }
-    let mut reason = format!(
-        "sandbox adapter {} {} cannot seal a worker here: a sealed worker needs contract 1.8 \
-         with worker.seal, which a Linux host with a VM or jail boundary, or an Apple Silicon \
-         Mac with Hypervisor.framework, has",
-        info.adapter, info.adapter_version
-    );
-    if let Some(said) = unavailable_reasons(info.seal_unavailable.as_deref().unwrap_or_default()) {
-        reason.push_str("; the adapter says: ");
-        reason.push_str(&said);
-    }
+    // An adapter that says why knows this host: its reasons (a folder rule, a missing cgroup,
+    // the root step), not the kind of host, say what to fix.
+    let reason = match unavailable_reasons(info.seal_unavailable.as_deref().unwrap_or_default()) {
+        Some(said) => format!(
+            "sandbox adapter {} {} cannot seal a worker here; the adapter says: {said}",
+            info.adapter, info.adapter_version
+        ),
+        None => format!(
+            "sandbox adapter {} {} cannot seal a worker here: a sealed worker needs contract 1.8 \
+             with worker.seal, which a Linux host with a VM or jail boundary, or an Apple \
+             Silicon Mac with Hypervisor.framework, has",
+            info.adapter, info.adapter_version
+        ),
+    };
     Err(Refusal::new(ADAPTER_UNSUPPORTED, reason))
 }
 
 /// Most `seal_unavailable` reasons a refusal shows.
 const MAX_UNAVAILABLE_REASONS: usize = 8;
-/// Most characters of one reason.
-const MAX_REASON_CHARS: usize = 200;
+/// Most characters of one reason: room for a remedy and the docs link that follows it.
+const MAX_REASON_CHARS: usize = 400;
 
 /// The adapter's reasons on one line, bounded so it cannot flood the refusal; `None` for none.
 pub(crate) fn unavailable_reasons(reasons: &[String]) -> Option<String> {
