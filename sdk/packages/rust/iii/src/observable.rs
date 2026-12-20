@@ -2747,6 +2747,68 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_late_local_call_cannot_report_under_a_replacement() {
+        let (iii, mut rx) = client();
+        iii.set_connection_state(IIIConnectionState::Connected);
+        iii.inner.connection_epoch.store(1, Ordering::SeqCst);
+        v2_hello(&iii);
+        let id = "reports::late";
+        let confirm = |observer: &str| {
+            feed(
+                &iii,
+                json!({
+                    "type": "functionregistered", "id": id, "revision": 1,
+                    "local_dispatch": true,
+                    "observers": [view_with_args(observer, json!({}))]
+                }),
+            );
+        };
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let wait = gate.clone();
+        let old = iii.register_function(
+            id,
+            RegisterFunction::new_async(move |input: Value| {
+                let wait = wait.clone();
+                async move {
+                    wait.notified().await;
+                    Ok::<_, Error>(input)
+                }
+            }),
+        );
+        confirm("old");
+        assert_eq!(next_ack(&mut rx).await["id"], "old");
+        let call = iii.call(CallRequest::new(id, json!("first")));
+        tokio::pin!(call);
+        assert!(futures_util::poll!(&mut call).is_pending());
+
+        // Finish before the old hook task processes the queued reset.
+        old.unregister();
+        let _new = iii.register_function(id, echo());
+        gate.notify_one();
+        assert_eq!(call.await.unwrap(), json!("first"));
+        confirm("new");
+        assert_eq!(next_ack(&mut rx).await["id"], "new");
+        iii.call(CallRequest::new(id, json!("second")))
+            .await
+            .unwrap();
+        iii.flush_reports();
+
+        let frames = sent(&mut rx);
+        assert_eq!(frames.len(), 1);
+        let items = frames[0]["items"].as_array().unwrap();
+        assert_eq!(
+            items.len(),
+            1,
+            "old call reported under the new registration"
+        );
+        assert_eq!(items[0]["matched"], json!(["new"]));
+        assert_eq!(
+            iii.reporter().take_drops(),
+            vec![(id.to_string(), observe_codes::INACTIVE, 1)]
+        );
+    }
+
     #[test]
     fn unregister_preserves_reports_of_a_same_id_replacement() {
         use crate::reporter::{Gate, PendingItem};

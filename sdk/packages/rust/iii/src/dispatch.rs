@@ -444,7 +444,7 @@ impl<'a> CallView<'a> {
 
 /// What every report item of one call shares.
 struct ReportCtx<'a> {
-    entry: &'a FunctionEntry,
+    entry: &'a Arc<FunctionEntry>,
     invocation: &'a InvocationCtx,
     started_at_ms: u64,
     duration_ms: f64,
@@ -944,8 +944,21 @@ impl IIIClient {
         view: &CallView<'_>,
         (matched, mask): (Vec<String>, CaptureMask),
     ) {
-        if !matched.is_empty() {
-            self.reporter().push(item(report, view, matched, mask));
+        if matched.is_empty() {
+            return;
+        }
+        let item = item(report, view, matched, mask);
+        // Serialize outside the lock, then order the identity check and push
+        // with unregister's discard. A late handler still holds its old entry.
+        let functions = self.functions();
+        if functions
+            .get(&item.function_id)
+            .is_some_and(|current| Arc::ptr_eq(&current.observe, report.entry))
+        {
+            self.reporter().push(item);
+        } else {
+            self.reporter()
+                .count_drop(&item.function_id, observe_codes::INACTIVE);
         }
     }
 
