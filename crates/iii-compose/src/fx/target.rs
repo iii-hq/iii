@@ -158,6 +158,28 @@ pub struct WorkerManifest {
     pub stale: Stale,
 }
 
+/// The language that a manifest gives when it has no `language`: its
+/// `runtime.kind`. The one reader of this fallback: the VM call and the
+/// generator both read a worker's language through the manifest.
+pub fn runtime_kind(map: &serde_yaml::Mapping) -> Option<String> {
+    map.get("runtime")?
+        .get("kind")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// The language of the worker in `folder`, as the manifest gives it
+/// (`language`, else `runtime.kind`). None when the manifest is missing or
+/// has none.
+pub fn worker_language(folder: &Path) -> Option<String> {
+    let value = manifest_yaml(&folder.join(MANIFEST_FILE)).ok()??;
+    let map = value.as_mapping()?;
+    match map.get("language") {
+        None | Some(serde_yaml::Value::Null) => runtime_kind(map),
+        Some(language) => language.as_str().map(str::to_string),
+    }
+}
+
 /// The manifest in `folder`, or None when there is none.
 pub fn read_manifest(folder: &Path) -> Result<Option<WorkerManifest>, FxError> {
     let path = folder.join(MANIFEST_FILE);
@@ -252,7 +274,10 @@ fn manifest_of(value: &serde_yaml::Value, path: &Path) -> Result<WorkerManifest,
         }
     };
     let dependencies = dependencies_of(map, path)?;
-    let language = text(map, "language")?;
+    let language = match text(map, "language")? {
+        Some(language) => Some(language),
+        None => runtime_kind(map),
+    };
     let build = build_of(map.get("build"), language.as_deref(), path)?;
     let stale = stale_of(map.get("fx"), path)?;
     Ok(WorkerManifest {
@@ -1571,6 +1596,32 @@ mod tests {
     }
 
     // ---- how a worker runs
+
+    #[test]
+    fn runtime_kind_names_the_language_when_language_is_missing() {
+        let tree = Tree::new();
+        tree.write("a/iii.worker.yaml", "runtime:\n  kind: typescript\n")
+            .write(
+                "b/iii.worker.yaml",
+                "language: python\nruntime:\n  kind: typescript\n",
+            )
+            .write("c/iii.worker.yaml", "name: c\n")
+            .write(
+                "d/iii.worker.yaml",
+                "language:\nruntime:\n  kind: typescript\n",
+            );
+        for (folder, want) in [
+            ("a", Some("typescript")),
+            ("b", Some("python")),
+            ("c", None),
+            ("d", Some("typescript")),
+        ] {
+            let path = tree.path(folder);
+            let want = want.map(str::to_string);
+            assert_eq!(read_manifest(&path).unwrap().unwrap().language, want);
+            assert_eq!(worker_language(&path), want);
+        }
+    }
 
     #[test]
     fn a_source_worker_runs_with_the_install_and_start_it_has() {

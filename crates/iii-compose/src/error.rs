@@ -256,10 +256,11 @@ pub enum ComposeError {
     )]
     FxSealedAdapter { container: String },
 
-    /// iii fx: a sealed container sets a variable Compose sets for its guest.
+    /// iii fx: a sealed container sets an `III_*` variable, which Compose and the adapter set
+    /// for the guest and the seal drops from `environment`.
     #[error(
-        "container '{container}': {name} is set by Compose for a sealed worker: remove it from \
-         environment"
+        "container '{container}': {name} is reserved for a sealed worker (Compose and the \
+         adapter set every III_* variable of the guest): remove it from environment"
     )]
     FxSealedReservedEnv { container: String, name: String },
 
@@ -988,7 +989,7 @@ impl ComposeError {
             Self::InterfaceStale { .. } => "INTERFACE_STALE",
             Self::FxSealedNeedsVm { .. } => "FX_SEALED_NEEDS_VM",
             Self::FxSealedAdapter { .. } => "FX_SEALED_ADAPTER",
-            Self::FxSealedReservedEnv { .. } => "FX_SEALED_RESERVED_ENV",
+            Self::FxSealedReservedEnv { .. } => crate::fx::seal::checks::RESERVED_ENV,
             Self::SealRefused { code, .. } => code,
             Self::SandboxRunNotAVmWorker { .. } => "SANDBOX_RUN_NOT_A_VM_WORKER",
             Self::SandboxBuildWithoutRun { .. } => "SANDBOX_BUILD_WITHOUT_RUN",

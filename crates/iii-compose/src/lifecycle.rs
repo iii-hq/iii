@@ -2175,11 +2175,22 @@ pub(crate) fn holds_permanent_error(record: Option<&ChildRecord>) -> bool {
     record.is_some_and(|record| {
         record.status == ChildStatus::Failed
             && record.last_error.as_deref().is_some_and(|error| {
-                crate::fx::seal::checks::PERMANENT
-                    .iter()
-                    .any(|code| error.contains(code))
+                leading_code(error)
+                    .is_some_and(|head| crate::fx::seal::checks::PERMANENT.contains(&head))
+                    || error.ends_with(&boot_may_still_run_text())
             })
     })
+}
+
+/// The code that a `last_error` starts with, as Compose writes it: `CODE: reason`, also after
+/// `container '<key>': ` and `sealed start: `. A code quoted inside the reason is not one.
+fn leading_code(error: &str) -> Option<&str> {
+    let rest = match error.strip_prefix("container '") {
+        Some(rest) => rest.split_once("': ").map_or(error, |(_, rest)| rest),
+        None => error,
+    };
+    let rest = rest.strip_prefix("sealed start: ").unwrap_or(rest);
+    rest.split_once(':').map(|(code, _)| code)
 }
 
 /// iii fx: whether `record` holds a sealed stop that the adapter did not confirm.
@@ -2198,12 +2209,7 @@ pub(crate) fn holds_unconfirmed_stop(record: Option<&ChildRecord>) -> bool {
 /// `container '<key>': sealed start: `), or the end that [`boot_may_still_run`] adds. The code
 /// inside another message, such as a name that a refusal quotes, is not.
 fn names_unconfirmed_stop(error: &str) -> bool {
-    let head = error
-        .strip_prefix("container '")
-        .and_then(|rest| rest.split_once("': sealed start: "))
-        .map_or(error, |(_, rest)| rest);
-    head.strip_prefix(crate::fx::seal::checks::STOP_UNCONFIRMED)
-        .is_some_and(|rest| rest.starts_with(':'))
+    leading_code(error) == Some(crate::fx::seal::checks::STOP_UNCONFIRMED)
         || error.ends_with(&boot_may_still_run_text())
 }
 
@@ -2948,6 +2954,19 @@ pub(crate) fn container_env(
     } else {
         container.resolve_user_env(key)?
     };
+    // `env_file` adds names after validation. Only the user's own names count: Compose adds its
+    // `III_*` variables below, and the seal drops them from the guest.
+    if container.fx.sealed {
+        if let Some(name) = user_env
+            .keys()
+            .find(|name| crate::fx::seal::guest_env::is_reserved_sealed_env(name))
+        {
+            return Err(ComposeError::FxSealedReservedEnv {
+                container: key.to_string(),
+                name: name.clone(),
+            });
+        }
+    }
     crate::sandbox::layer_adapter_env(
         ctx.file,
         key,
@@ -4104,6 +4123,79 @@ containers:
                 "{held}"
             );
         }
+    }
+
+    /// iii fx: only the code that an error starts with makes it permanent, not one that a reason
+    /// quotes (an env name, for one).
+    #[test]
+    fn a_quoted_code_in_a_refusal_is_no_permanent_error() {
+        use crate::fx::seal::checks::{OPERATOR_PLANE, Refusal, START_REFUSED, STOP_UNCONFIRMED};
+        let failed = |error: String| ChildRecord {
+            pid: None,
+            birth: None,
+            vm: None,
+            status: ChildStatus::Failed,
+            started_at: 0,
+            last_error: Some(error),
+            sealed_run: None,
+            last_sealed_run: None,
+        };
+        let refusal =
+            |code, reason: String| sealed_refusal("api", Refusal::new(code, reason)).to_string();
+        let quoted = refusal(
+            START_REFUSED,
+            format!("the adapter said {OPERATOR_PLANE}: not a real refusal"),
+        );
+        assert!(!holds_permanent_error(Some(&failed(quoted))));
+        for held in [
+            refusal(OPERATOR_PLANE, "reach the host".into()),
+            refusal(STOP_UNCONFIRMED, "the attempt failed".into()),
+            format!("{OPERATOR_PLANE}: reach the host"),
+            format!("{START_REFUSED}: no answer{}", boot_may_still_run_text()),
+        ] {
+            assert!(holds_permanent_error(Some(&failed(held.clone()))), "{held}");
+        }
+    }
+
+    /// iii fx: a sealed container with an `III_*` name in its `env_file` is refused when its
+    /// environment resolves; the `III_*` names that Compose adds do not count, and an unsealed
+    /// container keeps its own.
+    #[tokio::test]
+    async fn a_sealed_container_refuses_an_iii_name_of_its_env_file_only() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bad.env"), "III_CUSTOM=x\n").unwrap();
+        std::fs::write(dir.path().join("good.env"), "OWN=x\n").unwrap();
+        let file = ComposeFile::parse(
+            "containers:\n  \
+               bad: {worker: path://./bad, scripts: {run: ./bad}, fx: {sealed: true}, env_file: [bad.env]}\n  \
+               good: {worker: path://./good, scripts: {run: ./good}, fx: {sealed: true}, env_file: [good.env]}\n  \
+               plain: {worker: path://./plain, scripts: {run: ./plain}, env_file: [bad.env]}\n",
+            dir.path().join("worker-compose.yaml"),
+        )
+        .unwrap();
+        let engine = EngineClient::connect("ws://127.0.0.1:1", "t", "t");
+        let (shutdown, post_runs, diagnostics) = Default::default();
+        let logs = crate::logs::LogStore::open(dir.path().join("logs")).unwrap();
+        let ctx = LifecycleCtx {
+            shutdown: &shutdown,
+            file: &file,
+            engine: &engine,
+            post_runs: &post_runs,
+            compose_namespace: "t",
+            project_namespace: "shop",
+            engine_url: "ws://127.0.0.1:1",
+            package_cache: dir.path(),
+            logs: &logs,
+            state_dir: dir.path(),
+            sandbox_token: "t",
+            empty_env_diagnostics: &diagnostics,
+            legacy_vms: &Default::default(),
+        };
+        let env = |key: &str| container_env(&ctx, key, &file.containers[key], false);
+        let error = env("bad").unwrap_err();
+        assert_eq!(error.code(), "FX_SEALED_RESERVED_ENV", "{error}");
+        assert!(env("good").is_ok());
+        assert!(env("plain").is_ok());
     }
 
     /// iii fx: a boot that may still run fails the operation for any container, as an
