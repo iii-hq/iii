@@ -527,7 +527,7 @@ fn check_fresh(dir: &Path, compose: &str) -> Result<BuiltFrom, CliError> {
 /// compose file and lock sent in place of the ones they were built from. None written, none sent;
 /// written, they must still be fresh. `prebuilt`: for an environment built by its CI, which takes
 /// nothing else, so deleting them is no way out.
-fn built_files(dir: &Path, prebuilt: bool) -> Result<Vec<(String, Vec<u8>)>, CliError> {
+pub(super) fn built_files(dir: &Path, prebuilt: bool) -> Result<Vec<(String, Vec<u8>)>, CliError> {
     let compose = dir.join(".iii/cloud/worker-compose.yaml");
     if !compose.is_file() {
         return Ok(vec![]);
@@ -560,7 +560,7 @@ enum Code {
 }
 
 /// What is sent, once the environment says how it deploys.
-enum Sent {
+pub(super) enum Sent {
     /// Nothing: iii cloud deploys that commit.
     Commit(String),
     /// The folder (how it is named), with the built files in place of their sources.
@@ -575,6 +575,81 @@ enum Sent {
         shown: String,
         files: Vec<(String, Vec<u8>)>,
     },
+}
+
+impl Sent {
+    /// The folder as the environment takes it: its files with the built ones in place of their
+    /// sources, or, for an environment built by its CI, the compose file and lock alone.
+    pub(super) fn folder(target: &Target, dir: &Path, shown: String) -> Result<Self, CliError> {
+        let built = built_files(dir, target.prebuilt())?;
+        if target.prebuilt() {
+            built_by_ci(target, dir, shown, built)
+        } else {
+            Ok(Sent::Folder {
+                dir: dir.to_path_buf(),
+                shown,
+                built,
+            })
+        }
+    }
+}
+
+/// Packs what is sent, saying how much: `None` for a commit, which iii cloud reads itself.
+fn pack_sent(out: &Out, sent: Sent) -> Result<Option<pack::Packed>, CliError> {
+    Ok(match sent {
+        Sent::Commit(_) => None,
+        Sent::Folder { dir, shown, built } => {
+            let packed = pack::pack(&dir, &shown, pack::MAX_ARCHIVE, built)?;
+            out.line(&format!(
+                "Sending {} file{} ({})",
+                packed.files,
+                if packed.files == 1 { "" } else { "s" },
+                pack::size(packed.archive.len() as u64)
+            ));
+            Some(packed)
+        }
+        Sent::Built { files, .. } => {
+            let paths = files
+                .iter()
+                .map(|(path, _)| path.as_str())
+                .collect::<Vec<_>>()
+                .join(" and ");
+            let packed = pack::pack_files(files, pack::MAX_ARCHIVE)?;
+            out.line(&format!(
+                "Sending the compose file and the lock built by `iii build --publish` (your source stays here): {paths}, {}",
+                pack::size(packed.archive.len() as u64)
+            ));
+            Some(packed)
+        }
+    })
+}
+
+/// `uploads.create` of the packed code: the upload's id and iii cloud's answer.
+async fn upload_packed(
+    cloud: &Cloud,
+    out: &Out,
+    target: &Target,
+    packed: pack::Packed,
+) -> Result<(String, Value), CliError> {
+    let upload = cloud
+        .upload(
+            &target.team_id,
+            &target.environment_id,
+            packed.archive.into(),
+            || {
+                out.line(&format!(
+                    "iii cloud is busy receiving code (or another upload of this team is in progress): sending it again, for up to {} minutes",
+                    BUSY.as_secs() / 60
+                ))
+            },
+        )
+        .await?;
+    let Some(id) = upload["id"].as_str().map(str::to_owned) else {
+        return Err(CliError::failed(
+            "iii cloud stored the code but did not say its id: run it again",
+        ));
+    };
+    Ok((id, upload))
 }
 
 /// A path inside the repository as iii cloud keeps one: `/` separated, with no empty, `.` or `..`
@@ -983,14 +1058,7 @@ async fn execute(
             )));
         }
         Code::Commit(sha) => Sent::Commit(sha),
-        Code::Folder { dir, shown } => {
-            let built = built_files(&dir, target.prebuilt())?;
-            if target.prebuilt() {
-                built_by_ci(&target, &dir, shown, built)?
-            } else {
-                Sent::Folder { dir, shown, built }
-            }
-        }
+        Code::Folder { dir, shown } => Sent::folder(&target, &dir, shown)?,
     };
     out.line(&match (&sent, &target.branch) {
         (Sent::Commit(sha), Some(branch)) => {
@@ -1014,54 +1082,11 @@ async fn execute(
     let mut body = json!({});
     // What --json prints beside the deployment.
     let mut result = json!({});
-    let packed = match sent {
-        Sent::Commit(sha) => {
-            body["commit"] = json!(sha);
-            None
-        }
-        Sent::Folder { dir, shown, built } => {
-            let packed = pack::pack(&dir, &shown, pack::MAX_ARCHIVE, built)?;
-            out.line(&format!(
-                "Sending {} file{} ({})",
-                packed.files,
-                if packed.files == 1 { "" } else { "s" },
-                pack::size(packed.archive.len() as u64)
-            ));
-            Some(packed)
-        }
-        Sent::Built { files, .. } => {
-            let paths = files
-                .iter()
-                .map(|(path, _)| path.as_str())
-                .collect::<Vec<_>>()
-                .join(" and ");
-            let packed = pack::pack_files(files, pack::MAX_ARCHIVE)?;
-            out.line(&format!(
-                "Sending the compose file and the lock built by `iii build --publish` (your source stays here): {paths}, {}",
-                pack::size(packed.archive.len() as u64)
-            ));
-            Some(packed)
-        }
-    };
-    if let Some(packed) = packed {
-        let upload = cloud
-            .upload(
-                &target.team_id,
-                &target.environment_id,
-                packed.archive.into(),
-                || {
-                    out.line(&format!(
-                        "iii cloud is busy receiving code (or another upload of this team is in progress): sending it again, for up to {} minutes",
-                        BUSY.as_secs() / 60
-                    ))
-                },
-            )
-            .await?;
-        let Some(id) = upload["id"].as_str() else {
-            return Err(CliError::failed(
-                "iii cloud stored the code but did not say its id: run it again",
-            ));
-        };
+    if let Sent::Commit(sha) = &sent {
+        body["commit"] = json!(sha);
+    }
+    if let Some(packed) = pack_sent(out, sent)? {
+        let (id, upload) = upload_packed(cloud, out, &target, packed).await?;
         body["upload"] = json!(id);
         result["upload"] = upload;
     }

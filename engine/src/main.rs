@@ -288,6 +288,8 @@ fn cli_usage_command_path(cli: &Cli) -> String {
             cli::cloud::CloudCommand::Whoami(_) => "cloud whoami".to_string(),
             cli::cloud::CloudCommand::Deploy(_) => "cloud deploy".to_string(),
             cli::cloud::CloudCommand::Rollback(_) => "cloud rollback".to_string(),
+            cli::cloud::CloudCommand::Package(_) => "cloud package".to_string(),
+            cli::cloud::CloudCommand::Unpack(_) => "cloud unpack".to_string(),
         },
         Some(Commands::Project(args)) => match args.action {
             cli::project::ProjectAction::Init(_) => "project init".to_string(),
@@ -1059,6 +1061,43 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn cloud_package_and_unpack_parse_their_flags() {
+        let parse = |args: &[&str]| {
+            let mut all = vec!["iii", "cloud"];
+            all.extend_from_slice(args);
+            Cli::try_parse_from(all).map(|cli| match cli.command {
+                Some(Commands::Cloud(args)) => args.command,
+                _ => panic!("expected Cloud subcommand"),
+            })
+        };
+        let cli::cloud::CloudCommand::Package(package) =
+            parse(&["package", "--dir", "app", "--output-file", "../app.tar.gz"]).unwrap()
+        else {
+            panic!("expected package")
+        };
+        assert_eq!(package.dir, Some(std::path::PathBuf::from("app")));
+        assert!(package.output_file.is_some() && !package.json);
+
+        let digest = "a".repeat(64);
+        let cli::cloud::CloudCommand::Unpack(unpack) = parse(&[
+            "unpack",
+            "--file",
+            "app.tar.gz",
+            "--digest",
+            &digest,
+            "--dir",
+            "../restored",
+        ])
+        .unwrap() else {
+            panic!("expected unpack")
+        };
+        assert_eq!(unpack.digest, format!("sha256:{digest}"));
+        assert!(parse(&["unpack", "--file", "f", "--digest", "abc", "--dir", "d"]).is_err());
+        assert!(parse(&["unpack", "--file", "f", "--dir", "d"]).is_err());
+
     }
 
     #[test]

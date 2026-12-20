@@ -4,7 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! `iii cloud login | logout | whoami | deploy | rollback`: the CLI of iii cloud.
+//! `iii cloud login | logout | whoami | deploy | rollback | package | unpack`: the CLI of iii cloud.
 //!
 //! iii cloud's API is iii functions on `wss://<host>/_iii/ws`, one per OpenAPI operation
 //! (`deployments.create` is `cloud::deployments::create`), called with the session or API key
@@ -14,14 +14,19 @@
 
 mod ci;
 mod deploy;
+mod export;
+mod fail;
 #[cfg(test)]
 mod fake;
+mod inventory;
 mod login;
 mod oidc;
 mod out;
 mod pack;
+mod package;
 mod rollback;
 mod session;
+mod unpack;
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -36,9 +41,11 @@ use out::{Out, Paint};
 use serde_json::Value;
 
 pub use deploy::{BuiltFrom, DeployArgs, Team, pick_team};
+pub use package::PackageArgs;
 pub use rollback::RollbackArgs;
 use session::Source;
 pub use session::{Session, TOKEN_ENV, path_in as session_file, saved as saved_session};
+pub use unpack::UnpackArgs;
 
 #[derive(Args, Debug, Clone)]
 pub struct CloudUrlArgs {
@@ -132,6 +139,29 @@ pub enum CloudCommand {
     /// is missing, not valid or lacks a permission, 3 needs your action (the console URL is
     /// printed), 4 --wait timed out.
     Rollback(RollbackArgs),
+
+    /// Show, on this machine, the package `iii cloud deploy` would send from a folder
+    ///
+    /// Packs the folder exactly as `deploy` does (the same files, `.gitignore` and
+    /// `.iiicloudignore`, the same limits) and lists its files, size and SHA-256 digest. It
+    /// uploads and deploys nothing and needs no sign-in. With `--output-file <file>` it also
+    /// writes the archive to a new file outside the folder, which `iii cloud unpack` restores.
+    /// A path whose name may hold a secret (`.env`, `*.pem`, `id_rsa`...) is listed and the file is
+    /// not written: only names are checked, never what files contain, so review the list.
+    ///
+    /// Exit codes: 0 ready (or written), 1 the folder or the file can't be read or written, 2 bad
+    /// usage or a folder iii cloud can't take, 3 a path may hold a secret (nothing is written).
+    Package(PackageArgs),
+
+    /// Restore, on this machine, a package that `package --output-file` wrote, into a new folder
+    ///
+    /// Nothing is written unless the file's SHA-256 is the `--digest` `package` printed. The folder
+    /// must not exist and is never replaced or merged. It holds source code only: no data, secret
+    /// or setting of iii cloud. Needs no sign-in.
+    ///
+    /// Exit codes: 0 restored, 1 the package can't be read, does not match `--digest`, is over a
+    /// limit or holds a path or link that would leave the folder (nothing is written), 2 bad usage.
+    Unpack(UnpackArgs),
 }
 
 /// What ends the command: an exit code, and what to tell the person.
@@ -166,6 +196,12 @@ pub async fn run_cloud(args: &CloudArgs) -> i32 {
         CloudCommand::Whoami(whoami) => finish(self::whoami(whoami).await),
         CloudCommand::Deploy(deploy) => finish(deploy::run(deploy).await),
         CloudCommand::Rollback(rollback) => finish(rollback::run(rollback).await),
+        CloudCommand::Package(package) => {
+            finish(package::run(&Out::from_env(package.json), package).map(|exit| exit as i32))
+        }
+        CloudCommand::Unpack(unpack) => {
+            finish(unpack::run(&Out::from_env(unpack.json), unpack).map(|exit| exit as i32))
+        }
     }
 }
 
