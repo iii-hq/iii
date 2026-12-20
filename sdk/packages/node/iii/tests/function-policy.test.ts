@@ -303,7 +303,7 @@ it('resolves a payload reference to an engine or configuration function in the w
   await fake.settle()
   const publication_id = socket.publicationId('orders::source')
   socket.clear()
-  socket.deliver({ ...fake.invokeFunction('orders::source', {}, { invocation_id: 'live', namespace: 'scoped' }), publication_id, fx_context: 'scoped' })
+  socket.deliver({ ...fake.invokeFunction('orders::source', {}, { invocation_id: 'live' }), namespace: 'scoped', publication_id, fx_context: 'scoped' })
   await fake.settle()
   expect(calls(socket)).toEqual([
     expect.objectContaining({ function_id: 'configuration::custom', namespace: 'scoped' }),
