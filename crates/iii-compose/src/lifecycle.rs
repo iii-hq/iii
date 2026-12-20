@@ -2458,18 +2458,6 @@ async fn start_sealed_inner(
     use crate::fx::seal::{guest_env, package::package_identity, run, start};
 
     let refused = |refusal| sealed_refusal(key, refusal);
-    // `env_file` and the machine add names after validation: the guest never gets an `III_*`
-    // name of the user, and the start says so.
-    if let Some(name) = user_env
-        .keys()
-        .find(|name| guest_env::is_reserved_sealed_env(name))
-    {
-        return Err(ComposeError::FxSealedReservedEnv {
-            container: key.to_string(),
-            name: name.clone(),
-        }
-        .into());
-    }
     let control = ctx.engine.seal_control().ok_or_else(|| {
         refused(Refusal::new(
             NEEDS_MANAGED_ENGINE,
@@ -2966,6 +2954,19 @@ pub(crate) fn container_env(
     } else {
         container.resolve_user_env(key)?
     };
+    // `env_file` adds names after validation. Only the user's own names count: Compose adds its
+    // `III_*` variables below, and the seal drops them from the guest.
+    if container.fx.sealed {
+        if let Some(name) = user_env
+            .keys()
+            .find(|name| crate::fx::seal::guest_env::is_reserved_sealed_env(name))
+        {
+            return Err(ComposeError::FxSealedReservedEnv {
+                container: key.to_string(),
+                name: name.clone(),
+            });
+        }
+    }
     crate::sandbox::layer_adapter_env(
         ctx.file,
         key,
@@ -4154,6 +4155,47 @@ containers:
         ] {
             assert!(holds_permanent_error(Some(&failed(held.clone()))), "{held}");
         }
+    }
+
+    /// iii fx: a sealed container with an `III_*` name in its `env_file` is refused when its
+    /// environment resolves; the `III_*` names that Compose adds do not count, and an unsealed
+    /// container keeps its own.
+    #[tokio::test]
+    async fn a_sealed_container_refuses_an_iii_name_of_its_env_file_only() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bad.env"), "III_CUSTOM=x\n").unwrap();
+        std::fs::write(dir.path().join("good.env"), "OWN=x\n").unwrap();
+        let file = ComposeFile::parse(
+            "containers:\n  \
+               bad: {worker: path://./bad, scripts: {run: ./bad}, fx: {sealed: true}, env_file: [bad.env]}\n  \
+               good: {worker: path://./good, scripts: {run: ./good}, fx: {sealed: true}, env_file: [good.env]}\n  \
+               plain: {worker: path://./plain, scripts: {run: ./plain}, env_file: [bad.env]}\n",
+            dir.path().join("worker-compose.yaml"),
+        )
+        .unwrap();
+        let engine = EngineClient::connect("ws://127.0.0.1:1", "t", "t");
+        let (shutdown, post_runs, diagnostics) = Default::default();
+        let logs = crate::logs::LogStore::open(dir.path().join("logs")).unwrap();
+        let ctx = LifecycleCtx {
+            shutdown: &shutdown,
+            file: &file,
+            engine: &engine,
+            post_runs: &post_runs,
+            compose_namespace: "t",
+            project_namespace: "shop",
+            engine_url: "ws://127.0.0.1:1",
+            package_cache: dir.path(),
+            logs: &logs,
+            state_dir: dir.path(),
+            sandbox_token: "t",
+            empty_env_diagnostics: &diagnostics,
+            legacy_vms: &Default::default(),
+        };
+        let env = |key: &str| container_env(&ctx, key, &file.containers[key], false);
+        let error = env("bad").unwrap_err();
+        assert_eq!(error.code(), "FX_SEALED_RESERVED_ENV", "{error}");
+        assert!(env("good").is_ok());
+        assert!(env("plain").is_ok());
     }
 
     /// iii fx: a boot that may still run fails the operation for any container, as an
