@@ -11,6 +11,10 @@ The SDKs connect a program to the [iii engine](https://iii.dev) as a worker. A w
 | Python | [![PyPI](https://img.shields.io/pypi/v/iii-sdk?label=iii-sdk)](https://pypi.org/project/iii-sdk/) | `pip install iii-sdk` | [`packages/python/iii`](packages/python/iii/README.md) |
 | Rust | [![crates.io](https://img.shields.io/crates/v/iii-sdk?label=iii-sdk)](https://crates.io/crates/iii-sdk) | `cargo add iii-sdk` | [`packages/rust/iii`](packages/rust/iii/README.md) |
 | Go | [![Go Reference](https://pkg.go.dev/badge/github.com/iii-hq/iii/sdk/packages/go/iii.svg)](https://pkg.go.dev/github.com/iii-hq/iii/sdk/packages/go/iii) | `go get github.com/iii-hq/iii/sdk/packages/go/iii` | [`packages/go/iii`](packages/go/iii/README.md) |
+| Swift (macOS, iOS) | `III` | Swift package, built from source | [`packages/swift`](packages/swift/README.md) |
+| Kotlin (Android) | `dev.iii:iii-sdk-android` | Android library, built from source | [`packages/kotlin`](packages/kotlin/README.md) |
+
+The Swift and Kotlin SDKs are bindings of the Rust SDK ([`packages/rust/ffi`](packages/rust/ffi/README.md)), generated with [UniFFI](https://mozilla.github.io/uniffi-rs/): one core, so they behave as the Rust SDK does.
 
 Each package README has the full API, options, and examples.
 
@@ -98,6 +102,8 @@ pnpm test:sdk-node                                         # TypeScript
 cargo test -p iii-sdk                                      # Rust
 (cd sdk/packages/python/iii && uv sync --extra dev && uv run pytest) # Python
 (cd sdk/packages/go/iii && go test ./...)                  # Go
+(cd sdk/packages/swift && scripts/build-xcframework.sh && swift test)       # Swift
+(cd sdk/packages/kotlin && scripts/build-android.sh && ./gradlew :iii:testDebugUnitTest -Piii.hostLibDir="$PWD/../../../target/release") # Kotlin
 ```
 
 See [CONTRIBUTING.md](../CONTRIBUTING.md) for the full setup.
