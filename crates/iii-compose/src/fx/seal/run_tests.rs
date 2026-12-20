@@ -328,9 +328,17 @@ async fn an_unsupported_refusal_lists_the_adapters_reasons() {
         "{refusal:?}"
     );
 
-    // No reasons, or none listed: the refusal as before.
+    // No reasons, or none listed: the refusal as before. It names both hosts that seal.
     let bare = refuse(info(None)).await;
     assert!(!bare.reason.contains("the adapter says"), "{bare:?}");
+    assert!(
+        bare.reason
+            .contains("a Linux host with a VM or jail boundary")
+            && bare
+                .reason
+                .contains("an Apple Silicon Mac with Hypervisor.framework"),
+        "{bare:?}"
+    );
     assert_eq!(refuse(info(Some(json!([])))).await.reason, bare.reason);
 
     // A flood stays bounded and on one line.
