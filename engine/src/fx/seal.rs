@@ -1252,7 +1252,14 @@ impl Engine {
                         .filter(|event| event.sequence.get() > cursor)
                         .cloned()
                         .collect();
-                    let dropped = if page.next > cursor { page.dropped } else { 0 };
+                    // Losses up to the cursor are counted already: only those that fit in
+                    // the free slots past it are new. For a page that holds, this is the
+                    // count of `unseen_at`; for one that does not, the most it can claim.
+                    let free_past = page
+                        .next
+                        .saturating_sub(cursor)
+                        .saturating_sub(events.len() as u64);
+                    let dropped = page.dropped.min(free_past);
                     if !events.is_empty() || dropped > 0 {
                         let breach = PageBreach {
                             packages,

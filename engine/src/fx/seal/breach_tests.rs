@@ -799,6 +799,46 @@ async fn a_page_refused_as_a_gap_still_records_its_refusals() {
     assert_eq!(engine.effective_ceiling(&connection), EarnedGrade::Unknown);
 }
 
+/// A refused page that sends a seen interval again adds only the losses past the cursor:
+/// those up to it are counted already.
+#[tokio::test]
+async fn a_refused_page_counts_only_the_losses_past_the_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    let engine = engine_at(&table);
+    let (mut seal, _connection) = live(&engine, "orders").await;
+    testing::page(&engine, &mut seal, &[], 3, false).unwrap();
+    assert_eq!(seal.cursor, 3);
+    assert_eq!(read_table(&table).breaches[0].dropped, 3);
+
+    // The final page from 0 again: the three seen losses, one refusal and two losses past
+    // the cursor, and one loss too many, so the page does not hold.
+    let error = engine
+        .fx_seal_events(json!({
+            "control_token": testing::secret().as_str(),
+            "namespace": seal.namespace,
+            "worker": seal.worker,
+            "after": 0,
+            "final": true,
+            "page": {
+                "run": seal.run,
+                "events": [{"sequence": 4, "at_ms": 1_700_000_000_000_u64,
+                            "host": "203.0.113.9", "port": 443}],
+                "next": 6,
+                "dropped": 6,
+            },
+        }))
+        .unwrap_err();
+    assert_eq!(error.code, iii_sandbox_contract::FX_SEAL_INVALID);
+    assert!(
+        error.message.contains("does not account for its interval"),
+        "{}",
+        error.message
+    );
+    let record = &read_table(&table).breaches[0];
+    assert_eq!((record.count, record.dropped), (1, 5));
+}
+
 #[tokio::test]
 async fn a_refused_page_whose_breach_is_not_written_answers_not_persisted() {
     let dir = tempfile::tempdir().unwrap();
