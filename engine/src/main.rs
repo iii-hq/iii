@@ -207,7 +207,7 @@ enum Commands {
     /// place of an iii cloud that can't publish workers on its server yet.
     Build(cli::build::BuildArgs),
 
-    /// iii cloud: sign in, deploy and roll back (`iii cloud login | logout | whoami | deploy | rollback`)
+    /// iii cloud: sign in, plan, deploy, check and roll back (`iii cloud login | logout | whoami | plan | deploy | status | rollback | package | unpack`)
     Cloud(cli::cloud::CloudArgs),
 
     /// Manage iii projects (init, generate-docker)
