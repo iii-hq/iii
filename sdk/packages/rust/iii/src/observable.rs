@@ -2747,6 +2747,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn unregister_preserves_reports_of_a_same_id_replacement() {
+        use crate::reporter::{Gate, PendingItem};
+
+        let (iii, _rx) = client();
+        let id = "reports::echo";
+        let old = iii.register_function(id, echo());
+        let entry = iii.function_entry(id).unwrap();
+        assert!(iii.reporter().push(PendingItem::test(id)));
+
+        std::thread::scope(|scope| {
+            // Hold the old entry at its hook reset, after the ID is free.
+            let reset = entry.ops.lock_or_recover();
+            scope.spawn(|| old.unregister());
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !entry.is_revoked() {
+                assert!(std::time::Instant::now() < deadline, "unregister stalled");
+                std::thread::yield_now();
+            }
+            let _replacement = iii.register_function(id, echo());
+            let mut report = PendingItem::test(id);
+            report.invocation_id = "replacement".into();
+            assert!(iii.reporter().push(report));
+            drop(reset);
+        });
+
+        let frames = iii.reporter().take_frames(|_| Gate::Send);
+        assert_eq!(frames.len(), 1, "replacement report lost");
+        let frame: Value = serde_json::from_str(&frames[0]).unwrap();
+        assert_eq!(frame["items"][0]["invocation_id"], "replacement");
+        assert_eq!(
+            iii.reporter().take_drops(),
+            vec![(id.to_string(), observe_codes::INACTIVE, 1)]
+        );
+    }
+
     /// Hooks set by id stay in place across `unregister()` and a later
     /// registration of the same id: the added, removed, match and deliver
     /// hooks all apply to the new registration.

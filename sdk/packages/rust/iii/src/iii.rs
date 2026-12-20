@@ -2535,6 +2535,9 @@ impl IIIClient {
                     return;
                 }
                 let removed = functions.remove(&registered.id);
+                // Reports are keyed by ID. Discard them before another
+                // registration can start reporting under the same ID.
+                iii.reporter().discard(&registered.id);
                 if let Ok(envelope) = removal {
                     let _ = iii.send_prepared(envelope);
                 }
@@ -2543,7 +2546,6 @@ impl IIIClient {
             if let Some(data) = removed {
                 data.observe.release();
                 data.observe.enqueue(&iii, HookOp::Reset { last: true });
-                iii.reporter().discard(&registered.id);
             }
         });
 
