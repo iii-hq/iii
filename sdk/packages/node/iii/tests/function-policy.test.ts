@@ -280,6 +280,51 @@ it('routes policy-bearing functions and typed references with the current socket
   expect(fake.resultOf(socket, 'live')).toMatchObject({ result: 19 })
 })
 
+it('resolves a payload reference to an engine or configuration function in the worker namespace', async () => {
+  const sdk = registerWorker('ws://function-policy.test', {
+    namespace: 'scoped',
+    otel: { enabled: false },
+    enableMetricsReporting: false,
+    reconnectionConfig: { initialDelayMs: 10, jitterFactor: 0 },
+  })
+  clients.push(sdk)
+  const socket = fake.lastSocket()
+  const refs = ['configuration::custom', 'engine::queue::list_topics'].map((id) => payloadFunctionRef(id))
+  sdk.registerFunction(
+    'orders::source',
+    async () => {
+      for (const ref of refs) void callFunctionRef(ref, {}).catch(() => undefined)
+      return null
+    },
+    { request_format: { type: 'object', properties: { ref: functionRefSchema() } } },
+  )
+  socket.open(supported)
+  socket.accept('orders::source', { namespace: 'scoped' })
+  await fake.settle()
+  const publication_id = socket.publicationId('orders::source')
+  socket.clear()
+  socket.deliver({ ...fake.invokeFunction('orders::source', {}, { invocation_id: 'live', namespace: 'scoped' }), publication_id, fx_context: 'scoped' })
+  await fake.settle()
+  expect(calls(socket)).toEqual([
+    expect.objectContaining({ function_id: 'configuration::custom', namespace: 'scoped' }),
+    expect.objectContaining({ function_id: 'engine::queue::list_topics', namespace: 'scoped' }),
+  ])
+})
+
+it('refuses an HTTP invocation with a bound or a marked request schema at registration', () => {
+  const { sdk, socket } = worker()
+  const invocation = { url: 'http://127.0.0.1:0/unused' }
+  const message = 'Function policy is not supported for external HTTP invocations'
+  expect(() => sdk.registerFunction('orders::http-bound', invocation, { bound: 'read-only' })).toThrow(message)
+  expect(() =>
+    sdk.registerFunction('orders::http-marked', invocation, {
+      request_format: { type: 'object', properties: { ref: functionRefSchema() } },
+    }),
+  ).toThrow(message)
+  socket.open(supported)
+  expect(ids(socket)).toEqual([])
+})
+
 it('does not create or choose a client for a payload reference when the current client is ambiguous', async () => {
   const first = worker().socket
   const second = worker().socket
@@ -494,19 +539,11 @@ it.each([
   expect(calls(socket)).toMatchObject([{ function_id, data: 'new' }])
 })
 
-it('does not wait for an ack for plain HTTP, but observes refusal for policy on HTTP', async () => {
-  vi.spyOn(console, 'error').mockImplementation(() => undefined)
+it('does not wait for an ack for plain HTTP', async () => {
   const { sdk, socket } = worker()
   socket.open(supported)
-  const invocation = { url: 'https://unused.invalid' }
-  const plain = sdk.registerFunction('orders::http', invocation)
+  const plain = sdk.registerFunction('orders::http', { url: 'https://unused.invalid' })
   await sdk.call({ function_id: plain.id, payload: null, action: CallAction.Void() })
-  const policy = sdk.registerFunction('orders::http-policy', invocation, { bound: 'read-only' })
-  const held = expect(sdk.call({ function_id: policy.id, payload: null })).rejects.toMatchObject({
-    code: 'INVALID_FUNCTION_POLICY',
-  })
-  refuse(socket, policy.id, 'INVALID_FUNCTION_POLICY')
-  await held
   expect(calls(socket)).toMatchObject([{ function_id: plain.id }])
 })
 

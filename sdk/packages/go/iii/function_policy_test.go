@@ -249,3 +249,31 @@ func TestPayloadFunctionRefCallRoutesWithContext(t *testing.T) {
 		t.Fatalf("incorrect parent result: %+v", got)
 	}
 }
+
+func TestPayloadFunctionRefCallResolvesBuiltinsInWorkerNamespace(t *testing.T) {
+	isolateFns(t, "")
+	fe := newFakeEngine(t)
+	fe.setFeatures(FeatureObserveV1, FeatureObserveV2, FeatureLocalDispatchV1, featureFXContext, featureFXFunctionPolicy, featureFXPublication)
+	type input struct {
+		Engine PayloadFunctionRef[int, string] `json:"engine"`
+		Config PayloadFunctionRef[int, string] `json:"config"`
+	}
+	Fn(func(ctx context.Context, p input) (string, error) {
+		go func() { _, _ = p.Engine.Call(ctx, 1, CallRequest{Timeout: time.Second}) }()
+		go func() { _, _ = p.Config.Call(ctx, 1, CallRequest{Timeout: time.Second}) }()
+		return "ok", nil
+	}, RegisterFunctionOptions{FunctionID: "policy::builtins"})
+	c := fe.client(WithNamespace("scoped"))
+	registerLocal(t, c, "policy::target", func(context.Context, json.RawMessage) (any, error) { return "local", nil })
+	fe.waitFrames(MsgRegisterFunction, 1, func(d *DecodedMessage) bool { return d.RegisterFunction.ID == "policy::builtins" })
+
+	token := "mock-scoped-invocation"
+	parent := uuid.New()
+	fe.sendPublication(&InvokeFunctionMessage{InvocationID: &parent, FunctionID: "policy::builtins", Data: json.RawMessage(`{"engine":"engine::queue::list_topics","config":"configuration::custom"}`), FXContext: &token}, fe.token("policy::builtins", 1))
+	for _, id := range []string{"engine::queue::list_topics", "configuration::custom"} {
+		child := fe.waitFrames(MsgInvokeFunction, 1, func(d *DecodedMessage) bool { return d.InvokeFunction.FunctionID == id })[0].InvokeFunction
+		if child.Namespace != "scoped" {
+			t.Fatalf("%s sent to namespace %q, want scoped", id, child.Namespace)
+		}
+	}
+}

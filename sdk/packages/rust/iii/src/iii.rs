@@ -2975,6 +2975,10 @@ impl IIIClient {
                 .request_format
                 .as_ref()
                 .is_some_and(crate::payload_function_ref::schema_marks_function_ref);
+        // The engine refuses a policy on an HTTP invocation; fail here, not in the logs.
+        if function_policy && message.invocation.is_some() {
+            panic!("Function policy is not supported for external HTTP invocations");
+        }
         let new_entry = |deliver: Option<Arc<dyn ErasedDeliverHook>>, matching: Option<Match>| {
             Arc::new(
                 FunctionEntry::new(
