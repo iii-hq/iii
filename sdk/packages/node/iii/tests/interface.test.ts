@@ -50,6 +50,7 @@ describe('interface.json (shared cases)', () => {
       const effects: Record<string, unknown> = {}
       const warned: string[] = []
       for (const id of c.register) {
+        if (c.expect.start_warning) expect(iface.schemas(id)).toStrictEqual({})
         const sent = iface.effects(id)
         effects[id] = sent.effects ?? null
         if (sent.warning) warned.push(id)

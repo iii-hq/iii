@@ -156,6 +156,9 @@ func parseInterface(text []byte) (map[string]fxEntry, error) {
 		if !ok || id == "" {
 			return nil, fmt.Errorf("functions[%d] has no `id`", index)
 		}
+		if _, exists := functions[id]; exists {
+			return nil, fmt.Errorf("functions[%d] has a duplicate `id`", index)
+		}
 		effects, err := json.Marshal(map[string]json.RawMessage{
 			"list":  orNull(entry.Effects),
 			"grade": orNull(entry.Grade),

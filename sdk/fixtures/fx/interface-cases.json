@@ -724,6 +724,152 @@
       }
     },
     {
+      "name": "a duplicate function id invalidates the whole file (read then write)",
+      "files": {
+        "notes/interface.json": {
+          "functions": [
+            {
+              "id": "notes::save",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "confirmed",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "read",
+                  "name": "notes:Notes"
+                }
+              ]
+            },
+            {
+              "id": "notes::get",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "confirmed",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "read",
+                  "name": "notes:Notes"
+                }
+              ]
+            },
+            {
+              "id": "notes::save",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "confirmed",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "write",
+                  "name": "notes:Notes"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "program": "notes",
+      "register": [
+        "notes::save",
+        "notes::get"
+      ],
+      "expect": {
+        "start_warning": true,
+        "effects": {
+          "notes::save": null,
+          "notes::get": null
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "a duplicate function id invalidates the whole file (write then read)",
+      "files": {
+        "notes/interface.json": {
+          "functions": [
+            {
+              "id": "notes::save",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "confirmed",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "write",
+                  "name": "notes:Notes"
+                }
+              ]
+            },
+            {
+              "id": "notes::get",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "confirmed",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "read",
+                  "name": "notes:Notes"
+                }
+              ]
+            },
+            {
+              "id": "notes::save",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "confirmed",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "read",
+                  "name": "notes:Notes"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "program": "notes",
+      "register": [
+        "notes::save",
+        "notes::get"
+      ],
+      "expect": {
+        "start_warning": true,
+        "effects": {
+          "notes::save": null,
+          "notes::get": null
+        },
+        "warned": []
+      }
+    },
+    {
       "name": "a malformed effects field goes as it is: the engine refuses it, and only this function is unknown",
       "files": {
         "notes/iii.worker.yaml": "name: notes\n",

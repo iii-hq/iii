@@ -98,6 +98,9 @@ function parse(text: string): Map<string, Entry> {
     if (typeof fields.id !== 'string' || fields.id === '') {
       throw new Error(`functions[${index}] has no \`id\``)
     }
+    if (functions.has(fields.id)) {
+      throw new Error(`functions[${index}] has a duplicate \`id\``)
+    }
     functions.set(fields.id, {
       effects: {
         list: fields.effects ?? null,

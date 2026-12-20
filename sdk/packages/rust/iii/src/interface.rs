@@ -170,6 +170,9 @@ fn parse(text: &str) -> Result<HashMap<String, Entry>, String> {
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .ok_or_else(|| format!("functions[{index}] has no `id`"))?;
+        if functions.contains_key(id) {
+            return Err(format!("functions[{index}] has a duplicate `id`"));
+        }
         let key = |name: &str| entry.get(name).cloned().unwrap_or(Value::Null);
         // A `null` schema is no schema.
         let schema = |name: &str| entry.get(name).filter(|value| !value.is_null()).cloned();
@@ -266,6 +269,9 @@ mod tests {
             let mut warned = Vec::new();
             for id in case["register"].as_array().unwrap() {
                 let id = id.as_str().unwrap();
+                if start_warning.is_some() {
+                    assert_eq!(interface.schemas(id), (None, None), "{name}: {id}");
+                }
                 let (sent, warning) = interface.effects(id);
                 effects.insert(id.to_string(), sent.unwrap_or(Value::Null));
                 if warning.is_some() {

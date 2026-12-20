@@ -121,6 +121,8 @@ def _parse(text: str) -> tuple[dict[str, dict[str, Any]], dict[str, Schemas]]:
         function_id = fields.get("id")
         if not isinstance(function_id, str) or not function_id:
             raise ValueError(f"functions[{index}] has no `id`")
+        if function_id in functions:
+            raise ValueError(f"functions[{index}] has a duplicate `id`")
         functions[function_id] = {
             "list": fields.get("effects"),
             "grade": fields.get("grade"),

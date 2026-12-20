@@ -102,6 +102,11 @@ func TestInterfaceSharedCases(t *testing.T) {
 			warned := []string{}
 			last := map[string]json.RawMessage{}
 			for _, id := range c.Register {
+				if c.Expect.StartWarning {
+					if request, response := iface.schemas(id); request != nil || response != nil {
+						t.Errorf("%s: got schemas from an invalid file", id)
+					}
+				}
 				effects, warning := iface.effects(id)
 				if effects == nil {
 					effects = json.RawMessage("null")

@@ -47,6 +47,8 @@ def test_shared_case(case: dict[str, Any], tmp_path: Path) -> None:
     effects: dict[str, Any] = {}
     warned: list[str] = []
     for function_id in case["register"]:
+        if case["expect"]["start_warning"]:
+            assert interface.schemas(function_id) == (None, None)
         sent, function_warning = interface.effects(function_id)
         effects[function_id] = sent
         if function_warning:
