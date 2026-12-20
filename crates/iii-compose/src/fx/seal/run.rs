@@ -227,19 +227,29 @@ pub async fn check_adapter_registered(
     if info.supports_worker_seal() {
         return Ok((info.seal_mount_limits(), info.adapter));
     }
-    // An adapter that says why knows this host: its reasons (a folder rule, a missing cgroup,
-    // the root step), not the kind of host, say what to fix.
-    let reason = match unavailable_reasons(info.seal_unavailable.as_deref().unwrap_or_default()) {
-        Some(said) => format!(
+    let said = unavailable_reasons(info.seal_unavailable.as_deref().unwrap_or_default());
+    // An adapter of contract 1.8 that says why knows this host: its reasons (a folder rule, a
+    // missing cgroup, the root step), not the kind of host, say what to fix.
+    let speaks_seal =
+        info.contract.major == iii_sandbox_contract::CONTRACT_MAJOR && info.contract.minor >= 8;
+    let reason = match said {
+        Some(said) if speaks_seal => format!(
             "sandbox adapter {} {} cannot seal a worker here; the adapter says: {said}",
             info.adapter, info.adapter_version
         ),
-        None => format!(
-            "sandbox adapter {} {} cannot seal a worker here: a sealed worker needs contract 1.8 \
-             with worker.seal, which a Linux host with a VM or jail boundary, or an Apple \
-             Silicon Mac with Hypervisor.framework, has",
-            info.adapter, info.adapter_version
-        ),
+        said => {
+            let mut reason = format!(
+                "sandbox adapter {} {} cannot seal a worker here: a sealed worker needs contract \
+                 1.8 with worker.seal, which a Linux host with a VM or jail boundary, or an Apple \
+                 Silicon Mac with Hypervisor.framework, has",
+                info.adapter, info.adapter_version
+            );
+            if let Some(said) = said {
+                reason.push_str("; the adapter says: ");
+                reason.push_str(&said);
+            }
+            reason
+        }
     };
     Err(Refusal::new(ADAPTER_UNSUPPORTED, reason))
 }
@@ -249,8 +259,10 @@ const MAX_UNAVAILABLE_REASONS: usize = 8;
 /// Most characters of one reason: room for a remedy and the docs link that follows it.
 const MAX_REASON_CHARS: usize = 400;
 
-/// The adapter's reasons on one line, bounded so it cannot flood the refusal; `None` for none.
+/// The adapter's reasons on one line, bounded so it cannot flood the refusal; `None` for none
+/// (blank ones do not count).
 pub(crate) fn unavailable_reasons(reasons: &[String]) -> Option<String> {
+    let reasons: Vec<&String> = reasons.iter().filter(|r| !r.trim().is_empty()).collect();
     if reasons.is_empty() {
         return None;
     }

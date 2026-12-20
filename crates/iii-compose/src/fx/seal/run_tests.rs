@@ -340,6 +340,11 @@ async fn an_unsupported_refusal_lists_the_adapters_reasons() {
         "{bare:?}"
     );
     assert_eq!(refuse(info(Some(json!([])))).await.reason, bare.reason);
+    // Blank reasons are none.
+    assert_eq!(
+        refuse(info(Some(json!(["", " \n"])))).await.reason,
+        bare.reason
+    );
 
     // A flood stays bounded and on one line.
     let split = refuse(info(Some(json!(["one\ntwo\r"])))).await;
@@ -388,6 +393,27 @@ async fn an_unsupported_refusal_for_a_host_folder_rule_names_the_rule_not_the_ho
             )
         );
     }
+
+    // An adapter of another contract still hears what a sealed worker needs, then its reasons.
+    let older = Fake::with(|name, _, _| {
+        (name == "adapter::info").then(|| {
+            Ok(json!({
+                "adapter": "sandbox-libkrun", "adapter_version": "0.5.0",
+                "contract": {"major": 1, "minor": 7}, "features": [],
+                "seal_unavailable": ["vm: some reason"],
+            }))
+        })
+    });
+    let refusal = check_adapter(older.as_ref()).await.unwrap_err();
+    assert!(
+        refusal
+            .reason
+            .contains("needs contract 1.8 with worker.seal")
+            && refusal
+                .reason
+                .ends_with("; the adapter says: vm: some reason"),
+        "{refusal:?}"
+    );
 }
 
 /// An adapter that does not answer `adapter::info` (absent, down, or restarting) is unavailable:
