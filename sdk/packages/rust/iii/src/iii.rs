@@ -2561,28 +2561,31 @@ impl IIIClient {
     /// that needs `observe.v2` waits for this connection's `workerregistered`
     /// to advertise it, and stays unregistered on an engine without it.
     fn send_registration(&self, entry: &Arc<FunctionEntry>, envelope: PreparedEnvelope) {
-        if !entry.needs_v2() {
-            // Replay may already have included this entry between
-            // its insertion and this send. Order the send with that snapshot.
-            let functions = self.functions();
-            if functions
-                .get(&entry.id)
-                .is_some_and(|f| Arc::ptr_eq(&f.observe, entry))
-                && entry.mark_sent(self.connection_epoch())
-            {
-                let _ = self.send_prepared(envelope);
-            }
+        // Serialize the feature decision, sent marker and enqueue with
+        // replay. A delayed send must still refer to this exact registration.
+        let functions = self.functions();
+        let Some(current) = functions.get(&entry.id) else {
+            return;
+        };
+        if !Arc::ptr_eq(&current.observe, entry) {
             return;
         }
-        match self.inner.engine_features.load(Ordering::SeqCst) {
-            ENGINE_WITH_OBSERVE_V2 => {
-                if entry.mark_sent(self.connection_epoch()) {
-                    let _ = self.send_prepared(envelope.v2_registration());
+        let epoch = self.connection_epoch();
+        let envelope = if entry.needs_v2() {
+            match self.inner.engine_features.load(Ordering::SeqCst) {
+                ENGINE_WITH_OBSERVE_V2 => envelope.v2_registration(),
+                ENGINE_FEATURES_UNKNOWN => return,
+                _ => {
+                    drop(functions);
+                    self.warn_unsupported(vec![entry.id.clone()]);
+                    return;
                 }
             }
-            // sent from this connection's `workerregistered`
-            ENGINE_FEATURES_UNKNOWN => {}
-            _ => self.warn_unsupported(vec![entry.id.clone()]),
+        } else {
+            envelope
+        };
+        if entry.mark_sent(epoch) {
+            let _ = self.send_prepared(envelope);
         }
     }
 
@@ -4354,13 +4357,8 @@ impl IIIClient {
         if v2 {
             self.inner.warned_unsupported.lock_or_recover().clear();
             for (entry, message) in pending {
-                if !entry.mark_sent(epoch) {
-                    continue;
-                }
                 match Self::prepare_envelope(&message) {
-                    Ok(envelope) => {
-                        let _ = self.send_prepared(envelope.v2_registration());
-                    }
+                    Ok(envelope) => self.send_registration(&entry, envelope),
                     Err(error) => tracing::warn!(error = %error, "registration rejected locally"),
                 }
             }
@@ -5786,6 +5784,40 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn replay_ignores_a_delayed_v2_send_for_a_replaced_entry() {
+        let iii = IIIClient::new("ws://127.0.0.1:0");
+        let mut rx = iii.inner.receiver.lock().unwrap().take().unwrap();
+        iii.inner.running.store(true, Ordering::SeqCst);
+        iii.next_connection_epoch();
+        iii.on_engine_features(true, true);
+        iii.on_observation_match_for("x", crate::Match::predicate(|_, _| true));
+        let register =
+            || iii.register_function_inner(RegisterFunctionMessage::with_id("x".into()), None);
+        let old = register();
+        let delayed = IIIClient::prepare_envelope(&make_register_function("x")).unwrap();
+        old.unregister();
+        let replacement = register();
+
+        iii.inner
+            .engine_features
+            .store(ENGINE_FEATURES_UNKNOWN, Ordering::SeqCst);
+        iii.next_connection_epoch();
+        let mut queue = Vec::new();
+        let pending = iii.collect_registrations(&rx, &mut queue);
+        assert!(!IIIClient::drain_pre_connect_duplicates(
+            &mut rx, &mut queue, pending
+        ));
+        assert!(queue.is_empty());
+
+        // A send begun on the previous connection can finish after negotiation.
+        iii.on_engine_features(true, true);
+        iii.send_registration(&old.state, delayed);
+        assert!(replacement.state.sent_on(iii.connection_epoch()));
+        assert!(!old.state.sent_on(iii.connection_epoch()));
+        assert_eq!(rx.len(), 1);
     }
 
     #[test]
