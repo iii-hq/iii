@@ -57,7 +57,7 @@ jobs:
       - name: Post initial Slack message
         id: slack
         continue-on-error: true
-        uses: slackapi/slack-github-action@v2.0.0
+        uses: slackapi/slack-github-action@v4.1.0
         with:
           method: chat.postMessage
           token: ${{ secrets.SLACK_BOT_TOKEN }}
@@ -93,7 +93,7 @@ jobs:
           app-id: ${{ secrets.III_CI_APP_ID }}
           private-key: ${{ secrets.III_CI_APP_PRIVATE_KEY }}
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           token: ${{ steps.generate_token.outputs.token }}
           fetch-depth: 0
@@ -583,7 +583,7 @@ jobs:
       - name: Reply in the release thread
         if: always() && steps.message.outcome == 'success'
         continue-on-error: true
-        uses: slackapi/slack-github-action@v2.0.0
+        uses: slackapi/slack-github-action@v4.1.0
         with:
           method: chat.postMessage
           token: ${{ secrets.SLACK_BOT_TOKEN }}
@@ -698,7 +698,7 @@ jobs:
       - name: Update Slack parent message
         if: needs.setup.outputs.slack_ts != ''
         continue-on-error: true
-        uses: slackapi/slack-github-action@v2.0.0
+        uses: slackapi/slack-github-action@v4.1.0
         with:
           method: chat.update
           token: ${{ secrets.SLACK_BOT_TOKEN }}
