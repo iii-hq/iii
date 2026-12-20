@@ -165,8 +165,7 @@ impl FunctionRegistration {
     }
 
     /// Removes the local handler and queues removal on the engine.
-    /// This returns before the engine confirms removal. Avoid reusing the
-    /// id while reconnecting, since a pending removal can arrive after replay.
+    /// This returns without waiting for an engine acknowledgement.
     pub fn unregister(&self) {
         // Only the first call: the SDK unregisters by id, so a second one
         // would remove a newer registration of the same id.

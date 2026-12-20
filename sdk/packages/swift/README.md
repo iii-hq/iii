@@ -112,10 +112,12 @@ When using the generated `call`, `callVoid` or `enqueue` methods inside a handle
 
 ## Apps
 
-- **iOS suspends sockets** in the background. The worker reconnects when the app runs again and registers its functions and observers again; calls made meanwhile wait (up to their timeout).
-- Reconnecting in the same process preserves each observer's ID. After relaunch, the default ID is a new UUID. To reclaim a suspended observer, call `observe` again within the engine's grace period with the same `ObserveOptions.id`, worker name and namespace. On RBAC ports, both connections need the same non-empty auth context.
-- Reusing the ID after relaunch creates a replacement observer with a fresh fire count and expiry timer. If limits must span launches, persist the remaining activations and absolute deadline. Supply only the remaining count and duration when recreating the observer. Skip recreation if either limit has expired.
-- `unregister()` frees the local ID before the engine confirms removal. Avoid reusing an ID across a reconnect while removal is pending. A delayed removal can undo the replacement on the engine.
+- iOS can suspend background sockets. The worker reconnects when the app resumes and registers its functions again. Calls wait up to their timeout.
+- Reconnecting in the same process preserves observer IDs. If the engine disposes an observer after the disconnect grace period, the SDK does not recreate it automatically when it has `maxFires` or `expiresInMs`.
+- To recreate a disposed observer or replace a suspended one after relaunch, call `observe` again with the same `ObserveOptions.id`, worker name and namespace. The default ID is a new UUID. Replacement during the grace period also requires the same non-empty auth context on RBAC ports.
+- Each new observer starts with a fresh count and timer. `fires()` is the last count the engine reported and can lag behind activations. For a strict cap across launches, enforce the remaining allowance with durable accounting before processing each activation. Skip recreation if the allowance is unknown or exhausted.
+- `expiresInMs` starts when the engine creates the observer, which may be much later than an offline request. For a strict deadline, persist it and check it before recreating the observer and again before processing each activation. Skip expired work.
+- `unregister()` releases the ID locally without waiting for an engine acknowledgement. Worker readiness alone does not confirm that a particular function is available.
 - A worker stays connected until `shutdown()`, as in the Rust SDK; releasing the object does not disconnect it.
 - `observer.onStateChange { ... }` returns a subscription; the listener runs until its `unsubscribe()`.
 - `EmptyPayload`, not `Empty`: Combine already has that name.

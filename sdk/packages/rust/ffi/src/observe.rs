@@ -46,7 +46,7 @@ pub struct ObserveOptions {
     /// Dispose the observer after this many activations.
     #[uniffi(default)]
     pub max_fires: Option<u64>,
-    /// Dispose the observer after this long.
+    /// Duration from creation on the engine, excluding any wait to connect.
     #[uniffi(default)]
     pub expires_in_ms: Option<u64>,
     /// Activations at once.
@@ -149,7 +149,7 @@ impl Observer {
         })
     }
 
-    /// How many times it fired.
+    /// The last fire count reported by the engine. It can lag behind activations.
     pub fn fires(&self) -> u64 {
         self.handle.fires()
     }
