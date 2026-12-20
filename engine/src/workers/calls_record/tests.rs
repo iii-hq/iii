@@ -1020,3 +1020,53 @@ async fn the_seal_control_calls_are_never_recorded() {
     }
     assert!(engine.calls.events(0).events.is_empty());
 }
+
+#[tokio::test]
+async fn a_call_through_an_observer_to_the_seal_control_is_never_recorded() {
+    use crate::{
+        observer::events::test_support,
+        workers::{engine_fn::EngineFunctionsWorker, traits::Worker},
+    };
+    let engine = on_engine();
+    EngineFunctionsWorker::create(engine.clone(), None)
+        .await
+        .unwrap()
+        .register_functions(engine.clone());
+    let _source = test_support::capture(&engine, "orders::get");
+    let compose = connect(&engine, "compose");
+    let secret = "5d".repeat(32);
+    for (n, function_id) in iii_sandbox_contract::SEAL_CONTROL_FUNCTIONS
+        .into_iter()
+        .enumerate()
+    {
+        let id = format!("seal-{n}");
+        engine
+            .observers
+            .observe(
+                &engine,
+                &compose.worker,
+                test_support::request(&id, "orders::get", function_id, None),
+            )
+            .await;
+        assert!(
+            engine.observers.get(&id).is_some(),
+            "the observer of `{function_id}` was created"
+        );
+        let mut frame = invoke_message("ignored", json!({ "control_token": secret }), None);
+        if let Message::InvokeFunction { activation, .. } = &mut frame {
+            *activation = Some(crate::protocol::Activation {
+                observer_id: id,
+                activation_id: None,
+            });
+        }
+        engine
+            .router_msg(&compose.worker, &frame)
+            .await
+            .expect("invoke");
+    }
+    let events = engine.calls.events(0).events;
+    assert!(
+        !format!("{events:?}").contains(&secret),
+        "the control secret is in the record: {events:?}"
+    );
+}
