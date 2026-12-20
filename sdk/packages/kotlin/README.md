@@ -110,15 +110,18 @@ Every failure is an `IiiException`, a payload or result that does not encode or 
 
 ### Calls from a handler
 
-A call made inside a handler names that handler as its caller, as in every SDK: the helpers take the running handler's invocation (`currentInvocation()`, a coroutine context element) unless `within` names another. The engine's loop guard then sees the chain.
+The typed `call` and `callVoid` helpers use `currentInvocation()` by default inside a `register` or `registerTyped` handler. This preserves the caller and the observer depth that the engine counts to limit loops.
+
+When using the generated `call`, `callVoid` or `enqueue` methods inside a handler, pass `CallOptions(within = invocation)` with the invocation the handler received. The generated methods cannot infer that context. For a queued call this supplies context to the enqueue request.
 
 ## Apps
 
 - Android stops a backgrounded app's network sooner or later. Hold the worker in a foreground service when it must stay reachable; otherwise it reconnects and re-registers when the app runs again.
 - Reconnecting in the same process preserves each observer's ID. After relaunch, the default ID is a new UUID. To reclaim a suspended observer, call `observe` again within the engine's grace period with the same `ObserveOptions.id`, worker name and namespace. On RBAC ports, both connections need the same non-empty auth context.
+- Reusing the ID after relaunch creates a replacement observer with a fresh fire count and expiry timer. If limits must span launches, persist the remaining activations and absolute deadline. Supply only the remaining count and duration when recreating the observer. Skip recreation if either limit has expired.
+- `unregister()` frees the local ID before the engine confirms removal. Avoid reusing an ID across a reconnect while removal is pending. A delayed removal can undo the replacement on the engine.
 - A worker stays connected until `shutdown()`, as in the Rust SDK; releasing the object does not disconnect it.
 - `observer.onStateChange { ... }` returns a subscription; the listener runs until its `unsubscribe()`.
-- `within = null` (the default) means the running handler's invocation; there is no way to call from a handler as if from outside it.
 - Handlers run on the SDK's thread: switch to `Dispatchers.Main` for UI work.
 - R8: the library ships consumer rules that keep JNA and the bindings.
 

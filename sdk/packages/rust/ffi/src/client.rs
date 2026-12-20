@@ -69,10 +69,9 @@ pub struct CallOptions {
     /// JSON metadata the handler receives beside the payload.
     #[uniffi(default)]
     pub metadata: Option<String>,
-    /// The invocation this call is made from, inside a handler: the call
-    /// then names that handler as its caller, as calls from a handler do in
-    /// the other SDKs, and carries its observe depth, which the engine's loop
-    /// guard counts.
+    /// Inside a handler, pass its invocation to generated call, callVoid
+    /// and enqueue methods. This carries the caller and observe depth to
+    /// the SDK. Only the typed call and callVoid helpers infer it.
     #[uniffi(default)]
     pub within: Option<Arc<Invocation>>,
 }
@@ -165,8 +164,9 @@ impl FunctionRegistration {
         self.function.id.clone()
     }
 
-    /// Removes the function from the engine. Its id can then be
-    /// registered again.
+    /// Removes the local handler and queues removal on the engine.
+    /// This returns before the engine confirms removal. Avoid reusing the
+    /// id while reconnecting, since a pending removal can arrive after replay.
     pub fn unregister(&self) {
         // Only the first call: the SDK unregisters by id, so a second one
         // would remove a newer registration of the same id.
@@ -254,18 +254,6 @@ impl Worker {
                 detail: "a function id must not be empty".into(),
             });
         }
-        if self
-            .registered
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&function_id)
-        {
-            return Err(IiiError::Other {
-                detail: format!(
-                    "{function_id} is already registered by this worker: unregister it first"
-                ),
-            });
-        }
         // On local rejection the SDK returns a no-op FunctionRef and drops
         // the callback. Track this registration separately because callers
         // can retain the handler or share it across functions.
@@ -304,24 +292,40 @@ impl Worker {
         if let Some(metadata) = options.metadata {
             registration = registration.metadata(parse(&metadata)?);
         }
-        // Checked above; a panic still must not cross into Swift or Kotlin
-        // as an internal error.
+        // Reserve after validation. Never hold the lock across the SDK call:
+        // rejection can drop the last reference to a foreign handler.
+        if !self
+            .registered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(function_id.clone())
+        {
+            return Err(IiiError::Other {
+                detail: format!(
+                    "{function_id} is already registered by this worker: unregister it first"
+                ),
+            });
+        }
         let function = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.client
                 .register_function(function_id.clone(), registration)
-        }))
-        .map_err(|_| IiiError::Other {
-            detail: format!("{function_id} could not be registered"),
-        })?;
-        if callback.upgrade().is_none() {
-            return Err(IiiError::Other {
-                detail: format!("the SDK rejected the registration of {function_id}"),
-            });
-        }
-        self.registered
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(function_id);
+        }));
+        let function = match function {
+            Ok(function) if callback.upgrade().is_some() => function,
+            rejected => {
+                self.registered
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&function_id);
+                return Err(IiiError::Other {
+                    detail: if rejected.is_err() {
+                        format!("{function_id} could not be registered")
+                    } else {
+                        format!("the SDK rejected the registration of {function_id}")
+                    },
+                });
+            }
+        };
         Ok(Arc::new(FunctionRegistration {
             function,
             registered: self.registered.clone(),
@@ -476,12 +480,45 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rejected_registration_leaves_the_id_free_for_retry() {
-        let worker = Worker {
+    fn worker() -> Worker {
+        Worker {
             client: IIIClient::new("ws://127.0.0.1:0"),
             registered: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn concurrent_registrations_have_one_winner_and_one_duplicate() {
+        let worker = worker();
+        let start = std::sync::Barrier::new(2);
+        let register = || {
+            let options = FunctionOptions {
+                description: Some("x".repeat(512 * 1024)),
+                ..Default::default()
+            };
+            start.wait();
+            worker.register_function("example::echo".into(), options, Arc::new(Echo))
         };
+        let results = std::thread::scope(|scope| {
+            let other = scope.spawn(register);
+            [register(), other.join().unwrap()]
+        });
+        let ([Ok(handle), Err(error)] | [Err(error), Ok(handle)]) = results else {
+            panic!("expected one registration and one duplicate");
+        };
+        assert!(
+            matches!(error, IiiError::Other { detail } if detail.contains("already registered"))
+        );
+        handle.unregister();
+        worker
+            .register_function(handle.id(), FunctionOptions::default(), Arc::new(Echo))
+            .unwrap()
+            .unregister();
+    }
+
+    #[test]
+    fn rejected_registration_leaves_the_id_free_for_retry() {
+        let worker = worker();
         let id = "example::echo";
         let handler: Arc<dyn FunctionHandler> = Arc::new(Echo);
         // Each NUL expands to six bytes in the 64 MiB JSON envelope.

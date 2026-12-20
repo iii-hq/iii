@@ -2,7 +2,7 @@
 
 [UniFFI](https://mozilla.github.io/uniffi-rs/) bindings of the [Rust SDK](../iii/README.md): the core of the [Swift](../../swift/README.md) and [Kotlin](../../kotlin/README.md) SDKs.
 
-Everything a worker does (connecting, reconnecting with backoff, registering its functions and observers again on each connection, reattaching, observers, streams, local dispatch, error codes) is the Rust SDK's. This crate only translates, so a Swift or Kotlin worker behaves on the wire exactly as a Rust worker does, and a fix in the Rust SDK reaches both.
+The Rust SDK owns the connection, reconnection, registration replay, observers, streams and local dispatch. Swift and Kotlin handlers run in their own async contexts. When calling generated methods from a handler, set `CallOptions.within` to its invocation so the SDK can carry the caller and observe depth. The typed `call` and `callVoid` helpers do this automatically inside the native registration helpers.
 
 ## What crosses the boundary
 

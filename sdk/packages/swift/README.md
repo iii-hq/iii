@@ -106,12 +106,16 @@ Every failure is an `IiiError`, a payload or result that does not encode or deco
 
 ### Calls from a handler
 
-A call made inside a handler names that handler as its caller, as in every SDK: the helpers take the running handler's invocation (`Invocation.current`) unless `within:` names another. The engine's loop guard then sees the chain.
+The typed `call` and `callVoid` helpers use `Invocation.current` by default inside a `register` handler. This preserves the caller and the observer depth that the engine counts to limit loops.
+
+When using the generated `call`, `callVoid` or `enqueue` methods inside a handler, pass `CallOptions(within: invocation)` with the invocation the handler received. The generated methods cannot infer that context. For a queued call this supplies context to the enqueue request.
 
 ## Apps
 
 - **iOS suspends sockets** in the background. The worker reconnects when the app runs again and registers its functions and observers again; calls made meanwhile wait (up to their timeout).
 - Reconnecting in the same process preserves each observer's ID. After relaunch, the default ID is a new UUID. To reclaim a suspended observer, call `observe` again within the engine's grace period with the same `ObserveOptions.id`, worker name and namespace. On RBAC ports, both connections need the same non-empty auth context.
+- Reusing the ID after relaunch creates a replacement observer with a fresh fire count and expiry timer. If limits must span launches, persist the remaining activations and absolute deadline. Supply only the remaining count and duration when recreating the observer. Skip recreation if either limit has expired.
+- `unregister()` frees the local ID before the engine confirms removal. Avoid reusing an ID across a reconnect while removal is pending. A delayed removal can undo the replacement on the engine.
 - A worker stays connected until `shutdown()`, as in the Rust SDK; releasing the object does not disconnect it.
 - `observer.onStateChange { ... }` returns a subscription; the listener runs until its `unsubscribe()`.
 - `EmptyPayload`, not `Empty`: Combine already has that name.
