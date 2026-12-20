@@ -34,8 +34,8 @@ public extension Worker {
     /// until `shutdown()`. Throws only for a blank `namespace`.
     ///
     /// - Parameters:
-    ///   - name: Shown in the console. Keep it stable across launches, so a
-    ///     relaunched app takes back its observers.
+    ///   - name: Shown in the console. To reclaim a suspended observer after
+    ///     relaunch, reuse its ID, worker name and namespace.
     ///   - namespace: Where the worker, its functions and its calls live.
     ///   - headers: Sent with the WebSocket handshake, such as `Authorization`.
     static func connect(

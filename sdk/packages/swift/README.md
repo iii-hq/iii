@@ -76,7 +76,8 @@ let observer = try worker.observe(
     "orders::create",
     filters: #"{"input.total": {"$gte": 100}}"#,
     capture: [.input],
-    target: "my-app::on-order"
+    target: "my-app::on-order",
+    options: ObserveOptions(id: "my-app-orders")
 )
 try await observer.ready()
 ```
@@ -110,7 +111,7 @@ A call made inside a handler names that handler as its caller, as in every SDK: 
 ## Apps
 
 - **iOS suspends sockets** in the background. The worker reconnects when the app runs again and registers its functions and observers again; calls made meanwhile wait (up to their timeout).
-- Keep `name` stable across launches, so a relaunched app takes back its observers.
+- Reconnecting in the same process preserves each observer's ID. After relaunch, the default ID is a new UUID. To reclaim a suspended observer, call `observe` again within the engine's grace period with the same `ObserveOptions.id`, worker name and namespace. On RBAC ports, both connections need the same non-empty auth context.
 - A worker stays connected until `shutdown()`, as in the Rust SDK; releasing the object does not disconnect it.
 - `observer.onStateChange { ... }` returns a subscription; the listener runs until its `unsubscribe()`.
 - `EmptyPayload`, not `Empty`: Combine already has that name.

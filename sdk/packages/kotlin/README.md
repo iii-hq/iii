@@ -81,6 +81,7 @@ val observer = worker.observe(
     target = "my-phone::on-order",
     filters = buildJsonObject { put("input.total", buildJsonObject { put("\$gte", 100) }) },
     capture = listOf(Capture.INPUT),
+    options = ObserveOptions(id = "my-phone-orders"),
 )
 observer.ready()
 ```
@@ -114,7 +115,7 @@ A call made inside a handler names that handler as its caller, as in every SDK: 
 ## Apps
 
 - Android stops a backgrounded app's network sooner or later. Hold the worker in a foreground service when it must stay reachable; otherwise it reconnects and re-registers when the app runs again.
-- Keep `name` stable across launches, so a relaunched app takes back its observers.
+- Reconnecting in the same process preserves each observer's ID. After relaunch, the default ID is a new UUID. To reclaim a suspended observer, call `observe` again within the engine's grace period with the same `ObserveOptions.id`, worker name and namespace. On RBAC ports, both connections need the same non-empty auth context.
 - A worker stays connected until `shutdown()`, as in the Rust SDK; releasing the object does not disconnect it.
 - `observer.onStateChange { ... }` returns a subscription; the listener runs until its `unsubscribe()`.
 - `within = null` (the default) means the running handler's invocation; there is no way to call from a handler as if from outside it.

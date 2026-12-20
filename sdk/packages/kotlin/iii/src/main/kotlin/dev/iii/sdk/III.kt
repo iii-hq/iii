@@ -51,8 +51,8 @@ object III {
      * observers again each time, until `shutdown()`. Throws [IiiException] only for a blank
      * [namespace].
      *
-     * @param name shown in the console. Keep it stable across launches, so a relaunched app takes
-     *   back its observers.
+     * @param name shown in the console. To reclaim a suspended observer after relaunch, reuse its
+     *   ID, worker name and namespace.
      * @param namespace where the worker, its functions and its calls live.
      * @param headers sent with the WebSocket handshake, such as `Authorization`.
      */

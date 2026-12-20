@@ -19,8 +19,8 @@ use crate::streams::{StreamPipe, StreamReader, StreamWriter};
 #[derive(Debug, Clone, Default, uniffi::Record)]
 pub struct WorkerOptions {
     /// The worker's name, shown in the console and in `engine::workers::list`.
-    /// Keep it stable across restarts: a restarted worker takes back its
-    /// observers under the same name. Absent: `hostname:pid`. A
+    /// To reclaim a suspended observer, reuse its id, worker name and
+    /// namespace on restart. Absent: `hostname:pid`. A
     /// supervisor's `III_WORKER_NAME` overrides it.
     #[uniffi(default)]
     pub name: Option<String>,
@@ -266,6 +266,11 @@ impl Worker {
                 ),
             });
         }
+        // On local rejection the SDK returns a no-op FunctionRef and drops
+        // the callback. Track this registration separately because callers
+        // can retain the handler or share it across functions.
+        let handler = Arc::new(handler);
+        let callback = Arc::downgrade(&handler);
         let mut registration =
             RegisterFunction::new_async(move |payload: Value, metadata: Option<Value>| {
                 let handler = handler.clone();
@@ -308,6 +313,11 @@ impl Worker {
         .map_err(|_| IiiError::Other {
             detail: format!("{function_id} could not be registered"),
         })?;
+        if callback.upgrade().is_none() {
+            return Err(IiiError::Other {
+                detail: format!("the SDK rejected the registration of {function_id}"),
+            });
+        }
         self.registered
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -450,5 +460,40 @@ impl Worker {
             Some(context) => iii_sdk::scope(context, call).await?,
             None => call.await?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Echo;
+
+    #[async_trait::async_trait]
+    impl FunctionHandler for Echo {
+        async fn handle(&self, invocation: Arc<Invocation>) -> Result<String, IiiError> {
+            Ok(invocation.payload())
+        }
+    }
+
+    #[test]
+    fn rejected_registration_leaves_the_id_free_for_retry() {
+        let worker = Worker {
+            client: IIIClient::new("ws://127.0.0.1:0"),
+            registered: Arc::default(),
+        };
+        let id = "example::echo";
+        let handler: Arc<dyn FunctionHandler> = Arc::new(Echo);
+        // Each NUL expands to six bytes in the 64 MiB JSON envelope.
+        let oversized = FunctionOptions {
+            description: Some("\0".repeat(12 * 1024 * 1024)),
+            ..Default::default()
+        };
+        let rejected = worker.register_function(id.into(), oversized, handler.clone());
+        assert!(rejected.is_err());
+        let accepted = worker
+            .register_function(id.into(), FunctionOptions::default(), handler)
+            .unwrap();
+        accepted.unregister();
     }
 }
