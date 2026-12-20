@@ -1643,6 +1643,11 @@ named or unnamed connections without granting the separate `io` effect:
 {"tiers":[{"name":"read-only","grade":"declared","effects":{"read":"all","connects":"all"}}]}
 ```
 
+A read grant covers the operation on the resource. The tier does not classify the result.
+For example, a function can read a support ticket that includes internal notes. Check that the
+caller may see those notes before including them in the result. If only the caller may receive
+the result, also disable observation with `observable: false`.
+
 Each tier has `name`, `grade`, and `effects`, with optional `unknown` (function IDs or `"all"`).
 `effects` can grant `read`, `write`, `delete`, `connects`, and `io: true`. A resource grant is `"all"`
 or a list of workers or `worker:Type` selectors; connections are `"all"` or a list of
