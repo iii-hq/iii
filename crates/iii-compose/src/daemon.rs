@@ -2066,7 +2066,8 @@ impl Daemon {
             considered,
             unreached: resolved.unreached.iter().cloned().collect(),
             generated: &resolved.generated,
-            file_changed: resolved.yaml_changed,
+            // Match persist_mutation: a later step can undo an earlier selector edit.
+            file_changed: resolved.edited != text,
             lock_changed: resolved.prepared.changed(),
             restart: resolved.package_changed || resolved.topology_changed,
         }))
@@ -7537,6 +7538,38 @@ containers:
         }));
         let result = until_adapter_committed(&path, ended).await.unwrap();
         assert!(result.unwrap_err().contains("before metadata commit"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn update_check_ignores_a_temporary_adapter_selector() {
+        let server = crate::sandbox::tests::adapter_registry(&adapter_archive()).await;
+        let text = "containers:\n  vm:\n    worker: path://./vm\n    start_after: [sandbox-libkrun]\n    scripts: {build: iii call sandbox::build, run: iii call sandbox::start}\n  # added by compose::add\n  sandbox-libkrun:\n    worker: package://api.workers.iii.dev/sandbox-libkrun\n    version: \"0.5.0\"\n";
+        let (_dir, path) = vm_project(text);
+        let daemon = Daemon::start(
+            "ws://127.0.0.1:1/ws".into(),
+            format!("check-adapter-{}", uuid::Uuid::new_v4()),
+            None,
+            EnginePolicy::External,
+        );
+        // Both latest and the adapter range resolve to the release already in the file.
+        let plan = crate::registry::TEST_REGISTRY
+            .scope(server.uri(), async {
+                let mut compose = ComposeFile::parse(text, &path).unwrap();
+                crate::lockfile::prepare_metadata(&mut compose, &BTreeSet::new())
+                    .await
+                    .unwrap()
+                    .write_if_changed()
+                    .unwrap();
+                daemon
+                    .update_check(Some(&path), &["sandbox-libkrun@latest".into()])
+                    .await
+                    .unwrap()
+            })
+            .await;
+        daemon.shutdown().await;
+        assert!(!plan.file_changed, "{plan:?}");
+        assert!(!plan.lock_changed && !plan.changed, "{plan:?}");
     }
 
     #[cfg(unix)]
