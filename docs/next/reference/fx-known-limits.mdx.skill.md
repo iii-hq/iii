@@ -17,7 +17,7 @@ effect.
 | Ubuntu 24.04 (GitHub-hosted runner) | x86_64 | `vm`, `jail` | CI | `kernel.apparmor_restrict_unprivileged_unconfined` is `0` on these runners. |
 | Ubuntu 24.04 (GitHub-hosted runner) | aarch64 | `jail` | CI | The runners have no KVM. |
 | Linux with KVM | aarch64 | `vm` | Not tested | |
-| macOS on Apple Silicon | arm64 | None | By hand: unsealed workers and the upgrade test | A sealed worker is not available. See [Sealed workers on macOS](#sealed-workers-on-macos). |
+| macOS on Apple Silicon | arm64 | `vm` | By hand | Sealed workers, unsealed workers, and the upgrade test. See [Sealed workers on macOS](#sealed-workers-on-macos). |
 | Other Linux distributions (Debian, Fedora, RHEL, hosts with SELinux) | any | `vm`, `jail` | Not tested | |
 | Linux in a container (Docker or Podman default seccomp profile) | any | `vm`, `jail` | Refused where the door applies (a host that restricts user namespaces); otherwise not tested | The iii door refuses an adapter under a seccomp filter. See [The root step](#the-root-step-iii-door). |
 
@@ -30,8 +30,10 @@ effect.
 | R7 qualification | CI | The root step: the v1 reference and the iii door, 16 lanes each (7 on x86_64 `vm`, 9 on aarch64 `jail`). |
 | Release proof | CI, manual | A sealed registry worker and the root step, end to end: x86_64 `vm`, x86_64 `jail`, aarch64 `jail`. It signs with a key that each job makes, not with the release key. |
 | Smoke tests | By hand, the two Ubuntu 26.04 hosts | 89 cases on `vm`, `jail`, and the host: 162 of 162 cells passed, on iii `98079a575` with workers `2e3303f9b`. Fixes that merged later were re-run in part, not in a full pass. |
-| Real workers | By hand, `jail` (no KVM host) and `vm` (desktop) | 11 registry workers. `state`, the one worker with an `interface.json`, does what it declares on `jail` and `vm`. The 10 untyped workers fail closed on `jail`: no host folder is reachable, an undeclared destination gets no packet, and the engine records a breach. On `vm`, four ran: `state` and `http` passed; `queue` and `secrets` failed on writes outside `/tmp`, which `jail` allowed (a later fix makes the root read-only on both; not re-run). The other seven did not run on `vm`. |
+| Smoke tests on the integrated build with the macOS boundary | By hand, Linux hosts and a Mac | Linux: `vm` 72 of 72, `jail` 75 of 75, host 8 of 8. macOS: 97 passed, 5 not applicable, 1 failed (m08, see [Sealed workers on macOS](#sealed-workers-on-macos)). |
+| Real workers | By hand, `jail` (no KVM host) and `vm` (desktop) | 11 registry workers. `state`, the one worker with an `interface.json`, does what it declares on `jail` and `vm`. The 10 untyped workers fail closed on `jail`: no host folder is reachable, an undeclared destination gets no packet, and the engine records a breach. On a sealed `vm`, all 11 ran (11 of 11 runs) and none did more than it declared. A worker must keep its data under `/tmp` or a writable grant: the root is read-only, so `storage`, `database`, `session-manager` and `kanban` fail with their default paths. |
 | Soak | By hand, 165 minutes, `jail` on the second host and the host mode on the desktop | 1,579 up, call and down cycles; 570 restarts; 388 forced kills; 1,588 workload exits with no wrong exit code; 208,000 routed calls under tiers on `jail` and 948,000 on the host, none unexpected; 352 engine restarts. Compose and the adapter showed no leak. The engine's memory grows with its in-memory trace store (capped at 256 MiB of trace data; the process measured 497 to 688 MB): the desktop engine still drifted up over the last 2 hours, and a longer run is needed. The findings of the soak merged as fixes, except the residual in [Sealed run state after a kill](#sealed-run-state-after-a-kill) and two refused allowed HTTP gets (`ECONNREFUSED`) in a jail that are not explained. |
+| Soak on a sealed `vm` | By hand, 53 minutes, a Linux host | 274 kills with no wedged state key, 138 engine restarts with none unexpected. Open: one allowed HTTP get refused (`ECONNREFUSED`); one of four reconnect runs ended with a Compose exit (`DAEMON_ALREADY_SERVING` or `WORKER_NAMESPACE_CONFLICT`), not proven to be a port clash. |
 | Upgrade from release 0.28.0 | By hand, Linux and macOS | Passed: data, package caches, the lock, configuration and secrets, `compose::add`, `compose::remove`, status and logs carry over to the fx build. |
 
 ## Sealed boundaries (vm, jail)
@@ -52,13 +54,13 @@ effect.
 | CPU and memory of an unsealed jail (for example `fx::check` on a host with no KVM) | Not applicable. | No limit. `memory_mb` caps only `/tmp`, `/run` and `/dev/shm`. |
 | New user namespaces from the workload | Inside the guest kernel only. | Refused by the seccomp filter of a sealed jail, on every host. |
 | What the workload can see | A guest machine. | That it runs as uid 0 in a user namespace. A `ping` socket is refused (`EACCES`). |
-| macOS | Not available. See [Sealed workers on macOS](#sealed-workers-on-macos). | Not available: `jail: needs Linux`. |
+| macOS (Apple Silicon) | A libkrun microVM on Hypervisor.framework. See [Sealed workers on macOS](#sealed-workers-on-macos). | Not available: `jail: needs Linux`. |
 
 ### Selection of the boundary
 
 | Case | Result |
 |---|---|
-| A sealed start | A `vm`, else a `jail`, never unsealed. No boundary: `S305`. |
+| A sealed start | A `vm`, else a `jail`, never unsealed. No boundary: `S305`. On macOS only `vm` exists, and a start with no usable VM is refused. |
 | A sealed start in a `jail` on a host that could run a `vm` (the door refuses the VMM, or KVM is closed) | The fallback is visible: Compose writes a warning to its log when it can open `/dev/kvm` itself (not when KVM is closed to it), `compose::status` shows `boundary: jail` and `vm_unavailable` with the reason, and `adapter::info` names the reason in `seal_vm_unavailable`. |
 | A way to require a `vm` | None. A tier requires a grade, never a boundary. |
 | An adapter that answers `adapter::info` without `worker.seal` | The sealed start fails in the preflight, before any start request, with `FX_SEAL_ADAPTER_UNSUPPORTED`. |
@@ -108,10 +110,29 @@ its own entry only (`id` equal to `III_CONFIG_NAME`). The engine refuses any oth
 
 ### Sealed workers on macOS
 
-A sealed worker is not available on macOS: a sealed start there has no boundary. Unsealed workers,
-tiers, and Compose run on macOS.
+| Limit | Effect |
+|---|---|
+| Hardware | Apple Silicon only. An Intel Mac has no adapter build: Compose fails with `UNSUPPORTED_PLATFORM`. |
+| Boundary | `vm` only: a libkrun microVM on Hypervisor.framework, under a deny-default Seatbelt profile. There is no `jail` (`jail: needs Linux`). |
+| Hypervisor.framework not usable (`sysctl kern.hv_support` is not `1`, as in a macOS VM) | The adapter does not offer `worker.seal`, and the sealed start is refused. It never falls back to an unsealed run. |
+| File system of a host grant | Local APFS only. Any other type is refused with `S305`, read-only grants too. |
+| A grant in a path that macOS privacy (TCC) protects: `Documents`, `Desktop`, `Downloads`, `Containers`, `Group Containers`, or `~` or `/Users` without Full Disk Access | Refused with `FX_SEAL_PROTECTED` (`S305` from the adapter). |
+| `memory_mb` | Held by a watchdog, not by a hard limit: the run ends when the VM passes `memory_mb` plus 256 MiB. There is no swap limit. |
+| `memory_mb` as the guest sees it | Open: for `memory_mb` 1024 the guest sees 768 MiB (case m08). |
+| Fractional `cpus` | Rounded up to whole vCPUs. There is no CPU quota. |
+| `.iii` in a grant | Hidden, on a case-insensitive volume under every spelling. |
+| Exit code of the worker | Kept. |
+| A run that the memory watchdog ends | Compose shows code 1, and does not name the watchdog as the cause (open). |
+| Exact files on `/dev/shm` | Not offered: macOS has no tmpfs. |
 
-{/* R8: update when feat/fx-macos-seal merges */}
+The Seatbelt profile narrows operations, not system calls. After an escape into the VMM, the macOS
+kernel is reachable through every system call that the profile does not deny.
+
+<Note>
+  For the full list of differences from Linux, see
+  [Sealed workers on macOS](../creating-workers/sandboxes#sealed-workers-on-macos). For the
+  refusal codes, see [Compose](../using-iii/compose#a-sealed-worker).
+</Note>
 
 ### Network of a sealed worker
 
