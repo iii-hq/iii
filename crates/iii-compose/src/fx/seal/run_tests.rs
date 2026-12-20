@@ -340,6 +340,11 @@ async fn an_unsupported_refusal_lists_the_adapters_reasons() {
         "{bare:?}"
     );
     assert_eq!(refuse(info(Some(json!([])))).await.reason, bare.reason);
+    // Blank reasons are none.
+    assert_eq!(
+        refuse(info(Some(json!(["", " \n"])))).await.reason,
+        bare.reason
+    );
 
     // A flood stays bounded and on one line.
     let split = refuse(info(Some(json!(["one\ntwo\r"])))).await;
@@ -352,6 +357,63 @@ async fn an_unsupported_refusal_lists_the_adapters_reasons() {
     assert_eq!(said.matches(&"x".repeat(MAX_REASON_CHARS)).count(), 8);
     assert!(said.ends_with("; and 12 more"), "{said}");
     assert!(flood.reason.len() < bare.reason.len() + 8 * (MAX_REASON_CHARS + 8) + 64);
+}
+
+/// Smoke case a69: on an Apple Silicon Mac whose `~/.iii` fails the folder rule, the adapter says
+/// so. The refusal does not claim the host is the wrong kind; it gives the adapter's remedy and the
+/// docs link after it, whole, also for a long reason.
+#[tokio::test]
+async fn an_unsupported_refusal_for_a_host_folder_rule_names_the_rule_not_the_host() {
+    let link = "(https://iii.dev/docs/creating-workers/sandboxes#S300)";
+    let rule = format!(
+        "vm: `~/.iii` is writable by a group that other users share; run `chmod g-w ~/.iii` {link}"
+    );
+    let acl = format!(
+        "vm: adapter state folder refused: the adapter state folder: `~/.iii/sandbox` has an access \
+         control list (ACL) that lets another user write it; check its contents, then remove the \
+         entry (`ls -led` shows it, `chmod -N` removes all) {link}"
+    );
+    for said in [rule, acl] {
+        let info = json!({
+            "adapter": "sandbox-libkrun", "adapter_version": "0.5.4",
+            "contract": {"major": 1, "minor": 8}, "features": ["worker.build"],
+            "boundaries": ["vm"], "seal_unavailable": [said.clone(), "jail: needs Linux"],
+        });
+        let fake =
+            Fake::with(move |name, _, _| (name == "adapter::info").then(|| Ok(info.clone())));
+        let refusal = check_adapter(fake.as_ref()).await.unwrap_err();
+        assert_eq!(refusal.code, ADAPTER_UNSUPPORTED);
+        assert!(!refusal.reason.contains("Apple Silicon Mac"), "{refusal:?}");
+        assert!(!refusal.reason.contains("a Linux host"), "{refusal:?}");
+        assert_eq!(
+            refusal.reason,
+            format!(
+                "sandbox adapter sandbox-libkrun 0.5.4 cannot seal a worker here; the adapter \
+                 says: {said}; jail: needs Linux"
+            )
+        );
+    }
+
+    // An adapter of another contract still hears what a sealed worker needs, then its reasons.
+    let older = Fake::with(|name, _, _| {
+        (name == "adapter::info").then(|| {
+            Ok(json!({
+                "adapter": "sandbox-libkrun", "adapter_version": "0.5.0",
+                "contract": {"major": 1, "minor": 7}, "features": [],
+                "seal_unavailable": ["vm: some reason"],
+            }))
+        })
+    });
+    let refusal = check_adapter(older.as_ref()).await.unwrap_err();
+    assert!(
+        refusal
+            .reason
+            .contains("needs contract 1.8 with worker.seal")
+            && refusal
+                .reason
+                .ends_with("; the adapter says: vm: some reason"),
+        "{refusal:?}"
+    );
 }
 
 /// An adapter that does not answer `adapter::info` (absent, down, or restarting) is unavailable:
@@ -853,11 +915,12 @@ async fn a_silent_adapter_still_warns_and_every_reason_is_bounded() {
     );
     assert!(lines[0].contains(&why), "{lines:?}");
 
-    let long: &'static str = Box::leak(format!("door\nsays {}", "x".repeat(400)).into_boxed_str());
+    let long: &'static str =
+        Box::leak(format!("door\nsays {}", "x".repeat(2 * MAX_REASON_CHARS)).into_boxed_str());
     let fake = with_boundary(SealBoundary::Jail, Some(long));
     let why = why_not_vm(fake.as_ref(), "api", false).await;
     assert!(!why.contains('\n'), "{why}");
-    assert_eq!(why.chars().count(), 201, "{why}");
+    assert_eq!(why.chars().count(), MAX_REASON_CHARS + 1, "{why}");
     assert!(why.ends_with('…'), "{why}");
 }
 

@@ -181,7 +181,7 @@ An adapter that cannot seal on its host sends no `worker.seal` and may say why i
 `seal_unavailable`: a list of plain-text reasons, such as
 `"cgroup: no delegated cgroup v2 parent with cpu memory pids"`. It is a diagnostic only; it never
 changes whether the adapter seals. Compose adds the reasons to `FX_SEAL_ADAPTER_UNSUPPORTED`: at
-most 8, each one cut to 200 characters.
+most 8, each one cut to 400 characters.
 
 An adapter whose sealed start runs in a jail and not in a VM says why in `seal_vm_unavailable`:
 one plain-text reason, the VM's first failed check, such as `"missing KVM device"` or the signed
