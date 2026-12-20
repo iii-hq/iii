@@ -4,7 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! `iii-cloud unpack`: restore, on this machine, a package that `package --output-file` wrote, into a new folder. No
+//! `iii cloud unpack`: restore, on this machine, a package that `package --output-file` wrote, into a new folder. No
 //! API key, no network, nothing of iii cloud: the package holds source code only, never an environment's data,
 //! secrets or settings.
 //!

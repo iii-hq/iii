@@ -4,7 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! `iii-cloud package`: review, on this machine, the package `deploy` would send from a folder, and with
+//! `iii cloud package`: review, on this machine, the package `deploy` would send from a folder, and with
 //! `--output-file` write that same archive to a file. No API key, no network, no upload, no deployment.
 //!
 //! The archive is the one `deploy` packs (`pack::pack` with `pack::MAX_ARCHIVE`). A package with a path whose name

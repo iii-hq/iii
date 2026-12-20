@@ -506,7 +506,7 @@ fn review_lines(plan: &Value) -> Vec<Line> {
     match (e["subtotal"].as_str(), e["prices"]["version"].as_str()) {
         (Some(subtotal), Some(version)) => lines.push(Line::Plain(format!(
             "  Estimate  about {} {} a month at price list {} (not an invoice; {} things it cannot know)",
-            subtotal,
+            to_the_cent(subtotal),
             s(&e["prices"]["currency"]),
             safe(version),
             e["gaps"].as_array().map_or(0, Vec::len),
@@ -584,6 +584,13 @@ fn same_environment(review: &Value, name: &str) -> Result<(), CliError> {
     }
 }
 
+/// An estimate to the cent, as the console shows it: the API's subtotal is an exact decimal (`21.132984401`).
+fn to_the_cent(amount: &str) -> String {
+    amount
+        .parse::<f64>()
+        .map_or_else(|_| safe(amount), |a| format!("{a:.2}"))
+}
+
 /// What a person does about a blocking issue the API sent without a `fix`. Built from the code and `kind`
 /// only: never from `context`, an excerpt, a variable or a value.
 fn guidance(issue: &Value) -> &'static str {
@@ -615,6 +622,13 @@ fn guidance(issue: &Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_estimate_is_said_to_the_cent() {
+        assert_eq!(to_the_cent("21.132984401"), "21.13");
+        assert_eq!(to_the_cent("0"), "0.00");
+        assert_eq!(to_the_cent("about\u{1b}[2J"), safe("about\u{1b}[2J"));
+    }
 
     const FP: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
