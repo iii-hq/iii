@@ -117,7 +117,7 @@ When using the generated `call`, `callVoid` or `enqueue` methods inside a handle
 ## Apps
 
 - Android can stop background network access. Use a foreground service when the worker must stay reachable. Otherwise it reconnects and registers its functions again when the app resumes.
-- Reconnecting in the same process preserves observer IDs. If the engine disposes an observer after the disconnect grace period, the SDK does not recreate it automatically when it has `maxFires` or `expiresInMs`.
+- Reconnecting in the same process preserves observer IDs. If the engine reports that the disconnect grace period expired, the SDK leaves observers with `maxFires` or `expiresInMs` disposed. If the engine has forgotten the disposal (after retention expires, eviction or a restart), it can accept replay as a new observer with fresh limits.
 - To recreate a disposed observer or replace a suspended one after relaunch, call `observe` again with the same `ObserveOptions.id`, worker name and namespace. The default ID is a new UUID. Replacement during the grace period also requires the same non-empty auth context on RBAC ports.
 - Each new observer starts with a fresh count and timer. `fires()` is the last count the engine reported and can lag behind activations. For a strict cap across launches, enforce the remaining allowance with durable accounting before processing each activation. Skip recreation if the allowance is unknown or exhausted.
 - `expiresInMs` starts when the engine creates the observer, which may be much later than an offline request. For a strict deadline, persist it and check it before recreating the observer and again before processing each activation. Skip expired work.

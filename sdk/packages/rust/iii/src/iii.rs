@@ -3574,10 +3574,15 @@ impl IIIClient {
         let pending = rx.len();
         let messages: Vec<Message> = functions
             .values()
-            .filter(|function| !function.observe.needs_v2())
-            .map(|function| {
+            .filter_map(|function| {
+                if function.observe.needs_v2() {
+                    // A hook may have been added after a plain registration
+                    // was queued. Discard its sent marker with that frame.
+                    function.observe.unmark_sent();
+                    return None;
+                }
                 function.observe.mark_sent(epoch);
-                function.message.to_message()
+                Some(function.message.to_message())
             })
             .collect();
 
@@ -3682,10 +3687,13 @@ impl IIIClient {
         queue: &mut Vec<PreparedEnvelope>,
         pending: usize,
     ) -> bool {
-        for _ in 0..pending {
+        // Drain through the end of the flush so reports and other observe
+        // frames on both sides of the snapshot go through hold_observe_frames.
+        for index in 0..rx.len() {
             match rx.try_recv() {
                 Ok(Outbound::Message(msg))
-                    if msg.registration_change == Some(RegistrationChange::Function) => {}
+                    if index < pending
+                        && msg.registration_change == Some(RegistrationChange::Function) => {}
                 Ok(Outbound::Message(msg)) => queue.push(msg),
                 Ok(Outbound::Shutdown) => return true,
                 Err(_) => break,
@@ -4332,12 +4340,17 @@ impl IIIClient {
     /// dispatch, its observers, its held reports) is released.
     fn register_v2_functions(&self, v2: bool) {
         let epoch = self.connection_epoch();
-        let pending: Vec<(Arc<FunctionEntry>, Message)> = self
+        let (pending, plain): (Vec<_>, Vec<_>) = self
             .functions()
             .values()
-            .filter(|data| data.observe.needs_v2())
+            .filter(|data| data.observe.needs_v2() || !data.observe.sent_on(epoch))
             .map(|data| (data.observe.clone(), data.message.to_message()))
-            .collect();
+            .partition(|(entry, _)| entry.needs_v2());
+        // A deferred function may have lost its last v2 hook while the
+        // connection was waiting for WorkerRegistered.
+        for (entry, _) in plain {
+            self.reconcile_registration(&entry);
+        }
         if v2 {
             self.inner.warned_unsupported.lock_or_recover().clear();
             for (entry, message) in pending {
@@ -5776,6 +5789,59 @@ mod tests {
     }
 
     #[test]
+    fn replay_defers_a_newly_hooked_function_until_features_arrive() {
+        let iii = IIIClient::new("ws://127.0.0.1:0");
+        let mut rx = iii.inner.receiver.lock().unwrap().take().unwrap();
+        iii.inner.running.store(true, Ordering::SeqCst);
+        iii.next_connection_epoch();
+        let function =
+            iii.register_function_inner(RegisterFunctionMessage::with_id("x".into()), None);
+        function.on_observation_match(crate::Match::predicate(|_, _| true));
+        let mut queue = Vec::new();
+        let pending = iii.collect_registrations(&rx, &mut queue);
+        assert!(!IIIClient::drain_pre_connect_duplicates(
+            &mut rx, &mut queue, pending
+        ));
+        assert!(queue.is_empty());
+        iii.on_engine_features(true, true);
+        let Ok(Outbound::Message(frame)) = rx.try_recv() else {
+            panic!("missing registration")
+        };
+        assert_eq!(
+            frame.payload,
+            serde_json::to_string(&make_register_function("x")).unwrap()
+        );
+        assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn replay_registers_a_deferred_function_if_its_hook_is_removed() {
+        let iii = IIIClient::new("ws://127.0.0.1:0");
+        let mut rx = iii.inner.receiver.lock().unwrap().take().unwrap();
+        iii.inner.running.store(true, Ordering::SeqCst);
+        iii.next_connection_epoch();
+        iii.on_observation_match_for("x", crate::Match::predicate(|_, _| true));
+        let _function =
+            iii.register_function_inner(RegisterFunctionMessage::with_id("x".into()), None);
+        let mut queue = Vec::new();
+        let pending = iii.collect_registrations(&rx, &mut queue);
+        iii.clear_observation_match_for("x");
+        assert!(!IIIClient::drain_pre_connect_duplicates(
+            &mut rx, &mut queue, pending
+        ));
+        assert!(queue.is_empty());
+        iii.on_engine_features(true, false);
+        let Ok(Outbound::Message(frame)) = rx.try_recv() else {
+            panic!("missing registration")
+        };
+        assert_eq!(
+            frame.payload,
+            serde_json::to_string(&make_register_function("x")).unwrap()
+        );
+        assert!(rx.is_empty());
+    }
+
+    #[test]
     fn replay_keeps_the_replacement_after_offline_unregister() {
         let iii = IIIClient::new("ws://127.0.0.1:0");
         let mut rx = iii.inner.receiver.lock().unwrap().take().unwrap();
@@ -5807,23 +5873,15 @@ mod tests {
         assert!(!IIIClient::drain_pre_connect_duplicates(
             &mut rx, &mut queue, pending
         ));
-        assert_eq!(queue.len(), 2, "{queue:?}");
-        assert_eq!(
-            queue[0].payload,
-            serde_json::to_string(&make_register_function("x")).unwrap()
-        );
-        assert_eq!(
-            queue[1].payload,
-            serde_json::to_string(&Message::Pong).unwrap()
-        );
-        for expected in [
+        let expected = [
+            make_register_function("x"),
+            Message::Pong,
             Message::UnregisterFunction { id: "x".into() },
             make_register_function("x"),
-        ] {
-            let Ok(Outbound::Message(frame)) = rx.try_recv() else {
-                panic!("missing change")
-            };
-            assert_eq!(frame.payload, serde_json::to_string(&expected).unwrap());
+        ];
+        assert_eq!(queue.len(), expected.len(), "{queue:?}");
+        for (frame, message) in queue.iter().zip(expected) {
+            assert_eq!(frame.payload, serde_json::to_string(&message).unwrap());
         }
         assert!(rx.is_empty());
     }
@@ -6458,6 +6516,27 @@ mod held_frames_tests {
         );
         assert_eq!(iii.reporter().in_flight(), 0);
         assert_eq!(iii.reporter().len(), 0);
+    }
+
+    #[test]
+    fn replay_holds_reports_queued_on_both_sides_of_the_snapshot() {
+        let iii = IIIClient::new("ws://127.0.0.1:0");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut queue = Vec::new();
+        let mut reports = Vec::new();
+        tx.send(Outbound::Message(report_frame(&iii, "first", 1)))
+            .unwrap();
+        let pending = iii.collect_registrations(&rx, &mut queue);
+        tx.send(Outbound::Message(report_frame(&iii, "second", 1)))
+            .unwrap();
+        assert!(!IIIClient::drain_pre_connect_duplicates(
+            &mut rx, &mut queue, pending
+        ));
+        iii.hold_observe_frames(&mut queue, &mut reports);
+        iii.requeue_reports(&mut reports);
+        assert!(queue.is_empty());
+        assert!(rx.is_empty());
+        assert_eq!(flushed_functions(&iii), vec!["first", "second"]);
     }
 
     /// A drop leaves one frame whose write failed in the queue and two
