@@ -1448,6 +1448,71 @@ async fn a_workload_that_ends_by_itself_fails_with_its_own_code() {
     assert_eq!(run.failure(), None);
 }
 
+/// What a run whose adapter reports an exit with `end_reason` from its second status on ends
+/// with, once its pages reached the engine.
+async fn typed_end(exit_code: Value, end_reason: Value) -> (SealedRun, Arc<Fake>) {
+    let fake = Fake::with(move |name, payload, seen| {
+        (name == WORKER_STATUS && seen >= 1).then(|| {
+            Ok(json!({
+                "vm_id": payload["vm_id"], "instance": payload["instance"], "state": "exited",
+                "exit_code": exit_code, "signal": null, "started_at_ms": 1, "ended_at_ms": 2,
+                "end_reason": end_reason,
+            }))
+        })
+    });
+    let run = started(&fake).await;
+    until(|| matches!(run.poll(), Outcome::Exited(_))).await;
+    (run, fake)
+}
+
+/// Smoke case a41: the macOS memory watchdog ends the run, and the adapter's status says so.
+/// The run fails with the watchdog's code and text, not a plain `code 1`. `restart` applies.
+#[tokio::test]
+async fn an_end_the_adapter_names_fails_with_its_code() {
+    let text = "the sealed VM used 572 MiB of host memory, over its limit of 528 MiB \
+                (memory_mb + 16 MiB): the macOS memory watchdog ended it";
+    let (run, fake) = typed_end(
+        json!(1),
+        json!({"code": "FX_SEAL_MEMORY_LIMIT", "message": text}),
+    )
+    .await;
+    let failure = run.failure().expect("a failure");
+    assert_eq!(
+        (failure.code, failure.reason.as_str()),
+        ("FX_SEAL_MEMORY_LIMIT", text)
+    );
+    assert!(!super::super::checks::PERMANENT.contains(&failure.code));
+    let Outcome::Exited(status) = run.poll() else {
+        unreachable!()
+    };
+    assert_eq!(status.code(), Some(1));
+    assert!(is_final(fake.payloads(SEAL_EVENTS).last().unwrap()));
+
+    // A code this Compose does not know keeps the exit's own code, and adds the adapter's.
+    let (run, _) = typed_end(
+        json!(1),
+        json!({"code": "FX_SEAL_SOMETHING_NEW", "message": "a later end"}),
+    )
+    .await;
+    let failure = run.failure().expect("a failure");
+    assert_eq!(
+        (failure.code, failure.reason.as_str()),
+        (
+            WORKLOAD_EXITED,
+            "the sealed workload exited with code 1; the adapter ended it: \
+             FX_SEAL_SOMETHING_NEW: a later end"
+        )
+    );
+
+    // An older adapter sends no end reason: the exit's code, as before.
+    let (run, _) = typed_end(json!(1), json!(null)).await;
+    let failure = run.failure().expect("a failure");
+    assert_eq!(
+        (failure.code, failure.reason.as_str()),
+        (WORKLOAD_EXITED, "the sealed workload exited with code 1")
+    );
+}
+
 /// Smoke case 46 on an adapter that cannot prove the run's last events (no end record, an
 /// expired page, a restart): the page call fails, and the run is `FX_SEAL_LOST`, whatever its
 /// exit code.

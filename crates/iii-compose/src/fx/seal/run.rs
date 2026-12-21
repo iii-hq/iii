@@ -41,8 +41,8 @@ use tokio::task::JoinHandle;
 use super::CompiledSeal;
 use super::checks::{
     ADAPTER_UNAVAILABLE, ADAPTER_UNSUPPORTED, BREACH_NOT_PERSISTED, CONTROL, EVIDENCE_UNDELIVERED,
-    LOST, PACKAGE_CHANGED, PERMANENT, RECEIPT, Refusal, START_REFUSED, STOP_UNCONFIRMED,
-    WORKLOAD_EXITED,
+    LOST, MEMORY_LIMIT, PACKAGE_CHANGED, PERMANENT, RECEIPT, Refusal, START_REFUSED,
+    STOP_UNCONFIRMED, WORKLOAD_EXITED,
 };
 use crate::process::Outcome;
 use crate::shutdown::ShutdownSignal;
@@ -1290,14 +1290,62 @@ impl Inner {
 /// [`WORKLOAD_EXITED`] for a guest that ended by itself (`exited`, not a stop of the adapter)
 /// with a code that is not 0; `None` for exit 0. The code is the one of its exit status
 /// ([`crate::sandbox::vm_exit`]). One from 129 to 192 is the one the guest's init gives for a
-/// signal: 128 + the signal. With events the adapter lost (`dropped`), the run is
-/// [`SEAL_INVALID`] instead: its evidence is not whole.
+/// signal: 128 + the signal. An end the adapter names (`end_reason`) is its own code when
+/// Compose knows it, such as [`MEMORY_LIMIT`]; else the reason adds it to the exit's. With
+/// events the adapter lost (`dropped`), the run is [`SEAL_INVALID`] instead: its evidence is not
+/// whole.
 fn workload_end(status: &WorkerStatus, dropped: bool) -> Option<Refusal> {
     if !matches!(status.state, State::Exited) {
         return None;
     }
+    let exited = || exit_end(status).unwrap_or_else(|| "the sealed run ended".to_string());
+    let (code, end) = match &status.end_reason {
+        Some(typed) => match (typed_end(&typed.code), one_line(&typed.message)) {
+            (Some(code), text) if !text.is_empty() => (code, text),
+            (Some(code), _) => (code, exited()),
+            (None, text) => (
+                WORKLOAD_EXITED,
+                format!(
+                    "{}; the adapter ended it: {}: {text}",
+                    exited(),
+                    one_line(&typed.code)
+                ),
+            ),
+        },
+        None => (WORKLOAD_EXITED, exit_end(status)?),
+    };
+    Some(if dropped {
+        Refusal::new(
+            SEAL_INVALID,
+            format!(
+                "the adapter lost events of the run: the engine holds its evidence incomplete; \
+                 {end}"
+            ),
+        )
+    } else {
+        Refusal::new(code, end)
+    })
+}
+
+/// The end codes an adapter gives in `end_reason` that Compose shows as their own.
+fn typed_end(code: &str) -> Option<&'static str> {
+    [MEMORY_LIMIT].into_iter().find(|known| *known == code)
+}
+
+/// Text of the adapter for one row: its first line, at most [`END_TEXT_MAX`] characters.
+fn one_line(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default().trim();
+    match line.char_indices().nth(END_TEXT_MAX) {
+        Some((at, _)) => format!("{}...", &line[..at]),
+        None => line.to_string(),
+    }
+}
+const END_TEXT_MAX: usize = 300;
+
+/// The exit of a guest that ended by itself, as a reason; `None` for exit 0.
+fn exit_end(status: &WorkerStatus) -> Option<String> {
     let exit = crate::sandbox::vm_exit(status.exit_code, status.signal);
-    let end = match (status.exit_code.and(exit.code()), status.signal) {
+    Some(match (status.exit_code.and(exit.code()), status.signal) {
         (Some(0), _) => return None,
         (Some(code), _) => match code
             .checked_sub(128)
@@ -1312,17 +1360,6 @@ fn workload_end(status: &WorkerStatus, dropped: bool) -> Option<Refusal> {
             format!("the sealed run was ended by signal {signal}")
         }
         (None, _) => "the sealed run ended with no exit code".to_string(),
-    };
-    Some(if dropped {
-        Refusal::new(
-            SEAL_INVALID,
-            format!(
-                "the adapter lost events of the run: the engine holds its evidence incomplete; \
-                 {end}"
-            ),
-        )
-    } else {
-        Refusal::new(WORKLOAD_EXITED, end)
     })
 }
 

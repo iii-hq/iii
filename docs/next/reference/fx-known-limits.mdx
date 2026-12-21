@@ -126,7 +126,7 @@ its own entry only (`id` equal to `III_CONFIG_NAME`). The engine refuses any oth
 | Fractional `cpus` | Rounded up to whole vCPUs. There is no CPU quota. |
 | `.iii` in a grant | Hidden, on a case-insensitive volume under every spelling. |
 | Exit code of the worker | Kept. |
-| A run that the memory watchdog ends | Compose shows code 1, and does not name the watchdog as the cause (open). |
+| A run that the memory watchdog ends | `failed` with `FX_SEAL_MEMORY_LIMIT`, and the memory used and the limit in its reason. An adapter before this code sends no end reason: Compose then shows `FX_SEAL_WORKLOAD_EXITED` with code 1. |
 | Exact files on `/dev/shm` | Not offered: macOS has no tmpfs. |
 
 The Seatbelt profile narrows operations, not system calls. After an escape into the VMM, the macOS

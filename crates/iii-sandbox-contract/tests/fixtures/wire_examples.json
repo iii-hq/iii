@@ -142,8 +142,19 @@
     "exit_code": null,
     "signal": 9,
     "started_at_ms": 1700000000000,
+    "ended_at_ms": 1700000005000,
+    "end_reason": { "code": "FX_SEAL_MEMORY_LIMIT", "message": "the sealed VM used 800 MiB of host memory, over its limit of 768 MiB (memory_mb + 256 MiB): the macOS memory watchdog ended it" }
+  },
+  "WorkerStatus@1.7": {
+    "vm_id": "vm-1",
+    "instance": 3,
+    "state": "exited",
+    "exit_code": null,
+    "signal": 9,
+    "started_at_ms": 1700000000000,
     "ended_at_ms": 1700000005000
   },
+  "WorkerEndReason": { "code": "FX_SEAL_MEMORY_LIMIT", "message": "the sealed VM used 800 MiB of host memory, over its limit of 768 MiB (memory_mb + 256 MiB): the macOS memory watchdog ended it" },
   "State": "running",
   "WorkerLogsRequest": {
     "auth": "tok",

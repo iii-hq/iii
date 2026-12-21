@@ -1672,6 +1672,14 @@ after the adapter restarted, the code is `FX_SEAL_LOST`, or `FX_SEAL_EVIDENCE_UN
 Compose sees the end of the run before the page call that fails. When the evidence says that the
 adapter lost events, the code is `FX_SEAL_INVALID`.
 
+When the adapter ends the run itself and says why, the code is the adapter's. On macOS, the memory
+watchdog ends a run whose VM uses more host memory than `memory_mb` plus 256 MiB: the worker is
+`failed` with `FX_SEAL_MEMORY_LIMIT`, and the reason gives the memory used and the limit, such as
+`ended: FX_SEAL_MEMORY_LIMIT: the sealed VM used 800 MiB of host memory, over its limit of 768 MiB
+(memory_mb + 256 MiB): the macOS memory watchdog ended it`. `restart` applies, as for any exit. A
+code that Compose does not know is `FX_SEAL_WORKLOAD_EXITED`, and the reason adds the adapter's code
+and text after the exit code.
+
 The run also ends when the engine cannot write a breach to disk, for a page that it takes or
 refuses: `FX_BREACH_NOT_PERSISTED`. The engine keeps that breach in memory only, so `restart` does
 not apply: look at the run's log, then start the worker with `compose::restart` or `compose::up`.

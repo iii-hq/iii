@@ -3390,6 +3390,7 @@ pub(crate) mod tests {
             signal,
             started_at_ms: 0,
             ended_at_ms: None,
+            end_reason: None,
         }
     }
 
