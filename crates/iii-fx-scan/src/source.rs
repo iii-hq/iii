@@ -148,9 +148,9 @@ pub(crate) fn generated(code: &[u8]) -> bool {
 
 /// Every path under `folder`, as Python's `folder.rglob("*")` lists them: it does
 /// not go into a link to a folder. The folders that the scan skips are not read.
-/// A folder or an entry that it cannot read is an error, as a file is. With
-/// `packages`, a folder below `folder` with a Cargo.toml (another package) is not read.
-fn files_under(folder: &Path, packages: bool, out: &mut Vec<PathBuf>) -> Result<()> {
+/// A folder or an entry that it cannot read is an error, as a file is. A
+/// folder below `folder` with a file of `packages` (another package) is not read.
+fn files_under(folder: &Path, packages: &[&str], out: &mut Vec<PathBuf>) -> Result<()> {
     let entries =
         fs::read_dir(folder).with_context(|| format!("read the folder {}", folder.display()))?;
     for entry in entries {
@@ -163,7 +163,7 @@ fn files_under(folder: &Path, packages: bool, out: &mut Vec<PathBuf>) -> Result<
         if kind.is_dir() {
             if !SKIP.contains(&name.as_str())
                 && !name.starts_with('.')
-                && !(packages && path.join("Cargo.toml").exists())
+                && !packages.iter().any(|file| path.join(file).exists())
             {
                 files_under(&path, packages, out)?;
             }
@@ -178,26 +178,34 @@ fn files_under(folder: &Path, packages: bool, out: &mut Vec<PathBuf>) -> Result<
 /// paths: each file with a suffix of [`LANGUAGES`], without the tests, the hidden
 /// files and folders, the dependencies, and the modules that the generator wrote.
 pub fn sources(folder: &Path) -> Result<Vec<Source>> {
-    read_sources(folder, false, &|_, _| true)
+    read_sources(folder, &[], &|_, _| true)
 }
 
-/// The Rust files of a path dependency that the scan reads, as [`sources`]
-/// lists them, each named from the worker folder: `../crates/x/src/lib.rs`.
-/// Not its build script and its binaries (`build.rs`, `src/main.rs`,
-/// `src/bin/`, and the ones that its Cargo.toml names), a package in a folder
-/// of it, and a file whose real path is out of the repository of the worker
-/// (a link): they do not run in the worker, or the scan does not read them.
+/// The files of a local dependency that the scan reads, as [`sources`] lists
+/// them, each named from the worker folder: `../crates/x/src/lib.rs`. Only
+/// the files of its language. Not a package in a folder of it, a file whose
+/// real path is out of the repository of the worker (a link), and, of Rust,
+/// its build script and its binaries (`build.rs`, `src/main.rs`, `src/bin/`,
+/// and the ones that its Cargo.toml names), of Python its `setup.py`: they do
+/// not run in the worker, or the scan does not read them.
 pub(crate) fn dependency_sources(dependency: &Dependency) -> Result<Vec<Source>> {
     let keep = |parts: &[String], path: &Path| {
         let name = parts.join("/");
-        let binary = matches!(name.as_str(), "build.rs" | "src/main.rs")
-            || name.starts_with("src/bin/")
-            || dependency.not_lib.contains(&name);
-        name.ends_with(".rs")
-            && !binary
-            && fs::canonicalize(path).is_ok_and(|real| real.starts_with(&dependency.repository))
+        let own = match dependency.lang {
+            Lang::Rust => {
+                name.ends_with(".rs")
+                    && !(matches!(name.as_str(), "build.rs" | "src/main.rs")
+                        || name.starts_with("src/bin/")
+                        || dependency.not_lib.contains(&name))
+            }
+            Lang::Python => name.ends_with(".py") && name != "setup.py",
+            lang => language_of(suffix(parts.last().map_or("", String::as_str)))
+                .is_some_and(|(language, _)| Lang::of(language) == lang),
+        };
+        own && fs::canonicalize(path).is_ok_and(|real| real.starts_with(&dependency.repository))
     };
-    let mut out = read_sources(&dependency.folder, true, &keep)?;
+    let packages = crate::local::package_files(dependency.lang);
+    let mut out = read_sources(&dependency.folder, packages, &keep)?;
     for src in &mut out {
         src.name = format!("{}/{}", dependency.prefix, src.name);
     }
@@ -208,7 +216,7 @@ pub(crate) fn dependency_sources(dependency: &Dependency) -> Result<Vec<Source>>
 /// their path). With `packages`, no file of another package in a folder below.
 fn read_sources(
     folder: &Path,
-    packages: bool,
+    packages: &[&str],
     keep: &dyn Fn(&[String], &Path) -> bool,
 ) -> Result<Vec<Source>> {
     // A folder that is not there has no sources, as in Python.
@@ -275,17 +283,67 @@ fn read_sources(
 /// `("src/main.rs", "sha256:9f86d0..")`, in the order of [`sources`] (by path
 /// parts, as Python sorts them: `src/fx/mod.rs` before `src/fx-x.rs`).
 pub fn source_files(folder: &Path) -> Result<Vec<(String, String)>> {
-    let mut out = Vec::new();
-    for src in sources(folder)? {
-        let digest = Sha256::digest(&src.code);
-        let mut hex = String::with_capacity(7 + 64);
-        hex.push_str("sha256:");
-        for byte in digest {
-            let _ = write!(hex, "{byte:02x}");
-        }
-        out.push((src.name, hex));
+    Ok(sources(folder)?
+        .into_iter()
+        .map(|src| {
+            let hash = sha256(&src.code);
+            (src.name, hash)
+        })
+        .collect())
+}
+
+/// `sha256:<hex>` of `bytes`.
+fn sha256(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(7 + 64);
+    hex.push_str("sha256:");
+    for byte in Sha256::digest(bytes) {
+        let _ = write!(hex, "{byte:02x}");
     }
-    Ok(out)
+    hex
+}
+
+/// The files of the local dependencies with their hash, and the texts of
+/// the ones that the scan cannot read: see [`local_dependency_files`].
+pub type LocalFiles = (Vec<(String, String)>, Vec<String>);
+
+/// The local dependencies of Go, JavaScript and Python of the worker in
+/// `folder` (see the scan): each file of them that the scan reads and each
+/// manifest of them, with its SHA-256, named from the worker folder
+/// (`../lib/index.ts`, `../lib/package.json`); and a text for each local
+/// dependency that the scan cannot read, which makes each function of the
+/// worker unread.
+pub fn local_dependency_files(folder: &Path) -> Result<LocalFiles> {
+    let found = crate::local::local_dependencies(folder)?;
+    let mut files = Vec::new();
+    let mut refused = found.refused;
+    for dependency in &found.read {
+        let read = dependency_sources(dependency)?;
+        if read.is_empty() {
+            refused.push(dependency.no_code());
+        }
+        for src in read {
+            let hash = sha256(&src.code);
+            files.push((src.name, hash));
+        }
+        for name in crate::local::package_files(dependency.lang) {
+            let path = dependency.folder.join(name);
+            if !path.is_file() {
+                continue;
+            }
+            let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+            files.push((format!("{}/{name}", dependency.prefix), sha256(&bytes)));
+        }
+    }
+    let refused = refused
+        .iter()
+        .map(|refused| {
+            format!(
+                "{}:{}: {} is a local dependency that the scan does not read: {}.",
+                refused.file, refused.line, refused.what, refused.why
+            )
+        })
+        .collect();
+    Ok((files, refused))
 }
 
 /// A crate root that Cargo finds by itself: `src/lib.rs`, `src/main.rs`,

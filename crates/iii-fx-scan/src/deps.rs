@@ -17,11 +17,17 @@
 //!           folder (`vendor/`, `examples/`, `.x/`), a folder with no Cargo.toml, a
 //!           package of `fx::generate` (`# iii:generated`), a package of the SDK
 //! bounded   each folder once; at most MOST_DEPENDENCIES folders
+//! refused   a path dependency out of the repository (also of a worker in no
+//!           repository), through a link out of it, with no folder or no
+//!           Cargo.toml there, with no `.rs` file that the scan reads, or past
+//!           MOST_DEPENDENCIES: the scan cannot read it. Not when its name is a
+//!           package of the SDK or of `fx::generate`
 //! ```
 //!
 //! The repository is the nearest folder at or above the worker with a `.git`.
-//! A worker in no repository reads no dependency. Code that the scan does not
-//! read stays out of the scan: the check gives no grade from it.
+//! A refused dependency makes each function of the worker unread: the check
+//! gives it no grade from code (see [`Refused`]). The local dependencies of
+//! Go, JavaScript and Python are in [`crate::local`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
@@ -29,6 +35,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use crate::lang::Lang;
 use crate::source::SKIP;
 
 /// The most path dependencies that the scan reads for one worker.
@@ -41,8 +48,14 @@ const TABLES: [&str; 1] = ["dependencies"];
 /// calls, as it does from a registry, and does not read their code.
 const SDK_PACKAGES: [&str; 3] = ["iii-sdk", "iii-helpers", "iii-observability"];
 
+/// The name of the packages of `fx::generate`, in each language: the scan
+/// knows their calls as bindings.
+pub(crate) const LIBRARY: &str = "worker-clients";
+
 /// A local path dependency of the worker.
 pub(crate) struct Dependency {
+    /// The language of the code that the scan reads in it.
+    pub lang: Lang,
     /// Its real folder.
     pub folder: PathBuf,
     /// Its folder from the real folder of the worker: `../crates/x`.
@@ -58,11 +71,53 @@ pub(crate) struct Dependency {
     /// scan does not read: the crates whose code its code can name. None when
     /// the walk stopped (at [`MOST_DEPENDENCIES`]) before its Cargo.toml.
     pub uses: Option<Vec<PathBuf>>,
+    /// Where a manifest names it (`why` empty): a dependency in which the scan
+    /// finds no file to read is refused there.
+    pub named: Refused,
+}
+
+impl Dependency {
+    /// The refusal of a dependency in which the scan finds no file to read: a
+    /// package of built code only (`dist/`), or of another language.
+    pub(crate) fn no_code(&self) -> Refused {
+        Refused {
+            why: "the scan finds no code of its language in it (built code only?)".to_string(),
+            ..self.named.clone()
+        }
+    }
+}
+
+/// A local dependency that the scan cannot read: its code runs in the worker,
+/// so each function of the worker is unread.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Refused {
+    /// The manifest that names it, from the worker folder: `go.mod`, `../lib/package.json`.
+    pub file: String,
+    /// The line of the manifest that names it, from 1: 1 when the scan does not find it.
+    pub line: usize,
+    /// What the manifest says: `` `my-ui` (`../../ui`) ``.
+    pub what: String,
+    /// Why the scan does not read it.
+    pub why: String,
+}
+
+/// The local dependencies of a worker that the scan reads, and the ones that it cannot read.
+#[derive(Default)]
+pub(crate) struct Found {
+    pub read: Vec<Dependency>,
+    pub refused: Vec<Refused>,
+}
+
+/// The first line, from 1, of the manifest `text` that holds each of `parts`; 1 with none.
+pub(crate) fn line_of(text: &str, parts: &[&str]) -> usize {
+    text.lines()
+        .position(|line| parts.iter().all(|part| line.contains(part)))
+        .map_or(1, |at| at + 1)
 }
 
 /// The repository of `folder` (a real path): the nearest folder at or above it
 /// with a `.git` file or folder.
-fn repository(folder: &Path) -> Option<PathBuf> {
+pub(crate) fn repository(folder: &Path) -> Option<PathBuf> {
     folder
         .ancestors()
         .find(|dir| fs::symlink_metadata(dir.join(".git")).is_ok())
@@ -106,7 +161,7 @@ fn lexical(path: &Path) -> PathBuf {
 }
 
 /// `to` from `from`, two real folders: `../crates/x`.
-fn relative(from: &Path, to: &Path) -> String {
+pub(crate) fn relative(from: &Path, to: &Path) -> String {
     let from: Vec<Component> = from.components().collect();
     let to: Vec<Component> = to.components().collect();
     let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
@@ -123,9 +178,23 @@ fn relative(from: &Path, to: &Path) -> String {
 /// The Cargo.toml of the folder `dir`, by its real path, when that file is in
 /// `repository`: a Cargo.toml that links out of the repository is not read.
 fn manifest_in(dir: &Path, repository: &Path) -> Option<PathBuf> {
-    fs::canonicalize(dir.join("Cargo.toml"))
+    file_in(dir, "Cargo.toml", repository)
+}
+
+/// The file `name` of the folder `dir`, by its real path, when that file is
+/// in `repository`: a file that links out of the repository is not read.
+pub(crate) fn file_in(dir: &Path, name: &str, repository: &Path) -> Option<PathBuf> {
+    fs::canonicalize(dir.join(name))
         .ok()
         .filter(|file| file.starts_with(repository) && file.is_file())
+}
+
+/// A folder that the scan skips in a worker, on the path `prefix` from the
+/// worker: `vendor/`, `examples/`, a hidden folder.
+pub(crate) fn skipped(prefix: &str) -> bool {
+    prefix
+        .split('/')
+        .any(|part| SKIP.contains(&part) || (part.starts_with('.') && part != ".."))
 }
 
 fn read_toml(path: &Path) -> Result<toml::Table> {
@@ -194,11 +263,17 @@ fn tables(manifest: &toml::Table) -> Vec<&toml::Table> {
     out
 }
 
-/// The local path dependencies of the Rust worker in `folder`, and theirs in
-/// turn, each once, in the order that they are found. A Cargo.toml that is
-/// not TOML is an error, as a file that the scan cannot read.
-pub(crate) fn path_dependencies(folder: &Path) -> Result<Vec<Dependency>> {
-    walk(folder, &mut Vec::new())
+/// The local dependencies of the worker in `folder`: the Rust path
+/// dependencies, and theirs in turn, then the local dependencies of Go,
+/// JavaScript and Python ([`crate::local`]), each once, in the order that
+/// they are found; and the ones that the scan cannot read. A manifest that
+/// the scan cannot parse is an error, as a file that the scan cannot read.
+pub(crate) fn path_dependencies(folder: &Path) -> Result<Found> {
+    let mut found = walk(folder, &mut Vec::new())?;
+    let local = crate::local::local_dependencies(folder)?;
+    found.read.extend(local.read);
+    found.refused.extend(local.refused);
+    Ok(found)
 }
 
 /// The real folders of the path dependencies of the Rust worker in `folder`
@@ -208,24 +283,39 @@ pub(crate) fn path_dependencies(folder: &Path) -> Result<Vec<Dependency>> {
 pub fn path_dependency_folders(folder: &Path) -> Result<Vec<PathBuf>> {
     let mut inner = Vec::new();
     let out = walk(folder, &mut inner)?;
-    inner.extend(out.into_iter().map(|dependency| dependency.folder));
+    inner.extend(out.read.into_iter().map(|dependency| dependency.folder));
     Ok(inner)
 }
 
-/// [`path_dependencies`]; `inner` gets the real folders of the dependencies
-/// in the worker folder.
-fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Vec<Dependency>> {
+/// The first folder of the real path `folder`: the bound of a worker in no repository.
+pub(crate) fn root_of(folder: &Path) -> PathBuf {
+    folder.ancestors().last().unwrap_or(folder).to_path_buf()
+}
+
+/// A dependency that the scan knows by its name, with no read of its code:
+/// a package of the SDK, or of `fx::generate`.
+fn known(names: &[&str]) -> bool {
+    names
+        .iter()
+        .any(|name| SDK_PACKAGES.contains(name) || *name == LIBRARY)
+}
+
+/// The Rust part of [`path_dependencies`]; `inner` gets the real folders of
+/// the dependencies in the worker folder.
+fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Found> {
     if !folder.join("Cargo.toml").is_file() {
-        return Ok(Vec::new());
+        return Ok(Found::default());
     }
     let worker = fs::canonicalize(folder)
         .with_context(|| format!("read the folder {}", folder.display()))?;
-    let Some(repository) = repository(&worker) else {
-        return Ok(Vec::new());
-    };
+    let in_repository = repository(&worker);
+    // A worker in no repository reads its manifests in the bound of the root,
+    // and no dependency: each one is out of the repository.
+    let repository = in_repository.clone().unwrap_or_else(|| root_of(&worker));
     let mut seen = BTreeSet::from([worker.clone()]);
     let mut uses: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     let mut out = Vec::new();
+    let mut refused = Vec::new();
     let mut todo = VecDeque::from([worker.clone()]);
     while let Some(dir) = todo.pop_front() {
         // Its edges are known, also with none.
@@ -233,20 +323,47 @@ fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Vec<Dependency>> {
         let Some(manifest) = manifest_in(&dir, &repository) else {
             continue; // the worker's own Cargo.toml links out of the repository
         };
-        let manifest = read_toml(&manifest)?;
+        let text = fs::read_to_string(&manifest)
+            .with_context(|| format!("read {}", manifest.display()))?;
+        let manifest = text
+            .parse::<toml::Table>()
+            .with_context(|| format!("{} is not TOML", manifest.display()))?;
+        let file = match relative(&worker, &dir).as_str() {
+            "" => "Cargo.toml".to_string(),
+            prefix => format!("{prefix}/Cargo.toml"),
+        };
+        let refuse = |key: &str, declared: &str, why: String| Refused {
+            file: file.clone(),
+            line: line_of(&text, &[key]),
+            what: format!("`{key}` (`{declared}`)"),
+            why,
+        };
         // Read once, at the first `{ workspace = true }`.
         let mut workspace: Option<Option<(PathBuf, toml::Table)>> = None;
         for (key, spec) in tables(&manifest).into_iter().flatten() {
             let Some(spec) = spec.as_table() else {
                 continue; // a version
             };
+            let package = spec.get("package").and_then(toml::Value::as_str);
+            let is_known = known(&[key.as_str(), package.unwrap_or_default()]);
             let (from, declared) = match spec.get("path").and_then(toml::Value::as_str) {
                 Some(path) => (dir.clone(), path.to_string()),
                 None if spec.get("workspace").and_then(toml::Value::as_bool) == Some(true) => {
                     if workspace.is_none() {
-                        workspace = Some(workspace_of(&dir, &manifest, &repository)?);
+                        // A root above the repository (a worker with its own `.git` in a
+                        // workspace) only says where each dependency is: one out of the
+                        // repository is refused below.
+                        let found = match workspace_of(&dir, &manifest, &repository)? {
+                            Some(found) => Some(found),
+                            None => workspace_of(&dir, &manifest, &root_of(&dir))?,
+                        };
+                        workspace = Some(found);
                     }
                     let Some(Some((root, table))) = &workspace else {
+                        if !is_known {
+                            let why = "the scan finds no workspace root of it in the repository";
+                            refused.push(refuse(key, "workspace = true", why.to_string()));
+                        }
                         continue;
                     };
                     let path = table
@@ -264,20 +381,44 @@ fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Vec<Dependency>> {
             };
             // Its real folder, in the repository: a link out of it is not followed.
             let Ok(real) = fs::canonicalize(join(&from, &declared)) else {
+                if !is_known {
+                    refused.push(refuse(
+                        key,
+                        &declared,
+                        "its folder is not there".to_string(),
+                    ));
+                }
                 continue;
             };
             // Each edge, also to a crate that the scan does not read.
             uses.entry(dir.clone()).or_default().push(real.clone());
-            // A folder that the scan skips in a worker, on the way from the worker:
-            // `vendor/`, `examples/`, a hidden folder.
             let prefix = relative(&worker, &real);
-            let skipped = prefix
-                .split('/')
-                .any(|part| SKIP.contains(&part) || (part.starts_with('.') && part != ".."));
-            if !real.starts_with(&repository) || skipped {
+            // Vendored code (`vendor/`, ...) is third-party code, as a registry crate: not read.
+            if skipped(&prefix) {
+                continue;
+            }
+            // A package of `fx::generate` is known wherever it is: its manifest only is read.
+            if crate::local::generated_package(Lang::Rust, &real) {
+                continue;
+            }
+            // The worker folder is read, also in no repository.
+            let bounded = real.starts_with(&worker)
+                || (in_repository.is_some() && real.starts_with(&repository));
+            if !bounded {
+                if !is_known {
+                    let why = match in_repository {
+                        None => "the worker is in no repository (no `.git` above it)",
+                        Some(_) => "its real folder is out of the repository of the worker",
+                    };
+                    refused.push(refuse(key, &declared, why.to_string()));
+                }
                 continue;
             }
             let Some(dependency) = manifest_in(&real, &repository) else {
+                if !is_known {
+                    let why = "it has no Cargo.toml in the repository of the worker";
+                    refused.push(refuse(key, &declared, why.to_string()));
+                }
                 continue;
             };
             if seen.contains(&real) {
@@ -291,7 +432,10 @@ fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Vec<Dependency>> {
             }
             // The worker is in `seen`: at most MOST_DEPENDENCIES folders more, before a read.
             if seen.len() > MOST_DEPENDENCIES {
-                return Ok(with_uses(out, uses));
+                let why =
+                    format!("the worker has more than {MOST_DEPENDENCIES} local dependencies");
+                refused.push(refuse(key, &declared, why));
+                return Ok(with_uses(out, uses, refused));
             }
             seen.insert(real.clone());
             let bytes =
@@ -341,25 +485,28 @@ fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Vec<Dependency>> {
                 })
                 .collect();
             out.push(Dependency {
+                lang: Lang::Rust,
                 prefix,
                 folder: real.clone(),
                 names,
                 not_lib,
                 repository: repository.clone(),
                 uses: None,
+                named: refuse(key, &declared, String::new()),
             });
             todo.push_back(real);
         }
     }
-    Ok(with_uses(out, uses))
+    Ok(with_uses(out, uses, refused))
 }
 
 fn with_uses(
     mut out: Vec<Dependency>,
     mut uses: BTreeMap<PathBuf, Vec<PathBuf>>,
-) -> Vec<Dependency> {
+    refused: Vec<Refused>,
+) -> Found {
     for dependency in &mut out {
         dependency.uses = uses.remove(&dependency.folder);
     }
-    out
+    Found { read: out, refused }
 }

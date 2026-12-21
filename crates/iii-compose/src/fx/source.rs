@@ -17,13 +17,17 @@
 //!                          dependency reads (not its lockfile): `../Cargo.toml`
 //! Rust `#[path]` modules   the file of a `#[path]` module of that code that the scan
 //!                          does not read: `../crates/config-client/src/initialization.rs`
+//! Go, JavaScript, Python   the code that the scan reads of each local dependency, and
+//! local dependencies       its manifest: `../lib/index.ts`, `../lib/package.json`
 //! ```
 //!
 //! [`build_closure`] is the other list of this module: each host file that the
 //! build of a Rust worker reads, for its upload to the builder VM.
 //!
-//! A key is a path from the worker folder. A local path dependency of Go,
-//! JavaScript or Python is a warning: its code is not in `source`. A path
+//! A key is a path from the worker folder. A local dependency of Go,
+//! JavaScript or Python that the scan reads has its code and its manifest in
+//! `source` (`../lib/index.ts`, `../lib/package.json`); one that the scan
+//! cannot read is a warning (see `iii_fx_scan::local_dependency_files`). A path
 //! dependency on a package of the library `worker-clients` (its manifest has
 //! the `iii:generated` mark) is not in `source` and gives no warning: the
 //! library is made from the interfaces of other workers, not from this one.
@@ -91,9 +95,6 @@ const CONFIG_FILES: [&str; 4] = [
     "rust-toolchain.toml",
 ];
 
-/// The suffixes of a packed dependency: its lockfile, not a folder, says what it is.
-const ARCHIVES: [&str; 5] = [".tgz", ".tar.gz", ".tar", ".whl", ".zip"];
-
 fn bad(message: impl Into<String>) -> FxError {
     FxError::bad(message)
 }
@@ -118,7 +119,14 @@ pub fn source_of(folder: &Path) -> Result<(Obj, Vec<String>), FxError> {
     for root in &roots {
         files.extend(top_files(root, &prefix_of(folder, root), &["Cargo.toml"])?);
     }
-    let warnings = local_dependencies(folder);
+    // The local dependencies of Go, JavaScript and Python: their code and manifests.
+    let (local, warnings) = iii_fx_scan::local_dependency_files(folder).map_err(|error| {
+        bad(format!(
+            "the local dependencies of {}: {error:#}",
+            folder.display()
+        ))
+    })?;
+    files.extend(local);
     files.sort_by(|(a, _), (b, _)| a.split('/').cmp(b.split('/')));
     files.dedup_by(|(a, _), (b, _)| a == b);
     let source = files
@@ -836,248 +844,6 @@ fn workspace_path<'a>(table: &'a toml::Table, name: &str) -> Option<&'a str> {
         .and_then(toml::Value::as_str)
 }
 
-fn is_archive(path: &str) -> bool {
-    ARCHIVES.iter().any(|suffix| path.ends_with(suffix))
-}
-
-fn is_local(path: &str) -> bool {
-    path == "." || ["./", "../", "/", "~/"].iter().any(|p| path.starts_with(p))
-}
-
-/// A local path dependency: what the manifest says, and the folder, when it
-/// is a path (`workspace:*` is not).
-type Local = (String, Option<String>);
-
-/// The warnings of the local path dependencies of Go, JavaScript and Python
-/// in `folder`: the check does not read their code. A package of the library
-/// `worker-clients` gives none.
-pub fn local_dependencies(folder: &Path) -> Vec<String> {
-    let mut found: Vec<(&str, Local)> = Vec::new();
-    let read = |name: &str| fs::read_to_string(folder.join(name)).ok();
-    if let Some(text) = read("go.mod") {
-        found.extend(go_replaces(&text).into_iter().map(|d| ("go.mod", d)));
-    }
-    if let Some(text) = read("go.work") {
-        found.extend(go_uses(&text).into_iter().map(|d| ("go.work", d)));
-        found.extend(go_replaces(&text).into_iter().map(|d| ("go.work", d)));
-    }
-    if let Some(text) = read("package.json") {
-        found.extend(node_paths(&text).into_iter().map(|d| ("package.json", d)));
-    }
-    if let Some(text) = read("requirements.txt") {
-        found.extend(
-            requirement_paths(&text)
-                .into_iter()
-                .map(|d| ("requirements.txt", d)),
-        );
-    }
-    if let Some(text) = read("pyproject.toml") {
-        found.extend(
-            pyproject_paths(&text)
-                .into_iter()
-                .map(|d| ("pyproject.toml", d)),
-        );
-    }
-    found
-        .into_iter()
-        .filter(|(_, (_, path))| !path.as_deref().is_some_and(|path| library(folder, path)))
-        .map(|(file, (what, _))| {
-            format!("{file}: {what} is a local path dependency: its code is not in `source`.")
-        })
-        .collect()
-}
-
-/// Whether the local `path` of a dependency of the worker in `folder` is a
-/// package of the library `worker-clients`. `~/` is not read.
-fn library(folder: &Path, path: &str) -> bool {
-    !path.starts_with("~/") && generated_package(&folder.join(path))
-}
-
-/// A Go line without its `//` comment; a `//` inside a quoted path stays.
-fn go_code(line: &str) -> &str {
-    let mut quote = None;
-    let mut slash = false;
-    for (at, c) in line.char_indices() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None if c == '"' || c == '`' => quote = Some(c),
-            None if c == '/' && slash => return &line[..at - 1],
-            None => {}
-        }
-        slash = quote.is_none() && c == '/';
-    }
-    line
-}
-
-/// The words of the Go directives `keyword` of a file, one line or a block.
-fn go_lines<'a>(text: &'a str, keyword: &str) -> Vec<&'a str> {
-    let mut out = Vec::new();
-    let mut block = false;
-    for line in text.lines() {
-        let line = go_code(line).trim();
-        if block {
-            if line == ")" {
-                block = false;
-            } else if !line.is_empty() {
-                out.push(line);
-            }
-        } else if let Some(rest) = line.strip_prefix(keyword) {
-            let rest = rest.trim();
-            if rest == "(" {
-                block = true;
-            } else if !rest.is_empty() && line.as_bytes()[keyword.len()].is_ascii_whitespace() {
-                out.push(rest);
-            }
-        }
-    }
-    out
-}
-
-/// The first token of a Go directive operand: a quoted path (`"..."` or
-/// a backquoted one) without its quotes, or the first word.
-fn go_token(text: &str) -> Option<&str> {
-    let text = text.trim_start();
-    for quote in ['"', '`'] {
-        if let Some(rest) = text.strip_prefix(quote) {
-            return rest.find(quote).map(|end| &rest[..end]);
-        }
-    }
-    text.split_whitespace().next()
-}
-
-/// The local folders of the `replace` directives of a `go.mod` or a
-/// `go.work`.
-fn go_replaces(text: &str) -> Vec<Local> {
-    go_lines(text, "replace")
-        .into_iter()
-        .filter_map(|line| line.split("=>").nth(1))
-        .filter_map(go_token)
-        .filter(|path| is_local(path))
-        .map(|path| (format!("`replace` => `{path}`"), Some(path.to_string())))
-        .collect()
-}
-
-/// The folders of the `use` directives of a `go.work`, but the worker's own.
-fn go_uses(text: &str) -> Vec<Local> {
-    go_lines(text, "use")
-        .into_iter()
-        .filter_map(go_token)
-        .filter(|path| !matches!(*path, "." | "./"))
-        .map(|path| (format!("`use` `{path}`"), Some(path.to_string())))
-        .collect()
-}
-
-/// The dependencies of a `package.json` on a local folder.
-fn node_paths(text: &str) -> Vec<Local> {
-    let Ok(Json::Object(package)) = serde_json::from_str::<Json>(text) else {
-        return Vec::new();
-    };
-    let local = |spec: &str| {
-        let path = spec.strip_prefix("file:").unwrap_or(spec);
-        let protocol = ["link:", "portal:", "workspace:"]
-            .iter()
-            .any(|p| spec.starts_with(p));
-        protocol || ((spec.starts_with("file:") || is_local(spec)) && !is_archive(path))
-    };
-    [
-        "dependencies",
-        "devDependencies",
-        "optionalDependencies",
-        "peerDependencies",
-    ]
-    .iter()
-    .filter_map(|key| package.get(*key).and_then(Json::as_obj))
-    .flatten()
-    .filter_map(|(name, spec)| Some((name, spec.as_str()?)))
-    .filter(|(_, spec)| local(spec))
-    .map(|(name, spec)| {
-        let path = ["file:", "link:", "portal:"]
-            .iter()
-            .find_map(|protocol| spec.strip_prefix(protocol))
-            .or_else(|| is_local(spec).then_some(spec))
-            .map(|path| path.strip_prefix("//").unwrap_or(path).to_string());
-        (format!("`{name}` (`{spec}`)"), path)
-    })
-    .collect()
-}
-
-/// The lines of a `requirements.txt` that install a local folder.
-fn requirement_paths(text: &str) -> Vec<Local> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        // A `#` after a space starts a comment; in a URL it does not.
-        let line = match line.find(" #") {
-            Some(at) => &line[..at],
-            None => line,
-        };
-        let line = line.trim();
-        if line.starts_with('#') || line.is_empty() {
-            continue;
-        }
-        let target = ["-e", "--editable"]
-            .iter()
-            .find_map(|flag| line.strip_prefix(flag))
-            .filter(|rest| rest.starts_with([' ', '=']))
-            .map(|rest| rest.trim_start_matches([' ', '=']).trim());
-        let target = target.unwrap_or(line);
-        let path = target
-            .split_once(" @ ")
-            .map_or(target, |(_, url)| url.trim())
-            .trim_start_matches("file://")
-            .trim_start_matches("file:");
-        let named_file = target.contains("file:");
-        if (named_file || is_local(path)) && !is_archive(path) && !path.contains("://") {
-            out.push((format!("`{line}`"), Some(path.to_string())));
-        }
-    }
-    out
-}
-
-/// The dependencies of a `pyproject.toml` on a local folder: `path` in
-/// `tool.uv.sources` and `tool.poetry.dependencies`, `@ file:` in `project`.
-fn pyproject_paths(text: &str) -> Vec<Local> {
-    let Ok(table) = text.parse::<toml::Table>() else {
-        return Vec::new();
-    };
-    let tool = table.get("tool");
-    let tables = [
-        tool.and_then(|t| t.get("uv"))
-            .and_then(|u| u.get("sources")),
-        tool.and_then(|t| t.get("poetry"))
-            .and_then(|p| p.get("dependencies")),
-    ];
-    let mut out: Vec<Local> = tables
-        .into_iter()
-        .flatten()
-        .filter_map(toml::Value::as_table)
-        .flatten()
-        .filter_map(|(name, spec)| {
-            let path = spec.get("path").and_then(toml::Value::as_str)?;
-            (!is_archive(path)).then(|| (format!("`{name}` (`{path}`)"), Some(path.to_string())))
-        })
-        .collect();
-    let listed = table
-        .get("project")
-        .and_then(|p| p.get("dependencies"))
-        .and_then(toml::Value::as_array);
-    out.extend(
-        listed
-            .into_iter()
-            .flatten()
-            .filter_map(toml::Value::as_str)
-            .filter_map(|spec| {
-                let (_, path) = spec.split_once("@ file:")?;
-                let path = path.trim();
-                (!is_archive(path)).then(|| {
-                    let path = path.strip_prefix("//").unwrap_or(path);
-                    (format!("`{spec}`"), Some(path.to_string()))
-                })
-            }),
-    );
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1436,50 +1202,81 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
     }
 
+    /// A local dependency that the scan cannot read is a warning: here the
+    /// worker is in no repository, or the folder is not there.
     #[test]
-    fn local_path_dependencies_of_go_node_and_python_are_warnings() {
+    fn local_dependencies_that_the_scan_cannot_read_are_warnings() {
         let tree = Tree::new();
         tree.write(
             "w/go.mod",
-            "module w\n\nreplace a => ../a // a fork\nreplace (\n\tb v1 => ./b\n\tc => c.org/c v1.0.0\n\te => \"../local e\"\n)\n",
+            "module w\n\nreplace a => ../a // a fork\nreplace (\n\tb v1 => ./b\n\tc => c.org/c v1.0.0\n)\n",
         )
-        .write(
-            "w/go.work",
-            "go 1.26\n\nuse (\n\t.\n\t../lib\n\t\"../lib//sub\" // a sub folder\n)\n\nreplace f => `/work/f`\n",
-        )
-        .write(
-            "w/package.json",
-            r#"{"dependencies": {"x": "file:../x", "y": "^1", "z": "link:./z", "t": "file:t.tgz"},
-                "devDependencies": {"d": "file:../d"}}"#,
-        )
-        .write(
-            "w/requirements.txt",
-            "-e ../lib\nrequests==2 # a comment\n./pkg\niii-sdk @ https://x/y.zip#subdirectory=sdk\nwheel @ file:///w/a.whl\n",
-        )
-        .write(
-            "w/pyproject.toml",
-            "[project]\ndependencies = [\"m @ file:///w/m\", \"n\"]\n\
-             [tool.uv.sources]\nk = { path = \"../k\" }\nl = { git = \"https://x\" }\n",
-        );
+        .write("w/package.json", r#"{"dependencies": {"x": "file:../x", "y": "^1", "t": "file:t.tgz"},
+                "devDependencies": {"d": "file:../d"}}"#)
+        .write("w/requirements.txt", "-e ../lib\nrequests==2 # a comment\n")
+        .write("w/pyproject.toml", "[tool.uv.sources]\nk = { path = \"../k\" }\n")
+        .write("x/package.json", "{}")
+        .write("x/index.js", "export {}\n");
+        let (source, warnings) = source_of(&tree.path("w")).expect("source");
         assert_eq!(
-            local_dependencies(&tree.path("w")),
+            keys(&source),
             [
-                "go.mod: `replace` => `../a` is a local path dependency: its code is not in `source`.",
-                "go.mod: `replace` => `./b` is a local path dependency: its code is not in `source`.",
-                "go.mod: `replace` => `../local e` is a local path dependency: its code is not in `source`.",
-                "go.work: `use` `../lib` is a local path dependency: its code is not in `source`.",
-                "go.work: `use` `../lib//sub` is a local path dependency: its code is not in `source`.",
-                "go.work: `replace` => `/work/f` is a local path dependency: its code is not in `source`.",
-                "package.json: `x` (`file:../x`) is a local path dependency: its code is not in `source`.",
-                "package.json: `z` (`link:./z`) is a local path dependency: its code is not in `source`.",
-                "package.json: `d` (`file:../d`) is a local path dependency: its code is not in `source`.",
-                "requirements.txt: `-e ../lib` is a local path dependency: its code is not in `source`.",
-                "requirements.txt: `./pkg` is a local path dependency: its code is not in `source`.",
-                "pyproject.toml: `k` (`../k`) is a local path dependency: its code is not in `source`.",
-                "pyproject.toml: `m @ file:///w/m` is a local path dependency: its code is not in `source`.",
+                "go.mod",
+                "package.json",
+                "pyproject.toml",
+                "requirements.txt"
             ]
         );
-        assert!(local_dependencies(&tree.path("none")).is_empty());
+        let none = "the worker is in no repository (no `.git` above it).";
+        let gone = "its folder is not there.";
+        assert_eq!(
+            warnings,
+            [
+                format!(
+                    "go.mod:3: `replace` => `../a` is a local dependency that the scan does not read: {gone}"
+                ),
+                format!(
+                    "go.mod:5: `replace` => `./b` is a local dependency that the scan does not read: {gone}"
+                ),
+                format!(
+                    "requirements.txt:1: `-e ../lib` is a local dependency that the scan does not read: {gone}"
+                ),
+                format!(
+                    "package.json:1: `x` (`file:../x`) is a local dependency that the scan does not read: {none}"
+                ),
+                format!(
+                    "pyproject.toml:2: `k` (`../k`) is a local dependency that the scan does not read: {gone}"
+                ),
+            ]
+        );
+    }
+
+    /// A local dependency that the scan reads has its code and its manifest
+    /// in `source`, and gives no warning.
+    #[test]
+    fn local_dependencies_that_the_scan_reads_are_in_the_source() {
+        let tree = Tree::new();
+        tree.write(".git/HEAD", "")
+            .write(
+                "w/package.json",
+                r#"{"dependencies": {"lib": "file:../lib"}}"#,
+            )
+            .write("w/worker.ts", "export {}\n")
+            .write("lib/package.json", r#"{"name": "lib"}"#)
+            .write("lib/src/index.ts", "export {}\n")
+            .write("lib/src/index.test.ts", "export {}\n")
+            .write("lib/README.md", "");
+        let (source, warnings) = source_of(&tree.path("w")).expect("source");
+        assert_eq!(
+            keys(&source),
+            [
+                "../lib/package.json",
+                "../lib/src/index.ts",
+                "package.json",
+                "worker.ts"
+            ]
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     /// A project with the library of each language beside its workers.
@@ -1552,17 +1349,26 @@ mod tests {
         .write(
             "workers/web/pyproject.toml",
             &format!(
-                "[project]\ndependencies = [\"worker-clients @ file://{}\"]\n\
+                // A literal TOML string: a Windows path has `\`.
+                "[project]\ndependencies = ['worker-clients @ file://{}']\n\
                  [tool.uv.sources]\nworker-clients = {{ path = \"../../worker-clients/python\" }}\n",
                 tree.path("worker-clients/python").display()
             ),
         );
+        let (_, warnings) = source_of(&tree.path("workers/web")).expect("source");
+        let none = "the worker is in no repository (no `.git` above it).";
         assert_eq!(
-            local_dependencies(&tree.path("workers/web")),
+            warnings,
             [
-                "go.mod: `replace` => `../../lib` is a local path dependency: its code is not in `source`.",
-                "package.json: `lib` (`file:../../lib`) is a local path dependency: its code is not in `source`.",
-                "requirements.txt: `../../lib` is a local path dependency: its code is not in `source`.",
+                format!(
+                    "go.mod:4: `replace` => `../../lib` is a local dependency that the scan does not read: {none}"
+                ),
+                format!(
+                    "requirements.txt:3: `../../lib` is a local dependency that the scan does not read: {none}"
+                ),
+                format!(
+                    "package.json:2: `lib` (`file:../../lib`) is a local dependency that the scan does not read: {none}"
+                ),
             ]
         );
     }
