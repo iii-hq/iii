@@ -277,12 +277,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_paths_wrapper_instruments_only_the_listed_crates() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use crate::test_tools::{Tools, executable};
+        use std::os::unix::fs::symlink;
+        let tools = Tools::new();
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let wrapper = root.join("rustc-coverage-paths");
-        std::fs::write(&wrapper, shims::RUSTC_COVERAGE_PATHS_WRAPPER).unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        executable(&wrapper, shims::RUSTC_COVERAGE_PATHS_WRAPPER);
         for name in ["listed", "other", "listed-x"] {
             std::fs::create_dir_all(root.join(name)).unwrap();
         }
@@ -293,13 +294,12 @@ mod tests {
             root.join("listed").display()
         );
         let run_in = |manifest: Option<PathBuf>, args: &[&str]| -> String {
-            let mut command = std::process::Command::new(&wrapper);
+            let mut command = tools.command(&wrapper, None);
             command
                 .arg("echo")
                 .args(args)
                 .current_dir(root.join("listed"))
-                .env(COVERAGE_CRATES, &list)
-                .env_remove("CARGO_MANIFEST_DIR");
+                .env(COVERAGE_CRATES, &list);
             if let Some(manifest) = manifest {
                 command.env("CARGO_MANIFEST_DIR", manifest);
             }
