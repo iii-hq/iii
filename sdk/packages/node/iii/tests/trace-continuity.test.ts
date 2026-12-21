@@ -100,6 +100,25 @@ it('uses the incoming parent in an application context manager and prefers an ac
   expect(fake.resultOf(socket, 'app')).toMatchObject({ result: 1, traceparent: second })
 })
 
+it.each([false, true])('keeps two-digit flags with an app W3C propagator installed: %s', async (installed) => {
+  context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable())
+  if (installed) propagation.setGlobalPropagator(new W3CTraceContextPropagator())
+  const socket = fake.lastSocket()
+  sdk.registerFunction('orders::submit', async () => {
+    await sdk.call({ function_id: 'events::send', payload: null, action: CallAction.Void() })
+    return null
+  })
+  socket.open()
+  socket.clear()
+  const prefix = first.slice(0, -2)
+  for (const flags of ['10', '11']) {
+    socket.deliver(fake.invokeFunction('orders::submit', 1, { traceparent: prefix + flags }))
+  }
+  await fake.settle()
+  const parents = socket.framesOf('invokefunction').map((call) => call.traceparent)
+  expect(parents).toEqual((installed ? ['00', '01'] : ['10', '11']).map((flags) => prefix + flags))
+})
+
 it('does not forward invalid traceparents or take them from the payload', async () => {
   const socket = fake.lastSocket()
   sdk.registerFunction('orders::submit', async () => {

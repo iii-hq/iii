@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module'
 import * as os from 'node:os'
-import { context, trace } from '@opentelemetry/api'
+import { context, TraceFlags, trace } from '@opentelemetry/api'
 import { isTracingSuppressed, parseTraceParent } from '@opentelemetry/core'
 import { type Data, WebSocket } from 'ws'
 import {
@@ -762,7 +762,12 @@ class Sdk implements IIIClient {
       if (traceparent?.length === 55 && traceparent.startsWith('00-')) {
         const parent = parseTraceParent(traceparent)
         if (parent) {
-          const remote = trace.setSpanContext(context.active(), { ...parent, isRemote: true })
+          // The W3C propagator prefixes a zero, so reserved bits can produce three hex digits.
+          const remote = trace.setSpanContext(context.active(), {
+            ...parent,
+            traceFlags: parent.traceFlags & TraceFlags.SAMPLED,
+            isRemote: true,
+          })
           return context.with(remote, () => {
             const invocation = currentContext()
             if (invocation) invocation.traceParent = { header: traceparent, span: trace.getActiveSpan() }
