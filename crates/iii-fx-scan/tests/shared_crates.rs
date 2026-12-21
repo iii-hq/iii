@@ -648,11 +648,18 @@ pub fn hold(f: Arc<dyn Fn() -> BoxFut + Send + Sync>) -> Reload {
 }
 pub fn set(mut reload: Reload, next: Held) -> Reload { reload.f = next; reload }
 pub type Held = Arc<dyn Fn() -> BoxFut + Send + Sync>;
+pub trait Job { fn go(&self) -> BoxFut; }
+impl<F: Fn() -> BoxFut> Job for F { fn go(&self) -> BoxFut { self() } }
+pub fn job(job: impl Job) -> Held { Arc::new(move || job.go()) }
+pub trait Call: Fn() -> BoxFut + Send {}
+pub fn call(f: Arc<dyn Call>) -> Held { Arc::new(move || one(&f)) }
+fn one(f: &Arc<dyn Call>) -> BoxFut { f() }
 "#;
     let kept = r#"
 pub struct Kept { pub next: Held }
 impl Kept { pub fn hold(&self) -> Reload { hold(self.next.clone()) } }
 "#;
+    let mut wrong = Vec::new();
     for value in [
         "my_ui::hold(Arc::new(save))",
         "my_ui::hold(crate::saver(1))",
@@ -666,6 +673,8 @@ impl Kept { pub fn hold(&self) -> Reload { hold(self.next.clone()) } }
         "{ if let Some(f) = Some(save) { my_ui::hold(Arc::new(f)); } }",
         "relay(Arc::new(save))",
         "my_ui::hold(Arc::new(wrap(save)))",
+        "my_ui::hold(my_ui::job(save))",
+        "my_ui::hold(my_ui::call(Arc::new(save)))",
     ] {
         let main = format!(
             r#"fn main() {{
@@ -685,13 +694,12 @@ fn save() -> Out {{ iii.call(CallRequest::new("state::set", x)) }}
             ("w/src/main.rs", &main),
             ("crates/ui/src/lib.rs", &reload(&format!("{make}{kept}"))),
         ]);
-        assert_eq!(unread(&found, "w::run"), None, "{value}: {found:#}");
         let found_by = callers(&found, "state::set");
-        assert!(
-            found_by.contains(&"w::run".to_string()),
-            "{value}: {found:#}"
-        );
+        if unread(&found, "w::run").is_some() || !found_by.contains(&"w::run".to_string()) {
+            wrong.push(value);
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Where the scan is not sure that it has each value of the field, the function
@@ -699,6 +707,7 @@ fn save() -> Out {{ iii.call(CallRequest::new("state::set", x)) }}
 #[test]
 fn a_field_with_a_value_that_the_scan_cannot_follow_is_unread() {
     let hold = "pub fn hold(f: Arc<dyn Fn() -> BoxFut + Send + Sync>) -> Reload {\n    Reload { f, lock: lock() }\n}\n";
+    let mut wrong = Vec::new();
     for (why, more, main) in [
         ("followed", "", "my_ui::hold(Arc::new(save))"),
         ("no value", "", "reload()"),
@@ -773,6 +782,61 @@ fn a_field_with_a_value_that_the_scan_cannot_follow_is_unread() {
             "pub trait Make { fn make(&self, f: Held) -> Reload; }\nimpl Make for Ui { fn make(&self, f: Held) -> Reload { Reload { f, lock: lock() } } }",
             "{ ui.make(Arc::new(nothing)); my_ui::hold(Arc::new(save)) }",
         ),
+        (
+            "a block with a label",
+            "",
+            "my_ui::hold('x: { if y { break 'x other_crate::make(); } Arc::new(save) })",
+        ),
+        (
+            "an assignment in a macro",
+            "",
+            "{ let mut f = Arc::new(save); select! { a => { f = other_crate::make(); } } my_ui::hold(f) }",
+        ),
+        (
+            "a return in a macro",
+            "pub fn pick() -> Held { check! { return other_crate::make(); } Arc::new(|| 1) }",
+            "my_ui::hold(my_ui::pick())",
+        ),
+        (
+            "an assignment of a part",
+            "pub fn put(r: &mut Reload, next: Held) { (r.f, r.lock) = (next, lock()); }",
+            "my_ui::hold(Arc::new(save))",
+        ),
+        (
+            "a variable set as a part",
+            "",
+            "{ let mut f = Arc::new(save); (f, x) = pair(); my_ui::hold(f) }",
+        ),
+        (
+            "a field of the type that another type derefs to",
+            "pub struct Outer(Reload);\nimpl Outer { pub fn put(&mut self, next: Held) { self.f = next; } }",
+            "{ outer.put(other_crate::make()); my_ui::hold(Arc::new(save)) }",
+        ),
+        (
+            "a method of a type that the scan does not know",
+            "pub struct Kept;\nimpl Kept { pub fn get(&self) -> Held { Arc::new(|| 1) } }",
+            "my_ui::hold(map.get())",
+        ),
+        (
+            "a name that a macro binds",
+            "",
+            "my_ui::hold(Arc::new(move || select! { cb = next() => cb() }))",
+        ),
+        (
+            "a field in a macro",
+            "pub struct Kept { pub next: Held }\nimpl Kept { pub fn hold(&self) -> Reload { hold(Arc::new(move || run!(self.next))) } }",
+            "kept.hold()",
+        ),
+        (
+            "a macro that has the type and the field",
+            "make!(Reload, f, other_crate::make());",
+            "my_ui::hold(Arc::new(save))",
+        ),
+        (
+            "a handler that the field holds too",
+            "",
+            "fs.for_each(|g| { let h = move |x: In| g(); iii.register_function(\"w::other\", RegisterFunction::new(h)); my_ui::hold(Arc::new(h)) })",
+        ),
     ] {
         let main = format!(
             r#"struct Wrapped(Held);
@@ -805,12 +869,11 @@ fn save() -> Out {{ iii.call(CallRequest::new("state::set", x)) }}
         };
         let found = scan_of(&[("w/src/main.rs", &main), ("crates/ui/src/lib.rs", &lib)]);
         let expected = (why != "followed").then_some(HELD);
-        assert_eq!(
-            unread(&found, "w::run").as_deref(),
-            expected,
-            "{why}: {lib} {found:#}"
-        );
+        if unread(&found, "w::run").as_deref() != expected {
+            wrong.push(why);
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
     // A derive or an attribute that writes a constructor, and a type with no such field.
     for (from, to) in [
         ("#[derive(Clone)]", "#[derive(Clone, Debug)]"),

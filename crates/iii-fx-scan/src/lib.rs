@@ -53,7 +53,10 @@
 //! is not the handler `environ`. So
 //! `Path(p).read_text()` does not reach a local `def read_text`, and
 //! `events.register("a", f)` is not a call of a local helper `register`.
-//! Rust finds a function as rustc does.
+//! Rust finds a function as rustc does: a name of `use a as b` is `a`, and a
+//! call does not reach a function that is private to another module, or that
+//! has another number of parameters. A call `(self.f)(x)` reaches the functions
+//! that the code gives the field `f`, when the scan can follow each of them.
 //!
 //! The calls through generated code (see [`Bindings`]): the library
 //! `worker-clients` of `fx::generate`, and the demo module `workers`.
