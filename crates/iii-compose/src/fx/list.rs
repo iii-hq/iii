@@ -614,13 +614,19 @@ pub fn interface_of(
 /// the `interface.json` of the other workers. The own items, the grades and
 /// each other key stay as `committed` has them: no case runs. One grade goes
 /// down: an old `confirmed` of a function with a `not_seen` is `declared`, as
-/// in a run. Returns the interface and its warnings.
+/// in a run. With `fixtures` (the `source` has the `setup` of a fixture) no
+/// older iii wrote the file, and its cases can show a table: each grade stays.
+/// Returns the interface and its warnings.
 ///
 /// The functions that the engine hosts are not known with no run: a call to
 /// a function that no file has, and that has no `from` item in `committed`,
 /// is to one of them, and gets no item. None when two files have a called
 /// function: only the run says which worker registered it.
-pub fn relink(committed: &Obj, files: &IndexMap<String, Obj>) -> Option<(Obj, Vec<String>)> {
+pub fn relink(
+    committed: &Obj,
+    files: &IndexMap<String, Obj>,
+    fixtures: bool,
+) -> Option<(Obj, Vec<String>)> {
     let own: IndexMap<String, (Json, Vec<Obj>)> = entries_of(committed)
         .filter_map(|entry| {
             let id = entry.get("id")?.as_str()?;
@@ -628,7 +634,7 @@ pub fn relink(committed: &Obj, files: &IndexMap<String, Obj>) -> Option<(Obj, Ve
                 .get("grade")
                 .cloned()
                 .unwrap_or_else(|| "unknown".into());
-            if grade.as_str() == Some("confirmed") && !not_seen_of(entry).is_empty() {
+            if !fixtures && grade.as_str() == Some("confirmed") && !not_seen_of(entry).is_empty() {
                 grade = "declared".into();
             }
             let items = effects_of(entry)

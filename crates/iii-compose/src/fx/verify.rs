@@ -90,13 +90,14 @@ fn pairs(source: &Obj) -> BTreeSet<(&str, Option<&str>)> {
 /// from the `interface.json` of the other workers (see [`list::relink`]).
 /// The ERRORs of the file stay ERRORs. None: the run of the cases must make
 /// the file (another source or build, no `source`, a file that does not read,
-/// or two files of one called function).
+/// or two files of one called function). The second value: the worker has a
+/// test database (`fixtures` of its cases).
 pub async fn relinked(
     folder: &Path,
     compose: Option<&Path>,
     committed: &[u8],
     progress: &Progress,
-) -> Result<Option<Checked>, FxError> {
+) -> Result<Option<(Checked, bool)>, FxError> {
     let Ok(Json::Object(file)) = serde_json::from_slice::<Json>(committed) else {
         return Ok(None);
     };
@@ -111,9 +112,12 @@ pub async fn relinked(
         return Ok(None);
     }
     let owned = folder.to_path_buf();
-    let (now, mut warnings) = tokio::task::spawn_blocking(move || source::source_of(&owned))
-        .await
-        .map_err(|error| FxError::bad(format!("the source stopped: {error}")))??;
+    let ((now, mut warnings), fixtures) = tokio::task::spawn_blocking(move || {
+        let fixtures = !source::setup_files(&owned).is_empty();
+        source::source_of(&owned).map(|source| (source, fixtures))
+    })
+    .await
+    .map_err(|error| FxError::bad(format!("the source stopped: {error}")))??;
     if pairs(written) != pairs(&now) {
         return Ok(None);
     }
@@ -135,17 +139,18 @@ pub async fn relinked(
         }
     }
     let (files, unread) = target.files(&packages);
-    let Some((interface, more)) = list::relink(&file, &files) else {
+    let Some((interface, more)) = list::relink(&file, &files, fixtures) else {
         return Ok(None);
     };
     warnings.extend(unread);
     warnings.extend(more);
-    Ok(Some(Checked {
+    let checked = Checked {
         errors: faults_of(&interface),
         warnings,
         interface,
         ..Checked::default()
-    }))
+    };
+    Ok(Some((checked, fixtures)))
 }
 
 /// The ERRORs of an interface: each text of the `errors` of its functions,

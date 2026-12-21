@@ -320,8 +320,8 @@ async fn verify_folder<B: Bench>(
         Some(bytes) if !request.full => verify::relinked(&folder, compose, bytes, progress).await?,
         _ => None,
     };
-    let (checked, worker) = match relinked {
-        Some(checked) => {
+    let (checked, relinked) = match relinked {
+        Some((checked, fixtures)) => {
             let worker = checked
                 .interface
                 .get("worker")
@@ -336,7 +336,7 @@ async fn verify_folder<B: Bench>(
                 &checked.warnings,
             ));
             progress.lines(&worker, &lines);
-            (checked, Some(worker))
+            (checked, Some((worker, fixtures)))
         }
         None => (
             bench
@@ -345,12 +345,17 @@ async fn verify_folder<B: Bench>(
             None,
         ),
     };
-    let relinked = worker.is_some();
-    let worker = worker.unwrap_or_else(|| {
-        let worker = checked.list.get("worker").map(py_str).unwrap_or_default();
-        progress.lines(&worker, &report_lines(&checked));
-        worker
-    });
+    let functions = relinked
+        .as_ref()
+        .map(|(_, fixtures)| interface_functions(&checked, *fixtures));
+    let worker = match relinked {
+        Some((worker, _)) => worker,
+        None => {
+            let worker = checked.list.get("worker").map(py_str).unwrap_or_default();
+            progress.lines(&worker, &report_lines(&checked));
+            worker
+        }
+    };
     let text = checked.interface_text();
     let old = committed.unwrap_or_default();
     let stale = manifest.stale != Stale::Ignore && old != text.as_bytes();
@@ -366,7 +371,6 @@ async fn verify_folder<B: Bench>(
             folder.display()
         )));
     }
-    let functions = relinked.then(|| interface_functions(&checked));
     let mut result = result_of(worker, folder, file, false, checked);
     if stale {
         result.warnings.push(format!(
@@ -505,8 +509,8 @@ fn result_of(
 }
 
 /// The functions of a relinked check: the grade of each entry of its
-/// interface. No case ran.
-fn interface_functions(checked: &Checked) -> Vec<FunctionResult> {
+/// interface. No case ran: with `fixtures`, the file does not say what its cases did not show.
+fn interface_functions(checked: &Checked, fixtures: bool) -> Vec<FunctionResult> {
     checked
         .interface
         .get("functions")
@@ -523,7 +527,11 @@ fn interface_functions(checked: &Checked) -> Vec<FunctionResult> {
                 cases: 0,
                 stopped: false,
                 not_reached: json!({}),
-                not_seen: list::not_seen_of(entry).into_iter().collect(),
+                not_seen: if fixtures {
+                    Vec::new()
+                } else {
+                    list::not_seen_of(entry).into_iter().collect()
+                },
             })
         })
         .collect()

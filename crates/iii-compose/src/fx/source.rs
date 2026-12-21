@@ -211,7 +211,7 @@ fn top_files(
 
 /// The `setup` file of each fixture of `cases.json`: the grades depend on its tables and rows. One
 /// that the check refuses is not here, and its run says why.
-fn setup_files(folder: &Path) -> Vec<(String, String)> {
+pub(super) fn setup_files(folder: &Path) -> Vec<(String, String)> {
     let file: Json = fs::read(folder.join("cases.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
