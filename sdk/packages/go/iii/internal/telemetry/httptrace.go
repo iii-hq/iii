@@ -139,7 +139,10 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Header == nil {
 		req.Header = http.Header{}
 	}
-	Propagator.Inject(ctx, propagation.HeaderCarrier(req.Header))
+	// The trace context only, not Propagator's baggage: iii puts its own labels
+	// there (message previews, session titles), and they stay inside iii. A
+	// baggage header the caller set on the request is kept.
+	propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(req.Header))
 	for _, h := range safeRequestHeaders {
 		if v := req.Header.Get(h); v != "" {
 			span.SetAttributes(attribute.String("http.request.header."+h, v))

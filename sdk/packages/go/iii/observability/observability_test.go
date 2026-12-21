@@ -100,8 +100,28 @@ func TestNewHTTPClientTracesRequests(t *testing.T) {
 	if span.Status().Code != codes.Ok {
 		t.Errorf("status %+v", span.Status())
 	}
-	if want := "00-" + span.SpanContext().TraceID().String() + "-" + span.SpanContext().SpanID().String() + "-01"; gotTraceparent != want || gotBaggage != "tenant=acme" {
-		t.Errorf("server saw traceparent %q (want %q) baggage %q", gotTraceparent, want, gotBaggage)
+	if want := "00-" + span.SpanContext().TraceID().String() + "-" + span.SpanContext().SpanID().String() + "-01"; gotTraceparent != want || gotBaggage != "" {
+		t.Errorf("server saw traceparent %q (want %q) baggage %q (want none: baggage stays inside iii)", gotTraceparent, want, gotBaggage)
+	}
+}
+
+// A baggage header the caller set on the request itself still goes out.
+func TestNewHTTPClientKeepsACallerSetBaggageHeader(t *testing.T) {
+	recordSpans(t)
+	var gotBaggage string
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { gotBaggage = r.Header.Get("baggage") }))
+	defer srv.Close()
+
+	ctx, _ := SetBaggageEntry(context.Background(), "iii.tag.message", "words")
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+	req.Header.Set("baggage", "chosen=by-caller")
+	resp, err := NewHTTPClient(nil).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if gotBaggage != "chosen=by-caller" {
+		t.Errorf("server saw baggage %q", gotBaggage)
 	}
 }
 

@@ -11,8 +11,10 @@ import (
 // and patchGlobalFetch. The span is named "METHOD /path" and carries the HTTP semantic
 // convention attributes (http.request.method, url.full, server.address, server.port,
 // url.scheme, url.path, url.query, http.response.status_code, the content-type and
-// accept headers and the body sizes); the W3C traceparent and baggage of the span are
-// injected into the request; a network error or a status >= 400 sets an ERROR status
+// accept headers and the body sizes); the W3C trace context of the span is injected
+// into the request, but not the context's baggage, which carries iii's own labels
+// (message previews, session titles) and stays inside iii (a baggage header set on
+// the request itself is sent as is); a network error or a status >= 400 sets an ERROR status
 // and error.type. url.full and url.query carry no credentials, as the OpenTelemetry
 // HTTP semantic conventions require: userinfo becomes REDACTED:REDACTED and the values
 // of the AWSAccessKeyId, Signature, sig and X-Goog-Signature query parameters become
