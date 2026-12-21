@@ -367,8 +367,10 @@ pub struct WorkerStatus {
     pub started_at_ms: u64,
     pub ended_at_ms: Option<u64>,
     /// Why the adapter ended the VM, when its exit alone does not say it, such as
-    /// [`FX_SEAL_MEMORY_LIMIT`]. Added in contract 1.8; an older adapter sends none, and a
-    /// caller that does not know the field ignores it.
+    /// [`FX_SEAL_MEMORY_LIMIT`]. A VM with an end reason did not end cleanly, whatever its exit
+    /// code: Compose fails its run. Added in contract 1.8 before its release: an adapter may send
+    /// none (an older one, or one with no typed end), and a caller that does not know the field
+    /// ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_reason: Option<WorkerEndReason>,
 }

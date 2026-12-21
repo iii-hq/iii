@@ -1469,8 +1469,8 @@ async fn typed_end(exit_code: Value, end_reason: Value) -> (SealedRun, Arc<Fake>
 /// The run fails with the watchdog's code and text, not a plain `code 1`. `restart` applies.
 #[tokio::test]
 async fn an_end_the_adapter_names_fails_with_its_code() {
-    let text = "the sealed VM used 572 MiB of host memory, over its limit of 528 MiB \
-                (memory_mb + 16 MiB): the macOS memory watchdog ended it";
+    let text = "the sealed VM used 800 MiB of host memory, over its limit of 768 MiB \
+                (memory_mb + 256 MiB): the macOS memory watchdog ended it";
     let (run, fake) = typed_end(
         json!(1),
         json!({"code": "FX_SEAL_MEMORY_LIMIT", "message": text}),
@@ -1502,6 +1502,30 @@ async fn an_end_the_adapter_names_fails_with_its_code() {
             "the sealed workload exited with code 1; the adapter ended it: \
              FX_SEAL_SOMETHING_NEW: a later end"
         )
+    );
+
+    // The adapter's text is one line, with no control character, and bounded.
+    let (run, _) = typed_end(
+        json!(1),
+        json!({"code": "FX_SEAL_MEMORY_LIMIT", "message": format!("a\x1b[31m{}\nb", "x".repeat(400))}),
+    )
+    .await;
+    let failure = run.failure().expect("a failure");
+    assert_eq!(failure.code, "FX_SEAL_MEMORY_LIMIT");
+    assert_eq!(
+        failure.reason,
+        format!("a [31m{}...", "x".repeat(super::END_TEXT_MAX - 6))
+    );
+
+    // An unknown code with no text names the code alone.
+    let (run, _) = typed_end(
+        json!(1),
+        json!({"code": "FX_SEAL_SOMETHING_NEW", "message": ""}),
+    )
+    .await;
+    assert_eq!(
+        run.failure().expect("a failure").reason,
+        "the sealed workload exited with code 1; the adapter ended it: FX_SEAL_SOMETHING_NEW"
     );
 
     // An older adapter sends no end reason: the exit's code, as before.

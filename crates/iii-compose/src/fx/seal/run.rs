@@ -13,7 +13,8 @@
 //!  start: arm ─► start-sealed ─► receipt check ─► package post == pre ─► ready (Live)
 //!  every tick: seal-events ─► engine events ─► worker::status
 //!  stop:  catch-up page ─► revoke ─► worker::stop ─► final page ("final": true)
-//!  exit:  catch-up page ─► revoke ─► final page ─► a code not 0: FX_SEAL_WORKLOAD_EXITED
+//!  exit:  catch-up page ─► revoke ─► final page ─► a code not 0: FX_SEAL_WORKLOAD_EXITED,
+//!         or the adapter's typed end (`end_reason`), such as FX_SEAL_MEMORY_LIMIT
 //!  lost:  revoke{lost} ─► worker::stop
 //! ```
 
@@ -1303,14 +1304,18 @@ fn workload_end(status: &WorkerStatus, dropped: bool) -> Option<Refusal> {
         Some(typed) => match (typed_end(&typed.code), one_line(&typed.message)) {
             (Some(code), text) if !text.is_empty() => (code, text),
             (Some(code), _) => (code, exited()),
-            (None, text) => (
-                WORKLOAD_EXITED,
-                format!(
-                    "{}; the adapter ended it: {}: {text}",
-                    exited(),
-                    one_line(&typed.code)
-                ),
-            ),
+            (None, text) => {
+                let code = one_line(&typed.code);
+                let named = if text.is_empty() {
+                    code
+                } else {
+                    format!("{code}: {text}")
+                };
+                (
+                    WORKLOAD_EXITED,
+                    format!("{}; the adapter ended it: {named}", exited()),
+                )
+            }
         },
         None => (WORKLOAD_EXITED, exit_end(status)?),
     };
@@ -1332,9 +1337,17 @@ fn typed_end(code: &str) -> Option<&'static str> {
     [MEMORY_LIMIT].into_iter().find(|known| *known == code)
 }
 
-/// Text of the adapter for one row: its first line, at most [`END_TEXT_MAX`] characters.
+/// Text of the adapter for one row: its first line, with no control character, at most
+/// [`END_TEXT_MAX`] characters.
 fn one_line(text: &str) -> String {
-    let line = text.lines().next().unwrap_or_default().trim();
+    let line: String = text
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let line = line.trim();
     match line.char_indices().nth(END_TEXT_MAX) {
         Some((at, _)) => format!("{}...", &line[..at]),
         None => line.to_string(),
