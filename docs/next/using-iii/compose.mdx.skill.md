@@ -1668,7 +1668,7 @@ is 128 plus the signal that ended the program, and the reason names it: `exited 
 it can prove that it holds every refusal of the run up to its end. When it cannot, for example
 after the adapter restarted, the code is `FX_SEAL_LOST`, or `FX_SEAL_EVIDENCE_UNDELIVERED` when
 Compose sees the end of the run before the page call that fails. When the evidence says that the
-adapter lost events, the code is `FX_SEAL_INVALID`.
+adapter lost events, the code is `FX_SEAL_INVALID`, also for a program that exits with code 0.
 
 When the adapter ends the run itself and says why, the code is the adapter's. On macOS, the memory
 watchdog ends a run whose VM uses more host memory than `memory_mb` plus 256 MiB: the worker is

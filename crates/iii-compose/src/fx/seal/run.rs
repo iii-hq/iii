@@ -662,7 +662,8 @@ struct Inner {
     stop_unconfirmed: AtomicBool,
     /// The engine took the revoke of the seal: the run has no boundary any more.
     revoked: AtomicBool,
-    /// Why the run ended on its own, when it was not a stop or the guest's exit 0.
+    /// Why the run failed: it ended on its own (not a stop, not the guest's exit 0), or its
+    /// evidence is not whole.
     failure: StdMutex<Option<Refusal>>,
     /// A run in a jail: why not in a VM ([`why_not_vm`]), once the adapter answered.
     vm_unavailable: std::sync::OnceLock<String>,
@@ -994,7 +995,8 @@ impl SealedRun {
         }
     }
 
-    /// Why the run ended on its own, when it was not a stop or the guest's exit 0.
+    /// Why the run failed: it ended on its own (not a stop, not the guest's exit 0), or its
+    /// evidence is not whole.
     pub fn failure(&self) -> Option<Refusal> {
         lock(&self.inner.failure).clone()
     }
@@ -1258,7 +1260,10 @@ impl Inner {
                 crate::sandbox::vm_exit(Some(1), None)
             }
         };
-        if let Some(failure) = with_undelivered(undelivered, failure) {
+        // A final page with lost events leaves the evidence incomplete, after a stop too.
+        if let Some(failure) = with_undelivered(undelivered, failure)
+            .or_else(|| live.dropped.then(|| lost_events(None)))
+        {
             lock(&self.failure).get_or_insert(failure);
         }
         let _ = self.exit.send(Some(status));
@@ -1293,9 +1298,31 @@ impl Inner {
 /// ([`crate::sandbox::vm_exit`]). One from 129 to 192 is the one the guest's init gives for a
 /// signal: 128 + the signal. An end the adapter names (`end_reason`) is its own code when
 /// Compose knows it, such as [`MEMORY_LIMIT`]; else the reason adds it to the exit's. With
-/// events the adapter lost (`dropped`), the run is [`SEAL_INVALID`] instead: its evidence is not
-/// whole.
+/// events the adapter lost (`dropped`), the run is [`SEAL_INVALID`] instead, whatever its exit
+/// code: its evidence is not whole.
 fn workload_end(status: &WorkerStatus, dropped: bool) -> Option<Refusal> {
+    let end = own_end(status);
+    if dropped {
+        return Some(lost_events(end.map(|(_, end)| end).as_deref()));
+    }
+    end.map(|(code, end)| Refusal::new(code, end))
+}
+
+/// [`SEAL_INVALID`] for a run whose adapter lost events: `end` is the run's own end, if any.
+fn lost_events(end: Option<&str>) -> Refusal {
+    let lost = "the adapter lost events of the run: its evidence is incomplete";
+    Refusal::new(
+        SEAL_INVALID,
+        match end {
+            Some(end) => format!("{lost}; {end}"),
+            None => lost.to_string(),
+        },
+    )
+}
+
+/// The code and reason of [`workload_end`] with no lost event; `None` for exit 0 or a run the
+/// adapter stopped.
+fn own_end(status: &WorkerStatus) -> Option<(&'static str, String)> {
     if !matches!(status.state, State::Exited) {
         return None;
     }
@@ -1319,17 +1346,7 @@ fn workload_end(status: &WorkerStatus, dropped: bool) -> Option<Refusal> {
         },
         None => (WORKLOAD_EXITED, exit_end(status)?),
     };
-    Some(if dropped {
-        Refusal::new(
-            SEAL_INVALID,
-            format!(
-                "the adapter lost events of the run: the engine holds its evidence incomplete; \
-                 {end}"
-            ),
-        )
-    } else {
-        Refusal::new(code, end)
-    })
+    Some((code, end))
 }
 
 /// The end codes an adapter gives in `end_reason` that Compose shows as their own.
