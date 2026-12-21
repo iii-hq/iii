@@ -1234,7 +1234,7 @@ containers:
 | ------------------ | ------- | ------- | --------------------------------------------------------------------------------------------- |
 | `namespace`        | string  | absent  | Namespace the project's workers register in. A project that declares none lands in `default`. |
 | `startup_timeout`  | string  | `60s`   | Readiness budget for every worker. A worker may override it.                                  |
-| `stop_timeout`     | string  | `10s`   | Grace between the polite stop and the forced kill.                                            |
+| `stop_timeout`     | string  | `10s`   | Grace between the polite stop and the forced kill. The sandbox adapter gets at least `20s`.   |
 | `required_default` | boolean | `false` | Fallback for workers that omit `required`. An explicit worker value wins.                     |
 | `engine`           | map     | absent  | Present when this Compose invocation owns and configures the engine.                          |
 | `fx`               | map     | absent  | What Compose trusts and compares (iii fx). See [`fx` fields](#fx-fields).                     |
@@ -1416,7 +1416,7 @@ containers:
 | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
 | The worker runs in a VM: `scripts.build` is `iii call sandbox::build`. `scripts.run` is exactly `iii call sandbox::start`, or that command with `worker=<name>`, where `<name>` is the container's key. It has no other argument, such as `command=`. | `FX_SEALED_NEEDS_VM`           |
 | The worker is not the sandbox adapter.                                                                                                                                                                                                                | `FX_SEALED_ADAPTER`            |
-| `environment` does not set `III_TOKEN`.                                                                                                                                                                                                               | `FX_SEALED_RESERVED_ENV`       |
+| `environment` and `env_file` set no `III_*` variable. A name that every worker reserves, such as `III_URL`, fails with `RESERVED_ENV_OVERRIDE` first.                                                                                                 | `FX_SEALED_RESERVED_ENV`       |
 | The file has an `engine:` section, so Compose starts the engine.                                                                                                                                                                                      | `FX_SEAL_NEEDS_MANAGED_ENGINE` |
 | The adapter has contract 1.8 and the `worker.seal` feature.                                                                                                                                                                                           | `FX_SEAL_ADAPTER_UNSUPPORTED`  |
 
