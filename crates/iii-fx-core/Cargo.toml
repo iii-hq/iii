@@ -1,0 +1,21 @@
+[package]
+name = "iii-fx-core"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "Spike: the fx algebra (reach, grades, tiers) with Verus proofs"
+
+[dependencies]
+# Pinned to the Verus release in verus-version.txt. Verus erases ghost code in a
+# normal cargo build, so the engine pays nothing at run time.
+vstd = "=0.0.0-2026-12-20-0236"
+
+[dev-dependencies]
+iii-fx-policy = { path = "../iii-fx-policy" }
+serde_json = { workspace = true }
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
