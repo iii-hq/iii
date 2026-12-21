@@ -121,7 +121,8 @@ impl Replaced {
 /// holds gives the exact count.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Recorded {
-    events: BTreeMap<u64, SealEvent>,
+    /// Every refusal recorded at each sequence: a page that is refused may name another one.
+    events: BTreeMap<u64, Vec<SealEvent>>,
     dropped: u64,
 }
 
@@ -130,6 +131,12 @@ fn same(a: &SealEvent, b: &SealEvent) -> bool {
 }
 
 impl Recorded {
+    fn has(&self, event: &SealEvent) -> bool {
+        self.events
+            .get(&event.sequence.get())
+            .is_some_and(|recorded| recorded.iter().any(|known| same(known, event)))
+    }
+
     /// The refusals past `cursor` of a refused page, and its losses that fit in the free slots
     /// past it. For a page of the run (`own`), less what is recorded already, and recorded; a
     /// page that names another run is counted whole and recorded nowhere.
@@ -156,12 +163,12 @@ impl Recorded {
         let events = past
             .into_iter()
             .filter(|event| {
-                let seen = self
-                    .events
-                    .get(&event.sequence.get())
-                    .is_some_and(|recorded| same(recorded, event));
+                let seen = self.has(event);
                 if !seen {
-                    self.events.insert(event.sequence.get(), event.clone());
+                    self.events
+                        .entry(event.sequence.get())
+                        .or_default()
+                        .push(event.clone());
                 }
                 !seen
             })
@@ -174,12 +181,7 @@ impl Recorded {
     /// `page`, the part past the cursor of a page that holds, less what refused pages
     /// recorded; the cursor moves to `page.next`.
     fn take(&mut self, mut page: WorkerSealEventsResponse) -> WorkerSealEventsResponse {
-        page.events.retain(|event| {
-            !self
-                .events
-                .get(&event.sequence.get())
-                .is_some_and(|recorded| same(recorded, event))
-        });
+        page.events.retain(|event| !self.has(event));
         let counted = self.dropped.min(page.dropped);
         page.dropped -= counted;
         self.dropped -= counted;

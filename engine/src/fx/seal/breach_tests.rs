@@ -907,6 +907,28 @@ async fn a_page_that_holds_adds_the_losses_a_refused_one_did_not_claim() {
     assert_eq!((record.count, record.dropped), (1, 4));
 }
 
+/// Refused pages that name two refusals at one sequence, A then B then A: each counts once.
+#[tokio::test]
+async fn refused_pages_count_each_refusal_at_a_sequence_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    let engine = engine_at(&table);
+    let (seal, _connection) = live(&engine, "orders").await;
+    testing::revoke(&engine, &seal, SealRevokeReason::Stop);
+    for host in ["203.0.113.9", "203.0.113.10", "203.0.113.9"] {
+        let mut page = page_from_zero(&seal, 3, 3, true);
+        page["page"]["events"][0]["host"] = json!(host);
+        let error = engine.fx_seal_events(page).unwrap_err();
+        assert_eq!(error.code, iii_sandbox_contract::FX_SEAL_INVALID);
+    }
+    assert_eq!(read_table(&table).breaches[0].count, 2);
+    engine
+        .fx_seal_events(page_from_zero(&seal, 3, 2, true))
+        .unwrap();
+    let record = &read_table(&table).breaches[0];
+    assert_eq!((record.count, record.dropped), (2, 2));
+}
+
 /// The late final page of a replaced seal: a refused one and its retry count once.
 #[tokio::test]
 async fn a_replaced_seal_counts_a_refused_final_page_once() {
