@@ -772,10 +772,9 @@ pub struct RecordedCall {
     pub function_id: String,
     #[serde(default)]
     pub namespace: String,
-    /// The `id` of the payload, when it is a text: the entry of a configuration call.
-    /// The rest of the payload is not kept.
-    #[serde(default, rename = "payload", deserialize_with = "payload_id")]
-    pub payload_id: Option<String>,
+    /// What the payload names. The rest of it is not kept.
+    #[serde(default, deserialize_with = "payload_names")]
+    pub payload: PayloadNames,
     pub caller: Caller,
     /// Through an observer: its id.
     #[serde(default)]
@@ -785,12 +784,26 @@ pub struct RecordedCall {
     pub mock: Option<usize>,
 }
 
-fn payload_id<'de, D: serde::Deserializer<'de>>(payload: D) -> Result<Option<String>, D::Error> {
+/// The parts of a payload that the seal warning reads: see [`EngineCall`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PayloadNames {
+    pub id: Option<String>,
+    pub function_id: Option<String>,
+    /// A value that is not a text is kept as its JSON.
+    pub namespace: Option<String>,
+}
+
+fn payload_names<'de, D: serde::Deserializer<'de>>(payload: D) -> Result<PayloadNames, D::Error> {
     let payload = Value::deserialize(payload)?;
-    Ok(payload
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::to_string))
+    let text = |key: &str| payload.get(key).and_then(Value::as_str).map(str::to_string);
+    Ok(PayloadNames {
+        id: text("id"),
+        function_id: text("function_id"),
+        namespace: payload
+            .get("namespace")
+            .filter(|namespace| !namespace.is_null())
+            .map(|namespace| text("namespace").unwrap_or_else(|| namespace.to_string())),
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -1102,7 +1115,9 @@ pub fn calls_of(
                 function_id: call.function_id.clone(),
                 namespace: call.namespace.clone(),
                 caller_function: call.caller.function_id.clone(),
-                id: call.payload_id.clone(),
+                id: call.payload.id.clone(),
+                about: call.payload.function_id.clone(),
+                about_namespace: call.payload.namespace.clone(),
             };
             if !parts.engine.contains(&engine) {
                 parts.engine.push(engine);
@@ -1345,12 +1360,50 @@ mod tests {
         );
     }
 
+    /// The record keeps what a payload names: a namespace that is no text stays another one.
+    #[test]
+    fn the_record_keeps_the_names_of_a_payload() {
+        let names = |payload: Value| {
+            let call: RecordedCall = from_value(json!({
+                "function_id": "engine::observers::list", "payload": payload,
+                "caller": { "worker": "cron" },
+            }))
+            .expect("a call");
+            let PayloadNames {
+                id,
+                function_id,
+                namespace,
+            } = call.payload;
+            [id, function_id, namespace].map(Option::unwrap_or_default)
+        };
+        for (payload, expected) in [
+            (
+                json!({ "function_id": "cron::on-tick" }),
+                ["", "cron::on-tick", ""],
+            ),
+            (
+                json!({ "function_id": "a::b", "namespace": "shop", "worker": "x" }),
+                ["", "a::b", "shop"],
+            ),
+            (json!({ "id": "a", "namespace": null }), ["a", "", ""]),
+            (
+                json!({ "id": 1, "function_id": ["a::b"], "namespace": 5 }),
+                ["", "", "5"],
+            ),
+            (json!(["a::b"]), ["", "", ""]),
+            (json!(null), ["", "", ""]),
+        ] {
+            assert_eq!(names(payload.clone()), expected, "{payload}");
+        }
+    }
+
     fn engine_call(function_id: &str, caller: Option<&str>, id: Option<&str>) -> EngineCall {
         EngineCall {
             function_id: function_id.into(),
             namespace: "default".into(),
             caller_function: caller.map(String::from),
             id: id.map(String::from),
+            ..EngineCall::default()
         }
     }
 
@@ -1407,7 +1460,7 @@ mod tests {
         let event = CallEvent::Call(RecordedCall {
             function_id: "other::run".into(),
             namespace: "chosen".into(),
-            payload_id: None,
+            payload: PayloadNames::default(),
             caller: Caller {
                 worker: "w".into(),
                 function_id: Some("w::f".into()),

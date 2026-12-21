@@ -79,12 +79,14 @@ pub(crate) fn sealed_may_register(function_id: &str) -> bool {
 }
 
 // The functions in `default` that a sealed connection may call (see
-// `Engine::sealed_allows`), and the configuration calls of its own entry only: one list in
-// the contract crate, which `fx::check` reads too. The own entry is opened apart, per call
-// (`SealBond::calls_own_configuration`) and per observer
-// (`Engine::sealed_observes_own_configuration`).
+// `Engine::sealed_allows`), the configuration calls of its own entry only, and the calls about
+// its own functions only: one list each in the contract crate, which `fx::check` reads too. The
+// own entry is opened apart, per call (`SealBond::calls_own_configuration`) and per observer
+// (`Engine::sealed_observes_own_configuration`), and the own functions per call
+// (`Engine::sealed_calls_about_own_function`).
 pub(crate) use iii_sandbox_contract::SEALED_ENGINE_FUNCTIONS;
 use iii_sandbox_contract::SEALED_OWN_CONFIGURATION_CALLS as OWN_CONFIGURATION_CALLS;
+use iii_sandbox_contract::SEALED_OWN_FUNCTION_CALLS as OWN_FUNCTION_CALLS;
 const CONFIGURATION_ENSURE: &str = "configuration::ensure";
 const CONFIGURATION_SET: &str = "configuration::set";
 
@@ -751,13 +753,61 @@ impl Engine {
         bond.calls_own_configuration(namespace, function_id, data)
             && !SealBond::seeds_placeholder(function_id, data)
             && bond.sets_unlisted_reference(function_id, data).is_none()
-            && !self
-                .function_owners
-                .contains_key(&(DEFAULT_NAMESPACE.to_owned(), function_id.to_owned()))
+            && self.hosts_in_default(function_id)
+    }
+
+    /// Whether the engine itself hosts `function_id` in `default` now: never a worker's
+    /// function of that name.
+    fn hosts_in_default(&self, function_id: &str) -> bool {
+        !self
+            .function_owners
+            .contains_key(&(DEFAULT_NAMESPACE.to_owned(), function_id.to_owned()))
             && self
                 .functions
                 .get_handler(DEFAULT_NAMESPACE, function_id)
                 .is_some()
+    }
+
+    /// Whether the run of `bond` registered `function_id` in `namespace`: a connection bound to
+    /// that run owns it now. Must not run under a lock of the function registry: it reads
+    /// `function_owners`.
+    pub(crate) fn sealed_owns_function(
+        &self,
+        bond: &Arc<SealBond>,
+        namespace: &str,
+        function_id: &str,
+    ) -> bool {
+        self.function_owner(namespace, function_id)
+            .and_then(|owner| self.worker_registry.get_worker(&owner))
+            .and_then(|owner| owner.fx_seal)
+            .is_some_and(|owner| Arc::ptr_eq(&owner, bond))
+    }
+
+    /// Whether a connection bound to `bond` may call `function_id` with `data` as a call about
+    /// one function of its own run ([`OWN_FUNCTION_CALLS`]), to the function the engine hosts:
+    /// `function_id` of `data` is the exact id, and `namespace` is absent, null or the run's.
+    ///
+    /// This only lets the call in. The function can leave the run before the engine answers, and
+    /// no `namespace` means each one, so the engine also chooses the rows by owner when it
+    /// answers ([`Self::sealed_owns_function`] in `engine::observers::list`).
+    pub(crate) fn sealed_calls_about_own_function(
+        &self,
+        bond: &Arc<SealBond>,
+        namespace: Option<&str>,
+        function_id: &str,
+        data: &Value,
+    ) -> bool {
+        OWN_FUNCTION_CALLS.contains(&function_id)
+            && namespace.unwrap_or(DEFAULT_NAMESPACE) == DEFAULT_NAMESPACE
+            && match data.get("namespace") {
+                None | Some(Value::Null) => true,
+                Some(asked) => asked.as_str() == Some(bond.namespace.as_str()),
+            }
+            && data
+                .get("function_id")
+                .and_then(Value::as_str)
+                .is_some_and(|asked| self.sealed_owns_function(bond, &bond.namespace, asked))
+            && self.hosts_in_default(function_id)
     }
 
     /// Whether a connection bound to `bond` may observe `function_id` in `namespace` as

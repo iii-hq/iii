@@ -461,6 +461,7 @@ fn a_call_that_the_seal_never_opens_is_a_warning() {
         namespace: "default".into(),
         caller_function: None,
         id: None,
+        ..EngineCall::default()
     }];
     let run = observed
         .runs
@@ -474,12 +475,14 @@ fn a_call_that_the_seal_never_opens_is_a_warning() {
             namespace: "default".into(),
             caller_function: Some("state::get".into()),
             id: Some("state".into()),
+            ..EngineCall::default()
         },
         EngineCall {
             function_id: "configuration::get".into(),
             namespace: "default".into(),
             caller_function: Some("state::get".into()),
             id: Some("secrets".into()),
+            ..EngineCall::default()
         },
     ];
     // The own entry is `III_CONFIG_NAME`: the compose env gives it, the env of `cases.json` wins.
@@ -535,6 +538,51 @@ fn a_call_that_the_seal_never_opens_is_a_warning() {
     assert_eq!(items.len(), 1, "{set:?}");
     assert_eq!(items[0].get("kind").and_then(Json::as_str), Some("call"));
     assert!(!items[0].contains_key("from"), "{:?}", items[0]);
+}
+
+/// The seal opens `engine::observers::list` about a function that the worker registered in the
+/// run, as `state::watchers` asks. The record tells the function of each call.
+#[test]
+fn a_listing_of_the_observers_of_another_function_is_a_warning() {
+    let fixture = Fixture::new("state");
+    let mut observed: Observed = fixture.json("observed.json");
+    let list = "engine::observers::list";
+    observed.hosted.insert(list.into());
+    let about = |function_id: &str| EngineCall {
+        function_id: list.into(),
+        namespace: "default".into(),
+        caller_function: Some("state::get".into()),
+        about: Some(function_id.into()),
+        about_namespace: Some("default".into()),
+        ..EngineCall::default()
+    };
+    let asked = |about: Vec<EngineCall>| {
+        let mut observed = observed.clone();
+        let run = observed
+            .runs
+            .iter_mut()
+            .find(|run| run.function == "state::get")
+            .expect("a run of state::get");
+        run.step.engine = about;
+        let plan = fixture.plan(&observed);
+        let mut driver = Replay::new(observed);
+        let checked = futures::executor::block_on(check(&plan, &mut driver)).expect("the replay");
+        checked
+            .warnings
+            .into_iter()
+            .filter(|warning| warning.contains("FORBIDDEN"))
+            .collect::<Vec<String>>()
+    };
+    assert_eq!(
+        asked(vec![about("state::set"), about("state::delete")]),
+        [""; 0]
+    );
+    assert_eq!(
+        asked(vec![about("state::set"), about("billing::event")]),
+        [
+            "state::get calls engine::observers::list with the function `billing::event`: a sealed worker can call it only with a `function_id` that it registered (FORBIDDEN at run time)."
+        ]
+    );
 }
 
 /// A replay whose engine does not describe one function.
@@ -602,6 +650,7 @@ fn an_engine_function_with_no_description_loses_only_its_own_warning() {
             namespace: "default".into(),
             caller_function: None,
             id: None,
+            ..EngineCall::default()
         })
         .collect();
     let plan = fixture.plan(&observed);

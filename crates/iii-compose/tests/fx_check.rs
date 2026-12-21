@@ -107,6 +107,7 @@ fn closed_engine_calls(observed: &mut Observed) {
         namespace: "default".into(),
         caller_function: caller.map(String::from),
         id: Some(id.into()),
+        ..EngineCall::default()
     };
     observed.hosted.insert("configuration::register".into());
     observed
