@@ -256,7 +256,8 @@ fn build_state(workers: &Path, to: &Path) -> PathBuf {
     let native = state.join("native-ui/dist");
     std::fs::create_dir_all(&native).expect("native-ui/dist");
     for (asset, stand_in) in STATE_NATIVE_UI {
-        if !native.join(asset).exists() {
+        let empty = std::fs::metadata(native.join(asset)).map_or(true, |meta| meta.len() == 0);
+        if empty {
             std::fs::write(native.join(asset), stand_in).expect("a native UI file");
         }
     }
