@@ -8,7 +8,7 @@
 //! host needs no Rust build tools, on Linux and on a Mac.
 //!
 //! ```text
-//!  host                                        builder VM: rust:<tag>-slim-bookworm
+//!  host                                        builder VM: rust:<tag>-bookworm
 //!  the toolchain file above the worker ──▶ the image (and the VM image of the worker)
 //!  the closure of each worker ──tar.gz──▶  <host path>              the same paths, and
 //!                                          the links of the host on the way to them
@@ -140,7 +140,7 @@ const HOST_PREFIXES: [&str; 10] = [
 /// The tools of the builder image that the build runs, on the `PATH` of [`VM_ENV`].
 const PROBE: &str = r#"export PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 missing=''
-for t in sh tar gzip nohup cc cargo; do
+for t in sh tar gzip nohup cc c++ cargo; do
   command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
 done
 [ -z "$missing" ] || { echo "missing:$missing"; exit 3; }
@@ -176,7 +176,7 @@ impl RustImage {
 
     /// The OCI reference of the image.
     pub fn reference(&self) -> String {
-        format!("docker.io/library/rust:{}-slim-bookworm", self.tag)
+        format!("docker.io/library/rust:{}-bookworm", self.tag)
     }
 
     /// A channel that is not a version (`stable`, `nightly-<date>`): rustup
@@ -784,10 +784,7 @@ mod tests {
             }
         );
         assert_eq!(image.key(), "rust-1.95.0");
-        assert_eq!(
-            image.reference(),
-            "docker.io/library/rust:1.95.0-slim-bookworm"
-        );
+        assert_eq!(image.reference(), "docker.io/library/rust:1.95.0-bookworm");
         assert_eq!(RustImage::of(Some("1.97")).tag, "1.97");
     }
 
