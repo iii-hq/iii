@@ -681,7 +681,8 @@ const GET_BODY: &str = "  await pg() satisfies Fx<Read<Orders>>\n  return { id }
 
 /// What the check says of a table on a Postgres that it reaches as a TCP connection.
 const ORDERS_NOT_SEEN: &str = "its table orders is on pg.orders.internal:5432: the check cannot \
-    see if the function reads or writes there";
+    see if the function reads or writes there. \
+    For Postgres, add a `postgres` entry to `fixtures` in cases.json";
 
 /// The check of the recorded run of `orders` with this body of `orders::get` (the same number
 /// of lines): the real scan of the source, with the calls of the recorded one, whose bindings

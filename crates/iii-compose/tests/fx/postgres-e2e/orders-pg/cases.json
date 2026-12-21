@@ -7,6 +7,8 @@
     { "function": "orders-pg::get-injectable", "name": "an order", "payload": { "id": "o-2" } },
     { "function": "orders-pg::put", "name": "a new order", "payload": { "id": "o-5", "item": "salt", "qty": 1 } },
     { "function": "orders-pg::delete", "name": "an order", "payload": { "id": "o-3" } },
-    { "function": "orders-pg::delete-nothing", "name": "an order that is not there", "payload": { "id": "o-9" } }
+    { "function": "orders-pg::delete-nothing", "name": "an order that is not there", "payload": { "id": "o-9" } },
+    { "function": "orders-pg::purge", "name": "an order", "payload": { "id": "o-4" } },
+    { "function": "orders-pg::ping" }
   ]
 }

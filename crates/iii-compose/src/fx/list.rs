@@ -939,9 +939,10 @@ fn some_of(texts: &[String]) -> String {
 /// observer reads the event of its source (see [`reads_of`]). A function is
 /// `confirmed` when the cases ran each line of it and the check can see what
 /// each of its own types says (see [`not_seen`]): on a test database, a case
-/// showed each table effect (see [`super::databases`]). Else it is `declared`;
-/// `laws` are stated by the author, and no test proves them. A function whose
-/// code the check could not read has an error (see [`unread_faults`]).
+/// showed each table effect, and the database told of each step (see
+/// [`super::databases`]). Else it is `declared`; `laws` are stated by the
+/// author, and no test proves them. A function whose code the check could not
+/// read has an error (see [`unread_faults`]).
 pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>) {
     let types = &plan.types;
     let mut errors = Vec::new();
@@ -1177,10 +1178,13 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                 .filter_map(|&t| {
                     let effect = types[t].effect.as_ref()?;
                     match databases.shows(&tested, types, t) {
-                        Some(shown) => (!shown).then(|| databases.not_shown(effect)),
+                        Some(true) => None,
+                        Some(false) => databases.not_shown(effect),
                         None => not_seen(effect),
                     }
                 })
+                .chain(databases.not_told())
+                .chain(run.start.databases.not_told())
                 .collect();
             // Confirmed: the test called the function, it knows its lines, each one ran, and
             // it saw what the function does. What a called function does not show lowers

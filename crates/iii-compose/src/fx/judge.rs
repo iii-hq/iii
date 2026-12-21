@@ -337,7 +337,8 @@ pub fn not_seen(effect: &Obj) -> Option<String> {
     let host = py_str(effect.get("host")?);
     let text = |key: &str| effect.get(key).map(py_str).unwrap_or_default();
     Some(format!(
-        "its table {} is on {host}:{}: the check cannot see if the function reads or writes there",
+        "its table {} is on {host}:{}: the check cannot see if the function reads or writes there. \
+         For Postgres, add a `postgres` entry to `fixtures` in cases.json",
         text("table"),
         text("port")
     ))
@@ -781,7 +782,7 @@ mod tests {
             assert_eq!(
                 not_seen(&obj(&table)).as_deref(),
                 Some(
-                    "its table orders is on pg:5432: the check cannot see if the function reads or writes there"
+                    "its table orders is on pg:5432: the check cannot see if the function reads or writes there. For Postgres, add a `postgres` entry to `fixtures` in cases.json"
                 ),
                 "{kind}"
             );

@@ -58,6 +58,14 @@ fn step(databases: Vec<DbSeen>) -> Step {
     }
 }
 
+/// A step of a worker that connected at its start: it shows no connection.
+fn on_the_open_pool(database: DbSeen) -> Step {
+    Step {
+        found: vec![],
+        ..step(vec![database])
+    }
+}
+
 fn flow(at: (&str, u16), action: &str) -> Flow {
     Flow {
         protocol: "tcp".into(),
@@ -254,7 +262,9 @@ const NO_WRITE: &str =
 const NO_DELETE: &str =
     "no case showed the delete of its table orders on pg:5432: add a case that deletes a row";
 const CANNOT_SEE: &str = "its table stock is on db2:5432: the check cannot see if the function \
-    reads or writes there";
+    reads or writes there. For Postgres, add a `postgres` entry to `fixtures` in cases.json";
+const NOT_TOLD: &str = "the test database on pg:5432 did not tell of each read: one with no type \
+    can be missing";
 
 fn no_type(function: &str, what: &str) -> String {
     format!("{function}: {what}: seen, no type on a line that ran")
@@ -262,18 +272,54 @@ fn no_type(function: &str, what: &str) -> String {
 
 // The functions of `orders-pg`: one for each answer.
 
-fn orders_pg(function: &'static str, tables: &[&str]) -> Checked {
+/// The function of each case, what the database sees of it, and its grade.
+const ORDERS_PG: [(&str, &[&str], &str); 7] = [
+    ("orders-pg::get-that-deletes", &["delete orders"], "unknown"),
+    ("orders-pg::get-injectable", &["read orders"], "confirmed"),
+    ("orders-pg::put", &["write orders"], "confirmed"),
+    ("orders-pg::delete", &["delete orders"], "confirmed"),
+    ("orders-pg::delete-nothing", &[], "declared"),
+    ("orders-pg::purge", &["delete orders"], "unknown"),
+    ("orders-pg::ping", &[], "confirmed"),
+];
+
+/// The run of its cases, with `tables` for the one of `function`.
+fn orders_pg(function: &str, tables: &[&str]) -> Checked {
     let folder: PathBuf =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fx/postgres-e2e/orders-pg");
+    let runs = ORDERS_PG.map(|(id, usual, _)| {
+        let tables = if id == function { tables } else { usual };
+        (id, vec![on_the_open_pool(saw(PG, tables))])
+    });
     let run = Run {
         scan: scan(&folder, None).expect("the scan"),
         given: Given::default(),
         test: Given::default(),
         start: step(vec![saw(PG, &[])]),
-        runs: vec![(function, vec![step(vec![saw(PG, tables)])])],
+        runs: runs.into(),
     };
-    assert_eq!(run.scan.functions.len(), 5);
     run.check()
+}
+
+/// The ERRORs of a function.
+fn errors_of(checked: &Checked, function_id: &str) -> Vec<String> {
+    let mut errors = checked.error_texts();
+    errors.retain(|text| text.starts_with(&format!("{function_id}: ")));
+    errors
+}
+
+#[test]
+fn each_function_of_orders_pg_has_its_grade() {
+    let checked = orders_pg("", &[]);
+    for (id, _, expected) in ORDERS_PG {
+        assert_eq!(grade(&checked, id).0, expected, "{id}");
+    }
+    assert_eq!(
+        checked.error_texts().len(),
+        2,
+        "{:?}",
+        checked.error_texts()
+    );
 }
 
 #[test]
@@ -281,7 +327,7 @@ fn a_get_that_always_deletes_is_an_error() {
     let id = "orders-pg::get-that-deletes";
     let checked = orders_pg(id, &["read orders", "delete orders"]);
     let error = no_type(id, "delete of the table orders on pg:5432");
-    assert_eq!(checked.error_texts(), [error]);
+    assert_eq!(errors_of(&checked, id), [error]);
     assert_eq!(grade(&checked, id).0, "unknown");
 }
 
@@ -291,7 +337,7 @@ fn a_get_that_always_deletes_is_an_error() {
 fn a_get_that_a_crafted_parameter_makes_delete_is_confirmed_when_no_case_shows_it() {
     let id = "orders-pg::get-injectable";
     let checked = orders_pg(id, &["read orders"]);
-    assert_eq!(checked.error_texts(), [""; 0]);
+    assert_eq!(errors_of(&checked, id), [""; 0]);
     assert_eq!(items(&checked, id), ["Read<Orders> seen"]);
     assert_eq!(grade(&checked, id), confirmed());
 
@@ -306,7 +352,11 @@ fn a_write_that_a_case_shows_is_confirmed() {
     assert_eq!(items(&checked, id), ["Write<Orders> seen"]);
     assert_eq!(grade(&checked, id), confirmed());
     let warned = |text: &String| text.contains(id);
-    assert!(!checked.warnings.iter().any(warned), "{:?}", checked.warnings);
+    assert!(
+        !checked.warnings.iter().any(warned),
+        "{:?}",
+        checked.warnings
+    );
 }
 
 /// `DELETE ... WHERE` reads its table too: the type of the delete explains the read.
@@ -325,7 +375,27 @@ fn a_delete_that_no_case_shows_is_declared() {
     let checked = orders_pg(id, &["read orders"]);
     assert_eq!(items(&checked, id), ["Delete<Orders> ran"]);
     assert_eq!(grade(&checked, id), declared(NO_DELETE));
-    assert_eq!(checked.error_texts(), [""; 0]);
+    assert_eq!(errors_of(&checked, id), [""; 0]);
+}
+
+/// The step shows no connection: without the database, this is a function with no effect.
+#[test]
+fn a_delete_with_no_type_on_a_pool_of_the_start_is_an_error() {
+    let id = "orders-pg::purge";
+    let checked = orders_pg(id, &["delete orders"]);
+    let error = no_type(id, "delete of the table orders on pg:5432");
+    assert_eq!(errors_of(&checked, id), [error]);
+    assert_eq!(items(&checked, id), ["no type seen"]);
+    assert_eq!(grade(&checked, id).0, "unknown");
+}
+
+#[test]
+fn a_statement_with_no_table_needs_no_type() {
+    let id = "orders-pg::ping";
+    let checked = orders_pg(id, &[]);
+    assert_eq!(errors_of(&checked, id), [""; 0]);
+    assert_eq!(items(&checked, id), [""; 0]);
+    assert_eq!(grade(&checked, id), confirmed());
 }
 
 // Which type explains what.
@@ -441,35 +511,49 @@ fn a_case_that_fails_counts_as_the_others() {
     assert_eq!(grade(&checked, "w::f").0, "unknown");
 }
 
-/// A read of a step that does not tell of each read is not seen. It still needs a type, and a
-/// write or a delete does not depend on it.
+/// A step that is not complete can miss a read with no type: its function is at most `declared`,
+/// whatever its types are and also when another case is complete. What was seen still needs a type.
 #[test]
-fn a_read_that_is_not_sure_is_not_seen() {
+fn a_step_that_is_not_complete_confirms_nothing() {
     let unsure = |tables: &[&str]| {
-        step(vec![DbSeen {
+        on_the_open_pool(DbSeen {
             reads_complete: false,
             ..saw(PG, tables)
-        }])
+        })
     };
-    let reason = "the test database did not tell of each read: the read of its table orders on \
-        pg:5432 is not sure";
-    for tables in [&["read orders"][..], &[]] {
-        let checked = function(READ, vec![unsure(tables)]).check();
-        assert_eq!(grade(&checked, "w::f"), declared(reason));
-        assert_eq!(items(&checked, "w::f"), ["Read<Orders> ran"]);
+    let sure = |tables: &[&str]| on_the_open_pool(saw(PG, tables));
+    let untyped = "  await db.query(q)";
+    for (lines, steps) in [
+        (READ, vec![unsure(&["read orders"])]),
+        (READ, vec![unsure(&[])]),
+        (READ, vec![unsure(&[]), sure(&["read orders"])]),
+        (DELETE, vec![unsure(&["delete orders"])]),
+        (untyped, vec![unsure(&[])]),
+        (untyped, vec![sure(&[]), unsure(&[])]),
+    ] {
+        let checked = function(lines, steps).check();
+        assert_eq!(grade(&checked, "w::f"), declared(NOT_TOLD), "{lines}");
+        assert_eq!(checked.error_texts(), [""; 0], "{lines}");
     }
-    let checked = function(READ, vec![unsure(&["read users"])]).check();
-    assert_eq!(grade(&checked, "w::f").0, "unknown");
+    // A read of such a step is not seen.
+    let checked = function(READ, vec![unsure(&["read orders"])]).check();
+    assert_eq!(items(&checked, "w::f"), ["Read<Orders> ran"]);
 
-    let checked = function(DELETE, vec![unsure(&["delete orders"])]).check();
-    assert_eq!(grade(&checked, "w::f"), confirmed());
     let checked = function(DELETE, vec![unsure(&["read orders"])]).check();
-    assert_eq!(grade(&checked, "w::f"), declared(NO_DELETE));
+    let reasons = vec![NO_DELETE.to_string(), NOT_TOLD.to_string()];
+    assert_eq!(grade(&checked, "w::f"), ("declared".to_string(), reasons));
 
-    // Another case can show it.
-    let sure = step(vec![saw(PG, &["read orders"])]);
-    let checked = function(READ, vec![unsure(&["read orders"]), sure]).check();
-    assert_eq!(grade(&checked, "w::f"), confirmed());
+    for lines in [READ, untyped] {
+        let checked = function(lines, vec![unsure(&["read users"])]).check();
+        assert_eq!(grade(&checked, "w::f").0, "unknown", "{lines}");
+    }
+
+    // The start: a thing with no type there makes each function unknown.
+    let start = Run {
+        start: unsure(&[]),
+        ..function(READ, vec![sure(&["read orders"])])
+    };
+    assert_eq!(grade(&start.check(), "w::f"), declared(NOT_TOLD));
 }
 
 /// The file has the database, and no case calls the function: a case is what it needs.

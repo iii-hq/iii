@@ -134,6 +134,18 @@ test('delete-nothing: no order has the id, and each row stays', { skip }, async 
   assert.deepEqual(await all(), rows)
 })
 
+test('purge: it deletes the order on the pool that is open', { skip }, async () => {
+  const sessions = async () =>
+    (await admin.query("SELECT pid FROM pg_stat_activity WHERE usename = 'orders_app' ORDER BY pid")).rows
+  await orders.open()
+  const before = await sessions()
+  assert.equal(before.length, 1)
+  await orders.purge({ id: 'o-4' })
+  assert.deepEqual(await all(), without('o-4'))
+  assert.deepEqual(await orders.ping(), { ok: true })
+  assert.deepEqual(await sessions(), before)
+})
+
 // The protections for production.
 
 test('a login with SELECT only: the database refuses the crafted id', { skip }, async () => {

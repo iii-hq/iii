@@ -10,6 +10,9 @@
 //! a table that was read or changed   a type of the function explains it, else an ERROR (judge.rs)
 //! a table effect of the function     a case shows it: the database saw the same access. Else the
 //!                                    function is at most `declared`
+//! a step that is not complete        something with no type can be missing: the function is at most
+//!                                    `declared`, also with no table effect
+//! a statement with no table          `SELECT 1` touches no data: nothing to explain
 //! ```
 //!
 //! Only what the database saw counts. The check does not say what the function can do with
@@ -79,23 +82,34 @@ impl Databases {
         tested.then(|| self.shown.contains(&t))
     }
 
+    /// Each database that did not tell of all that a step did, for the author. Such a step keeps
+    /// its function `declared`, whatever its types are.
+    pub fn not_told(&self) -> impl Iterator<Item = String> {
+        self.unsure.iter().map(|(host, port)| {
+            format!(
+                "the test database on {host}:{port} did not tell of each read: one with no type can be missing"
+            )
+        })
+    }
+
     /// Why a table effect that no case showed keeps its function `declared`, for the author.
-    pub fn not_shown(&self, effect: &Obj) -> String {
+    /// None: [`Databases::not_told`] says it.
+    pub fn not_shown(&self, effect: &Obj) -> Option<String> {
         let at = address(effect).unwrap_or_default();
         let kind = kind_of(effect).unwrap_or_default();
-        let table = effect.get("table").map(py_str).unwrap_or_default();
-        let place = format!("its table {table} on {}:{}", at.0, at.1);
         if kind == "read" && self.unsure.contains(&at) {
-            return format!(
-                "the test database did not tell of each read: the read of {place} is not sure"
-            );
+            return None;
         }
+        let table = effect.get("table").map(py_str).unwrap_or_default();
         let add = match kind {
             "read" => "reads it",
             "write" => "writes a row",
             _ => "deletes a row",
         };
-        format!("no case showed the {kind} of {place}: add a case that {add}")
+        Some(format!(
+            "no case showed the {kind} of its table {table} on {}:{}: add a case that {add}",
+            at.0, at.1
+        ))
     }
 }
 

@@ -130,6 +130,8 @@ wrote.
 | `put` | `Write` | Adds an order. | `confirmed` |
 | `delete` | `Delete` | Deletes an order. | `confirmed` |
 | `delete-nothing` | `Delete` | Finds no order. | `declared` |
+| `purge` | None | Deletes an order, on the connection that the start opened. | `unknown`, with an ERROR |
+| `ping` | None | `SELECT 1`: a statement with no table. | `confirmed`, with no effect |
 
 - `tests/fx_databases.rs` scans this source and checks each grade on runs that carry what the database
   saw (`databases` of a step), and the other cases of the rule.
