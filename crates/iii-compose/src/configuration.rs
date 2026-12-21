@@ -18,7 +18,7 @@ use crate::error::{ComposeError, Result};
 /// Readable configuration identity, without sanitization, truncation, or a hash.
 /// Ambiguous namespace/key boundaries require an explicit `config_name`.
 pub(crate) fn default_config_name(namespace: &str, key: &str) -> Result<String> {
-    let name = format!("{namespace}-{key}");
+    let name = iii_sandbox_contract::default_config_name(namespace, key);
     if name.len() > 64
         || !name
             .bytes()

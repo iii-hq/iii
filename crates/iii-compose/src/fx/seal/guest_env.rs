@@ -13,6 +13,16 @@ use std::collections::BTreeMap;
 
 use iii_sandbox_contract::SEALED_GUEST_ENV;
 
+/// The prefix of the names that a sealed guest takes from Compose and the adapter only: a user
+/// variable with it is refused at validation (`FX_SEALED_RESERVED_ENV`) and never reaches the
+/// guest. The one place of this list.
+const RESERVED_PREFIX: &str = "III_";
+
+/// Whether a sealed container cannot set the variable `name`.
+pub fn is_reserved_sealed_env(name: &str) -> bool {
+    name.starts_with(RESERVED_PREFIX)
+}
+
 /// What Compose sets of [`SEALED_GUEST_ENV`] for one start.
 pub struct GuestValues<'a> {
     /// The run token: the guest's bearer on the sealed listener.
@@ -32,7 +42,7 @@ pub fn guest_env(
 ) -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> = user_env
         .iter()
-        .filter(|(name, _)| !name.starts_with("III_"))
+        .filter(|(name, _)| !is_reserved_sealed_env(name))
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     for name in SEALED_GUEST_ENV {

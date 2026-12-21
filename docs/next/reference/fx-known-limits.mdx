@@ -1,0 +1,348 @@
+---
+title: "iii fx known limits"
+description:
+  "Reference for the known limits of iii fx: where it is tested, the sealed boundaries, the root
+  step, the security model, effect detection, tiers, Compose and operations, and the SDKs."
+owner: "engineering"
+type: "reference"
+---
+
+This page lists what iii fx does not do, does not promise, or has not tested. Each limit gives its
+effect.
+
+## Where iii fx is tested
+
+### Platforms
+
+| Platform | Architecture | Boundary | Tested | Notes |
+|---|---|---|---|---|
+| Ubuntu 26.04 LTS, kernel 7.0, AppArmor user namespace restriction on | x86_64 | `vm`, `jail` | By hand | Desktop host with KVM. The `jail` cells ran with `/dev/kvm` closed. |
+| Ubuntu 26.04 LTS, kernel 7.0, AppArmor user namespace restriction on, no KVM | x86_64 | `jail` | By hand | Second host. |
+| Ubuntu 24.04 (GitHub-hosted runner) | x86_64 | `vm`, `jail` | CI | `kernel.apparmor_restrict_unprivileged_unconfined` is `0` on these runners. |
+| Ubuntu 24.04 (GitHub-hosted runner) | aarch64 | `jail` | CI | The runners have no KVM. |
+| Linux with KVM | aarch64 | `vm` | Not tested | |
+| macOS on Apple Silicon | arm64 | `vm` | By hand | Sealed workers, unsealed workers, and the upgrade test. See [Sealed workers on macOS](#sealed-workers-on-macos). |
+| Other Linux distributions (Debian, Fedora, RHEL, hosts with SELinux) | any | `vm`, `jail` | Not tested | |
+| Linux in a container (Docker or Podman default seccomp profile) | any | `vm`, `jail` | Refused where the door applies (a host that restricts user namespaces); otherwise not tested | The iii door refuses an adapter under a seccomp filter. See [The root step](#the-root-step-iii-door). |
+
+### Test suites
+
+| Suite | Runs on | What it covers |
+|---|---|---|
+| Unit and integration tests | CI, each pull request | The engine, Compose, the SDKs, the sandbox adapter. |
+| `fx-check` lanes | CI, each pull request in the workers repository | `fx::check` on changed workers: x86_64 `vm`, aarch64 `jail`. |
+| R7 qualification | CI | The root step: the v1 reference and the iii door, 16 lanes each (7 on x86_64 `vm`, 9 on aarch64 `jail`). |
+| Release proof | CI, manual | A sealed registry worker and the root step, end to end: x86_64 `vm`, x86_64 `jail`, aarch64 `jail`. It signs with a key that each job makes, not with the release key. |
+| Smoke tests | By hand, the two Ubuntu 26.04 hosts | 89 cases on `vm`, `jail`, and the host: 162 of 162 cells passed, on iii `98079a575` with workers `2e3303f9b`. Fixes that merged later were re-run in part, not in a full pass. |
+| Smoke tests on the integrated build with the macOS boundary | By hand, Linux hosts and a Mac | Linux: `vm` 72 of 72, `jail` 75 of 75, host 8 of 8. macOS: 97 passed, 5 not applicable, 1 failed (m08, see [Sealed workers on macOS](#sealed-workers-on-macos)). |
+| Real workers | By hand, `jail` (no KVM host) and `vm` (desktop) | 11 registry workers. `state`, the one worker with an `interface.json`, does what it declares on `jail` and `vm`. The 10 untyped workers fail closed on `jail`: no host folder is reachable, an undeclared destination gets no packet, and the engine records a breach. On a sealed `vm`, all 11 ran (11 of 11 runs) and none did more than it declared. A worker must keep its data under `/tmp` or a writable grant: the root is read-only, so `storage`, `database`, `session-manager` and `kanban` fail with their default paths. |
+| Soak | By hand, 165 minutes, `jail` on the second host and the host mode on the desktop | 1,579 up, call and down cycles; 570 restarts; 388 forced kills; 1,588 workload exits with no wrong exit code; 208,000 routed calls under tiers on `jail` and 948,000 on the host, none unexpected; 352 engine restarts. Compose and the adapter showed no leak. The engine's memory grows with its in-memory trace store (capped at 256 MiB of trace data; the process measured 497 to 688 MB): the desktop engine still drifted up over the last 2 hours, and a longer run is needed. The findings of the soak merged as fixes, except the residual in [Sealed run state after a kill](#sealed-run-state-after-a-kill) and two refused allowed HTTP gets (`ECONNREFUSED`) in a jail that are not explained. |
+| Soak on a sealed `vm` | By hand, 53 minutes, a Linux host | 274 kills with no wedged state key, 138 engine restarts with none unexpected. Open: one allowed HTTP get refused (`ECONNREFUSED`); one of four reconnect runs ended with a Compose exit (`DAEMON_ALREADY_SERVING` or `WORKER_NAMESPACE_CONFLICT`), not proven to be a port clash. |
+| Upgrade from release 0.28.0 | By hand, Linux and macOS | Passed: data, package caches, the lock, configuration and secrets, `compose::add`, `compose::remove`, status and logs carry over to the fx build. |
+
+## Sealed boundaries (vm, jail)
+
+### Boundaries
+
+| Boundary | Host | What it is |
+|---|---|---|
+| `vm` | Linux with read-write `/dev/kvm` | A libkrun microVM with its own kernel. The default when the host offers it. |
+| `jail` | Linux | A process tree in new user, mount, network, PID, IPC and UTS namespaces on the host kernel. |
+
+### Differences between vm and jail
+
+| Property | `vm` | `jail` |
+|---|---|---|
+| Kernel | Its own kernel. | The host kernel. A kernel bug that an unprivileged user namespace can reach reaches the host. |
+| CPU, memory and pids of a sealed run | A cgroup leaf with the run's limits. | A cgroup leaf with the run's limits. |
+| CPU and memory of an unsealed jail (for example `fx::check` on a host with no KVM) | Not applicable. | No limit. `memory_mb` caps only `/tmp`, `/run` and `/dev/shm`. |
+| New user namespaces from the workload | Inside the guest kernel only. | Refused by the seccomp filter of a sealed jail, on every host. |
+| What the workload can see | A guest machine. | That it runs as uid 0 in a user namespace. A `ping` socket is refused (`EACCES`). |
+| macOS (Apple Silicon) | A libkrun microVM on Hypervisor.framework. See [Sealed workers on macOS](#sealed-workers-on-macos). | Not available: `jail: needs Linux`. |
+
+### Selection of the boundary
+
+| Case | Result |
+|---|---|
+| A sealed start | A `vm`, else a `jail`, never unsealed. No boundary: `S305`. On macOS only `vm` exists, and a start with no usable VM is refused. |
+| A sealed start in a `jail` on a host that could run a `vm` (the door refuses the VMM, or KVM is closed) | The fallback is visible: Compose writes a warning to its log when it can open `/dev/kvm` itself (not when KVM is closed to it), `compose::status` shows `boundary: jail` and `vm_unavailable` with the reason, and `adapter::info` names the reason in `seal_vm_unavailable`. |
+| A way to require a `vm` | None. A tier requires a grade, never a boundary. |
+| An adapter that answers `adapter::info` without `worker.seal` | The sealed start fails in the preflight, before any start request, with `FX_SEAL_ADAPTER_UNSUPPORTED`. |
+| A sealed start that the adapter refuses | Compose records `FX_SEAL_START_REFUSED` with the adapter's S-code payload in the worker's `last_error`, and never retries the worker unsealed. |
+
+### Host requirements of a sealed worker (Linux)
+
+| Requirement | Without it |
+|---|---|
+| A delegated cgroup v2 parent with the `cpu`, `memory` and `pids` controllers, writable by the adapter's user. | `adapter::info` does not offer `worker.seal`; `seal_unavailable` gives the reason. |
+| `vm`: read-write `/dev/kvm`. | No `vm` boundary. |
+| `jail`, when the adapter's user holds supplementary groups: `/usr/bin/newgidmap` (package `uidmap`) and a `/etc/subgid` range, or a service user with no supplementary groups. | `S300` that names each extra group and both remedies. |
+| A host that restricts unprivileged user namespaces (Ubuntu 24.04 and later): the iii door. | See [The root step](#the-root-step-iii-door). |
+
+### Sealed folder grants
+
+| Limit | Effect |
+|---|---|
+| A grant on vfat, msdos, exFAT, cifs/smb/smb2, ntfs/ntfs3 or any file system that runs in user space | Refused, read-only too: `S305` that names the file system type. |
+| A grant on overlayfs | Refused. |
+| Two grants on different devices | Counted as disjoint. A file system that shows one object under two devices (NFS mounted twice with `nosharecache`, 9p, ecryptfs, aufs) can hide an overlap. |
+| Live sealed runs with a writable grant | At most 128 per adapter (and 128 build writers). Further sealed starts are refused until runs end. |
+
+### Files and output of a sealed worker
+
+| Limit | Effect |
+|---|---|
+| The root of a sealed worker | Read-only on `vm` and on `jail`, except `/workspace`, `/tmp`, `/var/tmp` (when it is a real folder that all users can write), `/dev/shm`, and the writable grants. A refused write is `EROFS` on both. |
+| The data of a sealed worker outside those places (a store, a cache, a vault file) | Needs a writable grant for its folder. With no grant the worker cannot write it. |
+| An exact file that a grant names | The worker cannot create, rename or unlink a file beside it: `EROFS`. |
+| The output of a sealed workload | Goes to a private pipe, and the adapter writes it to `compose logs` and `last_error`. On `vm` the last bytes of output are best effort (a 200 ms window). |
+
+### Configuration entry of a sealed worker
+
+A sealed worker can call `configuration::get`, `configuration::ensure` and `configuration::set` for
+its own entry only (`id` equal to `III_CONFIG_NAME`). The engine refuses any other `id` with
+`FORBIDDEN`. See [Compose](../using-iii/compose) for the full list of calls that a seal opens.
+
+| Rule | Effect |
+|---|---|
+| `${VAR}` in a written value | Refused with `FX_SEAL_CONFIG_REFERENCE`, unless `config_override` holds the same string at the same path. A reference expands only while `config_override` holds it. |
+| A stored value | Never widens a grant. Compose builds the seal from the package defaults and `config_override`, without the stored value. |
+| Two containers whose default names are equal (`c` in namespace `a-b` and `b-c` in namespace `a` both get `a-b-c`) | The first write of a sealed run claims the entry for its namespace and worker, in the engine entry `iii-fx-sealed-entries`. A worker whose default name it is, and that is not the claim's, gets `FORBIDDEN`. |
+| A worker with that name by an explicit `config_name` | Not seen by the claim. A name that a sealed worker's entry holds is not safe for another worker. |
+| A connection with no worker name (for example `iii call`) | Counts as the operator and keeps access to a claimed entry. |
+| A write through a queue (`Enqueue`) | Refused. |
+
+### Sealed workers on macOS
+
+| Limit | Effect |
+|---|---|
+| Hardware | Apple Silicon only. An Intel Mac has no adapter build: Compose fails with `UNSUPPORTED_PLATFORM`. |
+| Boundary | `vm` only: a libkrun microVM on Hypervisor.framework, under a deny-default Seatbelt profile. There is no `jail` (`jail: needs Linux`). |
+| Hypervisor.framework not usable (`sysctl kern.hv_support` is not `1`, as in a macOS VM) | The adapter does not offer `worker.seal`, and the sealed start is refused. It never falls back to an unsealed run. |
+| File system of a host grant | Local APFS only. Any other type is refused with `S305`, read-only grants too. |
+| A grant in a path that macOS privacy (TCC) protects: `Documents`, `Desktop`, `Downloads`, `Containers`, `Group Containers`, or `~` or `/Users` without Full Disk Access | Refused with `FX_SEAL_PROTECTED` (`S305` from the adapter). |
+| `memory_mb` | Held by a watchdog, not by a hard limit: the run ends when the VM passes `memory_mb` plus 256 MiB. There is no swap limit. |
+| `memory_mb` as the guest sees it | Open: for `memory_mb` 1024 the guest sees 768 MiB (case m08). |
+| Fractional `cpus` | Rounded up to whole vCPUs. There is no CPU quota. |
+| `.iii` in a grant | Hidden, on a case-insensitive volume under every spelling. |
+| Exit code of the worker | Kept. |
+| A run that the memory watchdog ends | Compose shows code 1, and does not name the watchdog as the cause (open). |
+| Exact files on `/dev/shm` | Not offered: macOS has no tmpfs. |
+
+The Seatbelt profile narrows operations, not system calls. After an escape into the VMM, the macOS
+kernel is reachable through every system call that the profile does not deny.
+
+<Note>
+  For the full list of differences from Linux, see
+  [Sealed workers on macOS](../creating-workers/sandboxes#sealed-workers-on-macos). For the
+  refusal codes, see [Compose](../using-iii/compose#a-sealed-worker).
+</Note>
+
+### Network of a sealed worker
+
+| Limit | Effect |
+|---|---|
+| A listener in a sealed worker | No path reaches it. A connection from the host is refused. The guest has no inbound route. |
+| `127.0.0.1` in a sealed worker | The host's loopback address, not a loopback of the guest. The guest has no loopback interface, on `vm` and on `jail`. |
+| A worker that binds `127.0.0.1` | Exits before it registers. Binding `0.0.0.0` works. |
+| A worker that needs its own loopback | Does not run sealed. Among 11 registry workers, none fails with its default configuration. Run, and failed: `storage` with a local bucket (binds `127.0.0.1:0`) and `http` with a `127.0.0.1` host. From the code, not run: `http` with `webhook_listener`, `state` and `queue` with a Redis or RabbitMQ adapter and no URL (they use `localhost`), and `database` with an SSH tunnel (non-fatal). |
+| A host declared by name | Resolved once at setup by the host's system resolver (`/etc/hosts` counts) to one IPv4 address, pinned for the whole run. A later change of the name on the host does not reach the run: the new address stays closed, and a connection to it is a breach. |
+
+## The root step (iii door)
+
+### Hosts that need it
+
+| Host | Root step |
+|---|---|
+| Linux that restricts unprivileged user namespaces (Ubuntu 24.04 and later) | Once per machine: `sudo <adapter folder>/iii-door install`. A jail, and a sealed worker on either boundary, need it. |
+| Ubuntu 22.04, Debian, most other Linux distributions | None (not tested). |
+| macOS | None. |
+
+### What install and uninstall change
+
+| Command | Changes on the host |
+|---|---|
+| `iii-door install` | Copies `iii-door` to `/usr/local/libexec/iii/iii-door` (owned by root), writes its trust file `/usr/local/libexec/iii/iii-door.trust`, and loads the AppArmor profile `iii-door`, which allows user namespaces for that file only. Removes the v1 root step (`iii-jail`, `iii-sealed-vmm` and their profiles). |
+| `iii-door uninstall` | Removes the door, its trust file and its profile. The empty folder `/usr/local/libexec/iii` stays. |
+
+### Trusted payloads
+
+The door runs only a payload that a trusted key signed for its role (`jail`: `iii-jail`; `vmm`: the adapter), or a build that root pinned.
+
+| `install` option | Trusts | Limit |
+|---|---|---|
+| None | The release key built into the door. | Release builds only. |
+| `--trust-key <file>` | A 65-byte public key file. May repeat. | |
+| `--trust-dev-key` | The dev key of the user that ran `sudo` (`~/.config/iii/dev-key.pub`). | Refused with no `SUDO_USER` or with `SUDO_USER=root`. |
+| `--trust-build <folder>` | The exact bytes of `sandbox-libkrun` and `iii-jail` in the folder. | Every rebuild needs the install again. |
+
+| Rule | Effect |
+|---|---|
+| Each `install` replaces the trust file. | Each `--trust-*` option in use needs repeating. |
+| An adapter upgrade signed by a trusted key | Needs no new root step. |
+| Role `vmm` is signed for x86_64 only. | On an aarch64 host that restricts user namespaces, a sealed worker runs in a jail, not in a VM. |
+
+### Limits of the door
+
+| Limit | Effect |
+|---|---|
+| A root shell with no `SUDO_USER` reads only root-owned files in root-owned folders. | `install --trust-key` with a key file in a user's folder is refused. The door needs `sudo` from the user's own account. |
+| Payload of at most 256 MiB. | A larger adapter gets `S300` with its size, the limit and the remedy. A dev build with its debug info is about 460 MiB; the dev profile strips the adapter's debug info. |
+| The door refuses an adapter under any seccomp filter. | `S300` "the adapter runs under a seccomp filter". A systemd unit that runs Compose or the adapter must not use a directive that installs a filter: in systemd 255, `SystemCallFilter=`, `SystemCallArchitectures=`, `SystemCallLog=`, `RestrictAddressFamilies=`, `RestrictNamespaces=`, `RestrictRealtime=`, `RestrictSUIDSGID=` (set by `DynamicUser=`), `LockPersonality=`, `PrivateDevices=`, `ProtectClock=`, `ProtectHostname=`, `ProtectKernelLogs=`, `ProtectKernelModules=`, `ProtectKernelTunables=` (x86_64) and `MemoryDenyWriteExecute=` (kernels older than 6.3). The default seccomp profiles of Docker and Podman are filters too. |
+| The adapter writes `iii-door` and `iii-jail` beside its own binary. | The adapter's folder must be writable by its user. |
+| The first check for a jail runs a probe. | The first `adapter::info` or `sandbox::create` can take up to 10 s. Through the door, a probe result is kept for 60 s. |
+| A refusal that the adapter's check did not see (for example, the adapter is traced). | The door refuses at exec: `S300` with the door's reason. A failure in the adapter itself ends with "restart the adapter"; the root step does not help there. |
+
+## Security model and accepted residuals
+
+<Note>
+  For the reasons behind this model, see
+  [What the root step allows](../creating-workers/sandboxes#what-the-root-step-allows).
+</Note>
+
+### What iii fx protects
+
+| Party | Protected from it | Detail |
+|---|---|---|
+| The workload of a sealed worker | Yes | A sealed VM runs on the guest kernel. A sealed jail runs under seccomp filters that refuse new namespaces. The declared effects are enforced at the boundary. |
+| An unsealed worker | No | Its effects and grade are its own assertion. Tiers trust that assertion. Only a sealed run enforces effects. |
+| Other programs of the same user | No | They can join a user namespace that the user owns with `setns`, read the `/proc` entries of the user's processes, and drive the door with `ptrace` or a seccomp supervisor. |
+| Other local users | Partly | Any local user can run the door. See the residuals below. |
+| Clients of the bus | No | Bus clients are trusted. A client that registers the adapter's function ids or its worker name first, while the adapter is down, receives the `auth` token and the guest `env` that Compose sends. |
+
+### Accepted residuals
+
+| Residual | Who can use it | Effect |
+|---|---|---|
+| A jail of their own | Any local user | Starts a jail through the door with a release's signed launcher, then joins its user namespace with `setns`, with all capabilities in it. Needs no tracer. |
+| A tracer or a seccomp user-notification supervisor installed before the door's exec | A user who starts the door | Takes control of the door and runs other code with its right to make user namespaces. The door's entry check refuses static seccomp filters only: a user-notification supervisor can answer the door's own reads. |
+| Short traceable windows | With `kernel.yama.ptrace_scope=1`: the process that started the door or a parent of it. With `0`: any process of that user. | The VMM of a sealed VM at its start, and each program of the door while it makes its user namespace. |
+| A trusted dev key | Any program of the user who owns the key | Can sign a program for the door. |
+| A pin (`--trust-build`) | Programs of the user who owns the folder | Can put their own `iii-jail` or `sandbox-libkrun` in the folder before the root step. |
+| `kernel.apparmor_restrict_unprivileged_unconfined=0` | Any program | Takes the profile `iii-door` without the door, for example with `aa-exec -p iii-door`. The adapter writes a warning to its log once; `adapter::info` has no field for it. |
+
+### Release signing
+
+| Rule | Detail |
+|---|---|
+| Where release payloads are built | The Linux release units of `sandbox-libkrun` build only on GitHub-hosted runners, also when the release runner pool is changed. The build workflow stops a run that puts a door unit on another pool. |
+| Where they are signed | The sign job runs in the protected GitHub environment `iii-door-signing`. |
+| A release adapter cannot self-sign | The build fails when a release adapter holds the dev self-sign code. |
+
+## Effect detection (fx::check)
+
+### What a grade promises
+
+| Grade | Evidence | Protects against |
+|---|---|---|
+| `unknown` | The check could not read the function: no source, or an ERROR of the check names it. | Nothing. |
+| `self-declared` | The author of the worker says so. | Nothing that a tool checked. |
+| `declared` | The check read every effect of the function in its code. | Mistakes on the paths that the scan can read. |
+| `confirmed` | `declared`, and a case of `cases.json` ran every line of the function. | Mistakes on the paths that the cases ran. |
+| `enforced` | `confirmed`, from a trusted package, and its worker runs under a live seal now. | A worker that does more than it declares: the boundary refuses it. |
+| `proven` | Reserved. No function reaches it. | A tier that requires `proven` admits no function. |
+
+### Limits of the detection
+
+| Limit | Effect |
+|---|---|
+| The scan reads the effects of the code that it can follow. | An effect on a path that the scan cannot read and that no case runs is not in `interface.json`. On a sealed run, the boundary refuses it; on an unsealed run, nothing stops it. |
+| A function that no case runs to its last line | Its grade stays `declared`. |
+| A worker with no `cases.json` | `fx::check` answers `FX_BAD_REQUEST` before it starts a VM. |
+| A function with no `interface.json` (a package built before iii fx) | `engine::functions::info` shows no `effects` and no `grade` field. Tiers count it as `unknown`. |
+| A `package://` worker that is not in the compose run of the check | Its `interface.json` is not read: a call to one of its functions is an `unknown` item. |
+| A local path dependency of a Go, JavaScript or Python worker | A warning. Its code is not part of `source`. |
+| A Rust path dependency (a crate of `../crates`) | The scan does not read it. A call or a type in that code is not read. A function that it registers is `unknown`. |
+| A function that the scan did not find, or whose handler it cannot read; or a function with a line that did not run, in a worker with no effect type or with no item for it | `unknown`, with an ERROR of the function. The check gives no `declared` to code that it did not read. See [The functions of the source](./fx-check#the-functions-of-the-source). |
+| Reads of a file | `fx::check` sees no read of a file, in the scan or in the run. A sealed run refuses a read outside its grants. |
+| Listeners | `fx::check` records no listening socket: a worker that binds a port has no effect for it. |
+
+<Note>
+  For every limit of the check itself (builds, coverage, sizes, hosts), see
+  [`fx::check` limits](./fx-check#limits).
+</Note>
+
+## Tiers
+
+<Note>
+  For the format of a tier and the rules that combine tiers, see
+  [Worker tiers](./engine-protocol#worker-tiers). For how Compose applies them, see
+  [Compose worker tiers](../using-iii/compose#worker-tiers).
+</Note>
+
+### What a tier guards
+
+| Limit | Effect |
+|---|---|
+| A tier guards routed iii calls. | It is not an OS sandbox and not a seal. A worker that does not go through the engine is not limited by its tier. |
+| A tier requires a grade, never a kind of boundary. | No tier requires `vm` or `jail`. |
+| The grade `proven` | Reserved. A tier that requires it admits no function. |
+| The engine does not verify that a declaration is true. | An unsealed worker's effects are its own assertion. |
+
+### Engine-hosted functions
+
+| Limit | Effect |
+|---|---|
+| A function that the engine hosts (`engine::*`, `configuration::*`, and others) is not gated by tiers. | A `read-only` tier does not cover a call to one. Role-based access control (RBAC) does. |
+| An effect table for engine-hosted functions | None. It follows the release. |
+| The offline preview `fx::tiers` | Cannot know which ids the engine hosts. |
+
+A declared call to an engine-hosted function of the `default` namespace counts as hosted in every
+namespace, unless a local node of the namespace holds that id.
+
+### Workers without effects, and old SDKs
+
+| Limit | Effect |
+|---|---|
+| A function with no `interface.json` (all public registry packages today) | Its grade is `unknown`. A tier counts it as `unknown`. |
+| A caller under a tier that calls such a function | `FX_DENIED`, unless the tier lists the function under `unknown`. |
+| A restricted delivery to a worker whose SDK lacks the capability `fx.context.v1` (every SDK before iii fx) | Refused, also when the tier lists the function under `unknown`: "Upgrade the worker hosting X: restricted deliveries require fx.context.v1". |
+| An SDK before iii fx (the public Node, Python, Rust and Go SDKs 0.27 and 0.28.0) | It ignores `III_FX`: the worker sends no tiers. |
+| A worker with `fx.tiers` and an SDK that ignores `III_FX` | Compose stops it with `FX_TIERS_NOT_APPLIED` and starts it again for no `restart:` attempt. The worker runs without its tiers from its registration until the stop: one readiness poll (200 ms), two engine calls (each up to 10 s on a busy engine), and the stop (up to `stop_timeout`, then again for the other processes). See [Compose worker tiers](../using-iii/compose#worker-tiers). |
+| A worker without `fx.tiers` | Compose does not check it. |
+| An engine before iii fx | Holds no tiers: each worker with `fx.tiers` fails with `FX_TIERS_NOT_APPLIED`. |
+
+Of the registry workers, only `state` has an `interface.json`. Workers on iii-sdk 0.27 pin `=0.27.0`.
+
+## Compose and operations
+
+### Compose
+
+| Limit | Effect |
+|---|---|
+| `compose::up` removes a worker that the file no longer declares. | Unlike `docker compose up` with no `--remove-orphans`. |
+| An upgrade from release 0.28.0 | One "no author" warning per registry package, until `compose::update`. A function with no effects shows no grade (not `unknown`). |
+| A project after `compose::update` wrote `author:` to the lock, or after an `fx:` key in the file | Release 0.28.0 refuses it: `INVALID_COMPOSE_LOCK` or `INVALID_COMPOSE_FILE`. |
+| A worker that ends with an error | `compose::status` shows `failed` at once, with its reason. |
+| `compose::status` while a change (an up, a restart) holds the project | Waits 2 s, then answers `PROJECT_BUSY` with no rows. |
+
+### Sealed run state after a kill
+
+A sealed run holds a write claim on its state key. The adapter releases it when it can prove that the
+run ended.
+
+| Limit | Effect |
+|---|---|
+| The grace of the Compose stop (`stop_timeout`, 10 s) is shorter than the grace of the boot owner (15 s). | A stop can end the unit before the boot owner retires the cgroup leaf. |
+| A `SIGKILL` of the whole unit (Compose and the adapter), or an out-of-memory kill, before the boot owner retires the leaf of a `jail` run | The key stays refused: `S501` "state key already has a write generation". The message names the two paths to delete (`.sealed-write-claims-v1/...` and `.sealed-stage-...`). The adapter accepts a delete of them only when no process of the run is left. |
+| Rate in the soak, before the fix of workers#2389 | `SIGKILL` of Compose with the leaf held: 4 of 89 kills. The adapter alone: 2 of 90 (one of them left the leaf retired and a jail ticket taken, which #2389 fixed). The engine alone and the workload alone: 0 of 98 and 0 of 111. |
+| After the fix of workers#2389 | A stop with `SIGTERM` releases the key: 520 stops, no boot-owner kill, 220 of 220 restarts. 300 of 300 Compose kills recovered. A kill with the leaf held stays refused. |
+
+The refusal fails closed. Nothing stays on the host after the delete.
+
+### Boundary fallback
+
+See [Selection of the boundary](#selection-of-the-boundary). The fallback from `vm` to `jail` is
+visible in `compose::status` (`boundary: jail`, `vm_unavailable`) and in the Compose log.
+
+## SDKs
+
+| Limit | Effect |
+|---|---|
+| SDKs that read `III_FX` and send `interface.json` | The Node, Python, Rust and Go SDKs of an iii fx build. Public SDKs before it do neither. |
+| Python, Rust and Go register each function once per connection, after the hello of the engine. | A call made before the hello waits for it. There is no warning when the hello never arrives. |
+| Go: an offline void call to a later own function | Dropped at connect when its timeout passed, with no log. |
+| Go: an offline call to another namespace | Not cleared when the caller's timeout ends. |
+| Rust: a queued call | Sent after the caller cancelled it. |
+| Node: the size check of a registration | Ignores the `publication_id`: a registration within 56 bytes of the limit passes the local check and fails at publication. |
+| Handler errors of the Rust crate `iii-sdk` 0.27.0 and 0.28.0-alpha.1 | Carry a Rust backtrace. |

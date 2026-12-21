@@ -30,7 +30,19 @@ export async function callFunctionRef<I, O>(
   payload: NoInfer<I>,
   options?: FunctionRefCallOptions,
 ): Promise<O> {
-  return currentClient().call<I, O>({ ...options, observer: undefined, function_id: ref, payload, dispatch: 'remote' })
+  const client = currentClient()
+  // Resolve in this worker's namespace, even for an id (`engine::`,
+  // `configuration::`) that ordinary implicit calls route to `default`.
+  const namespace =
+    options?.namespace ?? (client as { workerNamespace?: () => string }).workerNamespace?.() ?? 'default'
+  return client.call<I, O>({
+    ...options,
+    observer: undefined,
+    function_id: ref,
+    payload,
+    dispatch: 'remote',
+    namespace,
+  })
 }
 
 // This is capability detection on the serialized request, not validation.

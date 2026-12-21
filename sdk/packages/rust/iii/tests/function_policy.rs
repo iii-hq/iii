@@ -891,42 +891,14 @@ async fn unacknowledged_http_can_be_replaced_by_a_bound_socket_handler_without_r
         })
     };
     let ordinary = client.register_function(LEGACY, http());
-    client.register_function(NAMED, http().bound("read-only"));
     wait_for_announcement(&mock).await;
     ack(&mock, true);
-    let frames = wait_for_registration(&mock, NAMED, 1).await;
-    assert!(
-        frames
-            .iter()
-            .any(|f| f["id"] == NAMED && f["invocation"].is_object())
-    );
-    let http_policy_token = publication(&frames, NAMED);
     // One tagged frame after the ack, no legacy frame before it.
     let http_token = publication(&wait_for_registration(&mock, LEGACY, 1).await, LEGACY);
     void_call(&client, LEGACY, "ordinary http", WAIT)
         .await
         .unwrap();
     assert_eq!(outgoing_call(&mock, LEGACY).await["data"], "ordinary http");
-
-    let policy_http = void_call(&client, NAMED, "policy http", WAIT * 2);
-    tokio::pin!(policy_http);
-    registered(&mock, NAMED, "mock-ns", http_policy_token);
-    assert_no_invocation(&mock, NAMED).await;
-    assert!(futures_util::poll!(&mut policy_http).is_pending());
-    rejected(
-        &mock,
-        NAMED,
-        "mock-ns",
-        http_policy_token,
-        "INVALID_FUNCTION_POLICY",
-        "",
-    );
-    let error = tokio::time::timeout(WAIT, policy_http)
-        .await
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(error.code(), Some("INVALID_FUNCTION_POLICY"));
-    assert_no_invocation(&mock, NAMED).await;
 
     // No receipt for the ordinary HTTP registration, and no reconnect between transports.
     mock.clear();
@@ -1347,4 +1319,46 @@ async fn routed_call_uses_one_deadline_for_pipe_registration_and_result() {
         Err(Error::Timeout)
     ));
     client.shutdown_async().await;
+}
+
+#[tokio::test]
+#[allow(deprecated)] // Exercise the legacy external HTTP registration path.
+#[should_panic(expected = "Function policy is not supported for external HTTP invocations")]
+async fn http_registration_with_a_bound_is_refused_locally() {
+    use iii_helpers::http::{HttpInvocationConfig, HttpMethod};
+
+    let mock = MockEngine::start().await;
+    let client = client_for(&mock);
+    client.register_function(
+        NAMED,
+        RegisterFunction::http(HttpInvocationConfig {
+            url: "http://127.0.0.1:0/unused".into(),
+            method: HttpMethod::Post,
+            timeout_ms: None,
+            headers: Default::default(),
+            auth: None,
+        })
+        .bound("read-only"),
+    );
+}
+
+#[tokio::test]
+#[allow(deprecated)] // Exercise the legacy external HTTP registration path.
+#[should_panic(expected = "Function policy is not supported for external HTTP invocations")]
+async fn http_registration_with_a_marked_request_schema_is_refused_locally() {
+    use iii_helpers::http::{HttpInvocationConfig, HttpMethod};
+
+    let mock = MockEngine::start().await;
+    let client = client_for(&mock);
+    client.register_function(
+        NAMED,
+        RegisterFunction::http(HttpInvocationConfig {
+            url: "http://127.0.0.1:0/unused".into(),
+            method: HttpMethod::Post,
+            timeout_ms: None,
+            headers: Default::default(),
+            auth: None,
+        })
+        .request_format(json!({"type":"object","properties":{"ref":{"type":"string","x-iii-function-ref":true}}})),
+    );
 }

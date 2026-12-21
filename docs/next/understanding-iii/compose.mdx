@@ -262,6 +262,13 @@ running worker gets its `startup_timeout` to register again. Which workers a fai
 depends on when it happens; see
 [The blast radius depends on the clock](#the-blast-radius-depends-on-the-clock).
 
+The sandbox adapter is ready one step later. It registers its functions one by one after it
+connects, and Compose calls some of them as soon as it is ready, for example to stop a sealed run
+that an earlier daemon left. So the adapter is ready once it has also registered `adapter::info`,
+`worker::status` and `worker::stop`, or 10 s after it connected. In the second case, the daemon log
+names the functions still missing, and a sealed start or settle waits for each of them again, for up
+to 10 s.
+
 ## What compose::status reports
 
 `requested` is the `version` a `package://` worker declares in `worker-compose.yaml`, after variable

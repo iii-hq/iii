@@ -441,6 +441,16 @@ fn rust(plan: &mut Plan, request: &Request, bin: &str) -> Result<(), String> {
     let Some(BuildAdditions::Rust(additions)) = build_additions(Tool::Llvm, &build, bin) else {
         return Err("no Rust build additions".to_string());
     };
+    // The path dependencies that the scan reads are code of the worker: the
+    // coverage measures them too, also when they are not workspace members. The
+    // closure has them at their host paths in the VM. A folder that the scan
+    // cannot read is not instrumented: its lines stay out of the coverage.
+    let folders: Vec<String> = iii_fx_scan::path_dependency_folders(&request.folder)
+        .unwrap_or_default()
+        .iter()
+        .map(|folder| path_text(&guest_path(folder)))
+        .collect();
+    let additions = additions.with_path_dependencies(&build, &folders);
     let profiles = guest_join(&build, "profiles");
     plan.dirs.push(profiles.clone());
     plan.files = additions
@@ -1149,6 +1159,58 @@ mod tests {
                 Some(PathBuf::from("/fx/build/state/cargo-messages.json"))
             );
         }
+    }
+
+    /// A path dependency of the worker out of its workspace is instrumented
+    /// too: a second wrapper, with the real folders that the scan reads.
+    #[cfg(unix)]
+    #[test]
+    fn rust_with_coverage_instruments_the_path_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("w/src")).unwrap();
+        fs::create_dir_all(root.join("crates/ui/src")).unwrap();
+        fs::write(
+            root.join("w/Cargo.toml"),
+            "[package]\nname = \"w\"\n\n[workspace]\n\n[dependencies]\nui = { path = \"../crates/ui\" }\nserde = \"1\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/ui/Cargo.toml"),
+            "[package]\nname = \"ui\"\n",
+        )
+        .unwrap();
+        let req = Request {
+            folder: root.join("w"),
+            ..request("w", "rust", Some("binary"), true)
+        };
+        let plan = plan_with(LINUX_X86, &req, Path::new("/t"), &|path| path.exists()).unwrap();
+        assert_eq!(
+            file_names(&plan),
+            [
+                (PathBuf::from("/fx/build/w"), "coverage.c"),
+                (PathBuf::from("/fx/build/w"), "rustc-coverage"),
+                (PathBuf::from("/fx/build/w"), "rustc-coverage-paths")
+            ]
+        );
+        let cargo = plan.steps.last().unwrap();
+        let env: Vec<(&str, &str)> = cargo
+            .env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let ui = root.join("crates/ui").display().to_string();
+        assert_eq!(
+            env,
+            [
+                ("CARGO_TARGET_DIR", "/fx/target/w"),
+                ("RUSTC_WORKSPACE_WRAPPER", "/fx/build/w/rustc-coverage"),
+                ("RUSTC_WRAPPER", "/fx/build/w/rustc-coverage-paths"),
+                ("III_FX_COVERAGE_CRATES", ui.as_str()),
+                ("LLVM_PROFILE_FILE", "/fx/build/w/profiles/%p.profraw"),
+            ]
+        );
     }
 
     #[cfg(unix)]

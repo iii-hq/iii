@@ -65,9 +65,15 @@ pub const SEALED_ENGINE_FUNCTIONS: [&str; 14] = [
 ];
 
 /// The configuration calls a sealed connection may make, in `default` and of its own entry
-/// only (`id` = `III_CONFIG_NAME`): read it, and seed its default.
-pub const SEALED_OWN_CONFIGURATION_CALLS: [&str; 2] =
-    ["configuration::get", "configuration::ensure"];
+/// only (`id` = `III_CONFIG_NAME`): read it, seed its default, and write it. A write holds
+/// only the references of `config_override` ([`crate::FX_SEAL_CONFIG_REFERENCE`]), and not
+/// through a queue. `configuration::register` and `configuration::migrate` stay closed: a
+/// worker seeds through `ensure`, and Compose migrates an entry before the start.
+pub const SEALED_OWN_CONFIGURATION_CALLS: [&str; 3] = [
+    "configuration::get",
+    "configuration::ensure",
+    "configuration::set",
+];
 
 /// A live binding needs a continuous [`SEAL_EVENTS`] page at least this often.
 pub const SEAL_LEASE_MS: u64 = 10_000;
@@ -252,13 +258,15 @@ pub struct SealArmRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fx: Option<Value>,
     /// The guest's `III_CONFIG_NAME`. The bound connection may reach this one configuration
-    /// entry, and no other: `configuration::get` and `configuration::ensure` with this `id`,
-    /// and an observer of `configuration::on-updated` held to its events.
+    /// entry, and no other: `configuration::get`, `configuration::ensure` and
+    /// `configuration::set` with this `id`, and an observer of `configuration::on-updated` held
+    /// to its events. Not the name of an engine module.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_name: Option<String>,
     /// The strings of the operator's `config_override` that hold a `${VAR}` reference, at their
     /// paths. A `configuration::get` of the entry by the bound connection is refused when the
-    /// value holds any other reference. Absent: no reference expands.
+    /// value holds any other reference, and a `configuration::set` of a value that holds any
+    /// other. Absent: no reference expands, and a value with a reference is not written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_references: Option<Vec<crate::ConfigReference>>,
 }

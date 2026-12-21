@@ -1794,7 +1794,12 @@ impl EngineFunctionsWorker {
         let fx = match fx {
             Ok(fx) => fx,
             Err(reason) => {
-                let name = input.name.as_deref().unwrap_or("<unnamed>");
+                // The reason can quote the worker's own keys and values.
+                let reason: String = reason
+                    .chars()
+                    .filter(|c| !is_unsafe_display_char(*c))
+                    .collect();
+                let name = worker_name.as_deref().unwrap_or("<unnamed>");
                 tracing::warn!(%worker_id, worker = %name, %reason, "fx: bad `fx`; registration refused, connection closed");
                 if let Ok(uuid) = uuid::Uuid::parse_str(&worker_id) {
                     self.engine.cancel_namespace_grace_timer(&uuid);
@@ -1824,7 +1829,7 @@ impl EngineFunctionsWorker {
                 message: format!(
                     "namespace is empty: worker '{}' declared {:?}. Give it a name, or omit \
                      the field to register in '{}'.",
-                    input.name.as_deref().unwrap_or("<unnamed>"),
+                    worker_name.as_deref().unwrap_or("<unnamed>"),
                     input.namespace.as_deref().unwrap_or_default(),
                     crate::protocol::DEFAULT_NAMESPACE
                 ),
@@ -3980,6 +3985,38 @@ mod tests {
                     .is_none(),
                 "{frame}: the held function is not registered"
             );
+        }
+    }
+
+    /// The refusal of a bad `fx` names the worker by its sanitized name: no
+    /// control or bidi character of the raw name reaches the message.
+    #[tokio::test]
+    async fn register_worker_refuses_a_bad_fx_with_the_sanitized_name() {
+        let (engine, module) = setup_engine_and_module();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let worker = crate::worker_connections::WorkerConnection::new(tx);
+        engine.worker_registry.register_worker(worker.clone());
+        let input: RegisterWorkerInput = serde_json::from_value(serde_json::json!({
+            "_caller_worker_id": worker.id.to_string(),
+            "name": "no\u{1b}[31mtes\u{202e}",
+            "fx": { "ceiling": "self-declared", "x\u{1b}[2J\u{202e}y": 1 },
+        }))
+        .unwrap();
+        match module.register_worker(input).await {
+            FunctionResult::Failure(error) => {
+                assert_eq!(error.code, "INVALID_FX");
+                assert!(
+                    error.message.contains("worker 'no[31mtes'"),
+                    "{:?}",
+                    error.message
+                );
+                assert!(
+                    error.message.contains("x[2Jy") && !error.message.contains('\u{1b}'),
+                    "{:?}",
+                    error.message
+                );
+            }
+            _ => panic!("expected a failure"),
         }
     }
 

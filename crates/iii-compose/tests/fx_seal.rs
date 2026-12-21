@@ -122,6 +122,11 @@ impl Case {
         let interface = self.interface(document);
         let env = self.env();
         let config = self.field("config").cloned().unwrap_or(json!({}));
+        // Without a stored value of the entry, the configuration is its own grant source.
+        let grant_config = self
+            .field("grant_config")
+            .cloned()
+            .unwrap_or_else(|| config.clone());
         let operator_config = self.field("operator_config").cloned().unwrap_or(json!({}));
         let compose_dir = self
             .field("compose_dir")
@@ -144,6 +149,7 @@ impl Case {
             ceiling: self.ceiling(),
             env: &env,
             config: &config,
+            grant_config: &grant_config,
             operator_config: &operator_config,
             paths: PathBase {
                 compose_dir: &compose_dir,

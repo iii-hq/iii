@@ -129,7 +129,9 @@
 //!   developer is followed) or of its build
 //!   ([`HostCoverage::with_build_files`]). A name with a `..` part resolves
 //!   on the host, links too: the real file must be in the real folder, or a
-//!   file of the build. Another name (also one with an empty or `.` part or
+//!   file of the build. The exact absolute name of a Rust file of the build
+//!   (cargo names a path dependency so) is its real path from the real
+//!   folder: `../crates/x/src/lib.rs`; another absolute name is left out. Another name (also one with an empty or `.` part or
 //!   a NUL) leaves the data out with a note: the LLVM archive, or the Go
 //!   folders of the snapshot. The promise is per name: the host checks each
 //!   name before it opens that file. Go checks each name of a snapshot
@@ -157,7 +159,7 @@ pub mod shims;
 
 use serde::{Deserialize, Serialize};
 
-pub use build::{BuildAdditions, BuildFile, GoBuild, RustBuild, build_additions};
+pub use build::{BuildAdditions, BuildFile, COVERAGE_CRATES, GoBuild, RustBuild, build_additions};
 pub use host::{ARCHIVE_BUDGET, GoTotals, HostCoverage, LINES_BUDGET, go_lines, llvm_lines};
 pub use snapshot::{
     FileTotal, Lines, Snapshot, is_fx_file, result, skip_line, source_lines, without_fx,

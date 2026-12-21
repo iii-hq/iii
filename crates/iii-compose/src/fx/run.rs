@@ -23,9 +23,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::path::Path;
 
 use iii_fx_coverage::{FileTotal, Snapshot, Tool};
-use iii_fx_scan::{Call, Inferred, Observer, START, Scan, Schemas};
+use iii_fx_scan::{Call, Inferred, Observer, START, Scan, Schemas, Unread};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -427,6 +428,37 @@ pub struct Read {
     pub compose: Given,
     /// What its `cases.json` gives to it: the target only.
     pub test: Given,
+    /// The lines of its functions that are no code (see [`no_code_lines`]).
+    pub no_code: NoCode,
+}
+
+/// {file: the lines that are no code}.
+pub type NoCode = BTreeMap<String, BTreeSet<u32>>;
+
+/// The lines of the functions of the scan in `folder` that are no code, as
+/// the coverage reads a line ([`iii_fx_coverage::skip_line`]): blank, a
+/// comment, or only closing brackets (`})`). A file that the check cannot
+/// read has none.
+pub fn no_code_lines(folder: &Path, functions: &Handlers) -> NoCode {
+    let mut texts: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut out = NoCode::new();
+    for (file, first, last) in functions.values().flatten() {
+        let lines = texts.entry(file.as_str()).or_insert_with(|| {
+            std::fs::read_to_string(folder.join(file))
+                .map(|text| iii_fx_coverage::source_lines(&text))
+                .unwrap_or_default()
+        });
+        for n in (*first).max(1)..=*last {
+            let Some(line) = lines.get(n - 1) else {
+                break;
+            };
+            let code = line.trim();
+            if code.is_empty() || iii_fx_coverage::skip_line(code) {
+                out.entry(file.clone()).or_default().insert(n as u32);
+            }
+        }
+    }
+    out
 }
 
 /// What the check knows before the run: the target, its types with their
@@ -464,6 +496,10 @@ pub struct Plan {
     /// The configuration entry of the target (`III_CONFIG_NAME`): the one entry that
     /// the seal opens to it.
     pub config_name: String,
+    /// The registrations of the target whose code the scan cannot read.
+    pub unread: Vec<Unread>,
+    /// The lines of the functions of the target that are no code.
+    pub no_code: NoCode,
 }
 
 impl Plan {
@@ -532,6 +568,8 @@ impl Plan {
             plan.laws = scan.laws.clone();
             plan.inferred = scan.inferred.clone();
             plan.schemas = scan.schemas.clone();
+            plan.unread = scan.unread.clone();
+            plan.no_code = read[at].no_code.clone();
         }
         plan
     }

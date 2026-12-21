@@ -17,7 +17,10 @@ pub enum EarnedGrade {
     Unknown = 0,
     /// The author of the worker says so.
     SelfDeclared = 1,
-    /// The check read every effect of the function in its code.
+    /// The check read the code of the function: each thing that a line that ran
+    /// did has a type, and a line that did not run has the types of its worker
+    /// (a function with no item, or of a worker that states none, gets `unknown`
+    /// for it).
     Declared = 2,
     /// Declared, and a test ran every line of the function.
     Confirmed = 3,
@@ -68,7 +71,10 @@ pub fn run_grade(entry: EarnedGrade, ceiling: EarnedGrade, sealed: bool) -> Earn
 pub enum PolicyGrade {
     /// The author of the worker says so.
     SelfDeclared = 1,
-    /// The check read every effect of the function in its code.
+    /// The check read the code of the function: each thing that a line that ran
+    /// did has a type, and a line that did not run has the types of its worker
+    /// (a function with no item, or of a worker that states none, gets `unknown`
+    /// for it).
     Declared = 2,
     /// Declared, and a test ran every line of the function.
     Confirmed = 3,

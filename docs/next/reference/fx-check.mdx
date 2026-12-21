@@ -148,6 +148,73 @@ The scan finds each function of the worker by its registration call or by its `f
 lines of its handler, and of each local function that the handler names, are the lines of the
 function: its types, its calls, and its grade.
 
+- The code of a Rust worker is the code of its folder and of its local path dependencies, and of
+  theirs in turn: `iii-console-ui = { path = "../crates/console-ui" }` in `[dependencies]` or a
+  `[target.*.dependencies]` table, or `{ workspace = true }` with a `path` in
+  `[workspace.dependencies]` of the workspace root (`package.workspace`, else the first folder above
+  with `[workspace]`). The scan reads the `.rs` files of the folder of each one, without its build
+  script, its binaries (`src/main.rs`, `src/bin/`, `package.build`, each `[[bin]]` `path`), a
+  package in a folder below it, and a package of the library
+  [`worker-clients`](#the-library-worker-clients). It does not read a dev- or build-dependency, a
+  registry or git dependency, a package of the SDK (`iii-sdk`, `iii-helpers`, `iii-observability`),
+  a folder that the scan skips on the way from the worker (`vendor`, `examples`, `tests`, a hidden
+  folder), or a folder or a file whose real path (links followed) is out of the repository of the
+  worker: the first folder at or above the worker with a `.git`. A worker in no repository reads no
+  path dependency. A Cargo.toml that links out of the repository is not read. A dependency in the
+  worker folder is code of the worker; its path dependencies are read. At most 64 dependency
+  folders. A constant has the value of its own crate first. Code of a dependency reaches the code of
+  its own crate and of its path dependencies, and a method of an `impl` of a trait that it can see;
+  not the worker's other code. A dependency that uses a crate that the scan does not read reaches
+  all code. A file of a dependency has the path of its real file from the
+  real worker folder: `../crates/console-ui/src/lib.rs`. A module named `tests` or `test`, or under
+  `#[cfg(test)]`, is test code.
+- The id of a registration, and of a call to another function, is a fixed text, a constant, or a
+  parameter of a helper whose callers pass one. A caller can pass its own parameter on to another
+  helper, up to 8 helpers: `register(ctx, "kanban::ticket::update", update)` calls
+  `register_with(ctx, id, None, handler)`, which calls `register_function(id, ..)`. The call with
+  the fixed text is then the handler: the lines of the function start there.
+- The id of a Rust registration can also be a `format!` of fixed texts, constants, and one
+  parameter of its function, as a helper's id: `format!("{worker}::configuration-id")`, with
+  `{name}`, `{}`, `{0}`, or `name = value`, and no spec (`{w:?}`). The caller's call is the handler
+  when the handler is a parameter of the function (`RegisterFunction::new(handler)`), else the
+  handler stays. A parameter that no caller passes, or that a `let` or an assignment gives another
+  value before the `format!` or before a helper passes it on (not `let worker = worker.into()`), is
+  not known. Each id of a private registration is private. Or a field of `self`
+  (`self.id`, or a name of `let Self { id, .. } = self`): its ids are the values that the code
+  gives that field of the type of the `impl` in the same crate, in `Type { id: value }`,
+  `Self { id: value }`, and `self.id = value` (a later `let` of the name is not known), each one a fixed text, a constant, a `format!` as above, or a parameter whose
+  callers pass one. Then the handler of the registration is the code of each id:
+  `ConsoleUi::new("state")` with `content_function_id: format!("{worker}::ui-content")` gives
+  `state::ui-content`. A value that the scan cannot read makes the id of the registration one that
+  the scan cannot read, also with the ids that it reads.
+- A comment between the arguments of a call, or between the parameters of a function, is not an
+  argument or a parameter.
+- Rust has no default parameter: a call with another number of arguments than the helper has
+  parameters is a call of another function of the same name. A method called by its path,
+  `Type::f(&x, ..)`, has its `self` as the first argument.
+- The check grades only code that the scan reads. A function that the worker registered in the run
+  is `unknown`, with an ERROR of the function, in each of these cases:
+
+| Case                                                                                                                                                                                | ERROR                                                                                                                                                                                                                |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The scan found no registration and no `fn` definition of its id: code that the scan does not read or the SDK registers it (`createStream`), its id is made at run time, or a build tool renamed it | `<id>: the check found no registration of it in the code that the scan reads`, then `(the scan cannot read the id at src/questions.rs:686, ...)`, or ``: a build tool renamed the function of `fn` at worker.ts:81`` |
+| Its handler is no function that the scan finds: a name of another crate or package, or a default export under another name                                                          | ``<id>: <file>:<line>: the check cannot read its code: its handler `other_crate::handle` is no function that the scan finds in the worker``                                                                          |
+| A Rust call through a field that holds a function: `(ctx.save)(x)`                                                                                                                  | ``<id>: <file>:<line>: the check cannot read its code: it calls the function that `ctx.save` holds, which the scan does not follow``                                                                                 |
+| A line of the function did not run, no case calls it, or the run measured no coverage of it; and the worker states no effect type                                                   | `<id>: <why>, and the worker states no effect type: the check cannot read what its code does`                                                                                                                        |
+| The same; and the function has no item, in a worker that states effect types                                                                                                        | `<id>: <why>, and the check found no effect in its code: the check cannot read what its code does`                                                                                                                   |
+
+`<why>` is `src/store.rs:320 did not run`, `src/lazy.rs is not in the coverage`,
+`no case calls it (src/store.rs:320 did not run)`, `no case calls it`, or
+`the run measured no coverage of it`. Here a line ran when a case of the function, or the start, ran
+it: a line of code that only the case of another function ran did not run. A line that ran in part
+ran. A line with no code (blank, a comment, or only closing brackets such as `})`) is not counted.
+The line is in the code that the fewest functions reach: the function's own code before a helper
+that many functions share.
+
+A function of a worker that states effect types, with an item, keeps `declared` for a line that did
+not run: its types state what its code does (see [Limits](#limits)). A function that another ERROR
+names gets no second one.
+
 | Language               | Registration call                                    | `fn` definition                                                                                                                                                              |
 | ---------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | JavaScript, TypeScript | `iii.registerFunction('orders::create', handler)`    | `fn(async function create(p) {...})`, `fn(create, options)`; `fn` from `import { fn } from 'iii-sdk'`, with `as`, or `iii.fn` from `import * as iii from 'iii-sdk'`          |
@@ -198,7 +265,8 @@ The id of an `fn` definition:
   gives `create2` to `function create` when another `create` is in scope, and a minifier changes the
   names. When the worker does not register the id that the scan infers from the name, the check
   gives a warning on the line of the definition. The warning names each registered id that is the
-  inferred id with a number after it:
+  inferred id with a number after it. The registered function is `unknown`, with an ERROR (see the
+  table above):
 
 ```text
 worker.ts:81: the worker did not register orders::create, the id that `fn` infers from the name of the function. It registered orders::create2. A build tool can rename the function: set `function_id`, or keep the names (`keepNames` in esbuild).
@@ -282,12 +350,13 @@ manifest of each `path://` worker of the run is read the same way.
 A function that an ERROR names keeps the items that the check knows. The thing with no type is not
 an item.
 
-| ERROR                                     | The functions that it makes `unknown`                                  |
-| ----------------------------------------- | ---------------------------------------------------------------------- |
-| A thing with no type on a line that ran   | The function of the case. At the start: each function.                 |
-| A type that the check cannot read         | The functions that reach the type. A type of the start: each function. |
-| A `Call` type that names another function | The functions that reach the call.                                     |
-| A refused client                          | Each function.                                                         |
+| ERROR                                                                                                            | The functions that it makes `unknown`                                  |
+| ---------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| A thing with no type on a line that ran                                                                          | The function of the case. At the start: each function.                 |
+| A type that the check cannot read                                                                                | The functions that reach the type. A type of the start: each function. |
+| A `Call` type that names another function                                                                        | The functions that reach the call.                                     |
+| A refused client                                                                                                 | Each function.                                                         |
+| Code of the function that the scan cannot read (see [The functions of the source](#the-functions-of-the-source)) | The function.                                                          |
 
 #### Schemas from TypeScript types
 
@@ -437,8 +506,11 @@ other entry and each other namespace of these calls, and gives the rule of the f
 
 The own entry is `III_CONFIG_NAME` of the worker in the run: the `env` of `cases.json`, else
 `config_name` of the compose entry, else the container key. See [The compose run](#the-compose-run).
-The check does not read the value of a call: a `configuration::ensure` of the own entry whose
-`initial_value` holds a `${VAR}` reference gets no warning, and the engine refuses it.
+The check does not read the value or the action of a call: a `configuration::ensure` of the own
+entry whose `initial_value` holds a `${VAR}` reference, a `configuration::set` of the own entry
+whose `value` holds a reference that `config_override` does not hold, and a `configuration::set`
+or `configuration::ensure` of the own entry through a queue get no warning, and the engine refuses
+each of them.
 
 ```text
 orders::create calls configuration::register: a sealed worker cannot call it (FORBIDDEN at run time).
@@ -840,6 +912,16 @@ panic, and a failure before the first log remove the check's folder.
 | `build.prebuild` in a manifest                                                                                                                                                                                                                                                      | `FX_BAD_REQUEST`.                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | A local path dependency of Go, JavaScript, Python                                                                                                                                                                                                                                   | A warning. Its code is not in `source`.                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | A `package://` worker that is not in the run                                                                                                                                                                                                                                        | Its `interface.json` is not read: a call to one of its functions gets an `unknown` item.                                                                                                                                                                                                                                                                                                                                                                                        |
+| The scan reads the code of the worker folder and of its Rust path dependencies in its repository (see [The functions of the source](#the-functions-of-the-source)). It does not read a local package of Go, JavaScript, or Python, a Rust dependency out of the repository, or another package | A call or a type in that code is not read. A function that it registers is `unknown`. The VM run sees what that code does on a line that ran, and not on a line that did not run.                                                                                                                                                                                                                                                                                               |
+| A Rust path dependency                                                                                                                                                                                                                                                      | The build instruments the members of the worker's workspace (`RUSTC_WORKSPACE_WRAPPER`), and the path dependencies that the scan reads (`RUSTC_WRAPPER` `rustc-coverage-paths`: a crate whose real manifest folder is one of them; no registry or git crate). Their lines are in the coverage by their path from the worker folder, `../crates/console-ui/src/lib.rs`: the host keeps a name out of the worker folder only when it is the exact real path of a `.rs` file of the build. A crate that the scan does not read is not in the coverage: a function with its code and no item is `unknown`. |
+| A function that the code calls through a value that the handler does not name: a variable (`let f = ctx.save; f(x)`), a map of handlers, a member of an object (`ctx.save(x)` with `{ save: saveFile }` in JavaScript, Python, Go)                                                  | The scan does not follow the call: the function that it calls is not code of the function that calls it, and there is no ERROR. A function with no item whose own lines all ran is `confirmed`. The called function is code of the start when the start names it as a value (Rust: an argument, a field, `let`, an assignment). A Rust call through a field in parentheses, `(ctx.save)(x)`, is an ERROR (see [The functions of the source](#the-functions-of-the-source)).     |
+| An operation with no type (a file, a connection, a process) on a line that did not run, in a function with an item, in a worker that states effect types                                                                                                                            | The check does not see it, and the function stays `declared`. A case that runs the line sees it: an ERROR. A sealed run refuses what the types do not name.                                                                                                                                                                                                                                                                                                                     |
+| An id that passes through more than 8 helpers                                                                                                                                                                                                                                       | The scan cannot read it.                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| An engine call in a Rust macro (`tokio::try_join!(iii.call(..))`), or with a request in a variable (`iii.call(request)` in JavaScript or Python)                                                                                                                                    | The scan does not find the call: it is not an item. The VM run records it when its line runs.                                                                                                                                                                                                                                                                                                                                                                                   |
+| A name of another crate (`use other_crate::handle`) that a local function also has                                                                                                                                                                                                  | The scan finds a function by its name: the code is the local function.                                                                                                                                                                                                                                                                                                                                                                                                          |
+| A line that ran in part, as `if rare { write(..) }` on one line                                                                                                                                                                                                                     | It counts as a line that ran: for `confirmed`, and for the ERRORs of [The functions of the source](#the-functions-of-the-source).                                                                                                                                                                                                                                                                                                                                               |
+| A line that only the case of another function ran, or a file of the function that the coverage does not have                                                                                                                                                                        | `confirmed` counts it as code that ran. The ERRORs of [The functions of the source](#the-functions-of-the-source) do not.                                                                                                                                                                                                                                                                                                                                                       |
+| Code of a path dependency that a function calls (a crate of `../crates`, a local package)                                                                                                                                                                                           | Its calls and types are no items of the function that calls it: that function can be `declared` or `confirmed` without them.                                                                                                                                                                                                                                                                                                                                                    |
 | The scan of calls through the library reads a branch (`if`, `try`, a loop) as a step of the text                                                                                                                                                                                    | A name bound again in a branch is bound again after it on each path: a call through the library after it is not read. The VM run still records the call.                                                                                                                                                                                                                                                                                                                        |
 | One VM of 2048 MiB per worker of the run, and a builder VM of 8192 MiB during the Rust builds                                                                                                                                                                                       | A run of many workers needs that memory on the host.                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | A jail has no memory or CPU limit (no cgroup): its `memory_mb` caps only the size of `/tmp`, `/run`, and `/dev/shm`, and its `cpus` is not enforced                                                                                                                                 | A worker or a Rust build in a jail can take all the memory and CPU of the host.                                                                                                                                                                                                                                                                                                                                                                                                 |

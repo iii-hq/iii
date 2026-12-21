@@ -66,8 +66,9 @@ impl GoBuild {
 }
 
 /// Rust: a C object linked into the binary, and `-C instrument-coverage` on the
-/// crates of the worker's workspace only (`RUSTC_WORKSPACE_WRAPPER`): the
-/// coverage is of the worker's code, and the data stays small.
+/// crates of the worker's workspace (`RUSTC_WORKSPACE_WRAPPER`), and on its
+/// path dependencies ([`RustBuild::with_path_dependencies`]): the coverage is of
+/// the worker's code, and the data stays small.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustBuild {
     /// Go into the build folder: `coverage.c`, and the wrapper `rustc-coverage`.
@@ -84,7 +85,40 @@ pub struct RustBuild {
     pub binary: PathBuf,
 }
 
+/// The env key of the real folders of the path dependencies that
+/// `rustc-coverage-paths` instruments, one on each line.
+pub const COVERAGE_CRATES: &str = "III_FX_COVERAGE_CRATES";
+
 impl RustBuild {
+    /// The build that also instruments the crates in `folders` (real paths of
+    /// the build machine): the path dependencies of the worker that are not
+    /// members of its workspace. A second wrapper, `RUSTC_WRAPPER`, adds
+    /// `-C instrument-coverage` to those crates only; no registry or git crate.
+    /// With no folder, the build is the same.
+    pub fn with_path_dependencies(mut self, build: &Path, folders: &[String]) -> Self {
+        // One folder on each line: a folder with a newline in its name is not instrumented.
+        let folders: Vec<&str> = folders
+            .iter()
+            .map(String::as_str)
+            .filter(|folder| !folder.is_empty() && !folder.contains('\n'))
+            .collect();
+        if folders.is_empty() {
+            return self;
+        }
+        self.files.push(BuildFile {
+            name: "rustc-coverage-paths",
+            content: shims::RUSTC_COVERAGE_PATHS_WRAPPER,
+            executable: true,
+        });
+        self.env.push((
+            "RUSTC_WRAPPER".to_string(),
+            format!("{}/rustc-coverage-paths", build.display()),
+        ));
+        self.env
+            .push((COVERAGE_CRATES.to_string(), folders.join("\n")));
+        self
+    }
+
     /// `cargo rustc --release <cargo_options> --bin <bin> -- -C
     /// link-arg=<coverage.o>`, in the worker's folder, with [`RustBuild::env`].
     pub fn command(&self, cargo_options: &[String]) -> Vec<String> {
@@ -187,6 +221,127 @@ mod tests {
                 "/b/w",
                 "."
             ]
+        );
+    }
+
+    #[test]
+    fn path_dependencies_add_a_second_wrapper() {
+        let Some(BuildAdditions::Rust(rust)) = build_additions(Tool::Llvm, Path::new("/b"), "w")
+        else {
+            panic!("no Rust additions");
+        };
+        assert_eq!(
+            rust.clone().with_path_dependencies(Path::new("/b"), &[]),
+            rust
+        );
+        // A folder with a newline would be two lines of the list: not instrumented.
+        assert_eq!(
+            rust.clone()
+                .with_path_dependencies(Path::new("/b"), &["/r/x\n/r/sdk".to_string()]),
+            rust
+        );
+        let more = rust.with_path_dependencies(
+            Path::new("/b"),
+            &["/r/crates/a".to_string(), "/r/crates/b".to_string()],
+        );
+        let names: Vec<_> = more.files.iter().map(|f| (f.name, f.executable)).collect();
+        assert_eq!(
+            names,
+            [
+                ("coverage.c", false),
+                ("rustc-coverage", true),
+                ("rustc-coverage-paths", true)
+            ]
+        );
+        assert_eq!(
+            more.env[1..],
+            [
+                (
+                    "RUSTC_WORKSPACE_WRAPPER".to_string(),
+                    "/b/rustc-coverage".to_string()
+                ),
+                (
+                    "RUSTC_WRAPPER".to_string(),
+                    "/b/rustc-coverage-paths".to_string()
+                ),
+                (
+                    COVERAGE_CRATES.to_string(),
+                    "/r/crates/a\n/r/crates/b".to_string()
+                ),
+            ]
+        );
+    }
+
+    /// The wrapper adds `-C instrument-coverage` to a crate whose real folder
+    /// is listed (also through a link), and to no other crate or probe.
+    #[cfg(unix)]
+    #[test]
+    fn the_paths_wrapper_instruments_only_the_listed_crates() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let wrapper = root.join("rustc-coverage-paths");
+        std::fs::write(&wrapper, shims::RUSTC_COVERAGE_PATHS_WRAPPER).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for name in ["listed", "other", "listed-x"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        symlink(root.join("listed"), root.join("alias")).unwrap();
+        let list = format!(
+            "{}\n{}",
+            root.join("a b").display(),
+            root.join("listed").display()
+        );
+        let run_in = |manifest: Option<PathBuf>, args: &[&str]| -> String {
+            let mut command = std::process::Command::new(&wrapper);
+            command
+                .arg("echo")
+                .args(args)
+                .current_dir(root.join("listed"))
+                .env(COVERAGE_CRATES, &list)
+                .env_remove("CARGO_MANIFEST_DIR");
+            if let Some(manifest) = manifest {
+                command.env("CARGO_MANIFEST_DIR", manifest);
+            }
+            let out = command.output().unwrap();
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .trim_end()
+                .to_string()
+        };
+        let run = |manifest: &str, args: &[&str]| run_in(Some(root.join(manifest)), args);
+        let crate_args = ["--crate-name", "x", "src/lib.rs"];
+        assert_eq!(
+            run("listed", &crate_args),
+            "--crate-name x src/lib.rs -C instrument-coverage"
+        );
+        assert_eq!(
+            run("alias", &crate_args),
+            "--crate-name x src/lib.rs -C instrument-coverage"
+        );
+        assert_eq!(run("other", &crate_args), "--crate-name x src/lib.rs");
+        assert_eq!(run("listed-x", &crate_args), "--crate-name x src/lib.rs");
+        assert_eq!(run("missing", &crate_args), "--crate-name x src/lib.rs");
+        assert_eq!(run("listed", &["-vV"]), "-vV");
+        // No CARGO_MANIFEST_DIR (a `--print` probe): not the folder it runs in.
+        assert_eq!(run_in(None, &crate_args), "--crate-name x src/lib.rs");
+        assert_eq!(
+            run_in(Some(PathBuf::new()), &crate_args),
+            "--crate-name x src/lib.rs"
+        );
+        // A folder with a newline in its name is no line of the list.
+        let split = root.join(format!("x\n{}", root.join("listed").display()));
+        std::fs::create_dir_all(&split).unwrap();
+        assert_eq!(
+            run_in(Some(split), &crate_args),
+            "--crate-name x src/lib.rs"
+        );
+        // A real folder whose name ends with a newline is not the listed folder.
+        let trailing = root.join("listed\n");
+        std::fs::create_dir_all(&trailing).unwrap();
+        assert_eq!(
+            run_in(Some(trailing), &crate_args),
+            "--crate-name x src/lib.rs"
         );
     }
 

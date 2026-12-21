@@ -244,8 +244,9 @@ its first build installs its dependencies.
 - `~/.iii/lib/iii-init`.
 - `~/.iii/rootfs/` and `~/.iii/images/`, left by releases before 0.25.
 
-Keep the rest of `~/.iii/lib/`: `sandbox-libkrun` still loads `libkrunfw` from there. Keep the rest
-of `~/.iii/cache/` too. It holds pulled images, where 0.25 put them, so those are not pulled again.
+Keep the rest of `~/.iii/lib/`: on Linux, `sandbox-libkrun` still loads `libkrunfw` from there (on
+macOS the guest kernel is linked into the adapter). Keep the rest of `~/.iii/cache/` too. It holds
+pulled images, where 0.25 put them, so those are not pulled again.
 
 The state is now in `~/.iii/sandbox/workers/<vm_id>/`, owned by the adapter. Compose deletes it
 when you remove the VM container, also after `compose::down`: it starts the declared adapter for

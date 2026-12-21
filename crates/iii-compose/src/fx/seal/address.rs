@@ -22,30 +22,36 @@ use crate::fx::places::{self, AddressProblem};
 pub(super) enum Origin {
     /// The author: written in the type.
     Fixed,
-    /// The author: the type's default, or a value of the configuration that the operator did
-    /// not set (a package default, or a value stored at run time).
+    /// The author: the type's default, or a package default that the operator did not set.
+    /// A value stored at run time never places a grant ([`Values::new`]).
     Default,
     /// The operator: the container env, or the configuration override of the compose file.
     Operator,
 }
 
-/// The values a key can read: the container env and the execution configuration, and the part
-/// of that configuration the operator set.
+/// The values a key can read: the container env and the execution configuration, that
+/// configuration without its stored value, and the part of it the operator set.
 pub(super) struct Values<'a> {
     env: &'a BTreeMap<String, String>,
     config: Config,
+    grant_config: Config,
     operator_config: Config,
 }
 
 impl<'a> Values<'a> {
+    /// `config` is what the worker reads; `grant_config` is the same without the stored value
+    /// of the entry. A configuration key gives a value only when both give the same one, after
+    /// the type's default: else [`DiagnosticCode::StoredValue`].
     pub fn new(
         env: &'a BTreeMap<String, String>,
         config: &serde_json::Value,
+        grant_config: &serde_json::Value,
         operator_config: &serde_json::Value,
     ) -> Self {
         Self {
             env,
             config: Config::new(config),
+            grant_config: Config::new(grant_config),
             operator_config: Config::new(operator_config),
         }
     }
@@ -74,9 +80,17 @@ impl<'a> Values<'a> {
                 .env
                 .get(name)
                 .map(|value| (value.clone(), Origin::Operator)),
-            KeyRef::Config(dotted) => match self.config.text_at(dotted)? {
-                None => None,
-                Some(value) => {
+            KeyRef::Config(dotted) => match self.config.text_at(dotted) {
+                // The stored value changes what the key reads: the worker would use a value
+                // that no operator or author source gives.
+                read if effective(&read, default)
+                    != effective(&self.grant_config.text_at(dotted), default) =>
+                {
+                    return Err(DiagnosticCode::StoredValue);
+                }
+                Err(code) => return Err(code),
+                Ok(None) => None,
+                Ok(Some(value)) => {
                     let set = self.operator_config.text_at(dotted).ok().flatten();
                     let origin = if set.as_ref() == Some(&value) {
                         Origin::Operator
@@ -118,6 +132,15 @@ impl<'a> Values<'a> {
         };
         Ok((sealable(host, port)?, defaulted))
     }
+}
+
+/// What a configuration key reads, the type's default applied: an absent key reads the default.
+fn effective(
+    read: &Result<Option<String>, DiagnosticCode>,
+    default: Option<&str>,
+) -> Result<Option<String>, DiagnosticCode> {
+    read.clone()
+        .map(|value| value.or_else(|| default.map(str::to_string)))
 }
 
 /// A configuration: its leaves, as the check reads them ([`places::leaves`]), and the dotted

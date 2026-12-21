@@ -1,0 +1,44 @@
+{
+  "about": "A trusted author: the stored entry sets a folder key that config_override and the package do not; no grant from it.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::g",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "write",
+            "name": "w:Data",
+            "place": {
+              "folder": "/srv/CANARY-recorded",
+              "config": "data.dir",
+              "default": "data"
+            },
+            "grade": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "config": {
+    "data": {
+      "dir": "/home/op"
+    }
+  },
+  "grant_config": {},
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "stored_value",
+        "function": "w::g",
+        "item": 0,
+        "effect": "w:Data",
+        "key": {
+          "config": "data.dir"
+        }
+      }
+    ]
+  }
+}

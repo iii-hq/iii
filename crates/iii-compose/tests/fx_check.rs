@@ -403,7 +403,7 @@ async fn each_fixture_through_the_function_writes_the_interface_of_the_demo() {
         assert_eq!(result["list"], list, "{worker}: the list");
         let check: Value = fixture.json("check.json");
         assert_eq!(result["warnings"], check["warnings"], "{worker}: warnings");
-        assert_eq!(result["errors"], serde_json::json!([]), "{worker}: errors");
+        assert_eq!(result["errors"], check["errors"], "{worker}: errors");
         assert_eq!(
             result["boundary"],
             Value::Null,
@@ -541,7 +541,17 @@ async fn an_error_makes_its_function_unknown_and_the_file_is_written() {
     .await
     .expect("a result, not an error");
     let error = "state::set: write of the file /work/x.log: seen, no type on a line that ran";
-    assert_eq!(result["errors"], serde_json::json!([error]));
+    // The other ERRORs of the fixture: the code that the check did not read (see check.json).
+    let mut errors = vec![Value::from(error)];
+    errors.extend(
+        Fixture::new("state").json::<Value>("check.json")["errors"]
+            .as_array()
+            .expect("errors")
+            .iter()
+            .filter(|e| !e.as_str().is_some_and(|e| e.starts_with("state::set:")))
+            .cloned(),
+    );
+    assert_eq!(result["errors"], Value::Array(errors));
     assert_eq!(result["changed"], true);
 
     let wanted = entries(
@@ -620,7 +630,8 @@ async fn an_engine_call_that_the_seal_never_opens_is_a_warning() {
         "state::get calls configuration::get with the id `secrets`: a sealed worker can call it only with its own configuration id `state` (FORBIDDEN at run time).".into(),
     ]);
     assert_eq!(result["warnings"], Value::Array(wanted));
-    assert_eq!(result["errors"], serde_json::json!([]));
+    // The warnings add no ERROR: the ERRORs of the fixture stay.
+    assert_eq!(result["errors"], check["errors"]);
     let written = std::fs::read_to_string(folder.join("interface.json")).expect("written");
     let golden = Fixture::new("state")
         .text("interface.json")
@@ -827,7 +838,7 @@ async fn a_relative_path_starts_at_the_folder_of_the_file_a_link_names() {
 // ---------------------------------------------------------------------------
 
 /// The SHA-256 of the golden `interface.json` of `state`: no test changes it.
-const STATE_GOLDEN: &str = "16affcb1d483bc3a689fdc4168fd6c87e0152149d777fa1c8ab4d66b19eae528";
+const STATE_GOLDEN: &str = "327d180fac57d498de8363db99c3919e26c6443abb7504a93474f4229411b690";
 
 /// A bench that must not run: a relinked check runs no case and starts no VM.
 struct NoRun;
@@ -910,7 +921,10 @@ async fn verify_of_the_same_bytes_passes_and_writes_nothing() {
     assert_eq!(result["changed"], false);
     // The fixture folder has no source: its `source` is not the folder's, and the cases ran.
     assert_eq!(result["relinked"], false);
-    assert_eq!(result["errors"], serde_json::json!([]));
+    assert_eq!(
+        result["errors"],
+        Fixture::new("state").json::<Value>("check.json")["errors"]
+    );
     let after = std::fs::read(folder.join("interface.json")).expect("the file");
     assert_eq!(sha256(&after), STATE_GOLDEN);
 }

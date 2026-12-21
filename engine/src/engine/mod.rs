@@ -716,6 +716,15 @@ fn restricted_http_refusal() -> ErrorBody {
     )
 }
 
+/// Calls the calls record never holds, direct or through an observer: its own
+/// (reading the record does not change it), the fx check, and the seal control,
+/// which carries the control secret.
+fn never_recorded(namespace: &str, function_id: &str) -> bool {
+    function_id.starts_with(calls_record::OWN_PREFIX)
+        || fx_check::is_fx_check(namespace, function_id)
+        || iii_sandbox_contract::SEAL_CONTROL_FUNCTIONS.contains(&function_id)
+}
+
 fn resolve_registration_id(worker: &WorkerConnection, id: &str) -> String {
     if let Some(prefix) = worker
         .session
@@ -1230,12 +1239,7 @@ impl Engine {
         caller: Option<&crate::protocol::Caller>,
         allow_mock: bool,
     ) -> bool {
-        if !self.calls.is_on()
-            || function_id.starts_with(calls_record::OWN_PREFIX)
-            || fx_check::is_fx_check(effective_namespace(namespace), function_id)
-            // The seal control carries the control secret: never recorded.
-            || iii_sandbox_contract::SEAL_CONTROL_FUNCTIONS.contains(&function_id)
-        {
+        if !self.calls.is_on() || never_recorded(effective_namespace(namespace), function_id) {
             return false;
         }
         // A worker's function only, checked as the call itself is: a blank
@@ -1591,26 +1595,36 @@ impl Engine {
         .unwrap_or_else(|_| check(None))
     }
 
+    /// `queued`: the call goes through a queue (`Enqueue`), and its consumer runs it later.
     fn check_invoke_permission(
         &self,
         session: &Session,
         namespace: Option<&str>,
         function_id: &str,
         data: &Value,
+        queued: bool,
     ) -> Result<(), ErrorBody> {
+        let queues_own_write = crate::fx::seal::queues_own_write(function_id, queued);
         if session.fx_seal.as_ref().is_some_and(|bond| {
-            self.sealed_calls_own_configuration(bond, namespace, function_id, data)
+            !queues_own_write
+                && self.sealed_calls_own_configuration(bond, namespace, function_id, data)
         }) || self.is_function_allowed(session, namespace, function_id)
         {
             return Ok(());
         }
         // A sealed session reaches only what its seal opens: no RBAC grant changes that.
         if let Some(bond) = &session.fx_seal {
-            let refused = if bond.calls_own_configuration(namespace, function_id, data)
-                && crate::fx::seal::SealBond::seeds_placeholder(function_id, data)
+            let own = bond.calls_own_configuration(namespace, function_id, data);
+            if own && let Some(unlisted) = bond.sets_unlisted_reference(function_id, data) {
+                return Err(crate::fx::seal::unlisted_write_refusal(&unlisted));
+            }
+            let refused = if own && crate::fx::seal::SealBond::seeds_placeholder(function_id, data)
             {
                 "the fx seal of this sealed run does not open a ${VAR} reference in \
                  initial_value"
+            } else if own && queues_own_write {
+                "the fx seal of this sealed run writes its own configuration entry by a call, \
+                 not through a queue"
             } else {
                 "the fx seal of this sealed run does not open it"
             };
@@ -2450,8 +2464,7 @@ impl Engine {
                     // observer's target, from the function it observes.
                     if self.calls.is_on()
                         && let Some(observer) = self.observers.get(&activation.observer_id)
-                        && !observer.target.1.starts_with(calls_record::OWN_PREFIX)
-                        && !fx_check::is_fx_check(&observer.target.0, &observer.target.1)
+                        && !never_recorded(&observer.target.0, &observer.target.1)
                     {
                         self.calls
                             .record(calls_record::CallEvent::Call(calls_record::Call {
@@ -2606,6 +2619,7 @@ impl Engine {
                         namespace.as_deref(),
                         function_id,
                         data,
+                        matches!(action, Some(crate::protocol::CallAction::Enqueue { .. })),
                     ) {
                         if let Some(bond) = &session.fx_seal {
                             self.log_sealed_refusal(

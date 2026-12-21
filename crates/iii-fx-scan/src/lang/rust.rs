@@ -135,6 +135,19 @@ fn impl_of(node: N) -> Option<String> {
     }))
 }
 
+/// The trait path of the nearest `impl Trait for T` around a node, with no
+/// generics: `crate::StateAdapter` of `impl crate::StateAdapter<X> for Kv`.
+/// None in an `impl T`, out of an `impl`, or in a `trait` body.
+pub(crate) fn impl_trait_path(node: N) -> Option<String> {
+    let mut parent = node.parent();
+    while let Some(p) = parent.filter(|p| !p.is(&["impl_item", "trait_item"])) {
+        parent = p.parent();
+    }
+    let parent = parent.filter(|p| p.kind() == "impl_item")?;
+    let text = parent.field("trait")?.text();
+    Some(strip(&GENERICS.replace_all(&text, "")).trim().to_string())
+}
+
 // A name finds a function by how the code calls it, as rustc does:
 //   f(x)       a free function, or a closure: Fn(f)
 //   x.f()      a method of any type, as a trait object can be any: Method(f)
@@ -273,8 +286,14 @@ pub(super) fn reference_keys(node: N, file: usize, cache: &BindingsCache) -> Vec
             {
                 return vec![Key::Fn(node.text())];
             }
-            // A function as a value, as `.map(parse)`; a variable of the same name is not one.
-            if parent.kind() == "arguments" && !bindings(node, file, cache).contains(&node.text()) {
+            // A function as a value, as `.map(parse)`, `Ctx { save: save_file }`,
+            // `let f = save_file`, `ctx.f = save_file`; a variable of the same name is not one.
+            let value = parent.kind() == "arguments"
+                || ["field_initializer", "let_declaration"].contains(&parent.kind())
+                    && parent.field("value").is_some_and(|v| v.same(node))
+                || parent.kind() == "assignment_expression"
+                    && parent.field("right").is_some_and(|v| v.same(node));
+            if value && !bindings(node, file, cache).contains(&node.text()) {
                 return vec![Key::Fn(node.text())];
             }
             vec![]
@@ -296,14 +315,29 @@ pub(super) fn reference_keys(node: N, file: usize, cache: &BindingsCache) -> Vec
     }
 }
 
+/// A `self` parameter: `&self`, `mut self`, or `self: &Arc<Self>`.
+fn is_self(param: N) -> bool {
+    param.kind() == "self_parameter"
+        || (param.kind() == "parameter"
+            && param
+                .field("pattern")
+                .is_some_and(|p| p.text().trim_start_matches("mut ").trim() == "self"))
+}
+
+/// The function has a `self` parameter.
+pub(super) fn has_self(node: N) -> bool {
+    node.field("parameters")
+        .is_some_and(|p| p.named().into_iter().any(is_self))
+}
+
 pub(super) fn params(node: N) -> Vec<String> {
     let params = node
         .field("parameters")
-        .map(|p| p.named())
+        .map(|p| p.named_without(&["comment", "attribute_item"]))
         .unwrap_or_default();
     params
         .into_iter()
-        .filter(|p| p.kind() != "self_parameter")
+        .filter(|&p| !is_self(p))
         .map(|p| {
             let written = p.field("pattern").unwrap_or(p).text();
             let before_type = written.split(':').next().unwrap_or("");
@@ -755,4 +789,258 @@ pub(super) fn type_definitions(root: N) -> Result<Vec<TypeDefinition>> {
         }
     }
     Ok(out)
+}
+
+/// A piece of the text that a `format!` makes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Piece {
+    Text(String),
+    /// A name: a constant, or a parameter of the function around the macro.
+    Name(String),
+}
+
+/// The pieces of the text of `format!(..)` (or `std::format!`, `alloc::format!`):
+/// `format!("{worker}::ui-content")` is [Name(worker), Text(::ui-content)]. An
+/// argument is one name or one text: `format!("{}::x", w)`, `format!("{w}::x", w = a)`.
+/// None for another node, or a format that the scan does not read: a spec
+/// (`{w:?}`), an escape (`\n`), a place out of the arguments, an argument that
+/// is another expression (`w.name()`), or an argument that the text does not use.
+pub(crate) fn format_pieces(node: N) -> Option<Vec<Piece>> {
+    if node.kind() != "macro_invocation"
+        || !matches!(
+            node.field("macro")?.text().replace(' ', "").as_str(),
+            "format" | "std::format" | "alloc::format" | "::std::format"
+        )
+    {
+        return None;
+    }
+    let tree = node
+        .named()
+        .into_iter()
+        .find(|n| n.kind() == "token_tree")?;
+    let tokens = tree.children();
+    let inner = tokens.get(1..tokens.len().checked_sub(1)?)?;
+    let mut groups: Vec<Vec<N>> = vec![vec![]];
+    for &token in inner {
+        if token.kind() == "," {
+            groups.push(vec![]);
+        } else if let Some(last) = groups.last_mut() {
+            last.push(token);
+        }
+    }
+    if groups.last().is_some_and(Vec::is_empty) && groups.len() > 1 {
+        groups.pop(); // a trailing comma
+    }
+    let mut groups = groups.into_iter();
+    let template = match groups.next()?.as_slice() {
+        [literal] if literal.kind() == "string_literal" => unquote(Some(*literal))?,
+        _ => return None,
+    };
+    if template.contains('\\') {
+        return None;
+    }
+    let argument = |token: N| match token.kind() {
+        "identifier" => Some(Piece::Name(token.text())),
+        "string_literal" => unquote(Some(token))
+            .filter(|t| !t.contains('\\'))
+            .map(Piece::Text),
+        _ => None,
+    };
+    let mut positional = Vec::new();
+    let mut named = HashMap::new();
+    for group in groups {
+        match group.as_slice() {
+            [value] => positional.push(argument(*value)?),
+            [name, equal, value] if name.kind() == "identifier" && equal.kind() == "=" => {
+                named.insert(name.text(), argument(*value)?);
+            }
+            _ => return None,
+        }
+    }
+    let mut used = vec![false; positional.len()];
+    let mut used_named = HashSet::new();
+    let mut next = 0;
+    let mut out: Vec<Piece> = Vec::new();
+    fn push(piece: Piece, out: &mut Vec<Piece>) {
+        match (out.last_mut(), piece) {
+            (Some(Piece::Text(before)), Piece::Text(text)) => before.push_str(&text),
+            (_, piece) => out.push(piece),
+        }
+    }
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' if chars.peek() == Some(&'{') => {
+                chars.next();
+                push(Piece::Text("{".into()), &mut out);
+            }
+            '}' if chars.peek() == Some(&'}') => {
+                chars.next();
+                push(Piece::Text("}".into()), &mut out);
+            }
+            '}' => return None,
+            '{' => {
+                let mut place = String::new();
+                loop {
+                    match chars.next()? {
+                        '}' => break,
+                        c => place.push(c),
+                    }
+                }
+                let place = place.trim();
+                let piece = if place.is_empty() {
+                    next += 1;
+                    *used.get_mut(next - 1)? = true;
+                    positional[next - 1].clone()
+                } else if let Ok(at) = place.parse::<usize>() {
+                    *used.get_mut(at)? = true;
+                    positional[at].clone()
+                } else if place.chars().all(|c| c.is_alphanumeric() || c == '_')
+                    && !place.starts_with(|c: char| c.is_ascii_digit())
+                {
+                    match named.get(place) {
+                        Some(piece) => {
+                            used_named.insert(place.to_string());
+                            piece.clone()
+                        }
+                        None => Piece::Name(place.to_string()),
+                    }
+                } else {
+                    return None; // a spec: `{w:?}`, `{:>8}`
+                };
+                push(piece, &mut out);
+            }
+            c => push(Piece::Text(c.to_string()), &mut out),
+        }
+    }
+    // rustc refuses an argument that the text does not use.
+    if used.contains(&false) || used_named.len() != named.len() {
+        return None;
+    }
+    Some(out)
+}
+
+/// The field of `self` that an id expression is, in the function around it:
+/// `self.id`, or a name that a pattern on `self` binds (`let Self { id, .. } = self;`).
+/// Its type is the `impl` around: (the type, the field).
+pub(crate) fn self_field(expression: N) -> Option<(String, String)> {
+    let function = {
+        let mut up = expression.parent();
+        while let Some(p) = up.filter(|p| p.kind() != "function_item") {
+            up = p.parent();
+        }
+        up?
+    };
+    let owner = impl_of(function)?;
+    if expression.kind() == "field_expression" {
+        let value = expression.field("value")?;
+        return (value.kind() == "self").then(|| (owner, text(expression.field("field"))));
+    }
+    if expression.kind() != "identifier" {
+        return None;
+    }
+    let name = expression.text();
+    for node in function.walk() {
+        if node.kind() != "let_declaration"
+            || node.start() > expression.start()
+            || !node
+                .field("value")
+                .is_some_and(|v| v.text().trim_start_matches('*') == "self")
+        {
+            continue;
+        }
+        let Some(pattern) = node
+            .field("pattern")
+            .filter(|p| p.kind() == "struct_pattern")
+        else {
+            continue;
+        };
+        let of = type_name(pattern.field("type"));
+        if !(of.as_deref() == Some("Self") || of.as_deref() == Some(owner.as_str())) {
+            continue;
+        }
+        for field in pattern
+            .named()
+            .into_iter()
+            .filter(|f| f.kind() == "field_pattern")
+        {
+            let bound = match field.field("pattern") {
+                Some(bound) => bound.text(),
+                None => field
+                    .text()
+                    .trim_start_matches("ref ")
+                    .trim_start_matches("mut ")
+                    .to_string(),
+            };
+            if bound == name {
+                // A later `let` or assignment of the name before the expression gives it another value.
+                let changed = function.walk().any(|other| {
+                    other.start() > node.start()
+                        && other.start() < expression.start()
+                        && match other.kind() {
+                            "let_declaration" => other.field("pattern").is_some_and(|p| {
+                                p.walk()
+                                    .any(|n| n.kind() == "identifier" && n.text() == name)
+                            }),
+                            "assignment_expression" | "compound_assignment_expr" => {
+                                other.field("left").is_some_and(|l| l.text() == name)
+                            }
+                            _ => false,
+                        }
+                });
+                if changed {
+                    return None;
+                }
+                let field_name = match field.field("name") {
+                    Some(n) => n.text(),
+                    None => bound,
+                };
+                return Some((owner, field_name));
+            }
+        }
+    }
+    None
+}
+
+/// The values that the code gives the field `field` of the type `owner`: in a
+/// struct expression `owner { field: value }` (`Self { .. }` in its `impl`),
+/// and in `self.field = value` in its `impl`. A shorthand `owner { field }` gives
+/// the name `field`.
+pub(crate) fn field_values<'a>(root: N<'a>, owner: &str, field: &str) -> Vec<N<'a>> {
+    let mut out = Vec::new();
+    for node in root.walk() {
+        match node.kind() {
+            "struct_expression" => {
+                let name = type_name(node.field("name")).unwrap_or_default();
+                let of_owner =
+                    name == owner || (name == "Self" && impl_of(node).as_deref() == Some(owner));
+                if !of_owner {
+                    continue;
+                }
+                for item in node.field("body").map(|b| b.named()).unwrap_or_default() {
+                    if item.kind() == "field_initializer" && text(item.field("field")) == field {
+                        out.extend(item.field("value"));
+                    } else if item.kind() == "shorthand_field_initializer" && item.text() == field {
+                        out.extend(item.named().first().copied());
+                    }
+                }
+            }
+            "assignment_expression" => {
+                let Some(left) = node
+                    .field("left")
+                    .filter(|l| l.kind() == "field_expression")
+                else {
+                    continue;
+                };
+                if left.field("value").is_some_and(|v| v.kind() == "self")
+                    && text(left.field("field")) == field
+                    && impl_of(node).as_deref() == Some(owner)
+                {
+                    out.extend(node.field("right"));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
