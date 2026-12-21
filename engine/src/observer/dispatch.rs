@@ -400,6 +400,8 @@ impl Default for QueueBudget {
 impl QueueBudget {
     /// Charges `event` for one more queue holding it: its cost the first
     /// time, nothing after. `false` when the first charge does not fit.
+    // `try_update` needs Rust 1.95; the documented minimum is 1.91.
+    #[allow(deprecated)]
     fn charge(&self, event: &Completed) -> bool {
         if event.queues.fetch_add(1, Ordering::AcqRel) > 0 {
             return true;
@@ -414,7 +416,7 @@ impl QueueBudget {
         let limit = self.limit.load(Ordering::Relaxed);
         let fits = self
             .bytes
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |bytes| {
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |bytes| {
                 bytes.checked_add(cost).filter(|total| *total <= limit)
             })
             .is_ok();
@@ -1597,6 +1599,8 @@ impl ObserverRegistry {
     /// [`ObserverRegistry::evaluate`]) once it holds no lock an activation
     /// may take. A function's evaluations reach its evaluator in the order
     /// they are handed over.
+    // `try_update` needs Rust 1.95; the documented minimum is 1.91.
+    #[allow(deprecated)]
     pub(super) fn try_enqueue(self: &Arc<Self>, evaluation: Evaluation) -> Option<Evaluation> {
         let Some(evaluators) = self.evaluators() else {
             return Some(evaluation);
@@ -1614,7 +1618,7 @@ impl ObserverRegistry {
         // overshoot the budget together.
         let reserved = self
             .queued_bytes
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
                 queued.checked_add(bytes).filter(|total| *total <= budget)
             })
             .is_ok();
@@ -2767,11 +2771,13 @@ fn take_fire(observer: &Observer) -> Option<u64> {
 
 /// Counts one fire against `max_fires`; `None` when the observer has none
 /// left. Returns the fire's number.
+// `try_update` needs Rust 1.95; the documented minimum is 1.91.
+#[allow(deprecated)]
 fn try_fire(observer: &Observer) -> Option<u64> {
     match observer.policy.max_fires {
         Some(max) => observer
             .fires
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |fires| {
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |fires| {
                 (fires < max).then_some(fires + 1)
             })
             .ok()
