@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -914,4 +916,128 @@ func TestBufferedCallToANewOwnFunctionExpires(t *testing.T) {
 			t.Fatalf("%d calls held at connect, %d left after the deadline", held, left)
 		}
 	})
+}
+
+// A cross-namespace call buffered offline leaves the buffer when its caller
+// times out: it is not sent at the next connection.
+func TestOfflineCrossNamespaceCallIsClearedOnCallerTimeout(t *testing.T) {
+	c := New("ws://127.0.0.1:0")
+	t.Cleanup(func() { _ = c.Close() })
+	_, err := c.Call(context.Background(), CallRequest{FunctionID: "remote::fn", Namespace: "other", Timeout: 30 * time.Millisecond})
+	if err == nil {
+		t.Fatal("the call returned no error with no engine")
+	}
+	c.mu.Lock()
+	left := len(c.offline)
+	c.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d frames left in the offline buffer after the caller timed out", left)
+	}
+}
+
+// A fire-and-forget call to a function that became this worker's, whose timeout
+// passed before the connection, is dropped with a log line.
+func TestExpiredHeldVoidCallIsLogged(t *testing.T) {
+	var out syncBuffer
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	synctest.Test(t, func(t *testing.T) {
+		c := New("ws://127.0.0.1:0")
+		t.Cleanup(func() { _ = c.Close() })
+		const id = "late::own"
+		if _, err := c.Call(context.Background(), CallRequest{FunctionID: id, Action: VoidAction(), Timeout: 30 * time.Millisecond}); err != nil {
+			t.Fatal(err)
+		}
+		registerPolicyOrderHost(t, c, id)
+		time.Sleep(50 * time.Millisecond)
+		c.mu.Lock()
+		c.epoch, c.state = 1, StateConnected
+		c.mu.Unlock()
+		c.onConnect(nil)
+		synctest.Wait()
+		if !strings.Contains(out.String(), `dropped a fire-and-forget call to "late::own"`) {
+			t.Fatalf("the dropped call was not logged: %q", out.String())
+		}
+	})
+}
+
+// A connection whose engine hello does not come is logged after helloWarnAfter.
+func TestMissingEngineHelloIsLogged(t *testing.T) {
+	var out syncBuffer
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	old := helloWarnAfter
+	helloWarnAfter = 100 * time.Millisecond
+	t.Cleanup(func() { helloWarnAfter = old })
+	g := newHelloGate(t)
+	c := New(g.m.url)
+	t.Cleanup(func() { _ = c.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := c.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	g.next(t)
+	waitUntil(t, "the missing hello logged", func() bool { return out.count("sent no WorkerRegistered") == 1 })
+}
+
+func TestArrivedEngineHelloIsNotLogged(t *testing.T) {
+	var out syncBuffer
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	old := helloWarnAfter
+	helloWarnAfter = 100 * time.Millisecond
+	t.Cleanup(func() { helloWarnAfter = old })
+	g := newHelloGate(t)
+	c := New(g.m.url)
+	t.Cleanup(func() { _ = c.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := c.Connect(ctx); err != nil {
+		t.Fatal(err)
+	}
+	g.hello(t, g.next(t), nil)
+	time.Sleep(400 * time.Millisecond)
+	if n := out.count("sent no WorkerRegistered"); n != 0 {
+		t.Fatalf("the hello arrived, yet %d warnings were logged", n)
+	}
+}
+
+// The drop log is written after c.mu is released: a log writer may call the client.
+type stateReader struct {
+	c  *Client
+	ok chan struct{}
+}
+
+func (w *stateReader) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), "dropped a fire-and-forget call") {
+		w.c.ConnectionState()
+		select {
+		case w.ok <- struct{}{}:
+		default:
+		}
+	}
+	return len(p), nil
+}
+
+func TestHeldVoidDropLogDoesNotHoldTheClientLock(t *testing.T) {
+	c := New("ws://127.0.0.1:0")
+	t.Cleanup(func() { _ = c.Close() })
+	w := &stateReader{c: c, ok: make(chan struct{}, 1)}
+	log.SetOutput(w)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	const id = "late::own"
+	if _, err := c.Call(context.Background(), CallRequest{FunctionID: id, Action: VoidAction(), Timeout: 30 * time.Millisecond}); err != nil {
+		t.Fatal(err)
+	}
+	registerPolicyOrderHost(t, c, id)
+	c.mu.Lock()
+	c.epoch, c.state = 1, StateConnected
+	c.mu.Unlock()
+	c.onConnect(nil)
+	select {
+	case <-w.ok:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the drop log was not written, or it blocked on the client lock")
+	}
 }

@@ -60,6 +60,11 @@ const MAX_JSON_FRAME_BYTES = 16 * 1024 * 1024
 const MAX_JSON_FRAGMENT_BYTES = 1024 * 1024
 // Main JSON message limit, outbound and inbound: 64 MiB (67,108,864 bytes).
 const MAX_JSON_MESSAGE_BYTES = 64 * 1024 * 1024
+// A publication_id of the length of every one, for the size check.
+const PUBLICATION_ID_SIZE_PROBE = '00000000-0000-0000-0000-000000000000'
+// Time after the socket opens before a missing engine hello is logged. The
+// same in every SDK.
+const HELLO_WARN_AFTER_MS = 10_000
 // Cap the number and total serialized bytes of self-calls held for policy registration.
 const MAX_DEFERRED_POLICY_CALLS = 256
 
@@ -526,6 +531,7 @@ class Sdk implements IIIClient {
   private legacyOnWarned = false
   // `WorkerRegistered` arrived on the current connection.
   private registeredOnConnection = false
+  private helloWarnTimer: ReturnType<typeof setTimeout> | undefined
   // Bumped on every connection: `functionregistered` confirms a function on one.
   private connectionEpoch = 0
   // Observe-family frames that wait for the next connection's features.
@@ -720,8 +726,13 @@ class Sdk implements IIIClient {
     if (!isHandler && requiresFunctionPolicy) {
       throw new Error('Function policy is not supported for external HTTP invocations')
     }
-    // Refused here when too large, before anything is retained.
+    // Refused here when too large, before anything is retained. After the hello
+    // of an engine with fx.publication.v1 the frame goes out with a
+    // publication_id: it must fit with one.
     const frame = this.prepareJson(this.toWireFormat(MessageType.RegisterFunction, fullMessage))
+    this.prepareJson(
+      this.toWireFormat(MessageType.RegisterFunction, { ...fullMessage, publication_id: PUBLICATION_ID_SIZE_PROBE }),
+    )
 
     // Calls to these functions must pass the engine's policy checks, even
     // when the engine otherwise permits local dispatch for this worker.
@@ -2355,6 +2366,7 @@ class Sdk implements IIIClient {
     // reaches onSocketClose: listeners are removed before close() below)
     this.clearReconnectTimeout()
     this.stopHeartbeat()
+    this.clearHelloWarn()
 
     // Reject all pending invocations
     for (const [_id, invocation] of this.invocations) {
@@ -2515,12 +2527,18 @@ class Sdk implements IIIClient {
     // Local dispatch and the compiled observer sets survive; what was sent on
     // this connection is replayed on the next one.
     this.registeredOnConnection = false
+    this.clearHelloWarn()
     this.observesSent.clear()
     for (const fn of this.publications.values()) this.retirePublication(fn)
 
     this.setConnectionState('disconnected')
     this.stopMetricsReporting()
     this.scheduleReconnect()
+  }
+
+  private clearHelloWarn(): void {
+    if (this.helloWarnTimer) clearTimeout(this.helloWarnTimer)
+    this.helloWarnTimer = undefined
   }
 
   private onSocketOpen(): void {
@@ -2530,6 +2548,16 @@ class Sdk implements IIIClient {
     this.connectionEpoch++
     this.registeredOnConnection = false
     this.observesSent.clear()
+    this.clearHelloWarn()
+    const epoch = this.connectionEpoch
+    this.helloWarnTimer = setTimeout(() => {
+      if (this.connectionEpoch === epoch && !this.registeredOnConnection) {
+        this.logWarn(
+          `the engine sent no WorkerRegistered within ${HELLO_WARN_AFTER_MS / 1000}s of the connection; functions stay unregistered until it does`,
+        )
+      }
+    }, HELLO_WARN_AFTER_MS)
+    this.helloWarnTimer.unref?.()
 
     const socket = this.ws
     socket?.on('message', (message) => {
@@ -2878,6 +2906,7 @@ class Sdk implements IIIClient {
     this.isShuttingDown = true
     this.clearReconnectTimeout()
     this.stopHeartbeat()
+    this.clearHelloWarn()
 
     // Reject every in-flight invocation with the fatal error.
     for (const [, invocation] of this.invocations) {
@@ -3160,6 +3189,7 @@ class Sdk implements IIIClient {
     if (this.registeredOnConnection) return
     this.engineFeatures = new Set(features)
     this.registeredOnConnection = true
+    this.clearHelloWarn()
     this.sendRegistrations()
     this.flushQueuedMessages()
     // Fail unsupported calls now; the receipt releases calls needing the effective id.

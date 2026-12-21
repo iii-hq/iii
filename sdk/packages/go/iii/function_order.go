@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"slices"
 	"time"
 
@@ -37,6 +38,7 @@ type offlineFrame struct {
 	data      []byte
 	candidate *orderedInvoke // Ordinary offline call, not a policy reservation.
 	target    string         // the called function, when it can be this worker's
+	callID    uuid.UUID      // the waiting Call of a cross-namespace call, cleared with it
 }
 
 // queueFunctionFrameLocked keeps an ID on the same lane until all its changes and
@@ -56,12 +58,20 @@ func (c *Client) beginFunctionFrame(f observeFrame) bool {
 		}
 		return true
 	}
+	// Logged after c.mu is released: a log writer may call the client.
+	var dropped string
+	defer func() {
+		if dropped != "" {
+			logDroppedVoid(dropped)
+		}
+	}()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	call := f.invoke
 	if !c.orderedInvokeLiveLocked(call) {
 		// A canceled waiter already has its own context error.
 		if call.id == uuid.Nil {
+			dropped = call.functionID
 			c.finishObserveFrameLocked(f, ErrTimeout)
 		} else {
 			c.finishObserveFrameLocked(f, nil)
@@ -197,7 +207,11 @@ func (c *Client) sendInvoke(ctx context.Context, msg *InvokeFunctionMessage, fra
 		}
 	}
 	if err == nil && epoch == nil && c.state != StateConnected {
-		c.offline = append(c.offline, offlineFrame{data: frame, target: target})
+		var callID uuid.UUID
+		if msg.InvocationID != nil {
+			callID = *msg.InvocationID
+		}
+		c.offline = append(c.offline, offlineFrame{data: frame, target: target, callID: callID})
 		c.mu.Unlock()
 		c.observeMu.Unlock()
 		return nil
@@ -488,6 +502,17 @@ func (c *Client) replayPolicyInvokesLocked() {
 	c.heldPolicyInvokes = kept
 }
 
+// holdsLocked reports whether the call still waits in the offline buffer or the
+// held policy calls.
+func (c *Client) holdsLocked(call *orderedInvoke) bool {
+	for _, f := range c.offline {
+		if f.candidate == call {
+			return true
+		}
+	}
+	return slices.Contains(c.heldPolicyInvokes, call)
+}
+
 // Void calls have no waiter to remove them on timeout. They remain detached,
 // but an engine that never acknowledges cannot retain their reservations forever,
 // and a void call held for a registration does not outlive its timeout.
@@ -499,11 +524,20 @@ func (c *Client) watchHeldVoidLocked(call *orderedInvoke) {
 		call.expiry = time.AfterFunc(time.Until(call.deadline), func() {
 			c.mu.Lock()
 			match := func(held *orderedInvoke) bool { return held == call }
+			held := c.holdsLocked(call)
 			c.discardHeldPolicyInvokesLocked(match, nil)
 			c.discardOfflineCandidatesLocked(match, nil)
 			c.mu.Unlock()
+			// Not under c.mu: a log writer may call the client.
+			if held {
+				logDroppedVoid(call.functionID)
+			}
 		})
 	}
+}
+
+func logDroppedVoid(functionID string) {
+	log.Printf("iii: dropped a fire-and-forget call to %q: its timeout passed before the function was registered", functionID)
 }
 
 func changedPolicyDefinition(id string) error {
@@ -531,6 +565,19 @@ func (c *Client) discardOfflineCandidatesLocked(match func(*orderedInvoke) bool,
 		if f.candidate != nil && match(f.candidate) {
 			c.releaseOrderedInvokeLocked(f.candidate, err)
 		} else {
+			kept = append(kept, f)
+		}
+	}
+	clear(c.offline[len(kept):])
+	c.offline = kept
+}
+
+// discardOfflineCallLocked removes the buffered frame of a call whose caller is
+// gone, so that it is not sent at the next connection.
+func (c *Client) discardOfflineCallLocked(id uuid.UUID) {
+	kept := c.offline[:0]
+	for _, f := range c.offline {
+		if f.callID != id {
 			kept = append(kept, f)
 		}
 	}
