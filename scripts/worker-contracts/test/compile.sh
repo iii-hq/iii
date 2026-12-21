@@ -31,6 +31,9 @@ JS
       III.swift -emit-module-path "$out/III.swiftmodule" -o "$out/III.o"
     swiftc -swift-version 6 -I "$out" "$out/III.o" "$out/Workers.swift" main.swift -o "$out/check"
     "$out/check"
+    swiftc -swift-version 6 -default-isolation MainActor -I "$out" "$out/III.o" \
+      "$out/Workers.swift" main.swift -o "$out/check-main-actor"
+    "$out/check-main-actor"
     ;;
   kotlin)
     kotlinc -classpath "${SERIALIZATION_CP:?Set the kotlinx.serialization core and JSON classpath}" \

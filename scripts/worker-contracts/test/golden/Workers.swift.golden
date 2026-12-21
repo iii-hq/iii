@@ -2,20 +2,20 @@
 import Foundation
 import III
 
-struct ClipsOnReadyInput: Codable, Sendable {
+nonisolated struct ClipsOnReadyInput: Codable, Sendable {
     let `clip_id`: String
     let `labels`: [String]
 }
 
-struct ClipsOnReadyArgs: Codable, Sendable {
+nonisolated struct ClipsOnReadyArgs: Codable, Sendable {
     let `folder`: String
 }
 
-struct ClipsOnReadyEvent: Decodable, Sendable {
+nonisolated struct ClipsOnReadyEvent: Decodable, Sendable {
     let input: ClipsOnReadyInput
 }
 
-enum ClipsOnReady {
+nonisolated enum ClipsOnReady {
     static func observe(_ worker: Worker, target: String, args: ClipsOnReadyArgs) throws -> Observer {
         try worker.observe(
             "clips::on-ready", namespace: "default",
@@ -25,23 +25,23 @@ enum ClipsOnReady {
     }
 }
 
-struct ClipsOpenInput: Codable, Sendable {
+nonisolated struct ClipsOpenInput: Codable, Sendable {
     let `clip_id`: String
     let `preview`: Bool?
 }
 
-struct ClipsOpenOutput: Codable, Sendable {
+nonisolated struct ClipsOpenOutput: Codable, Sendable {
     let `audio`: StreamRef
     let `length`: Int64
     let `transcript`: StreamRef?
 }
 
-enum ClipsOpenFailure: String, Error {
+nonisolated enum ClipsOpenFailure: String, Error {
     case CLIP_EXPIRED
     case CLIP_MISSING
 }
 
-enum ClipsOpen {
+nonisolated enum ClipsOpen {
     static func call(_ worker: Worker, _ input: ClipsOpenInput) async throws -> ClipsOpenOutput {
         try await worker.call("clips::open", input, namespace: "default")
     }

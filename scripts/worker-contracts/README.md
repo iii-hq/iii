@@ -48,7 +48,9 @@ try {
 
 The native targets assume the Swift `III` and Kotlin `dev.iii.sdk` bindings
 proposed in [#2821](https://github.com/iii-hq/iii/pull/2821). They are optional,
-unreleased dependencies. Copy `Workers.swift` into the app target. Add
+unreleased dependencies. Copy `Workers.swift` into an app target using Swift 6.2
+or later. Its types opt out of default main actor isolation so the SDK can
+decode results off the main actor. Add
 `Workers.kt` to the Kotlin app with the serialization plugin enabled and
 import `generated.*`. Use the SDK to open a returned stream reference.
 
@@ -88,7 +90,10 @@ errors so cancellation and transport failures reach the caller.
 - Like the CLI, recognize `x-iii-stream` or an object with `channel_id`,
   `access_key` and a constant `direction`. These map to the SDK's `InputStream` (read)
   or `OutputStream` (write) in TypeScript and `StreamRef` in the native bindings.
-  Use the SDK's reader or writer for the declared direction.
+  Open a received reference with the SDK's reader or writer for its direction.
+  To send a native stream, create a pipe and pass the end the worker needs.
+  For a `read` request field, send `pipe.input().ref()` and write through
+  `pipe.output()` while the call runs. Finish the writer when done.
 - Private functions have no call helper. Observable sources capture successful
   input only and use `args_format` for observer arguments. Requests containing
   streams omit observation helpers because delivery redacts streams.

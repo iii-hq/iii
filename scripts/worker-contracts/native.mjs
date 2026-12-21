@@ -56,7 +56,8 @@ function swiftFunction({ name, id, namespace, records, input, output, observe, o
     }`)
   }
   parts.push(`enum ${name} {\n${methods.join('\n\n')}\n}`)
-  return parts.join('\n\n')
+  // App targets may default to MainActor. SDK calls decode outside that actor.
+  return parts.map((declaration) => `nonisolated ${declaration}`).join('\n\n')
 }
 
 function kotlinFunction({ name, id, namespace, records, input, output, observe, options, errors }) {
