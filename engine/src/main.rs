@@ -151,6 +151,11 @@ enum Commands {
     /// asks the function to stop and waits for its answer; a second one exits
     /// at once.
     ///
+    /// A function's error is printed to stderr as JSON, and the call exits
+    /// with 1. An error with the code `WORKER_EXITED`, which `sandbox::start`
+    /// gives when its VM ends, exits with the `exit_code` in its `details`, or
+    /// with 128 plus its `signal` (1 when it has neither).
+    ///
     /// III_CALL_DEFAULTS holds a JSON object keyed by namespace, each holding
     /// entries keyed by function id: the entry of the called function in the
     /// namespace the call resolves in (`default` without `-n`) is the base
@@ -635,7 +640,7 @@ async fn run(
         Some(Commands::Call(args)) => match cli_call::run_call(args).await {
             Ok(()) => Ok(()),
             // exec::invoke already printed the structured JSON; exit silently.
-            Err(cli_call::CallCliError::RemoteAlreadyReported) => std::process::exit(1),
+            Err(cli_call::CallCliError::RemoteAlreadyReported(code)) => std::process::exit(code),
             Err(cli_call::CallCliError::Usage(e)) => {
                 eprintln!("Error: {e:#}");
                 std::process::exit(2)
