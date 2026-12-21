@@ -283,14 +283,17 @@ Compose ── one engine::fx::seal::events {"final": true} after revoke ──�
   of another worker holds (`FX_SEAL_INVALID`). `engine::fx::check` previews a call with no action,
   so it can allow a `configuration::set`, a `configuration::ensure` or an `engine::observers::list`
   that is refused through a queue.
-- A row of `engine::observers::list` holds the args, filters and target that other workers gave an
-  observer. A bound connection gets the rows of functions that a connection of its own run
-  registered, in two steps. The call is let in only when `function_id` is the exact id of such a
+- A row of `engine::observers::list` tells about other workers: the name and connection id of the
+  observing worker, the target and its namespace, and the args, filters, state, counters and policy
+  of the observer. A bound connection gets the rows of functions that a connection of its own run
+  owns now, in two steps. The call is let in only when `function_id` is the exact id of such a
   function, `namespace` is absent, null or the bound one, and the call does not go through a queue
   (`Engine::sealed_calls_about_own_function`); any other call is `FORBIDDEN`. Then the engine
   chooses the rows by the owner of each function when it answers (`Engine::sealed_owns_function`):
   a function that left the run after the first step, or the same id in another namespace, shows no
-  row. `engine::observers::get` and `engine::observers::dispose` stay closed.
+  row. A run that registers an id that a stopped worker had, or that nobody had, in its namespace
+  gets the rows of that id: the engine sends the args and filters of these observers to each new
+  host of a function anyway. `engine::observers::get` and `engine::observers::dispose` stay closed.
 - The first own-entry `ensure` or `set` of a bound connection claims the entry for its
   (namespace, worker) in the store entry `iii-fx-sealed-entries`
   (`workers/configuration/sealed_entries.rs`). The claim is refused while another connected worker

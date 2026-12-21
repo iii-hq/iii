@@ -8,8 +8,8 @@
 //!
 //! What a caller may see is gated like an invocation: an observer is visible
 //! when the caller's session may invoke the observed function, and for a
-//! sealed session (iii fx) only when its own run registered that function: the
-//! args, filters and target of an observer are another worker's. Disposing one
+//! sealed session (iii fx) only when its own run owns that function now: a row
+//! tells about the worker that observes it. Disposing one
 //! takes more: the observing worker itself, or an unrestricted caller (one
 //! with no RBAC in force: an in-process engine call, or a connection to a
 //! worker manager without an `rbac` section, which is trusted with every

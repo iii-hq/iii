@@ -76,9 +76,10 @@ pub const SEALED_OWN_CONFIGURATION_CALLS: [&str; 3] = [
 ];
 
 /// The calls a sealed connection may make, in `default`, about a function that its own run
-/// registered only: `function_id` names it, and `namespace`, when given, is the run's. Not
-/// through a queue. A row holds the args, filters and target that other workers gave an
-/// observer: the engine shows a sealed run no row of a function that another worker registered.
+/// owns now only: `function_id` names it, and `namespace`, when given, is the run's. Not
+/// through a queue. A row tells about other workers: the name and connection id of the observing
+/// worker, the target and its namespace, and the args, filters, state, counters and policy of the
+/// observer. So the engine shows a sealed run no row of a function that another worker owns.
 /// `engine::observers::get` and `engine::observers::dispose` stay closed.
 pub const SEALED_OWN_FUNCTION_CALLS: [&str; 1] = ["engine::observers::list"];
 
