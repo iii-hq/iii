@@ -10,10 +10,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use iii_fx_scan::{Derived, START};
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 
 use super::json::{Json, Obj, dumps_sorted};
-use super::judge::{Found, Thing, calls_of, does, kind_of, named, reads_of, visible};
+use super::judge::{Found, Thing, calls_of, does, kind_of, named, not_seen, reads_of, visible};
 use super::run::{Coverage, Plan, RunResult, spans};
 use crate::fx_obj;
 
@@ -24,6 +24,10 @@ pub const NOTE: &str = "Written by the boundary test. Each effect comes from a t
     grade of a function: confirmed (the cases ran each line of it), declared (a line did not run). \
     laws: what the author states on the registration; no test proves a law. \
     not_reached: the lines of the function that no case ran.";
+
+/// After [`NOTE`] in a list with a `not_seen`.
+pub const NOT_SEEN_NOTE: &str = " not_seen: what the check cannot see; the function is at most declared, \
+    also when the cases ran each line of it.";
 
 /// The grades of an effect, the strongest first.
 pub const EFFECT_GRADES: [&str; 3] = ["seen", "ran", "in code"];
@@ -912,7 +916,8 @@ fn some_of(texts: &[String]) -> String {
 /// A connection or a write that the test saw with no type is an error. A call
 /// needs no type: the function gets what the called function does (`by`). An
 /// observer reads the event of its source (see [`reads_of`]). A function is
-/// `confirmed` when the cases ran each line of it, else `declared`; `laws` are
+/// `confirmed` when the cases ran each line of it and the check can see what
+/// each of its own types says (see [`not_seen`]), else `declared`; `laws` are
 /// stated by the author, and no test proves them. A function whose code the
 /// check could not read has an error (see [`unread_faults`]).
 pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>) {
@@ -920,6 +925,7 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
     let mut out = Obj::new();
+    let mut note = NOTE.to_string();
 
     let in_source: BTreeSet<&String> = types
         .iter()
@@ -1123,7 +1129,14 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
         if is_start {
             entry.insert("effects".into(), Json::Array(effects));
         } else if let Some(handlers) = &plan.handlers {
-            // Confirmed: the test called the function, it knows its lines, and each one ran.
+            // What the types of the function say, and the check cannot see: each text once.
+            let blind: IndexSet<String> = own
+                .iter()
+                .filter_map(|&t| types[t].effect.as_ref().and_then(not_seen))
+                .collect();
+            // Confirmed: the test called the function, it knows its lines, each one ran, and
+            // it can see what the function does. What a called function does not show lowers
+            // the chain in the engine, not the grade here.
             let lines = handlers
                 .get(function_id)
                 .map(Vec::as_slice)
@@ -1131,11 +1144,17 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             let whole = function.is_some()
                 && run.coverage.is_some()
                 && !lines.is_empty()
-                && not_reached(lines, run.coverage.as_ref()).is_empty();
+                && not_reached(lines, run.coverage.as_ref()).is_empty()
+                && blind.is_empty();
             entry.insert(
                 "grade".into(),
                 if whole { "confirmed" } else { "declared" }.into(),
             );
+            if !blind.is_empty() {
+                note = [NOTE, NOT_SEEN_NOTE].concat();
+                let blind = blind.into_iter().map(Json::from).collect();
+                entry.insert("not_seen".into(), Json::Array(blind));
+            }
             let laws = plan.laws.get(function_id).cloned().unwrap_or_default();
             entry.insert(
                 "laws".into(),
@@ -1232,7 +1251,7 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
 
     let list = fx_obj! {
         "worker" => plan.name.as_str(),
-        "note" => NOTE,
+        "note" => note,
         "functions" => out,
         "coverage" => coverage_json(run.coverage.as_ref()),
     };

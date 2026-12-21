@@ -16,6 +16,7 @@ use std::path::Path;
 use fx_fixture::{CheckFile, Fixture, Resolved};
 use iii_compose::fx::json::{Json, to_json};
 use iii_compose::fx::list::{Checked, Fault};
+use iii_compose::fx::report::report;
 use iii_compose::fx::run::{Driver, Observed, Plan, Replay, Run, RunError, Started, Step, check};
 use iii_compose::fx::sealed_calls::EngineCall;
 use iii_compose::fx::target::read_target;
@@ -673,4 +674,151 @@ fn an_engine_function_with_no_description_loses_only_its_own_warning() {
         "{:?}",
         checked.warnings
     );
+}
+
+/// The body of `orders::get` in the source of the fixture.
+const GET_BODY: &str = "  await pg() satisfies Fx<Read<Orders>>\n  return { id }";
+
+/// What the check says of a table on a Postgres that it reaches as a TCP connection.
+const ORDERS_NOT_SEEN: &str = "its table orders is on pg.orders.internal:5432: the check cannot \
+    see if the function reads or writes there";
+
+/// The check of the recorded run of `orders` with this body of `orders::get` (the same number
+/// of lines): the real scan of the source, with the calls of the recorded one, whose bindings
+/// the source does not have, and with `calls` more.
+fn orders_with_get(body: &str, calls: Vec<iii_fx_scan::Call>) -> Checked {
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../iii-fx-scan/tests/fixtures/workers/orders");
+    let folder = tempfile::tempdir().expect("a temp folder");
+    copy(&source, folder.path());
+    let worker = folder.path().join("worker.ts");
+    let text = fs::read_to_string(&worker).expect("worker.ts");
+    assert_eq!(text.matches(GET_BODY).count(), 1);
+    assert_eq!(body.lines().count(), GET_BODY.lines().count());
+    fs::write(&worker, text.replace(GET_BODY, body)).expect("write worker.ts");
+
+    let fixture = Fixture::new("orders");
+    let observed: Observed = fixture.json("observed.json");
+    let mut scan = iii_fx_scan::scan(folder.path(), None).expect("the scan");
+    scan.calls = fixture.json::<Scan>("scan.json").calls;
+    scan.calls.extend(calls);
+    let plan = fixture.plan_with(&observed, Some(scan));
+    let mut driver = Replay::new(observed);
+    let checked = futures::executor::block_on(check(&plan, &mut driver)).expect("the replay");
+    assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+    checked
+}
+
+/// The grade of a function in `interface.json`, its items there (kind, name or function, and
+/// the grade of `from`), the reasons in the list, and its line in the report.
+fn told(checked: &Checked, function_id: &str) -> (String, Vec<String>, Vec<String>, String) {
+    let text = |value: Option<&Json>| value.and_then(Json::as_str).unwrap_or("-").to_string();
+    let entry = checked
+        .interface
+        .get("functions")
+        .and_then(Json::as_array)
+        .expect("functions")
+        .iter()
+        .filter_map(Json::as_obj)
+        .find(|entry| entry.get("id").and_then(Json::as_str) == Some(function_id))
+        .expect("the function");
+    assert!(!entry.contains_key("not_seen"), "only the list says why");
+    let items = entry
+        .get("effects")
+        .and_then(Json::as_array)
+        .expect("effects")
+        .iter()
+        .filter_map(Json::as_obj)
+        .map(|item| {
+            let from = item.get("from").and_then(Json::as_obj);
+            let name = item.get("name").or_else(|| item.get("function"));
+            let from = from.map(|from| format!(" from {}", text(from.get("grade"))));
+            let from = from.unwrap_or_default();
+            format!("{} {}{from}", text(item.get("kind")), text(name))
+        })
+        .collect();
+    let listed = checked.list.get("functions").and_then(Json::as_obj);
+    let listed = listed.and_then(|l| l.get(function_id)?.as_obj());
+    let reasons = listed
+        .expect("the function in the list")
+        .get("not_seen")
+        .and_then(Json::as_array)
+        .unwrap_or_default()
+        .iter()
+        .map(|reason| text(Some(reason)))
+        .collect();
+    let line = report(&checked.list, &checked.errors, &checked.warnings)
+        .into_iter()
+        .skip_while(|line| !line.starts_with("== the grade"))
+        .find(|line| line.split_whitespace().nth(1) == Some(function_id))
+        .expect("the line of the function");
+    (text(entry.get("grade")), items, reasons, line)
+}
+
+/// `orders::get` deletes a row in each call, and its type says `Read<Orders>`. Each line ran, and
+/// the run saw only a TCP connection to the Postgres: the grade is not `confirmed`.
+#[test]
+fn a_get_that_deletes_a_row_and_says_read_is_declared() {
+    let checked = orders_with_get(
+        "  await db.query('DELETE FROM orders WHERE id = $1', [id]) satisfies Fx<Read<Orders>>\n  return { id }",
+        vec![],
+    );
+    let (grade, items, reasons, line) = told(&checked, "orders::get");
+    assert_eq!(grade, "declared");
+    assert_eq!(items, ["read orders:Orders"]);
+    assert_eq!(reasons, [ORDERS_NOT_SEEN]);
+    assert!(line.trim_start().starts_with("declared "), "{line}");
+    assert!(line.ends_with(ORDERS_NOT_SEEN), "{line}");
+}
+
+/// `orders::get` puts its parameter in the text of the SQL: a caller can make it write.
+#[test]
+fn a_get_with_its_parameter_in_the_sql_is_declared() {
+    let checked = orders_with_get(
+        "  const r = await db.query(`SELECT * FROM orders WHERE id = '${id}'`) satisfies Fx<Read<Orders>>\n  return r",
+        vec![],
+    );
+    let (grade, items, reasons, line) = told(&checked, "orders::get");
+    assert_eq!(grade, "declared");
+    assert_eq!(items, ["read orders:Orders"]);
+    assert_eq!(reasons, [ORDERS_NOT_SEEN]);
+    assert!(line.ends_with(ORDERS_NOT_SEEN), "{line}");
+}
+
+/// `Connect<Pg>` says nothing of reads and writes: the run saw all that it says.
+#[test]
+fn a_connection_type_of_the_same_host_stays_confirmed() {
+    let checked = orders_with_get(
+        "  await pg() satisfies Fx<Connect<Pg>>\n  return { id }",
+        vec![],
+    );
+    let (grade, items, reasons, _) = told(&checked, "orders::get");
+    assert_eq!(grade, "confirmed");
+    assert_eq!(items, ["connect orders:Pg"]);
+    assert_eq!(reasons, [""; 0]);
+}
+
+/// `orders::price` calls `orders::get`: the table is not its own effect, so it keeps its grade,
+/// and the item says the grade of `orders::get`. The engine takes the lowest grade of the chain.
+#[test]
+fn a_caller_of_a_function_with_a_table_keeps_its_own_grade() {
+    let fixture = Fixture::new("orders");
+    let scan: Scan = fixture.json("scan.json");
+    let (file, line, _) = scan.functions["orders::price"][0].clone();
+    let call = iii_fx_scan::Call {
+        file,
+        line,
+        target: Some("orders::get".into()),
+        how: "fixed text".into(),
+        text: "\"orders::get\"".into(),
+        functions: vec!["orders::price".into()],
+    };
+    let checked = orders_with_get(GET_BODY, vec![call]);
+    let (grade, items, reasons, _) = told(&checked, "orders::price");
+    assert_eq!(grade, "confirmed");
+    assert_eq!(
+        items,
+        ["call orders::get", "read orders:Orders from declared"]
+    );
+    assert_eq!(reasons, [""; 0]);
 }

@@ -62,13 +62,25 @@ check ended.
 | Field         | Type    | Description                                                                                                                           |
 | ------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------- |
 | `id`          | string  | The function id.                                                                                                                      |
-| `grade`       | string  | `confirmed` when each line of the function ran in the run of the worker, else `declared`. `unknown` when an ERROR names the function. |
+| `grade`       | string  | `confirmed` when each line ran in the run of the worker and `not_seen` is empty, else `declared`. `unknown` when an ERROR names it.   |
 | `cases`       | integer | The cases of the function. `0` when `relinked`.                                                                                       |
 | `stopped`     | boolean | A call of a case failed after a refused connection, or after a request that no mock answered.                                         |
 | `not_reached` | object  | The lines of the function that did not run in the run of the worker: `{ "<file>": "<line ranges>" }`.                                 |
+| `not_seen`    | array   | What the check cannot see, one text for each table (see below). Not empty: at most `declared`. `[]` when `relinked`.                  |
 
 `grade` and `not_reached` read the coverage of the whole run of the worker: its start and each case.
 A line of the function that ran only at the start counts as run.
+
+`not_seen` has a text for each table that the function reads, writes, or deletes from by its own
+types: `its table orders is on pg.internal:5432: the check cannot see if the function reads or writes
+there`. The check sees the connection to the host and the port, and not the SQL in it. Then the
+function is at most `declared`, also when each line ran: more cases do not change the grade. The
+report and `list` have the same text; `interface.json` has only the grade. These add no text:
+
+- A `get` or a `post` effect: a mock sees the method.
+- A `connect` effect: it states nothing of reads and writes.
+- An effect of a called function: the caller keeps its own grade, and the engine takes the lowest
+  grade of the chain.
 
 `coverage`:
 
@@ -121,7 +133,8 @@ The relink keeps each key, each grade, and each own item of the file. It makes e
 again, as the run does (see [An item](#an-item)), from the `interface.json` of the other workers of
 the compose file and of the `package://` workers of the run. A call to a function that no file has,
 and that has no `from` item in the file, is a function that the engine hosts: no item. Each text of
-the `errors` of a function stays an ERROR. No engine, adapter, VM, or jail starts.
+the `errors` of a function stays an ERROR. No engine, adapter, VM, or jail starts. A grade that an
+older iii wrote stays too: `full=true` runs the cases, and gives the grade of this iii.
 
 ## The worker folder
 
@@ -951,6 +964,7 @@ panic, and a failure before the first log remove the check's folder.
 | An engine call in a Rust macro (`tokio::try_join!(iii.call(..))`), or with a request in a variable (`iii.call(request)` in JavaScript or Python)                                                                                                                                    | The scan does not find the call: it is not an item. The VM run records it when its line runs.                                                                                                                                                                                                                                                                                                                                                                                   |
 | A name of another crate (`use other_crate::handle`) that a local function also has                                                                                                                                                                                                  | The scan finds a function by its name: the code is the local function.                                                                                                                                                                                                                                                                                                                                                                                                          |
 | A line that ran in part, as `if rare { write(..) }` on one line                                                                                                                                                                                                                     | It counts as a line that ran: for `confirmed`, and for the ERRORs of [The functions of the source](#the-functions-of-the-source).                                                                                                                                                                                                                                                                                                                                               |
+| An effect on a table of a host: `Read<Orders>`, `Write<Orders>`, `Delete<Orders>`                                                                                                                                                                                                   | The run sees a connection to the host and the port, and not the SQL in it: a read and a write look the same. The function is at most `declared`, and `not_seen` says why (see [Result](#result)). More cases do not change it.                                                                                                                                                                                                                                                  |
 | A line that only the case of another function ran, or a file of the function that the coverage does not have                                                                                                                                                                        | `confirmed` counts it as code that ran. The ERRORs of [The functions of the source](#the-functions-of-the-source) do not.                                                                                                                                                                                                                                                                                                                                                       |
 | Code of a path dependency that a function calls (a crate of `../crates`, a local package)                                                                                                                                                                                           | Its calls and types are no items of the function that calls it: that function can be `declared` or `confirmed` without them.                                                                                                                                                                                                                                                                                                                                                    |
 | The scan of calls through the library reads a branch (`if`, `try`, a loop) as a step of the text                                                                                                                                                                                    | A name bound again in a branch is bound again after it on each path: a call through the library after it is not read. The VM run still records the call.                                                                                                                                                                                                                                                                                                                        |

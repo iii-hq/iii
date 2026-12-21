@@ -430,6 +430,13 @@ async fn each_fixture_through_the_function_writes_the_interface_of_the_demo() {
                     .unwrap_or(serde_json::json!({})),
                 "{worker}: {id}"
             );
+            assert_eq!(
+                function["not_seen"],
+                data.get("not_seen")
+                    .cloned()
+                    .unwrap_or(serde_json::json!([])),
+                "{worker}: {id}"
+            );
         }
         match list.get("coverage").filter(|c| !c.is_null()) {
             Some(coverage) => {
