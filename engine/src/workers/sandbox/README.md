@@ -151,7 +151,7 @@ verify both restrictions before any untrusted worker code runs; if either cannot
 Ready returns `{run: {vm_id, instance, seal_id}, boundary}`. The caller supplies a fresh `seal_id`
 (32 lowercase hex digits) for each start; it correlates the request, not credentials or a grade.
 For the ready reply, match `seal_id` to the request. Retain all three run fields to correlate later
-notifications; never use a timestamp. A restart needs a new receipt. The returned `vm` or
+pages; never use a timestamp. A restart needs a new receipt. The returned `vm` or
 `jail` describes the mechanism the adapter actually used, for diagnostics only.
 
 The evidence is the page of `worker::seal-events`, never a worker self-report. Call it with that
@@ -159,10 +159,8 @@ run and `after` (initially `0`, then the last confirmed sequence). Its response 
 `{run, events, next, dropped}`; an event contains only `sequence`, `at_ms`, `host`, and `port`, not
 credentials, environment, or URL paths. Check run identity and sequence continuity before advancing
 to `next`; use sequence, not `at_ms`, for ordering. A missing or different run, a cursor gap, or
-`dropped > 0` means the evidence is incomplete: fail closed, even if `events` is empty. The notice
-`worker::on-seal-breach` (`{run, event}`) is a hint to read a page sooner; a caller that reads a page
-at a fixed interval needs no subscription. After a confirmed stop (`worker::stop` answers `stopped`
-or `exited`), the adapter answers one more page of the finished run: its final page. A run that
+`dropped > 0` means the evidence is incomplete: fail closed, even if `events` is empty. After a
+confirmed stop (`worker::stop` answers `stopped` or `exited`), the adapter answers one more page of the finished run: its final page. A run that
 ended by itself (`worker::status` answers `exited`) has a final page too, with every refusal up to
 its end, whatever its exit code; an adapter that cannot prove that it holds them all (the
 `sandbox-libkrun` boot owner sends no end record, for example) answers an error instead. A sealed
@@ -189,7 +187,7 @@ door's reason for role `vmm`. It is sent with `worker.seal` only, and it is a di
 Compose asks for it after a sealed run in a jail becomes ready, shows it as `vm_unavailable` in
 `compose::status`, and logs a warning with it on a host that runs VMs.
 
-See the [wire fixture](../../../../crates/iii-sandbox-contract/tests/fixtures/worker_seal.json) for a start, receipt, denial, and catch-up with a dropped event.
+See the [wire fixture](../../../../crates/iii-sandbox-contract/tests/fixtures/worker_seal.json) for a start, receipt, and catch-up page with a denial and a dropped event.
 
 #### How Compose starts a sealed worker (`fx.sealed`)
 

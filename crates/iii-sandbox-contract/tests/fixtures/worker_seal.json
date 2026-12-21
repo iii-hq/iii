@@ -20,10 +20,6 @@
     "run": { "vm_id": "orders-sandbox", "instance": 3, "seal_id": "00000000000040008000000000000001" },
     "boundary": "vm"
   },
-  "breach": {
-    "run": { "vm_id": "orders-sandbox", "instance": 3, "seal_id": "00000000000040008000000000000001" },
-    "event": { "sequence": 2, "at_ms": 1700000000000, "host": "203.0.113.9", "port": 443 }
-  },
   "events_request": {
     "auth": "example-project-token",
     "state_key": "orders-state",

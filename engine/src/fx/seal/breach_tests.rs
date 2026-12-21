@@ -839,6 +839,136 @@ async fn a_refused_page_counts_only_the_losses_past_the_cursor() {
     assert_eq!((record.count, record.dropped), (1, 5));
 }
 
+/// A page past the cursor with one refusal at sequence 1 and `dropped` lost events.
+fn page_from_zero(seal: &TestSeal, next: u64, dropped: u64, last: bool) -> Value {
+    json!({
+        "control_token": testing::secret().as_str(),
+        "namespace": seal.namespace,
+        "worker": seal.worker,
+        "after": 0,
+        "final": last,
+        "page": {
+            "run": seal.run,
+            "events": [{"sequence": 1, "at_ms": 1_700_000_000_000_u64,
+                        "host": "203.0.113.9", "port": 443}],
+            "next": next,
+            "dropped": dropped,
+        },
+    })
+}
+
+/// A refused page does not move the cursor: a later page of the same interval adds only
+/// what the refused one did not record.
+#[tokio::test]
+async fn a_page_after_a_refused_one_counts_its_interval_once() {
+    for refused_last in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let table = dir.path().join("fx-breaches.v1.json");
+        let engine = engine_at(&table);
+        let (seal, _connection) = live(&engine, "orders").await;
+        if refused_last {
+            testing::revoke(&engine, &seal, SealRevokeReason::Stop);
+        }
+        // One refusal and three losses in two free slots: the page does not hold.
+        let error = engine
+            .fx_seal_events(page_from_zero(&seal, 3, 3, refused_last))
+            .unwrap_err();
+        assert_eq!(error.code, iii_sandbox_contract::FX_SEAL_INVALID);
+        let record = &read_table(&table).breaches[0];
+        assert_eq!((record.count, record.dropped), (1, 2), "{refused_last}");
+
+        // The final page of the same interval holds.
+        engine
+            .fx_seal_events(page_from_zero(&seal, 3, 2, true))
+            .unwrap();
+        let record = &read_table(&table).breaches[0];
+        assert_eq!((record.count, record.dropped), (1, 2), "{refused_last}");
+    }
+}
+
+/// The page that holds gives the exact count: losses it has past what a refused page
+/// recorded are added.
+#[tokio::test]
+async fn a_page_that_holds_adds_the_losses_a_refused_one_did_not_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    let engine = engine_at(&table);
+    let (seal, _connection) = live(&engine, "orders").await;
+    testing::revoke(&engine, &seal, SealRevokeReason::Stop);
+    // One refusal and two losses, but next leaves four slots: the page does not hold.
+    let error = engine
+        .fx_seal_events(page_from_zero(&seal, 5, 2, true))
+        .unwrap_err();
+    assert_eq!(error.code, iii_sandbox_contract::FX_SEAL_INVALID);
+    engine
+        .fx_seal_events(page_from_zero(&seal, 5, 4, true))
+        .unwrap();
+    let record = &read_table(&table).breaches[0];
+    assert_eq!((record.count, record.dropped), (1, 4));
+}
+
+/// Refused pages that name two refusals at one sequence, A then B then A: each counts once.
+#[tokio::test]
+async fn refused_pages_count_each_refusal_at_a_sequence_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    let engine = engine_at(&table);
+    let (seal, _connection) = live(&engine, "orders").await;
+    testing::revoke(&engine, &seal, SealRevokeReason::Stop);
+    for host in ["203.0.113.9", "203.0.113.10", "203.0.113.9"] {
+        let mut page = page_from_zero(&seal, 3, 3, true);
+        page["page"]["events"][0]["host"] = json!(host);
+        let error = engine.fx_seal_events(page).unwrap_err();
+        assert_eq!(error.code, iii_sandbox_contract::FX_SEAL_INVALID);
+    }
+    assert_eq!(read_table(&table).breaches[0].count, 2);
+    engine
+        .fx_seal_events(page_from_zero(&seal, 3, 2, true))
+        .unwrap();
+    let record = &read_table(&table).breaches[0];
+    assert_eq!((record.count, record.dropped), (2, 2));
+}
+
+/// The late final page of a replaced seal: a refused one and its retry count once.
+#[tokio::test]
+async fn a_replaced_seal_counts_a_refused_final_page_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    let engine = engine_at(&table);
+    let (first, _connection) = live(&engine, "orders").await;
+    testing::revoke(&engine, &first, SealRevokeReason::Stop);
+    let _next = testing::arm_with_package(&engine, "orders", "orders", '7');
+    let error = engine
+        .fx_seal_events(page_from_zero(&first, 3, 3, true))
+        .unwrap_err();
+    assert_eq!(error.code, iii_sandbox_contract::FX_SEAL_INVALID);
+    engine
+        .fx_seal_events(page_from_zero(&first, 3, 2, true))
+        .expect("the final page of the replaced seal");
+    let record = &read_table(&table).breaches[0];
+    assert_eq!((record.count, record.dropped), (1, 2));
+}
+
+/// A refused page that names another run records nothing against the run's own pages: its
+/// refusals at the same sequences still count when the run sends them.
+#[tokio::test]
+async fn a_refused_page_of_another_run_does_not_hide_the_runs_refusals() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("fx-breaches.v1.json");
+    let engine = engine_at(&table);
+    let (seal, _connection) = live(&engine, "orders").await;
+    let mut other = page_from_zero(&seal, 1, 0, true);
+    other["page"]["run"]["instance"] = json!(99);
+    let error = engine.fx_seal_events(other).unwrap_err();
+    assert_eq!(error.code, iii_sandbox_contract::FX_SEAL_INVALID);
+    assert_eq!(read_table(&table).breaches[0].count, 1);
+    testing::revoke(&engine, &seal, SealRevokeReason::Stop);
+    engine
+        .fx_seal_events(page_from_zero(&seal, 1, 0, true))
+        .unwrap();
+    assert_eq!(read_table(&table).breaches[0].count, 2);
+}
+
 #[tokio::test]
 async fn a_refused_page_whose_breach_is_not_written_answers_not_persisted() {
     let dir = tempfile::tempdir().unwrap();
