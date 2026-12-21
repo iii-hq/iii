@@ -397,6 +397,19 @@ pub(crate) fn is_test_module(item: N) -> bool {
     test_module(item, &attributes(item))
 }
 
+/// In a `#[cfg(test)]` module, or in a test function: code that is surely not
+/// in the worker. A `mod tests` with no attribute can be.
+pub(crate) fn in_test_code(node: N) -> bool {
+    let mut up = Some(node);
+    while let Some(item) = up {
+        if item.is(&["mod_item", "function_item"]) && test_item(&attributes(item)) {
+            return true;
+        }
+        up = item.parent();
+    }
+    false
+}
+
 /// The text of a Rust string literal, as rustc reads it: `"a\x62"` is `ab`,
 /// `r#"a"#` is `a`. None for another kind or a bad escape.
 fn rust_string(node: N) -> Option<String> {
@@ -531,7 +544,7 @@ fn in_bodies(item: N, dir: &Path, out: &mut Vec<Next>) {
     }
 }
 
-fn parse_rust(path: &Path, code: &[u8]) -> Result<Tree> {
+pub(crate) fn parse_rust(path: &Path, code: &[u8]) -> Result<Tree> {
     let mut parser = Parser::new();
     parser
         .set_language(&Language::new(tree_sitter_rust::LANGUAGE))

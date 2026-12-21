@@ -7,6 +7,7 @@
 //! The scan of a worker folder.
 
 mod held;
+mod structs;
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -19,12 +20,13 @@ use regex::Regex;
 
 use crate::access::{Access, Places, access, parameters};
 use crate::deps::{Found, path_dependencies};
-use crate::lang::{BindingsCache, Held, Id, Key, Lang, Piece, Shapes, Site, Span};
+use crate::lang::{BindingsCache, Held, Id, Key, Lang, Piece, Renames, Shapes, Site, Span};
 use crate::schema::Modules;
 use crate::source::{Source, dependency_sources, sources};
 use crate::tree::{N, keyed, last_part, squeeze, starts_upper, text, unquote, within};
 use crate::value::{Defined, Definition, read_laws, read_type, statement};
 use crate::{Bindings, Call, HELPER_STEPS, Inferred, Observer, START, Scan, Type, Unread};
+use structs::Named;
 
 // A private function is one that only its worker can call. Python's `\s` also has U+001C to U+001F.
 static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
@@ -204,7 +206,8 @@ struct Scanner<'a> {
     traits: HashMap<String, HashSet<usize>>,
     definitions: HashMap<Key, Vec<At<'a>>>,
     /// The calls by the keys of the name they call (see [`Lang::callee_keys`]).
-    calls_by_key: HashMap<Key, Vec<At<'a>>>,
+    /// With whether the scan is sure that the call names the key.
+    calls_by_key: HashMap<Key, Vec<(usize, N<'a>, bool)>>,
     /// What lets an object hold a free function, and for each file, whether
     /// another module can import its free functions (see [`Lang::definition_keys`]).
     held: Held,
@@ -213,6 +216,8 @@ struct Scanner<'a> {
     handlers: BTreeMap<String, Vec<At<'a>>>,
     handler_spans: HashSet<Span>,
     modules: HashSet<String>,
+    /// The path dependencies, by the names that the code calls them: the index in `sees`.
+    crates: HashMap<String, usize>,
     bound_names: HashSet<Span>,
     function_reach: BTreeMap<String, Vec<At<'a>>>,
     start_reach: Vec<At<'a>>,
@@ -247,6 +252,7 @@ impl<'a> Scanner<'a> {
             handlers: BTreeMap::new(),
             handler_spans: HashSet::new(),
             modules: HashSet::new(),
+            crates: HashMap::new(),
             bound_names: HashSet::new(),
             function_reach: BTreeMap::new(),
             start_reach: Vec::new(),
@@ -273,41 +279,6 @@ impl<'a> Scanner<'a> {
             return (Some(constant), "constant");
         }
         (None, "not known")
-    }
-
-    /// The names that a Rust `use .. as ..` gives to the code of the worker: the
-    /// modules (`use iii_config_client as config_client`) in `modules`, and each
-    /// one in `shapes.renamed` with the names it has there. For each file, as
-    /// `use super::*` and `use crate::config_client` take the name of another one.
-    fn read_renames(&mut self) {
-        let mut renames = Vec::new();
-        for (file, &root) in self.roots.iter().enumerate() {
-            if self.langs[file] == Lang::Rust {
-                renames.extend(crate::lang::renames(root));
-            }
-        }
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for (name, path) in &renames {
-                let (Some(first), Some(last)) = (path.first(), path.last()) else {
-                    continue;
-                };
-                let ours = ["crate", "self", "super"].contains(&first.as_str())
-                    || starts_upper(first)
-                    || self.modules.contains(first);
-                if !ours {
-                    continue;
-                }
-                changed |= self.modules.insert(name.clone());
-                let mut names = self.shapes.renamed.get(last).cloned().unwrap_or_default();
-                names.insert(last.clone());
-                let known = self.shapes.renamed.entry(name.clone()).or_default();
-                for name in names {
-                    changed |= known.insert(name);
-                }
-            }
-        }
     }
 
     /// Whether `x.f(..)` in `file`, with this number of arguments (None: not
@@ -438,8 +409,8 @@ impl<'a> Scanner<'a> {
         let mut callers: Vec<(usize, N<'a>, bool)> = Vec::new();
         for key in lang.definition_keys(helper, file, self.exported[file], &self.held) {
             let member = matches!(key, Key::Member(..) | Key::Method(..));
-            for &(f, call) in self.calls_by_key.get(&key).into_iter().flatten() {
-                let weak = member && !self.langs[f].on_self(call);
+            for &(f, call, sure) in self.calls_by_key.get(&key).into_iter().flatten() {
+                let weak = !sure || member && !self.langs[f].on_self(call);
                 callers.push((f, call, weak));
             }
         }
@@ -565,9 +536,8 @@ impl<'a> Scanner<'a> {
     ///                                         the function; a handler that is a parameter of the
     ///                                         function is the caller's call, as a helper's
     /// self.id, let Self { id, .. } = self     a field of `self`, or of a parameter by its type: each
-    /// spec.id, with `spec: &Spec`             value that the code gives the field of that type in the
-    ///                                         crate of the registration (see `field_values`), each
-    ///                                         one read as above; the handler is the registration's
+    /// spec.id, with `spec: &Spec`             value that the code gives the field of that type (see
+    ///                                         [`structs`]), each one read as above; the handler is the registration's
     /// ```
     ///
     /// So `ConsoleUi::new("state")`, which sets the field to
@@ -595,52 +565,19 @@ impl<'a> Scanner<'a> {
                 handler_parameter(handler, lang).is_some_and(|name| params.contains(&name));
             return Some(self.rust_values(file, value, from_caller));
         }
-        let (owner, field) = crate::lang::typed_field(value)?;
-        let mut ids = self.field_ids(file, &owner, &field, &mut HashSet::new());
+        let (owner, field) = crate::lang::field_of_type(value)?;
+        let mut ids = match self.struct_of(file, owner) {
+            Named::One(item) => self.field_ids(item, &field, &mut HashSet::new()),
+            _ => Ids {
+                unknown: vec![(file, call)],
+                ..Ids::default()
+            },
+        };
         if !ids.unknown.is_empty() {
             // The registration has an id that the scan cannot read.
             ids.unknown = vec![(file, call)];
         }
         Some(ids)
-    }
-
-    /// The ids of the field `field` of the type `owner`, for code in `file`. A
-    /// value that is a field of another type is the ids of that field:
-    /// `Spec { function_id: self.function_id.clone() }`. `seen`: the fields
-    /// that the scan reads already.
-    fn field_ids(
-        &self,
-        file: usize,
-        owner: &str,
-        field: &str,
-        seen: &mut HashSet<(String, String)>,
-    ) -> Ids<'a> {
-        let mut ids = Ids::default();
-        if !seen.insert((owner.to_string(), field.to_string())) {
-            return ids;
-        }
-        // The values of the type in the crate of the registration: another crate
-        // can have a type of the same name.
-        for (value_file, &root) in self.roots.iter().enumerate() {
-            if self.langs[value_file] != Lang::Rust
-                || self.crate_of[value_file] != self.crate_of[file]
-            {
-                continue;
-            }
-            for value in crate::lang::field_values(root, owner, field) {
-                if in_tests(value) {
-                    continue;
-                }
-                let inner = self.langs[value_file].unwrap(Some(value)).unwrap_or(value);
-                let read = match crate::lang::typed_field(inner) {
-                    Some((owner, field)) => self.field_ids(value_file, &owner, &field, seen),
-                    None => self.rust_values(value_file, value, false),
-                };
-                ids.found.extend(read.found);
-                ids.unknown.extend(read.unknown);
-            }
-        }
-        ids
     }
 
     /// The ids of the Rust expression `value`: a fixed text or a constant; a
@@ -756,7 +693,7 @@ impl<'a> Scanner<'a> {
             if !is_node && stop(file, current) {
                 continue;
             }
-            if lang.foreign(current, &self.modules)
+            if lang.foreign(current, file, &self.shapes)
                 || self.bound_names.contains(&span_of(file, current))
             {
                 continue;
@@ -957,7 +894,13 @@ pub(crate) fn scan(
     for dependency in &dependencies {
         s.modules.extend(dependency.names.iter().cloned());
     }
-    s.read_renames();
+    for (index, dependency) in dependencies.iter().enumerate() {
+        for name in &dependency.names {
+            s.crates.insert(name.clone(), index + 1);
+        }
+    }
+    let rust: Vec<At> = s.rust_files().collect();
+    s.shapes.renames = Renames::new(&rust, &s.modules);
     s.places = Some(Places::new(&files, &s.roots, &s.crate_of));
     // What lets an object hold a free function: the keys of the definitions need it.
     // The SDK gets the handler of a registration: no object of the worker holds it. Not
@@ -1046,8 +989,9 @@ pub(crate) fn scan(
             }
             // A call in a Rust `mod tests` is not a caller of a helper.
             if node.is(lang.call_types()) && !in_tests(node) {
-                for key in lang.callee_keys(node, file, &s.cache, &s.shapes, &s.modules) {
-                    s.calls_by_key.entry(key).or_default().push((file, node));
+                for (key, sure) in lang.callee_keys(node, file, &s.cache, &s.shapes) {
+                    let calls = s.calls_by_key.entry(key).or_default();
+                    calls.push((file, node, sure));
                 }
             }
         }
@@ -1060,6 +1004,8 @@ pub(crate) fn scan(
     // The handlers that a helper caller gives, by how a key found the caller (see `one_step`).
     let mut weak_handlers: HashSet<Span> = HashSet::new();
     let mut strong_handlers: HashSet<Span> = HashSet::new();
+    // The Rust handlers of the registrations themselves: not the calls of a helper.
+    let mut own_handlers: HashSet<Span> = HashSet::new();
     let mut inferred_ids = Vec::new();
     // The function sites with a known id, whose handler types give the schemas: (id, file, handler).
     let mut sites: Vec<(String, usize, N)> = Vec::new();
@@ -1095,6 +1041,9 @@ pub(crate) fn scan(
                     .or_default()
                     .push((file, handler));
                 strong_handlers.insert(span_of(file, handler));
+                if s.langs[file] == Lang::Rust && call.kind() == "call_expression" {
+                    own_handlers.insert(span_of(file, handler));
+                }
                 // The id of a constant with two values can be the other one: no schemas.
                 // A fixed text has its quotes: it is not the name of a constant.
                 let ambiguous_id = match id_of {
@@ -1120,6 +1069,9 @@ pub(crate) fn scan(
                         .or_default()
                         .push((handler_file, handler));
                     let span = span_of(handler_file, handler);
+                    if at.is_none() {
+                        own_handlers.insert(span);
+                    }
                     // The registration's own handler is strong; a caller's call can be weak.
                     if weak && at.is_some() {
                         weak_handlers.insert(span);
@@ -1233,11 +1185,29 @@ pub(crate) fn scan(
     // A function reaches its handler, and every local function the handler names. The
     // handler of another function is not run by its registration: the reach stops there.
     let is_handler = |file: usize, node: N| s.is_handler(file, node);
-    let function_reach: BTreeMap<String, Vec<At>> = s
-        .handlers
-        .iter()
-        .map(|(id, regs)| (id.clone(), s.reach(regs, &is_handler)))
-        .collect();
+    // Rust: also what the handler takes from the function around it, as `h` of
+    // `RegisterFunction::new(move |x| h(x))`.
+    let mut function_reach: BTreeMap<String, Vec<At>> = BTreeMap::new();
+    for (id, regs) in &s.handlers {
+        let mut roots = regs.clone();
+        for &(file, handler) in regs {
+            if !own_handlers.contains(&span_of(file, handler)) {
+                continue;
+            }
+            match s.captured(file, handler) {
+                Some(code) => roots.extend(code),
+                None => unread.push(Unread {
+                    file: s.name(file).to_string(),
+                    line: handler.first_line(),
+                    id: Some(id.clone()),
+                    why: "its handler can call a function of the code around it that the scan \
+                          does not follow"
+                        .to_string(),
+                }),
+            }
+        }
+        function_reach.insert(id.clone(), s.reach(&roots, &is_handler));
+    }
     // The start reaches `main`, the top level of each file, and what they name, but not the handlers.
     let mut start_roots: Vec<At> = Vec::new();
     for key in [Key::Name("main".to_string()), Key::Fn("main".to_string())] {

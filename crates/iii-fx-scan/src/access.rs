@@ -25,9 +25,11 @@
 //! in any module (a macro such as `automod::dir!` names it): no limit.
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use crate::lang::Lang;
-use crate::source::{Source, attributes};
+use crate::source::{Source, attributes, in_test_code, parse_rust};
 use crate::tree::{N, text, unquote};
 
 /// The attributes that change neither who can call a function nor its parameters.
@@ -54,6 +56,18 @@ const INERT: [&str; 20] = [
     "warn",
 ];
 
+/// The attributes of a whole crate (`#![no_std]`) that change no function.
+const INNER: [&str; 8] = [
+    "crate_name",
+    "crate_type",
+    "feature",
+    "no_main",
+    "no_std",
+    "recursion_limit",
+    "type_length_limit",
+    "windows_subsystem",
+];
+
 /// Who can call a function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Access {
@@ -67,11 +81,22 @@ pub(crate) fn is_inert(attribute: N) -> bool {
     INERT.contains(&path.as_str())
 }
 
-/// The attributes of `item`, and of each item around it, are all in [`INERT`].
+/// The attributes of `item`, and of each item around it, are all in [`INERT`],
+/// also the ones in a file or in a module (`#![..]`).
 pub(crate) fn inert(item: N) -> bool {
     let mut up = Some(item);
     while let Some(node) = up {
-        if !attributes(node).into_iter().all(is_inert) {
+        let mut all = attributes(node);
+        if node.is(&["source_file", "declaration_list"]) {
+            let inner = (node.named().into_iter())
+                .filter(|n| n.kind() == "inner_attribute_item")
+                .filter_map(|n| n.named().first().copied());
+            all.extend(inner.filter(|a| {
+                let path = text(a.named().first().copied());
+                !INNER.contains(&path.as_str())
+            }));
+        }
+        if !all.into_iter().all(is_inert) {
             return false;
         }
         up = node.parent();
@@ -157,6 +182,10 @@ pub(crate) struct Places {
     around: Vec<Option<HashSet<usize>>>,
     /// The crates of these files: two for a file that another crate names too.
     crates: Vec<HashSet<usize>>,
+    /// The names in the modules that the scan does not read, as
+    /// `src/examples/mod.rs`, `src/load_test.rs` or a `#[path]` out of the
+    /// worker; None when it does not know the file of one.
+    hidden: Option<HashSet<String>>,
 }
 
 impl Places {
@@ -167,18 +196,32 @@ impl Places {
             .map(|(file, src)| (src.name.as_str(), file))
             .collect();
         let mut parents = vec![HashSet::new(); files.len()];
+        let read: HashSet<PathBuf> = (files.iter())
+            .filter_map(|file| file.path.canonicalize().ok())
+            .collect();
+        let mut hidden = Some(HashSet::new());
         for (file, &root) in roots.iter().enumerate() {
             if files[file].lang() != Lang::Rust {
                 continue;
             }
             let mut named = Named::default();
             named.read(root);
-            for module in named.modules {
+            for module in &named.modules {
+                let mut found = false;
                 for name in module.files(&files[file].name) {
                     if let Some(&child) = by_name.get(name.as_str()) {
                         parents[child].insert(file);
+                        found = true;
                     }
                 }
+                if module.of_tests || found && module.paths.is_empty() {
+                    continue;
+                }
+                let words = module.words(&files[file].path, &read);
+                hidden = hidden.zip(words).map(|(mut all, words)| {
+                    all.extend(words);
+                    all
+                });
             }
             for (path, included) in named.paths {
                 for child in (0..files.len()).filter(|&c| ends_with_path(&files[c].name, &path)) {
@@ -207,7 +250,16 @@ impl Places {
             .iter()
             .map(|files| files.iter().flatten().map(|&f| crate_of[f]).collect())
             .collect();
-        Places { around, crates }
+        Places {
+            around,
+            crates,
+            hidden,
+        }
+    }
+
+    /// Whether a module that the scan does not read can have the name `name`.
+    pub(crate) fn hides(&self, name: &str) -> bool {
+        (self.hidden.as_ref()).is_none_or(|words| words.contains(name))
     }
 
     /// Whether code of the file `from` can call a function of the file `to`.
@@ -246,8 +298,14 @@ fn ends_with_path(name: &str, path: &str) -> bool {
     last(name) == last(path)
 }
 
-/// A `mod x;`, with the inline modules around it: `["a", "x"]`.
-struct Module(Vec<String>);
+/// A `mod x;`.
+struct Module {
+    /// With the inline modules around it: `["a", "x"]`.
+    parts: Vec<String>,
+    of_tests: bool,
+    /// The files that its `#[path]` can name; `""` for one that the scan cannot read.
+    paths: Vec<String>,
+}
 
 impl Module {
     /// The files that the module can be, for a `mod` in the file `file`: a
@@ -259,12 +317,64 @@ impl Module {
         let mut out = Vec::new();
         for start in [vec![dir], vec![dir, stem]] {
             let mut parts: Vec<&str> = start.into_iter().filter(|p| !p.is_empty()).collect();
-            parts.extend(self.0.iter().map(String::as_str));
+            parts.extend(self.parts.iter().map(String::as_str));
             let path = parts.join("/");
             out.push(format!("{path}.rs"));
             out.push(format!("{path}/mod.rs"));
         }
         out
+    }
+
+    /// The names in its files that are not in `read`; None when there is no
+    /// file, or when one has a module of its own.
+    fn words(&self, file: &Path, read: &HashSet<PathBuf>) -> Option<Vec<String>> {
+        let mut named = self.files(&file.to_string_lossy());
+        if !self.paths.is_empty() {
+            // The path is from the folder of the file, or of the inline modules.
+            let below = named.iter().map(|name| Path::new(name).parent());
+            let folders: Vec<&Path> = below.chain([file.parent()]).flatten().collect();
+            let moved: Vec<String> = (self.paths.iter())
+                .flat_map(|path| folders.iter().map(move |f| f.join(path)))
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+            named.extend(moved);
+        }
+        if self.paths.iter().any(String::is_empty) {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut found = false;
+        for path in named.iter().filter(|path| Path::new(path).is_file()) {
+            found = true;
+            if read.contains(&fs::canonicalize(path).ok()?) {
+                continue;
+            }
+            let code = fs::read(path).ok()?;
+            let tree = parse_rust(Path::new(path), &code).ok()?;
+            for node in N::new(tree.root_node(), &code).walk() {
+                let more = match node.kind() {
+                    "mod_item" => node.field("body").is_none(),
+                    // In the tokens of a macro.
+                    "mod" => node.parent().is_some_and(|p| p.kind() == "token_tree"),
+                    _ => false,
+                };
+                let name = node.is(&[
+                    "identifier",
+                    "field_identifier",
+                    "shorthand_field_identifier",
+                    "type_identifier",
+                    "metavariable",
+                ]);
+                if !name && !more || in_test_code(node) {
+                    continue;
+                }
+                if more || node.text() == "include" {
+                    return None;
+                }
+                out.push(node.text());
+            }
+        }
+        found.then_some(out)
     }
 }
 
@@ -311,6 +421,7 @@ impl Named {
         let name = plain(&text(item.field("name")));
         let mut parts = vec![name.clone()];
         let mut moved = false;
+        let mut paths = Vec::new();
         let mut up = Some(item);
         while let Some(node) = up {
             if node.kind() == "mod_item" {
@@ -319,20 +430,30 @@ impl Named {
                 }
                 for attribute in attributes(node) {
                     // Also in a `#[cfg_attr(unix, path = "x.rs")]`.
+                    let before = paths.len();
+                    let mut names = false;
                     for token in attribute.walk() {
-                        moved |= token.text() == "path";
-                        self.paths
-                            .extend(rust_path(token).map(|path| (path, false)));
+                        names |= token.text() == "path";
+                        paths.extend(rust_path(token));
                     }
+                    if names && paths.len() == before {
+                        paths.push(String::new());
+                    }
+                    moved |= names;
                 }
             }
             up = node.parent();
         }
+        self.paths.extend(paths.iter().map(|p| (p.clone(), false)));
         if moved {
             self.paths.push((format!("{name}.rs"), false));
             self.paths.push((format!("{name}/mod.rs"), false));
         }
-        self.modules.push(Module(parts));
+        self.modules.push(Module {
+            parts,
+            of_tests: in_test_code(item),
+            paths,
+        });
     }
 }
 

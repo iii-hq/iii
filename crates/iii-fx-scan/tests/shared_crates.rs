@@ -26,6 +26,7 @@ fn worker(base: &tempfile::TempDir, files: &[(&str, &str)]) -> PathBuf {
             "[package]\nname = \"w\"\n\n[dependencies]\nmy-ui = { path = \"../crates/ui\" }\n",
         ),
         ("crates/ui/Cargo.toml", "[package]\nname = \"my-ui\"\n"),
+        ("crates/ui/src/lib.rs", ""),
     ];
     fs::create_dir_all(root.join(".git")).expect("make the folder");
     for (file, text) in toml.iter().chain(files) {
@@ -920,4 +921,524 @@ fn a_held_closure_has_what_it_takes_and_not_the_other_handlers() {
         "{found:#}"
     );
     assert_eq!(callers(&found, "state::get"), ["w::other"], "{found:#}");
+}
+
+// -------------------------------------------------- 5. no effect lost silently
+
+const HANDLER: &str = "type Handler = Arc<dyn Fn(In) -> Out + Send + Sync>;\n";
+
+const MY_SAVE: &str = "\nfn save(x: In) -> Out { iii.call(CallRequest::new(\"state::set\", x)) }\n\
+     fn nothing(x: In) -> Out { x }\n";
+
+/// What the scan says of the function `id`, whose code calls `state::set`.
+#[derive(Debug, PartialEq, Eq)]
+enum Says {
+    /// It has the call.
+    Found,
+    /// It cannot read the code or the id: the check gives `unknown`.
+    Unread,
+    /// It knows the function, and the call is not in it.
+    Lost,
+}
+
+fn says(scan: &Value, id: &str) -> Says {
+    if unread(scan, id).is_some() || !ids(scan).iter().any(|known| *known == id) {
+        Says::Unread
+    } else if callers(scan, "state::set").iter().any(|f| f == id) {
+        Says::Found
+    } else {
+        Says::Lost
+    }
+}
+
+/// What it is, what the scan must say of `w::run`, the files.
+type Case<'a> = (&'a str, Says, Vec<(&'a str, String)>);
+
+fn check(cases: &[Case]) {
+    let mut wrong = Vec::new();
+    for (why, expected, files) in cases {
+        let files: Vec<(&str, &str)> = files.iter().map(|(f, t)| (*f, t.as_str())).collect();
+        let scan = scan_of(&files);
+        let found = says(&scan, "w::run");
+        if found != *expected {
+            wrong.push(format!(
+                "{why}: {found:?}, not {expected:?}: {}",
+                scan["unread"]
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The handler comes from the caller, with the id in a struct or fixed: its
+/// code is in the function.
+#[test]
+fn a_handler_that_a_function_gets_is_followed() {
+    let one = |main: &str| vec![("w/src/main.rs", format!("{main}{MY_SAVE}"))];
+    let spec = "struct Spec { function_id: String }\n";
+    let held =
+        "struct Spec { function_id: String, handler: Arc<dyn Fn(In) -> Out + Send + Sync> }\n";
+    let wrapped = "RegisterFunction::new(move |input: In| h(input))";
+    check(&[
+        (
+            "a parameter in a closure, the id in a struct",
+            Says::Found,
+            one(&format!(
+                "{spec}fn reg<F: Fn(In) -> Out>(iii: &IIIClient, spec: &Spec, h: F) {{ iii.register_function(spec.function_id.clone(), {wrapped}); }}
+                 fn main() {{ reg(&iii, &Spec {{ function_id: \"w::run\".into() }}, save); }}"
+            )),
+        ),
+        (
+            "a field of the struct, cloned",
+            Says::Found,
+            one(&format!(
+                "{held}fn reg(iii: &IIIClient, spec: &Spec) {{ let h = spec.handler.clone(); iii.register_function(spec.function_id.clone(), {wrapped}); }}
+                 fn main() {{ reg(&iii, &Spec {{ function_id: \"w::run\".into(), handler: Arc::new(save) }}); }}"
+            )),
+        ),
+        (
+            "a field of the struct, cloned for each call",
+            Says::Found,
+            one(&format!(
+                "{held}fn reg(iii: &IIIClient, spec: Spec) {{ let h = spec.handler;
+                 iii.register_function(spec.function_id, RegisterFunction::new_async(move |input: In| {{ let h = h.clone(); async move {{ h(input).await }} }})); }}
+                 fn main() {{ reg(&iii, Spec {{ function_id: \"w::run\".into(), handler: Arc::new(save) }}); }}"
+            )),
+        ),
+        (
+            "a field of the struct as the handler",
+            Says::Found,
+            one(&format!(
+                "{held}fn reg(iii: &IIIClient, spec: &Spec) {{ iii.register_function(spec.function_id.clone(), RegisterFunction::new(spec.handler.clone())); }}
+                 fn main() {{ reg(&iii, &Spec {{ function_id: \"w::run\".into(), handler: Arc::new(save) }}); }}"
+            )),
+        ),
+        (
+            "a parameter in a closure, the id in `self`",
+            Says::Found,
+            one(&format!(
+                "struct Ui {{ function_id: String }}
+                 impl Ui {{ fn reg<F: Fn(In) -> Out>(&self, iii: &IIIClient, h: F) {{ iii.register_function(self.function_id.clone(), {wrapped}); }} }}
+                 fn main() {{ Ui {{ function_id: \"w::run\".into() }}.reg(&iii, save); }}"
+            )),
+        ),
+        (
+            "a parameter in a closure, a fixed id",
+            Says::Found,
+            one(&format!(
+                "fn reg<F: Fn(In) -> Out>(iii: &IIIClient, h: F) {{ iii.register_function(\"w::run\", {wrapped}); }}
+                 fn main() {{ reg(&iii, save); }}"
+            )),
+        ),
+        (
+            "a parameter in a closure, an id with `format!`",
+            Says::Found,
+            one(&format!(
+                "fn reg<F: Fn(In) -> Out>(iii: &IIIClient, w: &str, h: F) {{ iii.register_function(format!(\"{{w}}::run\"), {wrapped}); }}
+                 fn main() {{ reg(&iii, \"w\", save); }}"
+            )),
+        ),
+        (
+            "a parameter that another function calls",
+            Says::Found,
+            one(&format!(
+                "{HANDLER}fn run(h: &Handler, x: In) -> Out {{ h(x) }}
+                 fn reg(iii: &IIIClient, h: Option<Handler>) {{ if let Some(h) = h {{ iii.register_function(\"w::run\", RegisterFunction::new(move |x: In| run(&h, x))); }} }}
+                 fn main() {{ reg(&iii, None); reg(&iii, Some(Arc::new(save))); }}"
+            )),
+        ),
+        (
+            "a handler that a function makes",
+            Says::Found,
+            one(&format!(
+                "{HANDLER}fn make(h: Handler) -> Handler {{ Arc::new(move |x| h(x)) }}
+                 fn main() {{ let h = make(Arc::new(save)); iii.register_function(\"w::run\", {wrapped}); }}"
+            )),
+        ),
+        (
+            "a method that gives the field",
+            Says::Found,
+            one(&format!(
+                "{held}impl Spec {{ fn handler(&self) -> Arc<dyn Fn(In) -> Out + Send + Sync> {{ self.handler.clone() }} }}
+                 fn reg(iii: &IIIClient, spec: &Spec) {{ iii.register_function(spec.function_id.clone(), RegisterFunction::new(spec.handler())); }}
+                 fn main() {{ reg(&iii, &Spec {{ function_id: \"w::run\".into(), handler: Arc::new(save) }}); }}"
+            )),
+        ),
+        (
+            "a function that gives what the scan cannot read",
+            Says::Unread,
+            one(&format!(
+                "{HANDLER}fn pick(all: &Table) -> Handler {{ all.get(0) }}
+                 fn main() {{ let all = table(save); iii.register_function(\"w::run\", RegisterFunction::new(pick(&all))); }}"
+            )),
+        ),
+        (
+            "a registration in a variable",
+            Says::Found,
+            one("fn main() { let registration = RegisterFunction::new(save); iii.register_function(\"w::run\", registration.description(\"x\")); }"),
+        ),
+        (
+            "a list that gets the function later",
+            Says::Found,
+            one("fn main() { let mut hooks = Vec::new(); hooks.push(save); iii.register_function(\"w::run\", RegisterFunction::new(move |x: In| each(&hooks, x))); }"),
+        ),
+        (
+            "a field of a pattern",
+            Says::Unread,
+            one(&format!(
+                "{held}fn run(h: &H, x: In) -> Out {{ h(x) }}
+                 fn reg(iii: &IIIClient, spec: Spec) {{ let Spec {{ handler: h, .. }} = spec; iii.register_function(\"w::run\", RegisterFunction::new(move |x: In| run(&h, x))); }}
+                 fn main() {{ reg(&iii, Spec {{ function_id: \"w::run\".into(), handler: Arc::new(save) }}); }}"
+            )),
+        ),
+        (
+            "a parameter of a closure",
+            Says::Unread,
+            one(&format!(
+                "{HANDLER}fn run(h: &Handler, x: In) -> Out {{ h(x) }}
+                 fn main() {{ table.for_each(|h: Handler| iii.register_function(\"w::run\", RegisterFunction::new(move |x: In| run(&h, x)))); table.push(Arc::new(save)); }}"
+            )),
+        ),
+        (
+            "a variable that a function can set",
+            Says::Unread,
+            one("fn main() { let mut h = nothing; set(&mut h, save); iii.register_function(\"w::run\", RegisterFunction::new(h)); }"),
+        ),
+        (
+            "a handler from code that the scan does not read",
+            Says::Unread,
+            one(&format!(
+                "{spec}fn reg<F: Fn(In) -> Out>(iii: &IIIClient, spec: &Spec, h: F) {{ iii.register_function(spec.function_id.clone(), {wrapped}); }}
+                 fn main() {{ reg(&iii, &Spec {{ function_id: \"w::run\".into() }}, table[0]); }}"
+            )),
+        ),
+        (
+            "a page of a shared crate",
+            Says::Found,
+            vec![
+                (
+                    "w/src/main.rs",
+                    "fn main() { my_ui::Page::new(\"w\").register(&iii, |path: String| iii.call(CallRequest::new(\"state::set\", 1))); }".to_string(),
+                ),
+                (
+                    "crates/ui/src/lib.rs",
+                    "pub struct Page { ns: String }
+                     struct Spec { function_id: String }
+                     impl Page {
+                       pub fn new(ns: &str) -> Self { Page { ns: ns.into() } }
+                       pub fn register<F: Fn(String) -> Out + 'static>(self, iii: &IIIClient, load: F) {
+                         let spec = Spec { function_id: \"w::run\".to_string() };
+                         wire(iii, &spec, load);
+                       }
+                     }
+                     fn wire<F: Fn(String) -> Out + 'static>(iii: &IIIClient, spec: &Spec, load: F) {
+                       let load = Arc::new(load);
+                       iii.register_function(spec.function_id.clone(), RegisterFunction::new_async(move |input: In| { let load = load.clone(); async move { load(input.path) } }));
+                     }".to_string(),
+                ),
+            ],
+        ),
+    ]);
+}
+
+/// `use .. as add` is a name of its file and of its scope, and of the code
+/// that imports it from there.
+#[test]
+fn a_rename_holds_where_it_is_written() {
+    const SET: &str = "iii.call(CallRequest::new(\"state::set\", k))";
+    let reg = "pub fn register(id: &str, f: fn(In) -> Out) { iii.register_function(id, RegisterFunction::new(f)); }\npub fn put(id: &str, f: fn(In) -> Out) { register(id, f) }\n";
+    let main = "mod a; mod b; mod reg;\nfn main() { a::start(); iii.register_function(\"w::run\", RegisterFunction::new(b::run)); }\n";
+    let case = |a: &str, b: String| {
+        vec![
+            ("w/src/main.rs", main.to_string()),
+            ("w/src/reg.rs", reg.to_string()),
+            ("w/src/a.rs", a.to_string()),
+            ("w/src/b.rs", b),
+        ]
+    };
+    let add = "use crate::reg::register as add;\npub fn start() { add(\"w::other\", other); }\nfn other(x: In) -> Out { x }\n";
+    check(&[
+        (
+            "another file has its own function",
+            Says::Found,
+            case(
+                add,
+                format!(
+                    "fn add(key: &str, f: fn(In) -> Out) -> Out {{ f(key) }}\npub fn run(x: In) -> Out {{ add(\"cache\", |k| {SET}) }}"
+                ),
+            ),
+        ),
+        (
+            "another file has a crate with the name",
+            Says::Found,
+            case(
+                "use crate::reg as cache;\npub fn start() { cache::put(\"w::other\", other); }\nfn other(x: In) -> Out { x }\n",
+                format!(
+                    "use moka as cache;\npub fn run(x: In) -> Out {{ cache::put(\"key\", |k| {SET}) }}"
+                ),
+            ),
+        ),
+        (
+            "another file has a crate with the name, by itself",
+            Says::Found,
+            case(
+                "use crate::reg as cache;\npub fn start() { cache::put(\"w::other\", other); }\nfn other(x: In) -> Out { x }\n",
+                format!("pub fn run(x: In) -> Out {{ cache::put(\"key\", |k| {SET}) }}"),
+            ),
+        ),
+        (
+            "the rename is in another function",
+            Says::Found,
+            case(
+                "pub fn start() {}",
+                format!(
+                    "pub fn start() {{ use crate::reg::register as add; add(\"w::other\", |k| k); }}\nfn add(key: &str, f: fn(In) -> Out) -> Out {{ f(key) }}\npub fn run(x: In) -> Out {{ add(\"cache\", |k| {SET}) }}"
+                ),
+            ),
+        ),
+        (
+            "the rename is in another module of the file",
+            Says::Found,
+            case(
+                "pub fn start() {}",
+                format!(
+                    "use crate::reg::register as add;\npub fn start() {{ add(\"w::other\", |k| k); }}\nmod c {{ fn add(key: &str, f: fn(In) -> Out) -> Out {{ f(key) }}\npub fn go(x: In) -> Out {{ add(\"cache\", |k| {SET}) }} }}\npub fn run(x: In) -> Out {{ c::go(x) }}"
+                ),
+            ),
+        ),
+    ]);
+    // A `pub use` gives the name to the code that imports it.
+    for (import, call) in [
+        ("", "crate::a::go(x)"),
+        ("use crate::a;", "a::go(x)"),
+        ("use crate::a::go;", "go(x)"),
+        ("use crate::a::*;", "go(x)"),
+        ("use super::a::{self, go as went};", "went(x)"),
+        ("mod c { pub use crate::a::go; }", "c::go(x)"),
+    ] {
+        let scan = scan_of(&[
+            ("w/src/main.rs", &format!("mod d;\n{main}")),
+            ("w/src/reg.rs", reg),
+            (
+                "w/src/a.rs",
+                "pub use crate::d::save as go;\npub fn start() {}\n",
+            ),
+            (
+                "w/src/d.rs",
+                &format!("pub fn save(k: In) -> Out {{ {SET} }}"),
+            ),
+            (
+                "w/src/b.rs",
+                &format!("{import}\npub fn run(x: In) -> Out {{ {call} }}"),
+            ),
+        ]);
+        assert_eq!(
+            says(&scan, "w::run"),
+            Says::Found,
+            "{import} {call}: {scan:#}"
+        );
+    }
+}
+
+/// A held function that the scan does not see is never silent.
+#[test]
+fn a_field_with_a_value_out_of_sight_is_unread() {
+    let lib = |more: &str| {
+        format!(
+            "pub type Held = Arc<dyn Fn(In) -> Out + Send + Sync>;
+pub struct Reload {{ pub f: Held, lock: u8 }}
+impl Reload {{
+    pub fn new(f: Held) -> Self {{ Reload {{ f, lock: 1 }} }}
+    pub fn run(&self, x: In) -> Out {{ (self.f)(x) }}
+}}
+{more}"
+        )
+    };
+    let case = |pre: &str, body: &str, more: &str| {
+        vec![
+            (
+                "w/src/main.rs",
+                format!(
+                    "{pre}\nfn main() {{\n{body}\niii.register_function(\"w::run\", RegisterFunction::new(move |x: In| reload.run(x)));\n}}\n{MY_SAVE}"
+                ),
+            ),
+            ("crates/ui/src/lib.rs", lib(more)),
+        ]
+    };
+    let first = "let mut reload = my_ui::Reload::new(Arc::new(nothing));";
+    let with = |mut files: Vec<(&'static str, String)>, name: &'static str, text: &str| {
+        files.push((name, text.to_string()));
+        files
+    };
+    let build =
+        "pub fn build() -> my_ui::Reload { my_ui::Reload { f: Arc::new(crate::save), lock: 2 } }";
+    let pointer = |held: &str, value: &str, body: &str| {
+        vec![(
+            "w/src/main.rs",
+            format!(
+                "struct R {{ f: {held} }}\nimpl R {{ fn run(&self, x: In) -> Out {{ (self.f)(x) }} }}\nfn main() {{ let mut r = R {{ f: {value} }}; {body} iii.register_function(\"w::run\", RegisterFunction::new(move |x: In| r.run(x))); }}{MY_SAVE}"
+            ),
+        )]
+    };
+    check(&[
+        ("control", Says::Found, case("", "let reload = my_ui::Reload::new(Arc::new(save));", "")),
+        ("in parentheses", Says::Found, case("", &format!("{first} (reload.f) = Arc::new(save);"), "")),
+        ("through `*`", Says::Found, pointer("Box<fn(In) -> Out>", "Box::new(nothing)", "*r.f = save;")),
+        (
+            "in a clone of `self`",
+            Says::Found,
+            vec![(
+                "w/src/main.rs",
+                format!("{HANDLER}#[derive(Clone)]\nstruct Queue {{ f: Handler }}\nimpl Queue {{ fn run(&self, x: In) {{ let queue = self.clone(); tokio::spawn(async move {{ (queue.f)(x) }}); }} }}\nfn main() {{ let queue = Queue {{ f: Arc::new(save) }}; iii.register_function(\"w::run\", RegisterFunction::new(move |x: In| queue.run(x))); }}{MY_SAVE}"),
+            )],
+        ),
+        (
+            "in another value",
+            Says::Unread,
+            vec![(
+                "w/src/main.rs",
+                format!("{HANDLER}#[derive(Clone)]\nstruct Queue {{ f: Handler }}\nimpl Queue {{ fn run(&self, x: In) {{ let queue = self.next(); (queue.f)(x) }} }}\nfn main() {{ let queue = Queue {{ f: Arc::new(save) }}; iii.register_function(\"w::run\", RegisterFunction::new(move |x: In| queue.run(x))); }}{MY_SAVE}"),
+            )],
+        ),
+        ("addr_of_mut", Says::Unread, case("", &format!("{first} unsafe {{ std::ptr::addr_of_mut!(reload.f).write(Arc::new(save)); }}"), "")),
+        ("&raw mut", Says::Unread, case("", &format!("{first} unsafe {{ (&raw mut reload.f).write(Arc::new(save)); }}"), "")),
+        ("&mut (x.f)", Says::Unread, case("", &format!("{first} set(&mut (reload.f), save);"), "")),
+        ("&mut *x.f", Says::Unread, pointer("Box<fn(In) -> Out>", "Box::new(nothing)", "set(&mut *r.f, save);")),
+        ("a method that can set it", Says::Unread, case("", &format!("{first} reload.f.put(Arc::new(save));"), "")),
+        ("a macro that can set it", Says::Unread, case("", &format!("{first} swap!(reload.f, Arc::new(save));"), "")),
+        (
+            "a `mod test` that is no test",
+            Says::Found,
+            case("", &format!("{first} let reload = my_ui::test::build(Arc::new(save));"), "pub mod test { use super::*; pub fn build(f: Held) -> Reload { Reload { f, lock: 2 } } }"),
+        ),
+        (
+            "a file with the name of a test",
+            Says::Unread,
+            with(case("mod load_test;", &format!("{first} let reload = load_test::build();"), ""), "w/src/load_test.rs", build),
+        ),
+        (
+            "a folder that the scan skips",
+            Says::Unread,
+            with(case("mod examples;", &format!("{first} let reload = examples::build();"), ""), "w/src/examples/mod.rs", build),
+        ),
+        (
+            "a file out of the worker that builds the type",
+            Says::Unread,
+            with(case("#[path = \"../../more/build.rs\"]\nmod more;", &format!("{first} let reload = more::build();"), ""), "more/build.rs", build),
+        ),
+        (
+            "a file out of the worker that does not name the type",
+            Says::Found,
+            with(case("#[path = \"../../more/build.rs\"]\nmod more;", "let reload = my_ui::Reload::new(Arc::new(save));", ""), "more/build.rs", "// Reload { f }\npub fn log() { info!(\"Reload f\"); }\n#[cfg(test)] mod tests { use super::*; fn f() -> Reload { Reload::new(x) } }\n"),
+        ),
+        (
+            "tests in their own file",
+            Says::Found,
+            with(case("#[cfg(test)]\nmod load_test;\n#[cfg(test)] mod tests;", "let reload = my_ui::Reload::new(Arc::new(save));", ""), "w/src/load_test.rs", build),
+        ),
+        (
+            "a function of a crate with the name of a local one",
+            Says::Unread,
+            with(case("use other_crate::sync;\nmod local;", "let reload = my_ui::Reload::new(Arc::new(sync));", ""), "w/src/local.rs", "pub fn sync(x: In) -> Out { x }"),
+        ),
+        (
+            "a function of a module of a crate with the name of a local one",
+            Says::Unread,
+            with(case("use other_crate::local;\nmod sub;", "let reload = my_ui::Reload::new(Arc::new(local::sync));", ""), "w/src/sub/local.rs", "pub fn sync(x: In) -> Out { x }"),
+        ),
+        (
+            "a function of a crate, renamed as a local one",
+            Says::Unread,
+            case("use other_crate::go as nothing;", first, ""),
+        ),
+        (
+            "a function of a glob import, with the name of a local one",
+            Says::Unread,
+            with(case("use other_crate::*;\nmod local;", "let reload = my_ui::Reload::new(Arc::new(sync));", ""), "w/src/local.rs", "pub fn sync(x: In) -> Out { x }"),
+        ),
+        (
+            "a macro with the type and the constructor",
+            Says::Unread,
+            case("macro_rules! make { ($t:path, $f:ident, $x:expr) => { <$t>::$f($x) } }", &format!("{first} let reload = make!(my_ui::Reload, new, Arc::new(save));"), ""),
+        ),
+        (
+            "a macro with the type and the value",
+            Says::Unread,
+            case("macro_rules! make { ($t:path, $x:expr) => {{ let f = $x; $t { f, lock: 2 } }} }", &format!("{first} let reload = make!(my_ui::Reload, Arc::new(save));"), ""),
+        ),
+        (
+            "a function that calls a static",
+            Says::Unread,
+            vec![
+                ("w/src/main.rs", format!("static HOOK: OnceLock<my_ui::Held> = OnceLock::new();\nfn via(x: In) -> Out {{ let h = HOOK.get().unwrap(); h(x) }}\nfn main() {{ HOOK.set(Arc::new(save)); let reload = my_ui::Reload::new(Arc::new(via)); iii.register_function(\"w::run\", RegisterFunction::new(move |x: In| reload.run(x))); }}{MY_SAVE}")),
+                ("crates/ui/src/lib.rs", lib("")),
+            ],
+        ),
+        (
+            "an attribute macro on the file",
+            Says::Found,
+            vec![
+                ("w/src/main.rs", "mod a;\nfn main() { iii.register_function(\"w::run\", RegisterFunction::new(run)); }\nfn run(x: In) -> Out { k.put(1, 2) }\n".to_string()),
+                ("w/src/a.rs", "#![with_ctx]\nimpl K { pub fn put(&self, a: u8) { iii.call(CallRequest::new(\"state::set\", a)) } }\n".to_string()),
+            ],
+        ),
+    ]);
+}
+
+/// The id of a type is of that type: not of one with the same name.
+#[test]
+fn an_id_is_of_the_type_that_the_function_takes() {
+    let lib = "pub struct Spec { pub function_id: String }
+pub fn register(iii: &IIIClient, spec: &Spec) { iii.register_function(spec.function_id.clone(), RegisterFunction::new(content)); }
+pub fn own(iii: &IIIClient) { register(iii, &Spec { function_id: \"ui::b\".into() }); }
+fn content(x: In) -> Out { iii.call(CallRequest::new(\"state::set\", x)) }\n";
+    let hints = |scan: &Value| scan["unread"].as_array().map_or(0, Vec::len);
+    // The worker builds the type of the crate.
+    for (import, spec) in [
+        ("", "my_ui::Spec"),
+        ("use my_ui::Spec;", "Spec"),
+        ("use my_ui::Spec as UiSpec;", "UiSpec"),
+        ("use my_ui as ui;", "ui::Spec"),
+    ] {
+        let main = format!(
+            "{import}\nfn main() {{ my_ui::register(&iii, &{spec} {{ function_id: \"w::a\".into() }}); my_ui::own(&iii); }}\n"
+        );
+        let scan = scan_of(&[("w/src/main.rs", &main), ("crates/ui/src/lib.rs", lib)]);
+        assert_eq!(ids(&scan), ["ui::b", "w::a"], "{import}: {scan:#}");
+        assert_eq!(callers(&scan, "state::set"), ["ui::b", "w::a"]);
+        assert_eq!(hints(&scan), 0, "{scan:#}");
+    }
+    // A type of the worker with the same name gives nothing to the crate, and
+    // an id that the scan cannot read is a hint.
+    let main = "struct Spec { function_id: String }\nfn main() { let s = Spec { function_id: \"w::real\".into() }; my_ui::register(&iii, &my_ui::Spec { function_id: compute() }); }\n";
+    let scan = scan_of(&[("w/src/main.rs", main), ("crates/ui/src/lib.rs", lib)]);
+    assert_eq!(ids(&scan), ["ui::b"], "{scan:#}");
+    assert_eq!(hints(&scan), 1, "{scan:#}");
+    // The function of the worker takes the type of the crate.
+    let main = "use my_ui::Spec;\nmod other;\nfn main() { register(&iii, &Spec { function_id: compute() }); }\nfn register(iii: &IIIClient, spec: &Spec) { iii.register_function(spec.function_id.clone(), RegisterFunction::new(content)); }\nfn content(x: In) -> Out { x }\n";
+    let scan = scan_of(&[
+        ("w/src/main.rs", main),
+        (
+            "w/src/other.rs",
+            "pub struct Spec { function_id: String }\npub fn list() -> Spec { Spec { function_id: \"w::real\".into() } }\n",
+        ),
+        (
+            "crates/ui/src/lib.rs",
+            "pub struct Spec { pub function_id: String }\n",
+        ),
+    ]);
+    assert_eq!(ids(&scan), NOTHING, "{scan:#}");
+    assert_eq!(hints(&scan), 1, "{scan:#}");
+    // Code that changes the id after.
+    for change in [
+        "s.function_id.push_str(\"-x\");",
+        "std::mem::replace(&mut s.function_id, \"w::z\".into());",
+        "(s.function_id) = compute();",
+    ] {
+        let main = format!(
+            "struct Spec {{ function_id: String }}\nfn main() {{ let mut s = Spec {{ function_id: \"w::a\".into() }}; {change} register(&iii, &s); }}\nfn register(iii: &IIIClient, spec: &Spec) {{ iii.register_function(spec.function_id.clone(), RegisterFunction::new(content)); }}\nfn content(x: In) -> Out {{ x }}\n"
+        );
+        let scan = scan_of(&[("w/src/main.rs", &main)]);
+        assert_eq!(hints(&scan), 1, "{change}: {scan:#}");
+    }
 }

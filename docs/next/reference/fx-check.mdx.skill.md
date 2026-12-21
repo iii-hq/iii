@@ -206,28 +206,40 @@ function: its types, its calls, and its grade.
   value before the `format!` or before a helper passes it on (not `let worker = worker.into()`), is
   not known. Each id of a private registration is private. Or a field of `self`
   (`self.id`, or a name of `let Self { id, .. } = self`): its ids are the values that the code
-  gives that field of the type of the `impl` in the same crate, in `Type { id: value }`,
-  `Self { id: value }`, and `self.id = value` (a later `let` of the name is not known), each one a fixed text, a constant, a `format!` as above, or a parameter whose
-  callers pass one. Then the handler of the registration is the code of each id:
+  gives that field of the type of the `impl`, in `Type { id: value }`, `Self { id: value }`, and
+  `self.id = value` (a later `let` of the name is not known), each one a fixed text, a constant, a
+  `format!` as above, or a parameter whose callers pass one. The values are in the crate of the type
+  and in each crate that uses it. A type is the one that the `use` and the items of the file name:
+  another type with the same name gives no id. Then the handler of the registration is the code of each id:
   `ConsoleUi::new("state")` with `content_function_id: format!("{worker}::ui-content")` gives
-  `state::ui-content`. A value that the scan cannot read makes the id of the registration one that
-  the scan cannot read, also with the ids that it reads.
+  `state::ui-content`. A value that the scan cannot read, and code that changes the field
+  (`spec.id.push_str(..)`), make the id of the registration one that the scan cannot read, also with
+  the ids that it reads.
 - The id can also be a field of a parameter with the type of a local struct, by itself or in `&`,
   `Arc`, `Rc`, or `Box` (`spec.function_id`, with `spec: &Spec`). Its ids are the values of the
   field, as for a field of `self`.
 - A Rust name that a `use` gives is the name that it stands for: `use iii_config_client as client`,
-  `use ui::{self as console}`, `extern crate ui as console`.
+  `use ui::{self as console}`, `extern crate ui as console`. It has this meaning only in the block or
+  the module of the `use`, and in the code that imports the name from there.
 - A Rust call reaches only a function that rustc lets it call. A private function: from its module
   and the modules in it. `pub(crate)`: from its crate. `x.save(..)`: a function with `self` and with
   the same number of arguments. A method of a trait has no visibility. The scan does not know the
   type of `x`: the call reaches each method `save` that is left.
+- A Rust handler can take a function from the code around it: `h` of
+  `RegisterFunction::new(move |x| h(x))`, or of `RegisterFunction::new(h)`. The scan reads the value
+  of `h`: a closure, a function, a local variable, a parameter (the arguments of each caller), a
+  field, or a call of a function that returns one of these. When it cannot, the function is
+  `unknown`.
 - A Rust call through a field of `self` that holds a function, `(self.f)(..)`, reaches each function
   that the code gives the field, in `Type { f: value }` and in `x.f = value`. A value is a closure,
   the name of a function or a constant, a local variable, another such field, a parameter (the
   arguments of each caller), or a call of a function that returns one of these, also in `Arc::new`,
-  `Rc::new`, `Box::new`, and `.clone()`. When a value has another form, or when the code can set the
-  field in another way (`&mut x.f`, a macro, a derive that writes a constructor), the scan does not
-  follow the call.
+  `Rc::new`, `Box::new`, and `.clone()`. `(x.f)(..)` is the same after `let x = self.clone();`. The
+  scan does not follow the call when a value has another form, or when it finds code that can set the
+  field in another way: `&mut x.f`, `addr_of_mut!(x.f)`, `x.f.method(..)` with a method that is not
+  a known read (`clone`, `as_ref`), a macro that gets the field or the type (not one that only reads,
+  as `info!`), a derive that writes a constructor, or a module with a file that the scan does not
+  read (`#[path]` out of the worker, `examples/`, `*_test.rs`) that names the type or the field.
 - A comment between the arguments of a call, or between the parameters of a function, is not an
   argument or a parameter.
 - Rust has no default parameter: a call with another number of arguments than the helper has
@@ -240,7 +252,8 @@ function: its types, its calls, and its grade.
 | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | The scan found no registration and no `fn` definition of its id: code that the scan does not read or the SDK registers it (`createStream`), its id is made at run time, or a build tool renamed it | `<id>: the check found no registration of it in the code that the scan reads`, then `(the scan cannot read the id at src/questions.rs:686, ...)`, or ``: a build tool renamed the function of `fn` at worker.ts:81`` |
 | Its handler is no function that the scan finds: a name of another crate or package, or a default export under another name                                                          | ``<id>: <file>:<line>: the check cannot read its code: its handler `other_crate::handle` is no function that the scan finds in the worker``                                                                          |
-| A Rust call through a field that holds a function, when the scan does not follow it: `(ctx.save)(x)` with a `ctx` that is not `self`, or a field with a value that it cannot read   | ``<id>: <file>:<line>: the check cannot read its code: it calls the function that `ctx.save` holds, which the scan does not follow``                                                                                 |
+| A Rust call through a field that holds a function, when the scan does not follow it: `(ctx.save)(x)` with a `ctx` that is not `self` or its clone, or a field with a value that it cannot read   | ``<id>: <file>:<line>: the check cannot read its code: it calls the function that `ctx.save` holds, which the scan does not follow``                                                                                 |
+| A Rust handler that takes a function from the code around it, when the scan does not follow it: a parameter whose callers it does not know, or a value that it cannot read | ``<id>: <file>:<line>: the check cannot read its code: its handler can call a function of the code around it that the scan does not follow`` |
 | The worker has a local dependency that the scan cannot read (see [The functions of the source](#the-functions-of-the-source))                                                       | ``<id>: <manifest>:<line>: the check cannot read its code: the worker has the local dependency `lib` (`file:../../lib`) that the scan does not read: <why>``                                                         |
 | A line of the function did not run, no case calls it, or the run measured no coverage of it; and the worker states no effect type                                                   | `<id>: <why>, and the worker states no effect type: the check cannot read what its code does`                                                                                                                        |
 | The same; and the function has no item, in a worker that states effect types                                                                                                        | `<id>: <why>, and the check found no effect in its code: the check cannot read what its code does`                                                                                                                   |

@@ -6,16 +6,16 @@
 
 //! Rust.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::LazyLock;
 
 use anyhow::{Result, anyhow};
 use regex::Regex;
 
-use super::{BindingsCache, Id, Key, Lang, Site, TypeDefinition, bound};
+use super::{BindingsCache, Id, Key, Lang, Renamed, Renames, Site, TypeDefinition, bound};
 use crate::Bindings;
-use crate::tree::{N, last_part, starts_lower, starts_upper, strip, text, unquote, within};
+use crate::tree::{N, last_part, starts_upper, strip, text, unquote, within};
 use crate::value::{dict_set, effect_field, value_of};
 
 /// The crate of the library of `fx::generate`.
@@ -124,16 +124,21 @@ pub(crate) fn type_name(node: Option<N>) -> Option<String> {
 
 /// The type of the nearest `impl` (or trait) around a node, or None.
 pub(crate) fn impl_of(node: N) -> Option<String> {
+    type_name(impl_type(node))
+}
+
+/// The type of [`impl_of`], as it is written.
+pub(crate) fn impl_type(node: N) -> Option<N> {
     let mut parent = node.parent();
     while let Some(p) = parent.filter(|p| !p.is(&["impl_item", "trait_item"])) {
         parent = p.parent();
     }
     let parent = parent?;
-    type_name(parent.field(if parent.kind() == "impl_item" {
+    parent.field(if parent.kind() == "impl_item" {
         "type"
     } else {
         "name"
-    }))
+    })
 }
 
 /// The trait path of the nearest `impl Trait for T` around a node, with no
@@ -246,33 +251,43 @@ fn macro_keys(node: N) -> Vec<Key> {
     }
 }
 
-/// The keys of a name, and of the names that a `use .. as ..` of the worker
-/// gives it (see [`renames`]).
+/// The keys of a name, and of the names that a `use .. as ..` gives it there
+/// (see [`Renames`]): with whether the scan is sure of each one.
 pub(super) fn reference_keys(
     node: N,
     file: usize,
     cache: &BindingsCache,
-    renamed: &HashMap<String, BTreeSet<String>>,
-) -> Vec<Key> {
-    let mut keys = written_keys(node, file, cache);
-    for key in keys.clone() {
-        match key {
-            Key::Fn(name) => {
-                keys.extend(
-                    renamed
-                        .get(&name)
-                        .into_iter()
-                        .flatten()
-                        .cloned()
-                        .map(Key::Fn),
-                );
+    renames: &Renames,
+) -> Vec<(Key, bool)> {
+    let written = written_keys(node, file, cache);
+    let mut keys: Vec<(Key, bool)> = written.iter().map(|key| (key.clone(), true)).collect();
+    // The path before the name, also in the tokens of a macro.
+    let path = || match node.kind() {
+        "scoped_identifier" => node.field("path"),
+        _ => (node.prev_sibling())
+            .filter(|before| before.kind() == "::")
+            .and_then(N::prev_sibling),
+    };
+    for key in written {
+        let (name, qualified) = match &key {
+            Key::Fn(name) | Key::Path(Some(name), _) if !renames.gives(name) => continue,
+            Key::Fn(name) => (name, path().is_some()),
+            Key::Path(Some(owner), _) => {
+                let long = path().is_some_and(|path| {
+                    path.kind() == "scoped_identifier"
+                        || path.prev_sibling().is_some_and(|p| p.kind() == "::")
+                });
+                (owner, long)
             }
-            Key::Path(Some(owner), name) => keys.extend(
-                (renamed.get(&owner).into_iter().flatten())
-                    .map(|owner| path_key(owner, name.clone(), node)),
-            ),
-            _ => {}
-        }
+            _ => continue,
+        };
+        let Some(Renamed::To(names)) = renames.at(file, node, name, qualified) else {
+            continue;
+        };
+        keys.extend(names.into_iter().map(|(to, sure)| match &key {
+            Key::Path(_, name) => (path_key(&to, name.clone(), node), sure),
+            _ => (Key::Fn(to), sure),
+        }));
     }
     keys
 }
@@ -402,18 +417,13 @@ pub(super) fn markers<'a>(root: N<'a>) -> Vec<(N<'a>, N<'a>)> {
     out
 }
 
-pub(super) fn foreign(node: N, modules: &HashSet<String>) -> bool {
-    // reqwest::get, std::fs::write: the first name is a crate, not a module of the worker.
-    if node.kind() != "scoped_identifier" {
-        return false;
-    }
-    let path = text(node.field("path"));
-    let first = path.split("::").next().unwrap_or("");
-    starts_lower(first) && !["self", "crate", "super"].contains(&first) && !modules.contains(first)
+/// reqwest::get, std::fs::write: the first name is a crate, not a module of the worker.
+pub(super) fn foreign(node: N, file: usize, renames: &Renames) -> bool {
+    node.kind() == "scoped_identifier" && renames.foreign(file, node, &text(node.field("path")))
 }
 
 /// The parts of a path: `workers :: state` is ["workers", "state"].
-fn parts(node: Option<N>) -> Vec<String> {
+pub(super) fn parts(node: Option<N>) -> Vec<String> {
     match node {
         Some(node) => node
             .text()
@@ -466,46 +476,11 @@ fn resolved(node: N, path: &[String]) -> Vec<String> {
     path.to_vec()
 }
 
-/// Each new name of a `use path as name` or an `extern crate path as name`,
-/// with its path: (`config_client`, `["iii_config_client"]`). Not the names in
-/// a module of tests.
-pub(crate) fn renames(root: N) -> Vec<(String, Vec<String>)> {
-    let mut out = Vec::new();
-    for node in root.walk() {
-        let mut names = HashMap::new();
-        match node.kind() {
-            "use_declaration" => {
-                if let Some(argument) = node.field("argument") {
-                    uses(argument, &[], &mut names, &mut Vec::new());
-                }
-            }
-            "extern_crate_declaration" => {
-                names.insert(text(node.field("alias")), parts(node.field("name")));
-            }
-            _ => continue,
-        }
-        if crate::scan::in_tests(node) {
-            continue;
-        }
-        for (name, mut path) in names {
-            path.retain(|part| !part.is_empty());
-            // `use my_ui::{self as config_client}`
-            if path.len() > 1 && path.last().is_some_and(|last| last == "self") {
-                path.pop();
-            }
-            if !["", "_"].contains(&name.as_str()) && path.last().is_some_and(|p| *p != name) {
-                out.push((name, path));
-            }
-        }
-    }
-    out
-}
-
-fn joined(prefix: &[String], rest: impl IntoIterator<Item = String>) -> Vec<String> {
+pub(super) fn joined(prefix: &[String], rest: impl IntoIterator<Item = String>) -> Vec<String> {
     prefix.iter().cloned().chain(rest).collect()
 }
 
-fn uses(
+pub(super) fn uses(
     node: N,
     prefix: &[String],
     names: &mut HashMap<String, Vec<String>>,
@@ -994,7 +969,7 @@ pub(crate) fn format_pieces(node: N) -> Option<Vec<Piece>> {
 /// The type of the parameter `name` of `function`, through references and
 /// `Arc`, `Rc` and `Box`: `Spec` of `spec: &Arc<Spec>`. None when the function
 /// binds the name again, or the type is no name (`impl Trait`, a tuple).
-fn parameter_type(function: N, name: &str) -> Option<String> {
+fn parameter_type<'a>(function: N<'a>, name: &str) -> Option<N<'a>> {
     let parameter = function
         .field("parameters")?
         .named()
@@ -1025,9 +1000,7 @@ fn parameter_type(function: N, name: &str) -> Option<String> {
             {
                 *written.field("type_arguments")?.named().first()?
             }
-            "type_identifier" | "scoped_type_identifier" | "generic_type" => {
-                return type_name(Some(written));
-            }
+            "type_identifier" | "scoped_type_identifier" | "generic_type" => return Some(written),
             _ => return None,
         };
     }
@@ -1037,6 +1010,12 @@ fn parameter_type(function: N, name: &str) -> Option<String> {
 /// parameter of the function around, by its written type: `spec.function_id`
 /// of `spec: &Spec` is (Spec, function_id).
 pub(crate) fn typed_field(expression: N) -> Option<(String, String)> {
+    let (owner, field) = field_of_type(expression)?;
+    Some((type_name(Some(owner))?, field))
+}
+
+/// [`typed_field`], with the type as it is written.
+pub(crate) fn field_of_type(expression: N) -> Option<(N, String)> {
     if let Some(found) = self_field(expression) {
         return Some(found);
     }
@@ -1054,7 +1033,7 @@ pub(crate) fn typed_field(expression: N) -> Option<(String, String)> {
 /// The field of `self` that an id expression is, in the function around it:
 /// `self.id`, or a name that a pattern on `self` binds (`let Self { id, .. } = self;`).
 /// Its type is the `impl` around: (the type, the field).
-fn self_field(expression: N) -> Option<(String, String)> {
+fn self_field(expression: N) -> Option<(N, String)> {
     let function = {
         let mut up = expression.parent();
         while let Some(p) = up.filter(|p| p.kind() != "function_item") {
@@ -1062,7 +1041,7 @@ fn self_field(expression: N) -> Option<(String, String)> {
         }
         up?
     };
-    let owner = impl_of(function)?;
+    let owner = impl_type(function)?;
     if expression.kind() == "field_expression" {
         let value = expression.field("value")?;
         return (value.kind() == "self").then(|| (owner, text(expression.field("field"))));
@@ -1087,7 +1066,7 @@ fn self_field(expression: N) -> Option<(String, String)> {
             continue;
         };
         let of = type_name(pattern.field("type"));
-        if !(of.as_deref() == Some("Self") || of.as_deref() == Some(owner.as_str())) {
+        if !(of.as_deref() == Some("Self") || of == type_name(Some(owner))) {
             continue;
         }
         for field in pattern
@@ -1131,46 +1110,4 @@ fn self_field(expression: N) -> Option<(String, String)> {
         }
     }
     None
-}
-
-/// The values that the code gives the field `field` of the type `owner`: in a
-/// struct expression `owner { field: value }` (`Self { .. }` in its `impl`),
-/// and in `x.field = value`, where `self` is of the `impl` around and another
-/// `x` can be of any type. A shorthand `owner { field }` gives the name `field`.
-pub(crate) fn field_values<'a>(root: N<'a>, owner: &str, field: &str) -> Vec<N<'a>> {
-    let mut out = Vec::new();
-    for node in root.walk() {
-        match node.kind() {
-            "struct_expression" => {
-                let name = type_name(node.field("name")).unwrap_or_default();
-                let of_owner =
-                    name == owner || (name == "Self" && impl_of(node).as_deref() == Some(owner));
-                if !of_owner {
-                    continue;
-                }
-                for item in node.field("body").map(|b| b.named()).unwrap_or_default() {
-                    if item.kind() == "field_initializer" && text(item.field("field")) == field {
-                        out.extend(item.field("value"));
-                    } else if item.kind() == "shorthand_field_initializer" && item.text() == field {
-                        out.extend(item.named().first().copied());
-                    }
-                }
-            }
-            "assignment_expression" => {
-                let Some(left) = node
-                    .field("left")
-                    .filter(|l| l.kind() == "field_expression")
-                else {
-                    continue;
-                };
-                let other = left.field("value").is_some_and(|v| v.kind() == "self")
-                    && impl_of(node).as_deref() != Some(owner);
-                if text(left.field("field")) == field && !other {
-                    out.extend(node.field("right"));
-                }
-            }
-            _ => {}
-        }
-    }
-    out
 }

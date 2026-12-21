@@ -8,18 +8,21 @@
 
 mod go;
 mod javascript;
+mod names;
 mod python;
 
 pub(crate) use javascript::string_value;
 pub(crate) use python::imports as python_imports;
 pub(crate) use python::nfkc as python_name;
 mod rust;
+pub(crate) use names::{Name, Renamed, Renames};
 pub(crate) use rust::{
-    Piece, field_values, format_pieces, impl_of, impl_trait_path, renames, type_name, typed_field,
+    Piece, field_of_type, format_pieces, impl_of, impl_trait_path, impl_type, type_name,
+    typed_field,
 };
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use anyhow::Result;
@@ -94,9 +97,8 @@ pub(crate) struct Shapes {
     pub(crate) members: HashSet<Span>,
     /// Python: each name in a class body, and in no function of it.
     pub(crate) class_body: HashSet<Span>,
-    /// Rust: the names of the worker's code that a `use .. as ..` renames, by
-    /// the new name: `Kept` of `use crate::notes::Store as Kept` is `Store`.
-    pub(crate) renamed: HashMap<String, BTreeSet<String>>,
+    /// Rust: what each `use .. as ..` gives a new name to.
+    pub(crate) renames: Renames,
 }
 
 /// Each node under `root`, with its parent and the nearest node of the kinds
@@ -260,8 +262,7 @@ impl Lang {
         file: usize,
         cache: &BindingsCache,
         shapes: &Shapes,
-        modules: &HashSet<String>,
-    ) -> Vec<Key> {
+    ) -> Vec<(Key, bool)> {
         let Some(mut function) = call.field("function") else {
             return vec![];
         };
@@ -278,11 +279,19 @@ impl Lang {
             (Lang::Go, "selector_expression") => function.field("field"),
             (Lang::Rust, "field_expression") => function.field("field"),
             // Rust reads the whole path: `Store::save`, `store::save`.
-            (Lang::Rust, "scoped_identifier") if !self.foreign(function, modules) => Some(function),
+            (Lang::Rust, "scoped_identifier") if !self.foreign(function, file, shapes) => {
+                Some(function)
+            }
             _ => None,
         };
-        name.map(|name| self.reference_keys(name, file, cache, shapes))
-            .unwrap_or_default()
+        let Some(name) = name else {
+            return vec![];
+        };
+        if self == Lang::Rust {
+            return rust::reference_keys(name, file, cache, &shapes.renames);
+        }
+        let keys = self.reference_keys(name, file, cache, shapes);
+        keys.into_iter().map(|key| (key, true)).collect()
     }
 
     /// The call is a member call on the object itself: `this.f()`, `self.f()`, `cls.f()`.
@@ -377,7 +386,10 @@ impl Lang {
         shapes: &Shapes,
     ) -> Vec<Key> {
         match self {
-            Lang::Rust => rust::reference_keys(node, file, cache, &shapes.renamed),
+            Lang::Rust => {
+                let keys = rust::reference_keys(node, file, cache, &shapes.renames);
+                keys.into_iter().map(|(key, _)| key).collect()
+            }
             _ if node.is(&[
                 "identifier",
                 "property_identifier",
@@ -691,9 +703,9 @@ impl Lang {
     }
 
     /// True when the node names an item of another package: it is not a local function.
-    pub(crate) fn foreign(self, node: N, modules: &HashSet<String>) -> bool {
+    pub(crate) fn foreign(self, node: N, file: usize, shapes: &Shapes) -> bool {
         match self {
-            Lang::Rust => rust::foreign(node, modules),
+            Lang::Rust => rust::foreign(node, file, &shapes.renames),
             _ => false,
         }
     }
