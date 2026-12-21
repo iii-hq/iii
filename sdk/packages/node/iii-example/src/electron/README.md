@@ -38,4 +38,8 @@ III_URL=ws://127.0.0.1:49134 pnpm exec electron .
 
 [The worker](./worker.ts) routes calls through the engine even though it hosts both functions. It observes only successful sample outputs and sends just a shade to the page. The SDK owns reconnect and observer replay. Observations are ephemeral and samples missed during disconnect are lost. The renderer allowlist only controls local IPC. On a shared engine use worker-manager permissions to restrict who may call and observe device functions.
 
-[The ramp reader](./ramp.ts) admits one stream and one pending read. It copies only the current byte range, caps each reply at 16 KiB and each export at 64 KiB, and cancels after 30 seconds or when the window closes. The renderer never receives a channel reference.
+[The ramp reader](./ramp.ts) admits one stream and one pending read. It copies only the current byte range and caps each reply at 16 KiB and each export at 64 KiB. The renderer never receives a channel reference.
+
+The 30-second timer starts when main receives the `InputStream`. Cancel and window close also stop that stream. If you cancel while the call is pending, main cancels the stream as soon as the SDK returns it.
+
+The SDK call has its own five-second timeout. After that deadline the SDK ignores a late result, so main never gets a handle to cancel. The engine cleans up any unattached channel through its stale-channel sweep or when the owning worker disconnects.
