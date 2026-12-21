@@ -110,6 +110,10 @@ fn pipe() -> Option<&'static Mutex<std::process::ChildStdin>> {
     .as_ref()
 }
 
+/// The reaper stops every group at once, so its grace covers the sandbox adapter's longer stop.
+const REAPER_GRACE: Duration =
+    crate::sandbox::ADAPTER_VM_STOP_GRACE.saturating_add(crate::sandbox::ADAPTER_STOP_MARGIN);
+
 /// The reaper's whole life: track announcements until the owner's end of the
 /// pipe closes, stop what is still announced, exit.
 pub fn run() -> ! {
@@ -118,7 +122,7 @@ pub fn run() -> ! {
         let _ = nix::sys::signal::signal(Signal::SIGINT, nix::sys::signal::SigHandler::SigIgn);
         let _ = nix::sys::signal::signal(Signal::SIGHUP, nix::sys::signal::SigHandler::SigIgn);
     }
-    serve(std::io::stdin().lock(), DEFAULT_STOP_GRACE);
+    serve(std::io::stdin().lock(), REAPER_GRACE);
     std::process::exit(0)
 }
 

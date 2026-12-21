@@ -409,6 +409,24 @@ pub(crate) fn require_declared_adapter(file: &ComposeFile, project_namespace: &s
     Ok(())
 }
 
+/// The longest the sandbox adapter's own graceful VM stop takes
+/// (`BOOT_STOP_GRACE` of `sandbox-libkrun`: 10 s cgroup retire + 5 s backend exit).
+pub const ADAPTER_VM_STOP_GRACE: Duration = Duration::from_secs(15);
+/// What the adapter's stop gets beyond [`ADAPTER_VM_STOP_GRACE`] before compose kills it.
+pub const ADAPTER_STOP_MARGIN: Duration = Duration::from_secs(5);
+
+/// The grace for stopping container `key`: `stop_timeout`, but for the sandbox adapter at least
+/// [`ADAPTER_VM_STOP_GRACE`] + [`ADAPTER_STOP_MARGIN`], so the adapter is not killed while it ends
+/// its VMs.
+pub fn stop_grace(file: &ComposeFile, key: &str) -> Duration {
+    match adapter_key(file, adapter_name(file)) {
+        Ok(Some(adapter)) if adapter == key => file
+            .stop_timeout
+            .max(ADAPTER_VM_STOP_GRACE + ADAPTER_STOP_MARGIN),
+        _ => file.stop_timeout,
+    }
+}
+
 /// `engine.sandbox.adapter`, else [`DEFAULT_ADAPTER`]. An attached project has
 /// no `engine:`, so its VMs go through the default adapter.
 pub fn adapter_name(file: &ComposeFile) -> &str {
@@ -2407,6 +2425,15 @@ pub(crate) mod tests {
         file.containers["app"].resolved_package = Some(package("name: app, type: bundle"));
         file.containers["bin"].resolved_package = Some(package("name: bin, type: binary"));
         file
+    }
+
+    #[test]
+    fn the_adapter_is_stopped_with_more_grace_than_its_own_vm_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = vm_project(dir.path());
+        assert_eq!(file.stop_timeout, Duration::from_secs(10));
+        assert!(stop_grace(&file, "sb") >= ADAPTER_VM_STOP_GRACE + ADAPTER_STOP_MARGIN);
+        assert_eq!(stop_grace(&file, "app"), file.stop_timeout);
     }
 
     #[test]

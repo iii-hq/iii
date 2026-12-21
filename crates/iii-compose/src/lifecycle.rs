@@ -2651,7 +2651,9 @@ async fn stop_one_for(
     let Some(child) = children.remove(key) else {
         return Stop::Absent;
     };
-    child.stop_for(reason, ctx.file.stop_timeout).await;
+    child
+        .stop_for(reason, crate::sandbox::stop_grace(ctx.file, key))
+        .await;
     // iii fx: a sealed run whose stop the adapter did not confirm, or that failed for a reason no
     // retry changes, stays failed.
     let unconfirmed = child.unconfirmed_stop();

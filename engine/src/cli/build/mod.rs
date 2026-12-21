@@ -591,7 +591,8 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
 /// The compose file with each published `path://` container a `package://` one at its exact
 /// version, without `scripts.build`, `scripts.run` and `runtime` (iii cloud refuses all three on a
 /// package: the bundle's manifest carries the start command and the base image); every other
-/// field is kept.
+/// field is kept. A sealed container (`fx.sealed`) keeps its `scripts.run`: compose refuses a
+/// sealed worker whose run is not `iii call sandbox::start` (`FX_SEALED_NEEDS_VM`).
 fn publish_compose(
     text: &str,
     built: &BuiltFrom,
@@ -606,9 +607,16 @@ fn publish_compose(
         container.insert("worker".into(), format!("package://{name}").into());
         container.insert("version".into(), version.as_str().into());
         container.remove("runtime");
+        let sealed = container
+            .get("fx")
+            .and_then(|fx| fx.get("sealed"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         if let Some(scripts) = container.get_mut("scripts").and_then(Value::as_mapping_mut) {
             scripts.remove("build");
-            scripts.remove("run");
+            if !sealed {
+                scripts.remove("run");
+            }
             if scripts.is_empty() {
                 container.remove("scripts");
             }
@@ -729,6 +737,50 @@ containers:
         assert!(doc["engine"].get("workers").is_some());
         assert!(out.starts_with("# Written by `iii build --publish`"));
         assert_eq!(BuiltFrom::parse(&out), Some(built));
+    }
+
+    #[test]
+    fn a_sealed_container_keeps_its_run_when_published() {
+        let text = "\
+containers:
+  orders:
+    worker: path://./orders
+    fx: {sealed: true}
+    scripts:
+      build: pnpm build
+      run: iii call sandbox::start worker=orders
+  plain:
+    worker: path://./plain
+    fx: {sealed: false}
+    scripts:
+      run: node index.js
+";
+        let published = BTreeMap::from([
+            (
+                "orders".to_string(),
+                ("@acme/orders".to_string(), "1.0.0".to_string()),
+            ),
+            (
+                "plain".to_string(),
+                ("@acme/plain".to_string(), "1.0.0".to_string()),
+            ),
+        ]);
+        let built = BuiltFrom {
+            source: "worker-compose.yaml".into(),
+            compose_sha256: "aa".into(),
+            lock_sha256: "none".into(),
+            commit: None,
+        };
+        let out = publish_compose(text, &built, &published).unwrap();
+        let doc: Value = serde_yaml::from_str(&out).unwrap();
+        let orders = &doc["containers"]["orders"];
+        assert_eq!(orders["fx"]["sealed"], Value::from(true));
+        assert_eq!(
+            orders["scripts"]["run"],
+            Value::from("iii call sandbox::start worker=orders")
+        );
+        assert!(orders["scripts"].get("build").is_none());
+        assert!(doc["containers"]["plain"].get("scripts").is_none());
     }
 
     #[test]

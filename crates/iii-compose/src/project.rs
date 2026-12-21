@@ -1256,9 +1256,14 @@ impl Project {
         }
 
         if !left_behind.is_empty() {
-            let grace = self.file.read().await.stop_timeout;
-            futures::future::join_all(left_behind.iter().map(|(_, child, _)| child.stop(grace)))
-                .await;
+            let file = self.file.read().await;
+            futures::future::join_all(
+                left_behind
+                    .iter()
+                    .map(|(key, child, _)| child.stop(crate::sandbox::stop_grace(&file, key))),
+            )
+            .await;
+            drop(file);
             for (key, child, sealed) in &left_behind {
                 let why = if *sealed {
                     "runs without a seal, and the file now has fx.sealed: true; stopped it, and \
@@ -2917,10 +2922,10 @@ impl Project {
 
         // Anything this process spawned is its own mess to clean up; anything
         // it adopted is dropped, which for an adopted handle signals nothing.
-        let stop_timeout = self.file.read().await.stop_timeout;
+        let file = self.file.read().await.clone();
         for key in spawned {
             if let Some(child) = inner.children.remove(&key) {
-                child.stop(stop_timeout).await;
+                child.stop(crate::sandbox::stop_grace(&file, &key)).await;
             }
         }
         inner.children.clear();
