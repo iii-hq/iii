@@ -1160,7 +1160,9 @@ The engine lists observers through three built-in functions:
 | `engine::observers::dispose` | `{ id }`                                | Disposes an observer. Only the observing worker, or a caller without RBAC restrictions, may do it.                                                                        |
 
 The output does not include the observer's `metadata` option. With RBAC, the output holds only the
-observers of functions the session's grants cover.
+observers of functions the session's grants cover. A sealed worker can call only
+`engine::observers::list`, and only with the `function_id` of a function that it registered: see
+[A sealed worker](./compose#a-sealed-worker).
 
 ```bash
 iii call engine::observers::list function_id=orders::create

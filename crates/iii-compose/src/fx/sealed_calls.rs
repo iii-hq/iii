@@ -5,25 +5,30 @@
 // See LICENSE and PATENTS files for details.
 
 //! The calls to engine functions that a sealed worker cannot make. The seal opens
-//! [`SEALED_ENGINE_FUNCTIONS`] in `default`, and [`SEALED_OWN_CONFIGURATION_CALLS`] in
-//! `default` with `id` = the worker's own configuration entry. The engine refuses each other
-//! function that it hosts with `FORBIDDEN`. The check warns before the run does:
+//! [`SEALED_ENGINE_FUNCTIONS`] in `default`, [`SEALED_OWN_CONFIGURATION_CALLS`] in `default`
+//! with `id` = the worker's own configuration entry, and [`SEALED_OWN_FUNCTION_CALLS`] in
+//! `default` with `function_id` = a function that the worker registered. The engine refuses each
+//! other function that it hosts with `FORBIDDEN`. The check warns before the run does:
 //!
 //! ```text
 //! interface.json  an own `call` item to F ─────────┐
 //! the run record  a call of the target to F (R3) ──┤ F hosted by the engine ─► open? no ─► warning
 //! ```
 //!
-//! An item does not say the `id` of a configuration call: only the run tells if the worker
-//! reads another entry. The lists are the engine's, from the contract crate.
+//! An item does not say the payload of a call: only the run tells if the worker reads another
+//! entry, or asks about another worker's function. The lists are the engine's, from the contract
+//! crate.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use iii_sandbox_contract::{SEALED_ENGINE_FUNCTIONS, SEALED_OWN_CONFIGURATION_CALLS};
+use iii_sandbox_contract::{
+    SEALED_ENGINE_FUNCTIONS, SEALED_OWN_CONFIGURATION_CALLS, SEALED_OWN_FUNCTION_CALLS,
+};
 use serde::{Deserialize, Serialize};
 
 use super::json::{Json, Obj};
 
+/// The namespace of the functions of the engine, and of the worker in a run of the check.
 const DEFAULT_NAMESPACE: &str = "default";
 
 /// A call of the target to a function that no worker of the run registered, and that no
@@ -40,6 +45,21 @@ pub struct EngineCall {
     /// The `id` of the payload, when it is a text: the entry of a configuration call.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// The `function_id` of the payload, when it is a text: the function that it asks about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    /// The `namespace` of the payload, when it is there and not null.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub about_namespace: Option<String>,
+}
+
+/// What is the worker's own in a run of the check.
+#[derive(Clone, Copy, Debug)]
+pub struct Own<'a> {
+    /// Its configuration entry (`III_CONFIG_NAME`).
+    pub entry: &'a str,
+    /// The functions that it registered.
+    pub functions: &'a BTreeSet<String>,
 }
 
 /// What the seal opens of an engine function in a namespace.
@@ -48,6 +68,8 @@ enum Open {
     Always,
     /// Only with `id` = the worker's own configuration entry.
     OwnEntry,
+    /// Only with `function_id` = a function that the worker registered.
+    OwnFunction,
     Never,
 }
 
@@ -59,6 +81,8 @@ fn open(namespace: &str, function_id: &str) -> Open {
         Open::Always
     } else if SEALED_OWN_CONFIGURATION_CALLS.contains(&function_id) {
         Open::OwnEntry
+    } else if SEALED_OWN_FUNCTION_CALLS.contains(&function_id) {
+        Open::OwnFunction
     } else {
         Open::Never
     }
@@ -73,20 +97,46 @@ impl EngineCall {
     }
 
     /// Whether the seal refuses this call when the engine hosts its function.
-    fn refused(&self, own_entry: &str) -> bool {
+    fn refused(&self, own: Own) -> bool {
         match open(self.namespace(), &self.function_id) {
             Open::Always => false,
-            Open::OwnEntry => self.id.as_deref() != Some(own_entry),
+            Open::OwnEntry => self.id.as_deref() != Some(own.entry),
+            Open::OwnFunction => {
+                self.other_namespace().is_some()
+                    || self
+                        .about
+                        .as_ref()
+                        .is_none_or(|about| !own.functions.contains(about))
+            }
             Open::Never => true,
         }
+    }
+
+    /// The namespace of the payload, when it is not the one of the worker.
+    fn other_namespace(&self) -> Option<&str> {
+        self.about_namespace
+            .as_deref()
+            .filter(|namespace| *namespace != DEFAULT_NAMESPACE)
+    }
+
+    /// What the payload names, as a warning shows it. None: no text.
+    fn named(&self, open: Open) -> Option<String> {
+        if open != Open::OwnFunction {
+            return self.id.as_ref().map(|id| format!("`{id}`"));
+        }
+        let about = self.about.as_ref()?;
+        Some(match self.other_namespace() {
+            Some(namespace) => format!("`{about}` of the namespace `{namespace}`"),
+            None => format!("`{about}`"),
+        })
     }
 }
 
 /// The functions of the calls in `run` that the seal refuses if the engine hosts them: the
 /// ones to ask the engine about. A function that the seal opens is not asked.
-pub fn refused_functions(run: &[EngineCall], own_entry: &str) -> BTreeSet<String> {
+pub fn refused_functions(run: &[EngineCall], own: Own) -> BTreeSet<String> {
     run.iter()
-        .filter(|call| call.refused(own_entry))
+        .filter(|call| call.refused(own))
         .map(|call| call.function_id.clone())
         .collect()
 }
@@ -98,24 +148,37 @@ const FORBIDDEN: &str = "(FORBIDDEN at run time)";
 struct Refusal {
     /// A call in `default` (an item is one) to a function that the seal never opens there.
     in_default: bool,
-    /// The other entries that it names (own-entry functions only).
-    ids: BTreeSet<String>,
-    /// A call with no text `id` (own-entry functions only).
-    no_id: bool,
+    /// The other entries or functions that it names (own-entry and own-function calls only).
+    names: BTreeSet<String>,
+    /// A call that names none (own-entry and own-function calls only).
+    no_name: bool,
     /// The other namespaces of its calls.
     namespaces: BTreeSet<String>,
 }
 
-fn listed(one: &str, many: &str, items: &BTreeSet<String>) -> String {
-    let names: Vec<String> = items.iter().map(|item| format!("`{item}`")).collect();
+fn listed(one: &str, many: &str, names: Vec<String>) -> String {
     let noun = if names.len() == 1 { one } else { many };
     format!("{noun} {}", names.join(", "))
 }
 
+fn namespaces(names: &BTreeSet<String>) -> String {
+    let names = names.iter().map(|name| format!("`{name}`")).collect();
+    listed("the namespace", "the namespaces", names)
+}
+
 impl Refusal {
     /// The text: the rule is the one of `called` in `default`.
-    fn text(&self, caller: &str, called: &str, own_entry: &str) -> String {
-        let rule = match open(DEFAULT_NAMESPACE, called) {
+    fn text(&self, caller: &str, called: &str, own: Own) -> String {
+        let opened = open(DEFAULT_NAMESPACE, called);
+        let (one, many, field) = match opened {
+            Open::OwnFunction => ("the function", "the functions", "function_id"),
+            _ => ("the id", "the ids", "id"),
+        };
+        let only = match opened {
+            Open::OwnFunction => "with a `function_id` that it registered".to_string(),
+            _ => format!("with its own configuration id `{}`", own.entry),
+        };
+        let rule = match opened {
             Open::Never if self.namespaces.is_empty() => {
                 return format!(
                     "{caller} calls {called}: a sealed worker cannot call it {FORBIDDEN}."
@@ -128,34 +191,30 @@ impl Refusal {
                 }
                 return format!(
                     "{caller} calls {called} in {}: a sealed worker cannot call it {FORBIDDEN}.",
-                    listed("the namespace", "the namespaces", &all)
+                    namespaces(&all)
                 );
             }
             Open::Always => format!("can call it only in `{DEFAULT_NAMESPACE}`"),
-            Open::OwnEntry if self.namespaces.is_empty() => {
-                format!("can call it only with its own configuration id `{own_entry}`")
+            Open::OwnEntry | Open::OwnFunction if self.namespaces.is_empty() => {
+                format!("can call it only {only}")
             }
-            Open::OwnEntry => format!(
-                "can call it only in `{DEFAULT_NAMESPACE}` with its own configuration id \
-                 `{own_entry}`"
-            ),
+            Open::OwnEntry | Open::OwnFunction => {
+                format!("can call it only in `{DEFAULT_NAMESPACE}` {only}")
+            }
         };
         let mut with = Vec::new();
-        if !self.ids.is_empty() {
-            with.push(listed("the id", "the ids", &self.ids));
+        if !self.names.is_empty() {
+            with.push(listed(one, many, self.names.iter().cloned().collect()));
         }
-        if self.no_id {
-            with.push("no text `id`".to_string());
+        if self.no_name {
+            with.push(format!("no text `{field}`"));
         }
         let mut how = Vec::new();
         if !with.is_empty() {
             how.push(format!("with {}", with.join(" and ")));
         }
         if !self.namespaces.is_empty() {
-            how.push(format!(
-                "in {}",
-                listed("the namespace", "the namespaces", &self.namespaces)
-            ));
+            how.push(format!("in {}", namespaces(&self.namespaces)));
         }
         format!(
             "{caller} calls {called} {}: a sealed worker {rule} {FORBIDDEN}.",
@@ -166,14 +225,13 @@ impl Refusal {
 
 /// One warning per function of the worker and engine function that the seal refuses to it:
 /// from the own `call` items of `interface`, and from `run`, the engine calls that the run
-/// recorded. The warning names each other entry and namespace of these calls. `hosted`: the
-/// functions that the engine hosts. `own_entry`: the configuration entry of the worker
-/// (`III_CONFIG_NAME`). Sorted.
+/// recorded. The warning names each other entry, function and namespace of these calls.
+/// `hosted`: the functions that the engine hosts. Sorted.
 pub fn warnings(
     interface: &Obj,
     hosted: &BTreeSet<String>,
     run: &[EngineCall],
-    own_entry: &str,
+    own: Own,
 ) -> Vec<String> {
     let worker = interface
         .get("worker")
@@ -208,7 +266,7 @@ pub fn warnings(
     }
     let refused = run
         .iter()
-        .filter(|call| hosted.contains(&call.function_id) && call.refused(own_entry));
+        .filter(|call| hosted.contains(&call.function_id) && call.refused(own));
     for call in refused {
         let caller = match &call.caller_function {
             Some(function) => function.clone(),
@@ -226,15 +284,15 @@ pub fn warnings(
             refusal.namespaces.insert(namespace.to_string());
         } else if open == Open::Never {
             refusal.in_default = true;
-        } else if let Some(id) = &call.id {
-            refusal.ids.insert(id.clone());
+        } else if let Some(name) = call.named(open) {
+            refusal.names.insert(name);
         } else {
-            refusal.no_id = true;
+            refusal.no_name = true;
         }
     }
     let out: BTreeSet<String> = refusals
         .iter()
-        .map(|((caller, called), refusal)| refusal.text(caller, called, own_entry))
+        .map(|((caller, called), refusal)| refusal.text(caller, called, own))
         .collect();
     out.into_iter().collect()
 }
@@ -261,6 +319,17 @@ mod tests {
             namespace: "default".into(),
             caller_function: caller.map(String::from),
             id: id.map(String::from),
+            ..EngineCall::default()
+        }
+    }
+
+    static NO_FUNCTIONS: BTreeSet<String> = BTreeSet::new();
+
+    /// The own entry `entry`, and no function.
+    fn entry(entry: &str) -> Own<'_> {
+        Own {
+            entry,
+            functions: &NO_FUNCTIONS,
         }
     }
 
@@ -291,13 +360,13 @@ mod tests {
             "engine::workers::list",
         ]);
         assert_eq!(
-            warnings(&interface(STORAGE), &all, &[], "storage"),
+            warnings(&interface(STORAGE), &all, &[], entry("storage")),
             [
                 "storage::saveBucket calls configuration::register: a sealed worker cannot call it (FORBIDDEN at run time)."
             ]
         );
         // A function that the engine does not host is a worker's, or nobody's.
-        assert!(warnings(&interface(STORAGE), &hosted(&[]), &[], "storage").is_empty());
+        assert!(warnings(&interface(STORAGE), &hosted(&[]), &[], entry("storage")).is_empty());
     }
 
     #[test]
@@ -340,7 +409,7 @@ mod tests {
         ];
         let empty = interface(r#"{ "worker": "storage", "functions": [] }"#);
         assert_eq!(
-            warnings(&empty, &all, &run, "storage"),
+            warnings(&empty, &all, &run, entry("storage")),
             [
                 "storage (outside a function) calls configuration::ensure with no text `id`: a sealed worker can call it only with its own configuration id `storage` (FORBIDDEN at run time).",
                 "storage (outside a function) calls configuration::register: a sealed worker cannot call it (FORBIDDEN at run time).",
@@ -360,7 +429,7 @@ mod tests {
             Some("storage"),
         )];
         assert_eq!(
-            warnings(&interface(STORAGE), &all, &run, "storage").len(),
+            warnings(&interface(STORAGE), &all, &run, entry("storage")).len(),
             1
         );
     }
@@ -376,12 +445,15 @@ mod tests {
                  "effects": [ { "kind": "call", "function": "configuration::set" } ] } ] }"#,
         );
         let all = hosted(&[set]);
-        assert_eq!(warnings(&item, &all, &[], "storage").is_empty(), own);
+        assert_eq!(warnings(&item, &all, &[], entry("storage")).is_empty(), own);
         let mine = [call(set, Some("storage::saveBucket"), Some("storage"))];
         let empty = interface(r#"{ "worker": "storage", "functions": [] }"#);
-        assert_eq!(warnings(&empty, &all, &mine, "storage").is_empty(), own);
+        assert_eq!(
+            warnings(&empty, &all, &mine, entry("storage")).is_empty(),
+            own
+        );
         let other = [call(set, Some("storage::saveBucket"), Some("secrets"))];
-        assert_eq!(warnings(&empty, &all, &other, "storage").len(), 1);
+        assert_eq!(warnings(&empty, &all, &other, entry("storage")).len(), 1);
     }
 
     /// The lists are the engine's: a function that the seal opens gives no warning.
@@ -394,9 +466,71 @@ mod tests {
             .collect();
         let all: BTreeSet<String> = run.iter().map(|c| c.function_id.clone()).collect();
         let empty = interface(r#"{ "worker": "w", "functions": [] }"#);
-        assert!(warnings(&empty, &all, &run, "w").is_empty());
+        assert!(warnings(&empty, &all, &run, entry("w")).is_empty());
         // Nothing to ask the engine about.
-        assert!(refused_functions(&run, "w").is_empty());
+        assert!(refused_functions(&run, entry("w")).is_empty());
+    }
+
+    /// `engine::observers::list` is open about a function that the worker registered, in its
+    /// own namespace or in none.
+    #[test]
+    fn a_listing_of_observers_is_open_about_an_own_function_only() {
+        let list = "engine::observers::list";
+        let functions = hosted(&["cron::on-tick", "cron::list"]);
+        let own = Own {
+            entry: "cron",
+            functions: &functions,
+        };
+        let about = |about: Option<&str>, namespace: Option<&str>| EngineCall {
+            about: about.map(String::from),
+            about_namespace: namespace.map(String::from),
+            ..call(list, Some("cron::list"), None)
+        };
+        let item = interface(
+            r#"{ "worker": "cron", "functions": [ { "id": "cron::list",
+                 "effects": [ { "kind": "call", "function": "engine::observers::list" } ] } ] }"#,
+        );
+        let all = hosted(&[list, "engine::observers::get"]);
+        // An item does not say the function that it asks about.
+        let open = [
+            about(Some("cron::on-tick"), None),
+            about(Some("cron::on-tick"), Some("default")),
+        ];
+        assert!(warnings(&item, &all, &open, own).is_empty());
+        assert!(refused_functions(&open, own).is_empty());
+
+        let closed = [
+            about(Some("billing::event"), None),
+            about(Some("cron::on-tick"), Some("other")),
+            about(None, None),
+            EngineCall {
+                namespace: "ops".into(),
+                ..about(Some("cron::on-tick"), None)
+            },
+            EngineCall {
+                caller_function: None,
+                ..about(None, Some("default"))
+            },
+            EngineCall {
+                function_id: "engine::observers::get".into(),
+                ..about(Some("cron::on-tick"), None)
+            },
+        ];
+        for one in &closed {
+            assert_eq!(
+                refused_functions(std::slice::from_ref(one), own).len(),
+                1,
+                "{one:?}"
+            );
+        }
+        assert_eq!(
+            warnings(&item, &all, &closed, own),
+            [
+                "cron (outside a function) calls engine::observers::list with no text `function_id`: a sealed worker can call it only with a `function_id` that it registered (FORBIDDEN at run time).",
+                "cron::list calls engine::observers::get: a sealed worker cannot call it (FORBIDDEN at run time).",
+                "cron::list calls engine::observers::list with the functions `billing::event`, `cron::on-tick` of the namespace `other` and no text `function_id`, and in the namespace `ops`: a sealed worker can call it only in `default` with a `function_id` that it registered (FORBIDDEN at run time).",
+            ]
+        );
     }
 
     /// One warning per function of the worker and engine function: it names each other entry
@@ -432,7 +566,7 @@ mod tests {
         );
         let all = hosted(&["configuration::get", "configuration::register"]);
         assert_eq!(
-            warnings(&item, &all, &run, "w"),
+            warnings(&item, &all, &run, entry("w")),
             [
                 "w::f calls configuration::get with the ids `billing`, `secrets` and no text `id`, and in the namespaces `audit`, `ops`: a sealed worker can call it only in `default` with its own configuration id `w` (FORBIDDEN at run time).",
                 "w::f calls configuration::register in the namespaces `default`, `ops`: a sealed worker cannot call it (FORBIDDEN at run time).",
@@ -456,7 +590,7 @@ mod tests {
             other,
         ];
         assert_eq!(
-            refused_functions(&run, "w"),
+            refused_functions(&run, entry("w")),
             hosted(&[
                 "configuration::get",
                 "configuration::register",
