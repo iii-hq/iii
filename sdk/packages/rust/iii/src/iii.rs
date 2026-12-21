@@ -1421,9 +1421,6 @@ pub(crate) struct PreparedEnvelope {
     registration: Option<RegistrationFrame>,
     /// The target of an `invokefunction`: see [`IIIClient::waits_for_hello`].
     call: Option<Box<CallTarget>>,
-    /// The invocation of a call whose caller waits in `pending`: not written
-    /// once the caller is gone.
-    call_id: Option<Uuid>,
     /// A write of it failed: it may have reached the peer anyway.
     write_failed: bool,
     // The payload is dropped before its lease; send_ws borrows the envelope
@@ -1451,6 +1448,9 @@ struct CallTarget {
     namespace: Option<String>,
     /// Made through an observer.
     activation: bool,
+    /// The invocation of a call whose caller waits in `pending`: not written
+    /// once the caller is gone.
+    waiting_id: Option<Uuid>,
 }
 
 // Socket-local indexes, retired together on unregister, withdrawal and reconnect.
@@ -1556,7 +1556,6 @@ impl PreparedEnvelope {
             v2_registration: false,
             registration: None,
             call: None,
-            call_id: None,
             write_failed: false,
             _spare_capacity: lease,
         }
@@ -3941,6 +3940,7 @@ impl IIIClient {
                     function_id: function_id.clone(),
                     namespace: namespace.clone(),
                     activation: activation.is_some(),
+                    waiting_id: None,
                 }));
             }
             return Ok(if is_observe_family(message) {
@@ -4075,7 +4075,9 @@ impl IIIClient {
             true,
         ) = (&message, deadline.is_some())
         {
-            envelope.call_id = Some(*id);
+            if let Some(call) = envelope.call.as_mut() {
+                call.waiting_id = Some(*id);
+            }
         }
         if let Some(publication) = registration {
             let PolicyPublication { entry, epoch, .. } = &publication;
@@ -4635,7 +4637,7 @@ impl IIIClient {
             }
         }
         if void_receipt
-            .or(message.call_id)
+            .or(message.call.as_ref().and_then(|call| call.waiting_id))
             .is_some_and(|id| !self.inner.pending.lock_or_recover().contains_key(&id))
         {
             return Ok(());
