@@ -1,7 +1,8 @@
 name: fx-verus
 
-# Verifies the Verus proofs of crates/iii-fx-core. The normal CI builds and
-# tests the crate; this job only runs the prover, with the toolchain Verus pins.
+# crates/iii-fx-core: a Verus-verified model of crates/iii-fx-policy.
+# - test: the model and iii-fx-policy decide the same (fixtures, random cases).
+# - verify: the Verus proofs, with the toolchain the Verus release pins.
 
 on:
   push:
@@ -28,6 +29,14 @@ permissions:
   contents: read
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Model matches iii-fx-policy
+        run: cargo test --locked -p iii-fx-core
+
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -39,6 +48,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="$(cat crates/iii-fx-core/verus-version.txt)"
+          # vstd in Cargo.toml must come from the same release day as Verus
+          day="$(echo "$version" | cut -d. -f2-4 | tr . -)"
+          grep -q "vstd = \"=0.0.0-$day-" crates/iii-fx-core/Cargo.toml \
+            || { echo "vstd pin does not match Verus $version"; exit 1; }
           gh release download "release/$version" -R verus-lang/verus -p '*x86-linux.zip' -D "$RUNNER_TEMP"
           unzip -q "$RUNNER_TEMP"/verus-*-x86-linux.zip -d "$RUNNER_TEMP/verus"
           dir="$RUNNER_TEMP/verus/verus-x86-linux"
@@ -46,4 +59,4 @@ jobs:
           echo "$dir" >> "$GITHUB_PATH"
 
       - name: Verify
-        run: cargo verus verify -p iii-fx-core
+        run: cargo verus verify --locked -p iii-fx-core

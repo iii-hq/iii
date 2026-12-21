@@ -256,9 +256,13 @@ const SELECTORS: [&str; 5] = ["a", "b", "a:X", "a:Y", "b:X"];
 const EFFECTS: [&str; 4] = ["a:X", "a:Y", "b:X", "b:Y"];
 const CONNECTIONS: [&str; 2] = ["a:URL", "b:KEY"];
 const FUNCTIONS: [&str; 3] = ["f::one", "f::two", "f::three"];
-const POLICY_GRADES: [&str; 5] = [
+// weighted toward grades a chain can meet, so that allowed cases are common
+const POLICY_GRADES: [&str; 8] = [
+    "self-declared",
     "self-declared",
     "declared",
+    "declared",
+    "confirmed",
     "confirmed",
     "enforced",
     "proven",
@@ -266,9 +270,9 @@ const POLICY_GRADES: [&str; 5] = [
 
 fn grant(rng: &mut Rng, items: &[&str]) -> Option<Value> {
     match rng.below(100) {
-        0..35 => None,
-        35..55 => Some(json!("all")),
-        _ => Some(json!(rng.subset(items, 40))),
+        0..20 => None,
+        20..55 => Some(json!("all")),
+        _ => Some(json!(rng.subset(items, 60))),
     }
 }
 
@@ -306,6 +310,14 @@ fn random_scope(rng: &mut Rng, origin: usize) -> Value {
     json!({"origin": {"worker": format!("s{origin}")}, "tiers": tiers})
 }
 
+// About half of what the fixed seed gives, so a weaker generator fails.
+const MIN_OPEN_TARGET: u32 = 100;
+const MIN_UNNAMED: u32 = 250;
+const MIN_LISTED: u32 = 1_200;
+const MIN_ABSENCE: u32 = 1_500;
+const MIN_CHAINS: u32 = 1_800;
+const MIN_ALLOWED: u32 = 5_000;
+
 struct CallDesc {
     function_id: &'static str,
     read: Vec<&'static str>,
@@ -316,17 +328,24 @@ struct CallDesc {
     io: bool,
     unknown: Vec<&'static str>,
     link: (p::EarnedGrade, p::EarnedGrade, bool),
+    /// Other known functions of the chain, with their grades.
+    extra: Vec<(&'static str, (p::EarnedGrade, p::EarnedGrade, bool))>,
 }
 
 fn random_call(rng: &mut Rng) -> CallDesc {
     use p::EarnedGrade as E;
+    // weighted toward high grades, so that allowed cases are common
     let grades = [
         E::Unknown,
         E::SelfDeclared,
         E::Declared,
         E::Confirmed,
+        E::Confirmed,
+        E::Enforced,
+        E::Enforced,
         E::Enforced,
     ];
+    let grade = |rng: &mut Rng| grades[rng.below(grades.len() as u64) as usize];
     let function_id = rng.pick(&FUNCTIONS);
     let mut unknown = if rng.chance(25) {
         rng.subset(&FUNCTIONS, 30)
@@ -366,11 +385,15 @@ fn random_call(rng: &mut Rng) -> CallDesc {
         },
         io: !empty && rng.chance(25),
         unknown,
-        link: (
-            grades[rng.below(5) as usize],
-            grades[rng.below(5) as usize],
-            rng.chance(50),
-        ),
+        link: (grade(rng), grade(rng), rng.chance(50)),
+        extra: (0..rng.below(3))
+            .map(|_| {
+                (
+                    rng.pick(&FUNCTIONS),
+                    (grade(rng), grade(rng), rng.chance(50)),
+                )
+            })
+            .collect(),
     }
 }
 
@@ -397,7 +420,16 @@ fn real_call(desc: &CallDesc) -> p::CallSummary {
         b = b.unknown(p::FunctionId::new(u).unwrap());
     }
     let (earned, ceiling, sealed) = desc.link;
-    b.link_sealed(&id, earned, ceiling, sealed).build().0
+    b = b.link_sealed(&id, earned, ceiling, sealed);
+    for (function, (earned, ceiling, sealed)) in &desc.extra {
+        b = b.link_sealed(
+            &p::FunctionId::new(function).unwrap(),
+            *earned,
+            *ceiling,
+            *sealed,
+        );
+    }
+    b.build().0
 }
 
 fn model_call(ids: &mut Ids, desc: &CallDesc) -> m::Call {
@@ -406,6 +438,13 @@ fn model_call(ids: &mut Ids, desc: &CallDesc) -> m::Call {
         ceiling: from_real(desc.link.1),
         sealed: desc.link.2,
     }];
+    for (_, (earned, ceiling, sealed)) in &desc.extra {
+        links.push(g::Link {
+            earned: from_real(*earned),
+            ceiling: from_real(*ceiling),
+            sealed: *sealed,
+        });
+    }
     for _ in &desc.unknown {
         links.push(g::Link {
             earned: g::Earned::Unknown,
@@ -439,8 +478,11 @@ fn model_call(ids: &mut Ids, desc: &CallDesc) -> m::Call {
 fn the_model_and_the_real_code_decide_the_same_on_random_cases() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let (mut allowed, mut denied) = (0, 0);
+    // allowed cases per branch of check_scope, so a weak generator shows
+    let (mut open_target, mut unnamed, mut listed, mut absence, mut chains) = (0, 0, 0, 0, 0);
     for case in 0..100_000 {
-        let path: Value = (0..rng.below(4) as usize)
+        // never an empty path: it allows every call and proves nothing
+        let path: Value = (0..1 + rng.below(3) as usize)
             .map(|k| random_scope(&mut rng, k))
             .collect();
         let desc = random_call(&mut rng);
@@ -448,13 +490,50 @@ fn the_model_and_the_real_code_decide_the_same_on_random_cases() {
         let mut ids = Ids::default();
         let model = m::evaluate(&model_path(&mut ids, &path), &model_call(&mut ids, &desc));
         assert_eq!(model, real, "case {case}: path {path}");
-        if real { allowed += 1 } else { denied += 1 }
+        if !real {
+            denied += 1;
+            continue;
+        }
+        allowed += 1;
+        let known = !(desc.read.is_empty()
+            && desc.write.is_empty()
+            && desc.delete.is_empty()
+            && desc.connects.is_empty()
+            && desc.unnamed == 0
+            && !desc.io);
+        if desc.unknown.contains(&desc.function_id) {
+            open_target += 1;
+        }
+        if desc.unnamed > 0 {
+            unnamed += 1;
+        }
+        if !desc.connects.is_empty() {
+            listed += 1;
+        }
+        if known && desc.connects.is_empty() && desc.unnamed == 0 {
+            absence += 1;
+        }
+        if !desc.extra.is_empty() && desc.unknown.is_empty() {
+            chains += 1;
+        }
     }
-    // both answers must be common, or the comparison says little
-    assert!(
-        allowed > 10_000 && denied > 10_000,
-        "allowed {allowed}, denied {denied}"
+    let counts = format!(
+        "allowed {allowed}, denied {denied}, open target {open_target}, unnamed {unnamed}, \
+         listed {listed}, absence {absence}, chains {chains}"
     );
+    eprintln!("{counts}");
+    // every answer and branch must be common, or the comparison says little
+    assert!(allowed > 0 && denied > 0, "{counts}");
+    for (branch, count, floor) in [
+        ("open target", open_target, MIN_OPEN_TARGET),
+        ("unnamed", unnamed, MIN_UNNAMED),
+        ("listed", listed, MIN_LISTED),
+        ("absence", absence, MIN_ABSENCE),
+        ("chains", chains, MIN_CHAINS),
+        ("allowed", allowed, MIN_ALLOWED),
+    ] {
+        assert!(count >= floor, "{branch}: {counts}");
+    }
 }
 
 /// `lemma_more_tiers_never_refuse` is proven on the model; check it on the real code too.

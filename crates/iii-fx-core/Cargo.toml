@@ -6,8 +6,8 @@ publish = false
 description = "Spike: the fx algebra (reach, grades, tiers) with Verus proofs"
 
 [dependencies]
-# Pinned to the Verus release in verus-version.txt. Verus erases ghost code in a
-# normal cargo build, so the engine pays nothing at run time.
+# Pinned to the Verus release in verus-version.txt (same day; CI checks it).
+# Verus erases ghost code in a normal cargo build. No engine crate uses this one yet.
 vstd = "=0.0.0-2026-12-20-0236"
 
 [dev-dependencies]

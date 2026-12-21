@@ -527,8 +527,11 @@ fn connections_pass(tiers: &Vec<Tier>, connects: &Vec<u32>, f: Earned) -> (r: bo
     true
 }
 
-/// `check_scope`, allow or deny.
+/// `check_scope`, allow or deny. A scope holds at least one tier: the real code
+/// allows every call over an empty list (`tiers.first()?`) and relies on
+/// `ScopeLimit::new` to refuse one, so the model takes it as a precondition.
 pub fn check_scope(tiers: &Vec<Tier>, c: &Call) -> (r: bool)
+    requires tiers.len() > 0,
     ensures r == scope_allows(tiers@, *c),
 {
     let f = if c.unknown.len() == 0 { c.grade } else { Earned::Unknown };
@@ -552,12 +555,14 @@ pub fn check_scope(tiers: &Vec<Tier>, c: &Call) -> (r: bool)
 
 /// `evaluate`, allow or deny.
 pub fn evaluate(path: &Vec<Scope>, c: &Call) -> (r: bool)
+    requires forall|k: int| 0 <= k < path.len() ==> (#[trigger] path@[k]).tiers.len() > 0,
     ensures r == path_allows(path@, *c),
 {
     let mut k: usize = 0;
     while k < path.len()
         invariant
             k <= path.len(),
+            forall|j: int| 0 <= j < path.len() ==> (#[trigger] path@[j]).tiers.len() > 0,
             forall|j: int| 0 <= j < k ==> scope_allows(#[trigger] path@[j].tiers@, *c),
         decreases path.len() - k,
     {
@@ -571,7 +576,7 @@ pub fn evaluate(path: &Vec<Scope>, c: &Call) -> (r: bool)
 
 // ---- laws -----------------------------------------------------------------------
 
-/// `delete` covers `write`, and `write` covers `read`; never the reverse.
+/// `delete` covers `write`, and `write` covers `read`.
 pub proof fn lemma_higher_level_covers_lower(l: Limit, e: Effect)
     ensures
         covers(l, Level::Delete, e) ==> covers(l, Level::Write, e),
@@ -580,8 +585,9 @@ pub proof fn lemma_higher_level_covers_lower(l: Limit, e: Effect)
 }
 
 /// Every scope of a path must allow the call: `evaluate(p1 ++ p2)` allows exactly
-/// when both parts allow. A scope added to a path can only refuse more, so an
-/// unrestricted helper deeper in the chain cannot widen the caller's tier.
+/// when both parts allow, so a scope added to a given path can only refuse more.
+/// How `graph.rs` builds the path (omitted scopes, entry and guard, `joined`) is
+/// not modeled.
 pub proof fn lemma_path_is_an_intersection(p1: Seq<Scope>, p2: Seq<Scope>, c: Call)
     ensures path_allows(p1 + p2, c) <==> (path_allows(p1, c) && path_allows(p2, c)),
 {
@@ -663,8 +669,9 @@ proof fn lemma_item_ok_rises(tiers: Seq<Tier>, item: Item, low: Earned, high: Ea
     let i = choose|i: int| 0 <= i < tiers.len() && met_at(#[trigger] req(tiers[i], item), low);
 }
 
-/// More evidence never refuses a call that less evidence allowed.
-pub proof fn lemma_more_evidence_never_refuses(tiers: Seq<Tier>, c: Call, low: Earned, high: Earned)
+/// A higher chain grade never refuses a call that a lower one allowed. (Other
+/// evidence, such as more effects from `joined`, can refuse; it is not this law.)
+pub proof fn lemma_higher_chain_grade_never_refuses(tiers: Seq<Tier>, c: Call, low: Earned, high: Earned)
     requires scope_allows_at(tiers, c, low), erank(low) <= erank(high),
     ensures scope_allows_at(tiers, c, high),
 {
@@ -726,11 +733,46 @@ pub proof fn lemma_unknown_admits_no_effect(tiers: Seq<Tier>, c: Call)
     lemma_nothing_is_ok_at_unknown(tiers, Item::UnnamedConnection);
 }
 
-/// A tier that requires `proven` allows nothing on its own: no chain earns it.
-pub proof fn lemma_proven_tier_allows_nothing(t: Tier, item: Item, f: Earned)
+/// A tier that requires `proven` meets no item: no chain earns it.
+pub proof fn lemma_proven_tier_meets_no_item(t: Tier, item: Item, f: Earned)
     requires t.grade == Required::Proven,
     ensures !met_at(req(t, item), f),
 {
+}
+
+/// A scope whose tiers all require `proven` still allows one kind of call: an
+/// explicitly admitted unknown target with no known effect, through
+/// `unknown_open`, which checks no grade. It allows nothing else.
+pub proof fn lemma_proven_scope_allows_only_an_open_unknown_target(tiers: Seq<Tier>, c: Call)
+    requires
+        scope_allows(tiers, c),
+        forall|i: int| 0 <= i < tiers.len() ==> (#[trigger] tiers[i]).grade == Required::Proven,
+    ensures
+        !has_known_effects(c),
+        unknown_open(tiers, c),
+{
+    let f = found(c);
+    assert forall|item: Item| !item_ok(tiers, item, f) by {
+        assert forall|i: int| 0 <= i < tiers.len() implies !met_at(#[trigger] req(tiers[i], item), f) by {
+            assert(tiers[i].grade == Required::Proven);
+        }
+    }
+    if c.read.len() > 0 {
+        assert(!item_ok(tiers, Item::Effect(Level::Read, c.read@[0]), f));
+    }
+    if c.write.len() > 0 {
+        assert(!item_ok(tiers, Item::Effect(Level::Write, c.write@[0]), f));
+    }
+    if c.delete.len() > 0 {
+        assert(!item_ok(tiers, Item::Effect(Level::Delete, c.delete@[0]), f));
+    }
+    if c.connects.len() > 0 {
+        assert(!item_ok(tiers, Item::Connection(c.connects@[0]), f));
+    }
+    assert(!item_ok(tiers, Item::Io, f));
+    assert(!item_ok(tiers, Item::UnnamedConnection, f));
+    assert(!item_ok(tiers, Item::ChainFloor, f));
+    assert(!item_ok(tiers, Item::ConnectionAbsence, f));
 }
 
 } // verus!
