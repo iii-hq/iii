@@ -35,7 +35,7 @@ use super::build::{self, Built, Host, Kind, ProjectLibrary, Request};
 use super::builder::{self, Job};
 use super::clients::{self, Alias, Library};
 use super::error::FxError;
-use super::json::{Json, py_str};
+use super::json::{Json, Obj, py_str};
 use super::list::Checked;
 use super::mocks::{FunctionMocks, Mocks, file_mocks};
 use super::places::{Given, over};
@@ -44,6 +44,7 @@ use super::run::{
     self, Driver, Run as CaseRun, RunError, Started, Step, publication_detail, recorded_identity,
 };
 use super::sealed_calls::EngineCall;
+use super::source::unlisted;
 use super::stack::{
     self, CallsReader, IMAGES, Options, RecordedCall, Sandbox, Stack, WORKER_UP, calls_of,
     set_mocks,
@@ -168,7 +169,7 @@ async fn check_in(
     let aliases = aliases(&target, &binaries)?;
     let interfaces = target.interfaces(&folders)?;
     let (files, unread) = target.files(&folders);
-    let (target, plan) = tokio::task::spawn_blocking(move || {
+    let (target, mut plan) = tokio::task::spawn_blocking(move || {
         let reads = target.reads(&interfaces)?;
         let mut plan = target.plan(&reads, &interfaces)?;
         plan.files = files;
@@ -228,6 +229,11 @@ async fn check_in(
                 .await;
             chosen = Some(boundary);
             let built = build_all(&stack, host, &on_host, &jobs, scratch.dir(), progress).await;
+            let built = built.and_then(|built| {
+                let source = plan.source.clone().unwrap_or_default();
+                plan.faults = build_faults(&target.name, &jobs, &built, &source)?;
+                Ok(built)
+            });
             match built {
                 Ok(built) => ready(&target, &binaries, built, aliases, scratch.dir()).await,
                 Err(error) => Err(error),
@@ -320,6 +326,22 @@ async fn build_all(
         .into_iter()
         .chain(names.zip(rust_built))
         .collect())
+}
+
+/// The ERRORs of the build of the target `name`, a Rust worker of `jobs`: it read a file of
+/// the project that `source`, the one of its interface, does not have.
+fn build_faults(
+    name: &str,
+    jobs: &[Job],
+    built: &BuiltWorkers,
+    source: &Obj,
+) -> Result<Vec<String>, FxError> {
+    let job = jobs.iter().find(|job| job.request.name == name);
+    let (Some(job), Some(built)) = (job, built.get(name)) else {
+        return Ok(Vec::new()); // no build of Rust code
+    };
+    let fault = unlisted(&job.request.folder, &built.reads, source, &job.refused)?;
+    Ok(fault.into_iter().collect())
 }
 
 /// The workers of the run in their order, the coverage of the target, and the
@@ -1493,5 +1515,50 @@ mod tests {
         scratch.failed();
         drop(scratch);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn the_build_of_the_target_that_reads_a_file_out_of_source_is_an_error() {
+        let dir = tempfile::tempdir().expect("dir");
+        let folder = std::fs::canonicalize(dir.path()).expect("canonical");
+        let write = |name: &str, text: &str| std::fs::write(folder.join(name), text).expect(name);
+        write("Cargo.toml", "[package]\nname = \"w\"\n");
+        write("main.rs", "");
+        write("a.md", "");
+        let host = Host {
+            guest: build::Arch::X86_64,
+        };
+        let request = Request {
+            name: "w".into(),
+            folder: folder.clone(),
+            language: Some("rust".into()),
+            deploy: Some("binary".into()),
+            bin: Some("w".into()),
+            ..Request::default()
+        };
+        let job = Job::new(host, request, &folder.join("check")).expect("a job");
+        let built = |reads: &[&str]| {
+            let built = Built {
+                kind: Kind::Rust,
+                root: folder.clone(),
+                files: vec![],
+                binary: None,
+                coverage: None,
+                log: folder.join("log"),
+                image: None,
+                reads: reads.iter().map(PathBuf::from).collect(),
+            };
+            HashMap::from([("w".to_string(), built)])
+        };
+        let (source, _) = crate::fx::source::source_of(&folder).expect("source");
+        let jobs = [job];
+        let faults = |name: &str, reads: &[&str]| {
+            build_faults(name, &jobs, &built(reads), &source).expect("faults")
+        };
+        assert!(faults("w", &["main.rs"]).is_empty());
+        let found = faults("w", &["main.rs", "a.md"]);
+        assert!(found[0].contains("stale: a.md. Give"), "{found:?}");
+        // Another worker of the run: its `source` is not of this check.
+        assert!(faults("other", &["a.md"]).is_empty());
     }
 }
