@@ -1598,7 +1598,7 @@ func (c *Client) warnIfNoHello(ctx context.Context, epoch uint64) {
 	case <-timer.C:
 	}
 	c.mu.Lock()
-	missing := c.epoch == epoch && !c.registeredOnConnection
+	missing := ctx.Err() == nil && c.epoch == epoch && !c.registeredOnConnection
 	c.mu.Unlock()
 	if missing {
 		log.Printf("iii: the engine sent no WorkerRegistered within %d s of the connection; functions stay unregistered until it does", int(helloWarnAfter/time.Second))
