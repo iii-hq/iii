@@ -224,8 +224,11 @@ See the [wire fixture](../../../../crates/iii-sandbox-contract/tests/fixtures/wo
   not answer in time is sent again at the next poll, from the same cursor. A live page call that
   fails is `FX_SEAL_LOST`; a final page that the engine did not take is
   `FX_SEAL_EVIDENCE_UNDELIVERED`. A run that ends by itself with a code that is not 0, after its
-  final page reached the engine with no lost event, is `FX_SEAL_WORKLOAD_EXITED` with that code;
-  with lost events (`dropped > 0`), `FX_SEAL_INVALID`. When the engine answers
+  final page reached the engine with no lost event, is `FX_SEAL_WORKLOAD_EXITED` with that code.
+  A run whose `worker::status` has an `end_reason` is that code when Compose knows it, such as
+  `FX_SEAL_MEMORY_LIMIT` (the macOS memory watchdog), with the adapter's text; else
+  `FX_SEAL_WORKLOAD_EXITED`, with the adapter's code and text after the exit code. With lost
+  events (`dropped > 0`), `FX_SEAL_INVALID`. When the engine answers
   a page with `FX_BREACH_NOT_PERSISTED`, it already took the page: the next page starts at that
   page's `next`.
 

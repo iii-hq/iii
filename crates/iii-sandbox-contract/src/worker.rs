@@ -366,7 +366,28 @@ pub struct WorkerStatus {
     pub signal: Option<i32>,
     pub started_at_ms: u64,
     pub ended_at_ms: Option<u64>,
+    /// Why the adapter ended the VM, when its exit alone does not say it, such as
+    /// [`FX_SEAL_MEMORY_LIMIT`]. A VM with an end reason did not end cleanly, whatever its exit
+    /// code: Compose fails its run. Added in contract 1.8 before its release: an adapter may send
+    /// none (an older one, or one with no typed end), and a caller that does not know the field
+    /// ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_reason: Option<WorkerEndReason>,
 }
+
+/// A typed end of a VM, given by the adapter in [`WorkerStatus::end_reason`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkerEndReason {
+    /// A stable code, such as [`FX_SEAL_MEMORY_LIMIT`]. A caller that does not know it shows
+    /// it with `message`.
+    pub code: String,
+    /// One line for a person; no secret, path or worker output.
+    pub message: String,
+}
+
+/// The adapter ended a sealed VM that used more host memory than its limit allows: on macOS,
+/// the memory watchdog, past `memory_mb` plus the VMM's margin.
+pub const FX_SEAL_MEMORY_LIMIT: &str = "FX_SEAL_MEMORY_LIMIT";
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct WorkerLogsRequest {

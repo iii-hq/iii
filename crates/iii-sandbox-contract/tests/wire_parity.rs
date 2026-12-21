@@ -3,15 +3,16 @@ use iii_sandbox_contract::{
     CONTRACT_MINOR, CatalogListRequest, ChannelDirection, ContractVersion, CreateRequest,
     CreateResponse, DOCS_BASE, EnvShape, ExecRequest, ExecResponse, FEATURE_BINARY, FEATURE_BUILD,
     FEATURE_LOGS_FROM_END, FEATURE_MOUNTS, FEATURE_NETWORK_POLICY, FEATURE_PRUNE,
-    FEATURE_SCOPED_AUTH, FlowAction, FlowPeer, GrepRequest, ListRequest, ListResponse, LogRecord,
-    LogStream, MkdirRequest, NetworkEvent, NetworkEventsRequest, NetworkEventsResponse,
-    NetworkMode, NetworkPolicy, NetworkSetRequest, NetworkSetResponse, OPERATIONS, ReadResponse,
-    RouterInfo, RunResponse, SandboxErrorCode, SandboxSummary, SealLimits, SedRequest, State,
-    StopRequest, StreamChannelRef, WorkerBuildRef, WorkerBuildRequest, WorkerBuildResponse,
-    WorkerDestroyRequest, WorkerDestroyResponse, WorkerLogsRequest, WorkerLogsResponse,
-    WorkerMount, WorkerPrepareRequest, WorkerPrepareResponse, WorkerSource, WorkerStartRequest,
-    WorkerStartResponse, WorkerStatus, WorkerStatusRequest, WorkerStopRequest, WriteContent,
-    WriteRequest, code_of, error_payload, validate_mounts,
+    FEATURE_SCOPED_AUTH, FX_SEAL_MEMORY_LIMIT, FlowAction, FlowPeer, GrepRequest, ListRequest,
+    ListResponse, LogRecord, LogStream, MkdirRequest, NetworkEvent, NetworkEventsRequest,
+    NetworkEventsResponse, NetworkMode, NetworkPolicy, NetworkSetRequest, NetworkSetResponse,
+    OPERATIONS, ReadResponse, RouterInfo, RunResponse, SandboxErrorCode, SandboxSummary,
+    SealLimits, SedRequest, State, StopRequest, StreamChannelRef, WorkerBuildRef,
+    WorkerBuildRequest, WorkerBuildResponse, WorkerDestroyRequest, WorkerDestroyResponse,
+    WorkerEndReason, WorkerLogsRequest, WorkerLogsResponse, WorkerMount, WorkerPrepareRequest,
+    WorkerPrepareResponse, WorkerSource, WorkerStartRequest, WorkerStartResponse, WorkerStatus,
+    WorkerStatusRequest, WorkerStopRequest, WriteContent, WriteRequest, code_of, error_payload,
+    validate_mounts,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, from_value, json, to_value};
@@ -1045,11 +1046,28 @@ fn worker_status_and_log_record_json() {
         signal: Some(9),
         started_at_ms: 10,
         ended_at_ms: Some(20),
+        end_reason: None,
     };
-    let v = to_value(status).unwrap();
+    let v = to_value(&status).unwrap();
     assert_eq!(v["state"], "exited");
     assert_eq!(v["exit_code"], Value::Null);
     assert_eq!(v["signal"], 9);
+    // No end reason: the key is left out, as an older adapter sends it.
+    assert!(v.get("end_reason").is_none());
+    let older: WorkerStatus = from_value(v).unwrap();
+    assert_eq!(older.end_reason, None);
+
+    let watched = WorkerStatus {
+        end_reason: Some(WorkerEndReason {
+            code: FX_SEAL_MEMORY_LIMIT.into(),
+            message: "over its limit".into(),
+        }),
+        ..status
+    };
+    assert_eq!(
+        to_value(watched).unwrap()["end_reason"],
+        json!({"code": "FX_SEAL_MEMORY_LIMIT", "message": "over its limit"})
+    );
 
     let record = LogRecord {
         stream: LogStream::Stderr,
@@ -1149,6 +1167,7 @@ fn wire_examples_round_trip() {
             WorkerStartResponse,
             WorkerStatusRequest,
             WorkerStatus,
+            WorkerEndReason,
             State,
             WorkerLogsRequest,
             WorkerLogsResponse,

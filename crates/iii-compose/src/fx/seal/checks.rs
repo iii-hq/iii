@@ -61,6 +61,9 @@ pub const LOST: &str = "FX_SEAL_LOST";
 /// The sealed workload ended by itself with a code that is not 0, after the adapter gave
 /// every event of the run up to that end. A failed run like any other: `restart:` applies.
 pub const WORKLOAD_EXITED: &str = "FX_SEAL_WORKLOAD_EXITED";
+/// The adapter ended the sealed VM because it used more host memory than its limit allows (the
+/// macOS memory watchdog). A failed run like any other: `restart:` applies.
+pub const MEMORY_LIMIT: &str = iii_sandbox_contract::FX_SEAL_MEMORY_LIMIT;
 /// The stop of a sealed run was not confirmed.
 pub const STOP_UNCONFIRMED: &str = "FX_SEAL_STOP_UNCONFIRMED";
 /// An engine seal control call failed with a code Compose does not name.
