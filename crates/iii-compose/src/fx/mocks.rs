@@ -14,7 +14,8 @@
 //! ```
 //!
 //! A listener answers with the mocks of the run ([`Mocks::give`]) and records
-//! each request ([`Mocks::taken`]).
+//! each request ([`Mocks::taken`]). Its connections end with the run: the next
+//! use must connect again, and the run of that use shows it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -32,6 +33,7 @@ use iii_sandbox_contract::NetworkForward;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::error::FxError;
@@ -557,6 +559,8 @@ struct State {
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
+    /// Changes when a run ends: each connection that is open closes.
+    ended: watch::Sender<()>,
 }
 
 /// A request in the record: its run and its place.
@@ -670,8 +674,9 @@ impl Mocks {
     }
 
     /// The mocks of the next run, each with its place in the case. The record of
-    /// the run before is dropped.
+    /// the run before is dropped, and its connections close.
     pub fn give(&self, mocks: &[Obj]) {
+        self.shared.ended.send_replace(());
         let mut state = self.shared.lock();
         state.run += 1;
         state.active = mocks.iter().cloned().enumerate().collect();
@@ -712,8 +717,10 @@ impl Mocks {
         FunctionMocks::of_placed(state.active.iter().map(|(index, mock)| (*index, mock)))
     }
 
-    /// What the listeners saw since [`Mocks::give`].
+    /// What the listeners saw since [`Mocks::give`]. The run ends here: its
+    /// connections close, and the worker has the time to the next run to see it.
     pub fn taken(&self) -> Taken {
+        self.shared.ended.send_replace(());
         let state = self.shared.lock();
         Taken {
             requests: state.seen.clone(),
@@ -722,7 +729,7 @@ impl Mocks {
     }
 }
 
-/// Accepts the connections of one listener. Its connections end with it.
+/// Accepts the connections of one listener. Its connections end with it, and with their run.
 async fn accept(listener: TcpListener, kind: Kind, destination: Destination, shared: Arc<Shared>) {
     let mut connections = JoinSet::new();
     loop {
@@ -734,10 +741,20 @@ async fn accept(listener: TcpListener, kind: Kind, destination: Destination, sha
                     continue;
                 };
                 let (destination, shared) = (destination.clone(), shared.clone());
-                match kind {
-                    Kind::Http => connections.spawn(serve_http(stream, destination, shared)),
-                    Kind::Tcp => connections.spawn(serve_tcp(stream, destination, shared)),
-                };
+                let mut ended = shared.ended.subscribe();
+                connections.spawn(async move {
+                    let serve = async {
+                        match kind {
+                            Kind::Http => serve_http(stream, destination, shared).await,
+                            Kind::Tcp => serve_tcp(stream, destination, shared).await,
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = ended.changed() => {}
+                        () = serve => {}
+                    }
+                });
             }
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
         }
@@ -938,7 +955,7 @@ async fn serve_tcp(mut stream: TcpStream, destination: Destination, shared: Arc<
         0
     };
     shared.answered(&seen, index, None, Some(sent));
-    // Until the worker closes.
+    // Until the worker closes, or the run ends (see `accept`).
     while let Ok(Ok(n)) = tokio::time::timeout(TCP_CLOSE, stream.read(&mut buffer)).await {
         if n == 0 {
             break;
@@ -1516,6 +1533,39 @@ mod tests {
         let taken = mocks.taken();
         assert!(taken.requests.is_empty(), "{:?}", taken.requests);
         assert!(taken.used.is_empty());
+    }
+
+    /// A connection of one run does not carry what the next run sends: the record of the next
+    /// run would not show it.
+    #[tokio::test]
+    async fn a_connection_that_is_open_closes_when_its_run_ends() {
+        let pg = r#"{"type": "tcp", "host": "pg", "port": 5432, "response": {"data": "R"}}"#;
+        let mocks = start(&[pg, CARRIER]).await;
+        let open = |host: &str| TcpStream::connect(("127.0.0.1", port(&mocks, host)));
+        // A pool that has its answer, and an http request with a body that has no end yet.
+        let mut pool = open("pg").await.expect("connect");
+        let mut byte = [0u8; 1];
+        pool.read_exact(&mut byte).await.expect("the answer");
+        let mut upload = open("carrier.mock").await.expect("connect");
+        let request = http("POST", "/v1/shipments?service=express", r#"{"id": "o-7"}"#);
+        let head = &request[..request.len() - 3];
+        upload.write_all(head).await.expect("head");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(mocks.taken().requests.len(), 1, "the pool of the first run");
+
+        mocks.give(&case(&[pg]).mocks);
+        for (name, mut stream) in [("pool", pool), ("upload", upload)] {
+            let _ = stream.write_all(b"DELETE FROM orders").await;
+            let read = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut byte)).await;
+            assert!(matches!(read, Ok(Ok(0) | Err(_))), "{name}: {read:?}");
+        }
+        assert_eq!(mocks.taken(), Taken::default());
+
+        // The next use connects again, and the record of its run has it.
+        mocks.give(&case(&[pg]).mocks);
+        let mut pool = open("pg").await.expect("connect");
+        pool.read_exact(&mut byte).await.expect("the answer");
+        assert_eq!(mocks.taken().requests.len(), 1);
     }
 
     #[tokio::test]
