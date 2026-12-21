@@ -450,7 +450,6 @@ files and the hashes of their headers.
 | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
 | A `package://` container needs its folder    | Run `iii compose build` first. Nothing is downloaded.                                                             |
 | No helpers for triggers or observers         | A library has calls only.                                                                                         |
-| No check mode                                | A call writes the library. A mode that compares and writes nothing comes with the CI of a later release.          |
 | Two workers with one first name of their ids | `FX_BAD_REQUEST` in JavaScript, Rust, and Python: one export or module of a name. Go has a package per container. |
 | Unions in Rust and Go                        | A union of two types that are not `null` is `serde_json::Value` or `any`.                                         |
 | `go.mod` and `py.typed` have no parse check  | The generator writes their parts from checked values.                                                             |
