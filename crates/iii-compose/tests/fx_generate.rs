@@ -780,6 +780,37 @@ fn a_worker_in_the_compose_folder_installs_a_local_folder() {
 }
 
 #[test]
+fn a_worker_with_only_runtime_kind_installs_like_its_language() {
+    let root = tempfile::tempdir().expect("a temp folder");
+    let project = root.path();
+    fs::write(
+        project.join("worker-compose.yaml"),
+        "containers:\n  web:\n    worker: path://.\n",
+    )
+    .expect("compose");
+    fs::write(
+        project.join("iii.worker.yaml"),
+        "name: web\nruntime:\n  kind: typescript\n",
+    )
+    .expect("manifest");
+    fs::write(
+        project.join("interface.json"),
+        serde_json::json!({ "functions": [{ "id": "web::get" }] }).to_string(),
+    )
+    .expect("interface");
+    let result = run(project, &["web"]);
+    // `worker-clients/javascript` alone is a GitHub repository to npm.
+    assert_eq!(
+        result.installs,
+        [Install {
+            worker: "web".into(),
+            folder: ".".into(),
+            command: "npm install ./worker-clients/javascript".into(),
+        }]
+    );
+}
+
+#[test]
 fn a_worker_with_only_its_types_file_is_in_the_library() {
     let root = project();
     run(root.path(), &["state", "notes"]);

@@ -22,6 +22,8 @@ serde = { workspace = true }
 # The JSON Schemas of the TypeScript types.
 serde_json = { workspace = true }
 sha2 = "0.10"
+# The path dependencies of a Rust worker, in its Cargo.toml.
+toml = "1"
 # Python reads each name in NFKC.
 icu_normalizer = "2"
 # The core and the grammars are the versions of the Python reference (py-tree-sitter 0.27.0

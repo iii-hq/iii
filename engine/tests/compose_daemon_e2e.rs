@@ -3076,6 +3076,7 @@ async fn bridge_migration_uses_remote_authority_and_preserves_raw_cache() {
     let local = ConfigurationWorker::for_test(local_engine, bridge);
     local.initialize().await.unwrap();
     let input = ConfigurationMigrateInput {
+        caller_worker_id: None,
         from_id: "legacy".into(),
         to_id: "readable".into(),
     };
@@ -3134,6 +3135,7 @@ async fn bridge_migration_uses_remote_authority_and_preserves_raw_cache() {
     }
     let FunctionResult::Success(out) = local
         .migrate_fn(ConfigurationMigrateInput {
+            caller_worker_id: None,
             from_id: "second-legacy".into(),
             to_id: "second-target".into(),
         })

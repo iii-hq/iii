@@ -640,7 +640,10 @@
         "title": "StateEventData",
         "type": "object"
       },
-      "grade": "declared",
+      "grade": "unknown",
+      "errors": [
+        "state::on-changed: no case calls it, and the check found no effect in its code: the check cannot read what its code does"
+      ],
       "laws": [],
       "effects": []
     },
@@ -793,7 +796,8 @@
         "title": "UiContentResult",
         "type": "object"
       },
-      "grade": "declared",
+      "grade": "unknown",
+      "errors": ["state::ui-content: the check found no registration of it in the code that the scan reads"],
       "laws": [],
       "effects": []
     },

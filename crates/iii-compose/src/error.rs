@@ -256,10 +256,11 @@ pub enum ComposeError {
     )]
     FxSealedAdapter { container: String },
 
-    /// iii fx: a sealed container sets a variable Compose sets for its guest.
+    /// iii fx: a sealed container sets an `III_*` variable, which Compose and the adapter set
+    /// for the guest and the seal drops from `environment`.
     #[error(
-        "container '{container}': {name} is set by Compose for a sealed worker: remove it from \
-         environment"
+        "container '{container}': {name} is reserved for a sealed worker (Compose and the \
+         adapter set every III_* variable of the guest): remove it from environment"
     )]
     FxSealedReservedEnv { container: String, name: String },
 
@@ -695,6 +696,21 @@ pub enum ComposeError {
         expected: String,
     },
 
+    /// iii fx: the worker has `fx.tiers` and registered, but the engine holds no tiers for it:
+    /// its SDK does not read `III_FX`. Compose stops it rather than let it run without them.
+    #[error(
+        "container '{container}': {code}: worker {container} has fx.tiers [{}] but did not apply \
+         them: its iii SDK is too old. Update the worker to an iii SDK with iii fx, or remove \
+         fx.tiers.",
+        .tiers.join(", "),
+        code = crate::fx::trust::TIERS_NOT_APPLIED
+    )]
+    FxTiersNotApplied {
+        container: String,
+        /// The names of its `fx.tiers`, in assignment order.
+        tiers: Vec<String>,
+    },
+
     /// The child died on its way up. The exit code alone names nothing an
     /// operator can act on — a worker that refused its configuration and one
     /// that could not bind a port both exit non-zero — so what it printed
@@ -973,7 +989,7 @@ impl ComposeError {
             Self::InterfaceStale { .. } => "INTERFACE_STALE",
             Self::FxSealedNeedsVm { .. } => "FX_SEALED_NEEDS_VM",
             Self::FxSealedAdapter { .. } => "FX_SEALED_ADAPTER",
-            Self::FxSealedReservedEnv { .. } => "FX_SEALED_RESERVED_ENV",
+            Self::FxSealedReservedEnv { .. } => crate::fx::seal::checks::RESERVED_ENV,
             Self::SealRefused { code, .. } => code,
             Self::SandboxRunNotAVmWorker { .. } => "SANDBOX_RUN_NOT_A_VM_WORKER",
             Self::SandboxBuildWithoutRun { .. } => "SANDBOX_BUILD_WITHOUT_RUN",
@@ -1029,6 +1045,7 @@ impl ComposeError {
             Self::FunctionsInWrongNamespace { .. } => "FUNCTIONS_IN_WRONG_NAMESPACE",
             Self::ReadinessTimeout { .. } => "STARTUP_TIMEOUT",
             Self::WorkerIgnoredNamespace { .. } => "WORKER_IGNORED_NAMESPACE",
+            Self::FxTiersNotApplied { .. } => crate::fx::trust::TIERS_NOT_APPLIED,
             Self::WorkerNameMismatch { .. } => "WORKER_NAME_MISMATCH",
             Self::ChildExitedBeforeReady { .. } => "CHILD_EXITED_BEFORE_REGISTRATION",
             Self::SpawnFailed { .. } => "SPAWN_FAILED",

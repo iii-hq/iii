@@ -31,6 +31,7 @@
 //! generate `fx::generate`: the typed client library, from the interfaces
 //! tiers   `fx::tiers`: read-only tier and call previews from local Compose interfaces
 //! seal    the seal of a worker: its network and mounts, from its interface (pure)
+//! sealed_calls the engine calls that the seal refuses: a warning
 //! trust   who compose trusts: the ceiling of the grade of each worker it starts (`III_FX`)
 //! verify  `verify=true`: the compare with the file, `fx.stale`, the relink with no run
 //! ```
@@ -56,6 +57,7 @@ pub mod places;
 pub mod report;
 pub mod run;
 pub mod seal;
+pub mod sealed_calls;
 pub mod source;
 pub mod stack;
 pub mod start;

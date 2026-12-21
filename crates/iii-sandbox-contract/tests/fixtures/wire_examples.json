@@ -17,7 +17,8 @@
       "worker.seal"
     ],
     "boundaries": ["vm", "jail"],
-    "seal_limits": { "files": null, "folders": null, "mixed": true, "writable_folders": true }
+    "seal_limits": { "files": null, "folders": null, "mixed": true, "writable_folders": true },
+    "seal_vm_unavailable": "no sealed VMM syscall profile for this Linux ABI"
   },
   "AdapterInfo@1.7": {
     "adapter": "sandbox-libkrun",

@@ -185,6 +185,7 @@ pub(crate) fn sealed_start() -> SealedStart {
         ceiling: Ceiling::Confirmed,
         env: &empty,
         config: &Value::Null,
+        grant_config: &Value::Null,
         operator_config: &Value::Null,
         paths: PathBase {
             compose_dir: "/srv/app",
@@ -221,6 +222,7 @@ pub(crate) fn sealed_start() -> SealedStart {
             path: vec![iii_sandbox_contract::ConfigPathStep::Key("token".into())],
             value: "${GH_TOKEN}".into(),
         }],
+        host_runs_vms: false,
     }
 }
 
@@ -326,10 +328,23 @@ async fn an_unsupported_refusal_lists_the_adapters_reasons() {
         "{refusal:?}"
     );
 
-    // No reasons, or none listed: the refusal as before.
+    // No reasons, or none listed: the refusal as before. It names both hosts that seal.
     let bare = refuse(info(None)).await;
     assert!(!bare.reason.contains("the adapter says"), "{bare:?}");
+    assert!(
+        bare.reason
+            .contains("a Linux host with a VM or jail boundary")
+            && bare
+                .reason
+                .contains("an Apple Silicon Mac with Hypervisor.framework"),
+        "{bare:?}"
+    );
     assert_eq!(refuse(info(Some(json!([])))).await.reason, bare.reason);
+    // Blank reasons are none.
+    assert_eq!(
+        refuse(info(Some(json!(["", " \n"])))).await.reason,
+        bare.reason
+    );
 
     // A flood stays bounded and on one line.
     let split = refuse(info(Some(json!(["one\ntwo\r"])))).await;
@@ -342,6 +357,63 @@ async fn an_unsupported_refusal_lists_the_adapters_reasons() {
     assert_eq!(said.matches(&"x".repeat(MAX_REASON_CHARS)).count(), 8);
     assert!(said.ends_with("; and 12 more"), "{said}");
     assert!(flood.reason.len() < bare.reason.len() + 8 * (MAX_REASON_CHARS + 8) + 64);
+}
+
+/// Smoke case a69: on an Apple Silicon Mac whose `~/.iii` fails the folder rule, the adapter says
+/// so. The refusal does not claim the host is the wrong kind; it gives the adapter's remedy and the
+/// docs link after it, whole, also for a long reason.
+#[tokio::test]
+async fn an_unsupported_refusal_for_a_host_folder_rule_names_the_rule_not_the_host() {
+    let link = "(https://iii.dev/docs/creating-workers/sandboxes#S300)";
+    let rule = format!(
+        "vm: `~/.iii` is writable by a group that other users share; run `chmod g-w ~/.iii` {link}"
+    );
+    let acl = format!(
+        "vm: adapter state folder refused: the adapter state folder: `~/.iii/sandbox` has an access \
+         control list (ACL) that lets another user write it; check its contents, then remove the \
+         entry (`ls -led` shows it, `chmod -N` removes all) {link}"
+    );
+    for said in [rule, acl] {
+        let info = json!({
+            "adapter": "sandbox-libkrun", "adapter_version": "0.5.4",
+            "contract": {"major": 1, "minor": 8}, "features": ["worker.build"],
+            "boundaries": ["vm"], "seal_unavailable": [said.clone(), "jail: needs Linux"],
+        });
+        let fake =
+            Fake::with(move |name, _, _| (name == "adapter::info").then(|| Ok(info.clone())));
+        let refusal = check_adapter(fake.as_ref()).await.unwrap_err();
+        assert_eq!(refusal.code, ADAPTER_UNSUPPORTED);
+        assert!(!refusal.reason.contains("Apple Silicon Mac"), "{refusal:?}");
+        assert!(!refusal.reason.contains("a Linux host"), "{refusal:?}");
+        assert_eq!(
+            refusal.reason,
+            format!(
+                "sandbox adapter sandbox-libkrun 0.5.4 cannot seal a worker here; the adapter \
+                 says: {said}; jail: needs Linux"
+            )
+        );
+    }
+
+    // An adapter of another contract still hears what a sealed worker needs, then its reasons.
+    let older = Fake::with(|name, _, _| {
+        (name == "adapter::info").then(|| {
+            Ok(json!({
+                "adapter": "sandbox-libkrun", "adapter_version": "0.5.0",
+                "contract": {"major": 1, "minor": 7}, "features": [],
+                "seal_unavailable": ["vm: some reason"],
+            }))
+        })
+    });
+    let refusal = check_adapter(older.as_ref()).await.unwrap_err();
+    assert!(
+        refusal
+            .reason
+            .contains("needs contract 1.8 with worker.seal")
+            && refusal
+                .reason
+                .ends_with("; the adapter says: vm: some reason"),
+        "{refusal:?}"
+    );
 }
 
 /// An adapter that does not answer `adapter::info` (absent, down, or restarting) is unavailable:
@@ -417,6 +489,93 @@ async fn a_sealed_start_waits_only_a_bounded_time_and_only_for_function_not_foun
         assert_eq!(refusal.code, code, "{refusal:?}");
         assert_eq!(fake.count("adapter::info"), 1, "{refusal:?}");
     }
+}
+
+/// The adapter can register `worker::start-sealed` after `adapter::info`. The engine answers
+/// `function_not_found` to the start until it does, and runs nothing: the start asks again, under
+/// the one seal it armed, then goes on.
+#[tokio::test]
+async fn a_sealed_start_waits_for_an_adapter_that_registers_start_sealed_late() {
+    let fake = Fake::with(|name, _, seen| {
+        (name == WORKER_START_SEALED && seen < 3)
+            .then(|| refused("function_not_found", false).unwrap())
+    });
+    let run = started(&fake).await;
+    assert_eq!(fake.count(WORKER_START_SEALED), 4);
+    assert_eq!(fake.count(SEAL_ARM), 1);
+    assert_eq!(fake.count(SEAL_REVOKE), 0);
+    assert!(matches!(run.poll(), Outcome::Running));
+    run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+}
+
+/// The wait for `worker::start-sealed` is bounded: an adapter that never registers it refuses
+/// the start, which revokes the seal and is never retried unsealed.
+#[tokio::test]
+async fn a_start_sealed_that_never_registers_is_refused_after_the_wait() {
+    let fake = Fake::with(|name, _, _| {
+        (name == WORKER_START_SEALED).then(|| refused("function_not_found", false).unwrap())
+    });
+    let refusal = SealedRun::start(fake.clone(), sealed_start(), same_package)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(refusal.code, START_REFUSED);
+    assert!(refusal.reason.contains("function_not_found"), "{refusal:?}");
+    assert!(fake.count(WORKER_START_SEALED) > 1);
+    assert_eq!(fake.count(SEAL_ARM), 1);
+    assert_eq!(fake.names().last().map(String::as_str), Some(SEAL_REVOKE));
+    assert_eq!(fake.count("worker::start"), 0);
+}
+
+/// A shutdown ends the wait for a late `worker::start-sealed`: the engine ran nothing, so the
+/// start ends interrupted, its seal revoked, and no boot is stopped.
+#[tokio::test]
+async fn a_shutdown_ends_the_wait_for_a_late_start_sealed() {
+    let control = crate::shutdown::ShutdownController::default();
+    let interrupt = interrupt_at(WORKER_START_SEALED, &control);
+    let fake = Fake::with(move |name, payload, seen| {
+        interrupt(name, payload, seen);
+        (name == WORKER_START_SEALED).then(|| refused("function_not_found", false).unwrap())
+    });
+    let error = start_until(&fake, &control).await.err().unwrap();
+    assert!(matches!(error, StartError::Interrupted), "{error:?}");
+    assert_eq!(fake.names(), [SEAL_ARM, WORKER_START_SEALED, SEAL_REVOKE]);
+}
+
+/// A start that fails after the boot started stops it. A `worker::stop` that the adapter has not
+/// registered yet is asked again, so the stop is confirmed and the start keeps its own code.
+#[tokio::test]
+async fn a_failed_start_waits_for_a_late_worker_stop() {
+    let fake = Fake::with(|name, _, seen| {
+        (name == WORKER_STOP && seen < 3).then(|| refused("function_not_found", false).unwrap())
+    });
+    let refusal = SealedRun::start(fake.clone(), sealed_start(), || {
+        Ok(ContentDigest::try_from(OTHER.to_string()).unwrap())
+    })
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(refusal.code, PACKAGE_CHANGED, "{refusal:?}");
+    assert_eq!(fake.count(WORKER_STOP), 4);
+
+    // One never registered: the stop stays unconfirmed, and the refusal names it.
+    let fake = Fake::with(|name, _, _| {
+        (name == WORKER_STOP).then(|| refused("function_not_found", false).unwrap())
+    });
+    let refusal = SealedRun::start(fake.clone(), sealed_start(), || {
+        Ok(ContentDigest::try_from(OTHER.to_string()).unwrap())
+    })
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(refusal.code, STOP_UNCONFIRMED, "{refusal:?}");
+    assert!(
+        refusal
+            .reason
+            .contains("the engine had no worker::stop of the adapter"),
+        "{refusal:?}"
+    );
+    assert!(fake.count(WORKER_STOP) > 1);
 }
 
 #[tokio::test]
@@ -519,6 +678,250 @@ async fn ready_logs_the_boundary_and_the_seal_digest_only() {
         lines.iter().all(|line| !line.contains("ready")),
         "{lines:?}"
     );
+}
+
+/// The signed door's reason for role `vmm`, as `seal_vm_unavailable` gives it.
+const DOOR_REASON: &str = "root step needed again: the door does not trust this adapter's key: \
+                           sudo /opt/iii/iii-door install";
+
+/// An adapter whose sealed start gives `boundary`, and whose `adapter::info` says why not a VM
+/// with `reason`, when there is one.
+fn with_boundary(boundary: SealBoundary, reason: Option<&'static str>) -> Arc<Fake> {
+    Fake::with(move |name, payload, _| match name {
+        WORKER_START_SEALED => Some(Ok(json!({
+            "run": {"vm_id": "vm-1", "instance": 1, "seal_id": payload["seal"]["seal_id"]},
+            "boundary": boundary,
+        }))),
+        "adapter::info" => {
+            let mut info = json!({
+                "adapter": "sandbox-libkrun", "adapter_version": "0.6.0",
+                "contract": {"major": 1, "minor": 8}, "features": [FEATURE_WORKER_SEAL],
+            });
+            if let Some(reason) = reason {
+                info["seal_vm_unavailable"] = json!(reason);
+            }
+            Some(Ok(info))
+        }
+        _ => None,
+    })
+}
+
+/// Starts a sealed run on a host that runs VMs or not; for a run in a jail, waits until it knows
+/// why it is not in a VM.
+async fn start_on(fake: &Arc<Fake>, host_runs_vms: bool) -> SealedRun {
+    let mut start = sealed_start();
+    start.host_runs_vms = host_runs_vms;
+    let run = SealedRun::start(fake.clone(), start, same_package)
+        .await
+        .unwrap();
+    if run.boundary() == SealBoundary::Jail {
+        until(|| run.vm_unavailable().is_some()).await;
+    }
+    run
+}
+
+/// The fallback is visible (owner decision B): a sealed run that the adapter put in a jail asks
+/// the adapter why it is not in a VM once the run is ready, beside the run, and keeps that reason
+/// while the seal holds. A run in a VM asks nothing more.
+#[tokio::test]
+async fn a_run_in_a_jail_keeps_the_adapters_reason_while_the_seal_holds() {
+    let fake = with_boundary(SealBoundary::Jail, Some(DOOR_REASON));
+    let run = start_on(&fake, true).await;
+    let names = fake.names();
+    let ready = names.iter().position(|name| name == SEAL_READY).unwrap();
+    assert_eq!(names[..3], [SEAL_ARM, WORKER_START_SEALED, SEAL_READY]);
+    assert_eq!(
+        names.iter().filter(|name| *name == "adapter::info").count(),
+        1,
+        "{names:?}"
+    );
+    let info = names
+        .iter()
+        .position(|name| name == "adapter::info")
+        .unwrap();
+    assert!(info > ready, "{names:?}");
+    assert_eq!(run.sealed_boundary(), Some(SealBoundary::Jail));
+    assert_eq!(run.vm_unavailable().as_deref(), Some(DOOR_REASON));
+    let ((), lines) =
+        crate::report::capture_daemon_lines(run.stop(SealRevokeReason::Stop, Duration::ZERO)).await;
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.contains("sealed run in a jail")),
+        "the answer gave the warning already: {lines:?}"
+    );
+    assert_eq!(run.vm_unavailable(), None);
+
+    let fake = with_boundary(SealBoundary::Vm, Some(DOOR_REASON));
+    let run = start_on(&fake, true).await;
+    tokio::time::sleep(TICK * 2).await;
+    assert_eq!(fake.count("adapter::info"), 0);
+    assert_eq!(run.vm_unavailable(), None);
+    run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+}
+
+/// A slow `adapter::info` does not hold the start: the run is ready and its evidence flows while
+/// Compose waits for the reason, and the reason comes after.
+#[tokio::test]
+async fn a_slow_adapter_info_does_not_hold_the_run() {
+    let fake = Fake::timed(
+        |name, payload, _| match name {
+            WORKER_START_SEALED => Some(Ok(json!({
+                "run": {"vm_id": "vm-1", "instance": 1, "seal_id": payload["seal"]["seal_id"]},
+                "boundary": "jail",
+            }))),
+            "adapter::info" => Some(Ok(json!({
+                "adapter": "sandbox-libkrun", "adapter_version": "0.6.0",
+                "contract": {"major": 1, "minor": 8}, "features": [FEATURE_WORKER_SEAL],
+                "seal_vm_unavailable": "missing KVM device",
+            }))),
+            _ => None,
+        },
+        |name, _, _| {
+            if name == "adapter::info" {
+                TICK * 4
+            } else {
+                Duration::ZERO
+            }
+        },
+    );
+    let run = SealedRun::start(fake.clone(), sealed_start(), same_package)
+        .await
+        .unwrap();
+    assert_eq!(
+        run.vm_unavailable(),
+        None,
+        "the start waited for the reason"
+    );
+    until(|| fake.count(SEAL_EVENTS) >= 1).await;
+    until(|| run.vm_unavailable().is_some()).await;
+    assert_eq!(run.vm_unavailable().as_deref(), Some("missing KVM device"));
+    run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+}
+
+/// A stop before the adapter answered ends the ask without waiting on it, and still gives the
+/// warning, once, with no reason from the adapter: a run in a jail on a host that runs VMs always
+/// has its warning.
+#[tokio::test]
+async fn a_stop_before_the_answer_still_warns_once() {
+    let fake = Fake::timed(
+        |name, payload, _| match name {
+            WORKER_START_SEALED => Some(Ok(json!({
+                "run": {"vm_id": "vm-1", "instance": 1, "seal_id": payload["seal"]["seal_id"]},
+                "boundary": "jail",
+            }))),
+            _ => None,
+        },
+        |name, _, _| {
+            if name == "adapter::info" {
+                Duration::from_secs(600)
+            } else {
+                Duration::ZERO
+            }
+        },
+    );
+    let mut start = sealed_start();
+    start.host_runs_vms = true;
+    let ((), lines) = crate::report::capture_daemon_lines(async {
+        let run = SealedRun::start(fake.clone(), start, same_package)
+            .await
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run.stop(SealRevokeReason::Stop, Duration::ZERO),
+        )
+        .await
+        .expect("the stop does not wait on the ask");
+        run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+        assert_eq!(run.vm_unavailable(), None);
+    })
+    .await;
+    let warnings: Vec<_> = lines
+        .iter()
+        .filter(|line| line.contains("sealed run in a jail"))
+        .collect();
+    assert_eq!(
+        warnings,
+        [&format!(
+            "api: sealed run in a jail, not in a VM, on a host that runs VMs: \
+             {STOPPED_BEFORE_THE_REASON}; a jail shares the host's kernel, a weaker boundary \
+             than a VM"
+        )]
+    );
+}
+
+/// An adapter that has not registered `adapter::info` yet when the run is ready gives its reason
+/// once it registers it.
+#[tokio::test]
+async fn the_reason_waits_for_a_late_adapter_info() {
+    let fake = Fake::with(|name, _, seen| match name {
+        "adapter::info" if seen < 3 => Some(refused("function_not_found", false).unwrap()),
+        "adapter::info" => Some(Ok(json!({
+            "adapter": "sandbox-libkrun", "adapter_version": "0.6.0",
+            "contract": {"major": 1, "minor": 8}, "features": [FEATURE_WORKER_SEAL],
+            "seal_vm_unavailable": DOOR_REASON,
+        }))),
+        _ => None,
+    });
+    let (why, _) =
+        crate::report::capture_daemon_lines(why_not_vm(fake.as_ref(), "api", false)).await;
+    assert_eq!(why, DOOR_REASON);
+    assert_eq!(fake.count("adapter::info"), 4);
+}
+
+/// On a host that runs VMs, the reason comes with a warning in the daemon's log; on a host with no
+/// KVM the jail is the boundary a sealed run is meant to have: the reason, no warning.
+#[tokio::test]
+async fn the_reason_warns_only_on_a_host_that_runs_vms() {
+    let fake = with_boundary(SealBoundary::Jail, Some(DOOR_REASON));
+    let (why, lines) =
+        crate::report::capture_daemon_lines(why_not_vm(fake.as_ref(), "api", true)).await;
+    assert_eq!(why, DOOR_REASON);
+    assert_eq!(
+        lines,
+        [format!(
+            "api: sealed run in a jail, not in a VM, on a host that runs VMs: {DOOR_REASON}; a \
+             jail shares the host's kernel, a weaker boundary than a VM"
+        )]
+    );
+    let fake = with_boundary(SealBoundary::Jail, Some("missing KVM device"));
+    let (why, lines) =
+        crate::report::capture_daemon_lines(why_not_vm(fake.as_ref(), "api", false)).await;
+    assert_eq!(why, "missing KVM device");
+    assert!(lines.is_empty(), "{lines:?}");
+}
+
+/// An adapter that gives no reason (one before the field), or does not answer, still gets the
+/// warning, which says so; every reason is bounded and on one line, as a refusal's reasons are.
+#[tokio::test]
+async fn a_silent_adapter_still_warns_and_every_reason_is_bounded() {
+    let older = with_boundary(SealBoundary::Jail, None);
+    let (why, lines) =
+        crate::report::capture_daemon_lines(why_not_vm(older.as_ref(), "api", true)).await;
+    assert_eq!(
+        why,
+        "the sandbox adapter sandbox-libkrun 0.6.0 gave no reason"
+    );
+    assert!(lines[0].contains(&why), "{lines:?}");
+
+    let silent = Fake::with(|name, _, _| {
+        (name == "adapter::info").then(|| refused("timeout", true).unwrap())
+    });
+    let (why, lines) =
+        crate::report::capture_daemon_lines(why_not_vm(silent.as_ref(), "api", true)).await;
+    assert!(
+        why.starts_with("the adapter did not say: adapter::info failed"),
+        "{why}"
+    );
+    assert!(lines[0].contains(&why), "{lines:?}");
+
+    let long: &'static str =
+        Box::leak(format!("door\nsays {}", "x".repeat(2 * MAX_REASON_CHARS)).into_boxed_str());
+    let fake = with_boundary(SealBoundary::Jail, Some(long));
+    let why = why_not_vm(fake.as_ref(), "api", false).await;
+    assert!(!why.contains('\n'), "{why}");
+    assert_eq!(why.chars().count(), MAX_REASON_CHARS + 1, "{why}");
+    assert!(why.ends_with('…'), "{why}");
 }
 
 #[tokio::test]

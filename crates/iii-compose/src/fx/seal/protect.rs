@@ -79,6 +79,23 @@ pub fn check_grants(mounts: &[SealMount], protected: &[PathBuf]) -> Result<(), R
     imp::check_grants(mounts, protected)
 }
 
+/// macOS privacy (TCC): Compose reads a grant's path before the adapter does, so a folder that
+/// macOS keeps from Compose gets the same remedy as the adapter's S305, not a generic refusal.
+#[cfg(unix)]
+const PRIVACY: &str = "a file or folder grant of the seal is in a folder that macOS protects \
+     (TCC): give Full Disk Access to the app that runs Compose (System Settings > Privacy & \
+     Security > Full Disk Access), or move the folder";
+
+/// TCC refuses with `EPERM`; a plain permission refusal is `EACCES`.
+#[cfg(unix)]
+fn unreadable(error: &std::io::Error, what: &str) -> Refusal {
+    if cfg!(target_os = "macos") && error.raw_os_error() == Some(nix::libc::EPERM) {
+        Refusal::new(PROTECTED, PRIVACY)
+    } else {
+        refused(what)
+    }
+}
+
 fn refused(what: &str) -> Refusal {
     Refusal::new(
         PROTECTED,
@@ -96,7 +113,7 @@ mod imp {
 
     use iii_sandbox_contract::{SealMount, SealMountKind};
 
-    use super::{Refusal, refused};
+    use super::{Refusal, refused, unreadable};
 
     type Id = (u64, u64);
 
@@ -133,12 +150,12 @@ mod imp {
         for mount in mounts {
             let path = Path::new(&mount.host_path);
             let canonical = std::fs::canonicalize(path)
-                .map_err(|_| refused("names an object that cannot be resolved"))?;
+                .map_err(|error| unreadable(&error, "names an object that cannot be resolved"))?;
             if canonical != path {
                 return Err(refused("has a link on its path"));
             }
             let meta = std::fs::symlink_metadata(path)
-                .map_err(|_| refused("names an object that cannot be read"))?;
+                .map_err(|error| unreadable(&error, "names an object that cannot be read"))?;
             if mount.kind == SealMountKind::File && meta.nlink() != 1 {
                 return Err(refused("is a file with another hard link"));
             }
@@ -191,6 +208,23 @@ mod tests {
             kind,
             read_only: true,
         }
+    }
+
+    /// `EPERM` is the TCC refusal on macOS and only there; any other error keeps its text.
+    #[test]
+    fn a_grant_that_macos_privacy_keeps_from_compose_names_the_remedy() {
+        let eperm = std::io::Error::from_raw_os_error(nix::libc::EPERM);
+        let eacces = std::io::Error::from_raw_os_error(nix::libc::EACCES);
+        let refusal = unreadable(&eperm, "cannot be read");
+        assert_eq!(refusal.code, PROTECTED);
+        assert_eq!(
+            refusal.reason.contains("Full Disk Access"),
+            cfg!(target_os = "macos"),
+            "{refusal:?}"
+        );
+        let refusal = unreadable(&eacces, "cannot be read");
+        assert!(refusal.reason.contains("cannot be read"), "{refusal:?}");
+        assert!(!refusal.reason.contains("TCC"), "{refusal:?}");
     }
 
     #[test]

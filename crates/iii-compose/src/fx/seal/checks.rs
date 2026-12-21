@@ -44,7 +44,7 @@ pub const OPERATOR_PLANE: &str = "FX_SEAL_OPERATOR_PLANE";
 pub const PROTECTED: &str = "FX_SEAL_PROTECTED";
 /// The configuration of a sealed start holds a `${VAR}` reference that `config_override`
 /// does not write: only the operator's references expand in a sealed start.
-pub const CONFIG_REFERENCE: &str = "FX_SEAL_CONFIG_REFERENCE";
+pub const CONFIG_REFERENCE: &str = iii_sandbox_contract::FX_SEAL_CONFIG_REFERENCE;
 /// Another container of the project resolves to the configuration name of a sealed worker:
 /// its starts would write the sealed run's entry.
 pub const CONFIG_SHARED: &str = "FX_SEAL_CONFIG_SHARED";
@@ -67,13 +67,16 @@ pub const STOP_UNCONFIRMED: &str = "FX_SEAL_STOP_UNCONFIRMED";
 pub const CONTROL: &str = "FX_SEAL_CONTROL";
 /// The worker does not run as a sealed start boots it: the code of the same rule at validation.
 pub const NEEDS_VM: &str = "FX_SEALED_NEEDS_VM";
+/// A sealed container sets an `III_*` variable, which only Compose and the adapter set.
+pub const RESERVED_ENV: &str = "FX_SEALED_RESERVED_ENV";
 /// The engine did not take the final evidence of a run, which may hold a breach.
 pub const EVIDENCE_UNDELIVERED: &str = "FX_SEAL_EVIDENCE_UNDELIVERED";
 /// The engine's code for a breach it holds in memory only: it could not write it to disk.
 pub const BREACH_NOT_PERSISTED: &str = "FX_BREACH_NOT_PERSISTED";
 
-/// The refusals that a retry cannot change: no `restart:` attempt follows them.
-pub const PERMANENT: [&str; 16] = [
+/// The refusals that a retry cannot change: no `restart:` attempt follows them. One is not a
+/// seal's: [`crate::fx::trust::TIERS_NOT_APPLIED`].
+pub const PERMANENT: [&str; 18] = [
     NEEDS_MANAGED_ENGINE,
     ADAPTER_UNSUPPORTED,
     NOT_COMPILED,
@@ -88,8 +91,10 @@ pub const PERMANENT: [&str; 16] = [
     NO_PACKAGE,
     STOP_UNCONFIRMED,
     NEEDS_VM,
+    RESERVED_ENV,
     EVIDENCE_UNDELIVERED,
     BREACH_NOT_PERSISTED,
+    crate::fx::trust::TIERS_NOT_APPLIED,
 ];
 
 /// Why a sealed start does not go on. `code` is one of the constants of this module or an

@@ -87,6 +87,11 @@ func (r PayloadFunctionRef[I, O]) Call(ctx context.Context, input I, opts ...Cal
 		return out, err
 	}
 	req.FunctionID, req.Payload, req.Data, req.Dispatch = r.ID(), payload, nil, DispatchRemote
+	// Resolve in this worker's namespace, even for an id (engine::, configuration::)
+	// that ordinary implicit calls route to the default one.
+	if req.Namespace == "" {
+		req.Namespace = defaultNamespace(client.namespace)
+	}
 	res, err := client.Call(ctx, req)
 	if err != nil || (req.Action != nil && req.Action.Type == "void") {
 		return out, err

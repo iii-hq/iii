@@ -2158,7 +2158,8 @@ fn op_description(function_id: &str) -> &'static str {
              of every declared container, with a package's declared version \
              selector as 'requested'. A container declaring a 'restart' policy \
              reports as 'restarting' while it waits for the supervisor's next \
-             attempt. A live sealed worker reports its 'boundary', vm or jail. \
+             attempt. A live sealed worker reports its 'boundary', vm or jail; \
+             in a jail, 'vm_unavailable' says why it is not in a VM. \
              A worker that had a sealed run reports its last one that became \
              ready as 'sealed_run' (vm_id, instance, seal_id), also after it ended. \
              Waits up to 2 seconds for a current snapshot, never persisted fallback \
@@ -3045,6 +3046,9 @@ mod tests {
             // iii fx: the boundary of a live sealed run; absent for every other worker.
             assert!(container.contains_key("boundary"));
             assert!(!container_required.contains(&json!("boundary")));
+            // iii fx: why a live sealed run in a jail is not in a VM; absent for every other.
+            assert!(container.contains_key("vm_unavailable"));
+            assert!(!container_required.contains(&json!("vm_unavailable")));
             // iii fx: the run of the last sealed start; absent for every other worker.
             assert!(container.contains_key("sealed_run"));
             assert!(!container_required.contains(&json!("sealed_run")));

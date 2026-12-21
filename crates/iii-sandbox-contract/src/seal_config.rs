@@ -5,7 +5,8 @@
 //! reference from its own environment when a worker reads the value with `configuration::get`,
 //! so a sealed run expands only the references that the operator writes in `config_override`.
 //! Compose lists them in [`SealArmRequest::config_references`](crate::SealArmRequest); Compose
-//! refuses a start, and the engine refuses a read, when the value holds any other.
+//! refuses a start, and the engine refuses a read and a write of the run, when the value holds
+//! any other.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -16,10 +17,21 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// The configuration name Compose gives a container with no `config_name`:
+/// `{namespace}-{container}`. Two namespaces can give one name (`a-b` + `c` and `a` + `b-c`),
+/// so the engine keeps an entry that a sealed run writes from the other worker.
+pub fn default_config_name(namespace: &str, container: &str) -> String {
+    format!("{namespace}-{container}")
+}
+
 /// The reference grammar of the engine's configuration store (`ENV_VAR_RE` in
 /// `engine/src/workers/configuration/store.rs`): `${NAME}` or `${NAME:default}`, also as a
 /// part of a string. The store fills every match, and nothing escapes it.
 pub const CONFIG_REFERENCE_PATTERN: &str = r"\$\{([^}:]+)(?::([^}]*))?\}";
+
+/// The code of a refusal by this rule: Compose's refusal of a sealed start, and the engine's
+/// refusal of a sealed run's `configuration::set` of its own entry.
+pub const FX_SEAL_CONFIG_REFERENCE: &str = "FX_SEAL_CONFIG_REFERENCE";
 
 static REFERENCE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(CONFIG_REFERENCE_PATTERN).expect("the pattern compiles"));

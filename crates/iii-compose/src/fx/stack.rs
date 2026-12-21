@@ -44,6 +44,7 @@ use super::boundary::Boundary;
 use super::error::FxError;
 use super::mocks::FunctionMocks;
 use super::run::{Delivered, Flow, refused_text};
+use super::sealed_calls::EngineCall;
 use crate::config::{EngineSpec, SandboxSpec};
 use crate::managed_engine::{Isolated, ManagedEngine};
 use crate::process::Supervised;
@@ -771,6 +772,10 @@ pub struct RecordedCall {
     pub function_id: String,
     #[serde(default)]
     pub namespace: String,
+    /// The `id` of the payload, when it is a text: the entry of a configuration call.
+    /// The rest of the payload is not kept.
+    #[serde(default, rename = "payload", deserialize_with = "payload_id")]
+    pub payload_id: Option<String>,
     pub caller: Caller,
     /// Through an observer: its id.
     #[serde(default)]
@@ -778,6 +783,14 @@ pub struct RecordedCall {
     /// The place in the list of `engine::calls::set` of the mock that answered.
     #[serde(default)]
     pub mock: Option<usize>,
+}
+
+fn payload_id<'de, D: serde::Deserializer<'de>>(payload: D) -> Result<Option<String>, D::Error> {
+    let payload = Value::deserialize(payload)?;
+    Ok(payload
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string))
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -1057,12 +1070,16 @@ pub struct CallParts {
     pub mocked: Vec<String>,
     /// The places in the case of the function mocks that answered.
     pub used: BTreeSet<usize>,
+    /// Its calls to a function that no worker registered, and that no mock answered:
+    /// a function the engine hosts, or nobody's. Not in `calls` (R3); the seal warning
+    /// reads them (see [`super::sealed_calls`]).
+    pub engine: Vec<EngineCall>,
 }
 
 /// The calls of `target`, as the demo reads them. A call to a function the
-/// engine hosts (`configuration::get`, `engine::*`, `sandbox::*`) is not a
-/// call to another worker: only a function a worker registered, or one that
-/// a mock answered, stays (R3).
+/// engine hosts (`configuration::get`, `engine::*`) is not a call to another
+/// worker: only a function a worker registered, or one that a mock answered,
+/// stays in `calls` (R3). The others go to `engine`.
 pub fn calls_of(
     target: &str,
     calls: &[RecordedCall],
@@ -1079,6 +1096,15 @@ pub fn calls_of(
             continue;
         }
         if call.mock.is_none() && !is_worker_function(&call.function_id) {
+            let engine = EngineCall {
+                function_id: call.function_id.clone(),
+                namespace: call.namespace.clone(),
+                caller_function: call.caller.function_id.clone(),
+                id: call.payload_id.clone(),
+            };
+            if !parts.engine.contains(&engine) {
+                parts.engine.push(engine);
+            }
             continue;
         }
         parts.calls.push(call.function_id.clone());
@@ -1187,12 +1213,23 @@ mod tests {
                   "function_id": "orders::create", "payload": { "sku": "A-1" },
                   "invocation_id": "11111111-1111-1111-1111-111111111111",
                   "caller": { "worker": "iii-fx-check" } },
-                // An engine-hosted function: dropped (R3).
+                // Engine-hosted functions: out of the calls (R3), kept for the seal warning.
                 { "kind": "call", "at_ms": 6, "namespace": "default",
                   "function_id": "configuration::get", "payload": { "id": "orders" },
                   "invocation_id": "22222222-2222-2222-2222-222222222222",
                   "caller": { "worker": "orders", "function_id": "orders::create",
                               "invocation_id": "11111111-1111-1111-1111-111111111111" } },
+                { "kind": "call", "at_ms": 6, "namespace": "default",
+                  "function_id": "configuration::set",
+                  "payload": { "id": "orders", "value": { "a": 1 } },
+                  "caller": { "worker": "orders", "function_id": "orders::create" } },
+                { "kind": "call", "at_ms": 6, "namespace": "default",
+                  "function_id": "engine::workers::list", "payload": [],
+                  "caller": { "worker": "orders" } },
+                // The same engine call again: one engine call.
+                { "kind": "call", "at_ms": 6, "namespace": "default",
+                  "function_id": "engine::workers::list", "payload": [],
+                  "caller": { "worker": "orders" } },
                 { "kind": "call", "at_ms": 7, "namespace": "default",
                   "function_id": "notes::save", "payload": { "text": "hi" },
                   "invocation_id": "33333333-3333-3333-3333-333333333333",
@@ -1207,7 +1244,7 @@ mod tests {
                 { "kind": "call", "at_ms": 9, "namespace": "default",
                   "function_id": "stock::reserve", "payload": { "sku": "B-2" },
                   "caller": { "worker": "orders" }, "mock": 0 },
-                // A call to nobody's function: dropped.
+                // A call to nobody's function: out of the calls, kept as an engine call.
                 { "kind": "call", "at_ms": 10, "namespace": "default",
                   "function_id": "ghost::run", "payload": {},
                   "caller": { "worker": "orders" } },
@@ -1252,7 +1289,7 @@ mod tests {
         assert_eq!((page.next, page.dropped), (14, 0));
         let mut reader = CallsReader::new();
         let calls = reader.take(page.events);
-        assert_eq!(calls.len(), 8);
+        assert_eq!(calls.len(), 11);
         assert_eq!(
             reader.functions_of("orders"),
             ["orders::create", "orders::on-created"]
@@ -1283,8 +1320,24 @@ mod tests {
                 mocked: vec!["stock::reserve".into()],
                 // Engine mocks 1 and 0 are the case's mocks 2 and 1.
                 used: [1, 2].into(),
+                // The `id` of each payload that has a text one; nobody's function too.
+                engine: vec![
+                    engine_call("configuration::get", Some("orders::create"), Some("orders")),
+                    engine_call("configuration::set", Some("orders::create"), Some("orders")),
+                    engine_call("engine::workers::list", None, None),
+                    engine_call("ghost::run", None, None),
+                ],
             }
         );
+    }
+
+    fn engine_call(function_id: &str, caller: Option<&str>, id: Option<&str>) -> EngineCall {
+        EngineCall {
+            function_id: function_id.into(),
+            namespace: "default".into(),
+            caller_function: caller.map(String::from),
+            id: id.map(String::from),
+        }
     }
 
     fn registration(namespace: &str, worker: &str, connection: &str) -> CallEvent {
@@ -1340,6 +1393,7 @@ mod tests {
         let event = CallEvent::Call(RecordedCall {
             function_id: "other::run".into(),
             namespace: "chosen".into(),
+            payload_id: None,
             caller: Caller {
                 worker: "w".into(),
                 function_id: Some("w::f".into()),

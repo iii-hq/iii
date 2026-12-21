@@ -12,7 +12,7 @@ One folder per worker:
 
 | File | What it has |
 |------|-------------|
-| `observed.json` | What the driver gives back: the cases, the start of the target, the engine catalog, each run of a case (flows, files, mock requests, calls, coverage snapshot), the refusal, the functions that the engine hosts (`hosted`). Also what compose and `cases.json` give to the target, its `source` and its `build`. |
+| `observed.json` | What the driver gives back: the cases, the start of the target, the engine catalog, each run of a case (flows, files, mock requests, calls, coverage snapshot), the refusal, the engine calls of the target that no step took (`engine_left`, for the seal warning), the functions that the engine hosts (`hosted`). Also what compose and `cases.json` give to the target, its `source` and its `build`. |
 | `scan.json` | The scan of the target, before the places are resolved. None for `http` (no source). |
 | `project.json` | The other `path://` workers of the run (what compose gives to each, and its scan), and the `interface.json` of each dependency of the target: the file of the other fixture, and for `state` the file of the registry package. |
 | `check.json` | Each type of the target with its place resolved, and the errors and warnings of the list. |
@@ -164,8 +164,10 @@ does. It also checks that the writers refuse the names that they must refuse.
 `seal/` has one file per case of the seal compiler (spec section 18). Each file
 gives the input (an interface, or `interface_file` of a worker in this folder,
 or `interface_text`, or `interface_state`: `absent` or `unreadable`; and
-`provenance`, `ceiling`, `env`, `config`, `operator_config` (the override of
-the compose file alone), `compose_dir`, `home`, `library`, `protected`) and
+`provenance`, `ceiling`, `env`, `config`, `grant_config` (the configuration
+without the stored value, which a grant key must read the same; default:
+`config`), `operator_config` (the override of the compose file alone),
+`compose_dir`, `home`, `library`, `protected`) and
 `expected`: the seal, or every diagnostic. Inputs left out take the defaults in
 `tests/fx_seal.rs`.
 

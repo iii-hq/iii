@@ -1794,7 +1794,12 @@ impl EngineFunctionsWorker {
         let fx = match fx {
             Ok(fx) => fx,
             Err(reason) => {
-                let name = input.name.as_deref().unwrap_or("<unnamed>");
+                // The reason can quote the worker's own keys and values.
+                let reason: String = reason
+                    .chars()
+                    .filter(|c| !is_unsafe_display_char(*c))
+                    .collect();
+                let name = worker_name.as_deref().unwrap_or("<unnamed>");
                 tracing::warn!(%worker_id, worker = %name, %reason, "fx: bad `fx`; registration refused, connection closed");
                 if let Ok(uuid) = uuid::Uuid::parse_str(&worker_id) {
                     self.engine.cancel_namespace_grace_timer(&uuid);
@@ -1824,7 +1829,7 @@ impl EngineFunctionsWorker {
                 message: format!(
                     "namespace is empty: worker '{}' declared {:?}. Give it a name, or omit \
                      the field to register in '{}'.",
-                    input.name.as_deref().unwrap_or("<unnamed>"),
+                    worker_name.as_deref().unwrap_or("<unnamed>"),
                     input.namespace.as_deref().unwrap_or_default(),
                     crate::protocol::DEFAULT_NAMESPACE
                 ),
@@ -1920,6 +1925,8 @@ impl EngineFunctionsWorker {
             self.engine.reject_worker_registration(uuid, conflict).await;
             return FunctionResult::Success(RegisterWorkerResult { success: false });
         }
+        // Before the metadata, which names the worker: Compose reads a listed worker with no
+        // `fx.tiers` as one whose SDK ignored them, and stops it (`FX_TIERS_NOT_APPLIED`).
         if let Some((fx, scope)) = fx
             && let Some(uuid) = uuid
         {
@@ -3748,6 +3755,43 @@ mod tests {
         }
     }
 
+    /// iii fx: Compose reads `fx.tiers` of `engine::workers::info` to know that a worker with
+    /// tiers applied them (`FX_TIERS_NOT_APPLIED`). A register with tiers shows them under the
+    /// worker's name; a register without `fx`, as an SDK before iii fx sends it, shows none.
+    #[tokio::test]
+    async fn workers_info_shows_the_tiers_a_worker_registered_with() {
+        let (engine, module) = setup_engine_and_module();
+        let read_only = serde_json::json!({ "tiers": [{
+            "name": "read-only",
+            "grade": "declared",
+            "effects": { "read": "all", "connects": "all" }
+        }] });
+        for (name, fx) in [("tiered", Some(read_only)), ("plain", None)] {
+            let (tx, _rx) = tokio::sync::mpsc::channel(8);
+            let worker = crate::worker_connections::WorkerConnection::new(tx);
+            engine.worker_registry.register_worker(worker.clone());
+            engine.begin_namespace_resolution(&worker);
+            let mut payload =
+                serde_json::json!({ "_caller_worker_id": worker.id.to_string(), "name": name });
+            if let Some(fx) = fx {
+                payload["fx"] = fx;
+            }
+            let input: RegisterWorkerInput = serde_json::from_value(payload).unwrap();
+            assert!(
+                matches!(
+                    module.register_worker(input).await,
+                    FunctionResult::Success(RegisterWorkerResult { success: true })
+                ),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            worker_detail(&module, "tiered").await["fx"]["tiers"][0]["name"],
+            "read-only"
+        );
+        assert!(worker_detail(&module, "plain").await.get("fx").is_none());
+    }
+
     /// iii fx: the grade that counts is the grade of the file, at most the
     /// ceiling that the worker sent on `engine::workers::register`. The
     /// engine computes it when it is read, so a function registered before
@@ -3941,6 +3985,38 @@ mod tests {
                     .is_none(),
                 "{frame}: the held function is not registered"
             );
+        }
+    }
+
+    /// The refusal of a bad `fx` names the worker by its sanitized name: no
+    /// control or bidi character of the raw name reaches the message.
+    #[tokio::test]
+    async fn register_worker_refuses_a_bad_fx_with_the_sanitized_name() {
+        let (engine, module) = setup_engine_and_module();
+        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        let worker = crate::worker_connections::WorkerConnection::new(tx);
+        engine.worker_registry.register_worker(worker.clone());
+        let input: RegisterWorkerInput = serde_json::from_value(serde_json::json!({
+            "_caller_worker_id": worker.id.to_string(),
+            "name": "no\u{1b}[31mtes\u{202e}",
+            "fx": { "ceiling": "self-declared", "x\u{1b}[2J\u{202e}y": 1 },
+        }))
+        .unwrap();
+        match module.register_worker(input).await {
+            FunctionResult::Failure(error) => {
+                assert_eq!(error.code, "INVALID_FX");
+                assert!(
+                    error.message.contains("worker 'no[31mtes'"),
+                    "{:?}",
+                    error.message
+                );
+                assert!(
+                    error.message.contains("x[2Jy") && !error.message.contains('\u{1b}'),
+                    "{:?}",
+                    error.message
+                );
+            }
+            _ => panic!("expected a failure"),
         }
     }
 

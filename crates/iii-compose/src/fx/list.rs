@@ -7,7 +7,7 @@
 //! The list of a worker (what each function does, and how the test knows it)
 //! and its `interface.json` (what a caller needs).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use iii_fx_scan::{Derived, START};
 use indexmap::IndexMap;
@@ -703,6 +703,206 @@ fn coverage_json(coverage: Option<&Coverage>) -> Json {
     Json::Object(fx_obj! { "tool" => coverage.tool.as_str(), "files" => files })
 }
 
+/// The ERRORs of the functions of the worker whose code the check could not
+/// read, so that none of them is `declared` or `confirmed` with items that miss
+/// what it does. A function that an ERROR names already is unknown: it gets no
+/// other one.
+///
+/// ```text
+/// no code   the scan found no registration of the function, or its handler is no
+///           function that the scan finds (`other_crate::handle`)
+/// no type   a line of the function did not run, and the worker states no effect
+///           type, or the function has no item: nothing says what that line does
+/// ```
+///
+/// Here a line ran when a case of the function, or the start, ran it: a line
+/// that only a case of another function ran did not run. A file of the function
+/// that the coverage does not have did not run.
+fn unread_faults(plan: &Plan, run: &RunResult, listed: &Obj, errors: &[Fault]) -> Vec<Fault> {
+    let Some(handlers) = &plan.handlers else {
+        return vec![]; // no source: each function is unknown
+    };
+    let unknown_ids: Vec<String> = plan
+        .unread
+        .iter()
+        .filter(|unread| unread.id.is_none())
+        .map(|unread| format!("{}:{}", unread.file, unread.line))
+        .collect();
+    // How many functions reach each span: a line of the function's own code names
+    // the function better than a line of a helper that many functions share.
+    let mut owners: HashMap<&(String, usize, usize), usize> = HashMap::new();
+    for span in handlers.values().flatten() {
+        *owners.entry(span).or_default() += 1;
+    }
+    // The lines that the cases ran, of each function and of all of them.
+    let ran_by: HashMap<&str, BTreeMap<&str, BTreeSet<u32>>> = run
+        .functions
+        .iter()
+        .map(|(id, function)| {
+            let lines = function
+                .lines
+                .iter()
+                .map(|(file, spans)| (file.as_str(), numbers_of(spans)))
+                .collect();
+            (id.as_str(), lines)
+        })
+        .collect();
+    let mut ran_all: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
+    for lines in ran_by.values() {
+        for (&file, numbers) in lines {
+            ran_all.entry(file).or_default().extend(numbers);
+        }
+    }
+    let mut out = Vec::new();
+    for function_id in run.catalog.keys() {
+        if !errors_of(errors, function_id).is_empty() {
+            continue;
+        }
+        let lines = handlers
+            .get(function_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let unread = plan
+            .unread
+            .iter()
+            .find(|unread| unread.id.as_deref() == Some(function_id.as_str()));
+        let text = if let Some(unread) = unread {
+            format!(
+                "{function_id}: {}:{}: the check cannot read its code: {}",
+                unread.file, unread.line, unread.why
+            )
+        } else if lines.is_empty() {
+            let renamed = plan.inferred.iter().find(|d| {
+                !run.catalog.contains_key(&d.id)
+                    && function_id.strip_prefix(d.id.as_str()).is_some_and(|rest| {
+                        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                    })
+            });
+            let mut text = format!(
+                "{function_id}: the check found no registration of it in the code that the scan reads"
+            );
+            if let Some(d) = renamed {
+                text += &format!(
+                    ": a build tool renamed the function of `fn` at {}:{}",
+                    d.file, d.line
+                );
+            } else if !unknown_ids.is_empty() {
+                text += &format!(
+                    " (the scan cannot read the id at {})",
+                    some_of(&unknown_ids)
+                );
+            }
+            text
+        } else {
+            let untyped = plan.types.is_empty();
+            // An item of its own: not an observer, nor an item of another function.
+            let no_item = listed
+                .get(function_id)
+                .and_then(Json::as_obj)
+                .is_none_or(|entry| own_items(entry).is_empty());
+            if !untyped && !no_item {
+                continue; // its types say what its code does (see Limits)
+            }
+            let called = run.functions.contains_key(function_id);
+            // The lines that only the cases of other functions ran.
+            let own = ran_by.get(function_id.as_str());
+            let start = run.start.lines.as_ref();
+            let elsewhere: BTreeMap<&str, BTreeSet<u32>> = ran_all
+                .iter()
+                .map(|(&file, numbers)| {
+                    let mine = own.and_then(|o| o.get(file));
+                    let at_start = start.and_then(|s| s.get(file));
+                    let left = numbers
+                        .iter()
+                        .copied()
+                        .filter(|n| !mine.is_some_and(|o| o.contains(n)))
+                        .filter(|n| !at_start.is_some_and(|s| s.contains(n)))
+                        .collect();
+                    (file, left)
+                })
+                .collect();
+            let first = first_unrun(
+                lines,
+                run.coverage.as_ref(),
+                &elsewhere,
+                &plan.no_code,
+                &owners,
+            );
+            let why = match (called, run.coverage.is_some(), first) {
+                (true, true, None) => continue, // its cases ran each line: the run saw it all
+                (_, false, _) => "the run measured no coverage of it".to_string(),
+                (true, true, Some(first)) => first,
+                (false, true, Some(first)) => format!("no case calls it ({first})"),
+                (false, true, None) => "no case calls it".to_string(),
+            };
+            let reason = if untyped {
+                "the worker states no effect type"
+            } else {
+                "the check found no effect in its code"
+            };
+            format!("{function_id}: {why}, and {reason}: the check cannot read what its code does")
+        };
+        out.push(Fault::of(text, std::slice::from_ref(function_id)));
+    }
+    out
+}
+
+/// Where the function did not run, as `src/a.rs:7 did not run` or `src/lazy.rs
+/// is not in the coverage`: the first such line of the span that the fewest
+/// functions reach (then by file and line). A line did not run when the
+/// coverage says so, or when only the cases of other functions ran it
+/// (`elsewhere`) and it has code. A line that ran in part ran.
+fn first_unrun(
+    lines: &[(String, usize, usize)],
+    coverage: Option<&Coverage>,
+    elsewhere: &BTreeMap<&str, BTreeSet<u32>>,
+    no_code: &super::run::NoCode,
+    owners: &HashMap<&(String, usize, usize), usize>,
+) -> Option<String> {
+    let coverage = coverage?;
+    let mut spans: Vec<&(String, usize, usize)> = lines.iter().collect();
+    spans.sort_by_key(|span| (owners.get(span).copied().unwrap_or_default(), *span));
+    spans.into_iter().find_map(|(file, first, last)| {
+        let Some(total) = coverage.files.get(file) else {
+            return Some(format!("{file} is not in the coverage"));
+        };
+        let in_span = |n: &u32| (*first..=*last).contains(&(*n as usize));
+        // A line with no code (`})`) is no line of the totals, and a case that
+        // returns early with `?` does not run it.
+        let code = |n: &u32| !no_code.get(file).is_some_and(|lines| lines.contains(n));
+        let other_cases = elsewhere.get(file.as_str()).into_iter().flatten();
+        total
+            .not_run
+            .iter()
+            .map(|(n, _)| *n)
+            .chain(other_cases.copied().filter(code))
+            .filter(in_span)
+            .min()
+            .map(|n| format!("{file}:{n} did not run"))
+    })
+}
+
+/// The numbers of `12-14,20`.
+fn numbers_of(spans: &str) -> BTreeSet<u32> {
+    let mut out = BTreeSet::new();
+    for part in spans.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        if let (Ok(first), Ok(last)) = (first.parse::<u32>(), last.parse::<u32>()) {
+            out.extend(first..=last);
+        }
+    }
+    out
+}
+
+/// At most five texts, joined: `a, b, c, d, e and 2 more`.
+fn some_of(texts: &[String]) -> String {
+    let shown = texts.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+    match texts.len().saturating_sub(5) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
+
 /// The list of the worker: what each function does, from its types and from what
 /// the test saw. Returns the list, the errors (each with the functions that it
 /// makes `unknown` in the interface) and the warnings.
@@ -713,7 +913,8 @@ fn coverage_json(coverage: Option<&Coverage>) -> Json {
 /// needs no type: the function gets what the called function does (`by`). An
 /// observer reads the event of its source (see [`reads_of`]). A function is
 /// `confirmed` when the cases ran each line of it, else `declared`; `laws` are
-/// stated by the author, and no test proves them.
+/// stated by the author, and no test proves them. A function whose code the
+/// check could not read has an error (see [`unread_faults`]).
 pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>) {
     let types = &plan.types;
     let mut errors = Vec::new();
@@ -1025,6 +1226,9 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             errors.push(Fault::of(text, &site.functions));
         }
     }
+
+    let unread = unread_faults(plan, run, &out, &errors);
+    errors.extend(unread);
 
     let list = fx_obj! {
         "worker" => plan.name.as_str(),
@@ -1549,6 +1753,295 @@ mod tests {
             !warnings
                 .iter()
                 .any(|w| w.contains("a::h has no request schema"))
+        );
+    }
+
+    /// The check grades only code that it read. A function that the scan did
+    /// not find, one whose handler is no function that the scan finds, and one
+    /// with a line that did not run in a worker that states no effect type, or
+    /// with no item, are unknown, each with an ERROR that says where. A function
+    /// with an item in a worker with a type keeps `declared` for a line that did
+    /// not run: its types state its effects.
+    #[test]
+    fn a_function_whose_code_the_check_did_not_read_is_unknown() {
+        use iii_fx_coverage::{FileTotal, Tool};
+        use iii_fx_scan::Unread;
+        let lines = |file: &str, first, last| vec![(file.to_string(), first, last)];
+        let mut plan = Plan {
+            name: "w".into(),
+            handlers: Some(
+                [
+                    ("w::ran", lines("src/a.rs", 1, 3)),
+                    ("w::part", lines("src/a.rs", 5, 9)),
+                    ("w::idle", lines("src/a.rs", 11, 12)),
+                    ("w::foreign", lines("src/main.rs", 20, 20)),
+                    ("w::failed", lines("src/a.rs", 14, 15)),
+                    ("w::shared", lines("src/a.rs", 1, 3)),
+                ]
+                .into_iter()
+                .map(|(id, lines)| (id.to_string(), lines))
+                .collect(),
+            ),
+            unread: vec![
+                Unread {
+                    file: "src/main.rs".into(),
+                    line: 20,
+                    id: Some("w::foreign".into()),
+                    why: "its handler `x::h` is no function of the worker".into(),
+                },
+                Unread {
+                    file: "src/main.rs".into(),
+                    line: 30,
+                    id: None,
+                    why: "the scan cannot read its id".into(),
+                },
+            ],
+            ..Plan::default()
+        };
+        let not_run = [7, 11, 12, 15].map(|n| (n, String::new())).to_vec();
+        let total = FileTotal {
+            lines: 15,
+            ran: 11,
+            partly: vec![],
+            not_run,
+        };
+        let case = || super::super::run::Function {
+            cases: 1,
+            ..Default::default()
+        };
+        let mut run = RunResult {
+            functions: ["w::ran", "w::part", "w::foreign", "w::failed", "w::shared"]
+                .into_iter()
+                .map(|id| (id.to_string(), case()))
+                .collect(),
+            coverage: Some(Coverage {
+                tool: Tool::Llvm,
+                files: [("src/a.rs".to_string(), total)].into(),
+            }),
+            catalog: [
+                "w::ran",
+                "w::part",
+                "w::idle",
+                "w::foreign",
+                "w::lost",
+                "w::failed",
+                "w::shared",
+            ]
+            .into_iter()
+            .map(|id| (id.to_string(), Json::Object(Obj::new())))
+            .collect(),
+            ..RunResult::default()
+        };
+        // Lines 1 to 3 ran in the case of `w::ran`, not in the case of `w::shared`.
+        run.functions["w::ran"].lines = [("src/a.rs".to_string(), "1-3".to_string())].into();
+        let mut seen = run.clone();
+        seen.functions["w::failed"].seen.insert(
+            Thing::File {
+                access: "write".into(),
+                path: "/work/x".into(),
+            },
+            vec![],
+        );
+        let (_, errors, _) = build_list(&plan, &seen);
+        let texts: Vec<&str> = errors.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "w::failed: write of the file /work/x: seen, no type on a line that ran",
+                "w::part: src/a.rs:7 did not run, and the worker states no effect type: the check cannot read what its code does",
+                "w::idle: no case calls it (src/a.rs:11 did not run), and the worker states no effect type: the check cannot read what its code does",
+                "w::foreign: src/main.rs:20: the check cannot read its code: its handler `x::h` is no function of the worker",
+                "w::lost: the check found no registration of it in the code that the scan reads (the scan cannot read the id at src/main.rs:30)",
+                "w::shared: src/a.rs:1 did not run, and the worker states no effect type: the check cannot read what its code does",
+            ]
+        );
+        for fault in &errors[1..] {
+            assert_eq!(fault.functions.as_ref().map(Vec::len), Some(1), "{fault:?}");
+        }
+        assert!(errors_of(&errors, "w::ran").is_empty());
+
+        plan.types = vec![Found {
+            file: "src/a.rs".into(),
+            line: 2,
+            lines: (2, 2),
+            text: "Write<E>".into(),
+            effect: None,
+            why: "no such thing".into(),
+            functions: vec!["w::ran".into()],
+        }];
+        plan.unread.pop();
+        // A typed worker: `w::part` has an item, and keeps `declared` (see Limits);
+        // `w::idle` has none.
+        plan.sites = vec![iii_fx_scan::Call {
+            file: "src/a.rs".into(),
+            line: 6,
+            target: Some("x::y".into()),
+            how: "fixed text".into(),
+            text: "\"x::y\"".into(),
+            functions: vec!["w::part".into()],
+        }];
+        // A line that ran in part ran; a file that the coverage does not have did not.
+        let mut partly = run.clone();
+        let files = &mut partly.coverage.as_mut().expect("coverage").files;
+        files.get_mut("src/a.rs").expect("a.rs").partly = vec![(1, String::new())];
+        plan.handlers.as_mut().expect("handlers").insert(
+            "w::later".into(),
+            vec![("src/a.rs".into(), 1, 3), ("src/lazy.rs".into(), 4, 6)],
+        );
+        partly
+            .catalog
+            .insert("w::later".into(), Json::Object(Obj::new()));
+        partly.functions.insert("w::later".into(), case());
+        let (list, errors, _) = build_list(&plan, &partly);
+        let texts: Vec<&str> = errors.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "src/a.rs:2: Write<E>: the test cannot read it: no such thing",
+                "w::idle: no case calls it (src/a.rs:11 did not run), and the check found no effect in its code: the check cannot read what its code does",
+                "w::foreign: src/main.rs:20: the check cannot read its code: its handler `x::h` is no function of the worker",
+                "w::lost: the check found no registration of it in the code that the scan reads",
+                "w::failed: src/a.rs:15 did not run, and the check found no effect in its code: the check cannot read what its code does",
+                "w::shared: src/a.rs:1 did not run, and the check found no effect in its code: the check cannot read what its code does",
+                "w::later: src/lazy.rs is not in the coverage, and the check found no effect in its code: the check cannot read what its code does",
+            ]
+        );
+        let grade = list
+            .get("functions")
+            .and_then(Json::as_obj)
+            .and_then(|f| f.get("w::part"))
+            .and_then(Json::as_obj)
+            .and_then(|e| e.get("grade"))
+            .cloned();
+        assert_eq!(grade, Some(Json::from("declared")));
+
+        // An observer that the function makes is no item of it: `interface.json` drops it.
+        plan.observing = vec![iii_fx_scan::Observer {
+            file: "src/a.rs".into(),
+            line: 12,
+            source: "x::on-event".into(),
+            target: "w::idle".into(),
+            args: "{}".into(),
+            functions: vec!["w::idle".into()],
+        }];
+        let (_, errors, _) = build_list(&plan, &partly);
+        assert!(
+            errors
+                .iter()
+                .any(|f| f.text.starts_with("w::idle: no case calls it")),
+            "{errors:?}"
+        );
+
+        // A function that a build tool renamed (`fn` infers `w::lost`, the worker registered `w::lost2`).
+        plan.inferred = vec![iii_fx_scan::Inferred {
+            file: "worker.js".into(),
+            line: 4,
+            id: "w::lost".into(),
+        }];
+        let mut renamed = run.clone();
+        renamed.catalog = [("w::lost2".to_string(), Json::Object(Obj::new()))].into();
+        let (_, errors, _) = build_list(&plan, &renamed);
+        let texts: Vec<&str> = errors.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "src/a.rs:2: Write<E>: the test cannot read it: no such thing",
+                "w::lost2: the check found no registration of it in the code that the scan reads: a build tool renamed the function of `fn` at worker.js:4",
+            ]
+        );
+    }
+
+    /// A Rust helper whose last `?` returns early in the case of `w::err`: its
+    /// closing lines `})` and `}` (4 and 5) ran only in the case of `w::ok`. They
+    /// are no code, so no line that did not run. Line 3 of `t.rs` has code and
+    /// ran only in the case of `w::all`: it did not run for `w::tail`.
+    #[test]
+    fn a_line_with_no_code_that_another_case_ran_is_no_line_that_did_not_run() {
+        use iii_fx_coverage::{FileTotal, Tool};
+        let span = |file: &str, last| vec![(file.to_string(), 1, last)];
+        let plan = Plan {
+            name: "w".into(),
+            handlers: Some(
+                [
+                    ("w::err", span("src/h.rs", 5)),
+                    ("w::ok", span("src/h.rs", 5)),
+                    ("w::tail", span("src/t.rs", 3)),
+                    ("w::all", span("src/t.rs", 3)),
+                ]
+                .into_iter()
+                .map(|(id, lines)| (id.to_string(), lines))
+                .collect(),
+            ),
+            no_code: [("src/h.rs".to_string(), [4, 5].into())].into(),
+            ..Plan::default()
+        };
+        let ran = |file: &str, lines: &str| super::super::run::Function {
+            cases: 1,
+            lines: [(file.to_string(), lines.to_string())].into(),
+            ..Default::default()
+        };
+        let total = |lines| FileTotal {
+            lines,
+            ran: lines,
+            partly: vec![],
+            not_run: vec![],
+        };
+        let run = RunResult {
+            functions: [
+                ("w::err", ran("src/h.rs", "1-3")),
+                ("w::ok", ran("src/h.rs", "1-5")),
+                ("w::tail", ran("src/t.rs", "1-2")),
+                ("w::all", ran("src/t.rs", "1-3")),
+            ]
+            .into_iter()
+            .map(|(id, function)| (id.to_string(), function))
+            .collect(),
+            coverage: Some(Coverage {
+                tool: Tool::Llvm,
+                files: [
+                    ("src/h.rs".to_string(), total(3)),
+                    ("src/t.rs".to_string(), total(3)),
+                ]
+                .into(),
+            }),
+            catalog: ["w::err", "w::ok", "w::tail", "w::all"]
+                .into_iter()
+                .map(|id| (id.to_string(), Json::Object(Obj::new())))
+                .collect(),
+            ..RunResult::default()
+        };
+        let (_, errors, _) = build_list(&plan, &run);
+        let texts: Vec<&str> = errors.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "w::tail: src/t.rs:3 did not run, and the worker states no effect type: the check cannot read what its code does"
+            ]
+        );
+    }
+
+    /// The lines with no code of the spans of the functions, from the files.
+    #[test]
+    fn no_code_lines_are_blank_comments_and_closing_brackets() {
+        let folder = tempfile::tempdir().expect("a folder");
+        std::fs::create_dir(folder.path().join("src")).expect("src");
+        std::fs::write(
+            folder.path().join("src/h.rs"),
+            "fn h() -> R {\n    // a note\n    Ok(Out {\n\n        a: x()?,\n    })\n}\nfn other() {}\n",
+        )
+        .expect("h.rs");
+        let functions = [
+            ("w::h".to_string(), vec![("src/h.rs".to_string(), 1, 7)]),
+            (
+                "w::gone".to_string(),
+                vec![("src/gone.rs".to_string(), 1, 3)],
+            ),
+        ]
+        .into();
+        let no_code = super::super::run::no_code_lines(folder.path(), &functions);
+        assert_eq!(
+            no_code,
+            [("src/h.rs".to_string(), [2, 4, 6, 7].into())].into()
         );
     }
 

@@ -32,6 +32,9 @@ pub struct StartInput<'a> {
     pub home: Option<&'a str>,
     /// The execution configuration Compose injects for this start; `null` for none.
     pub config: &'a serde_json::Value,
+    /// The same without the active value of the entry: where a grant may come from
+    /// ([`SealInput::grant_config`]); `null` for none.
+    pub grant_config: &'a serde_json::Value,
     /// The package identity before the start; `Err` when there is none.
     pub package: &'a Result<ContentDigest, String>,
     /// The port of the engine's sealed listener on host loopback.
@@ -108,6 +111,7 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
         ceiling: crate::fx::trust::ceiling(container, &file.fx.trusted_authors),
         env: input.user_env,
         config: input.config,
+        grant_config: input.grant_config,
         operator_config: &operator_config,
         paths: PathBase {
             compose_dir: &compose_dir,
@@ -247,6 +251,7 @@ mod tests {
             user_env: &env,
             home: None,
             config: &config,
+            grant_config: &config,
             package: &Err("no package".into()),
             sealed_port: NonZeroU16::new(50_001).unwrap(),
             listener_ports: &[49_134],
@@ -475,6 +480,7 @@ mod tests {
                 user_env: &env,
                 home: None,
                 config: &serde_json::Value::Null,
+                grant_config: &serde_json::Value::Null,
                 package: &Err("no package".into()),
                 sealed_port: NonZeroU16::new(50_001).unwrap(),
                 listener_ports: &[49_134],

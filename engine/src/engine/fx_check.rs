@@ -248,7 +248,13 @@ impl Engine {
             return Err(super::invalid_invoke_namespace());
         }
         if let Some((caller, session)) = session {
-            self.check_invoke_permission(session, requested_namespace, function_id, &payload)?;
+            self.check_invoke_permission(
+                session,
+                requested_namespace,
+                function_id,
+                &payload,
+                false,
+            )?;
             if let Some(middleware) =
                 self.invoke_middleware(session, namespace, function_id, caller)
             {

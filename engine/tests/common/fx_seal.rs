@@ -157,6 +157,11 @@ pub fn trusted(url: &str, name: &str) -> IIIClient {
     register_worker(url, options(name, None, HashMap::new()))
 }
 
+/// A worker on the main listener in `namespace`, as Compose starts one with no seal.
+pub fn plain(url: &str, name: &str, namespace: &str) -> IIIClient {
+    register_worker(url, options(name, Some(namespace), HashMap::new()))
+}
+
 /// A guest on the sealed listener with `token` as its `III_TOKEN`.
 pub fn guest(url: &str, name: &str, namespace: &str, token: &str) -> IIIClient {
     let headers = HashMap::from([("Authorization".to_owned(), format!("Bearer {token}"))]);

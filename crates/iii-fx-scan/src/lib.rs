@@ -36,7 +36,9 @@
 //! ```
 //!
 //! The function id is known when it is a fixed text, a constant, or a parameter
-//! of a helper whose callers pass a fixed text or a constant (one step). Each
+//! of a helper whose callers pass a fixed text or a constant. A caller can pass
+//! its own parameter on to the helper, up to [`HELPER_STEPS`] helpers
+//! (`register(ctx, "a::b", f)` calls `register_with(ctx, id, f)`). Each
 //! call gets the registered function that reaches it: the handler, and the
 //! local functions that the handler calls.
 //!
@@ -63,8 +65,17 @@
 //! Rust        use worker_clients::state;                 state::set(x), with_client(&c).state().set(x)
 //! ```
 //!
+//! The code of a Rust worker is the code of its folder and of its local path
+//! dependencies (`iii-console-ui = { path = "../crates/console-ui" }`), with
+//! the bounds of [`MOST_DEPENDENCIES`]: a file of a dependency is named from
+//! the worker folder, `../crates/console-ui/src/lib.rs`.
+//!
 //! The registered functions: a registration call with its id, or an `fn`
 //! definition, whose id is its `function_id`, else `<worker>::<handler name>`.
+//! A Rust id can also be a `format!` of fixed texts, constants and one
+//! parameter (`format!("{worker}::configuration-id")`), or a field of `self`
+//! that the code sets to such a value (`ConsoleUi::new("state")` sets
+//! `content_function_id` to `format!("{worker}::ui-content")`).
 //!
 //! ```text
 //! JavaScript  iii.registerFunction('orders::create', handler)
@@ -102,6 +113,7 @@
 //! reference. `scan.py` finds a local function by its bare name, also from a
 //! member call; this crate does not (see above).
 
+mod deps;
 mod lang;
 mod scan;
 mod schema;
@@ -114,6 +126,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+pub use deps::{MOST_DEPENDENCIES, path_dependency_folders};
 pub use schema::{Derived, Schemas};
 pub use source::{
     LANGUAGES, Source, language_of, path_modules, path_modules_declared, source_files, sources,
@@ -123,6 +136,10 @@ pub use value::{EFFECT, Effect, Value};
 
 /// The owner of the code that runs when the worker starts, not in a handler.
 pub const START: &str = "start";
+
+/// The helpers that an id can pass through, from the fixed text of a caller to
+/// the registration or the engine call that uses it.
+pub const HELPER_STEPS: usize = 8;
 
 /// A name as Python reads it: in NFKC. `ｓｔａｔｅ` is `state`.
 pub fn python_name(name: &str) -> String {
@@ -217,6 +234,20 @@ pub struct Inferred {
     pub id: String,
 }
 
+/// A registration whose code the scan cannot read: an id that it cannot read, a
+/// handler that is no function that the scan finds (`other_crate::handle`), or a
+/// Rust call through a field that holds a function (`(ctx.save)(x)`). The check
+/// cannot grade such a function from its code.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unread {
+    pub file: String,
+    pub line: usize,
+    /// The function id, or None when the scan cannot read it.
+    pub id: Option<String>,
+    /// Why, as one sentence: "the scan cannot read its id".
+    pub why: String,
+}
+
 /// What the scan of a worker folder finds.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scan {
@@ -239,6 +270,9 @@ pub struct Scan {
     /// function whose handler states no type is not here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub schemas: BTreeMap<String, Schemas>,
+    /// The registrations whose code the scan cannot read, in the order of the source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<Unread>,
 }
 
 /// The engine calls and the effect types in the source of a worker folder.

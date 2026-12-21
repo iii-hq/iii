@@ -490,6 +490,11 @@ class Sdk implements IIIClient {
   private deferredPolicyBytes = 0
   private workerName: string
   private namespace?: string
+
+  /** @internal The namespace this worker resolves payload function references in. */
+  workerNamespace(): string {
+    return this.namespace ?? 'default'
+  }
   private workerDescription?: string
   private workerId?: string
   private reattachToken?: string
@@ -711,6 +716,10 @@ class Sdk implements IIIClient {
     const retainedBound = bound ?? parseFunctionBound(fullMessage.bound)
     if (retainedBound !== undefined) fullMessage.bound = retainedBound
     const requiresFunctionPolicy = retainedBound !== undefined || hasPayloadFunctionRef(fullMessage.request_format)
+    // The engine refuses a policy on an HTTP invocation; fail here, not in the logs.
+    if (!isHandler && requiresFunctionPolicy) {
+      throw new Error('Function policy is not supported for external HTTP invocations')
+    }
     // Refused here when too large, before anything is retained.
     const frame = this.prepareJson(this.toWireFormat(MessageType.RegisterFunction, fullMessage))
 

@@ -14,6 +14,7 @@ pub(crate) use javascript::string_value;
 pub(crate) use python::imports as python_imports;
 pub(crate) use python::nfkc as python_name;
 mod rust;
+pub(crate) use rust::{Piece, field_values, format_pieces, impl_trait_path, self_field};
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -224,6 +225,7 @@ impl Lang {
     pub(crate) fn call_args(self, call: N) -> Vec<N> {
         let skip: &[&str] = match self {
             Lang::Python => &["comment", "keyword_argument"],
+            // `comment` also skips `line_comment` and `block_comment` (see `named_without`).
             Lang::Rust => &["comment", "attribute_item"],
             _ => &["comment"],
         };
@@ -475,7 +477,7 @@ impl Lang {
                         && text(value.field("function")) == "require";
                     let source = value
                         .field("arguments")
-                        .and_then(|args| args.named().first().copied())
+                        .and_then(|args| args.named_without(&["comment"]).first().copied())
                         .and_then(|first| unquote(Some(first)));
                     if !required || source.as_deref() == Some(javascript::SDK) {
                         continue;
@@ -557,6 +559,11 @@ impl Lang {
     }
 
     /// The parameters of a function, in their order.
+    /// A Rust function with a `self` parameter (a method). False in other languages.
+    pub(crate) fn has_self(self, node: N) -> bool {
+        self == Lang::Rust && rust::has_self(node)
+    }
+
     pub(crate) fn params(self, node: N) -> Vec<Param> {
         let names = match self {
             Lang::JavaScript => javascript::params(node),

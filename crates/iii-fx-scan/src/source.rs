@@ -15,6 +15,7 @@ use anyhow::{Context, Result, anyhow};
 use sha2::{Digest, Sha256};
 use tree_sitter::{Language, Node, Parser, Tree};
 
+use crate::deps::Dependency;
 use crate::lang::Lang;
 use crate::tree::{N, text};
 
@@ -45,7 +46,7 @@ pub fn language_of(suffix: &str) -> Option<(&'static str, Language)> {
 }
 
 /// A folder or a file of one of these names is not the worker's source.
-const SKIP: [&str; 13] = [
+pub(crate) const SKIP: [&str; 13] = [
     "node_modules",
     "target",
     ".git",
@@ -137,7 +138,7 @@ fn suffix(name: &str) -> &str {
 
 /// A file that the generator wrote: its text starts with `// iii:generated`
 /// or `# iii:generated`.
-fn generated(code: &[u8]) -> bool {
+pub(crate) fn generated(code: &[u8]) -> bool {
     let start = code
         .iter()
         .position(|b| !b" \t\n\r\x0b\x0c".contains(b))
@@ -147,8 +148,9 @@ fn generated(code: &[u8]) -> bool {
 
 /// Every path under `folder`, as Python's `folder.rglob("*")` lists them: it does
 /// not go into a link to a folder. The folders that the scan skips are not read.
-/// A folder or an entry that it cannot read is an error, as a file is.
-fn files_under(folder: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+/// A folder or an entry that it cannot read is an error, as a file is. With
+/// `packages`, a folder below `folder` with a Cargo.toml (another package) is not read.
+fn files_under(folder: &Path, packages: bool, out: &mut Vec<PathBuf>) -> Result<()> {
     let entries =
         fs::read_dir(folder).with_context(|| format!("read the folder {}", folder.display()))?;
     for entry in entries {
@@ -159,8 +161,11 @@ fn files_under(folder: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
             .file_type()
             .with_context(|| format!("read {}", path.display()))?;
         if kind.is_dir() {
-            if !SKIP.contains(&name.as_str()) && !name.starts_with('.') {
-                files_under(&path, out)?;
+            if !SKIP.contains(&name.as_str())
+                && !name.starts_with('.')
+                && !(packages && path.join("Cargo.toml").exists())
+            {
+                files_under(&path, packages, out)?;
             }
         } else {
             out.push(path);
@@ -173,6 +178,39 @@ fn files_under(folder: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 /// paths: each file with a suffix of [`LANGUAGES`], without the tests, the hidden
 /// files and folders, the dependencies, and the modules that the generator wrote.
 pub fn sources(folder: &Path) -> Result<Vec<Source>> {
+    read_sources(folder, false, &|_, _| true)
+}
+
+/// The Rust files of a path dependency that the scan reads, as [`sources`]
+/// lists them, each named from the worker folder: `../crates/x/src/lib.rs`.
+/// Not its build script and its binaries (`build.rs`, `src/main.rs`,
+/// `src/bin/`, and the ones that its Cargo.toml names), a package in a folder
+/// of it, and a file whose real path is out of the repository of the worker
+/// (a link): they do not run in the worker, or the scan does not read them.
+pub(crate) fn dependency_sources(dependency: &Dependency) -> Result<Vec<Source>> {
+    let keep = |parts: &[String], path: &Path| {
+        let name = parts.join("/");
+        let binary = matches!(name.as_str(), "build.rs" | "src/main.rs")
+            || name.starts_with("src/bin/")
+            || dependency.not_lib.contains(&name);
+        name.ends_with(".rs")
+            && !binary
+            && fs::canonicalize(path).is_ok_and(|real| real.starts_with(&dependency.repository))
+    };
+    let mut out = read_sources(&dependency.folder, true, &keep)?;
+    for src in &mut out {
+        src.name = format!("{}/{}", dependency.prefix, src.name);
+    }
+    Ok(out)
+}
+
+/// [`sources`] of the files that `keep` keeps: (their path parts in `folder`,
+/// their path). With `packages`, no file of another package in a folder below.
+fn read_sources(
+    folder: &Path,
+    packages: bool,
+    keep: &dyn Fn(&[String], &Path) -> bool,
+) -> Result<Vec<Source>> {
     // A folder that is not there has no sources, as in Python.
     match fs::metadata(folder) {
         Ok(meta) if meta.is_dir() => {}
@@ -182,7 +220,7 @@ pub fn sources(folder: &Path) -> Result<Vec<Source>> {
         _ => return Ok(Vec::new()),
     }
     let mut paths = Vec::new();
-    files_under(folder, &mut paths)?;
+    files_under(folder, packages, &mut paths)?;
     // Python sorts the paths by their parts, as `Path` does.
     paths.sort();
     let mut out = Vec::new();
@@ -207,6 +245,9 @@ pub fn sources(folder: &Path) -> Result<Vec<Source>> {
         }
         if parts.iter().any(|part| part.starts_with('.')) {
             continue; // a hidden file or folder: a temp copy of an editor, or the files of a tool
+        }
+        if !keep(&parts, &path) {
+            continue;
         }
         let code = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
         if generated(&code) {
@@ -291,6 +332,11 @@ fn test_item(attributes: &[N]) -> bool {
 /// A module of tests: `mod tests`, `mod test`, or `#[cfg(test)]`.
 fn test_module(item: N, attributes: &[N]) -> bool {
     ["tests", "test"].contains(&text(item.field("name")).as_str()) || test_item(attributes)
+}
+
+/// [`test_module`] of a `mod` item, with its attributes.
+pub(crate) fn is_test_module(item: N) -> bool {
+    test_module(item, &attributes(item))
 }
 
 /// The text of a Rust string literal, as rustc reads it: `"a\x62"` is `ab`,
