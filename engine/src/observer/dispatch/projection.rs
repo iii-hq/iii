@@ -39,7 +39,10 @@ impl Span {
     }
 }
 
-const _: () = assert!(EVALUATOR_BYTES < u32::MAX as usize && INDEX_BYTES < u32::MAX as usize);
+const _: () = {
+    assert!(INDEX_BYTES <= EVALUATOR_BYTES);
+    assert!(EVALUATOR_BYTES < u32::MAX as usize);
+};
 
 struct Member {
     parent: u32,

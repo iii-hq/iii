@@ -995,6 +995,8 @@ impl Engine {
     /// Stamped snapshots have an engine-issued revision as well as a peer-issued
     /// UUID. Even a peer reusing a UUID cannot open B's gate with A's queued ACK.
     /// Observer deltas continue from the snapshot revision as usual.
+    // `try_update` needs Rust 1.95; the documented minimum is 1.91.
+    #[allow(deprecated)]
     pub(crate) fn registration_revision(&self, receipt: &PublicationReceipt, minimum: u64) -> u64 {
         *receipt.revision.get_or_init(|| {
             use std::sync::atomic::Ordering::Relaxed;

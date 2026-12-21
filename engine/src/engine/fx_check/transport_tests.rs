@@ -80,7 +80,7 @@ async fn unnegotiated_identity_is_not_evidence_even_for_static_reference_only_ad
         panic!("a committed incompatible endpoint is not pending");
     };
     let admission = graphs.check_evidence(ns, ID, evidence, None, RouteInput::Static);
-    let refusal = admission.err().expect("static admission requires identity");
+    let refusal = admission.expect_err("static admission requires identity");
     let preview = engine
         .preview_fx_route(None, None, None, ID, None, json!({}))
         .unwrap_err();

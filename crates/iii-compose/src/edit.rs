@@ -1446,6 +1446,7 @@ fn mapping_key(line: &str) -> Option<(String, usize)> {
 /// Text edits that remove `key` from every surviving container's dependency
 /// field. Ranges use byte offsets into the original document and therefore can
 /// be applied from the end without disturbing one another.
+#[allow(clippy::too_many_arguments)]
 fn dependency_removals(
     text: &str,
     document: &Value,
