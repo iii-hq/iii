@@ -223,6 +223,20 @@ fn shown(name: &str) -> String {
 /// no source.
 pub type AddressSources = BTreeMap<(String, u16), BTreeSet<AddressFrom>>;
 
+/// Who chose the path of a grant, for a refusal that names it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PathFrom {
+    /// The name of the effect.
+    pub effect: String,
+    /// The key of the place, if any.
+    pub key: Option<KeyRef>,
+    /// The path as the author wrote it. `None` when the operator chose it: never shown.
+    pub written: Option<String>,
+}
+
+/// Where each file or folder of a seal comes from, by host path. A library mount has no source.
+pub type PathSources = BTreeMap<String, BTreeSet<PathFrom>>;
+
 /// A seal with no `seal_id`: one is made for each start. Its JSON holds hosts and paths that can
 /// come from secret values: do not log it.
 #[derive(Clone, Serialize)]
@@ -233,6 +247,9 @@ pub struct CompiledSeal {
     /// part of the seal or its digest.
     #[serde(skip)]
     pub sources: AddressSources,
+    /// The same for the files and folders.
+    #[serde(skip)]
+    pub paths: PathSources,
     /// The places left out of the seal, by effect. Not part of the seal or its digest.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<LeftOut>,
@@ -315,6 +332,7 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
     let mut network = engine_only(input.engine);
     let mut sources = AddressSources::new();
     let mut wants = Vec::new();
+    let mut paths = PathSources::new();
     // The addresses that a default gives, and the places the seal leaves out.
     let mut defaults = Vec::new();
     let mut left_out = Places::default();
@@ -360,15 +378,26 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
                     // A relative path is reserved only because the compose folder is.
                     in_operator_folder = !value.starts_with('/');
                     grant_path(&base, &value, origin, input.ceiling, &protected)
+                        .map(|host_path| (host_path, (origin != Origin::Operator).then_some(value)))
                 });
                 match resolved {
-                    Ok(host_path) => wants.push(MountWant {
-                        path: host_path,
-                        kind,
-                        writable,
-                        at,
-                        key: path.key().cloned(),
-                    }),
+                    Ok((host_path, written)) => {
+                        paths
+                            .entry(host_path.clone())
+                            .or_default()
+                            .insert(PathFrom {
+                                effect: at.effect.clone().unwrap_or_default(),
+                                key: path.key().cloned(),
+                                written,
+                            });
+                        wants.push(MountWant {
+                            path: host_path,
+                            kind,
+                            writable,
+                            at,
+                            key: path.key().cloned(),
+                        });
+                    }
                     Err(code)
                         if leaves_out(&code)
                             && !by_operator(path.key())
@@ -402,6 +431,7 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
     Ok(sealed(
         network,
         sources,
+        paths,
         left_out.into_list(),
         mounts,
         SealSource::Interface,
@@ -470,6 +500,7 @@ fn no_interface(input: &SealInput<'_>, base: &Base) -> CompiledSeal {
     sealed(
         network,
         sources,
+        PathSources::new(),
         Vec::new(),
         mounts,
         SealSource::NoInterface,
@@ -493,6 +524,7 @@ fn key_of(destination: &SealDestination) -> (String, u16) {
 fn sealed(
     network: Network,
     sources: AddressSources,
+    paths: PathSources,
     left_out: Vec<LeftOut>,
     mounts: Vec<SealMount>,
     source: SealSource,
@@ -503,6 +535,7 @@ fn sealed(
         digest: merge::digest(&network, &mounts),
         network,
         sources,
+        paths,
         left_out,
         mounts,
         source,

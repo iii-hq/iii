@@ -127,6 +127,7 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
     checks::mount_set(&seal.mounts, &input.limits)?;
     checks::network_limits(&seal.network)?;
     checks::operator_plane(&seal.network, &seal.sources, &engine, input.listener_ports)?;
+    protect::check_exist(&seal.mounts, &seal.paths)?;
     protect::check_grants(&seal.mounts, &protected)?;
     Ok(seal)
 }
@@ -517,6 +518,78 @@ mod tests {
         let refused = seal(&project, &[], &[]).unwrap_err();
         assert_eq!(refused.code, OPERATOR_PLANE, "{refused:?}");
         assert!(refused.reason.contains("api::f item 1"), "{refused:?}");
+    }
+
+    /// A file or a folder that does not exist yet refuses the start, and the refusal says what
+    /// the operator does: the path when the author wrote it, never a value of the operator.
+    #[test]
+    fn a_grant_that_does_not_exist_says_how_to_make_it() {
+        let write =
+            |place: serde_json::Value| json!({"kind": "write", "name": "api:Db", "place": place});
+        let keyed = |field: &str, default: &str| {
+            write(json!({field: default, "config": "db.path", "default": default}))
+        };
+        let on = "{worker: path://./api, fx: {sealed: true, stale: ignore}, \
+                  config_override: {db: {path: data/CANARY}}}";
+        let open = SealLimits {
+            files: None,
+            folders: None,
+            mixed: true,
+            writable_folders: true,
+        };
+        for (item, entry, env, want) in [
+            (
+                keyed("file", "./data/iii.db"),
+                TYPED,
+                None,
+                "api:Db: the file \"./data/iii.db\", the default of configuration key `db.path`, \
+                 does not exist: create it in the compose folder, or set the key in \
+                 config_override to a file that exists",
+            ),
+            (
+                keyed("folder", "data/storage"),
+                TYPED,
+                None,
+                "api:Db: the folder \"data/storage\", the default of configuration key `db.path`, \
+                 does not exist: create it in the compose folder, or set the key in \
+                 config_override to a folder that exists",
+            ),
+            (
+                keyed("folder", "data/storage"),
+                on,
+                None,
+                "api:Db: the folder that configuration key `db.path` names does not exist: \
+                 create it, or set the key in config_override to a folder that exists",
+            ),
+            (
+                write(json!({"folder": "x", "env": "DATA"})),
+                TYPED,
+                Some(("DATA", "/srv/CANARY")),
+                "api:Db: the folder that env DATA names does not exist: create it, or set the key \
+                 in environment to a folder that exists",
+            ),
+            (
+                write(json!({"file": "/srv/none/api.db"})),
+                TYPED,
+                None,
+                "api:Db: the file \"/srv/none/api.db\", which the author wrote in the type, does \
+                 not exist: create it",
+            ),
+        ] {
+            let project = setup(Some(effects(json!([item]))), entry);
+            let env: Vec<_> = env.into_iter().collect();
+            let refused = seal_with(&project, &env, &[], open).unwrap_err();
+            assert_eq!(refused.code, crate::fx::seal::checks::PROTECTED);
+            assert_eq!(refused.reason, want);
+        }
+        // Once it exists, the start goes on.
+        let project = setup(
+            Some(effects(json!([keyed("folder", "data/storage")]))),
+            TYPED,
+        );
+        let dir = project.file.path.parent().unwrap();
+        std::fs::create_dir_all(dir.join("data/storage")).unwrap();
+        seal_with(&project, &[], &[], open).unwrap();
     }
 
     /// One place is one note, for all the functions with it; two keys with one default are two.

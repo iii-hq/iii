@@ -1613,6 +1613,7 @@ Compose starts it again on a different port, at most two more times. Then the st
 | An IPv6 address, or more than 4096 addresses                                            | `FX_SEAL_NETWORK_LIMIT`                   |
 | An address of the engine or of the host's loopback, except an unset key's default       | `FX_SEAL_OPERATOR_PLANE`                  |
 | A protected file, or on macOS a grant in a folder that privacy (TCC) keeps from Compose | `FX_SEAL_PROTECTED`                       |
+| A file or a folder that does not exist: the reason says to create it or to set its key  | `FX_SEAL_PROTECTED`                       |
 | A `${VAR}` in the configuration that `config_override` does not write                   | `FX_SEAL_CONFIG_REFERENCE`, with its path |
 | Another container has the configuration name                                            | `FX_SEAL_CONFIG_SHARED`                   |
 | No package identity                                                                     | `FX_SEAL_NO_PACKAGE`                      |
@@ -1770,6 +1771,7 @@ Compose leaves it out of the seal and the start goes on. The seal is the same as
 | A path with a `..` part, or a `~` path when the container has no `HOME`                               | Left out                                            |
 | A relative path, when the compose folder itself is under such a folder                                | `FX_SEAL_NOT_COMPILED`                              |
 | A path at, under, or above a protected file, or a path of an author that the operator does not trust  | `FX_SEAL_NOT_COMPILED`                              |
+| A file or a folder that does not exist: Compose does not create it                                    | `FX_SEAL_PROTECTED`                                 |
 
 The operator chooses a place with a value in `environment`, `env_file`, or `config_override`, also
 when the value is equal to the default. A value of the operator that gives no grant refuses the

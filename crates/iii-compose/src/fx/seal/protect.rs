@@ -14,9 +14,10 @@
 
 use std::path::{Path, PathBuf};
 
-use iii_sandbox_contract::SealMount;
+use iii_sandbox_contract::{SealMount, SealMountKind};
 
-use super::checks::{PROTECTED, Refusal};
+use super::checks::{MAX_LISTED, PROTECTED, Refusal};
+use super::{KeyRef, PathFrom, PathSources, shown};
 use crate::config::ComposeFile;
 
 /// Compose's own state, also where `III_COMPOSE_STATE_DIR` moves it out of the compose folder.
@@ -72,6 +73,65 @@ pub fn protected_paths(file: &ComposeFile, own: &OwnState) -> Vec<PathBuf> {
     paths.sort();
     paths.dedup();
     paths
+}
+
+/// Refuses the grants of `mounts` whose file or folder does not exist, with what the operator
+/// does for each. `sources` says who chose the path: only one that the author wrote is shown.
+pub fn check_exist(mounts: &[SealMount], sources: &PathSources) -> Result<(), Refusal> {
+    let missing: Vec<String> = mounts
+        .iter()
+        .filter(|mount| {
+            std::fs::symlink_metadata(&mount.host_path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+        .filter_map(|mount| Some(missing(mount.kind, sources.get(&mount.host_path)?.first()?)))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let more = missing.len().saturating_sub(MAX_LISTED);
+    let mut reason = missing[..missing.len() - more].join("; ");
+    if more > 0 {
+        reason.push_str(&format!("; {more} more"));
+    }
+    Err(Refusal::new(PROTECTED, reason))
+}
+
+fn missing(kind: SealMountKind, from: &PathFrom) -> String {
+    let kind = match kind {
+        SealMountKind::File => "file",
+        SealMountKind::Directory => "folder",
+    };
+    let (which, create) = match (&from.written, &from.key) {
+        (Some(path), key) => {
+            let who = key.as_ref().map_or_else(
+                || "which the author wrote in the type".to_string(),
+                |key| format!("the default of {key}"),
+            );
+            let relative = !path.starts_with(['/', '~']);
+            (
+                format!("the {kind} {path:?}, {who},"),
+                if relative {
+                    "create it in the compose folder"
+                } else {
+                    "create it"
+                },
+            )
+        }
+        (None, Some(key)) => (format!("the {kind} that {key} names"), "create it"),
+        (None, None) => (format!("the {kind}"), "create it"),
+    };
+    let or_set = match &from.key {
+        Some(KeyRef::Env(_)) => {
+            format!(", or set the key in environment to a {kind} that exists")
+        }
+        Some(KeyRef::Config(_)) => {
+            format!(", or set the key in config_override to a {kind} that exists")
+        }
+        None => String::new(),
+    };
+    let effect = shown(&from.effect);
+    format!("{effect}: {which} does not exist: {create}{or_set}")
 }
 
 /// Refuses a grant of `mounts` that aliases or reaches a protected object.
