@@ -1201,6 +1201,7 @@ func (c *Client) clearPending(id uuid.UUID) {
 	delete(c.pending, id)
 	c.discardHeldPolicyInvokesLocked(func(call *orderedInvoke) bool { return call.id == id }, nil)
 	c.discardOfflineCandidatesLocked(func(call *orderedInvoke) bool { return call.id == id }, nil)
+	c.discardOfflineCallLocked(id)
 	c.mu.Unlock()
 }
 
@@ -1440,6 +1441,7 @@ func (c *Client) runConnection() (bool, error) {
 	go c.writeLoop(connCtx, conn, reply, replyQueued, epoch, writerDone)
 	keepaliveDone := make(chan struct{})
 	go c.keepaliveLoop(connCtx, conn, keepaliveDone)
+	go c.warnIfNoHello(connCtx, epoch)
 
 	// Signal the first successful connection to Connect's caller.
 	c.connOnce.Do(func() { close(c.connected) })
@@ -1578,6 +1580,28 @@ func (c *Client) keepaliveLoop(ctx context.Context, conn *websocket.Conn, done c
 				return
 			}
 		}
+	}
+}
+
+// helloWarnAfter is the time after the socket opens before a missing engine
+// hello is logged. The same in every SDK.
+var helloWarnAfter = 10 * time.Second
+
+// warnIfNoHello logs once if this connection's WorkerRegistered does not come:
+// until it does, no function registers.
+func (c *Client) warnIfNoHello(ctx context.Context, epoch uint64) {
+	timer := time.NewTimer(helloWarnAfter)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-timer.C:
+	}
+	c.mu.Lock()
+	missing := c.epoch == epoch && !c.registeredOnConnection
+	c.mu.Unlock()
+	if missing {
+		log.Printf("iii: the engine sent no WorkerRegistered within %d s of the connection; functions stay unregistered until it does", int(helloWarnAfter/time.Second))
 	}
 }
 

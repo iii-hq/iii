@@ -172,6 +172,9 @@ _MAX_JSON_OUTBOUND_BYTES = 64 * 1024 * 1024
 _MAX_JSON_MESSAGE_BYTES = 64 * 1024 * 1024
 # A publication_id of the length of every one: a registration must fit with it.
 _PUBLICATION_ID_SIZE_PROBE = "00000000-0000-0000-0000-000000000000"
+# Seconds after the socket opens before a missing engine hello is logged. The
+# same in every SDK.
+_HELLO_WARN_AFTER_S = 10.0
 # Python websockets takes strings per fragment, so boundaries are UTF-8 safe.
 _JSON_FRAGMENT_BYTES = 1024 * 1024
 
@@ -1092,9 +1095,18 @@ class III:
             self._reconnect_attempt += 1
             await self._do_connect()
 
+    def _warn_if_no_hello(self, epoch: int) -> None:
+        if self._connection_epoch == epoch and self._is_open() and not self._registered_on_connection:
+            log.warning(
+                "the engine sent no WorkerRegistered within %ds of the connection; "
+                "functions stay unregistered until it does",
+                int(_HELLO_WARN_AFTER_S),
+            )
+
     async def _on_connected(self, ws: ClientConnection, metadata: dict[str, Any]) -> None:
         self._connection_epoch += 1
         self._registered_on_connection = False
+        asyncio.get_running_loop().call_later(_HELLO_WARN_AFTER_S, self._warn_if_no_hello, self._connection_epoch)
         self._publications.clear()
         self._effective_functions.clear()
         # The engine answers the observes of this connection only.

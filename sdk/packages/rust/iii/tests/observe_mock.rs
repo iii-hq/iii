@@ -2057,7 +2057,7 @@ async fn local_calls_keep_the_remote_error_shape_and_timeout() {
     let inv = err.invocation_error().expect("a remote-shaped error");
     assert_eq!(inv.code, "invocation_failed");
     assert_eq!(inv.message, "handler error: boom");
-    assert!(inv.stacktrace.is_some());
+    assert!(inv.stacktrace.is_none());
 
     let err = iii
         .call(CallRequest::new("e::coded", json!({})))

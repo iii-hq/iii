@@ -2,6 +2,9 @@
 pub(crate) const MAX_JSON_FRAME_BYTES: usize = 16 * 1024 * 1024;
 // Main JSON inbound and outbound message limit: 64 MiB (67,108,864 bytes).
 const MAX_JSON_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+/// Time after the socket opens before a missing engine hello is logged. The
+/// same in every SDK.
+const HELLO_WARN_AFTER: Duration = Duration::from_secs(10);
 // Payload bytes in each outbound fragment above the single-frame threshold.
 const JSON_FRAGMENT_BYTES: usize = 1024 * 1024;
 
@@ -186,6 +189,77 @@ mod json_size_tests {
             Err(Error::NotConnected)
         ));
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_queued_call_is_not_written_after_its_caller_gave_up() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            ws.next().await.unwrap().unwrap()
+        });
+        let (stream, _) = connect_async(format!("ws://{address}")).await.unwrap();
+        let (mut writer, _) = stream.split();
+        let sdk = IIIClient::new("ws://127.0.0.1:0");
+        sdk.inner.running.store(true, Ordering::SeqCst);
+        // the caller is dropped while its call waits in the queue
+        let call = sdk.call(
+            crate::protocol::CallRequest::new("cancelled", Value::Null)
+                .dispatch(Dispatch::Remote)
+                .timeout(Duration::from_secs(30)),
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), call)
+                .await
+                .is_err()
+        );
+        let Outbound::Message(queued) = sdk
+            .inner
+            .receiver
+            .lock_or_recover()
+            .as_mut()
+            .unwrap()
+            .try_recv()
+            .unwrap()
+        else {
+            panic!("missing queued call")
+        };
+        sdk.send_ws(&mut writer, &queued).await.unwrap();
+        let pong = IIIClient::prepare_envelope(&Message::Pong).unwrap();
+        sdk.send_ws(&mut writer, &pong).await.unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(2), peer)
+            .await
+            .unwrap()
+            .unwrap();
+        let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(frame["type"], "pong", "the cancelled call was written");
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[tracing_test::traced_test]
+    async fn a_missing_engine_hello_is_logged_after_ten_seconds() {
+        let sdk = IIIClient::new("ws://127.0.0.1:0");
+        sdk.inner.running.store(true, Ordering::SeqCst);
+        sdk.warn_if_no_hello();
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        assert!(!logs_contain("sent no WorkerRegistered"));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(logs_contain("sent no WorkerRegistered"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[tracing_test::traced_test]
+    async fn an_engine_hello_that_arrives_is_not_warned_about() {
+        let sdk = IIIClient::new("ws://127.0.0.1:0");
+        sdk.inner.running.store(true, Ordering::SeqCst);
+        sdk.warn_if_no_hello();
+        sdk.inner
+            .hello_epoch
+            .store(sdk.connection_epoch(), Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert!(!logs_contain("sent no WorkerRegistered"));
     }
 
     #[tokio::test]
@@ -1347,6 +1421,9 @@ pub(crate) struct PreparedEnvelope {
     registration: Option<RegistrationFrame>,
     /// The target of an `invokefunction`: see [`IIIClient::waits_for_hello`].
     call: Option<Box<CallTarget>>,
+    /// The invocation of a call whose caller waits in `pending`: not written
+    /// once the caller is gone.
+    call_id: Option<Uuid>,
     /// A write of it failed: it may have reached the peer anyway.
     write_failed: bool,
     // The payload is dropped before its lease; send_ws borrows the envelope
@@ -1479,6 +1556,7 @@ impl PreparedEnvelope {
             v2_registration: false,
             registration: None,
             call: None,
+            call_id: None,
             write_failed: false,
             _spare_capacity: lease,
         }
@@ -3988,6 +4066,17 @@ impl IIIClient {
             }
         ) && registration.is_none();
         envelope.call_deadline = if ordinary_void { None } else { deadline };
+        // Only `call` passes a deadline: its caller waits in `pending`.
+        if let (
+            Message::InvokeFunction {
+                invocation_id: Some(id),
+                ..
+            },
+            true,
+        ) = (&message, deadline.is_some())
+        {
+            envelope.call_id = Some(*id);
+        }
         if let Some(publication) = registration {
             let PolicyPublication { entry, epoch, .. } = &publication;
             let functions = self.functions();
@@ -4143,6 +4232,8 @@ impl IIIClient {
                         sleep(t.retry_delay).await;
                         continue;
                     }
+
+                    self.warn_if_no_hello();
 
                     // What was queued while disconnected: the frames a dropped
                     // connection left, then the channel. No registration goes
@@ -4345,6 +4436,22 @@ impl IIIClient {
         self.inner.reporter.close();
     }
 
+    /// Logs a warning if this connection's hello (`WorkerRegistered`) has not
+    /// come after [`HELLO_WARN_AFTER`]: until it does, no function registers.
+    fn warn_if_no_hello(&self) {
+        let iii = self.clone();
+        let epoch = self.connection_epoch();
+        tokio::spawn(async move {
+            sleep(HELLO_WARN_AFTER).await;
+            if iii.is_running() && iii.connection_epoch() == epoch && !iii.hello_read() {
+                tracing::warn!(
+                    "the engine sent no WorkerRegistered within {}s of the connection; functions stay unregistered until it does",
+                    HELLO_WARN_AFTER.as_secs()
+                );
+            }
+        });
+    }
+
     /// Whether this connection's hello (`WorkerRegistered`) was read.
     fn hello_read(&self) -> bool {
         self.inner.hello_epoch.load(Ordering::SeqCst) == self.connection_epoch()
@@ -4527,7 +4634,10 @@ impl IIIClient {
                 return Ok(());
             }
         }
-        if void_receipt.is_some_and(|id| !self.inner.pending.lock_or_recover().contains_key(&id)) {
+        if void_receipt
+            .or(message.call_id)
+            .is_some_and(|id| !self.inner.pending.lock_or_recover().contains_key(&id))
+        {
             return Ok(());
         }
         if message

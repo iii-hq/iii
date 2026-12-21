@@ -3,8 +3,8 @@
 //! `Error::Remote` is a structured, expected error owned by the handler:
 //! its `code` must reach the wire `ErrorBody.code` verbatim and
 //! `stacktrace: None` must NOT be backfilled with a dispatch-loop backtrace.
-//! Non-`Remote` handler errors keep the legacy `invocation_failed` code with
-//! a backfilled backtrace.
+//! Non-`Remote` handler errors keep the legacy `invocation_failed` code and
+//! carry no backtrace; the backtrace stays on the worker's span.
 
 mod common;
 
@@ -76,7 +76,7 @@ async fn remote_error_passes_code_through_without_backfilled_stacktrace() {
 }
 
 #[tokio::test]
-async fn non_remote_error_keeps_invocation_failed_with_backfilled_stacktrace() {
+async fn non_remote_error_is_invocation_failed_without_a_backtrace() {
     let mock = MockEngine::start_with_hello(legacy_hello()).await;
     let iii = register_worker(mock.url(), InitOptions::default());
 
@@ -115,8 +115,8 @@ async fn non_remote_error_keeps_invocation_failed_with_backfilled_stacktrace() {
         "handler message preserved: {error}"
     );
     assert!(
-        error["stacktrace"].as_str().is_some_and(|s| !s.is_empty()),
-        "non-Remote errors keep the backfilled stacktrace: {error}"
+        error.get("stacktrace").is_none_or(Value::is_null),
+        "the caller gets the message, not the worker's backtrace: {error}"
     );
 
     iii.shutdown_async().await;

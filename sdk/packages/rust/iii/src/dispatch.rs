@@ -69,8 +69,6 @@ use crate::{
 pub(crate) struct Executed {
     pub pumps: Pumps,
     pub result: Result<Value, Error>,
-    /// The stacktrace recorded on the span for a non-`Remote` error.
-    pub stacktrace: Option<String>,
     /// The `execute <fn>` span's context, for the reply's trace headers.
     pub otel_cx: OtelContext,
     /// The invocation the handler ran as, its trace context filled in.
@@ -230,7 +228,6 @@ pub(crate) async fn execute(
     }
 
     // Record span status based on result
-    let mut stacktrace = None;
     {
         let span = otel_cx.span();
         match &result {
@@ -261,13 +258,9 @@ pub(crate) async fn execute(
                     vec![
                         KeyValue::new("exception.type", exc_type),
                         KeyValue::new("exception.message", exc_message),
-                        KeyValue::new("exception.stacktrace", trace.clone()),
+                        KeyValue::new("exception.stacktrace", trace),
                     ],
                 );
-                // Consumed only by the non-`Remote` fallback arm of
-                // `error_body`; `Remote` passes its own (possibly absent)
-                // stacktrace through.
-                stacktrace = Some(trace);
             }
         }
     }
@@ -275,7 +268,6 @@ pub(crate) async fn execute(
     Executed {
         pumps: result_pumps,
         result,
-        stacktrace,
         otel_cx,
         frame,
     }
@@ -283,7 +275,7 @@ pub(crate) async fn execute(
 
 /// The wire error of a failed handler: a `Remote` error keeps its code;
 /// anything else is `invocation_failed`.
-pub(crate) fn error_body(error: Error, stacktrace: Option<String>) -> ErrorBody {
+pub(crate) fn error_body(error: Error) -> ErrorBody {
     match error {
         Error::Remote {
             code,
@@ -313,8 +305,9 @@ pub(crate) fn error_body(error: Error, stacktrace: Option<String>) -> ErrorBody 
             code: "invocation_failed".to_string(),
             message: other.to_string(),
             details: None,
-            stacktrace: stacktrace
-                .or_else(|| Some(std::backtrace::Backtrace::force_capture().to_string())),
+            // The SDK's own backtrace points at the dispatch loop, not at the
+            // error site; it stays on the span, not on the wire.
+            stacktrace: None,
         },
     }
 }
@@ -330,7 +323,7 @@ pub(crate) fn deliver_error_body(error: Error) -> ErrorBody {
             stacktrace: None,
             details: None,
         },
-        other => error_body(other, None),
+        other => error_body(other),
     }
 }
 
@@ -818,9 +811,7 @@ impl IIIClient {
             }
             return Answer {
                 pumps: executed.pumps,
-                result: executed
-                    .result
-                    .map_err(|error| error_body(error, executed.stacktrace)),
+                result: executed.result.map_err(error_body),
                 delivery,
                 otel_cx: executed.otel_cx,
             };
@@ -840,7 +831,6 @@ impl IIIClient {
         let Executed {
             mut pumps,
             result,
-            stacktrace,
             otel_cx,
             frame,
         } = execute(
@@ -859,7 +849,7 @@ impl IIIClient {
         if local {
             entry.stats.record(result.is_ok(), elapsed);
         }
-        let result = result.map_err(|error| error_body(error, stacktrace));
+        let result = result.map_err(error_body);
         let invocation = frame.invocation();
         let report = ReportCtx {
             entry: &entry,
