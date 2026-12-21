@@ -141,11 +141,35 @@ test('distinguish optional records from streams and reject ambiguous schema wrap
   assert.throws(() => catalog(batch), /Only optional properties may be nullable/)
 })
 
-test('keep SDK failures out of worker classifiers', () => {
-  for (const code of ['TIMEOUT', 'UNKNOWN', 'STREAM_ABORTED', 'LOCAL_DEPTH_EXCEEDED', 'FORBIDDEN']) {
+test('keep SDK and engine refusals out of worker classifiers', () => {
+  const codes = [
+    'NOT_FUNCTION_OWNER',
+    'OBSERVER_NOT_FOUND',
+    'OBSERVER_NOT_ACTIVE',
+    'OVERFLOW',
+    'LOOP_GUARD',
+    'TIMEOUT',
+    'UNKNOWN',
+    'UNSUPPORTED',
+    'FORBIDDEN',
+    'UNAUTHENTICATED',
+    'STREAM_ABORTED',
+    'STREAM_CLOSED',
+    'STREAM_IN_USE',
+    'STREAM_NOT_ALLOWED',
+    'INVALID_ARGS',
+    'INVALID_FILTER',
+    'LOCAL_DEPTH_EXCEEDED',
+    'OBSERVE_REJECTED',
+    'OWNER_TIMEOUT',
+    'UNOBSERVED',
+    'FUNCTION_NAMESPACE_CONFLICT',
+    'WORKER_NAMESPACE_CONFLICT',
+  ]
+  for (const code of codes) {
     const batch = clips()
     batch.functions[0].response_schema['x-iii-error-codes'].push(code)
-    assert.throws(() => catalog(batch), /reserved error code/)
+    assert.throws(() => catalog(batch), /reserved error code/, code)
   }
 })
 

@@ -50,14 +50,14 @@ function swiftFunction({ name, id, namespace, records, input, output, observe, o
     parts.push(`struct ${name}Event: Decodable, Sendable {
     let input: ${type(input, true)}
 
-    private enum Keys: String, CodingKey { case function_id, namespace, status, input }
+    private enum Keys: String, Swift.CodingKey { case function_id, namespace, status, input }
 
     init(from decoder: any Decoder) throws {
         let fields = try decoder.container(keyedBy: Keys.self)
         guard try fields.decode(String.self, forKey: .function_id) == "${id}",
               try fields.decode(String.self, forKey: .namespace) == "${namespace}",
               try fields.decode(String.self, forKey: .status) == "success" else {
-            throw DecodingError.dataCorrupted(.init(
+            throw Swift.DecodingError.dataCorrupted(.init(
                 codingPath: decoder.codingPath, debugDescription: "Unexpected observation for ${id}"
             ))
         }

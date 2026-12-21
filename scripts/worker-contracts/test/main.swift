@@ -26,5 +26,5 @@ for (source, namespace, status) in [
     do {
         _ = try decodeEvent(source, namespace, status)
         fatalError("unexpected event accepted")
-    } catch DecodingError.dataCorrupted {}
+    } catch Swift.DecodingError.dataCorrupted {}
 }

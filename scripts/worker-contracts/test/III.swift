@@ -20,7 +20,7 @@ public struct Worker: Sendable {
     }
 
     public func observe(
-        _ id: String, namespace: String?, args: String?, capture: [Capture]?, target: String
+        _ id: String, namespace: String?, args: String? = nil, capture: [Capture]?, target: String
     ) throws -> Observer {
         precondition(id == "clips::on-ready" && namespace == "default" && target == "app::accept")
         precondition(args == #"{"folder":"inbox"}"# && capture == [.input])

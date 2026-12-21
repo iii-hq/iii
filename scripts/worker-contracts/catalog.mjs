@@ -57,7 +57,12 @@ const reservedCodes = new Set([
   'INVALID_ARGS',
   'INVALID_FILTER',
   'LOCAL_DEPTH_EXCEEDED',
+  // The engine can also refuse a call through an observer.
+  'NOT_FUNCTION_OWNER',
+  'OBSERVER_NOT_FOUND',
   'OBSERVER_NOT_ACTIVE',
+  'OVERFLOW',
+  'LOOP_GUARD',
   'OBSERVE_REJECTED',
   'OWNER_TIMEOUT',
   'UNOBSERVED',
