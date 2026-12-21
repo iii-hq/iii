@@ -1686,7 +1686,7 @@ mod tests {
         );
         sandbox.custom_images.insert(
             "rust-1.97.1".into(),
-            "docker.io/library/rust:1.97.1-slim-bookworm".into(),
+            "docker.io/library/rust:1.97.1-bookworm".into(),
         );
         sandbox.images.push("node".into());
         let configuration = sandbox.configuration();
@@ -1696,7 +1696,7 @@ mod tests {
         );
         assert_eq!(
             configuration["custom_images"],
-            json!({ "rust-1.97.1": "docker.io/library/rust:1.97.1-slim-bookworm" })
+            json!({ "rust-1.97.1": "docker.io/library/rust:1.97.1-bookworm" })
         );
     }
 

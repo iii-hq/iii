@@ -8,7 +8,7 @@
 //! host needs no Rust build tools, on Linux and on a Mac.
 //!
 //! ```text
-//!  host                                        builder VM: rust:<tag>-slim-bookworm
+//!  host                                        builder VM: rust:<tag>-bookworm
 //!  the toolchain file above the worker ──▶ the image (and the VM image of the worker)
 //!  the closure of each worker ──tar.gz──▶  <host path>              the same paths, and
 //!                                          the links of the host on the way to them
@@ -176,7 +176,7 @@ impl RustImage {
 
     /// The OCI reference of the image.
     pub fn reference(&self) -> String {
-        format!("docker.io/library/rust:{}-slim-bookworm", self.tag)
+        format!("docker.io/library/rust:{}-bookworm", self.tag)
     }
 
     /// A channel that is not a version (`stable`, `nightly-<date>`): rustup
@@ -786,7 +786,7 @@ mod tests {
         assert_eq!(image.key(), "rust-1.95.0");
         assert_eq!(
             image.reference(),
-            "docker.io/library/rust:1.95.0-slim-bookworm"
+            "docker.io/library/rust:1.95.0-bookworm"
         );
         assert_eq!(RustImage::of(Some("1.97")).tag, "1.97");
     }
