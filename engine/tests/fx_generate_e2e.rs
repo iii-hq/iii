@@ -78,9 +78,15 @@ const INSTALL: &str = "npm install ../../worker-clients/javascript";
 const WORKERS: [&str; 2] = ["orders-a", "orders-b"];
 /// The crates of iii-hq/workers that `state` reads: its path dependencies, and
 /// `config-client`, a module of it through `#[path]`.
-const STATE_CRATES: [&str; 3] = ["config-client", "console-ui", "worker-paths"];
+const STATE_CRATES: [&str; 4] = ["config-client", "console-ui", "native-ui", "worker-paths"];
 /// The UI files that the build of `state` embeds. The test does not build the UI.
 const STATE_UI: [&str; 2] = ["page.js", "styles.css"];
+/// The native app files that the build of `state` embeds, with their stand-ins.
+/// Not empty: the worker refuses an empty bundle and reads the widgets as a JSON array.
+const STATE_NATIVE_UI: [(&str, &str); 2] = [
+    ("native.js", "/* fx e2e: a stand-in */\n"),
+    ("native.widgets.json", "[]\n"),
+];
 const UP: Duration = Duration::from_secs(60);
 const CALL: Duration = Duration::from_secs(60);
 const HOST_UP: Duration = Duration::from_secs(5 * 60);
@@ -245,6 +251,13 @@ fn build_state(workers: &Path, to: &Path) -> PathBuf {
     for asset in STATE_UI {
         if !dist.join(asset).exists() {
             std::fs::write(dist.join(asset), "").expect("a UI file");
+        }
+    }
+    let native = state.join("native-ui/dist");
+    std::fs::create_dir_all(&native).expect("native-ui/dist");
+    for (asset, stand_in) in STATE_NATIVE_UI {
+        if !native.join(asset).exists() {
+            std::fs::write(native.join(asset), stand_in).expect("a native UI file");
         }
     }
     // One cache for each workers checkout, kept between runs. Cargo reads the
