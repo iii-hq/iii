@@ -74,15 +74,19 @@ errors so cancellation and transport failures reach the caller.
   Function IDs such as `clips::on-ready` become `ClipsOnReady`. Generated names
   must be distinct even across namespaces. Fields use lower camel or snake case.
 - Supply `request_schema` and, for callable functions, `response_schema`. Use
-  non-null strings, booleans, numbers, integers, arrays and records with named
+  strings, booleans, numbers, integers, arrays and records with named
   properties. Mark required fields with `required`. Use integers within the
-  JavaScript safe range. Non-required fields can be omitted. Swift and Kotlin
-  use optionals for them. Native callers should omit absent values on the wire.
-- Local acyclic references under `definitions` and `$defs` work. Unions,
+  JavaScript safe range. Optional fields may also be nullable via a type array
+  or a two-branch `anyOf` with null. TypeScript preserves explicit null. Native
+  optionals decode both missing and null and omit nil values when encoding.
+  Required nullable fields are unsupported.
+- Local acyclic references under `definitions` and `$defs` work, including
+  documented references wrapped in a single-member `allOf`. Other unions,
   enums, maps with schema-valued additional properties, external references
   and recursive models are outside this subset. This is a structural projection.
   Validation constraints such as lengths and ranges remain the worker's job.
-- A stream schema marked `x-iii-stream` maps to the SDK's `InputStream` (read)
+- Like the CLI, recognize `x-iii-stream` or an object with `channel_id`,
+  `access_key` and a constant `direction`. These map to the SDK's `InputStream` (read)
   or `OutputStream` (write) in TypeScript and `StreamRef` in the native bindings.
   Use the SDK's reader or writer for the declared direction.
 - Private functions have no call helper. Observable sources capture successful

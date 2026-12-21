@@ -33,6 +33,7 @@ struct ClipsOpenInput: Codable, Sendable {
 struct ClipsOpenOutput: Codable, Sendable {
     let `audio`: StreamRef
     let `length`: Int64
+    let `transcript`: StreamRef?
 }
 
 enum ClipsOpenFailure: String, Error {

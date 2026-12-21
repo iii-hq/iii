@@ -5,7 +5,8 @@ export async function consume(client: IIIClient) {
   client.registerFunction('app::accept', (event: ClipsOnReadyEvent) => event.input.labels)
   const observer = ClipsOnReady.observe(client, 'app::accept', { folder: 'inbox' })
   try {
-    const { audio } = await ClipsOpen.call(client, { clip_id: 'one' })
+    const { audio, transcript } = await ClipsOpen.call(client, { clip_id: 'one', preview: null })
+    if (transcript) await transcript.cancel()
     const stream: InputStream = audio
     return stream
   } catch (error) {

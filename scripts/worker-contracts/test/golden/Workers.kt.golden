@@ -34,6 +34,7 @@ object ClipsOnReady {
 @Serializable data class ClipsOpenOutput(
     val `audio`: StreamRef,
     val `length`: Long,
+    val `transcript`: StreamRef? = null,
 )
 
 enum class ClipsOpenFailure { CLIP_EXPIRED, CLIP_MISSING }

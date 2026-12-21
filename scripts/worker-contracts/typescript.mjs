@@ -18,7 +18,9 @@ function type(t) {
 function emit({ name, id, namespace, records, input, output, observe, options, errors }) {
   const parts = records.map(({ name, fields }) => {
     if (!fields.length) return `export type ${name} = Record<string, never>`
-    const props = fields.map((f) => `  ${f.key}${f.optional ? '?' : ''}: ${type(f.type)}`).join('\n')
+    const props = fields
+      .map((f) => `  ${f.key}${f.optional ? '?' : ''}: ${type(f.type)}${f.type.nullable ? ' | null' : ''}`)
+      .join('\n')
     return `export type ${name} = {\n${props}\n}`
   })
   const methods = []

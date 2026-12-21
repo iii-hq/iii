@@ -22,12 +22,13 @@ export const ClipsOnReady = {
 
 export type ClipsOpenInput = {
   clip_id: string
-  preview?: boolean
+  preview?: boolean | null
 }
 
 export type ClipsOpenOutput = {
   audio: SDK.InputStream
   length: number
+  transcript?: SDK.InputStream | null
 }
 
 export type ClipsOpenFailure = 'CLIP_EXPIRED' | 'CLIP_MISSING'

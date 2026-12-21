@@ -6,14 +6,29 @@
       "observable": false,
       "request_schema": {
         "type": "object",
-        "properties": { "clip_id": { "type": "string" }, "preview": { "type": "boolean" } },
+        "properties": { "clip_id": { "type": "string" }, "preview": { "type": ["boolean", "null"] } },
         "required": ["clip_id"]
       },
       "response_schema": {
         "type": "object",
-        "properties": { "audio": { "$ref": "#/definitions/InputStream" }, "length": { "type": "integer" } },
+        "properties": {
+          "audio": { "description": "Clip bytes", "allOf": [{ "$ref": "#/definitions/InputStream" }] },
+          "length": { "type": "integer" },
+          "transcript": { "anyOf": [{ "$ref": "#/definitions/Transcript" }, { "type": "null" }] }
+        },
         "required": ["audio", "length"],
-        "definitions": { "InputStream": { "type": "object", "x-iii-stream": "read" } },
+        "definitions": {
+          "InputStream": { "type": "object", "x-iii-stream": "read" },
+          "Transcript": {
+            "type": "object",
+            "properties": {
+              "channel_id": { "type": "string" },
+              "access_key": { "type": "string" },
+              "direction": { "type": "string", "const": "read" }
+            },
+            "required": ["channel_id", "access_key", "direction"]
+          }
+        },
         "x-iii-error-codes": ["CLIP_MISSING", "CLIP_EXPIRED"]
       }
     },

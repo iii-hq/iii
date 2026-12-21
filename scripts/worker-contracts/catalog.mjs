@@ -17,6 +17,31 @@ function pascal(id) {
 
 const primitives = new Set(['string', 'boolean', 'integer', 'number'])
 
+// Match the CLI's stream_direction. A direction alone can be an ordinary field.
+function streamDirection(schema) {
+  if ('x-iii-stream' in schema) return schema['x-iii-stream']
+  const fields = schema.properties
+  if (object(fields) && 'channel_id' in fields && 'access_key' in fields) {
+    return fields.direction?.const
+  }
+}
+
+// Native encoders omit nil fields. Only non-required fields can safely collapse
+// null and absence. TypeScript preserves both alternatives on the wire.
+function nullableValue(schema) {
+  if (Array.isArray(schema.type)) {
+    const types = schema.type
+    requireShape(types.length === 2 && types.includes('null'), 'Expected a nullable field type')
+    return { ...schema, type: types.find((t) => t !== 'null') }
+  }
+  const alternatives = schema.anyOf
+  requireShape(
+    Array.isArray(alternatives) && alternatives.length === 2 && alternatives.some((t) => t?.type === 'null'),
+    'Expected a value and null in anyOf',
+  )
+  return alternatives.find((t) => t?.type !== 'null')
+}
+
 function project(entry, declare) {
   const { function_id: id, namespace, args_format: args, request_schema: request, response_schema: response } = entry
   requireShape(
@@ -39,22 +64,29 @@ function project(entry, declare) {
   function model(root, suffix) {
     // Keep definitions local to each schema. Inline acyclic references, including
     // schemars definitions and draft 2020-12 $defs. Bound expansion of shared trees.
-    function visit(schema, typeName, depth = 0) {
+    function visit(schema, typeName, depth = 0, optional = false) {
       nodes += 1
       requireShape(object(schema) && depth < 48 && nodes <= 8192, 'Invalid, cyclic or excessively large schema')
-      for (const key of [
-        'oneOf',
-        'anyOf',
-        'allOf',
-        'not',
-        'enum',
-        'const',
-        'if',
-        'prefixItems',
-        'patternProperties',
-        '$dynamicRef',
-      ]) {
+      for (const key of ['oneOf', 'not', 'enum', 'const', 'if', 'prefixItems', 'patternProperties', '$dynamicRef']) {
         requireShape(!Object.hasOwn(schema, key), 'Unsupported schema constraint')
+      }
+      if ('allOf' in schema || 'anyOf' in schema) {
+        requireShape(
+          !['type', 'properties', 'required', 'items', 'x-iii-stream', '$ref'].some((key) => key in schema),
+          'Unsupported schema wrapper siblings',
+        )
+      }
+      if ('allOf' in schema) {
+        const members = schema.allOf
+        requireShape(
+          !('anyOf' in schema) && Array.isArray(members) && members.length === 1 && members[0]?.$ref,
+          'Expected a single allOf reference',
+        )
+        return visit(members[0], typeName, depth + 1, optional)
+      }
+      if ('anyOf' in schema || Array.isArray(schema.type)) {
+        requireShape(optional, 'Only optional properties may be nullable')
+        return { ...visit(nullableValue(schema), typeName, depth + 1), nullable: true }
       }
       if ('$ref' in schema) {
         const match = typeof schema.$ref === 'string' && /^#\/(definitions|\$defs)\/([\w.-]+)$/.exec(schema.$ref)
@@ -65,10 +97,10 @@ function project(entry, declare) {
             !('type' in schema || 'properties' in schema || 'x-iii-stream' in schema),
           'Unsupported schema reference',
         )
-        return visit(root[match[1]][match[2]], typeName, depth + 1)
+        return visit(root[match[1]][match[2]], typeName, depth + 1, optional)
       }
-      if ('x-iii-stream' in schema) {
-        const direction = schema['x-iii-stream']
+      const direction = streamDirection(schema)
+      if (direction !== undefined) {
         requireShape(
           schema.type === 'object' && ['read', 'write'].includes(direction) && suffix !== 'Args',
           'Invalid stream schema',
@@ -111,10 +143,11 @@ function project(entry, declare) {
               ].includes(key),
             'Unsupported property name',
           )
+          const optional = !required.includes(key)
           return {
             key,
-            optional: !required.includes(key),
-            type: visit(properties[key], typeName + pascal(key), depth + 1),
+            optional,
+            type: visit(properties[key], typeName + pascal(key), depth + 1, optional),
           }
         })
       records.push({ name: typeName, fields })

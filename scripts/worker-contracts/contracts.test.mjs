@@ -34,6 +34,8 @@ test('one batch matches all four golden contracts regardless of discovery order'
     read(join(dir, 'workers.ts')).replace("'iii-sdk'", "'iii-browser-sdk'").replace('SDK.IIIClient', 'SDK.ISdk'),
   )
   execFileSync(process.execPath, [...cli, '--check'])
+  rmSync(join(dir, 'Workers.kt'))
+  assert.equal(spawnSync(process.execPath, [...cli, '--check']).status, 1)
   writeFileSync(join(dir, 'Workers.kt'), 'stale')
   const result = spawnSync(process.execPath, [...cli, '--check'], { encoding: 'utf8' })
   assert.equal(result.status, 1)
@@ -102,6 +104,29 @@ test('reject missing contracts, ambiguous names, unrepresentable schemas and sou
     mutate(batch.functions[0])
     assert.throws(() => catalog(batch))
   }
+})
+
+test('distinguish optional records from streams and reject ambiguous schema wrappers', () => {
+  const batch = clips()
+  const schema = batch.functions[0].request_schema
+  schema.$defs = { Chapter: { type: 'object', properties: { label: { type: 'string' } } } }
+  schema.properties.chapter = { anyOf: [{ type: 'null' }, { $ref: '#/$defs/Chapter' }] }
+  const open = catalog(batch).find((fn) => fn.id === 'clips::open')
+  const chapter = open.records.find((r) => r.name === 'ClipsOpenInput').fields.find((f) => f.key === 'chapter')
+  assert.equal(chapter.type.kind, 'record')
+  assert.equal(chapter.type.nullable, true)
+  for (const unsupported of [
+    { type: 'object', properties: { direction: { type: 'string', const: 'read' } } },
+    { anyOf: [{ type: 'string' }, { type: 'number' }] },
+    { allOf: [{ $ref: '#/$defs/Chapter' }, { type: 'object' }] },
+    { type: ['string', 'number', 'null'] },
+  ]) {
+    schema.properties.chapter = unsupported
+    assert.throws(() => catalog(batch))
+  }
+  delete schema.properties.chapter
+  schema.required.push('preview')
+  assert.throws(() => catalog(batch), /Only optional properties may be nullable/)
 })
 
 test('never type observed streams as live handles', (t) => {
