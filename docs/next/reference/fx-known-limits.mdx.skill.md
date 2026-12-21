@@ -30,7 +30,7 @@ effect.
 | R7 qualification | CI | The root step: the v1 reference and the iii door, 16 lanes each (7 on x86_64 `vm`, 9 on aarch64 `jail`). |
 | Release proof | CI, manual | A sealed registry worker and the root step, end to end: x86_64 `vm`, x86_64 `jail`, aarch64 `jail`. It signs with a key that each job makes, not with the release key. |
 | Smoke tests | By hand, the two Ubuntu 26.04 hosts | 89 cases on `vm`, `jail`, and the host: 162 of 162 cells passed, on iii `98079a575` with workers `2e3303f9b`. Fixes that merged later were re-run in part, not in a full pass. |
-| Smoke tests on the integrated build with the macOS boundary | By hand, Linux hosts and a Mac | Linux: `vm` 72 of 72, `jail` 75 of 75, host 8 of 8. macOS: 97 passed, 5 not applicable, 1 failed (m08, see [Sealed workers on macOS](#sealed-workers-on-macos)). |
+| Smoke tests on the integrated build with the macOS boundary | By hand, Linux hosts and a Mac | Linux: `vm` 72 of 72, `jail` 75 of 75, host 8 of 8. macOS: 97 passed, 5 not applicable, 1 failed (m08: a sandbox with `memory_mb` 1024 saw 768 MiB; a later fix removes that cap from sandbox VMs, and macOS was not re-run). |
 | Real workers | By hand, `jail` (no KVM host) and `vm` (desktop) | 11 registry workers. `state`, the one worker with an `interface.json`, does what it declares on `jail` and `vm`. The 10 untyped workers fail closed on `jail`: no host folder is reachable, an undeclared destination gets no packet, and the engine records a breach. On a sealed `vm`, all 11 ran (11 of 11 runs) and none did more than it declared. A worker must keep its data under `/tmp` or a writable grant: the root is read-only, so `storage`, `database`, `session-manager` and `kanban` fail with their default paths. |
 | Soak | By hand, 165 minutes, `jail` on the second host and the host mode on the desktop | 1,579 up, call and down cycles; 570 restarts; 388 forced kills; 1,588 workload exits with no wrong exit code; 208,000 routed calls under tiers on `jail` and 948,000 on the host, none unexpected; 352 engine restarts. Compose and the adapter showed no leak. The engine's memory grows with its in-memory trace store (capped at 256 MiB of trace data; the process measured 497 to 688 MB): the desktop engine still drifted up over the last 2 hours, and a longer run is needed. The findings of the soak merged as fixes, except the residual in [Sealed run state after a kill](#sealed-run-state-after-a-kill) and two refused allowed HTTP gets (`ECONNREFUSED`) in a jail that are not explained. |
 | Soak on a sealed `vm` | By hand, 53 minutes, a Linux host | 274 kills with no wedged state key, 138 engine restarts with none unexpected. Open: one allowed HTTP get refused (`ECONNREFUSED`); one of four reconnect runs ended with a Compose exit (`DAEMON_ALREADY_SERVING` or `WORKER_NAMESPACE_CONFLICT`), not proven to be a port clash. |
@@ -118,7 +118,6 @@ its own entry only (`id` equal to `III_CONFIG_NAME`). The engine refuses any oth
 | File system of a host grant | Local APFS only. Any other type is refused with `S305`, read-only grants too. |
 | A grant in a path that macOS privacy (TCC) protects: `Documents`, `Desktop`, `Downloads`, `Containers`, `Group Containers`, or `~` or `/Users` without Full Disk Access | Refused with `FX_SEAL_PROTECTED` (`S305` from the adapter). |
 | `memory_mb` | Held by a watchdog, not by a hard limit: the run ends when the VM passes `memory_mb` plus 256 MiB. There is no swap limit. |
-| `memory_mb` as the guest sees it | Open: for `memory_mb` 1024 the guest sees 768 MiB (case m08). |
 | Fractional `cpus` | Rounded up to whole vCPUs. There is no CPU quota. |
 | `.iii` in a grant | Hidden, on a case-insensitive volume under every spelling. |
 | Exit code of the worker | Kept. |
@@ -298,7 +297,7 @@ namespace, unless a local node of the namespace holds that id.
 | A worker without `fx.tiers` | Compose does not check it. |
 | An engine before iii fx | Holds no tiers: each worker with `fx.tiers` fails with `FX_TIERS_NOT_APPLIED`. |
 
-Of the registry workers, only `state` has an `interface.json`. Workers on iii-sdk 0.27 pin `=0.27.0`.
+In the workers repository, only `http`, `queue`, `session-manager` and `state` have an `interface.json`. Workers on iii-sdk 0.27 pin `=0.27.0`.
 
 ## Compose and operations
 
@@ -319,7 +318,7 @@ run ended.
 
 | Limit | Effect |
 |---|---|
-| The grace of the Compose stop (`stop_timeout`, 10 s) is shorter than the grace of the boot owner (15 s). | A stop can end the unit before the boot owner retires the cgroup leaf. |
+| The grace of the Compose stop | Compose gives the sandbox adapter of its compose file at least 20 s to stop (15 s for the adapter's own VM stop plus 5 s), also when `stop_timeout` is shorter. A supervisor that kills the whole unit sooner can end it before the boot owner retires the cgroup leaf. |
 | A `SIGKILL` of the whole unit (Compose and the adapter), or an out-of-memory kill, before the boot owner retires the leaf of a `jail` run | The key stays refused: `S501` "state key already has a write generation". The message names the two paths to delete (`.sealed-write-claims-v1/...` and `.sealed-stage-...`). The adapter accepts a delete of them only when no process of the run is left. |
 | Rate in the soak, before the fix of workers#2389 | `SIGKILL` of Compose with the leaf held: 4 of 89 kills. The adapter alone: 2 of 90 (one of them left the leaf retired and a jail ticket taken, which #2389 fixed). The engine alone and the workload alone: 0 of 98 and 0 of 111. |
 | After the fix of workers#2389 | A stop with `SIGTERM` releases the key: 520 stops, no boot-owner kill, 220 of 220 restarts. 300 of 300 Compose kills recovered. A kill with the leaf held stays refused. |
@@ -336,9 +335,6 @@ visible in `compose::status` (`boundary: jail`, `vm_unavailable`) and in the Com
 | Limit | Effect |
 |---|---|
 | SDKs that read `III_FX` and send `interface.json` | The Node, Python, Rust and Go SDKs of an iii fx build. Public SDKs before it do neither. |
-| Python, Rust and Go register each function once per connection, after the hello of the engine. | A call made before the hello waits for it. There is no warning when the hello never arrives. |
-| Go: an offline void call to a later own function | Dropped at connect when its timeout passed, with no log. |
-| Go: an offline call to another namespace | Not cleared when the caller's timeout ends. |
-| Rust: a queued call | Sent after the caller cancelled it. |
-| Node: the size check of a registration | Ignores the `publication_id`: a registration within 56 bytes of the limit passes the local check and fails at publication. |
-| Handler errors of the Rust crate `iii-sdk` 0.27.0 and 0.28.0-alpha.1 | Carry a Rust backtrace. |
+| Python, Rust and Go register each function once per connection, after the hello of the engine. | A call made before the hello waits for it. When the hello does not arrive within 10 s of the connection, the Node, Python, Rust and Go SDKs log a warning. |
+| Go: an offline void call to a later own function | Dropped at connect when its timeout passed. The SDK logs it. |
+| Handler errors of the Rust crate `iii-sdk` 0.27.0, 0.28.0-alpha.1 and 0.28.0-alpha.2 | Carry a Rust backtrace. |

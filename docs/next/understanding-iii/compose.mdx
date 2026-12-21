@@ -42,7 +42,7 @@ the next `iii compose --up` starts a fresh engine.
 
 Workers are tied to the Compose process in the same way. Compose starts a small reaper process next
 to its workers. When Compose exits without stopping them, whether from `SIGKILL`, a crash, or a
-second `Ctrl^C`, the reaper sends each worker `SIGTERM`, waits up to 10 seconds, then sends
+second `Ctrl^C`, the reaper sends each worker `SIGTERM`, waits up to 20 seconds, then sends
 `SIGKILL`. A worker's child processes stop with it. A worker that is still running when Compose
 starts again, left by a Compose that is gone, is stopped and started fresh rather than reused. The
 reaper runs on Linux and macOS.

@@ -569,6 +569,12 @@ Failure:
 }
 ```
 
+`error.details` is an optional JSON object with data for the caller. It is absent when the error has
+none. The engine never reads it as an authorization input and does not record it as a telemetry
+attribute. It is set, for example, on `FX_DENIED` (see [Worker tiers](#worker-tiers)) and on
+`WORKER_EXITED` (`exit_code` or `signal`). An HTTP function's error keeps `details` only when it is
+an object. A handler sets it on an `InvocationError` (Node, Python, Go) or on `Error::Remote` (Rust).
+
 `"result": null` is a function that returned `null`. `result` is absent when the function returned
 nothing, and on an answer that carries `error`.
 
