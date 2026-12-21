@@ -803,7 +803,8 @@ fn unread_faults(plan: &Plan, run: &RunResult, listed: &Obj, errors: &[Fault]) -
             if !untyped && !no_item {
                 continue; // its types say what its code does (see Limits)
             }
-            let called = run.functions.contains_key(function_id);
+            // A function can be in the run only for the calls of its handler.
+            let called = run.functions.get(function_id).is_some_and(|f| f.cases > 0);
             // The lines that only the cases of other functions ran.
             let own = ran_by.get(function_id.as_str());
             let start = run.start.lines.as_ref();
