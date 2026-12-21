@@ -1002,3 +1002,42 @@ func TestArrivedEngineHelloIsNotLogged(t *testing.T) {
 		t.Fatalf("the hello arrived, yet %d warnings were logged", n)
 	}
 }
+
+// The drop log is written after c.mu is released: a log writer may call the client.
+type stateReader struct {
+	c  *Client
+	ok chan struct{}
+}
+
+func (w *stateReader) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), "dropped a fire-and-forget call") {
+		w.c.ConnectionState()
+		select {
+		case w.ok <- struct{}{}:
+		default:
+		}
+	}
+	return len(p), nil
+}
+
+func TestHeldVoidDropLogDoesNotHoldTheClientLock(t *testing.T) {
+	c := New("ws://127.0.0.1:0")
+	t.Cleanup(func() { _ = c.Close() })
+	w := &stateReader{c: c, ok: make(chan struct{}, 1)}
+	log.SetOutput(w)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	const id = "late::own"
+	if _, err := c.Call(context.Background(), CallRequest{FunctionID: id, Action: VoidAction(), Timeout: 30 * time.Millisecond}); err != nil {
+		t.Fatal(err)
+	}
+	registerPolicyOrderHost(t, c, id)
+	c.mu.Lock()
+	c.epoch, c.state = 1, StateConnected
+	c.mu.Unlock()
+	c.onConnect(nil)
+	select {
+	case <-w.ok:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the drop log was not written, or it blocked on the client lock")
+	}
+}

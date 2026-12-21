@@ -58,13 +58,20 @@ func (c *Client) beginFunctionFrame(f observeFrame) bool {
 		}
 		return true
 	}
+	// Logged after c.mu is released: a log writer may call the client.
+	var dropped string
+	defer func() {
+		if dropped != "" {
+			logDroppedVoid(dropped)
+		}
+	}()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	call := f.invoke
 	if !c.orderedInvokeLiveLocked(call) {
 		// A canceled waiter already has its own context error.
 		if call.id == uuid.Nil {
-			log.Printf("iii: dropped a fire-and-forget call to %q: its timeout passed before the function was registered", call.functionID)
+			dropped = call.functionID
 			c.finishObserveFrameLocked(f, ErrTimeout)
 		} else {
 			c.finishObserveFrameLocked(f, nil)
@@ -517,14 +524,20 @@ func (c *Client) watchHeldVoidLocked(call *orderedInvoke) {
 		call.expiry = time.AfterFunc(time.Until(call.deadline), func() {
 			c.mu.Lock()
 			match := func(held *orderedInvoke) bool { return held == call }
-			if c.holdsLocked(call) {
-				log.Printf("iii: dropped a fire-and-forget call to %q: its timeout passed before the function was registered", call.functionID)
-			}
+			held := c.holdsLocked(call)
 			c.discardHeldPolicyInvokesLocked(match, nil)
 			c.discardOfflineCandidatesLocked(match, nil)
 			c.mu.Unlock()
+			// Not under c.mu: a log writer may call the client.
+			if held {
+				logDroppedVoid(call.functionID)
+			}
 		})
 	}
+}
+
+func logDroppedVoid(functionID string) {
+	log.Printf("iii: dropped a fire-and-forget call to %q: its timeout passed before the function was registered", functionID)
 }
 
 func changedPolicyDefinition(id string) error {
