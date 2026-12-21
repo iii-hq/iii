@@ -1,0 +1,217 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! What the test databases saw in the cases, against the table effects of a function.
+//!
+//! ```text
+//! a table that was read or changed   a type of the function explains it, else an ERROR (judge.rs)
+//! a table effect of the function     a case shows it: the database saw the same access. Else the
+//!                                    function is at most `declared`
+//! ```
+//!
+//! Only what the database saw counts. The check does not say what the function can do with
+//! another parameter, and it reads no SQL.
+
+use std::collections::BTreeSet;
+
+use indexmap::IndexMap;
+
+use super::json::{Json, Obj, py_str};
+use super::judge::{Found, Thing, kind_of};
+use super::run::DbSeen;
+
+/// The host and the port of a database.
+type Address = (String, u16);
+
+/// What the test databases saw at the start, or in the cases of a function.
+#[derive(Clone, Debug, Default)]
+pub struct Databases {
+    /// The databases of the steps: a step has each one of the file.
+    at: BTreeSet<Address>,
+    /// The ones that did not tell of each read of a step.
+    unsure: BTreeSet<Address>,
+    /// The types whose access a database saw.
+    shown: BTreeSet<usize>,
+}
+
+impl Databases {
+    /// Adds a step: what each database saw, and its things with the types that explain them.
+    pub fn add(&mut self, types: &[Found], seen: &[DbSeen], judged: &IndexMap<Thing, Vec<usize>>) {
+        let address = |db: &DbSeen| (db.host.clone(), db.port);
+        let unsure: BTreeSet<Address> = seen
+            .iter()
+            .filter(|db| !db.reads_complete)
+            .map(address)
+            .collect();
+        for (thing, by) in judged {
+            let Thing::Table {
+                access, host, port, ..
+            } = thing
+            else {
+                continue;
+            };
+            if access == "read" && unsure.contains(&(host.clone(), *port)) {
+                continue;
+            }
+            // A write explains the read of its own `WHERE`, and that read is not the write.
+            let same =
+                |t: &usize| types[*t].effect.as_ref().and_then(kind_of) == Some(access.as_str());
+            self.shown.extend(by.iter().copied().filter(same));
+        }
+        self.at.extend(seen.iter().map(address));
+        self.unsure.extend(unsure);
+    }
+
+    pub fn merge(&mut self, other: &Databases) {
+        self.at.extend(other.at.iter().cloned());
+        self.unsure.extend(other.unsure.iter().cloned());
+        self.shown.extend(&other.shown);
+    }
+
+    /// Whether a step showed the effect of the type `t`. None: it is no table of a test
+    /// database (`all`: what they saw in the whole run).
+    pub fn shows(&self, all: &Databases, types: &[Found], t: usize) -> Option<bool> {
+        let effect = types[t].effect.as_ref()?;
+        let tested = effect.contains_key("table") && all.at.contains(&address(effect)?);
+        tested.then(|| self.shown.contains(&t))
+    }
+
+    /// Why a table effect that no case showed keeps its function `declared`, for the author.
+    pub fn not_shown(&self, effect: &Obj) -> String {
+        let at = address(effect).unwrap_or_default();
+        let kind = kind_of(effect).unwrap_or_default();
+        let table = effect.get("table").map(py_str).unwrap_or_default();
+        let place = format!("its table {table} on {}:{}", at.0, at.1);
+        if kind == "read" && self.unsure.contains(&at) {
+            return format!(
+                "the test database did not tell of each read: the read of {place} is not sure"
+            );
+        }
+        let add = match kind {
+            "read" => "reads it",
+            "write" => "writes a row",
+            _ => "deletes a row",
+        };
+        format!("no case showed the {kind} of {place}: add a case that {add}")
+    }
+}
+
+/// The address of an effect in the test: the one of the test when a key gives it.
+fn address(effect: &Obj) -> Option<Address> {
+    let pick = |test: &str, key: &str| effect.get(test).or_else(|| effect.get(key));
+    let Json::Number(port) = pick("test_port", "port")? else {
+        return None;
+    };
+    let host = pick("test_host", "host")?.as_str()?.to_string();
+    Some((host, u16::try_from(port.as_u64()?).ok()?))
+}
+
+/// True when `stated`, the name in a type, is the table `seen`, the name in the catalog
+/// (`orders`, or `shop.orders` outside `public`). SQL reads a name with no quotes in lower case,
+/// and a type can also have it as the catalog does: `Orders` is `orders` or `Orders`, and
+/// `"Orders"` is only `Orders`. A name with no schema is in `public`.
+pub fn same_table(stated: &str, seen: &str) -> bool {
+    let Some(parts) = name_parts(stated) else {
+        return false;
+    };
+    match parts.as_slice() {
+        [name] => name.iter().any(|name| name == seen),
+        [schemas, names] => schemas.iter().any(|schema| {
+            names.iter().any(|name| {
+                (schema == "public" && name == seen) || format!("{schema}.{name}") == seen
+            })
+        }),
+        _ => false,
+    }
+}
+
+/// The parts of a table name in SQL, each with the names that it can be. None: not a name.
+fn name_parts(stated: &str) -> Option<Vec<Vec<String>>> {
+    let mut parts = Vec::new();
+    let mut rest = stated.trim();
+    loop {
+        let after = if let Some(quoted) = rest.strip_prefix('"') {
+            let mut name = String::new();
+            let mut chars = quoted.char_indices().peekable();
+            let end = loop {
+                match chars.next()? {
+                    (_, '"') if chars.peek().is_some_and(|(_, c)| *c == '"') => {
+                        chars.next();
+                        name.push('"');
+                    }
+                    (at, '"') => break at + 1,
+                    (_, c) => name.push(c),
+                }
+            };
+            parts.push(vec![name]);
+            quoted[end..].trim_start()
+        } else {
+            let end = rest.find('.').unwrap_or(rest.len());
+            let name = rest[..end].trim_end();
+            parts.push(vec![name.to_string(), name.to_ascii_lowercase()]);
+            &rest[end..]
+        };
+        if parts.last()?.iter().any(String::is_empty) {
+            return None;
+        }
+        if after.is_empty() {
+            return Some(parts);
+        }
+        rest = after.strip_prefix('.')?.trim_start();
+    }
+}
+
+/// True when an access to `table` is the database's own work and not an effect: a driver
+/// reads the catalogs when it connects, and a long value is in a TOAST table of its table.
+/// A write in a catalog is an effect.
+pub fn not_listed_table(access: &str, table: &str) -> bool {
+    let schema = table.split_once('.').map_or("public", |(schema, _)| schema);
+    schema == "pg_toast"
+        || (access == "read" && matches!(schema, "pg_catalog" | "information_schema"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_table_name_is_read_as_sql_reads_it_or_as_the_catalog_has_it() {
+        for (stated, seen, same) in [
+            ("orders", "orders", true),
+            ("orders", "users", false),
+            ("orders", "orders2", false),
+            // The schema: `public` when the name has none.
+            ("public.orders", "orders", true),
+            (" public . orders ", "orders", true),
+            ("orders", "shop.orders", false),
+            ("shop.orders", "shop.orders", true),
+            ("shop.orders", "orders", false),
+            ("shop.orders", "public.orders", false),
+            // The case: SQL folds a name with no quotes.
+            ("Orders", "orders", true),
+            ("ORDERS", "orders", true),
+            ("Orders", "Orders", true),
+            ("orders", "Orders", false),
+            ("Shop.Orders", "shop.Orders", true),
+            // Quotes: the name as it is.
+            (r#""Orders""#, "Orders", true),
+            (r#""Orders""#, "orders", false),
+            (r#""orders""#, "orders", true),
+            (r#""PUBLIC".orders"#, "orders", false),
+            (r#""Shop"."Order Lines""#, "Shop.Order Lines", true),
+            (r#""a""b""#, r#"a"b"#, true),
+            // Not a name.
+            ("", "", false),
+            ("orders.", "orders", false),
+            (".orders", "orders", false),
+            (r#""orders"#, "orders", false),
+            (r#""orders"x"#, "orders", false),
+            ("shop.public.orders", "orders", false),
+        ] {
+            assert_eq!(same_table(stated, seen), same, "{stated:?} {seen:?}");
+        }
+    }
+}

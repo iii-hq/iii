@@ -118,6 +118,29 @@ the test puts a link to the Node SDK of this tree there. The test runs
 engine of this build, with and without the `interface.json` that the check
 wrote.
 
+## `postgres-e2e`: tables on a test Postgres
+
+`postgres-e2e/orders-pg/` is a worker with one function per answer of `fx::check` about a table. Its
+`cases.json` has a `postgres` fixture, and `cases/orders.sql` makes the table, the rows and the login.
+
+| Function | Its type | What its case does | Grade |
+|----------|----------|--------------------|-------|
+| `get-that-deletes` | `Read` | Deletes the order. | `unknown`, with an ERROR |
+| `get-injectable` | `Read` | Reads the order. The id is in the text of the SQL, and no case has a crafted one. | `confirmed`: the documented limit |
+| `put` | `Write` | Adds an order. | `confirmed` |
+| `delete` | `Delete` | Deletes an order. | `confirmed` |
+| `delete-nothing` | `Delete` | Finds no order. | `declared` |
+
+- `tests/fx_databases.rs` scans this source and checks each grade on runs that carry what the database
+  saw (`databases` of a step), and the other cases of the rule.
+- `node --test postgres-e2e/attacks.test.mjs` runs the code of the worker (`src/orders.ts`) with the
+  setup of its cases on a real Postgres, with no engine: what each function does, the crafted id of
+  `get-injectable`, and what a login and a read-only transaction stop. It starts the server in a
+  container (`docker` or `podman`, an image pinned by its digest) and installs `pg` in a copy of the
+  worker. With no container tool it skips each test and says so. `PG_ADDRESS=<host:port>` and
+  `PGPASSWORD` give it an empty server in place of the container. The ignored test of
+  `fx_databases.rs` runs it too.
+
 ## `fx::generate`
 
 `tests/fx_generate.rs` makes a project of the six interfaces above (`http` as a

@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use iii_fx_scan::{Derived, START};
 use indexmap::{IndexMap, IndexSet};
 
+use super::databases::Databases;
 use super::json::{Json, Obj, dumps_sorted};
 use super::judge::{
     Found, Thing, calls_of, does, flat, kind_of, named, not_seen, reads_of, visible,
@@ -28,7 +29,7 @@ pub const NOTE: &str = "Written by the boundary test. Each effect comes from a t
     not_reached: the lines of the function that no case ran.";
 
 /// After [`NOTE`] in a list with a `not_seen`.
-pub const NOT_SEEN_NOTE: &str = " not_seen: what the check cannot see; the function is at most declared, \
+pub const NOT_SEEN_NOTE: &str = " not_seen: what the check did not see; the function is at most declared, \
     also when the cases ran each line of it.";
 
 /// The grades of an effect, the strongest first.
@@ -937,9 +938,10 @@ fn some_of(texts: &[String]) -> String {
 /// needs no type: the function gets what the called function does (`by`). An
 /// observer reads the event of its source (see [`reads_of`]). A function is
 /// `confirmed` when the cases ran each line of it and the check can see what
-/// each of its own types says (see [`not_seen`]), else `declared`; `laws` are
-/// stated by the author, and no test proves them. A function whose code the
-/// check could not read has an error (see [`unread_faults`]).
+/// each of its own types says (see [`not_seen`]): on a test database, a case
+/// showed each table effect (see [`super::databases`]). Else it is `declared`;
+/// `laws` are stated by the author, and no test proves them. A function whose
+/// code the check could not read has an error (see [`unread_faults`]).
 pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>) {
     let types = &plan.types;
     let mut errors = Vec::new();
@@ -962,14 +964,19 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             .cloned(),
     );
     let empty = super::run::Function::default();
+    let mut tested = Databases::default();
+    for databases in run.functions.values().map(|f| &f.databases) {
+        tested.merge(databases);
+    }
+    tested.merge(&run.start.databases);
     for function_id in &names {
         let is_start = function_id == START;
         let function = run.functions.get(function_id);
-        let (seen, ran) = if is_start {
-            (&run.start.seen, &run.start.ran)
+        let (seen, ran, databases) = if is_start {
+            (&run.start.seen, &run.start.ran, &run.start.databases)
         } else {
             let data = function.unwrap_or(&empty);
-            (&data.seen, &data.ran)
+            (&data.seen, &data.ran, &data.databases)
         };
         let own: Vec<usize> = (0..types.len())
             .filter(|&t| {
@@ -981,10 +988,16 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             })
             .collect();
         let seen_by: HashSet<usize> = seen.values().flatten().copied().collect();
+        // A test database sees the table: there, the connection does not show the effect.
+        let shows = |t: usize| {
+            databases
+                .shows(&tested, types, t)
+                .unwrap_or_else(|| seen_by.contains(&t))
+        };
         let mut effects: Vec<Json> = Vec::new();
         for &t in &own {
             let found = &types[t];
-            let grade = if seen_by.contains(&t) {
+            let grade = if shows(t) {
                 "seen"
             } else if ran.contains(&t) {
                 "ran"
@@ -1091,6 +1104,15 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                     "kind" => "connection", "protocol" => "http", "host" => host.as_str(), "port" => *port,
                     "method" => method.as_str(),
                 },
+                Thing::Table {
+                    access,
+                    table,
+                    host,
+                    port,
+                } => fx_obj! {
+                    "kind" => access.as_str(), "table" => table.as_str(), "host" => host.as_str(),
+                    "port" => *port,
+                },
                 Thing::File { access, path } => {
                     fx_obj! { "kind" => access.as_str(), "file" => path.as_str() }
                 }
@@ -1149,13 +1171,19 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
         if is_start {
             entry.insert("effects".into(), Json::Array(effects));
         } else if let Some(handlers) = &plan.handlers {
-            // What the types of the function say, and the check cannot see: each text once.
+            // What the types of the function say, and the check did not see: each text once.
             let blind: IndexSet<String> = own
                 .iter()
-                .filter_map(|&t| types[t].effect.as_ref().and_then(not_seen))
+                .filter_map(|&t| {
+                    let effect = types[t].effect.as_ref()?;
+                    match databases.shows(&tested, types, t) {
+                        Some(shown) => (!shown).then(|| databases.not_shown(effect)),
+                        None => not_seen(effect),
+                    }
+                })
                 .collect();
             // Confirmed: the test called the function, it knows its lines, each one ran, and
-            // it can see what the function does. What a called function does not show lowers
+            // it saw what the function does. What a called function does not show lowers
             // the chain in the engine, not the grade here.
             let lines = handlers
                 .get(function_id)

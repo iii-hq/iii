@@ -23,6 +23,7 @@
 //! run     the Driver (VMs, or a replay) and the run of the cases
 //! stack   the engine, the sandbox adapter and the client of the check; the records
 //! judge   what a call did, against the types of its function
+//! databases what the test databases saw, against the table effects of a function
 //! list    the list of the worker, and its interface (with `from` items)
 //! source  the files that the interface depends on (`source`), with their hashes
 //! json    an ordered JSON value, and the text of Python's json module
@@ -47,6 +48,7 @@ pub mod boundary;
 pub mod build;
 pub mod builder;
 pub mod clients;
+pub mod databases;
 pub mod error;
 pub mod generate;
 pub mod json;
@@ -178,8 +180,8 @@ pub struct FunctionResult {
     pub stopped: bool,
     /// The lines of each file that no case ran.
     pub not_reached: Value,
-    /// What the check cannot see, one text for each table of a database: the function is at
-    /// most `declared`, and more cases do not change it.
+    /// What the check did not see, one text for each table of a database: the function is at
+    /// most `declared`.
     pub not_seen: Vec<String>,
 }
 

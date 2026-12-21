@@ -248,7 +248,7 @@ pub fn grade_lines(list: &Obj, errors: &[Fault]) -> Vec<String> {
     let mut out = vec![
         format!("== the grade of each function of `{worker}`"),
         "   confirmed: the cases ran each line of the function. declared: a line did not run, \
-         or the check cannot see what the function does to a table (more cases do not help)."
+         or the check did not see what the function does to a table."
             .into(),
     ];
     for (function_id, data) in functions(list) {
@@ -400,7 +400,7 @@ mod tests {
             "            no case ran: main.go:50,53-54",
             "",
             "== the grade of each function of `stock`",
-            "   confirmed: the cases ran each line of the function. declared: a line did not run, or the check cannot see what the function does to a table (more cases do not help).",
+            "   confirmed: the cases ran each line of the function. declared: a line did not run, or the check did not see what the function does to a table.",
             "   declared   stock::reserve           states idempotent: not tested · no case ran main.go:50,53-54",
             "   unknown    stock::count             an ERROR in the check below: interface.json says unknown",
             "   declared   stock::list              its table t is on pg:5432: x",

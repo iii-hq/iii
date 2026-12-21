@@ -31,6 +31,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::databases::Databases;
 use super::error::FxError;
 use super::json::{Json, Obj, py_str};
 use super::judge::{
@@ -625,6 +626,8 @@ pub struct Start {
     pub lines: Option<RanLines>,
     /// The engine refused a second client of the target.
     pub refused: bool,
+    /// What the test databases saw.
+    pub databases: Databases,
 }
 
 /// What the mocks of the cases of a function did.
@@ -649,6 +652,8 @@ pub struct Function {
     pub ran: BTreeSet<usize>,
     pub warnings: Vec<String>,
     pub mocks: Option<MockSums>,
+    /// What the test databases saw.
+    pub databases: Databases,
 }
 
 /// The coverage of the target since its start.
@@ -708,11 +713,14 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
         .collect();
     let ran = started.step.snapshot.as_ref().map(|s| &s.last);
     let (judged, active) = judge(types, &start_types, &seen_of(&started.step, &is_mine), ran);
+    let mut databases = Databases::default();
+    databases.add(types, &started.step.databases, &judged);
     let mut start = Start {
         seen: judged,
         ran: active.into_iter().collect(),
         lines: ran.cloned(),
         refused: false,
+        databases,
     };
     let catalog = driver.catalog(&mine).await?;
     let mut engine = started.step.engine.clone();
@@ -779,6 +787,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                     }
                 }
                 let (judged, active) = judge(types, &own, &seen, ran.as_ref());
+                data.databases.add(types, &step.databases, &judged);
                 add_seen(&mut data.seen, &judged, types);
                 data.ran.extend(active);
                 used = step.used.clone();
@@ -819,6 +828,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             }
             into.lines = lines.iter().map(|(f, n)| (f.clone(), spans(n))).collect();
             into.warnings.extend(data.warnings.iter().cloned());
+            into.databases.merge(&data.databases);
             if let Some(mocks) = &data.mocks {
                 let sums = into.mocks.get_or_insert_with(MockSums::default);
                 sums.given += mocks.given;
