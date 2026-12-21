@@ -354,8 +354,9 @@ fn split_url(url: &str) -> Option<(String, Option<String>, Option<u16>)> {
 
 /// The places of a type whose configuration key has `*`: what the key of each entry gives, else
 /// the default of the type. The entries are those of the configuration that the worker under
-/// test gets: `test` over `real`. None when it has no entry. `read` makes the place of a value,
-/// or says why the value of a key gives none.
+/// test gets: `test` over `real`. None when it has no entry. An entry with no value, of a type
+/// with no default, has no place. `read` makes the place of a value, or says why the value of a
+/// key gives none.
 fn entry_places(
     effect: &Obj,
     real: &Given,
@@ -397,12 +398,30 @@ fn entry_places(
         };
         let value = value_at(&given, "config", &Json::from(key.as_str()));
         let value = if value.is_null() { default } else { &value };
+        if value.is_null() {
+            continue;
+        }
         let place = read(&key, value)?;
         if !places.contains(&place) {
             places.push(place);
         }
     }
     Ok(Some(places))
+}
+
+/// Whether the check knows a place of an effect. It knows none when a key gives the place, the
+/// key has no value in the compose file or in the test, and the type has no default. Nothing that
+/// the test sees is explained by such an effect, and no run proves it.
+pub fn resolved(effect: &Obj) -> bool {
+    if given_by(effect).is_none() {
+        return true;
+    }
+    match effect.get("test_places").and_then(Json::as_array) {
+        Some(places) => !places.is_empty(),
+        None => ["host", "folder", "file"]
+            .iter()
+            .any(|place| effect.get(*place).is_some_and(|value| !value.is_null())),
+    }
 }
 
 /// The host and the port of an effect that names a key. Both are null when the key has no one
@@ -439,8 +458,9 @@ fn no_path(what: &str, key: &str) -> String {
 
 /// Gives its host and its port to each type that names a key in their place.
 /// The list has the address of `real` (the compose file), or the default of the
-/// type; the check uses the address of `test`. A type with no address in either
-/// is not readable. A key with `*` has no one address: the list has the default of the type,
+/// type; the check uses the address of `test`. With no value in either and no
+/// default, the effect keeps its key and has no place (see [`resolved`]); a
+/// value that is no address makes the type not readable. A key with `*` has no one address: the list has the default of the type,
 /// and the check uses the address of each entry (`test_places`).
 pub fn resolve_addresses(types: &mut [Found], real: &Given, test: &Given) {
     for found in types {
@@ -472,14 +492,17 @@ pub fn resolve_addresses(types: &mut [Found], real: &Given, test: &Given) {
                 continue;
             }
         }
-        let value = value_at(real, what, &key);
-        let at_real = if value.is_null() {
-            address_of(effect.get("default").unwrap_or(&Json::Null))
-        } else {
-            address_of(&value)
-        };
-        let at_test = address_of(&value_at(test, what, &key));
-        let Some((host, port)) = at_real.clone().or_else(|| at_test.clone()) else {
+        let mut value = value_at(real, what, &key);
+        if value.is_null() {
+            value = effect.get("default").cloned().unwrap_or(Json::Null);
+        }
+        let in_test = value_at(test, what, &key);
+        let at_test = address_of(&in_test);
+        let Some((host, port)) = address_of(&value).or_else(|| at_test.clone()) else {
+            if value.is_null() && in_test.is_null() {
+                insert_address(effect, None);
+                continue;
+            }
             found.effect = None;
             found.why = no_address(what, &py_str(&key));
             continue;
@@ -531,11 +554,15 @@ pub fn resolve_paths(types: &mut [Found], real: &Given, test: &Given) {
         }
         let value = value_at(real, what, &key);
         let at_test = value_at(test, what, &key);
+        let unset = value.is_null();
         let path = match value {
             Json::String(_) => value,
             _ => effect.get("default").cloned().unwrap_or(Json::Null),
         };
         if path.is_null() && at_test.as_str().is_none() {
+            if unset && at_test.is_null() {
+                continue; // its folder or file stays null: no place
+            }
             found.effect = None;
             found.why = no_path(what, &py_str(&key));
             continue;
@@ -876,13 +903,72 @@ mod tests {
         assert!(!effect.contains_key("test_host"));
     }
 
+    /// A key with no value and no default: the effect stays, with its key and no place, and it
+    /// explains nothing that the test sees.
     #[test]
-    fn a_key_with_no_address_makes_the_type_unreadable() {
+    fn a_key_with_no_value_keeps_the_effect_with_no_place() {
+        let mut types = vec![
+            found(r#"{"kind": "post", "env": "NONE_URL"}"#),
+            found(r#"{"kind": "read", "table": "t", "config": "a.url"}"#),
+            found(r#"{"kind": "write", "file": null, "env": "LOG_FILE"}"#),
+            found(r#"{"kind": "write", "folder": null, "config": "a.dir"}"#),
+            found(r#"{"kind": "post", "config": "dbs.*.url"}"#),
+            found(r#"{"kind": "write", "file": null, "config": "dbs.*.ca"}"#),
+        ];
+        let real = given("{}", r#"{"dbs": {"a": {}, "b": {"url": null}}}"#);
+        resolve_addresses(&mut types, &real, &Given::default());
+        resolve_paths(&mut types, &real, &Given::default());
+        for (found, want) in types.iter().zip([
+            r#"{"kind": "post", "env": "NONE_URL", "host": null, "port": null}"#,
+            r#"{"kind": "read", "table": "t", "config": "a.url", "host": null, "port": null}"#,
+            r#"{"kind": "write", "file": null, "env": "LOG_FILE"}"#,
+            r#"{"kind": "write", "folder": null, "config": "a.dir"}"#,
+            r#"{"kind": "post", "config": "dbs.*.url", "host": null, "port": null}"#,
+            r#"{"kind": "write", "file": null, "config": "dbs.*.ca"}"#,
+        ]) {
+            let effect = found.effect.as_ref().expect("readable");
+            assert_eq!(Json::from(public(effect)), json(want));
+            assert!(!resolved(effect), "{want}");
+            for path in ["", "/", "/tmp/a", "None", "null"] {
+                let seen = super::super::judge::Thing::File {
+                    access: "write".into(),
+                    path: path.into(),
+                };
+                assert!(!super::super::judge::covers(Some(effect), &seen), "{want}");
+            }
+            for host in ["", "None", "null", "localhost"] {
+                assert!(!sees(found, host, 0) && !sees(found, host, 443), "{want}");
+            }
+        }
+        // One entry with a value: the check knows a place.
+        let mut types = vec![found(r#"{"kind": "post", "config": "dbs.*.url"}"#)];
+        let real = given(
+            "{}",
+            r#"{"dbs": {"a": {}, "b": {"url": "http://b.example"}}}"#,
+        );
+        resolve_addresses(&mut types, &real, &Given::default());
+        assert!(resolved(types[0].effect.as_ref().expect("readable")));
+        assert!(sees(&types[0], "b.example", 80));
+        // A place with no key, and a key with a default.
+        for effect in [
+            r#"{"kind": "read", "memory": "m"}"#,
+            r#"{"kind": "post", "env": "A", "default": "http://a", "host": "a", "port": 80}"#,
+        ] {
+            assert!(resolved(json(effect).as_obj().expect("object")));
+        }
+    }
+
+    #[test]
+    fn a_value_with_no_address_makes_the_type_unreadable() {
         let mut types = vec![
             found(r#"{"kind": "post", "env": "NONE_URL"}"#),
             found(r#"{"kind": "post", "config": "a.url"}"#),
         ];
-        resolve_addresses(&mut types, &Given::default(), &Given::default());
+        resolve_addresses(
+            &mut types,
+            &given(r#"{"NONE_URL": "nowhere"}"#, "{}"),
+            &given("{}", r#"{"a": {"url": 1}}"#),
+        );
         assert!(types.iter().all(|t| t.effect.is_none()));
         assert_eq!(
             types[0].why,
@@ -937,7 +1023,11 @@ mod tests {
         let mut types = vec![found(
             r#"{"kind": "write", "file": null, "env": "LOG_FILE"}"#,
         )];
-        resolve_paths(&mut types, &Given::default(), &Given::default());
+        resolve_paths(
+            &mut types,
+            &Given::default(),
+            &given(r#"{"LOG_FILE": 1}"#, "{}"),
+        );
         assert_eq!(
             types[0].why,
             "the env LOG_FILE has no path in the compose file or in the test, and the type has no default"
