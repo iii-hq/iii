@@ -1514,8 +1514,9 @@ async fn an_end_the_adapter_names_fails_with_its_code() {
     assert_eq!(failure.code, "FX_SEAL_MEMORY_LIMIT");
     assert_eq!(
         failure.reason,
-        format!("a [31m{}...", "x".repeat(super::END_TEXT_MAX - 6))
+        format!("a [31m{}...", "x".repeat(super::END_TEXT_MAX - 9))
     );
+    assert_eq!(failure.reason.chars().count(), super::END_TEXT_MAX);
 
     // An unknown code with no text names the code alone.
     let (run, _) = typed_end(

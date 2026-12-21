@@ -1338,7 +1338,7 @@ fn typed_end(code: &str) -> Option<&'static str> {
 }
 
 /// Text of the adapter for one row: its first line, with no control character, at most
-/// [`END_TEXT_MAX`] characters.
+/// [`END_TEXT_MAX`] characters with the `...` of a cut.
 fn one_line(text: &str) -> String {
     let line: String = text
         .lines()
@@ -1349,7 +1349,13 @@ fn one_line(text: &str) -> String {
         .collect();
     let line = line.trim();
     match line.char_indices().nth(END_TEXT_MAX) {
-        Some((at, _)) => format!("{}...", &line[..at]),
+        Some(_) => {
+            let (at, _) = line
+                .char_indices()
+                .nth(END_TEXT_MAX - 3)
+                .unwrap_or_default();
+            format!("{}...", &line[..at])
+        }
         None => line.to_string(),
     }
 }
