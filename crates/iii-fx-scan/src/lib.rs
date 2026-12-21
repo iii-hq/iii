@@ -115,6 +115,7 @@
 
 mod deps;
 mod lang;
+mod local;
 mod scan;
 mod schema;
 mod source;
@@ -129,8 +130,8 @@ use serde::{Deserialize, Serialize};
 pub use deps::{MOST_DEPENDENCIES, path_dependency_folders};
 pub use schema::{Derived, Schemas};
 pub use source::{
-    LANGUAGES, Source, language_of, path_modules, path_modules_declared, source_files, sources,
-    syntax_error,
+    LANGUAGES, LocalFiles, Source, language_of, local_dependency_files, path_modules,
+    path_modules_declared, source_files, sources, syntax_error,
 };
 pub use value::{EFFECT, Effect, Value};
 

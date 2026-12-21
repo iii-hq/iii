@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 use anyhow::{Context, Result, anyhow};
 use regex::Regex;
 
-use crate::deps::path_dependencies;
+use crate::deps::{Found, path_dependencies};
 use crate::lang::{BindingsCache, Held, Id, Key, Lang, Piece, Shapes, Site, Span};
 use crate::schema::Modules;
 use crate::source::{Source, dependency_sources, sources};
@@ -791,7 +791,10 @@ pub(crate) fn scan(
     }
     let own = files.len();
     // The code of the local path dependencies runs in the worker too.
-    let dependencies = path_dependencies(folder)?;
+    let Found {
+        read: dependencies,
+        refused,
+    } = path_dependencies(folder)?;
     let mut crate_of = vec![0; own];
     for (index, dependency) in dependencies.iter().enumerate() {
         let read = dependency_sources(dependency)?;
@@ -1213,6 +1216,25 @@ pub(crate) fn scan(
                 why: format!(
                     "it calls the function that `{}` holds, which the scan does not follow",
                     shortened(&squeeze(&field))
+                ),
+            });
+        }
+    }
+    // A local dependency that the scan cannot read can run in each function:
+    // none of them is read in full.
+    if let Some(first) = refused.iter().min() {
+        let more = match refused.len() - 1 {
+            0 => String::new(),
+            n => format!(" (and {n} more)"),
+        };
+        for id in s.handlers.keys() {
+            unread.push(Unread {
+                file: first.file.clone(),
+                line: first.line,
+                id: Some(id.clone()),
+                why: format!(
+                    "the worker has the local dependency {} that the scan does not read: {}{more}",
+                    first.what, first.why
                 ),
             });
         }

@@ -247,8 +247,8 @@ The door runs only a payload that a trusted key signed for its role (`jail`: `ii
 | A worker with no `cases.json` | `fx::check` answers `FX_BAD_REQUEST` before it starts a VM. |
 | A function with no `interface.json` (a package built before iii fx) | `engine::functions::info` shows no `effects` and no `grade` field. Tiers count it as `unknown`. |
 | A `package://` worker that is not in the compose run of the check | Its `interface.json` is not read: a call to one of its functions is an `unknown` item. |
-| A local path dependency of a Go, JavaScript or Python worker | A warning. Its code is not part of `source`. |
-| A Rust path dependency (a crate of `../crates`) | The scan does not read it. A call or a type in that code is not read. A function that it registers is `unknown`. |
+| A local dependency of a Go, JavaScript or Python worker | The scan reads it in the bounds of a Rust path dependency: in the repository of the worker, at most 64. One that it cannot read makes each function of the worker `unknown`. Its lines are not in the coverage. |
+| A Rust path dependency (a crate of `../crates`) out of the repository of the worker | The scan does not read it, and each function of the worker is `unknown`. |
 | A function that the scan did not find, or whose handler it cannot read; or a function with a line that did not run, in a worker with no effect type or with no item for it | `unknown`, with an ERROR of the function. The check gives no `declared` to code that it did not read. See [The functions of the source](./fx-check#the-functions-of-the-source). |
 | Reads of a file | `fx::check` sees no read of a file, in the scan or in the run. A sealed run refuses a read outside its grants. |
 | Listeners | `fx::check` records no listening socket: a worker that binds a port has no effect for it. |
