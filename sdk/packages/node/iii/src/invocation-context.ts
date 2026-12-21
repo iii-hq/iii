@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
+import type { Span } from '@opentelemetry/api'
 import type { ActivationWire, CallerWire } from './iii-types'
 import type { InvocationContext } from './observe-types'
 
@@ -13,6 +14,8 @@ export type ActiveInvocation = {
   caller?: CallerWire
   activation?: ActivationWire
   observe_depth: number
+  /** Validated W3C parent to forward when no OpenTelemetry propagator is installed. */
+  traceParent?: { header: string; span?: Span }
   /** How many local calls deep this invocation is (0 for one that came over the wire). */
   localDepth?: number
 }
