@@ -6,6 +6,7 @@
 
 pub mod channels;
 pub(crate) mod inbound;
+pub mod origin;
 pub mod rbac_config;
 pub mod rbac_session;
 pub(crate) mod worker_socket;
@@ -208,6 +209,12 @@ pub struct WorkerManagerConfig {
     /// holds the same `(namespace, worker_name)`.
     #[serde(default)]
     pub worker_name_conflict: WorkerNameConflict,
+    /// Browser origins this listener admits. An upgrade without `Origin`
+    /// (every native SDK) is always admitted. Unset, a listener with `rbac`
+    /// admits any origin and one without refuses every origin: see
+    /// [`origin`].
+    #[serde(default)]
+    pub allowed_origins: Option<Vec<origin::AllowedOrigin>>,
 }
 
 /// See [`WorkerManagerConfig::worker_name_conflict`].
@@ -251,6 +258,7 @@ impl Default for WorkerManagerConfig {
             handshake_timeout_ms: default_handshake_timeout_ms(),
             idle_timeout_ms: default_idle_timeout_ms(),
             worker_name_conflict: WorkerNameConflict::default(),
+            allowed_origins: None,
         }
     }
 }
@@ -479,6 +487,10 @@ fn worker_router(state: AppState) -> Router {
         .route("/", get(ws_handler))
         .route("/otel", get(otel_ws_handler))
         .route("/ws/channels/{channel_id}", get(channel_ws_upgrade))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            origin::refuse_unlisted_origin,
+        ))
         .layer(axum::middleware::map_response(advertise_capabilities))
         .with_state(state)
 }
@@ -586,11 +598,16 @@ crate::register_worker!(
 mod tests {
     use super::*;
     use serde_json::json;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
     /// Serves the real worker router on an ephemeral port. Uses `axum::serve`,
     /// not the production hyper loop: `accept_worker_connection` (the
     /// `TCP_NODELAY` half) has its own test.
     async fn serve_worker_router() -> SocketAddr {
+        serve_worker_router_with(WorkerManagerConfig::default()).await
+    }
+
+    async fn serve_worker_router_with(config: WorkerManagerConfig) -> SocketAddr {
         // Engine::new() and the worker connection handler build metrics, which
         // require GLOBAL_METER. Under nextest each test is its own process, so
         // initialize the default (noop) meter here instead of relying on a
@@ -599,7 +616,7 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let state = AppState {
             engine: Arc::new(Engine::new()),
-            config: Arc::new(WorkerManagerConfig::default()),
+            config: Arc::new(config),
             shutdown_rx,
         };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -676,6 +693,83 @@ mod tests {
         assert_eq!(
             advertised(response.headers()),
             Some(ENGINE_CAPABILITY_TCP_NODELAY)
+        );
+    }
+
+    /// Upgrades `path` on `address` with `origin` as the `Origin` header, if
+    /// any, and returns the response status.
+    async fn upgrade_status(address: SocketAddr, path: &str, origin: Option<&str>) -> u16 {
+        let mut request = format!("ws://{address}{path}")
+            .into_client_request()
+            .unwrap();
+        if let Some(origin) = origin {
+            request
+                .headers_mut()
+                .insert(axum::http::header::ORIGIN, origin.parse().unwrap());
+        }
+        match tokio_tungstenite::connect_async(request).await {
+            Ok((_socket, response)) => response.status().as_u16(),
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                response.status().as_u16()
+            }
+            Err(error) => panic!("upgrade of {path} failed: {error:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn listener_without_rbac_refuses_a_browser_origin_on_every_route() {
+        let address = serve_worker_router().await;
+        for path in ["/", "/otel", "/ws/channels/missing?key=bad&dir=read"] {
+            for origin in ["http://127.0.0.1:8000", "https://example.com", "null"] {
+                assert_eq!(
+                    upgrade_status(address, path, Some(origin)).await,
+                    403,
+                    "{path} from {origin}"
+                );
+            }
+        }
+        assert_eq!(upgrade_status(address, "/", None).await, 101);
+        assert_eq!(upgrade_status(address, "/otel", None).await, 101);
+    }
+
+    #[tokio::test]
+    async fn listed_origins_connect_and_the_refusal_keeps_the_capabilities_header() {
+        let config: WorkerManagerConfig =
+            serde_json::from_value(json!({ "allowed_origins": ["http://localhost:5173"] }))
+                .unwrap();
+        let address = serve_worker_router_with(config).await;
+        assert_eq!(
+            upgrade_status(address, "/", Some("http://localhost:5173")).await,
+            101
+        );
+        assert_eq!(
+            upgrade_status(address, "/", Some("http://localhost:5174")).await,
+            403
+        );
+
+        let mut request = format!("ws://{address}/").into_client_request().unwrap();
+        request.headers_mut().insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("https://example.com"),
+        );
+        let tokio_tungstenite::tungstenite::Error::Http(response) =
+            tokio_tungstenite::connect_async(request).await.unwrap_err()
+        else {
+            panic!("expected an HTTP rejection");
+        };
+        assert_eq!(
+            advertised(response.headers()),
+            Some(ENGINE_CAPABILITY_TCP_NODELAY)
+        );
+    }
+
+    #[tokio::test]
+    async fn listener_with_rbac_still_admits_browser_workers() {
+        let config: WorkerManagerConfig = serde_json::from_value(json!({ "rbac": {} })).unwrap();
+        let address = serve_worker_router_with(config).await;
+        assert_eq!(
+            upgrade_status(address, "/otel", Some("https://app.example.com")).await,
+            101
         );
     }
 
