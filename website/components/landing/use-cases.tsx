@@ -10,6 +10,7 @@ import { Reveal } from '@/components/site/reveal'
 import { useDemoPlayback } from '@/hooks/use-demo-playback'
 import { easeOut } from '@/lib/motion'
 import { useCases } from './content'
+import type { pas } from './pas'
 import { Section } from './section'
 import styles from './use-cases.module.css'
 import { HarnessVisual, InfraVisual, PlatformVisual } from './use-cases-demos'
@@ -63,7 +64,8 @@ const CARDS: {
   },
 ]
 
-export function UseCases() {
+export function UseCases({ copy }: { copy?: typeof pas.useCases }) {
+  const cards = copy ? CARDS.map((card) => ({ ...card, copy: copy[card.id] })) : CARDS
   const { ref, running, paused, setPaused, reduce } = useDemoPlayback<HTMLDivElement>()
   const [focused, setFocused] = useState<CardId | null>(null)
   /* The cards behind the focused one pause; the focused one plays on its own clock from the start. */
@@ -77,11 +79,16 @@ export function UseCases() {
 
   return (
     // biome-ignore lint/correctness/useUniqueElementIds: One stable anchor per section on this page.
-    <Section id="use-cases" eyebrow={useCases.eyebrow} title={useCases.title} lede={useCases.subtitle}>
+    <Section
+      id="use-cases"
+      eyebrow={useCases.eyebrow}
+      title={copy?.title ?? useCases.title}
+      lede={copy?.subtitle ?? useCases.subtitle}
+    >
       <Reveal delay={0.1} className="mt-10 lg:mt-14">
         <div ref={ref}>
           <div className={styles.grid}>
-            {CARDS.map((card) => (
+            {cards.map((card) => (
               <article key={card.id} className={styles.card}>
                 <div className={styles.visual}>
                   <card.Visual running={gridRunning} frame={frame} still={reduce} />
@@ -111,7 +118,7 @@ export function UseCases() {
         {focused ? (
           <FocusDialog
             key={focused}
-            card={CARDS.find((card) => card.id === focused) ?? CARDS[0]}
+            card={cards.find((card) => card.id === focused) ?? cards[0]}
             running={!paused && !reduce}
             frame={frame}
             still={reduce}

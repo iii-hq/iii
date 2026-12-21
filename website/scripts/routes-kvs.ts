@@ -16,6 +16,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import { experimentKeys } from "./experiments"
 
 export interface KvsEntry {
   Key: string
@@ -132,7 +133,10 @@ export function diff(desired: KvsEntry[], current: KvsEntry[]): KvsOps {
   const desiredKeys = new Set(desired.map((e) => e.Key))
   return {
     Puts: desired.filter((e) => currentByKey.get(e.Key) !== e.Value),
-    Deletes: current.filter((e) => !desiredKeys.has(e.Key)).map((e) => ({ Key: e.Key })),
+    // Operators own rollout weights and kill switches; deployment owns readiness.
+    Deletes: current
+      .filter((e) => !e.Key.startsWith("experiment:") && !desiredKeys.has(e.Key))
+      .map((e) => ({ Key: e.Key })),
   }
 }
 
@@ -171,6 +175,7 @@ function main(): void {
   const isPage = (p: string) => existsSync(`${docsDir}/${p}.mdx`) || existsSync(`${docsDir}/${p}/index.mdx`)
   const desired = [
     ...desiredRoutes(listFiles(distDir)),
+    ...experimentKeys(distDir),
     ...docsRoutes(JSON.parse(readFileSync(docsJson, "utf8")), isPage),
   ]
 

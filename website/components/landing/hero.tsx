@@ -23,7 +23,9 @@ async function installTabs(): Promise<InstallTab[]> {
   )
 }
 
-export async function Hero() {
+type HeroText = { headline: readonly string[]; subtitle: string; copy: string; updates: string }
+
+export async function Hero({ copy = hero }: { copy?: HeroText }) {
   const tabs = await installTabs()
   return (
     // biome-ignore lint/correctness/useUniqueElementIds: The page has one hero and this is its public anchor.
@@ -41,7 +43,7 @@ export async function Hero() {
               delay={0.15}
               className="text-center text-[clamp(1.75rem,9.4vw,2.75rem)] leading-[1.06] tracking-[-0.02em] sm:text-[clamp(2.25rem,5vw,4.25rem)] sm:leading-[1.04]"
             >
-              {hero.headline.map((line) => (
+              {copy.headline.map((line) => (
                 <span key={line} className="block whitespace-nowrap">
                   {line}
                 </span>
@@ -52,7 +54,7 @@ export async function Hero() {
             {/* One paragraph, two tones: the description in muted, the doc's subtitle in the foreground so the value
                 line still reads as the point. 16px at every size; the description runs on from the subtitle on the same line. */}
             <p className="mx-auto max-w-[560px] text-pretty text-center text-[16px] text-muted-foreground leading-[1.6] tracking-[-0.005em]">
-              <span className="text-foreground">{hero.subtitle}</span> {hero.copy}
+              <span className="text-foreground">{copy.subtitle}</span> {copy.copy}
             </p>
           </Reveal>
           {/* The install block is the hero's only call to action: one command, nothing to click through. */}
@@ -65,7 +67,7 @@ export async function Hero() {
           delay={0.2}
           className="mt-6 flex w-full max-w-[680px] flex-col items-start gap-3 px-1 sm:flex-row sm:items-center sm:justify-between"
         >
-          <p className="font-sans text-[13px] text-muted-foreground">{hero.updates}</p>
+          <p className="font-sans text-[13px] text-muted-foreground">{copy.updates}</p>
           <EmailSignup className="sm:max-w-[340px]" />
         </Reveal>
       </div>

@@ -599,3 +599,62 @@ test('www host redirects before any KVS lookup (host check wins)', async () => {
   assert.ok(isRedirect(result))
   assert.equal(locationOf(result), 'https://iii.dev/pricing')
 })
+
+const rollout = { id: 'hero-v1', enabled: true, weights: { control: 40, short: 60 } }
+const ready = JSON.stringify({ path: '/', variants: ['control', 'short'] })
+
+function split(config, draw, event = buildEvent('/', 'iii.dev')) {
+  const store = { 'experiment:/': JSON.stringify(config), 'ready:hero-v1': ready }
+  const run = new Function('cf', 'Math', source + '\nreturn handler;')(
+    { kvs: () => ({ get: async (key) => store[key] }) }, { random: () => draw },
+  )
+  return run(event)
+}
+
+test('published viewer request fits the CloudFront function byte limit', () => {
+  const code = rawSource.split('\n').filter((line) => !line.trim().startsWith('//')).join('\n')
+  assert.ok(Buffer.byteLength(code) <= 10240, `${Buffer.byteLength(code)} bytes`)
+})
+
+test('weighted boundary, sticky choice and zero-weight withdrawal', async () => {
+  assert.equal((await split(rollout, 0.399)).uri, '/variants/hero-v1/control.html')
+  assert.equal((await split(rollout, 0.4)).uri, '/variants/hero-v1/short.html')
+  const visit = () => {
+    const event = buildEvent('/', 'iii.dev', { ref: { value: 'docs' } })
+    event.request.cookies['__Host-iii-hero-v1'] = { value: 'short' }
+    return event
+  }
+  const result = await split(rollout, 0, visit())
+  assert.equal(result.uri, '/variants/hero-v1/short.html')
+  assert.equal(result.querystring.ref.value, 'docs')
+  assert.equal((await split({ ...rollout, weights: { control: 100, short: 0 } }, 0, visit())).uri, '/variants/hero-v1/control.html')
+})
+
+test('invalid readiness or fractional weights cannot select an arm', async () => {
+  for (const variants of [['control', 'control'], ['short', 'control'], ['control']]) {
+    const run = makeHandler({
+      'experiment:/': JSON.stringify({ ...rollout, weights: { control: 50, short: 50 } }),
+      'ready:hero-v1': JSON.stringify({ path: '/', variants }),
+    })
+    assert.equal((await run(buildEvent('/', 'iii.dev'))).uri, '/')
+  }
+  assert.equal((await split({ ...rollout, weights: { control: 40.5, short: 59.5 } }, 0)).uri, '/')
+  for (const header of ['rsc', 'next-router-prefetch']) {
+    const event = buildEvent('/', 'iii.dev')
+    event.request.headers[header] = { value: '1' }
+    assert.equal((await split(rollout, 0, event)).uri, '/')
+  }
+})
+
+test('malformed, missing, disabled or ineligible experiments do not change normal routing', async () => {
+  for (const config of [null, { ...rollout, enabled: false }, { ...rollout, weights: { control: 99, short: 0 } },
+    { ...rollout, id: 'missing' }, { ...rollout, weights: { control: 50, bad: 50 } }]) {
+    assert.equal((await split(config, 0)).uri, '/')
+  }
+  const bot = buildEvent('/', 'iii.dev')
+  bot.request.headers['user-agent'] = { value: 'Googlebot' }
+  assert.equal((await split(rollout, 0, bot)).uri, '/')
+  assert.equal((await handler(buildEvent('/variants/hero-v1/short.html', 'iii.dev'))).statusCode, 404)
+  const page = makeHandler({ '/manifesto': '/manifesto.html', 'experiment:/manifesto': JSON.stringify(rollout), 'ready:hero-v1': ready })
+  assert.equal((await page(buildEvent('/manifesto', 'iii.dev'))).uri, '/manifesto.html')
+})

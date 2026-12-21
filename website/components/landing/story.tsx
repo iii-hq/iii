@@ -24,7 +24,8 @@ import { ReactPreview } from './story-react'
 import { useStoryPlayback } from './use-story-playback'
 
 /** Explanations lead on the left; the active chapter's system or observability preview sits on the right. */
-export function Story() {
+export function Story({ copy = story }: { copy?: typeof story }) {
+  const chapters = STORY_STEPS.map(({ id }) => ({ id, ...copy[id] }))
   const headingId = useId()
   const [stage, setStage] = useState<StoryStage>('compose')
   const [visibleChapters, setVisibleChapters] = useState<Partial<Record<StoryStage, boolean>>>({})
@@ -65,14 +66,14 @@ export function Story() {
               as the section reaches the top, instead of after the intro has scrolled away. */}
           <div className={styles.chapters}>
             <header className={styles.intro}>
-              <p className={styles.eyebrow}>{story.eyebrow}</p>
+              <p className={styles.eyebrow}>{copy.eyebrow}</p>
               <PixelHeading id={headingId} className={styles.introTitle}>
-                {story.title}
+                {copy.title}
               </PixelHeading>
-              <p className={styles.introCopy}>{story.description}</p>
+              <p className={styles.introCopy}>{copy.description}</p>
             </header>
             <ol>
-              {STORY_STEPS.map((chapter) => {
+              {chapters.map((chapter) => {
                 const active = chapter.id === stage
                 const chapterBeat = active ? beat : lastStoryBeat(chapter.id)
                 return (
@@ -90,7 +91,7 @@ export function Story() {
           <div className={styles.desktopGraph}>
             <div className={styles.stickyGraph}>
               <nav aria-label="Explore CODER" className={styles.chapterNav}>
-                {STORY_STEPS.map((chapter) => (
+                {chapters.map((chapter) => (
                   <a
                     key={chapter.id}
                     href={`#coder-${chapter.id}`}
@@ -138,15 +139,15 @@ export function Story() {
         {/* The recap: one line, then the five chapters as links back to where each one plays. */}
         <div className={styles.summary}>
           <div className={styles.summaryHead}>
-            <p className={styles.eyebrow}>{story.summary.title}</p>
-            <p className={styles.summaryLine}>{story.summary.subtitle}</p>
+            <p className={styles.eyebrow}>{copy.summary.title}</p>
+            <p className={styles.summaryLine}>{copy.summary.subtitle}</p>
           </div>
           <a href="#proof" className={styles.summaryLink}>
             See it in an agent runtime
             <ArrowRightIcon aria-hidden strokeWidth={1.75} className={styles.summaryArrow} />
           </a>
           <ol className={styles.recap}>
-            {STORY_STEPS.map((chapter) => (
+            {chapters.map((chapter) => (
               <li key={chapter.id}>
                 <a href={`#coder-${chapter.id}`} onClick={() => enterChapter(chapter.id)}>
                   <span className={styles.recapTop}>

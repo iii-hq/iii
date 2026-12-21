@@ -37,12 +37,24 @@ resource "aws_cloudfront_key_value_store" "routes" {
   comment = "Pretty-URL → .html map for the redirects function; data synced by deploy-website.yml, not Terraform"
 }
 
+locals {
+  # Drop comment-only lines to keep the published source below 10 KB.
+  viewer_code = join("\n", [for line in split("\n", file("${path.module}/cloudfront_functions/redirects.js")) : line if !startswith(trimspace(line), "//")])
+}
+
 resource "aws_cloudfront_function" "redirects" {
   name    = "iii-website-prod-redirects"
   runtime = "cloudfront-js-2.0"
   comment = "viewer-request (default behavior only): www->apex, pretty-URL rewrite via KVS, real 404"
   publish = true
-  code    = file("${path.module}/cloudfront_functions/redirects.js")
+  code    = local.viewer_code
+
+  lifecycle {
+    precondition {
+      condition     = length(base64encode(local.viewer_code)) <= 4 * ceil(10240 / 3)
+      error_message = "Viewer-request function exceeds the CloudFront 10 KB limit."
+    }
+  }
 
   key_value_store_associations = [aws_cloudfront_key_value_store.routes.arn]
 }

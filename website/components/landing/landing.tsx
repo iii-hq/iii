@@ -9,6 +9,7 @@ import { LiveDemo } from './live-demo'
 import { Numbers } from './numbers'
 import { Overview } from './overview'
 import { Ownership } from './ownership'
+import type { pas } from './pas'
 import { Proof } from './proof'
 import { wideContainer } from './section'
 import { getPageStats } from './stats'
@@ -19,22 +20,22 @@ const faqLink =
   'text-foreground underline decoration-line-strong underline-offset-4 transition-colors hover:decoration-foreground focus-visible:outline-2 focus-visible:outline-foreground focus-visible:outline-offset-2 rounded-sm'
 
 /** The iii.dev landing page: one iii graph that grows as the page scrolls. */
-export async function Landing() {
+export async function Landing({ copy }: { copy?: typeof pas }) {
   const stats = await getPageStats()
   return (
     <>
       <SiteHeader />
       <main>
-        <Hero />
+        <Hero copy={copy?.hero} />
         {/* Use cases and Numbers lead, right under the hero: what you can build, then how fast it runs (2026-10-08). */}
-        <UseCases />
-        <Numbers />
-        <Overview />
+        <UseCases copy={copy?.useCases} />
+        <Numbers copy={copy?.numbers} />
+        <Overview copy={copy?.overview} />
         {/* Ownership sits before the Live demo: the 2026-10-05 sync moved it up as a top-level value prop. */}
         <Ownership stats={stats} />
-        <LiveDemo />
-        <Story />
-        <Proof />
+        <LiveDemo copy={copy?.demo} />
+        <Story copy={copy?.story} />
+        <Proof copy={copy?.proof} />
         <Faq
           container={wideContainer}
           lede={
@@ -53,7 +54,7 @@ export async function Landing() {
         />
         {/* Contributors sit between the FAQ and the close: the people already building it, then "get started". */}
         <Contributors stars={stats.stars} />
-        <FinalCta />
+        <FinalCta copy={copy?.finalCta} />
       </main>
       <Footer container={wideContainer} />
     </>
