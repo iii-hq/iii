@@ -38,7 +38,10 @@ export default function App() {
           const observer = worker.observe(EngineSources.FUNCTIONS_CHANGED, target)
           setObservation(observer.state)
           const unsubscribe = observer.onStateChange((state) => {
-            if (!signal.aborted) setObservation(state)
+            if (signal.aborted) return
+            setObservation(state)
+            // Include changes between the connection snapshot and observer activation.
+            if (state === 'active') void refresh()
           })
           const off = worker.addConnectionStateListener((state) => {
             if (state === 'connected') void refresh()

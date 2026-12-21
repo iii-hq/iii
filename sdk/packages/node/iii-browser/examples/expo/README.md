@@ -1,7 +1,8 @@
 # A foreground worker for Expo
 
 This example lists the number of functions visible to the app. It registers a
-callback for changes and reads a fresh snapshot when the socket reconnects.
+callback for changes and reads a fresh snapshot on connection and whenever
+the observer becomes active.
 Each foreground session has its own worker and callback name, so a second
 device or a slow disconnect cannot take over another session's callback.
 
@@ -61,11 +62,17 @@ try {
 [React Native 0.88.2](https://unpkg.com/react-native@0.88.2/Libraries/WebSocket/WebSocket.js)
 declares `bufferedAmount` but never sets it. On React Native sockets with no
 finite count, the SDK allows at most 1 MiB or 1,024 frames per writer, whichever
-comes first. Even awaited sends consume this allowance. There is no drain
+comes first. Queued writes count immediately, even before the socket opens.
+Even awaited sends consume this allowance. There is no drain
 notification to restore it. A write that would exceed it fails with
-`STREAM_CLOSED` and aborts the channel before sending that write. For larger
-uploads use bounded parts and wait for the receiving function to acknowledge
-each part before starting the next.
+`STREAM_CLOSED` and aborts the channel before sending that write.
+
+For larger uploads, use a **new stream for each bounded part**. Close that
+stream and wait for the receiving function to acknowledge the complete part
+before starting the next. Acknowledgement does not reset a writer's allowance.
+A successful write or close alone cannot confirm delivery. The sender can
+finish before learning that a slow receiver aborted. Only acknowledge a part
+after consuming it to a clean end and verifying its expected length.
 
 The same limits apply to **unread queued** frames per reader. Reading frees
 space. Overflow closes the socket and raises `STREAM_ABORTED` after the

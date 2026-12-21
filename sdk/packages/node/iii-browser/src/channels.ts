@@ -142,10 +142,19 @@ export class ChannelWriter {
     this.url = buildChannelUrl(engineWsBase, ref.channel_id, ref.access_key, 'write')
   }
 
+  /** Reserve before the output queue retains the payload. Only native sockets need this early open. */
+  prepare(data: Uint8Array | string): Uint8Array | string | undefined {
+    if (globalThis.navigator?.product !== 'ReactNative') return data
+    this.ensureConnected()
+    if (!this.budget) return data
+    const frames = typeof data === 'string' ? 1 : Math.max(1, Math.ceil(data.byteLength / FRAME_SIZE))
+    if (!this.budget.reserve(data, frames)) return undefined
+    // A small view can pin a much larger backing buffer or change size while queued.
+    return typeof data === 'string' ? data : new Uint8Array(data)
+  }
+
   /** Sends `data` in binary frames; resolves once the socket took the last one. */
   writeBinary(data: Uint8Array): Promise<void> {
-    const error = this.reserve(data, Math.max(1, Math.ceil(data.byteLength / FRAME_SIZE)))
-    if (error) return Promise.reject(error)
     if (data.byteLength <= FRAME_SIZE) return this.send(copyOf(data))
     const parts: Promise<void>[] = []
     for (let offset = 0; offset < data.byteLength; offset += FRAME_SIZE) {
@@ -156,8 +165,7 @@ export class ChannelWriter {
 
   /** Sends one text frame; resolves once the socket took it. */
   writeText(text: string): Promise<void> {
-    const error = this.reserve(text, 1)
-    return error ? Promise.reject(error) : this.send(text)
+    return this.send(text)
   }
 
   /** Ends the stream cleanly; resolves once the socket closed. */
@@ -174,19 +182,10 @@ export class ChannelWriter {
     return this.ending
   }
 
-  // Check the entire write before copying or sending any of its frames.
-  private reserve(data: Uint8Array | string, frames: number): Error | undefined {
-    if (this.failure) return this.failure
-    if (this.ending) return streamClosedError('the stream was already closed')
-    this.ensureConnected()
-    if (this.budget && !this.budget.reserve(data, frames)) {
-      const reason = 'React Native stream exceeded the unconfirmed write limit'
-      void this.abort(reason).catch(() => undefined)
-      return streamClosedError(reason)
-    }
-  }
-
   private send(data: ArrayBuffer | string): Promise<void> {
+    if (this.failure) return Promise.reject(this.failure)
+    if (this.ending) return Promise.reject(streamClosedError('the stream was already closed'))
+    this.ensureConnected()
     const run = this.tail.then(() => this.transmit(data))
     this.tail = run.catch(() => undefined)
     return run

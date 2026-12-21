@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { inputFromRef, outputFromRef } from '../src/call-streams'
+import { InputStream, inputFromRef, outputDone, outputFromRef, pumpStream } from '../src/call-streams'
 import { ABORT_CLOSE_CODE } from '../src/channels'
 import { FakeSocket, lastSocket, settle } from './observe-fake-engine'
 
@@ -24,6 +24,58 @@ describe('React Native channel limits', () => {
     vi.stubGlobal('WebSocket', NativeSocket)
   })
   afterEach(() => vi.unstubAllGlobals())
+
+  it('rejects excess submissions before the handshake and aborts after the admitted prefix', async () => {
+    class ConnectingSocket extends FakeSocket {
+      constructor(url: string) {
+        super(url)
+        Reflect.deleteProperty(this, 'bufferedAmount')
+      }
+    }
+    vi.stubGlobal('WebSocket', ConnectingSocket)
+    const out = output()
+    const backing = new Uint8Array(limit * 2)
+    const prefix = backing.subarray(0, limit - 4)
+    prefix[0] = 7
+    const writes = [out.write(prefix), out.send('é')]
+    prefix[0] = 9
+    const refused = [out.write('x'), out.send('late'), out.write('')].map((write) => write.catch((error) => error.code))
+    const closed = out.close()
+    await settle()
+    const ws = lastSocket()
+    expect(ws.sentRaw).toHaveLength(0)
+    expect(await Promise.race([Promise.all(refused), settle()])).toEqual(Array(3).fill('STREAM_CLOSED'))
+
+    ws.simulateOpen()
+    await Promise.all(writes)
+    await settle()
+    expect(ws.sentRaw).toHaveLength(17)
+    expect(new Uint8Array(ws.sentRaw[0] as ArrayBuffer)[0]).toBe(7)
+    expect(ws.sentRaw[16]).toBe('"é"')
+    expect(ws.closeCode).toBe(ABORT_CLOSE_CODE)
+    ws.simulateClose(ABORT_CLOSE_CODE)
+    await expect(closed).rejects.toMatchObject({ code: 'STREAM_CLOSED' })
+    await expect(outputDone(out)).rejects.toMatchObject({ code: 'STREAM_ABORTED' })
+  })
+
+  it('counts split frames once and bounds pumped sources too', async () => {
+    const out = output()
+    const prefix = Array.from({ length: 1022 }, () => out.write(''))
+    const split = out.write(new Uint8Array(65537))
+    await expect(out.send(null)).rejects.toMatchObject({ code: 'STREAM_CLOSED' })
+    await Promise.all([...prefix, split])
+    await settle()
+    expect(lastSocket().sentRaw).toHaveLength(1024)
+    expect(lastSocket().closeCode).toBe(ABORT_CLOSE_CODE)
+    lastSocket().simulateClose(ABORT_CLOSE_CODE)
+
+    const pump = pumpStream(InputStream.from([new Uint8Array(limit), 'extra']), output())
+    await expect(pump).rejects.toMatchObject({ code: 'STREAM_CLOSED' })
+    await settle()
+    expect(lastSocket().sentRaw).toHaveLength(16)
+    expect(lastSocket().closeCode).toBe(ABORT_CLOSE_CODE)
+    lastSocket().simulateClose(ABORT_CLOSE_CODE)
+  })
 
   it('aborts before exceeding the unconfirmed byte limit, including UTF-8 JSON', async () => {
     const out = output()

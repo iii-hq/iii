@@ -46,6 +46,7 @@ type FrameSource = { next(): Promise<ChannelItem | null>; cancel(): Promise<void
 
 /** Where the frames of an output stream go. */
 type FrameSink = {
+  prepare?(data: Uint8Array | string): Uint8Array | string | undefined
   write(chunk: Uint8Array): Promise<void>
   send(text: string): Promise<void>
   close(): Promise<void>
@@ -88,6 +89,7 @@ type OutputState = {
   over?: boolean
   end?: Promise<void>
   failure?: unknown
+  overflow?: Error
   chain: Promise<unknown>
   /** Operations started on the sink and not settled yet (a write the sink holds under backpressure). */
   inflight: number
@@ -695,7 +697,7 @@ export class OutputStream {
     } catch (error) {
       return handled(Promise.reject(error))
     }
-    return handled(enqueue(st, (sink) => sink.write(bytes)))
+    return handled(enqueueFrame(st, bytes))
   }
 
   /** Sends one JSON message (`JSON.stringify(message)`) in a text frame. Resolves when it was accepted. */
@@ -712,11 +714,12 @@ export class OutputStream {
     }
     if (text === undefined) return handled(Promise.reject(new TypeError('the message is not JSON-serializable')))
     st.used = true
-    return handled(enqueue(st, (sink) => sink.send(text)))
+    return handled(enqueueFrame(st, text))
   }
 
   /**
-   * Ends the stream: the reader sees its end after everything written before.
+   * Ends the stream after queued writes. Completion does not confirm receipt:
+   * a slow React Native reader can overflow even after the writer closes.
    * A stream that never opened is opened, so the reader sees an empty stream.
    * Idempotent; writing afterwards fails.
    */
@@ -805,6 +808,7 @@ function abortOutput(st: OutputState, text: string): Promise<void> {
 
 function refusal(st: OutputState): Error | undefined {
   if (st.transferred) return transferredError()
+  if (st.overflow) return st.overflow
   if (st.sinkFailure) return sinkClosedError(st.sinkFailure)
   if (st.ended) return streamClosedError(`the stream was already ${st.ended === 'closed' ? 'closed' : 'aborted'}`)
   return undefined
@@ -814,12 +818,35 @@ function sinkOf(st: OutputState): FrameSink {
   if (st.sink) return st.sink
   const writer = new ChannelWriter(st.binding?.wsBase ?? '', st.ref as StreamChannelRef)
   st.sink = {
+    prepare: (data) => writer.prepare(data),
     write: (chunk) => writer.writeBinary(chunk),
     send: (text) => writer.writeText(text),
     close: () => writer.close(),
     abort: (reason) => writer.abort(reason),
   }
   return st.sink
+}
+
+// Reject excess submissions immediately, even while earlier writes wait for the handshake.
+// Only the abort goes behind those writes. No rejected payload enters the queue.
+function overflowOutput(st: OutputState): Error {
+  const reason = 'React Native stream exceeded the unconfirmed write limit'
+  const error = streamClosedError(reason)
+  st.overflow = error
+  st.chain = st.chain.then(() => {
+    st.failure ??= error
+    st.settleDone(new StreamAbortedError(reason))
+    void sinkOf(st).abort(reason).catch(noop)
+  })
+  return error
+}
+
+async function enqueueFrame(st: OutputState, data: Uint8Array | string): Promise<void> {
+  if (st.overflow) throw st.overflow
+  const sink = sinkOf(st)
+  const frame = sink.prepare ? sink.prepare(data) : data
+  if (frame === undefined) throw overflowOutput(st)
+  return enqueue(st, (target) => (typeof frame === 'string' ? target.send(frame) : target.write(frame)))
 }
 
 /** Runs `op` after the operations before it, so frames keep their order. */
@@ -1091,13 +1118,7 @@ export async function pumpStream(input: InputStream, output: OutputStream): Prom
     }
     if (item === null) break
     try {
-      if (item.type === 'binary') {
-        const bytes = item.value
-        await enqueue(ost, (sink) => sink.write(bytes))
-      } else {
-        const text = item.value
-        await enqueue(ost, (sink) => sink.send(text))
-      }
+      await enqueueFrame(ost, item.value)
     } catch (error) {
       await cancelInput(ist, false).catch(noop)
       // A sink of this process that failed: the pump fails with that (STREAM_ABORTED, the sink's error its cause).
