@@ -60,7 +60,7 @@ const START_TIMEOUT: Duration =
     Duration::from_millis(SEAL_ARM_DEADLINE_MS - CALL_TIMEOUT_MS - READY_MARGIN_MS);
 /// The adapter's own bound on a sealed `worker::stop` (revoke, reap, drain). It does not use
 /// `grace_ms`.
-const ADAPTER_SEALED_STOP: Duration = Duration::from_secs(15);
+const ADAPTER_SEALED_STOP: Duration = crate::sandbox::ADAPTER_VM_STOP_GRACE;
 /// The adapter waits up to this long for the reap before it answers `worker::seal-events` of a
 /// run that ended.
 const ADAPTER_REAP_WAIT_MS: u64 = 30_000;

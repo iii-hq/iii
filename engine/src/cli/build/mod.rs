@@ -591,7 +591,8 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
 /// The compose file with each published `path://` container a `package://` one at its exact
 /// version, without `scripts.build`, `scripts.run` and `runtime` (iii cloud refuses all three on a
 /// package: the bundle's manifest carries the start command and the base image); every other
-/// field is kept.
+/// field is kept. A sealed container (`fx.sealed`) keeps all three: compose refuses a sealed
+/// worker without its VM declaration (`FX_SEALED_NEEDS_VM`, `VM_SCRIPTS_MISSING`).
 fn publish_compose(
     text: &str,
     built: &BuiltFrom,
@@ -605,6 +606,15 @@ fn publish_compose(
             .ok_or_else(|| CliError::failed(format!("{key} is not in the compose file")))?;
         container.insert("worker".into(), format!("package://{name}").into());
         container.insert("version".into(), version.as_str().into());
+        let sealed = container
+            .get("fx")
+            .and_then(|fx| fx.get("sealed"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        // A sealed container keeps its whole VM declaration: compose refuses it without one.
+        if sealed {
+            continue;
+        }
         container.remove("runtime");
         if let Some(scripts) = container.get_mut("scripts").and_then(Value::as_mapping_mut) {
             scripts.remove("build");
@@ -729,6 +739,56 @@ containers:
         assert!(doc["engine"].get("workers").is_some());
         assert!(out.starts_with("# Written by `iii build --publish`"));
         assert_eq!(BuiltFrom::parse(&out), Some(built));
+    }
+
+    #[test]
+    fn a_sealed_container_keeps_its_vm_declaration_when_published() {
+        let text = "\
+containers:
+  orders:
+    worker: path://./orders
+    fx: {sealed: true}
+    runtime:
+      base_image: node:22-slim
+    scripts:
+      build: iii call sandbox::build worker=orders
+      run: iii call sandbox::start worker=orders
+  plain:
+    worker: path://./plain
+    fx: {sealed: false}
+    scripts:
+      run: node index.js
+";
+        let published = BTreeMap::from([
+            (
+                "orders".to_string(),
+                ("@acme/orders".to_string(), "1.0.0".to_string()),
+            ),
+            (
+                "plain".to_string(),
+                ("@acme/plain".to_string(), "1.0.0".to_string()),
+            ),
+        ]);
+        let built = BuiltFrom {
+            source: "worker-compose.yaml".into(),
+            compose_sha256: "aa".into(),
+            lock_sha256: "none".into(),
+            commit: None,
+        };
+        let out = publish_compose(text, &built, &published).unwrap();
+        let doc: Value = serde_yaml::from_str(&out).unwrap();
+        let orders = &doc["containers"]["orders"];
+        assert_eq!(orders["fx"]["sealed"], Value::from(true));
+        assert_eq!(
+            orders["scripts"]["run"],
+            Value::from("iii call sandbox::start worker=orders")
+        );
+        assert_eq!(
+            orders["scripts"]["build"],
+            Value::from("iii call sandbox::build worker=orders")
+        );
+        assert_eq!(orders["runtime"]["base_image"], Value::from("node:22-slim"));
+        assert!(doc["containers"]["plain"].get("scripts").is_none());
     }
 
     #[test]
