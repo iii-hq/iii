@@ -58,6 +58,21 @@ test('no literal defaults, examples, metadata or stream credentials appear in ge
   }
 })
 
+test('identify unavailable functions without requiring a namespace or copying unknown error text', () => {
+  for (const [error, reason] of [
+    ['forbidden', 'forbidden'],
+    ['not_found', 'not_found'],
+    ['DO_NOT_EMIT', 'unavailable'],
+  ]) {
+    const batch = clips()
+    batch.functions.push({ function_id: 'clips::gone', error })
+    assert.throws(() => catalog(batch), { message: `clips::gone: ${reason}` })
+  }
+  const batch = clips()
+  delete batch.functions[1].namespace
+  assert.throws(() => catalog(batch), { message: 'clips::on-ready: Invalid namespace' })
+})
+
 test('reject missing contracts, ambiguous names, unrepresentable schemas and source injection', () => {
   for (const mutate of [
     (entry) => {
@@ -65,9 +80,6 @@ test('reject missing contracts, ambiguous names, unrepresentable schemas and sou
     },
     (entry) => {
       entry.namespace = 'bad$namespace'
-    },
-    (entry) => {
-      entry.error = 'forbidden'
     },
     (entry) => {
       delete entry.request_schema

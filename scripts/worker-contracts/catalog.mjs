@@ -44,16 +44,13 @@ function nullableValue(schema) {
 
 function project(entry, declare) {
   const { function_id: id, namespace, args_format: args, request_schema: request, response_schema: response } = entry
-  requireShape(
-    typeof id === 'string' && /^[a-zA-Z][a-zA-Z0-9]*(?:(?:::|_|-)[a-zA-Z0-9]+)+$/.test(id) && id.includes('::'),
-    'Invalid function id',
-  )
+  if (Object.hasOwn(entry, 'error')) {
+    throw new Error(['forbidden', 'not_found'].includes(entry.error) ? entry.error : 'unavailable')
+  }
   requireShape(typeof namespace === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(namespace), 'Invalid namespace')
   requireShape(
-    !Object.hasOwn(entry, 'error') &&
-      [undefined, true, false].includes(entry.private) &&
-      [undefined, true, false].includes(entry.observable),
-    'Unavailable or malformed function',
+    [undefined, true, false].includes(entry.private) && [undefined, true, false].includes(entry.observable),
+    'Invalid function flags',
   )
   const call = !entry.private
   const name = pascal(id)
@@ -194,12 +191,20 @@ export function catalog(batch) {
     'IiiException',
   ])
   return batch.functions
-    .map((entry) => {
-      requireShape(object(entry), 'Invalid function entry')
-      return project(entry, (name) => {
-        requireShape(name.length <= 160 && !names.has(name), 'Generated name collision or excessive length')
-        names.add(name)
-      })
+    .map((entry, index) => {
+      const id = entry?.function_id
+      requireShape(
+        typeof id === 'string' && /^[a-zA-Z][a-zA-Z0-9]*(?:(?:::|_|-)[a-zA-Z0-9]+)+$/.test(id) && id.includes('::'),
+        `Invalid function id at batch index ${index}`,
+      )
+      try {
+        return project(entry, (name) => {
+          requireShape(name.length <= 160 && !names.has(name), 'Generated name collision or excessive length')
+          names.add(name)
+        })
+      } catch (error) {
+        throw new Error(`${id}: ${error.message}`, { cause: error })
+      }
     })
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
 }
