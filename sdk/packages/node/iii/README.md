@@ -87,6 +87,12 @@ intercepts the call with `middleware_function_id`, the engine invokes the
 middleware without the incoming parent. A trace header on the response
 does not show that the target received it.
 
+The engine can still record spans when SDK tracing is off. With
+[parent-based sampling](../../../../engine/src/workers/observability/README.md#advanced-sampling),
+the engine follows the forwarded sampling decision for child spans.
+`max_traces_per_second` limits root sampling decisions, so it does not cap
+the total number of spans recorded downstream.
+
 Keep private data out of baggage. Set `III_DISABLE_TRACE_PAYLOADS=1` on Node
 workers to omit input and output events from their handler spans.
 
