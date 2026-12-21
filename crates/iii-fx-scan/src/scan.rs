@@ -15,11 +15,12 @@ use std::sync::LazyLock;
 use anyhow::{Context, Result, anyhow};
 use regex::Regex;
 
+use crate::access::Places;
 use crate::deps::{Found, path_dependencies};
 use crate::lang::{BindingsCache, Held, Id, Key, Lang, Piece, Shapes, Site, Span};
 use crate::schema::Modules;
 use crate::source::{Source, dependency_sources, sources};
-use crate::tree::{N, keyed, last_part, squeeze, text, unquote, within};
+use crate::tree::{N, keyed, last_part, squeeze, starts_upper, text, unquote, within};
 use crate::value::{Defined, Definition, read_laws, read_type, statement};
 use crate::{Bindings, Call, HELPER_STEPS, Inferred, Observer, START, Scan, Type, Unread};
 
@@ -73,7 +74,7 @@ fn enclosing_function<'a>(node: N<'a>, lang: Lang) -> Option<N<'a>> {
 }
 
 /// Inside a Rust `mod tests`, `mod test` or `#[cfg(test)]` module: test code, not the worker's.
-fn in_tests(node: N) -> bool {
+pub(crate) fn in_tests(node: N) -> bool {
     let mut parent = node.parent();
     while let Some(p) = parent {
         if p.kind() == "mod_item" && crate::source::is_test_module(p) {
@@ -195,6 +196,8 @@ struct Scanner<'a> {
     /// For each crate, the crates whose code its code can name: itself and
     /// its path dependencies, in turn. The worker (0) names each one.
     sees: Vec<HashSet<usize>>,
+    /// The files that hold the module of each file (see [`Places`]).
+    places: Option<Places>,
     /// The crates that define a trait of this name.
     traits: HashMap<String, HashSet<usize>>,
     definitions: HashMap<Key, Vec<At<'a>>>,
@@ -226,6 +229,7 @@ impl<'a> Scanner<'a> {
             constants: vec![HashMap::new()],
             crate_of: vec![0; files.len()],
             sees: vec![HashSet::from([0])],
+            places: None,
             traits: HashMap::new(),
             definitions: HashMap::new(),
             calls_by_key: HashMap::new(),
@@ -258,6 +262,60 @@ impl<'a> Scanner<'a> {
             return (Some(constant), "constant");
         }
         (None, "not known")
+    }
+
+    /// The names that a Rust `use .. as ..` gives to the code of the worker: the
+    /// modules (`use iii_config_client as config_client`) in `modules`, and each
+    /// one in `shapes.renamed` with the names it has there. For each file, as
+    /// `use super::*` and `use crate::config_client` take the name of another one.
+    fn read_renames(&mut self) {
+        let mut renames = Vec::new();
+        for (file, &root) in self.roots.iter().enumerate() {
+            if self.langs[file] == Lang::Rust {
+                renames.extend(crate::lang::renames(root));
+            }
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (name, path) in &renames {
+                let (Some(first), Some(last)) = (path.first(), path.last()) else {
+                    continue;
+                };
+                let ours = ["crate", "self", "super"].contains(&first.as_str())
+                    || starts_upper(first)
+                    || self.modules.contains(first);
+                if !ours {
+                    continue;
+                }
+                changed |= self.modules.insert(name.clone());
+                let mut names = self.shapes.renamed.get(last).cloned().unwrap_or_default();
+                names.insert(last.clone());
+                let known = self.shapes.renamed.entry(name.clone()).or_default();
+                for name in names {
+                    changed |= known.insert(name);
+                }
+            }
+        }
+    }
+
+    /// Whether `x.f(..)` in `file`, with this number of arguments (None: not
+    /// known), can be a call of the Rust method `definition` of `to`, as rustc
+    /// sees it (see [`crate::access`]): the scan does not know the type of `x`.
+    fn can_call(
+        &self,
+        file: usize,
+        arguments: Option<usize>,
+        to: usize,
+        definition: N,
+    ) -> bool {
+        let same_number = arguments
+            .zip(crate::access::parameters(definition))
+            .is_none_or(|(arguments, parameters)| arguments == parameters);
+        same_number
+            && self.places.as_ref().is_none_or(|places| {
+                places.sees(file, to, crate::access::access(definition))
+            })
     }
 
     /// Whether code in `file` can call the definition `definition` of `to`: a
@@ -495,10 +553,10 @@ impl<'a> Scanner<'a> {
     ///                                         parameter of its function: one id for each caller of
     ///                                         the function; a handler that is a parameter of the
     ///                                         function is the caller's call, as a helper's
-    /// self.id, let Self { id, .. } = self     a field of `self`: each value that the code gives the
-    ///                                         field of that type in the crate of the registration
-    ///                                         (see `field_values`), each one read as above; the
-    ///                                         handler is the registration's
+    /// self.id, let Self { id, .. } = self     a field of `self`, or of a parameter by its type: each
+    /// spec.id, with `spec: &Spec`             value that the code gives the field of that type in the
+    ///                                         crate of the registration (see `field_values`), each
+    ///                                         one read as above; the handler is the registration's
     /// ```
     ///
     /// So `ConsoleUi::new("state")`, which sets the field to
@@ -526,8 +584,30 @@ impl<'a> Scanner<'a> {
                 handler_parameter(handler, lang).is_some_and(|name| params.contains(&name));
             return Some(self.rust_values(file, value, from_caller));
         }
-        let (owner, field) = crate::lang::self_field(value)?;
+        let (owner, field) = crate::lang::typed_field(value)?;
+        let mut ids = self.field_ids(file, &owner, &field, &mut HashSet::new());
+        if !ids.unknown.is_empty() {
+            // The registration has an id that the scan cannot read.
+            ids.unknown = vec![(file, call)];
+        }
+        Some(ids)
+    }
+
+    /// The ids of the field `field` of the type `owner`, for code in `file`. A
+    /// value that is a field of another type is the ids of that field:
+    /// `Spec { function_id: self.function_id.clone() }`. `seen`: the fields
+    /// that the scan reads already.
+    fn field_ids(
+        &self,
+        file: usize,
+        owner: &str,
+        field: &str,
+        seen: &mut HashSet<(String, String)>,
+    ) -> Ids<'a> {
         let mut ids = Ids::default();
+        if !seen.insert((owner.to_string(), field.to_string())) {
+            return ids;
+        }
         // The values of the type in the crate of the registration: another crate
         // can have a type of the same name.
         for (value_file, &root) in self.roots.iter().enumerate() {
@@ -536,21 +616,20 @@ impl<'a> Scanner<'a> {
             {
                 continue;
             }
-            for value in crate::lang::field_values(root, &owner, &field) {
+            for value in crate::lang::field_values(root, owner, field) {
                 if in_tests(value) {
                     continue;
                 }
-                let read = self.rust_values(value_file, value, false);
+                let inner = self.langs[value_file].unwrap(Some(value)).unwrap_or(value);
+                let read = match crate::lang::typed_field(inner) {
+                    Some((owner, field)) => self.field_ids(value_file, &owner, &field, seen),
+                    None => self.rust_values(value_file, value, false),
+                };
                 ids.found.extend(read.found);
-                // The registration has an id that the scan cannot read.
-                if !read.unknown.is_empty()
-                    && !ids.unknown.iter().any(|&(f, n)| f == file && n.same(call))
-                {
-                    ids.unknown.push((file, call));
-                }
+                ids.unknown.extend(read.unknown);
             }
         }
-        Some(ids)
+        ids
     }
 
     /// The ids of the Rust expression `value`: a fixed text or a constant; a
@@ -647,13 +726,14 @@ impl<'a> Scanner<'a> {
         self.handler_spans.contains(&span_of(file, node))
     }
 
-    /// The names that a node calls or names, without going into the nodes that `stop` gives.
+    /// The names that a node calls or names, without going into the nodes that `stop`
+    /// gives; of a Rust call, with its number of arguments when the scan knows it.
     fn references(
         &self,
         file: usize,
         node: N<'a>,
         stop: &dyn Fn(usize, N<'a>) -> bool,
-    ) -> HashSet<Key> {
+    ) -> HashSet<(Key, Option<usize>)> {
         let lang = self.langs[file];
         let mut out = HashSet::new();
         let mut todo = vec![node];
@@ -668,7 +748,11 @@ impl<'a> Scanner<'a> {
             {
                 continue;
             }
-            out.extend(lang.reference_keys(current, file, &self.cache, &self.shapes));
+            let keys = lang.reference_keys(current, file, &self.cache, &self.shapes);
+            if !keys.is_empty() {
+                let arguments = crate::access::arguments(current);
+                out.extend(keys.into_iter().map(|key| (key, arguments)));
+            }
             todo.extend(current.children());
         }
         out
@@ -684,15 +768,16 @@ impl<'a> Scanner<'a> {
                 continue;
             }
             out.push((file, node));
-            for name in self.references(file, node, stop) {
-                todo.extend(
-                    self.definitions
-                        .get(&name)
-                        .into_iter()
-                        .flatten()
-                        .filter(|&&(to, definition)| self.can_name(file, to, definition))
-                        .copied(),
-                );
+            for (name, arguments) in self.references(file, node, stop) {
+                let named: Vec<At> = (self.definitions.get(&name).into_iter().flatten())
+                    .filter(|&&(to, definition)| self.can_name(file, to, definition))
+                    .copied()
+                    .collect();
+                let can_call = |&(to, definition): &At| self.can_call(file, arguments, to, definition);
+                // `x.f()` can be a method of any type, also of a crate that the scan does
+                // not read. A name or a path that the scan finds is one of its functions.
+                let sure = matches!(name, Key::Method(_)) || named.iter().any(can_call);
+                todo.extend(named.into_iter().filter(|at| !sure || can_call(at)));
             }
         }
         out
@@ -853,6 +938,8 @@ pub(crate) fn scan(
     for dependency in &dependencies {
         s.modules.extend(dependency.names.iter().cloned());
     }
+    s.read_renames();
+    s.places = Some(Places::new(&files, &s.roots, &s.crate_of));
     // What lets an object hold a free function: the keys of the definitions need it.
     // The SDK gets the handler of a registration: no object of the worker holds it. Not
     // when the worker has its own `register_function` or `fn` (it can keep the handler),

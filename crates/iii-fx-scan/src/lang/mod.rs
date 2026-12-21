@@ -14,10 +14,10 @@ pub(crate) use javascript::string_value;
 pub(crate) use python::imports as python_imports;
 pub(crate) use python::nfkc as python_name;
 mod rust;
-pub(crate) use rust::{Piece, field_values, format_pieces, impl_trait_path, self_field};
+pub(crate) use rust::{Piece, field_values, format_pieces, impl_trait_path, renames, typed_field};
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use anyhow::Result;
@@ -92,6 +92,9 @@ pub(crate) struct Shapes {
     pub(crate) members: HashSet<Span>,
     /// Python: each name in a class body, and in no function of it.
     pub(crate) class_body: HashSet<Span>,
+    /// Rust: the names of the worker's code that a `use .. as ..` renames, by
+    /// the new name: `Kept` of `use crate::notes::Store as Kept` is `Store`.
+    pub(crate) renamed: HashMap<String, BTreeSet<String>>,
 }
 
 /// Each node under `root`, with its parent and the nearest node of the kinds
@@ -372,7 +375,7 @@ impl Lang {
         shapes: &Shapes,
     ) -> Vec<Key> {
         match self {
-            Lang::Rust => rust::reference_keys(node, file, cache),
+            Lang::Rust => rust::reference_keys(node, file, cache, &shapes.renamed),
             _ if node.is(&[
                 "identifier",
                 "property_identifier",

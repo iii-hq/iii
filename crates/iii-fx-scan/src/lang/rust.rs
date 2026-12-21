@@ -6,7 +6,7 @@
 
 //! Rust.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::LazyLock;
 
@@ -150,7 +150,8 @@ pub(crate) fn impl_trait_path(node: N) -> Option<String> {
 
 // A name finds a function by how the code calls it, as rustc does:
 //   f(x)       a free function, or a closure: Fn(f)
-//   x.f()      a method of any type, as a trait object can be any: Method(f)
+//   x.f()      a method of any type, as a trait object can be any: Method(f);
+//              not a function with no `self`, which only a path calls
 //   T::f(x)    the function f of `impl T`; Self is the impl around: Path(T, f)
 // So `Vec::new()` or a variable named `update` finds no function of the worker.
 pub(super) fn definition_keys(node: N) -> Vec<Key> {
@@ -166,8 +167,11 @@ pub(super) fn definition_keys(node: N) -> Vec<Key> {
                     .is_some_and(|item| item.is(&["impl_item", "trait_item"]))
         });
     if in_impl {
-        let owner = impl_of(node);
-        return vec![Key::Method(name.clone()), Key::Path(owner, name)];
+        let by_path = Key::Path(impl_of(node), name.clone());
+        if !has_self(node) {
+            return vec![by_path];
+        }
+        return vec![Key::Method(name), by_path];
     }
     vec![Key::Fn(name)]
 }
@@ -241,7 +245,31 @@ fn macro_keys(node: N) -> Vec<Key> {
     }
 }
 
-pub(super) fn reference_keys(node: N, file: usize, cache: &BindingsCache) -> Vec<Key> {
+/// The keys of a name, and of the names that a `use .. as ..` of the worker
+/// gives it (see [`renames`]).
+pub(super) fn reference_keys(
+    node: N,
+    file: usize,
+    cache: &BindingsCache,
+    renamed: &HashMap<String, BTreeSet<String>>,
+) -> Vec<Key> {
+    let mut keys = written_keys(node, file, cache);
+    for key in keys.clone() {
+        match key {
+            Key::Fn(name) => {
+                keys.extend(renamed.get(&name).into_iter().flatten().cloned().map(Key::Fn));
+            }
+            Key::Path(Some(owner), name) => keys.extend(
+                (renamed.get(&owner).into_iter().flatten())
+                    .map(|owner| path_key(owner, name.clone(), node)),
+            ),
+            _ => {}
+        }
+    }
+    keys
+}
+
+fn written_keys(node: N, file: usize, cache: &BindingsCache) -> Vec<Key> {
     match node.kind() {
         "scoped_identifier" => {
             let parent = node.parent();
@@ -428,6 +456,41 @@ fn resolved(node: N, path: &[String]) -> Vec<String> {
         }
     }
     path.to_vec()
+}
+
+/// Each new name of a `use path as name` or an `extern crate path as name`,
+/// with its path: (`config_client`, `["iii_config_client"]`). Not the names in
+/// a module of tests.
+pub(crate) fn renames(root: N) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    for node in root.walk() {
+        let mut names = HashMap::new();
+        match node.kind() {
+            "use_declaration" => {
+                if let Some(argument) = node.field("argument") {
+                    uses(argument, &[], &mut names, &mut Vec::new());
+                }
+            }
+            "extern_crate_declaration" => {
+                names.insert(text(node.field("alias")), parts(node.field("name")));
+            }
+            _ => continue,
+        }
+        if crate::scan::in_tests(node) {
+            continue;
+        }
+        for (name, mut path) in names {
+            path.retain(|part| !part.is_empty());
+            // `use my_ui::{self as config_client}`
+            if path.len() > 1 && path.last().is_some_and(|last| last == "self") {
+                path.pop();
+            }
+            if !["", "_"].contains(&name.as_str()) && path.last().is_some_and(|p| *p != name) {
+                out.push((name, path));
+            }
+        }
+    }
+    out
 }
 
 fn joined(prefix: &[String], rest: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -920,10 +983,70 @@ pub(crate) fn format_pieces(node: N) -> Option<Vec<Piece>> {
     Some(out)
 }
 
+/// The type of the parameter `name` of `function`, through references and
+/// `Arc`, `Rc` and `Box`: `Spec` of `spec: &Arc<Spec>`. None when the function
+/// binds the name again, or the type is no name (`impl Trait`, a tuple).
+fn parameter_type(function: N, name: &str) -> Option<String> {
+    let parameter = function
+        .field("parameters")?
+        .named()
+        .into_iter()
+        .find(|p| text(p.field("pattern")) == name)?;
+    let bound = function
+        .walk()
+        .filter(|n| {
+            n.is(&["identifier", "shorthand_field_identifier"])
+                && n.text() == name
+                && n.parent().is_some_and(|p| {
+                    p.kind().ends_with("_pattern")
+                        || p.kind() == "closure_parameters"
+                        || p.field("pattern").is_some_and(|pattern| pattern.same(*n))
+                })
+        })
+        .count();
+    if bound != 1 {
+        return None;
+    }
+    let mut written = parameter.field("type")?;
+    loop {
+        written = match written.kind() {
+            "reference_type" => written.field("type")?,
+            "generic_type"
+                if type_name(Some(written))
+                    .is_some_and(|name| ["Arc", "Rc", "Box"].contains(&name.as_str())) =>
+            {
+                *written.field("type_arguments")?.named().first()?
+            }
+            "type_identifier" | "scoped_type_identifier" | "generic_type" => {
+                return type_name(Some(written));
+            }
+            _ => return None,
+        };
+    }
+}
+
+/// The field that an id expression is: of `self` (see [`self_field`]), or of a
+/// parameter of the function around, by its written type: `spec.function_id`
+/// of `spec: &Spec` is (Spec, function_id).
+pub(crate) fn typed_field(expression: N) -> Option<(String, String)> {
+    if let Some(found) = self_field(expression) {
+        return Some(found);
+    }
+    let value = expression
+        .field("value")
+        .filter(|v| expression.kind() == "field_expression" && v.kind() == "identifier")?;
+    let mut function = expression.parent();
+    while let Some(f) = function.filter(|f| f.kind() != "function_item") {
+        function = f.parent();
+    }
+    let owner = parameter_type(function?, &value.text())?;
+    Some((owner, text(expression.field("field"))))
+}
+
 /// The field of `self` that an id expression is, in the function around it:
 /// `self.id`, or a name that a pattern on `self` binds (`let Self { id, .. } = self;`).
 /// Its type is the `impl` around: (the type, the field).
-pub(crate) fn self_field(expression: N) -> Option<(String, String)> {
+fn self_field(expression: N) -> Option<(String, String)> {
     let function = {
         let mut up = expression.parent();
         while let Some(p) = up.filter(|p| p.kind() != "function_item") {
@@ -1004,8 +1127,8 @@ pub(crate) fn self_field(expression: N) -> Option<(String, String)> {
 
 /// The values that the code gives the field `field` of the type `owner`: in a
 /// struct expression `owner { field: value }` (`Self { .. }` in its `impl`),
-/// and in `self.field = value` in its `impl`. A shorthand `owner { field }` gives
-/// the name `field`.
+/// and in `x.field = value`, where `self` is of the `impl` around and another
+/// `x` can be of any type. A shorthand `owner { field }` gives the name `field`.
 pub(crate) fn field_values<'a>(root: N<'a>, owner: &str, field: &str) -> Vec<N<'a>> {
     let mut out = Vec::new();
     for node in root.walk() {
@@ -1032,10 +1155,9 @@ pub(crate) fn field_values<'a>(root: N<'a>, owner: &str, field: &str) -> Vec<N<'
                 else {
                     continue;
                 };
-                if left.field("value").is_some_and(|v| v.kind() == "self")
-                    && text(left.field("field")) == field
-                    && impl_of(node).as_deref() == Some(owner)
-                {
+                let other = left.field("value").is_some_and(|v| v.kind() == "self")
+                    && impl_of(node).as_deref() != Some(owner);
+                if text(left.field("field")) == field && !other {
                     out.extend(node.field("right"));
                 }
             }

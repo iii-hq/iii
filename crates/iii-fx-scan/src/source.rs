@@ -360,7 +360,7 @@ fn default_root(name: &str) -> bool {
 }
 
 /// The attributes of an item: the `#[...]` items before it.
-fn attributes(item: N) -> Vec<N> {
+pub(crate) fn attributes(item: N) -> Vec<N> {
     let mut out = Vec::new();
     let mut before = item.prev_sibling();
     while let Some(node) = before {

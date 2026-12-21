@@ -113,6 +113,7 @@
 //! reference. `scan.py` finds a local function by its bare name, also from a
 //! member call; this crate does not (see above).
 
+mod access;
 mod deps;
 mod lang;
 mod local;
