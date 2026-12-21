@@ -66,7 +66,7 @@ check ended.
 | `cases`       | integer | The cases of the function. `0` when `relinked`.                                                                                       |
 | `stopped`     | boolean | A call of a case failed after a refused connection, or after a request that no mock answered.                                         |
 | `not_reached` | object  | The lines of the function that did not run in the run of the worker: `{ "<file>": "<line ranges>" }`.                                 |
-| `not_seen`    | array   | What the check cannot see, one text for each table (see below). Not empty: at most `declared`. `[]` when `relinked`.                  |
+| `not_seen`    | array   | What the check cannot see, one text for each table (see below). Not empty: at most `declared`.                                        |
 
 `grade` and `not_reached` read the coverage of the whole run of the worker: its start and each case.
 A line of the function that ran only at the start counts as run.
@@ -77,7 +77,10 @@ there`. The check sees the connection to the host and the port, and not the SQL 
 function is at most `declared`, also when each line ran: more cases do not change the grade. The
 report and `list` have the same text; `interface.json` has only the grade. These add no text:
 
-- A `get` or a `post` effect: a mock sees the method.
+- A `get` or a `post` effect: an `http` mock sees the method. With no mock of the request, or over
+  `https` (the mock gets only the start of TLS), the check sees the connection to the host and the
+  port, and not the method. The function can still be `confirmed`. See
+  [Limits of the detection](./fx-known-limits#limits-of-the-detection).
 - A `connect` effect: it states nothing of reads and writes.
 - An effect of a called function: the caller keeps its own grade, and the engine takes the lowest
   grade of the chain.
@@ -129,12 +132,13 @@ change to the key changes the hash of `iii.worker.yaml` in `source`. A folder wi
 | `full` is `false`, the file has `source` and `build`, each hash of `source` is the hash of its file now, and `build` is the block of `iii.worker.yaml` now | The relink           |
 | Any other case, or two `interface.json` of the run have one called function                                                                                | The run of the cases |
 
-The relink keeps each key, each grade, and each own item of the file. It makes each `from` item
-again, as the run does (see [An item](#an-item)), from the `interface.json` of the other workers of
-the compose file and of the `package://` workers of the run. A call to a function that no file has,
-and that has no `from` item in the file, is a function that the engine hosts: no item. Each text of
-the `errors` of a function stays an ERROR. No engine, adapter, VM, or jail starts. A grade that an
-older iii wrote stays too: `full=true` runs the cases, and gives the grade of this iii.
+The relink keeps each key, each grade, and each own item of the file, except for one grade: a
+`confirmed` of a function that has a `not_seen` (an older iii wrote it) becomes `declared`. It makes
+each `from` item again, as the run does (see [An item](#an-item)), from the `interface.json` of the
+other workers of the compose file and of the `package://` workers of the run. A call to a function
+that no file has, and that has no `from` item in the file, is a function that the engine hosts: no
+item. Each text of the `errors` of a function stays an ERROR. No engine, adapter, VM, or jail
+starts. `full=true` runs the cases, and gives each grade of this iii.
 
 ## The worker folder
 
@@ -789,6 +793,8 @@ A case:
 - A `tcp` mock answers when the bytes received start with its `request` and no mock before it in the
   case can still match. With no more bytes in 3 s, the first mock whose `request` the bytes start
   with answers.
+- A connection to a mock closes when its run ends. The next use must connect again, and the run of
+  that use records it.
 - A request that starts in one run and ends in the next is not answered and not recorded.
 
 ## Worker kinds
