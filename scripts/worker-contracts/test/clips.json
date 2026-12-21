@@ -1,0 +1,39 @@
+{
+  "functions": [
+    {
+      "function_id": "clips::open",
+      "namespace": "default",
+      "observable": false,
+      "request_schema": {
+        "type": "object",
+        "properties": { "clip_id": { "type": "string" }, "preview": { "type": "boolean" } },
+        "required": ["clip_id"]
+      },
+      "response_schema": {
+        "type": "object",
+        "properties": { "audio": { "$ref": "#/definitions/InputStream" }, "length": { "type": "integer" } },
+        "required": ["audio", "length"],
+        "definitions": { "InputStream": { "type": "object", "x-iii-stream": "read" } },
+        "x-iii-error-codes": ["CLIP_MISSING", "CLIP_EXPIRED"]
+      }
+    },
+    {
+      "function_id": "clips::on-ready",
+      "namespace": "default",
+      "private": true,
+      "args_format": {
+        "type": "object",
+        "properties": { "folder": { "type": "string" } },
+        "required": ["folder"]
+      },
+      "request_schema": {
+        "type": "object",
+        "properties": {
+          "clip_id": { "type": "string" },
+          "labels": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["clip_id", "labels"]
+      }
+    }
+  ]
+}

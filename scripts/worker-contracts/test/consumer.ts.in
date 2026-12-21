@@ -1,0 +1,29 @@
+import type { IIIClient, InputStream } from 'iii-sdk'
+import { ClipsOnReady, type ClipsOnReadyEvent, ClipsOpen, type ClipsOpenFailure } from './workers'
+
+export async function consume(client: IIIClient) {
+  client.registerFunction('app::accept', (event: ClipsOnReadyEvent) => event.input.labels)
+  const observer = ClipsOnReady.observe(client, 'app::accept', { folder: 'inbox' })
+  try {
+    const { audio } = await ClipsOpen.call(client, { clip_id: 'one' })
+    const stream: InputStream = audio
+    return stream
+  } catch (error) {
+    const failure: ClipsOpenFailure | undefined = ClipsOpen.failure(error)
+    if (failure === 'CLIP_MISSING') return
+    throw error
+  } finally {
+    await observer.dispose()
+  }
+}
+
+export function invalid(client: IIIClient) {
+  // @ts-expect-error clip_id is required
+  ClipsOpen.call(client, { preview: true })
+  // @ts-expect-error the event is private
+  ClipsOnReady.call(client, { clip_id: 'one', labels: [] })
+  // @ts-expect-error folder is a string
+  ClipsOnReady.observe(client, 'app::accept', { folder: 1 })
+  // @ts-expect-error the stream function is not observable
+  ClipsOpen.observe(client, 'app::accept')
+}
