@@ -784,10 +784,7 @@ mod tests {
             }
         );
         assert_eq!(image.key(), "rust-1.95.0");
-        assert_eq!(
-            image.reference(),
-            "docker.io/library/rust:1.95.0-bookworm"
-        );
+        assert_eq!(image.reference(), "docker.io/library/rust:1.95.0-bookworm");
         assert_eq!(RustImage::of(Some("1.97")).tag, "1.97");
     }
 
