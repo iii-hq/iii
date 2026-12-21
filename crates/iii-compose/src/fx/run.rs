@@ -487,6 +487,8 @@ pub struct Plan {
     /// Warnings of the source of the target: a local path dependency, a file
     /// of the library older than the interface of a called worker.
     pub warnings: Vec<String>,
+    /// ERRORs of the build of the target, each one of each function.
+    pub faults: Vec<String>,
     /// The `fn` definitions of JavaScript and TypeScript of the target whose
     /// id is the name of the function: the run must register each id.
     pub inferred: Vec<Inferred>,
@@ -993,6 +995,7 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
     if run.start.refused {
         errors.push(Fault::all(refused_text(&plan.name)));
     }
+    errors.extend(plan.faults.iter().map(Fault::all));
     warnings.extend(plan.warnings.iter().cloned());
     warnings.extend(renamed(&plan.inferred, &run.mine));
     let (owners, mut hosted) = if plan.has_source() {
@@ -1304,5 +1307,17 @@ mod tests {
             mocks.new_lines,
             BTreeMap::from([("w.ts".to_string(), BTreeSet::from([2, 6]))])
         );
+    }
+
+    #[test]
+    fn an_error_of_the_build_makes_each_function_unknown() {
+        let plan = Plan {
+            name: "w".into(),
+            faults: vec!["the build reads a.md".into()],
+            ..Plan::default()
+        };
+        let checked = futures::executor::block_on(check(&plan, &mut Lines(vec![]))).expect("check");
+        assert_eq!(checked.errors, [Fault::all("the build reads a.md")]);
+        assert_eq!(checked.grade_of("w::a", "declared".into()), "unknown");
     }
 }

@@ -267,6 +267,8 @@ pub struct Built {
     /// The image of the worker's VM, when the build gives one: the image of
     /// the builder of a Rust worker.
     pub image: Option<String>,
+    /// Rust: the paths of the project that rustc read, as its `.d` files have them.
+    pub reads: Vec<PathBuf>,
 }
 
 /// What the read of the coverage needs ([`iii_fx_coverage::HostCoverage::new`]).
@@ -666,6 +668,7 @@ pub async fn build(host: Host, request: &Request, temp: &Path) -> Result<Built, 
         coverage,
         log: log.path,
         image: None,
+        reads: Vec::new(),
     })
 }
 

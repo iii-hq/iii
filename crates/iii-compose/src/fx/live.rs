@@ -1211,6 +1211,7 @@ mod tests {
                     coverage: None,
                     log: root.join("build.log"),
                     image: None,
+                    reads: vec![],
                 };
                 assert!(checked.library.is_some(), "the library of the project");
                 let alias = aliases(&checked, &HashMap::new())
@@ -1330,6 +1331,7 @@ mod tests {
                 coverage: None,
                 log: root.join("build.log"),
                 image: None,
+                reads: vec![],
             };
             Worker::built(member, &built, None, None)
         };

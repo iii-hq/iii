@@ -4,32 +4,55 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! The files out of a Rust package that its code includes by a literal path:
+//! The files that the code of a Rust package includes by a literal path:
 //! `include_str!("../../kits/a.md")`. The build reads them, and `source` has them.
 //!
-//! Not: test code; a path that a macro makes (`concat!`); a file out of the
-//! repository of the package (the nearest folder with a `.git`), behind a link,
-//! or with a hidden name or a name of `NOT_SOURCE` on its path in the
-//! repository. When nothing else uploads such a file, rustc fails and names it.
+//! Not: test code; a path that a macro makes (`concat!`); the output of a build
+//! in a `dist` folder of the package; a file that [`Refused`] gives the reason of.
+//! A build that reads another file of the project is an ERROR: see
+//! [`super::source::unlisted`].
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use ignore::gitignore::GitignoreBuilder;
+use iii_fx_coverage::ARCHIVE_BUDGET;
 use tree_sitter::{Node, Parser};
 
 use super::build::NOT_SOURCE;
 use super::error::FxError;
 use super::source::lexical;
 
-/// The files out of `package` (a canonical folder) that its Rust files `rust`
-/// include, as canonical paths.
-pub(crate) fn included(package: &Path, rust: &[PathBuf]) -> Result<BTreeSet<PathBuf>, FxError> {
-    let mut out = BTreeSet::new();
-    let git = |dir: &&Path| fs::symlink_metadata(dir.join(".git")).is_ok();
-    let Some(repository) = package.ancestors().find(git) else {
-        return Ok(out);
-    };
+/// The folder of the output of a build in a package, as of the UI of a worker.
+pub(crate) const OUTPUT: &str = "dist";
+
+/// What the Rust files of a package include by a literal path.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Included {
+    /// The files of the upload and of `source`, as canonical paths.
+    pub files: BTreeSet<PathBuf>,
+    pub refused: Vec<Refused>,
+}
+
+/// An included file that its include does not put in the upload or in `source`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    /// The path in the code: `../../.env`.
+    pub literal: String,
+    pub path: PathBuf,
+    /// The reason: `git ignores it`.
+    pub why: String,
+}
+
+/// The includes of the Rust files `rust` of `package` (a canonical folder). For an
+/// `upload`, a file out of a package in no repository is refused.
+pub(crate) fn included(
+    package: &Path,
+    rust: &[PathBuf],
+    upload: bool,
+) -> Result<Included, FxError> {
+    let mut out = Included::default();
     for file in rust {
         let bad = |why: &str| FxError::bad(format!("the includes of {}: {why}", file.display()));
         let code = fs::read(file).map_err(|error| bad(&error.to_string()))?;
@@ -42,27 +65,109 @@ pub(crate) fn included(package: &Path, rust: &[PathBuf]) -> Result<BTreeSet<Path
             parser.parse(&code, None)
         });
         let tree = tree.ok_or_else(|| bad("tree-sitter did not parse it"))?;
-        let mut paths = Vec::new();
-        includes(tree.root_node(), &code, &mut paths);
-        let paths = paths.iter().map(|path| file.with_file_name(path));
-        let found = paths.filter_map(|path| bounded(&path, repository));
-        out.extend(found.filter(|path| !path.starts_with(package)));
+        let mut found = Vec::new();
+        includes(tree.root_node(), &code, &mut found);
+        // rustc reads the path from the folder of the file, through the links to it.
+        let folder = file.parent().unwrap_or(package);
+        let folder = fs::canonicalize(folder).map_err(|error| bad(&error.to_string()))?;
+        for (name, literal) in found {
+            let path = lexical(&folder.join(literal));
+            if !path.is_file() {
+                continue; // the build makes it, or rustc names it
+            }
+            match refusal(package, &path, name, upload) {
+                None => {
+                    out.files.insert(path);
+                }
+                Some(why) => out.refused.push(Refused {
+                    literal: literal.to_string(),
+                    path,
+                    why,
+                }),
+            }
+        }
     }
     Ok(out)
 }
 
-/// The canonical `path`, when it is a file that the upload may have.
-fn bounded(path: &Path, repository: &Path) -> Option<PathBuf> {
-    let real = fs::canonicalize(path).ok()?;
-    let kept = real.strip_prefix(repository).ok()?.iter().all(|name| {
+/// Why the file `path`, which the macro `name` includes in `package`, is not in the list.
+fn refusal(package: &Path, path: &Path, name: &str, upload: bool) -> Option<String> {
+    if name == "include" {
+        return Some("the scan does not read the code that `include!` names".into());
+    }
+    if fs::canonicalize(path).ok().as_deref() != Some(path) {
+        return Some("a link is on the way to it".into());
+    }
+    let own = path.starts_with(package);
+    let repository = package
+        .ancestors()
+        .find(|dir| fs::symlink_metadata(dir.join(".git")).is_ok());
+    let root = match repository {
+        Some(repository) if !path.starts_with(repository) => {
+            return Some("it is out of the repository".into());
+        }
+        None if upload && !own => {
+            return Some("the project has no `.git`, so its root is not known".into());
+        }
+        Some(repository) => repository,
+        // The folder that has the two.
+        None => package.ancestors().find(|dir| path.starts_with(dir))?,
+    };
+    let mut names = path.strip_prefix(root).ok()?.iter();
+    let left_out = names.find(|name| {
         let name = name.to_string_lossy();
-        !name.starts_with('.') && !NOT_SOURCE.contains(&&*name)
+        name.starts_with('.') || NOT_SOURCE.contains(&&*name)
     });
-    (kept && real == lexical(path) && real.is_file()).then_some(real)
+    if let Some(name) = left_out {
+        let name = name.to_string_lossy();
+        return Some(format!("`{name}` is a name that the upload leaves out"));
+    }
+    if output(package, path) {
+        return Some(format!("it is the output of a build, in `{OUTPUT}`"));
+    }
+    if ignored(root, path) {
+        return Some("git ignores it".into());
+    }
+    let size = fs::metadata(path).map_or(0, |meta| meta.len());
+    (size > ARCHIVE_BUDGET).then(|| format!("it is larger than {} MiB", ARCHIVE_BUDGET >> 20))
 }
 
-/// The path of each include below `node`, not in an item of tests.
-fn includes<'a, 't>(node: Node<'t>, code: &'a [u8], out: &mut Vec<&'a str>) {
+/// A file in a folder [`OUTPUT`] of `package`.
+pub(crate) fn output(package: &Path, path: &Path) -> bool {
+    path.strip_prefix(package)
+        .is_ok_and(|inner| inner.iter().any(|name| name == OUTPUT))
+}
+
+/// Whether git ignores `path`, by the `.gitignore` files from `root` down to it. As in
+/// git, the deepest file with a pattern decides, and a file of an ignored folder is ignored.
+fn ignored(root: &Path, path: &Path) -> bool {
+    let inner = path.strip_prefix(root).unwrap_or(path);
+    let mut rules = Vec::new();
+    let mut place = root.to_path_buf();
+    for name in inner {
+        let mut builder = GitignoreBuilder::new(&place);
+        if place == root {
+            builder.add(root.join(".git/info/exclude"));
+        }
+        builder.add(place.join(".gitignore"));
+        rules.extend(builder.build());
+        place.push(name);
+        let mut found = rules
+            .iter()
+            .rev()
+            .map(|rule| rule.matched(&place, place != path));
+        if found
+            .find(|found| !found.is_none())
+            .is_some_and(|found| found.is_ignore())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The macro and the path of each include below `node`, not in an item of tests.
+fn includes<'a>(node: Node, code: &'a [u8], out: &mut Vec<(&'a str, &'a str)>) {
     let text = |node: Node| std::str::from_utf8(&code[node.byte_range()]).unwrap_or_default();
     let mut test = false;
     for child in node.children(&mut node.walk()) {
@@ -77,17 +182,14 @@ fn includes<'a, 't>(node: Node<'t>, code: &'a [u8], out: &mut Vec<&'a str>) {
             // `include_str`, `!`, then a token tree with one string of one part (no escape).
             "identifier" | "scoped_identifier" => {
                 let name = text(child).rsplit("::").next().unwrap_or_default();
-                let only = |node: Node<'t>| {
-                    node.named_child(0)
-                        .filter(|_| node.named_child_count() == 1)
-                };
                 let bang = child.next_sibling().filter(|next| next.kind() == "!");
                 if matches!(name, "include" | "include_str" | "include_bytes")
                     && let Some(literal) = bang.and_then(|b| b.next_sibling()).and_then(only)
                     && matches!(literal.kind(), "string_literal" | "raw_string_literal")
                     && let Some(path) = only(literal)
+                    && path.kind() == "string_content"
                 {
-                    out.push(text(path));
+                    out.push((name, text(path)));
                 }
             }
             _ => {}
@@ -96,35 +198,36 @@ fn includes<'a, 't>(node: Node<'t>, code: &'a [u8], out: &mut Vec<&'a str>) {
     }
 }
 
+/// The one named child of `node` that is no comment.
+fn only(node: Node) -> Option<Node> {
+    let mut walk = node.walk();
+    let mut parts = node
+        .named_children(&mut walk)
+        .filter(|part| !matches!(part.kind(), "line_comment" | "block_comment"));
+    parts.next().filter(|_| parts.next().is_none())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fx::source::{build_closure, relative, source_of};
+    use crate::fx::source::{BuildClosure, build_closure, relative, source_of};
     use crate::fx::start::{Compared, compare};
 
     /// A repository with the worker `w`, whose code is `main`, its path crate `x`, and `files`.
-    fn worker(main: &str, files: &[&str]) -> (tempfile::TempDir, PathBuf) {
+    fn worker(main: &str, files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
         let temp = tempfile::tempdir().expect("a temp folder");
-        let repo = fs::canonicalize(temp.path())
-            .expect("canonical")
-            .join("repo");
+        let repo = fs::canonicalize(temp.path()).expect("canonical");
+        let repo = repo.join("repo");
         let w = "[package]\nname = \"w\"\n[dependencies]\nx = { path = \"../x\" }\n";
-        let x = "#![doc = include_str!(\"../../x.md\")]\n";
         let own = [
             ("w/Cargo.toml", w),
             ("w/src/main.rs", main),
-            ("x/src/lib.rs", x),
-        ];
-        let more = [
             ("x/Cargo.toml", "[package]\nname = \"x\"\n"),
+            ("x/src/lib.rs", "#![doc = include_str!(\"../../x.md\")]\n"),
             ("x.md", ""),
-            (".git", ""),
+            (".git/HEAD", ""),
         ];
-        for (name, text) in own
-            .into_iter()
-            .chain(more)
-            .chain(files.iter().map(|f| (*f, "")))
-        {
+        for (name, text) in own.iter().chain(files) {
             let path = lexical(&repo.join(name));
             fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
             fs::write(path, text).expect("write");
@@ -132,24 +235,48 @@ mod tests {
         (temp, repo)
     }
 
+    fn closure(repo: &Path) -> BuildClosure {
+        build_closure(&repo.join("w"), None).expect("closure")
+    }
+
+    /// The keys of the `source` of `w`, from the repository.
+    fn source(repo: &Path) -> Vec<String> {
+        let (source, _) = source_of(&repo.join("w")).expect("source");
+        let key = |key: &String| relative(repo, &lexical(&repo.join("w").join(key)));
+        source.keys().map(key).collect()
+    }
+
     /// The files out of `w` and `x`: the upload, the same as in the `source` of `w`.
     fn outside(repo: &Path) -> Vec<String> {
-        let (source, _) = source_of(&repo.join("w")).expect("source");
-        let closure = build_closure(&repo.join("w"), None).expect("closure");
+        let out = |name: &String| !name.starts_with("w/") && !name.starts_with("x/");
+        let closure = closure(repo);
         assert!(closure.links.is_empty(), "{:?}", closure.links);
-        let out = |name: &str| !name.starts_with("w/") && !name.starts_with("x/");
         let names = closure.files.iter().map(|file| relative(repo, file));
-        let files: Vec<String> = names.filter(|name| out(name)).collect();
-        let keys = source.keys().filter_map(|key| key.strip_prefix("../"));
-        assert_eq!(keys.filter(|key| out(key)).collect::<Vec<_>>(), files);
+        let files: Vec<String> = names.filter(out).collect();
+        let keys: Vec<String> = source(repo).into_iter().filter(out).collect();
+        assert_eq!(keys, files);
         files
+    }
+
+    /// Why the upload does not have each file that the code includes, by its path in the code.
+    fn refused(repo: &Path) -> Vec<(String, String)> {
+        let refused = closure(repo).refused.into_iter();
+        refused.map(|one| (one.literal, one.why)).collect()
+    }
+
+    fn record(repo: &Path) -> PathBuf {
+        let w = repo.join("w");
+        let (source, _) = source_of(&w).expect("source");
+        let interface = serde_json::json!({ "source": source }).to_string();
+        fs::write(w.join("interface.json"), interface).expect("write");
+        w
     }
 
     #[test]
     fn a_file_included_from_out_of_the_package_is_uploaded_and_makes_the_interface_stale() {
         let main = r##"//! include_str!("../../kits/comment.md")
 const A: &[(&str, &str)] = &[("a", include_str!("../../kits/a.md"))];
-const OWN: &str = include_str!("../own.md");
+const C: &str = include_str!(/* c */ "../../kits/c.md");
 fn main() { println!("{:?}", std::include_bytes!(r#"../../kits/b.bin"#)); }
 #[latest]
 const L: &str = include_str!("../../kits/latest.md");
@@ -158,48 +285,139 @@ mod tests { const T: &str = include_str!("../../kits/test.md"); }
 #[tokio::test]
 async fn t() { include_str!("../../kits/test.md"); }
 "##;
-        let files = [
-            "kits/comment.md",
+        let names = [
+            "comment.md",
+            "a.md",
+            "b.bin",
+            "c.md",
+            "latest.md",
+            "test.md",
+        ];
+        let names = names.map(|name| format!("kits/{name}"));
+        let files: Vec<_> = names.iter().map(|name| (name.as_str(), "")).collect();
+        let (_temp, repo) = worker(main, &files);
+        let expected = [
             "kits/a.md",
             "kits/b.bin",
+            "kits/c.md",
             "kits/latest.md",
-            "kits/test.md",
-            "w/own.md",
+            "x.md",
         ];
-        let (_temp, repo) = worker(main, &files);
-        assert_eq!(
-            outside(&repo),
-            ["kits/a.md", "kits/b.bin", "kits/latest.md", "x.md"]
-        );
+        assert_eq!(outside(&repo), expected);
 
-        let w = repo.join("w");
-        let (source, _) = source_of(&w).expect("source");
-        let interface = serde_json::json!({ "source": source }).to_string();
-        fs::write(w.join("interface.json"), interface).expect("write");
+        let w = record(&repo);
         assert_eq!(compare(&w, "it"), Compared::Current);
         fs::write(repo.join("kits/a.md"), "changed").expect("write");
         let stale = "it is older than its source: ../kits/a.md changed";
         assert_eq!(compare(&w, "it"), Compared::Stale(stale.into()));
     }
 
+    /// `src/vendor` is a folder that the scan skips: the build reads it.
+    #[test]
+    fn a_module_that_the_scan_skips_is_in_the_source_with_its_includes() {
+        let files = [
+            (
+                "w/src/vendor/mod.rs",
+                "pub const B: &str = include_str!(\"../../../kits/b.md\");",
+            ),
+            ("kits/b.md", ""),
+        ];
+        let (_temp, repo) = worker("mod vendor;\nfn main() {}\n", &files);
+        assert_eq!(outside(&repo), ["kits/b.md", "x.md"]);
+        assert!(source(&repo).contains(&"w/src/vendor/mod.rs".to_string()));
+    }
+
+    /// The output of a build in `dist` is not: it changes with each build.
+    #[test]
+    fn a_file_included_from_the_package_is_in_the_source_and_its_dist_is_not() {
+        let main = r#"const A: &str = include_str!("../prompts/a.md");
+const P: &str = include_str!("../ui/dist/page.js");
+"#;
+        let (_temp, repo) = worker(main, &[("w/prompts/a.md", ""), ("w/ui/dist/page.js", "")]);
+        let source = source(&repo);
+        assert!(source.contains(&"w/prompts/a.md".to_string()), "{source:?}");
+        assert!(
+            !source.contains(&"w/ui/dist/page.js".to_string()),
+            "{source:?}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
-    fn a_file_out_of_the_repository_a_link_and_a_hidden_file_are_not_included() {
-        let names = [
-            "../secret",
-            ".env",
-            ".aws/key",
-            "target/a",
-            "link.md",
-            "linked/a.md",
+    fn a_file_that_the_upload_must_not_have_is_refused_with_the_reason() {
+        let cases = [
+            ("../../../secret", "it is out of the repository"),
+            ("../../.env", "`.env` is a name that the upload leaves out"),
+            (
+                "../../.aws/key",
+                "`.aws` is a name that the upload leaves out",
+            ),
+            (
+                "../../target/a",
+                "`target` is a name that the upload leaves out",
+            ),
+            ("../../link.md", "a link is on the way to it"),
+            ("../../linked/a.md", "a link is on the way to it"),
+            ("../../keys/prod.txt", "git ignores it"),
+            ("../../private/deep/a.md", "git ignores it"),
+            ("../../large.bin", "it is larger than 64 MiB"),
         ];
-        let main = names.map(|name| format!("const _: &str = include_str!(\"../../{name}\");\n"));
-        let (_temp, repo) = worker(&main.concat(), &[&names[..4], &["real/a.md"]].concat());
+        let main: String = cases
+            .iter()
+            .map(|(path, _)| format!("const _: &str = include_str!(\"{path}\");\n"))
+            .collect();
+        let files = [
+            ("../secret", ""),
+            (".env", ""),
+            (".aws/key", ""),
+            ("target/a", ""),
+            ("real/a.md", ""),
+            ("keys/prod.txt", ""),
+            ("keys/public.txt", ""),
+            ("private/deep/a.md", ""),
+            // A file of an ignored folder stays ignored.
+            (".gitignore", "/private/\n*.txt\n"),
+            ("keys/.gitignore", "!public.txt\n"),
+            ("private/.gitignore", "!a.md\n"),
+        ];
+        let main = main + "const K: &str = include_str!(\"../../keys/public.txt\");\n";
+        let (_temp, repo) = worker(&main, &files);
         std::os::unix::fs::symlink("real", repo.join("linked")).expect("link");
         std::os::unix::fs::symlink("real/a.md", repo.join("link.md")).expect("link");
+        let large = fs::File::create(repo.join("large.bin")).expect("create");
+        large.set_len((64 << 20) + 1).expect("a sparse file");
+        assert_eq!(outside(&repo), ["keys/public.txt", "x.md"]);
+        let expected = cases.map(|(path, why)| (path.to_string(), why.to_string()));
+        assert_eq!(refused(&repo), expected);
+    }
+
+    /// The scan does not read the code that `include!` names.
+    #[test]
+    fn the_rust_code_of_an_include_is_refused() {
+        let main = "include!(\"../../shared/code.rs\");\n";
+        let (_temp, repo) = worker(main, &[("shared/code.rs", "")]);
         assert_eq!(outside(&repo), ["x.md"]);
-        // In no repository: nothing out of the package.
-        fs::remove_file(repo.join(".git")).expect("remove");
-        assert!(outside(&repo).is_empty());
+        let why = "the scan does not read the code that `include!` names";
+        assert_eq!(
+            refused(&repo),
+            [("../../shared/code.rs".to_string(), why.to_string())]
+        );
+    }
+
+    /// A copy of the project with no `.git` compares with the interface of the check.
+    #[test]
+    fn a_copy_with_no_git_folder_is_current_until_an_included_file_changes() {
+        let main = "const A: &str = include_str!(\"../../kits/a.md\");\n";
+        let (_temp, repo) = worker(main, &[("kits/a.md", "")]);
+        let w = record(&repo);
+        fs::remove_dir_all(repo.join(".git")).expect("remove");
+        assert_eq!(compare(&w, "it"), Compared::Current);
+        fs::write(repo.join("kits/a.md"), "changed").expect("write");
+        let stale = "it is older than its source: ../kits/a.md changed";
+        assert_eq!(compare(&w, "it"), Compared::Stale(stale.into()));
+        // The check does not know which files are of the project: no upload.
+        let why = "the project has no `.git`, so its root is not known";
+        assert!(refused(&repo).contains(&("../../kits/a.md".to_string(), why.to_string())));
+        assert!(!closure(&repo).files.contains(&repo.join("kits/a.md")));
     }
 }

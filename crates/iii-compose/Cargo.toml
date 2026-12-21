@@ -33,6 +33,8 @@ iii-registry = { path = "../iii-registry" }
 iii-fx-scan = { path = "../iii-fx-scan" }
 # fx::check: the includes of the Rust code. The version of `iii-fx-scan`, whose grammar it reads.
 tree-sitter = "=0.27.2"
+# fx::check: git ignores an included file (a secret): it is not in the upload.
+ignore = "0.4"
 iii-fx-coverage = { path = "../iii-fx-coverage" }
 # fx::check: the HTTP mocks answer the worker in the VM from a port of the host.
 hyper = { version = "1", features = ["http1", "server"] }

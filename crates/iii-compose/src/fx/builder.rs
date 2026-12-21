@@ -36,6 +36,7 @@ use iii_sandbox_contract::NetworkMode;
 
 use super::build::{self, Arch, BuildErrorKind, Built, Coverage, Host, Kind, Log, Plan, Request};
 use super::error::FxError;
+use super::includes::Refused;
 use super::report::Progress;
 use super::source::Symlink;
 use super::stack::Stack;
@@ -145,7 +146,7 @@ const HOST_PREFIXES: [&str; 10] = [
 /// The tools of the builder image that the build runs, on the `PATH` of [`VM_ENV`].
 const PROBE: &str = r#"export PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 missing=''
-for t in sh tar gzip nohup cc c++ cargo readelf awk; do
+for t in sh tar gzip nohup cc c++ cargo readelf awk find sed sort; do
   command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
 done
 [ -z "$missing" ] || { echo "missing:$missing"; exit 3; }
@@ -438,6 +439,8 @@ pub struct Job {
     /// The links of the host on the way to them: the name in the archive,
     /// then the target ([`link_target`]).
     pub links: Vec<(String, String)>,
+    /// The included files that the closure leaves out.
+    pub refused: Vec<Refused>,
 }
 
 impl Job {
@@ -473,6 +476,7 @@ impl Job {
             image,
             closure: closure.files,
             links,
+            refused: closure.refused,
         })
     }
 }
@@ -657,7 +661,8 @@ async fn build_one(
         Err(_) => "",
     };
     let output = vm.read(stack, &format!("{STATE}/{run}.log")).await;
-    log.write(&log_bytes(output, captured));
+    let output = log_bytes(output, captured);
+    log.write(&output);
     let done = match done {
         Ok(done) => done,
         Err(FxError::BuildFailed { message, .. }) => {
@@ -681,6 +686,7 @@ async fn build_one(
                         .map_or("no exit code".to_string(), |code| format!("exit {code}"))
                 )
             });
+        let message = message + &left_out(&String::from_utf8_lossy(&output), &job.refused);
         return Err(log.error(BuildErrorKind::Failed, message).into());
     }
     let failed = |message: String| -> FxError { log.error(BuildErrorKind::Failed, message).into() };
@@ -708,6 +714,20 @@ async fn build_one(
             symbols.join(", ")
         )));
     }
+    let list = guest_join(&build_dir, "reads");
+    let target = guest_join(Path::new(GUEST_TARGET), name);
+    let listed = vm.exec(stack, &reads_script(&target, &list), SHORT).await?;
+    if !listed.ok() {
+        let why = "cannot list the files that rustc read";
+        return Err(failed(format!("{why}: {}", listed.output().trim())));
+    }
+    let reads = vm.read(stack, &text(&list)).await?;
+    let reads = reads_of(&String::from_utf8_lossy(&reads));
+    if reads.is_empty() {
+        return Err(failed(
+            "rustc wrote no `.d` file of the project".to_string(),
+        ));
+    }
     let program = vm.read(stack, &text(&executable)).await?;
     let binary = plan.build.join(bin);
     write_program(&binary, &program).map_err(&failed)?;
@@ -733,11 +753,14 @@ async fn build_one(
         coverage,
         log: log.path.clone(),
         image: Some(job.image.key()),
+        reads,
     })
 }
 
-/// The script that prints each symbol `<name>@GLIBC_2.<n>` that `program` needs to start, with
-/// `n` over [`RELEASE_GLIBC`]. Not a weak one: the program starts without it.
+/// The script that prints each symbol `<name>@GLIBC_2.<n>` that `program` needs, with `n` over
+/// [`RELEASE_GLIBC`]. Not a weak symbol: a release links with the older glibc, where it is null,
+/// and the code looks before it calls it. This program itself, linked with the glibc of the
+/// image, does not start with an older one: the loader looks for the version of a weak symbol too.
 fn glibc_script(program: &Path) -> String {
     format!(
         "symbols=$(readelf -W --dyn-syms {}) || exit 3\nprintf '%s\\n' \"$symbols\" | \
@@ -746,6 +769,33 @@ fn glibc_script(program: &Path) -> String {
          {{ n = split(part[1], word, \" \"); print word[n] \"@GLIBC_2.\" part[2] + 0 }}'",
         quote(&text(program))
     )
+}
+
+/// The script that writes to `to` the files that rustc read for the target folder `target`: a
+/// `.d` file has a line `<path>:` for each one. Not the files of the image, of the crates of a
+/// registry, or of the target folder: no file of the project is in `/usr` or `/fx`.
+fn reads_script(target: &Path, to: &Path) -> String {
+    let (target, to) = (quote(&text(target)), quote(&text(to)));
+    format!(
+        "find {target} -name '*.d' -exec cat {{}} + > {to}.d && \
+         sed -n -e '\\,^/usr/,d' -e '\\,^/fx/,d' -e 's/:$//p' {to}.d | sort -u > {to}"
+    )
+}
+
+/// The paths of [`reads_script`]: rustc writes a space as `\ `.
+fn reads_of(lines: &str) -> Vec<PathBuf> {
+    let paths = lines.lines().map(|line| line.replace("\\ ", " "));
+    paths.map(PathBuf::from).collect()
+}
+
+/// The reason for each file that a failed build names in its `log` and that the upload
+/// leaves out.
+fn left_out(log: &str, refused: &[Refused]) -> String {
+    let named = refused.iter().filter(|one| log.contains(&one.literal));
+    let texts: BTreeSet<String> = named
+        .map(|one| format!(" The upload does not have `{}`: {}.", one.literal, one.why))
+        .collect();
+    texts.into_iter().collect()
 }
 
 /// What the log of the check gets of a build in the VM: its whole log, else
@@ -829,6 +879,57 @@ mod tests {
             assert_eq!(image.named_channel(), Some(channel));
         }
         assert_eq!(RustImage::of(Some("1.95.0")).named_channel(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_reads_of_a_build_are_the_paths_of_its_dep_files() {
+        let dir = tree();
+        write(
+            dir.path(),
+            "target/release/deps/w-1.d",
+            "/fx/target/w/release/deps/w-1.d: src/main.rs src/../a\\ b.md\n\n\
+             src/main.rs:\nsrc/../a\\ b.md:\n/fx/target/w/release/build/w-2/out/made.rs:\n\n\
+             # env-dep:OUT_DIR=/fx/target/w/release/build/w-2/out\n",
+        );
+        write(
+            dir.path(),
+            "target/release/build/w-2/build_script_build-2.d",
+            "build.rs:\n/usr/local/cargo/registry/src/i/serde/src/lib.rs:\nsrc/main.rs:\n",
+        );
+        write(
+            dir.path(),
+            "target/release/w.d",
+            "/fx/target/w/release/w: /w/src/main.rs\n",
+        );
+        let to = dir.path().join("reads");
+        let script = reads_script(&dir.path().join("target"), &to);
+        let done = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .expect("sh");
+        assert!(done.status.success(), "{done:?}");
+        let lines = std::fs::read_to_string(&to).expect("the list");
+        assert_eq!(
+            reads_of(&lines),
+            ["build.rs", "src/../a b.md", "src/main.rs"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn a_failed_build_says_why_the_upload_does_not_have_an_included_file() {
+        let refused = |literal: &str| Refused {
+            literal: literal.into(),
+            path: literal.into(),
+            why: "git ignores it".into(),
+        };
+        let log = "error: couldn't read `src/../../kits/a.md`: No such file or directory";
+        let refused = [refused("../../kits/a.md"), refused("../../kits/b.md")];
+        assert_eq!(
+            left_out(log, &refused),
+            " The upload does not have `../../kits/a.md`: git ignores it."
+        );
+        assert_eq!(left_out("error: x", &refused), "");
     }
 
     #[test]
@@ -1411,6 +1512,7 @@ Symbol table '.dynsym' contains 8 entries:
             image: RustImage::of(Some(tag)),
             closure: Vec::new(),
             links: Vec::new(),
+            refused: Vec::new(),
         };
         let jobs = [job("a", "1.97.1"), job("b", "1.95.0"), job("c", "stable")];
         let keys: Vec<String> = images(&jobs).iter().map(RustImage::key).collect();

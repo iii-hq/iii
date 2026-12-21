@@ -15,10 +15,11 @@
 //!                          each one also of a path dependency: `../crates/x/src/lib.rs`
 //! Rust workspace roots     the Cargo.toml of each root that a `{ workspace = true }`
 //!                          dependency reads (not its lockfile): `../Cargo.toml`
-//! Rust `#[path]` modules   the file of a `#[path]` module of that code that the scan
-//!                          does not read: `../crates/config-client/src/initialization.rs`
-//! Rust includes            the file out of its package that `include_str!`, `include_bytes!`
-//!                          or `include!` of that code names: `../kits/a.md`
+//! Rust modules             the file of a module of that code that the scan does not read:
+//!                          of a `#[path]`, or in a folder that the scan skips (`vendor`):
+//!                          `../crates/config-client/src/initialization.rs`
+//! Rust includes            the file that `include_str!` or `include_bytes!` of that code
+//!                          names by a literal path: `../kits/a.md`
 //! Go, JavaScript, Python   the code that the scan reads of each local dependency, and
 //! local dependencies       its manifest: `../lib/index.ts`, `../lib/package.json`
 //! ```
@@ -43,7 +44,8 @@ use sha2::{Digest, Sha256};
 use super::build::source_files;
 use super::clients::generated_package;
 use super::error::FxError;
-use super::includes::included;
+use super::generate::text::MARK;
+use super::includes::{Included, Refused, included, output};
 use super::json::{Json, Obj};
 
 /// The files at the top of a worker folder that its interface depends on:
@@ -139,23 +141,18 @@ pub fn source_of(folder: &Path) -> Result<(Obj, Vec<String>), FxError> {
     Ok((source, warnings))
 }
 
-/// The files that the scan reads in `dir` (the worker folder `folder`, or a
-/// path dependency), the Rust modules that a `#[path]` of them names, and the
-/// files out of `dir` that they include, each keyed from `folder`.
+/// The code of the package in `dir` (the worker folder `folder`, or a path
+/// dependency), each file keyed from `folder`: see [`package_code`].
 fn code(folder: &Path, dir: &Path) -> Result<Vec<(String, String)>, FxError> {
-    let failed =
-        |error: &dyn std::fmt::Display| bad(format!("the source of {}: {error:#}", dir.display()));
     let prefix = prefix_of(folder, dir);
-    let listed = iii_fx_scan::source_files(dir).map_err(|error| failed(&error))?;
-    let mut rust = rust_files(dir, &listed);
-    let mut files: Vec<(String, String)> = listed
+    let code = package_code(dir, false)?;
+    let mut files: Vec<(String, String)> = code
+        .listed
         .into_iter()
         .map(|(name, hash)| (format!("{prefix}{name}"), hash))
         .collect();
-    let roots = crate_roots(dir)?;
-    let modules = iii_fx_scan::path_modules(dir, &roots).map_err(|error| failed(&error))?;
-    rust.extend_from_slice(&modules);
-    for file in modules.into_iter().chain(included(dir, &rust)?) {
+    let modules = code.modules.into_iter().map(|(_, canonical)| canonical);
+    for file in modules.chain(code.included.files) {
         let bytes =
             fs::read(&file).map_err(|e| bad(format!("cannot read {}: {e}", file.display())))?;
         files.push((relative(folder, &file), digest(&bytes)));
@@ -163,13 +160,36 @@ fn code(folder: &Path, dir: &Path) -> Result<Vec<(String, String)>, FxError> {
     Ok(files)
 }
 
-/// The Rust files of `listed`, the files that the scan reads in `dir`.
-fn rust_files(dir: &Path, listed: &[(String, String)]) -> Vec<PathBuf> {
+/// The files of a package that its interface depends on: the one list of `source`
+/// and of the upload.
+struct PackageCode {
+    /// The files that the scan reads, by their names in the package, with their hashes.
+    listed: Vec<(String, String)>,
+    /// The Rust modules that it does not list: the path that rustc opens, and the canonical one.
+    modules: Vec<(PathBuf, PathBuf)>,
+    /// What the Rust files of the two include.
+    included: Included,
+}
+
+fn package_code(dir: &Path, upload: bool) -> Result<PackageCode, FxError> {
+    let failed =
+        |error: &dyn std::fmt::Display| bad(format!("the source of {}: {error:#}", dir.display()));
+    let listed = iii_fx_scan::source_files(dir).map_err(|error| failed(&error))?;
+    let roots = crate_roots(dir)?;
+    let modules =
+        iii_fx_scan::path_modules_declared(dir, &roots).map_err(|error| failed(&error))?;
     let names = listed.iter().map(|(name, _)| name);
-    names
+    let mut rust: Vec<PathBuf> = names
         .filter(|name| name.ends_with(".rs"))
         .map(|name| dir.join(name))
-        .collect()
+        .collect();
+    rust.extend(modules.iter().map(|(declared, _)| declared.clone()));
+    let included = included(dir, &rust, upload)?;
+    Ok(PackageCode {
+        listed,
+        modules,
+        included,
+    })
 }
 
 /// The crate roots that the `Cargo.toml` of `dir` names: `package.build`,
@@ -339,6 +359,8 @@ pub struct BuildClosure {
     pub files: Vec<PathBuf>,
     /// The links of the host on the way to them.
     pub links: Vec<Symlink>,
+    /// The included files that it leaves out.
+    pub refused: Vec<Refused>,
 }
 
 /// The most links on the way to one place, as in Linux.
@@ -497,7 +519,7 @@ fn path_crates(
 /// roots     the Cargo.toml of the workspace root of each path dependency
 /// #[path]   each module file that a `#[path]` of their code names, at the
 ///           path that rustc opens
-/// include!  each file out of its package that their code includes ([`included`])
+/// includes  each file that their code includes by a literal path ([`included`])
 /// config    .cargo/config(.toml) and rust-toolchain(.toml) of `folder` and of
 ///           each folder above it
 /// not       the config of `cargo_home` (the build in the VM has its own)
@@ -569,17 +591,15 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
         }
     }
     let mut found = BTreeSet::new();
+    let mut refused = Vec::new();
     for dir in &packages {
         let failed = |error: &dyn std::fmt::Display| {
             bad(format!("the build files of {}: {error:#}", dir.display()))
         };
+        let code = package_code(dir, true)?;
         // Where rustc opens it: the links on the way go into the upload, and
         // a module folder through a link is uploaded whole (`include_str!`).
-        let modules = iii_fx_scan::path_modules_declared(dir, &crate_roots(dir)?);
-        let listed = iii_fx_scan::source_files(dir).map_err(|error| failed(&error))?;
-        let mut rust = rust_files(dir, &listed);
-        for (declared, _) in modules.map_err(|error| failed(&error))? {
-            rust.push(declared.clone());
+        for (declared, _) in code.modules {
             let mut on_the_way = BTreeSet::new();
             let parent = declared.parent().unwrap_or(dir);
             let real = follow(parent, &mut on_the_way).map_err(|error| failed(&error))?;
@@ -589,7 +609,8 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
             }
             found.insert(declared);
         }
-        found.extend(included(dir, &rust)?);
+        found.extend(code.included.files);
+        refused.extend(code.included.refused);
     }
     // A target folder through a link (`src -> ../shared-src`): the link, and
     // the folder that it reaches.
@@ -649,7 +670,74 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
     Ok(BuildClosure {
         files: files.into_iter().collect(),
         links: links.into_iter().collect(),
+        refused,
     })
+}
+
+/// The most files that the ERROR of [`unlisted`] names.
+const NAMED: usize = 5;
+
+/// The ERROR of a build of the Rust worker in `folder` that read a file of the project that
+/// its `source` does not have: a change of that file does not make `interface.json` stale.
+/// It does not go into `source`, because the comparison at the start runs no build.
+///
+/// `reads` has the paths that rustc wrote in its `.d` files, from the folder where it runs,
+/// the root of the workspace. Not an ERROR: a file that is not on the host (the build made
+/// it), the output of a build in a `dist` folder of the worker or of a path dependency, a
+/// file with the `iii:generated` mark, and the library `worker-clients`.
+pub(crate) fn unlisted(
+    folder: &Path,
+    reads: &[PathBuf],
+    source: &Obj,
+    refused: &[Refused],
+) -> Result<Option<String>, FxError> {
+    let manifest = read_toml(&folder.join("Cargo.toml"))?;
+    let root = workspace_root(folder, &manifest)?.map_or(folder.to_path_buf(), |(root, _)| root);
+    let mut seen = BTreeSet::from([folder.to_path_buf()]);
+    let mut packages = path_dependencies(folder, &mut seen, &mut BTreeSet::new())?;
+    packages.push(folder.to_path_buf());
+    let mut found = BTreeSet::new();
+    for read in reads {
+        let read = root.join(read);
+        let (Some(name), Ok(real)) = (read.file_name(), fs::canonicalize(&read)) else {
+            continue;
+        };
+        // A link to a file has the key of the link.
+        let parent = read.parent().and_then(|dir| fs::canonicalize(dir).ok());
+        let file = parent.map_or(real.clone(), |dir| dir.join(name));
+        let listed = |path: &Path| source.contains_key(&relative(folder, path));
+        if listed(&file)
+            || listed(&real)
+            || packages.iter().any(|package| output(package, &file))
+            || file.ancestors().skip(1).any(generated_package)
+            || marked(&file)
+        {
+            continue;
+        }
+        let why = refused.iter().find(|one| one.path == file);
+        let why = why.map_or(String::new(), |one| format!(" ({})", one.why));
+        found.insert(format!("{}{why}", relative(folder, &file)));
+    }
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let more = found.len().saturating_sub(NAMED);
+    let mut names: Vec<String> = found.into_iter().take(NAMED).collect();
+    if more > 0 {
+        names.push(format!("and {more} more"));
+    }
+    Ok(Some(format!(
+        "the build reads files that `source` does not have, so a change of them does not make \
+         interface.json stale: {}. Give `include_str!` or `include_bytes!` a literal path \
+         (`\"../kits/a.md\"`), and make Rust code a module (`mod`).",
+        names.join(", ")
+    )))
+}
+
+/// Whether the text of `file` starts with the mark of the generator, as the scan reads it.
+fn marked(file: &Path) -> bool {
+    let mark = format!("// {MARK}");
+    fs::read(file).is_ok_and(|code| code.trim_ascii_start().starts_with(mark.as_bytes()))
 }
 
 /// The folders of the targets of the package in `dir` that the compiler
@@ -1929,5 +2017,92 @@ mod tests {
             error.to_string().contains("the path dependency `gone`"),
             "{error}"
         );
+    }
+
+    /// The files that rustc read, as its `.d` files name them.
+    #[test]
+    fn a_file_that_the_build_read_and_the_source_does_not_have_is_an_error() {
+        let tree = Tree::new();
+        tree.write(
+            "w/Cargo.toml",
+            "[package]\nname = \"w\"\n[dependencies]\nx = { path = \"../x\" }\n\
+             worker-clients = { path = \"../worker-clients/rust\" }\n",
+        )
+        .write(
+            "w/src/main.rs",
+            "include_str!(\"../../kits/a.md\");\ninclude_str!(\"../../.env\");\n",
+        )
+        .write("w/src/client.rs", "// iii:generated from b\n")
+        .write("w/ui/dist/page.js", "")
+        .write("x/Cargo.toml", "[package]\nname = \"x\"\n")
+        .write("x/src/lib.rs", "")
+        .write("x/assets/dist/a.js", "")
+        .write(
+            "worker-clients/rust/Cargo.toml",
+            "# iii:generated\n[package]\nname = \"c\"\n",
+        )
+        .write("worker-clients/rust/src/lib.rs", "")
+        .write("kits/a.md", "")
+        .write("kits/b c.md", "")
+        .write("kits/dist/d.md", "")
+        .write(".git/HEAD", "")
+        .write(".env", "");
+        let folder = tree.path("w");
+        let (source, _) = source_of(&folder).expect("source");
+        let refused = build_closure(&folder, None).expect("closure").refused;
+        let text = |reads: &[&str]| {
+            let reads: Vec<PathBuf> = reads.iter().map(PathBuf::from).collect();
+            unlisted(&folder, &reads, &source, &refused).expect("unlisted")
+        };
+        let lib = tree.path("x/src/lib.rs");
+        let good = [
+            "src/main.rs",
+            "src/../../kits/a.md",
+            lib.to_str().expect("UTF-8"),
+            // Generated: the output of a build, a client, the library, a file made in the VM.
+            "src/../ui/dist/page.js",
+            "../x/assets/dist/a.js",
+            "src/client.rs",
+            "../worker-clients/rust/src/lib.rs",
+            "src/made_by_build.rs",
+        ];
+        assert_eq!(text(&good), None);
+        let bad = [
+            "src/main.rs",
+            "src/../../kits/b c.md",
+            "src/../../.env",
+            "../kits/dist/d.md",
+        ];
+        assert_eq!(
+            text(&bad).expect("an ERROR"),
+            "the build reads files that `source` does not have, so a change of them does not make \
+             interface.json stale: ../.env (`.env` is a name that the upload leaves out), \
+             ../kits/b c.md, ../kits/dist/d.md. Give `include_str!` or `include_bytes!` a literal \
+             path (`\"../kits/a.md\"`), and make Rust code a module (`mod`)."
+        );
+        let many: Vec<String> = (0..7).map(|n| format!("../kits/{n}.md")).collect();
+        for name in &many {
+            tree.write(&name[3..], "");
+        }
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let text = text(&many).expect("an ERROR");
+        assert!(text.contains("../kits/4.md, and 2 more. Give"), "{text}");
+    }
+
+    /// rustc runs in the root of the workspace: its paths are from there.
+    #[test]
+    fn the_paths_of_a_workspace_member_are_from_the_root_of_the_workspace() {
+        let tree = Tree::new();
+        tree.write("ws/Cargo.toml", "[workspace]\nmembers = [\"w\"]\n")
+            .write("ws/w/Cargo.toml", "[package]\nname = \"w\"\n")
+            .write("ws/w/src/main.rs", "")
+            .write("ws/w/a.md", "");
+        let folder = tree.path("ws/w");
+        let (source, _) = source_of(&folder).expect("source");
+        let text =
+            |read: &str| unlisted(&folder, &[PathBuf::from(read)], &source, &[]).expect("unlisted");
+        assert_eq!(text("w/src/main.rs"), None);
+        let error = text("w/src/../a.md").expect("an ERROR");
+        assert!(error.contains("stale: a.md. Give"), "{error}");
     }
 }
