@@ -1632,11 +1632,9 @@ async fn a_breach_in_the_last_pages_of_a_workload_end_is_relayed_first() {
     }
 }
 
-/// A last page that says the adapter lost events of the run (`dropped`), here the final page
-/// after a catch-up page with no answer in time, leaves its evidence incomplete: the run is
-/// `FX_SEAL_INVALID`, with the workload's code in its reason, never `FX_SEAL_WORKLOAD_EXITED`.
-#[tokio::test]
-async fn a_workload_end_with_lost_events_is_invalid() {
+/// A run whose guest exits with `exit_code` and whose catch-up page gets no answer in time: the
+/// final page holds the run's `dropped` lost events.
+async fn final_page_end(exit_code: i64, dropped: u64) -> (SealedRun, Arc<Fake>) {
     let exited = Arc::new(AtomicBool::new(false));
     let revoked = Arc::new(AtomicBool::new(false));
     let (status_seen, revoke_seen) = (exited.clone(), revoked.clone());
@@ -1644,7 +1642,9 @@ async fn a_workload_end_with_lost_events_is_invalid() {
         // The catch-up page gets no answer; the final page holds the loss.
         WORKER_SEAL_EVENTS if status_seen.load(Ordering::SeqCst) => {
             Some(if revoke_seen.load(Ordering::SeqCst) {
-                Ok(json!({"run": payload["run"], "events": [], "next": 1, "dropped": 1}))
+                Ok(
+                    json!({"run": payload["run"], "events": [], "next": dropped, "dropped": dropped}),
+                )
             } else {
                 Err(CallError {
                     code: None,
@@ -1657,7 +1657,7 @@ async fn a_workload_end_with_lost_events_is_invalid() {
             exited.store(true, Ordering::SeqCst);
             Some(Ok(json!({
                 "vm_id": payload["vm_id"], "instance": payload["instance"], "state": "exited",
-                "exit_code": 3, "signal": null, "started_at_ms": 1, "ended_at_ms": 2,
+                "exit_code": exit_code, "signal": null, "started_at_ms": 1, "ended_at_ms": 2,
             })))
         }
         SEAL_REVOKE => {
@@ -1672,9 +1672,18 @@ async fn a_workload_end_with_lost_events_is_invalid() {
     assert!(
         pages
             .iter()
-            .any(|page| is_final(page) && page["page"]["dropped"] == json!(1)),
+            .any(|page| is_final(page) && page["page"]["dropped"] == json!(dropped)),
         "{pages:?}"
     );
+    (run, fake)
+}
+
+/// A last page that says the adapter lost events of the run (`dropped`), here the final page
+/// after a catch-up page with no answer in time, leaves its evidence incomplete: the run is
+/// `FX_SEAL_INVALID`, with the workload's code in its reason, never `FX_SEAL_WORKLOAD_EXITED`.
+#[tokio::test]
+async fn a_workload_end_with_lost_events_is_invalid() {
+    let (run, _) = final_page_end(3, 1).await;
     let failure = run.failure().expect("a failure");
     assert_eq!(failure.code, "FX_SEAL_INVALID", "{failure:?}");
     assert!(
@@ -1683,6 +1692,51 @@ async fn a_workload_end_with_lost_events_is_invalid() {
             .ends_with("the sealed workload exited with code 3"),
         "{failure:?}"
     );
+}
+
+/// Exit 0 does not hide lost events: a drop seen only on the final page still makes the run
+/// `FX_SEAL_INVALID`. With no drop, exit 0 stays clean.
+#[tokio::test]
+async fn an_exit_0_with_lost_events_on_the_final_page_is_invalid() {
+    let (run, _) = final_page_end(0, 1).await;
+    let failure = run.failure().expect("a failure");
+    assert_eq!(failure.code, "FX_SEAL_INVALID", "{failure:?}");
+    let Outcome::Exited(status) = run.poll() else {
+        unreachable!()
+    };
+    assert!(status.success());
+
+    let (run, _) = final_page_end(0, 0).await;
+    assert_eq!(run.failure(), None);
+}
+
+/// A stop whose final page holds lost events is `FX_SEAL_INVALID` too: its evidence is not whole.
+#[tokio::test]
+async fn a_stop_with_lost_events_on_the_final_page_is_invalid() {
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stop_seen = stopped.clone();
+    let fake = Fake::with(move |name, payload, _| match name {
+        WORKER_STOP => {
+            stopped.store(true, Ordering::SeqCst);
+            None
+        }
+        WORKER_SEAL_EVENTS if stop_seen.load(Ordering::SeqCst) => {
+            let next = payload["after"].as_u64().unwrap() + 1;
+            Some(Ok(
+                json!({"run": payload["run"], "events": [], "next": next, "dropped": 1}),
+            ))
+        }
+        _ => None,
+    });
+    let run = started(&fake).await;
+    run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+    let last = fake.payloads(SEAL_EVENTS).pop().unwrap();
+    assert!(
+        is_final(&last) && last["page"]["dropped"] == json!(1),
+        "{last:?}"
+    );
+    let failure = run.failure().expect("a failure");
+    assert_eq!(failure.code, "FX_SEAL_INVALID", "{failure:?}");
 }
 
 #[tokio::test]

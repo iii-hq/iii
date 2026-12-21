@@ -160,6 +160,25 @@ async fn a_refusal_in_the_final_page_after_revoke_is_a_breach() {
     );
 }
 
+/// Events lost only on the final page after revoke still record a breach.
+#[tokio::test]
+async fn a_drop_in_the_final_page_after_revoke_is_a_breach() {
+    let engine = engine();
+    let mut events = breach_events(&engine).await;
+    let (mut seal, _) = live(&engine, "orders").await;
+    testing::renew(&engine, &mut seal);
+    testing::revoke(&engine, &seal, SealRevokeReason::Stop);
+
+    let answer = testing::page(&engine, &mut seal, &[], 2, true).unwrap();
+    assert_eq!(answer.state, SealState::Revoked);
+    assert!(answer.breached);
+    assert!(engine.fx_seal.is_breached("orders", "orders"));
+    assert_eq!(
+        test_support::next(&mut events).await,
+        json!({"namespace": "orders", "worker": "orders", "dropped": 2})
+    );
+}
+
 #[tokio::test]
 async fn a_breach_reaches_unsealed_connections_of_the_worker_and_survives_a_restart() {
     let dir = tempfile::tempdir().unwrap();
