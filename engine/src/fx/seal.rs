@@ -46,7 +46,7 @@ use iii_sandbox_contract::{
     ADAPTER_INFO_SUFFIX, ContentDigest, ControlSecret, FX_BREACH_NOT_PERSISTED, FX_SEAL_FORBIDDEN,
     FX_SEAL_GAP, FX_SEAL_INVALID, FX_SEAL_UNAVAILABLE, FX_SEAL_UNBOUND, SEAL_ARM_DEADLINE_MS,
     SealArmRequest, SealBoundary, SealControlResponse, SealEventsRequest, SealId, SealReadyRequest,
-    SealRevokeRequest, SealRun, SealState, TokenHash,
+    SealRevokeRequest, SealRun, SealState, TokenHash, WorkerSealEventsResponse,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -390,29 +390,26 @@ impl SealRegistry {
         self.breaches.is_breached(namespace, worker)
     }
 
-    /// The packages of the run of seal `seal_id` of (`namespace`, `worker`), before the start
-    /// and after it, and its cursor: the current run's, or the replaced one's.
-    fn packages_of(
+    /// What a page refused as a gap or invalid adds to the breach of the run it names, the
+    /// current one or the one it replaced: [`Binding::refused_breach`].
+    fn refused_breach(
         &self,
         namespace: &str,
         worker: &str,
-        seal_id: &SealId,
-    ) -> Option<(Vec<ContentDigest>, u64)> {
-        let bindings = self.lock();
+        page: &WorkerSealEventsResponse,
+    ) -> Option<PageBreach> {
+        let mut bindings = self.lock();
         let binding = bindings
             .by_worker
-            .get(&(namespace.to_owned(), worker.to_owned()))?;
-        if binding.bond.seal_id == *seal_id {
-            let packages = std::iter::once(binding.package_pre.clone())
-                .chain(binding.package_post.clone())
-                .collect();
-            return Some((packages, binding.cursor));
+            .get_mut(&(namespace.to_owned(), worker.to_owned()))?;
+        if binding.bond.seal_id == page.run.seal_id {
+            return binding.refused_breach(page);
         }
         binding
             .replaced
-            .as_ref()
-            .filter(|replaced| replaced.seal_id() == seal_id)
-            .map(binding::Replaced::packages)
+            .as_mut()
+            .filter(|replaced| *replaced.seal_id() == page.run.seal_id)
+            .and_then(|replaced| replaced.refused_breach(page))
     }
 
     /// The (namespace, worker) of a run, of any state, whose configuration name is `name`.
@@ -1237,42 +1234,20 @@ impl Engine {
             Ok(outcome) => outcome,
             Err(error) => {
                 // A page that does not hold still carries the refusals the adapter saw; those up
-                // to the cursor are recorded already.
-                let page = &request.page;
+                // to the cursor, or recorded by an earlier refused page, are counted already.
                 if matches!(error.code.as_str(), FX_SEAL_GAP | FX_SEAL_INVALID)
-                    && let Some((packages, cursor)) = self.fx_seal.packages_of(
+                    && let Some(breach) = self.fx_seal.refused_breach(
                         &request.namespace,
                         &request.worker,
-                        &page.run.seal_id,
+                        &request.page,
                     )
                 {
-                    let events: Vec<_> = page
-                        .events
-                        .iter()
-                        .filter(|event| event.sequence.get() > cursor)
-                        .cloned()
-                        .collect();
-                    // Losses up to the cursor are counted already: only those that fit in
-                    // the free slots past it are new. For a page that holds, this is the
-                    // count of `unseen_at`; for one that does not, the most it can claim.
-                    let free_past = page
-                        .next
-                        .saturating_sub(cursor)
-                        .saturating_sub(events.len() as u64);
-                    let dropped = page.dropped.min(free_past);
-                    if !events.is_empty() || dropped > 0 {
-                        let breach = PageBreach {
-                            packages,
-                            events,
-                            dropped,
-                        };
-                        // As for a page that holds: a breach not written answers
-                        // FX_BREACH_NOT_PERSISTED, here with why the page was refused.
-                        if let Err(not_persisted) =
-                            self.fx_breach_intake(&request.namespace, &request.worker, &breach)
-                        {
-                            return Err(refused_too(not_persisted, &error));
-                        }
+                    // As for a page that holds: a breach not written answers
+                    // FX_BREACH_NOT_PERSISTED, here with why the page was refused.
+                    if let Err(not_persisted) =
+                        self.fx_breach_intake(&request.namespace, &request.worker, &breach)
+                    {
+                        return Err(refused_too(not_persisted, &error));
                     }
                 }
                 if let Some(not_persisted) =

@@ -25,8 +25,6 @@ pub const WORKER_START: &str = "worker::start";
 pub const WORKER_START_SEALED: &str = "worker::start-sealed";
 /// Read retained denials after a cursor for a particular sealed instance.
 pub const WORKER_SEAL_EVENTS: &str = "worker::seal-events";
-/// Adapter-originated notification of a refused outbound connection on a sealed instance.
-pub const WORKER_ON_SEAL_BREACH: &str = "worker::on-seal-breach";
 pub const WORKER_STATUS: &str = "worker::status";
 pub const WORKER_LOGS: &str = "worker::logs";
 pub const WORKER_STOP: &str = "worker::stop";

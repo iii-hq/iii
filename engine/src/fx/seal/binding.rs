@@ -19,7 +19,7 @@
 //!  page of a replaced seal ──► FX_SEAL_UNBOUND (its final page only: against its own record)
 //! ```
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -78,6 +78,8 @@ pub(crate) struct Binding {
     pub final_taken: bool,
     /// The ended run this binding replaced, until its final page is taken.
     pub replaced: Option<Replaced>,
+    /// What refused pages recorded past the cursor.
+    pub recorded: Recorded,
 }
 
 /// An ended run that a new seal replaced: what its late final page needs.
@@ -88,6 +90,7 @@ pub(crate) struct Replaced {
     package_post: Option<ContentDigest>,
     cursor: u64,
     final_taken: bool,
+    recorded: Recorded,
 }
 
 impl Replaced {
@@ -95,8 +98,93 @@ impl Replaced {
         &self.run.seal_id
     }
 
-    pub fn packages(&self) -> (Vec<ContentDigest>, u64) {
-        (packages(&self.package_pre, &self.package_post), self.cursor)
+    /// [`Binding::refused_breach`] for this ended run.
+    pub fn refused_breach(&mut self, page: &WorkerSealEventsResponse) -> Option<PageBreach> {
+        let (events, dropped) = self
+            .recorded
+            .refused(self.cursor, page, page.run == self.run);
+        breach_of(
+            packages(&self.package_pre, &self.package_post),
+            WorkerSealEventsResponse {
+                events,
+                dropped,
+                ..page.clone()
+            },
+        )
+    }
+}
+
+/// What refused pages of the run recorded past the cursor. A refused page does not move the
+/// cursor, so a later page of the same interval adds only what they did not record: a refusal
+/// they recorded at the same sequence, and as many losses as they recorded. Losses have no
+/// sequence: those of two refused pages count once, as the larger number, until a page that
+/// holds gives the exact count.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Recorded {
+    events: BTreeMap<u64, SealEvent>,
+    dropped: u64,
+}
+
+fn same(a: &SealEvent, b: &SealEvent) -> bool {
+    (a.sequence, a.at_ms, &a.host, a.port) == (b.sequence, b.at_ms, &b.host, b.port)
+}
+
+impl Recorded {
+    /// The refusals past `cursor` of a refused page, and its losses that fit in the free slots
+    /// past it. For a page of the run (`own`), less what is recorded already, and recorded; a
+    /// page that names another run is counted whole and recorded nowhere.
+    fn refused(
+        &mut self,
+        cursor: u64,
+        page: &WorkerSealEventsResponse,
+        own: bool,
+    ) -> (Vec<SealEvent>, u64) {
+        let past: Vec<SealEvent> = page
+            .events
+            .iter()
+            .filter(|event| event.sequence.get() > cursor)
+            .cloned()
+            .collect();
+        let free_past = page
+            .next
+            .saturating_sub(cursor)
+            .saturating_sub(past.len() as u64);
+        let dropped = page.dropped.min(free_past);
+        if !own {
+            return (past, dropped);
+        }
+        let events = past
+            .into_iter()
+            .filter(|event| {
+                let seen = self
+                    .events
+                    .get(&event.sequence.get())
+                    .is_some_and(|recorded| same(recorded, event));
+                if !seen {
+                    self.events.insert(event.sequence.get(), event.clone());
+                }
+                !seen
+            })
+            .collect();
+        let new = dropped.saturating_sub(self.dropped);
+        self.dropped = self.dropped.max(dropped);
+        (events, new)
+    }
+
+    /// `page`, the part past the cursor of a page that holds, less what refused pages
+    /// recorded; the cursor moves to `page.next`.
+    fn take(&mut self, mut page: WorkerSealEventsResponse) -> WorkerSealEventsResponse {
+        page.events.retain(|event| {
+            !self
+                .events
+                .get(&event.sequence.get())
+                .is_some_and(|recorded| same(recorded, event))
+        });
+        let counted = self.dropped.min(page.dropped);
+        page.dropped -= counted;
+        self.dropped -= counted;
+        self.events = self.events.split_off(&(page.next.saturating_add(1)));
+        page
     }
 }
 
@@ -204,6 +292,7 @@ impl Binding {
             connections: HashSet::new(),
             final_taken: false,
             replaced: None,
+            recorded: Recorded::default(),
         }
     }
 
@@ -217,6 +306,7 @@ impl Binding {
             package_post: self.package_post.clone(),
             cursor: self.cursor,
             final_taken: self.final_taken,
+            recorded: self.recorded.clone(),
         })
     }
 
@@ -302,6 +392,7 @@ impl Binding {
                 self.package_post = Some(request.package.clone());
                 self.state = SealState::Live;
                 self.cursor = 0;
+                self.recorded = Recorded::default();
                 self.lease_until = now + LEASE;
                 Ok(Outcome {
                     started: Some((self.package_pre.clone(), request.package.clone())),
@@ -393,8 +484,25 @@ impl Binding {
         unseen_at(self.cursor, run, request)
     }
 
-    fn breach_of(&self, page: WorkerSealEventsResponse) -> Option<PageBreach> {
+    fn breach_of(&mut self, page: WorkerSealEventsResponse) -> Option<PageBreach> {
+        let page = self.recorded.take(page);
         breach_of(packages(&self.package_pre, &self.package_post), page)
+    }
+
+    /// What a page refused as a gap or invalid adds to the breach: its refusals past the
+    /// cursor and the losses that fit in the free slots past it, less what earlier refused
+    /// pages recorded. The cursor does not move.
+    pub fn refused_breach(&mut self, page: &WorkerSealEventsResponse) -> Option<PageBreach> {
+        let own = self.run.as_ref() == Some(&page.run);
+        let (events, dropped) = self.recorded.refused(self.cursor, page, own);
+        breach_of(
+            packages(&self.package_pre, &self.package_post),
+            WorkerSealEventsResponse {
+                events,
+                dropped,
+                ..page.clone()
+            },
+        )
     }
 
     /// A page of a seal this binding replaced. Only the final page of the replaced run is
@@ -411,6 +519,7 @@ impl Binding {
         let page = unseen_at(replaced.cursor, &replaced.run, request).map_err(final_error)?;
         replaced.final_taken = true;
         replaced.cursor = page.next;
+        let page = replaced.recorded.take(page);
         Ok(Outcome {
             cursor: Some(replaced.cursor),
             breach: breach_of(

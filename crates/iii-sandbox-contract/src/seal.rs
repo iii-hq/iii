@@ -260,13 +260,6 @@ pub struct SealEvent {
     pub port: NonZeroU16,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct WorkerSealBreach {
-    pub run: SealRun,
-    pub event: SealEvent,
-}
-
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerSealEventsRequest {

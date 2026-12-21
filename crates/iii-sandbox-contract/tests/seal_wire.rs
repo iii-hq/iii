@@ -2,10 +2,9 @@
 // contributor license agreements. Licensed under the Elastic License 2.0.
 
 use iii_sandbox_contract::{
-    AdapterInfo, FEATURE_WORKER_SEAL, OPERATIONS, WORKER_ON_SEAL_BREACH, WORKER_SEAL_EVENTS,
-    WORKER_START, WORKER_START_SEALED, WorkerSealBreach, WorkerSealEventsRequest,
-    WorkerSealEventsResponse, WorkerStartRequest, WorkerStartSealedRequest,
-    WorkerStartSealedResponse,
+    AdapterInfo, FEATURE_WORKER_SEAL, OPERATIONS, WORKER_SEAL_EVENTS, WORKER_START,
+    WORKER_START_SEALED, WorkerSealEventsRequest, WorkerSealEventsResponse, WorkerStartRequest,
+    WorkerStartSealedRequest, WorkerStartSealedResponse,
 };
 use schemars::{JsonSchema, r#gen::SchemaSettings};
 use serde::{Serialize, de::DeserializeOwned};
@@ -45,16 +44,14 @@ fn samples_agree_on_which_start_reported_the_denial() {
     let mut later_start = f["start"].clone();
     later_start["seal"]["seal_id"] = json!("00000000000040008000000000000002");
     assert!(ready.validate_for(&round_trip(&later_start)).is_err());
-    round_trip::<WorkerSealBreach>(&f["breach"]);
     let request = round_trip::<WorkerSealEventsRequest>(&f["events_request"]);
     let page = round_trip::<WorkerSealEventsResponse>(&f["events_response"]);
     page.validate_for(&request).unwrap();
     let run = &f["ready"]["run"];
     assert_eq!(run["seal_id"], f["start"]["seal"]["seal_id"]);
-    for key in ["breach", "events_request", "events_response"] {
+    for key in ["events_request", "events_response"] {
         assert_eq!(&f[key]["run"], run);
     }
-    assert_eq!(f["breach"]["event"], f["events_response"]["events"][0]);
     assert_eq!(f["events_response"]["dropped"], 1);
 }
 
@@ -91,10 +88,8 @@ fn schemas_describe_explicit_grants_and_evidence_not_a_backend_choice() {
     );
     let request = schema::<WorkerSealEventsRequest>();
     let page = schema::<WorkerSealEventsResponse>();
-    let breach = schema::<WorkerSealBreach>();
     requires(&page, &["run", "events", "next", "dropped"]);
-    requires(&breach, &["run", "event"]);
-    for object in [&start, &ready, &request, &page, &breach] {
+    for object in [&start, &ready, &request, &page] {
         assert_eq!(object["additionalProperties"], false);
     }
 }
@@ -285,7 +280,6 @@ fn sealed_calls_are_distinct_direct_adapter_routes() {
     for (route, expected) in [
         (WORKER_START_SEALED, "worker::start-sealed"),
         (WORKER_SEAL_EVENTS, "worker::seal-events"),
-        (WORKER_ON_SEAL_BREACH, "worker::on-seal-breach"),
     ] {
         assert_eq!(route, expected);
         assert_ne!(route, WORKER_START);
