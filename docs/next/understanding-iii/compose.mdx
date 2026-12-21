@@ -254,11 +254,12 @@ After a worker is ready, the daemon checks it every 250 ms. Its restart policy d
 happens after it exits: an eligible retry keeps its dependents running and reports `restarting`
 between attempts, a successful exit without an eligible retry is recorded as `stopped`, and an
 unsuccessful exit without one, or one that exhausts its retries, is recorded as `failed`. When no
-retry remains, its transitive dependents stop, and a dependent that has already failed stays
-`failed`. A worker that fails at run time shows `failed` and its `last_error` at once, never
-`stopped` first. When the engine connection drops and comes back, every running worker gets its
-`startup_timeout` to register again. Which workers a failure takes down depends on when it happens;
-see
+retry remains, its transitive dependents stop. Each dependent that the supervisor stops shows
+`stopped`, with a `last_error` that names why, such as `stopped because api failed`. A dependent
+that has already failed stays `failed`. A worker that fails at run time shows `failed` and its
+`last_error` at once, never `stopped` first. When the engine connection drops and comes back, every
+running worker gets its `startup_timeout` to register again. Which workers a failure takes down
+depends on when it happens; see
 [The blast radius depends on the clock](#the-blast-radius-depends-on-the-clock).
 
 The sandbox adapter is ready one step later. It registers its functions one by one after it
@@ -398,7 +399,8 @@ row shows the retry attempt, its wait, and the successful recovery.
 
 When `max_attempts` is spent during a start, `required` controls whether the operation fails. At run
 time, the worker is marked `failed`, its dependents are stopped, and `last_error` says the
-supervisor gave up.
+supervisor gave up. The `last_error` of each dependent that the supervisor stopped names the worker it was stopped for.
+A dependent that had already failed, or whose stop failed, keeps its own error.
 
 ## How compose::add edits a project
 

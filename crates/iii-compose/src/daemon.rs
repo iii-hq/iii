@@ -738,6 +738,9 @@ pub struct Daemon {
 struct MutationLock {
     lock: Arc<Mutex<()>>,
     holder: std::sync::Mutex<Option<(&'static str, String)>>,
+    /// Held for writing by a whole-project restart, from its stop to the end of its start, and
+    /// for reading by a `compose::status` snapshot ([`Daemon::status_snapshot`]).
+    restart: tokio::sync::RwLock<()>,
 }
 
 /// How long `compose::status` waits for a current snapshot of a project before it answers
@@ -2657,6 +2660,10 @@ impl Daemon {
     ) -> Result<(OpResult, OpResult)> {
         let gate = self.build_gate(path).await;
         let _stopping = gate.stop(None).await;
+        // `compose::status` waits for the whole restart, as for one change that holds the
+        // project: it never shows the `stopped` between the stop and the start.
+        let (_, entry) = self.mutation_lock(path).await;
+        let _restarting = entry.restart.write().await;
         let project = self.project(path).await?;
         let down = project
             .down(container, format!("{operation_id}-down"))
@@ -3317,6 +3324,25 @@ impl Daemon {
         self.project(path).await
     }
 
+    /// `compose::status` of `file`: its project and a current snapshot of it
+    /// ([`Self::current_status`]). A whole-project restart is one change for the snapshot: it
+    /// waits for the restart's end. The two waits share one [`STATUS_BUSY_AFTER`], past which
+    /// the answer is `PROJECT_BUSY`.
+    pub(crate) async fn status_snapshot(
+        &self,
+        file: Option<&Path>,
+    ) -> Result<(Arc<Project>, Vec<crate::project::ContainerStatus>)> {
+        let deadline = tokio::time::Instant::now() + STATUS_BUSY_AFTER;
+        let path = self.resolve_file(file).await?;
+        let (_, entry) = self.mutation_lock(&path).await;
+        let Ok(_restart) = tokio::time::timeout_at(deadline, entry.restart.read()).await else {
+            return Err(ComposeError::ProjectBusy(Box::new(self.busy(&path).await)));
+        };
+        let project = self.status(Some(&path)).await?;
+        let containers = self.current_status(&project, deadline).await?;
+        Ok((project, containers))
+    }
+
     /// The current state of every declared container of `project`, for `compose::status`.
     ///
     /// Waits [`STATUS_BUSY_AFTER`] at most for a current snapshot, never for persisted state:
@@ -3326,8 +3352,9 @@ impl Daemon {
     pub(crate) async fn current_status(
         &self,
         project: &Project,
+        deadline: tokio::time::Instant,
     ) -> Result<Vec<crate::project::ContainerStatus>> {
-        if let Ok(statuses) = tokio::time::timeout(STATUS_BUSY_AFTER, project.status()).await {
+        if let Ok(statuses) = tokio::time::timeout_at(deadline, project.status()).await {
             return statuses;
         }
         let busy = self.busy(project.file_path()).await;
@@ -3343,7 +3370,7 @@ impl Daemon {
     /// mutation lock, with each worker's latest phase when a client can follow its operation.
     async fn busy(&self, file: &Path) -> crate::error::BusyProject {
         let key = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
-        // Looked up, not created: a project nothing changed has no mutation lock yet.
+        // Looked up, not created: a project that no change or status call named has none yet.
         let entry = self.mutations.lock().await.get(&key).cloned();
         let holder = match &entry {
             Some(entry) => self.mutation_holder(entry).await,
@@ -4525,7 +4552,14 @@ mod tests {
             EnginePolicy::External,
         );
         let project = daemon.status(Some(&path)).await.unwrap();
-        assert_eq!(daemon.current_status(&project).await.unwrap().len(), 2);
+        assert_eq!(
+            daemon
+                .current_status(&project, tokio::time::Instant::now() + STATUS_BUSY_AFTER)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
 
         // The first `--up` holds the project through a long build, under its operation.
         let operation = daemon.operations.create(1).await;
@@ -4553,7 +4587,7 @@ mod tests {
             let began = std::time::Instant::now();
             let error = tokio::time::timeout(
                 STATUS_BUSY_AFTER + Duration::from_secs(3),
-                daemon.current_status(&project),
+                daemon.current_status(&project, tokio::time::Instant::now() + STATUS_BUSY_AFTER),
             )
             .await
             .expect("a held project answers within the bound")
@@ -4638,7 +4672,92 @@ mod tests {
 
         // Let go, the current snapshot answers again.
         drop(held);
-        assert_eq!(daemon.current_status(&project).await.unwrap().len(), 2);
+        assert_eq!(
+            daemon
+                .current_status(&project, tokio::time::Instant::now() + STATUS_BUSY_AFTER)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        daemon.shutdown().await;
+    }
+
+    /// A whole-project `compose::restart` whose start fails shows `failed` to every
+    /// `compose::status` reader, never the `stopped` between its stop and its start.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restart_whose_start_fails_shows_no_stopped_between() {
+        use crate::state::ChildStatus;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("api")).unwrap();
+        let path = root.join("worker-compose.yaml");
+        let file = |run: &str| {
+            format!(
+                "startup_timeout: 5s\nstop_timeout: 100ms\ncontainers:\n  \
+                 api: {{worker: path://./api, scripts: {{run: '{run}'}}}}\n"
+            )
+        };
+        // `$$` is the file's escape of `$`: the shell gets `$$`.
+        let runs = format!("echo $$$$ > {}/api/pid; exec sleep 60", root.display());
+        std::fs::write(&path, file(&runs)).unwrap();
+        let daemon = connected_daemon("restart-fails", pid_engine(&root).await).await;
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = cache_dir.path().to_path_buf();
+        let up = crate::state::TEST_PACKAGE_CACHE
+            .scope(cache.clone(), daemon.up(Some(&path), None, "up".into()))
+            .await
+            .unwrap();
+        assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+        // The restart reads the file again: its start fails. It removes the pid of the stopped
+        // run first, which a new process could reuse.
+        std::fs::write(
+            &path,
+            file(&format!("rm -f {}/api/pid; exit 3", root.display())),
+        )
+        .unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let reader = tokio::spawn(crate::state::TEST_PACKAGE_CACHE.scope(cache.clone(), {
+            let (daemon, path, done) = (daemon.clone(), path.clone(), done.clone());
+            async move {
+                let mut seen: Vec<(ChildStatus, Option<String>)> = Vec::new();
+                loop {
+                    let last = done.load(Ordering::SeqCst);
+                    // PROJECT_BUSY is no state: the caller asks again.
+                    if let Ok((_, containers)) = daemon.status_snapshot(Some(&path)).await {
+                        let api = containers.into_iter().find(|row| row.container == "api");
+                        let now = api.map(|row| (row.state, row.last_error)).unwrap();
+                        if seen.last() != Some(&now) {
+                            seen.push(now);
+                        }
+                    }
+                    if last {
+                        return seen;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+        }));
+        tokio::task::yield_now().await;
+        let restart = crate::state::TEST_PACKAGE_CACHE
+            .scope(
+                cache.clone(),
+                daemon.restart(Some(&path), None, "restart".into()),
+            )
+            .await
+            .unwrap();
+        done.store(true, Ordering::SeqCst);
+        let seen = reader.await.unwrap();
+        assert!(
+            !seen.iter().any(|(state, _)| *state == ChildStatus::Stopped),
+            "{seen:?} {restart:?}"
+        );
+        let (state, error) = seen.last().unwrap();
+        assert_eq!(*state, ChildStatus::Failed, "{seen:?}");
+        assert!(error.is_some(), "{seen:?}");
         daemon.shutdown().await;
     }
 

@@ -1080,15 +1080,11 @@ async fn dispatch(
         }
         Operation::Status => {
             // Loading can adopt/reap recovered children: do not add a new
-            // cancellation point to that lifecycle work. Only snapshot
-            // acquisition below is safe to drop, at its PROJECT_BUSY bound.
-            let project = daemon
-                .status(file.as_deref())
-                .await
-                .map_err(|err| compose_error(&err))?;
-            // A project held past the bound answers PROJECT_BUSY, never older rows.
-            let containers = daemon
-                .current_status(&project)
+            // cancellation point to that lifecycle work. Only the wait for a
+            // restart and the snapshot are safe to drop, at their PROJECT_BUSY
+            // bound: a project held past it answers PROJECT_BUSY, never older rows.
+            let (project, containers) = daemon
+                .status_snapshot(file.as_deref())
                 .await
                 .map_err(|err| compose_error(&err))?;
             Ok(with_host_targets(json!({

@@ -355,6 +355,21 @@ impl Child {
         self.seal_failure()
             .filter(|failure| failure.code == crate::fx::seal::checks::STOP_UNCONFIRMED)
     }
+
+    /// What tells this child from another one under the same key.
+    pub fn identity(&self) -> ChildIdentity {
+        match self {
+            Self::Process(process) => ChildIdentity::Process(process.pid, process.birth.clone()),
+            Self::Sealed(run) => ChildIdentity::Sealed(run.run().clone()),
+        }
+    }
+}
+
+/// [`Child::identity`]: a process by its pid and birth, a sealed run by its boot and seal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChildIdentity {
+    Process(u32, crate::process::BirthIdentity),
+    Sealed(iii_sandbox_contract::SealRun),
 }
 
 /// Containers currently supervised by this daemon, keyed by container id.
