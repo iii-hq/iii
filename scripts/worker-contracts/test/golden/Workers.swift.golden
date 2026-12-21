@@ -18,8 +18,9 @@ nonisolated struct ClipsOnReadyEvent: Decodable, Sendable {
 
     init(from decoder: any Decoder) throws {
         let fields = try decoder.container(keyedBy: Keys.self)
-        guard try fields.decode(String.self, forKey: .function_id) == "clips::on-ready",
-              try fields.decode(String.self, forKey: .namespace) == "default",
+        // Compare the UTF-8 bytes as the engine does. Swift strings can compare equal across spellings.
+        guard try fields.decode(String.self, forKey: .function_id).utf8.elementsEqual("clips::on-ready".utf8),
+              try fields.decode(String.self, forKey: .namespace).utf8.elementsEqual("default".utf8),
               try fields.decode(String.self, forKey: .status) == "success" else {
             throw Swift.DecodingError.dataCorrupted(.init(
                 codingPath: decoder.codingPath, debugDescription: "Unexpected observation for clips::on-ready"

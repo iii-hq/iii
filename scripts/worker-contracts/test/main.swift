@@ -28,3 +28,17 @@ for (source, namespace, status) in [
         fatalError("unexpected event accepted")
     } catch Swift.DecodingError.dataCorrupted {}
 }
+
+// Swift considers K and the Kelvin sign equivalent. Engine route keys are byte-exact.
+func decodeKey(_ source: String, _ namespace: String) throws -> ClipsKeyEvent {
+    let data = Data(#"{"function_id":"\#(source)","namespace":"\#(namespace)","status":"success","input":"ready"}"#.utf8)
+    return try JSONDecoder().decode(ClipsKeyEvent.self, from: data)
+}
+let key = try decodeKey("clips::Key", "Kit")
+precondition(key.input == "ready")
+for (source, namespace) in [("clips::\u{212A}ey", "Kit"), ("clips::Key", "\u{212A}it")] {
+    do {
+        _ = try decodeKey(source, namespace)
+        fatalError("accepted a different route")
+    } catch Swift.DecodingError.dataCorrupted {}
+}

@@ -54,8 +54,9 @@ function swiftFunction({ name, id, namespace, records, input, output, observe, o
 
     init(from decoder: any Decoder) throws {
         let fields = try decoder.container(keyedBy: Keys.self)
-        guard try fields.decode(String.self, forKey: .function_id) == "${id}",
-              try fields.decode(String.self, forKey: .namespace) == "${namespace}",
+        // Compare the UTF-8 bytes as the engine does. Swift strings can compare equal across spellings.
+        guard try fields.decode(String.self, forKey: .function_id).utf8.elementsEqual("${id}".utf8),
+              try fields.decode(String.self, forKey: .namespace).utf8.elementsEqual("${namespace}".utf8),
               try fields.decode(String.self, forKey: .status) == "success" else {
             throw Swift.DecodingError.dataCorrupted(.init(
                 codingPath: decoder.codingPath, debugDescription: "Unexpected observation for ${id}"

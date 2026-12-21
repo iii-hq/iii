@@ -33,6 +33,7 @@ const batch = require('./clips.json')
 for (const function_id of ['coding::key', 'decoding::error']) {
   batch.functions.push({ function_id, namespace: 'default', private: true, request_schema: { type: 'string' } })
 }
+batch.functions.push({ function_id: 'clips::Key', namespace: 'Kit', private: true, request_schema: { type: 'string' } })
 console.log(JSON.stringify(batch))
 JS
     node ../generate.mjs "$out/collisions.json" "$out"
