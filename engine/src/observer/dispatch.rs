@@ -414,7 +414,7 @@ impl QueueBudget {
         let limit = self.limit.load(Ordering::Relaxed);
         let fits = self
             .bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |bytes| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |bytes| {
                 bytes.checked_add(cost).filter(|total| *total <= limit)
             })
             .is_ok();
@@ -1614,7 +1614,7 @@ impl ObserverRegistry {
         // overshoot the budget together.
         let reserved = self
             .queued_bytes
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
                 queued.checked_add(bytes).filter(|total| *total <= budget)
             })
             .is_ok();
@@ -2771,7 +2771,7 @@ fn try_fire(observer: &Observer) -> Option<u64> {
     match observer.policy.max_fires {
         Some(max) => observer
             .fires
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |fires| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |fires| {
                 (fires < max).then_some(fires + 1)
             })
             .ok()

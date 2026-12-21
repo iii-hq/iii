@@ -2956,16 +2956,15 @@ pub(crate) fn container_env(
     };
     // `env_file` adds names after validation. Only the user's own names count: Compose adds its
     // `III_*` variables below, and the seal drops them from the guest.
-    if container.fx.sealed {
-        if let Some(name) = user_env
+    if container.fx.sealed
+        && let Some(name) = user_env
             .keys()
             .find(|name| crate::fx::seal::guest_env::is_reserved_sealed_env(name))
-        {
-            return Err(ComposeError::FxSealedReservedEnv {
-                container: key.to_string(),
-                name: name.clone(),
-            });
-        }
+    {
+        return Err(ComposeError::FxSealedReservedEnv {
+            container: key.to_string(),
+            name: name.clone(),
+        });
     }
     crate::sandbox::layer_adapter_env(
         ctx.file,

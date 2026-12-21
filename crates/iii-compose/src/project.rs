@@ -4302,7 +4302,7 @@ mod sealed_tests {
         let down = project.down(None, "down".into()).await;
         assert_eq!(down.status, crate::lifecycle::OpStatus::Failed, "{down:?}");
         let file = project.held_file().await;
-        project.file.write().await.containers.remove("api");
+        project.file.write().await.containers.shift_remove("api");
         let (_, up, _) = project.reconcile_file(file, &[], "add".into()).await;
         assert!(
             up.containers

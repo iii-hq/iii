@@ -598,7 +598,7 @@ impl OpenState {
     fn open_on_key(&self, url: &str) -> bool {
         match self
             .phase
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |phase| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |phase| {
                 matches!(phase, OPEN_COUNTING | OPEN_CANCELLED | OPEN_FAILED)
                     .then_some(OPEN_OPENING)
             }) {

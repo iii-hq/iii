@@ -974,7 +974,7 @@ containers:
     #[test]
     fn the_hash_follows_the_source_the_name_and_the_build_not_the_output() {
         let dir = project();
-        let compose = ComposeFile::load(&dir.path().join("worker-compose.yaml")).unwrap();
+        let compose = ComposeFile::load(dir.path().join("worker-compose.yaml")).unwrap();
         let orders = dir.path().join("orders");
         let hash = |name: &str, targets: &[&str]| {
             let targets: Vec<String> = targets.iter().map(|t| t.to_string()).collect();

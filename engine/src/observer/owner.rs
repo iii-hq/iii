@@ -337,13 +337,10 @@ impl RoutedShards {
         }
         #[inline]
         fn fold(mut hash: u64, bytes: &[u8]) -> u64 {
-            let mut chunks = bytes.chunks_exact(8);
-            for chunk in &mut chunks {
-                let mut word = [0u8; 8];
-                word.copy_from_slice(chunk);
-                hash = mix(hash, u64::from_le_bytes(word));
+            let (chunks, rest) = bytes.as_chunks::<8>();
+            for chunk in chunks {
+                hash = mix(hash, u64::from_le_bytes(*chunk));
             }
-            let rest = chunks.remainder();
             let mut word = [0u8; 8];
             word[..rest.len()].copy_from_slice(rest);
             // The length keeps ("ab", "c") apart from ("a", "bc").

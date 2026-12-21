@@ -495,9 +495,16 @@ impl NamespaceGraph {
                 pending.extend(node.dependencies());
             }
         }
-        let discarded: Vec<_> = self
+        // Not `extract_if`: stable since 1.91, above this crate's MSRV.
+        let doomed: Vec<_> = self
             .nodes
-            .extract_if(.., |id, _| !keep.contains(id))
+            .keys()
+            .filter(|id| !keep.contains(*id))
+            .cloned()
+            .collect();
+        let discarded: Vec<_> = doomed
+            .into_iter()
+            .filter_map(|id| self.nodes.remove(&id).map(|node| (id, node)))
             .collect();
         for (id, node) in discarded {
             for dep in node.dependencies() {

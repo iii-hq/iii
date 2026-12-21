@@ -1000,7 +1000,7 @@ impl Engine {
             use std::sync::atomic::Ordering::Relaxed;
             let previous = self
                 .publication_revision
-                .fetch_update(Relaxed, Relaxed, |last| Some((last + 1).max(minimum)))
+                .try_update(Relaxed, Relaxed, |last| Some((last + 1).max(minimum)))
                 .expect("revision update is unconditional");
             (previous + 1).max(minimum)
         })

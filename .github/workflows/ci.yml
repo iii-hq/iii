@@ -738,7 +738,7 @@ jobs:
         run: cargo fmt -p iii-sdk -p iii-sdk-macros -p iii-helpers -p iii-observability -p iii-filter -- --check
 
       - name: Run clippy
-        run: cargo clippy --locked -p iii-sdk -p iii-sdk-macros -p iii-helpers -p iii-observability -p iii-filter --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked -p iii-sdk -p iii-sdk-macros -p iii-helpers -p iii-observability -p iii-filter -p iii-compose --all-targets --all-features -- -D warnings
 
       - name: Download III binary
         uses: actions/download-artifact@v4
