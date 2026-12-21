@@ -8,10 +8,13 @@
 //! configuration. The list has the value of the compose file, or the default of
 //! the type. The check sees the value of the test (`test_host`, `test_folder`).
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use super::json::{Json, Obj, py_str};
 use super::judge::Found;
+use crate::fx_obj;
 
 /// What a worker gets: `{"env": {...}, "config": {...}}`, from the compose file
 /// or from its `cases.json`.
@@ -115,6 +118,116 @@ fn collect_leaves(config: &Json, path: &str, out: &mut Vec<(String, Json)>) {
         match value {
             Json::Object(_) => collect_leaves(value, &format!("{path}{key}."), out),
             _ => out.push((format!("{path}{key}"), value.clone())),
+        }
+    }
+}
+
+/// The part of a configuration key that stands for each entry of a map: `buckets.*.url`.
+const EACH: &str = "*";
+
+/// The most keys that one key with `*` stands for.
+pub const MAX_ENTRIES: usize = 256;
+
+/// What a key with `*` gives at one entry of the map.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EntryKey {
+    /// The key of the entry: `buckets.photos.url`. It is read as it is written: a `*` in it is
+    /// the name of an entry.
+    Key(String),
+    /// This key holds a value that is not a map, so it has no entries.
+    NotMap(String),
+}
+
+/// A key with `*` stands for more than [`MAX_ENTRIES`] keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooManyEntries;
+
+/// The text before and after the first part of `key` that is `*`. None when no part is.
+fn split_each(key: &str) -> Option<(Option<&str>, Option<&str>)> {
+    let mut start = 0_usize;
+    for part in key.split('.') {
+        if part == EACH {
+            let before = start.checked_sub(1).map(|dot| &key[..dot]);
+            return Some((before, key.get(start + EACH.len() + 1..)));
+        }
+        start += part.len() + 1;
+    }
+    None
+}
+
+/// Whether a part of `key` is `*`.
+pub fn has_entries(key: &str) -> bool {
+    split_each(key).is_some()
+}
+
+/// The keys that `key` stands for in `config`, sorted: one for each entry of the map at each
+/// `*`. A key with no `*` is itself. No map, a null in its place, or a map with no entry gives
+/// no key, and an entry that is null is none. The seal and the check read a key with `*` here,
+/// so both find the same places.
+pub fn entry_keys(config: &Json, key: &str) -> Result<BTreeSet<EntryKey>, TooManyEntries> {
+    let mut out = BTreeSet::new();
+    collect_entries(config, "", key, &mut out)?;
+    Ok(out)
+}
+
+/// `path` is the dotted key of `node`, with a dot at its end when it is not the root; `key`
+/// starts at `node`.
+fn collect_entries(
+    node: &Json,
+    path: &str,
+    key: &str,
+    out: &mut BTreeSet<EntryKey>,
+) -> Result<(), TooManyEntries> {
+    let Some((before, after)) = split_each(key) else {
+        out.insert(EntryKey::Key(format!("{path}{key}")));
+        return Ok(());
+    };
+    let mut maps = Vec::new();
+    let path = match before {
+        Some(before) => {
+            values_under(node, before, &mut maps);
+            format!("{path}{before}.")
+        }
+        None => {
+            maps.push(node);
+            path.to_string()
+        }
+    };
+    for map in maps {
+        let entries = match map {
+            Json::Object(entries) => entries,
+            Json::Null => continue,
+            _ => {
+                let at = path.strip_suffix('.').unwrap_or(&path);
+                out.insert(EntryKey::NotMap(at.to_string()));
+                continue;
+            }
+        };
+        for (name, value) in entries.iter().filter(|(_, value)| !value.is_null()) {
+            match after {
+                Some(after) => collect_entries(value, &format!("{path}{name}."), after, out)?,
+                None => {
+                    out.insert(EntryKey::Key(format!("{path}{name}")));
+                }
+            }
+            if out.len() > MAX_ENTRIES {
+                return Err(TooManyEntries);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Each value at a dotted key under `node`. A name can hold a dot, as in [`leaves`].
+fn values_under<'a>(node: &'a Json, key: &str, out: &mut Vec<&'a Json>) {
+    for (name, value) in node.as_obj().into_iter().flatten() {
+        if name == key {
+            out.push(value);
+        } else if let Some(rest) = key
+            .strip_prefix(name.as_str())
+            .and_then(|rest| rest.strip_prefix('.'))
+        {
+            values_under(value, rest, out);
         }
     }
 }
@@ -239,10 +352,96 @@ fn split_url(url: &str) -> Option<(String, Option<String>, Option<u16>)> {
     Some((scheme, host, port))
 }
 
+/// The places of a type whose configuration key has `*`: what the key of each entry gives, else
+/// the default of the type. The entries are those of the configuration that the worker under
+/// test gets: `test` over `real`. None when it has no entry. `read` makes the place of a value,
+/// or says why the value of a key gives none.
+fn entry_places(
+    effect: &Obj,
+    real: &Given,
+    test: &Given,
+    read: impl Fn(&str, &Json) -> Result<Json, String>,
+) -> Result<Option<Vec<Json>>, String> {
+    let Some(key) = effect
+        .get("config")
+        .and_then(Json::as_str)
+        .filter(|key| has_entries(key))
+    else {
+        return Ok(None);
+    };
+    let config = if test.config.is_null() {
+        real.config.clone()
+    } else {
+        over(&real.config, &test.config)
+    };
+    let keys = entry_keys(&config, key).map_err(|TooManyEntries| {
+        format!("the configuration has more than {MAX_ENTRIES} entries for `{key}`")
+    })?;
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    let given = Given {
+        env: Json::Null,
+        config,
+    };
+    let default = effect.get("default").unwrap_or(&Json::Null);
+    let mut places = Vec::new();
+    for key in keys {
+        let key = match key {
+            EntryKey::Key(key) => key,
+            EntryKey::NotMap(key) => {
+                return Err(format!(
+                    "the configuration has no map at `{key}`, in the compose file or in the test"
+                ));
+            }
+        };
+        let value = value_at(&given, "config", &Json::from(key.as_str()));
+        let value = if value.is_null() { default } else { &value };
+        let place = read(&key, value)?;
+        if !places.contains(&place) {
+            places.push(place);
+        }
+    }
+    Ok(Some(places))
+}
+
+/// The host and the port of an effect that names a key. Both are null when the key has no one
+/// address: a reader still sees an address (the tiers count a table with one as a connection).
+fn insert_address(effect: &mut Obj, address: Option<(String, u16)>) {
+    let (host, port) = address.map_or((Json::Null, Json::Null), |(host, port)| {
+        (Json::from(host), Json::from(port))
+    });
+    effect.insert("host".into(), host);
+    effect.insert("port".into(), port);
+}
+
+/// Why a type whose key gives no address is not readable.
+fn no_address(what: &str, key: &str) -> String {
+    let no_address = if what == "env" {
+        format!("the env {key} has no address")
+    } else {
+        format!("the configuration has no address at `{key}`,")
+    };
+    format!("{no_address} in the compose file or in the test")
+}
+
+/// Why a type whose key gives no path is not readable.
+fn no_path(what: &str, key: &str) -> String {
+    let place_of = if what == "env" {
+        format!("the env {key}")
+    } else {
+        format!("the configuration at `{key}`")
+    };
+    format!(
+        "{place_of} has no path in the compose file or in the test, and the type has no default"
+    )
+}
+
 /// Gives its host and its port to each type that names a key in their place.
 /// The list has the address of `real` (the compose file), or the default of the
 /// type; the check uses the address of `test`. A type with no address in either
-/// is not readable.
+/// is not readable. A key with `*` has no one address: the list has the default of the type,
+/// and the check uses the address of each entry (`test_places`).
 pub fn resolve_addresses(types: &mut [Found], real: &Given, test: &Given) {
     for found in types {
         let Some(effect) = found.effect.as_mut() else {
@@ -254,6 +453,25 @@ pub fn resolve_addresses(types: &mut [Found], real: &Given, test: &Given) {
         if effect.contains_key("folder") || effect.contains_key("file") {
             continue;
         }
+        let entries = entry_places(effect, real, test, |key, value| {
+            address_of(value)
+                .map(|(host, port)| Json::Object(fx_obj! { "host" => host, "port" => port }))
+                .ok_or_else(|| no_address("config", key))
+        });
+        match entries {
+            Ok(None) => {}
+            Ok(Some(places)) => {
+                let default = address_of(effect.get("default").unwrap_or(&Json::Null));
+                insert_address(effect, default);
+                effect.insert("test_places".into(), Json::Array(places));
+                continue;
+            }
+            Err(why) => {
+                found.effect = None;
+                found.why = why;
+                continue;
+            }
+        }
         let value = value_at(real, what, &key);
         let at_real = if value.is_null() {
             address_of(effect.get("default").unwrap_or(&Json::Null))
@@ -262,18 +480,11 @@ pub fn resolve_addresses(types: &mut [Found], real: &Given, test: &Given) {
         };
         let at_test = address_of(&value_at(test, what, &key));
         let Some((host, port)) = at_real.clone().or_else(|| at_test.clone()) else {
-            let key = py_str(&key);
-            let no_address = if what == "env" {
-                format!("the env {key} has no address")
-            } else {
-                format!("the configuration has no address at `{key}`,")
-            };
             found.effect = None;
-            found.why = format!("{no_address} in the compose file or in the test");
+            found.why = no_address(what, &py_str(&key));
             continue;
         };
-        effect.insert("host".into(), Json::from(host.clone()));
-        effect.insert("port".into(), Json::from(port));
+        insert_address(effect, Some((host.clone(), port)));
         if let Some((test_host, test_port)) = at_test
             && (test_host.as_str(), test_port) != (host.as_str(), port)
         {
@@ -284,7 +495,8 @@ pub fn resolve_addresses(types: &mut [Found], real: &Given, test: &Given) {
 }
 
 /// Gives its path to each type of a folder or a file that names a key: the path of
-/// `real`, or the default of the type. The check uses the path of `test`.
+/// `real`, or the default of the type. The check uses the path of `test`. A key with `*` is as
+/// in [`resolve_addresses`].
 pub fn resolve_paths(types: &mut [Found], real: &Given, test: &Given) {
     for found in types {
         let Some(effect) = found.effect.as_mut() else {
@@ -299,6 +511,24 @@ pub fn resolve_paths(types: &mut [Found], real: &Given, test: &Given) {
         let Some((what, key)) = given_by(effect).map(|(what, key)| (what, key.clone())) else {
             continue;
         };
+        let entries = entry_places(effect, real, test, |key, value| {
+            let path = value.as_str().map(Json::from);
+            path.ok_or_else(|| no_path("config", key))
+        });
+        match entries {
+            Ok(None) => {}
+            Ok(Some(places)) => {
+                let default = effect.get("default").cloned().unwrap_or(Json::Null);
+                effect.insert(place.to_string(), default);
+                effect.insert("test_places".into(), Json::Array(places));
+                continue;
+            }
+            Err(why) => {
+                found.effect = None;
+                found.why = why;
+                continue;
+            }
+        }
         let value = value_at(real, what, &key);
         let at_test = value_at(test, what, &key);
         let path = match value {
@@ -306,16 +536,8 @@ pub fn resolve_paths(types: &mut [Found], real: &Given, test: &Given) {
             _ => effect.get("default").cloned().unwrap_or(Json::Null),
         };
         if path.is_null() && at_test.as_str().is_none() {
-            let key = py_str(&key);
-            let place_of = if what == "env" {
-                format!("the env {key}")
-            } else {
-                format!("the configuration at `{key}`")
-            };
             found.effect = None;
-            found.why = format!(
-                "{place_of} has no path in the compose file or in the test, and the type has no default"
-            );
+            found.why = no_path(what, &py_str(&key));
             continue;
         }
         let path = if path.is_null() {
@@ -443,6 +665,187 @@ mod tests {
             Json::Null
         );
         assert_eq!(value_at(&given, "env", &json(r#""FLAG""#)), Json::Null);
+    }
+
+    #[test]
+    fn a_key_with_each_stands_for_one_key_for_each_entry() {
+        let config = json(
+            r#"{"buckets": {"b": {"url": "x"}, "a.dot": {}, "gone": null, "text": "t", "*": {}},
+                "list": [1], "none": null, "empty": {},
+                "deep": {"x": {"in": {"p": {}, "q": 1}}, "y": {"in": [1]}, "z": 1}}"#,
+        );
+        let keys = |key: &str| {
+            entry_keys(&config, key)
+                .expect("few entries")
+                .into_iter()
+                .map(|entry| match entry {
+                    EntryKey::Key(key) => key,
+                    EntryKey::NotMap(key) => format!("no map: {key}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        for (key, want) in [
+            // An entry has its own name, also `*` or one with a dot; a null is no entry.
+            (
+                "buckets.*.url",
+                vec![
+                    "buckets.*.url",
+                    "buckets.a.dot.url",
+                    "buckets.b.url",
+                    "buckets.text.url",
+                ],
+            ),
+            ("empty.*.url", vec![]),
+            ("none.*.url", vec![]),
+            ("absent.*.url", vec![]),
+            ("list.*.url", vec!["no map: list"]),
+            (
+                "deep.*.in.*",
+                vec!["deep.x.in.p", "deep.x.in.q", "no map: deep.y.in"],
+            ),
+            (
+                "deep.*.*.p",
+                vec!["deep.x.in.p", "deep.y.in.p", "no map: deep.z"],
+            ),
+            // `*` is a whole part only.
+            ("buckets.b*.url", vec!["buckets.b*.url"]),
+            ("buckets.b.url", vec!["buckets.b.url"]),
+        ] {
+            assert_eq!(keys(key), want, "{key}");
+        }
+        assert_eq!(keys("*"), ["buckets", "deep", "empty", "list"]);
+        assert_eq!(keys("*.b").len(), 4);
+
+        let many = |count: usize| {
+            let entries: Obj = (0..count).map(|n| (n.to_string(), json("{}"))).collect();
+            Json::Object(fx_obj! { "m" => entries })
+        };
+        assert_eq!(
+            entry_keys(&many(MAX_ENTRIES), "m.*.url").map(|keys| keys.len()),
+            Ok(MAX_ENTRIES)
+        );
+        assert_eq!(
+            entry_keys(&many(MAX_ENTRIES + 1), "m.*.url"),
+            Err(TooManyEntries)
+        );
+        assert_eq!(
+            entry_keys(&many(MAX_ENTRIES + 1), "m.*"),
+            Err(TooManyEntries)
+        );
+    }
+
+    fn sees(found: &Found, host: &str, port: u16) -> bool {
+        let seen = super::super::judge::Thing::External {
+            protocol: "tcp".into(),
+            host: host.into(),
+            port,
+        };
+        super::super::judge::covers(found.effect.as_ref(), &seen)
+    }
+
+    /// The list keeps the key and the default of the type; the check has the place of each
+    /// entry that the worker gets, and no other one.
+    #[test]
+    fn a_key_with_each_has_the_address_of_each_entry_in_the_check() {
+        let post =
+            r#"{"kind": "post", "config": "buckets.*.url", "default": "https://s3.example"}"#;
+        let real = given(
+            "{}",
+            r#"{"buckets": {"a": {"url": "http://a.example:9000"}}}"#,
+        );
+        let test = given(
+            "{}",
+            r#"{"buckets": {"b": {}, "c": {"url": "http://c.test"}}}"#,
+        );
+        let mut types = vec![found(post)];
+        resolve_addresses(&mut types, &real, &test);
+        assert_eq!(
+            Json::from(public(types[0].effect.as_ref().expect("readable"))),
+            json(
+                r#"{"kind": "post", "config": "buckets.*.url", "default": "https://s3.example",
+                    "host": "s3.example", "port": 443}"#
+            )
+        );
+        assert!(sees(&types[0], "a.example", 9000));
+        assert!(sees(&types[0], "s3.example", 443), "`b` has no value");
+        assert!(sees(&types[0], "c.test", 80));
+        assert!(!sees(&types[0], "c.test", 443));
+
+        // With no default, the list has no one address, and still says that there is one.
+        let mut types = vec![found(
+            r#"{"kind": "read", "table": "t", "config": "buckets.*.url"}"#,
+        )];
+        let test = given("{}", r#"{"buckets": {"a": {"url": "http://c.test"}}}"#);
+        resolve_addresses(&mut types, &Given::default(), &test);
+        assert_eq!(
+            Json::from(public(types[0].effect.as_ref().expect("readable"))),
+            json(
+                r#"{"kind": "read", "table": "t", "config": "buckets.*.url",
+                    "host": null, "port": null}"#
+            )
+        );
+        assert!(sees(&types[0], "c.test", 80));
+
+        // Each entry has a value: the default is no place of this run.
+        let test = given("{}", r#"{"buckets": {"c": {"url": "http://c.test"}}}"#);
+        let mut types = vec![found(post)];
+        resolve_addresses(&mut types, &Given::default(), &test);
+        assert!(sees(&types[0], "c.test", 80));
+        assert!(!sees(&types[0], "s3.example", 443));
+
+        // No entry: the default, as a key with no value has it.
+        let mut types = vec![found(post)];
+        resolve_addresses(&mut types, &Given::default(), &Given::default());
+        assert!(sees(&types[0], "s3.example", 443));
+
+        for (config, why) in [
+            (
+                r#"{"buckets": {"a": {"url": "nowhere"}}}"#,
+                "the configuration has no address at `buckets.a.url`, in the compose file or in the test",
+            ),
+            (
+                r#"{"buckets": ["a"]}"#,
+                "the configuration has no map at `buckets`, in the compose file or in the test",
+            ),
+        ] {
+            let mut types = vec![found(post)];
+            resolve_addresses(&mut types, &given("{}", config), &Given::default());
+            assert!(types[0].effect.is_none());
+            assert_eq!(types[0].why, why);
+        }
+    }
+
+    #[test]
+    fn a_key_with_each_has_the_path_of_each_entry_in_the_check() {
+        let writes = |found: &Found, path: &str| {
+            let seen = super::super::judge::Thing::File {
+                access: "write".into(),
+                path: path.into(),
+            };
+            super::super::judge::covers(found.effect.as_ref(), &seen)
+        };
+        let test = given(
+            "{}",
+            r#"{"dbs": {"a": {"path": "/tmp/a"}, "b": {"path": "/tmp/b"}}}"#,
+        );
+        for (place, inside) in [("file", false), ("folder", true)] {
+            let mut types = vec![found(&format!(
+                r#"{{"kind": "write", "{place}": null, "config": "dbs.*.path"}}"#
+            ))];
+            resolve_paths(&mut types, &Given::default(), &test);
+            for path in ["/tmp/a", "/tmp/b"] {
+                assert!(writes(&types[0], path), "{place} {path}");
+            }
+            assert_eq!(writes(&types[0], "/tmp/a/x"), inside);
+            assert!(!writes(&types[0], "/tmp/c"));
+            // No one path: the key says where it is.
+            assert_eq!(
+                Json::from(public(types[0].effect.as_ref().expect("readable"))),
+                json(&format!(
+                    r#"{{"kind": "write", "{place}": null, "config": "dbs.*.path"}}"#
+                ))
+            );
+        }
     }
 
     #[test]

@@ -15,7 +15,7 @@ use iii_sandbox_contract::{SealDestination, SealHost};
 use super::diagnostic::{DiagnosticCode, KeyRef};
 use super::interface::Source;
 use crate::fx::json::Json;
-use crate::fx::places::{self, AddressProblem};
+use crate::fx::places::{self, AddressProblem, EntryKey};
 
 /// Who chose a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +54,39 @@ impl<'a> Values<'a> {
             grant_config: Config::new(grant_config),
             operator_config: Config::new(operator_config),
         }
+    }
+
+    /// The keys that `key` stands for: one for each entry of the map at a `*` of a configuration
+    /// key ([`places::entry_keys`]), else `key` itself; with the problem of an entry, if any.
+    /// Each is read as it is written: a `*` in it is the name of an entry. An entry that only
+    /// the stored value adds or takes away is a [`DiagnosticCode::StoredValue`], as a value is.
+    pub fn entries(
+        &self,
+        key: &KeyRef,
+    ) -> Result<Vec<(KeyRef, Option<DiagnosticCode>)>, DiagnosticCode> {
+        let dotted = match key {
+            KeyRef::Config(dotted) if places::has_entries(dotted) => dotted,
+            _ => return Ok(vec![(key.clone(), None)]),
+        };
+        let keys = |config: &Config| {
+            places::entry_keys(&config.value, dotted)
+                .map_err(|places::TooManyEntries| DiagnosticCode::TooManyEntries)
+        };
+        let (read, granted) = (keys(&self.config)?, keys(&self.grant_config)?);
+        let entry = |entry: &EntryKey| {
+            let (name, problem) = match entry {
+                EntryKey::Key(name) => (name, None),
+                EntryKey::NotMap(name) => (name, Some(DiagnosticCode::ValueNotMap)),
+            };
+            let same = read.contains(entry) && granted.contains(entry);
+            let problem = if same {
+                problem
+            } else {
+                Some(DiagnosticCode::StoredValue)
+            };
+            (KeyRef::Config(name.clone()), problem)
+        };
+        Ok(read.union(&granted).map(entry).collect())
     }
 
     /// The value of `source`, and who chose it.
@@ -168,7 +201,8 @@ fn effective(
 /// A configuration: its leaves, as the check reads them ([`places::leaves`]), and the dotted
 /// key of each object in it, so a key that holds an object, even an empty one, is not absent.
 struct Config {
-    leaves: Vec<(String, Json)>,
+    value: Json,
+    leaves: BTreeMap<String, Json>,
     objects: BTreeSet<String>,
 }
 
@@ -177,8 +211,14 @@ impl Config {
         let value = Json::from(value);
         let mut objects = BTreeSet::new();
         collect_objects(&value, "", &mut objects);
+        // Of two leaves with one key the last one counts, as in [`places::value_at`].
+        let mut leaves = BTreeMap::new();
+        for (key, leaf) in places::leaves(&value) {
+            leaves.insert(key, leaf);
+        }
         Self {
-            leaves: places::leaves(&value),
+            value,
+            leaves,
             objects,
         }
     }
@@ -186,12 +226,12 @@ impl Config {
     /// The text at a dotted key (its last leaf; a null is no value). A key that holds an
     /// object, a number or a list is not a text.
     fn text_at(&self, dotted: &str) -> Result<Option<String>, DiagnosticCode> {
-        match self.leaves.iter().rev().find(|(path, _)| path == dotted) {
-            Some((_, Json::String(value))) => Ok(Some(value.clone())),
-            Some((_, Json::Null)) | None if self.objects.contains(dotted) => {
+        match self.leaves.get(dotted) {
+            Some(Json::String(value)) => Ok(Some(value.clone())),
+            Some(Json::Null) | None if self.objects.contains(dotted) => {
                 Err(DiagnosticCode::ValueNotText)
             }
-            Some((_, Json::Null)) | None => Ok(None),
+            Some(Json::Null) | None => Ok(None),
             Some(_) => Err(DiagnosticCode::ValueNotText),
         }
     }

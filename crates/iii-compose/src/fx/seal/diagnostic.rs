@@ -65,6 +65,10 @@ pub enum DiagnosticCode {
     ValueEmpty,
     /// The value of the configuration key is not a text.
     ValueNotText,
+    /// The configuration key, or the part of it before a `*`, does not hold a map.
+    ValueNotMap,
+    /// The configuration key has a `*`, and its map has more entries than a seal takes.
+    TooManyEntries,
     /// The stored configuration entry changes the value of the key: a value that only the
     /// entry holds (the sealed worker may write it) places no grant.
     StoredValue,
@@ -173,6 +177,12 @@ impl fmt::Display for SealDiagnostic {
             }
             DiagnosticCode::ValueEmpty => write!(f, "the value of {key} is empty"),
             DiagnosticCode::ValueNotText => write!(f, "{key} does not hold a text"),
+            DiagnosticCode::ValueNotMap => write!(f, "{key} does not hold a map"),
+            DiagnosticCode::TooManyEntries => write!(
+                f,
+                "{key} stands for more than {} entries",
+                crate::fx::places::MAX_ENTRIES
+            ),
             DiagnosticCode::StoredValue => write!(
                 f,
                 "the stored configuration entry changes {key}, and a value that only the entry \

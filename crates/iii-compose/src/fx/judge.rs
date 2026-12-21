@@ -228,14 +228,28 @@ pub fn covers(effect: Option<&Obj>, seen: &Thing) -> bool {
         return false;
     };
     let pick = |test: &str, key: &str| effect.get(test).or_else(|| effect.get(key));
-    let at = |host: &str, port: u16| {
-        pick("test_host", "host").and_then(Json::as_str) == Some(host)
-            && pick("test_port", "port")
+    // The place of each entry of a key with `*`; no other place counts then.
+    let entries = effect.get("test_places").and_then(Json::as_array);
+    let is_at = |at_host: Option<&Json>, at_port: Option<&Json>, host: &str, port: u16| {
+        at_host.and_then(Json::as_str) == Some(host)
+            && at_port
                 .and_then(|p| match p {
                     Json::Number(n) => n.as_f64(),
                     _ => None,
                 })
                 .is_some_and(|p| p == f64::from(port))
+    };
+    let at = |host: &str, port: u16| match entries {
+        Some(places) => places
+            .iter()
+            .filter_map(Json::as_obj)
+            .any(|place| is_at(place.get("host"), place.get("port"), host, port)),
+        None => is_at(
+            pick("test_host", "host"),
+            pick("test_port", "port"),
+            host,
+            port,
+        ),
     };
     let kind = kind_of(effect);
     match seen {
@@ -246,10 +260,15 @@ pub fn covers(effect: Option<&Obj>, seen: &Thing) -> bool {
         // A table is on the host of its store. Over TCP a read and a write look the same.
         Thing::External { host, port, .. } => at(host, *port),
         Thing::File { access, path } => {
-            let folder = pick("test_folder", "folder");
-            let file = pick("test_file", "file");
-            let inside = file.and_then(Json::as_str) == Some(path.as_str())
-                || folder.and_then(Json::as_str).is_some_and(|folder| {
+            let places = |test: &str, key: &str| -> Vec<&str> {
+                let found = effect.contains_key(key);
+                match entries.filter(|_| found) {
+                    Some(places) => places.iter().filter_map(Json::as_str).collect(),
+                    None => pick(test, key).and_then(Json::as_str).into_iter().collect(),
+                }
+            };
+            let inside = places("test_file", "file").contains(&path.as_str())
+                || places("test_folder", "folder").iter().any(|folder| {
                     path == folder
                         || path.starts_with(&format!("{}/", folder.trim_end_matches('/')))
                 });

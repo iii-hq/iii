@@ -114,10 +114,14 @@ fn spans(data: &Obj) -> Vec<(&String, String)> {
 /// One effect in one line: `write table orders on pg.orders.internal`.
 pub fn effect_text(effect: &Obj) -> String {
     let kind = text(effect, "kind");
-    let by = given_by(effect).map_or_else(String::new, |(what, key)| {
-        format!(" ({what} {})", py_str(key))
-    });
-    let host = format!("{}{by}", text(effect, "host"));
+    let by = given_by(effect).map(|(what, key)| format!("({what} {})", py_str(key)));
+    // A place, and the key that gives it. A key can have no place in the check.
+    let with_key = |place: &str| match &by {
+        Some(by) if place == "None" => by.clone(),
+        Some(by) => format!("{place} {by}"),
+        None => place.to_string(),
+    };
+    let host = with_key(&text(effect, "host"));
     let function = text(effect, "function");
     match kind.as_str() {
         "unknown" if function == "an id not known" => "a call with an id not known".into(),
@@ -132,18 +136,22 @@ pub fn effect_text(effect: &Obj) -> String {
         }
         "call" => format!("call {function}"),
         "get" | "post" => format!("{} {host}", kind.to_uppercase()),
+        "connect" if !truthy(effect, "host") => format!("connect {host}"),
         "connect" => format!(
-            "connect {}:{}{by}",
-            text(effect, "host"),
-            text(effect, "port")
+            "connect {}",
+            with_key(&format!(
+                "{}:{}",
+                text(effect, "host"),
+                text(effect, "port")
+            ))
         ),
         _ => {
             let place = if effect.contains_key("table") {
                 format!("table {} on {host}", text(effect, "table"))
             } else if effect.contains_key("folder") {
-                format!("folder {}{by}", text(effect, "folder"))
+                format!("folder {}", with_key(&text(effect, "folder")))
             } else if effect.contains_key("file") {
-                format!("file {}{by}", text(effect, "file"))
+                format!("file {}", with_key(&text(effect, "file")))
             } else {
                 format!("memory {}", text(effect, "memory"))
             };
@@ -338,6 +346,19 @@ mod tests {
             (
                 r#"{"kind": "write", "file": "/data/a.log"}"#,
                 "write file /data/a.log",
+            ),
+            // The key of each entry of a map: no one place.
+            (
+                r#"{"kind": "read", "file": null, "config": "buckets.*.key"}"#,
+                "read file (config buckets.*.key)",
+            ),
+            (
+                r#"{"kind": "connect", "config": "dbs.*.url"}"#,
+                "connect (config dbs.*.url)",
+            ),
+            (
+                r#"{"kind": "write", "table": "orders", "config": "dbs.*.url"}"#,
+                "write table orders on (config dbs.*.url)",
             ),
             (
                 r#"{"kind": "read", "memory": "stock"}"#,

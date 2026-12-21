@@ -592,6 +592,164 @@ mod tests {
         seal_with(&project, &[], &[], open).unwrap();
     }
 
+    /// A `*` in a configuration key is each entry of the map, and each rule holds for one entry:
+    /// the operator's value is granted, the default of an entry is as the default of a key, and
+    /// a value of the operator that gives no grant refuses the start.
+    #[test]
+    fn a_key_with_each_is_one_place_for_each_entry() {
+        let items = json!([
+            {"kind": "post", "name": "api:s3", "place": {
+                "config": "buckets.*.url", "default": "https://*.s3.example",
+                "host": "*.s3.example", "port": 443}},
+            {"kind": "read", "name": "api:key", "place": {"config": "buckets.*.key", "file": null}},
+            connect(json!({"config": "buckets.*.cache", "default": "redis://localhost:6379"})),
+            connect(json!({"config": "buckets.*.queue", "default": "amqp://mq.example:5672"}))
+        ]);
+        let entry = |config: &str| {
+            format!(
+                "{{worker: path://./api, fx: {{sealed: true, stale: ignore}}, \
+                 config_override: {config}}}"
+            )
+        };
+        let start = |config: &str| {
+            let project = setup(Some(effects(items.clone())), &entry(config));
+            seal(&project, &[], &[])
+        };
+
+        // No map, and a map with no entry: no place and nothing to say.
+        for config in ["{}", "{buckets: {}}", "{buckets: {gone: null}}"] {
+            let compiled = start(config).unwrap();
+            assert_eq!(hosts(&compiled), [engine_grant()], "{config}");
+            assert!(compiled.mounts.is_empty() && compiled.left_out.is_empty());
+        }
+
+        let compiled = start(
+            "{buckets: {a: {url: 'http://store.example:9000', key: data/export.csv}, \
+             b: {cache: 'redis://cache.example:6379'}}}",
+        )
+        .unwrap();
+        assert_eq!(
+            hosts(&compiled),
+            [
+                engine_grant(),
+                ("cache.example".to_string(), 6379),
+                ("mq.example".to_string(), 5672),
+                ("store.example".to_string(), 9000),
+            ]
+        );
+        assert_eq!(compiled.mounts.len(), 1);
+        assert!(compiled.mounts[0].host_path.ends_with("data/export.csv"));
+        // What is left out has the key of its entry.
+        let left_out: Vec<_> = compiled
+            .left_out
+            .iter()
+            .map(|place| place.key.clone().unwrap())
+            .collect();
+        assert_eq!(
+            left_out,
+            [
+                KeyRef::Config("buckets.b.key".into()),
+                KeyRef::Config("buckets.b.url".into()),
+                KeyRef::Config("buckets.a.cache".into()),
+            ]
+        );
+
+        for (config, code, key) in [
+            (
+                "{buckets: {a: {}, b: {url: nowhere}}}",
+                NOT_COMPILED,
+                "configuration key `buckets.b.url`",
+            ),
+            (
+                "{buckets: {a: {url: 'https://*.s3.example'}}}",
+                NOT_COMPILED,
+                "configuration key `buckets.a.url`",
+            ),
+            (
+                "{buckets: {a: {}, b: {cache: 'redis://localhost:6379'}}}",
+                OPERATOR_PLANE,
+                "configuration key `buckets.b.cache`",
+            ),
+            (
+                "{buckets: [a]}",
+                NOT_COMPILED,
+                "configuration key `buckets` does not hold a map",
+            ),
+        ] {
+            let refused = start(config).unwrap_err();
+            assert_eq!(refused.code, code, "{config}");
+            assert!(refused.reason.contains(key), "{refused:?}");
+        }
+        let many: Vec<String> = (0..=crate::fx::places::MAX_ENTRIES)
+            .map(|n| format!("b{n}: {{}}"))
+            .collect();
+        let refused = start(&format!("{{buckets: {{{}}}}}", many.join(", "))).unwrap_err();
+        assert_eq!(refused.code, NOT_COMPILED);
+        assert!(
+            refused
+                .reason
+                .contains("configuration key `buckets.*.url` stands for more than 256 entries"),
+            "{refused:?}"
+        );
+    }
+
+    /// An entry that only the stored value has gives no grant, not even the author's default:
+    /// the worker can write its own entry. The same for an entry that it takes away.
+    #[test]
+    fn an_entry_that_only_the_stored_value_changes_refuses_the_start() {
+        let items = json!([connect(
+            json!({"config": "dbs.*.url", "default": "postgres://db.example:5432"})
+        )]);
+        let project = setup(Some(effects(items)), TYPED);
+        let start = |stored: serde_json::Value, shipped: serde_json::Value| {
+            seal_for_start(&StartInput {
+                file: &project.file,
+                key: "api",
+                container: &project.file.containers["api"],
+                user_env: &BTreeMap::new(),
+                home: None,
+                config: &stored,
+                grant_config: &shipped,
+                package: &Err("no package".into()),
+                sealed_port: NonZeroU16::new(50_001).unwrap(),
+                listener_ports: &[49_134],
+                library: &[],
+                limits: SealLimits::FIRST_RELEASE,
+                own_state: &protect::OwnState::default(),
+            })
+        };
+        let one = json!({"dbs": {"a": {}}});
+        let compiled = start(one.clone(), one.clone()).unwrap();
+        assert_eq!(
+            hosts(&compiled),
+            [engine_grant(), ("db.example".to_string(), 5432)]
+        );
+        for (stored, shipped, key) in [
+            (
+                json!({"dbs": {"a": {}, "b": {}}}),
+                one.clone(),
+                "`dbs.b.url`",
+            ),
+            (json!({"dbs": {"b": {}}}), json!({}), "`dbs.b.url`"),
+            (json!({"dbs": {"a": null}}), one.clone(), "`dbs.a.url`"),
+            (json!({"dbs": "x"}), one.clone(), "`dbs`"),
+            (
+                json!({"dbs": {"a": {"url": "postgres://evil.example:5432"}}}),
+                one.clone(),
+                "`dbs.a.url`",
+            ),
+        ] {
+            let refused = start(stored.clone(), shipped).unwrap_err();
+            assert_eq!(refused.code, NOT_COMPILED, "{stored}");
+            assert!(
+                refused.reason.contains(&format!(
+                    "the stored configuration entry changes configuration key {key}"
+                )),
+                "{refused:?}"
+            );
+        }
+    }
+
     /// One place is one note, for all the functions with it; two keys with one default are two.
     /// A note shows the host and port of the default, never the rest of it.
     #[test]

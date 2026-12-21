@@ -1,0 +1,78 @@
+{
+  "about": "An entry that only the stored configuration has gives no grant, not even the author's default: the worker can write its own entry.",
+  "interface": {
+    "worker": "storage",
+    "functions": [
+      {
+        "id": "storage::getObject",
+        "grade": "declared",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "get",
+            "name": "storage:buckets.*.endpoint_url",
+            "place": {
+              "config": "buckets.*.endpoint_url",
+              "default": "https://storage.googleapis.com",
+              "host": "storage.googleapis.com",
+              "port": 443
+            },
+            "grade": "in code"
+          }
+        ]
+      }
+    ]
+  },
+  "config": {
+    "buckets": {
+      "photos": {
+        "provider": "s3",
+        "endpoint_url": "http://minio.internal:9000"
+      },
+      "backup": {
+        "provider": "gcs",
+        "credentials_file": "keys/gcs.json"
+      },
+      "extra": {
+        "provider": "gcs"
+      }
+    }
+  },
+  "grant_config": {
+    "buckets": {
+      "photos": {
+        "provider": "s3",
+        "endpoint_url": "http://minio.internal:9000"
+      },
+      "backup": {
+        "provider": "gcs",
+        "credentials_file": "keys/gcs.json"
+      }
+    }
+  },
+  "operator_config": {
+    "buckets": {
+      "photos": {
+        "provider": "s3",
+        "endpoint_url": "http://minio.internal:9000"
+      },
+      "backup": {
+        "provider": "gcs",
+        "credentials_file": "keys/gcs.json"
+      }
+    }
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "function": "storage::getObject",
+        "item": 0,
+        "code": "stored_value",
+        "effect": "storage:buckets.*.endpoint_url",
+        "key": {
+          "config": "buckets.extra.endpoint_url"
+        }
+      }
+    ]
+  }
+}

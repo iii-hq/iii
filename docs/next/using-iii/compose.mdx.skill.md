@@ -1773,6 +1773,19 @@ start with `FX_SEAL_NOT_COMPILED` or `FX_SEAL_OPERATOR_PLANE`. When the operator
 the same address, the start is refused too. A value that only the stored configuration entry holds
 always refuses the start.
 
+A configuration key of an effect can have `*` as one of its parts, for each entry of a map:
+`buckets.*.endpoint_url`. The seal has one place for each entry of `buckets`: the value of the entry,
+else the default of the type. Each rule here is for one entry, so one bucket can have a grant while
+the place of another is left out. A message has the key of the entry, such as
+`buckets.photos.endpoint_url`.
+
+| Entries                                                              | Result                               |
+| -------------------------------------------------------------------- | ------------------------------------ |
+| No map, a map with no entry, or an entry that is null                | No place, and no line                |
+| A value of the operator that is not a map                            | `FX_SEAL_NOT_COMPILED`               |
+| An entry that only the stored configuration entry adds or takes away | `FX_SEAL_NOT_COMPILED`, with its key |
+| More than 256 keys for one key with `*`                              | `FX_SEAL_NOT_COMPILED`               |
+
 After the ready line, Compose prints one line for each place, at most 8, then a count:
 
 ```text

@@ -337,6 +337,7 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
     let mut defaults = Vec::new();
     let mut left_out = Places::default();
     let by_operator = |key: Option<&KeyRef>| key.is_some_and(|key| values.set_by_operator(key));
+    let claims = at_each_entry(claims, &values, &mut left_out, &mut problems);
     for Claim { at, want } in claims {
         match want {
             Want::Address(source) => match values.destination(&source) {
@@ -437,6 +438,43 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
         SealSource::Interface,
         notes,
     ))
+}
+
+/// `claims` with one claim for each entry of the map that a key with `*` names
+/// ([`Values::entries`]): each has the key of its entry, so every rule holds for one entry alone.
+fn at_each_entry(
+    claims: Vec<Claim>,
+    values: &Values<'_>,
+    left_out: &mut Places,
+    problems: &mut Vec<SealDiagnostic>,
+) -> Vec<Claim> {
+    let mut out = Vec::with_capacity(claims.len());
+    for claim in claims {
+        let Some(key) = claim.want.key() else {
+            out.push(claim);
+            continue;
+        };
+        let entries = match values.entries(key) {
+            Ok(entries) => entries,
+            Err(code) => {
+                problems.push(claim.at.diagnostic(code, Some(key)));
+                continue;
+            }
+        };
+        for (entry, problem) in entries {
+            match problem {
+                None => out.push(Claim {
+                    at: claim.at.clone(),
+                    want: claim.want.at_key(&entry),
+                }),
+                Some(code) if leaves_out(&code) && !values.set_by_operator(&entry) => {
+                    left_out.problem(&claim.at, Some(&entry), Asks::of(&claim.want), &code, false);
+                }
+                Some(code) => problems.push(claim.at.diagnostic(code, Some(&entry))),
+            }
+        }
+    }
+    out
 }
 
 /// Whether the author of a worker may place a file or folder grant, by the trust of the

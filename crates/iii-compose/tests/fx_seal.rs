@@ -319,6 +319,75 @@ fn every_fixture_is_independent_of_input_order() {
         assert_eq!(actual, expected, "{}", case.name);
     }
 }
+/// `document` with the index of each item in its effect name, so no two items share one.
+fn numbered(mut document: Value) -> Value {
+    for function in document["functions"].as_array_mut().expect("functions") {
+        for (index, item) in function["effects"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if let Some(name) = item["name"].as_str() {
+                item["name"] = json!(format!("{name} {index}"));
+            }
+        }
+    }
+    document
+}
+
+/// `document` with each item whose key has one `*` as an item for each entry of the map in
+/// `config`, with the key of that entry.
+fn entry_by_entry(mut document: Value, config: &Value) -> Value {
+    for function in document["functions"].as_array_mut().expect("functions") {
+        let Some(items) = function["effects"].as_array_mut() else {
+            continue;
+        };
+        *items = std::mem::take(items)
+            .into_iter()
+            .flat_map(|item| {
+                let key = item["place"]["config"].as_str().unwrap_or_default();
+                let Some((map, rest)) = key.split_once(".*.") else {
+                    return vec![item];
+                };
+                let map = config.pointer(&format!("/{}", map.replace('.', "/")));
+                map.and_then(Value::as_object)
+                    .into_iter()
+                    .flatten()
+                    .map(|(name, _)| {
+                        let mut item = item.clone();
+                        item["place"]["config"] = json!(key.replacen('*', name, 1));
+                        assert!(!rest.contains('*'), "one `*` a key in the fixtures");
+                        item
+                    })
+                    .collect()
+            })
+            .collect();
+    }
+    document
+}
+
+/// A key with `*` gives the seal of its entries written one by one: nothing more is open.
+#[test]
+fn a_key_with_each_is_the_seal_of_its_entries() {
+    let mut checked = 0;
+    for case in cases() {
+        let Some(document) = case.document() else {
+            continue;
+        };
+        if !document.to_string().contains(".*.") || case.fixture["expected"]["seal"].is_null() {
+            continue;
+        }
+        let config = case.field("config").cloned().unwrap_or(json!({}));
+        let one_by_one = entry_by_entry(document.clone(), &config);
+        assert_ne!(one_by_one, document, "{}", case.name);
+        let (with, _) = case.compile(Some(&document), &case.library());
+        let (without, _) = case.compile(Some(&one_by_one), &case.library());
+        assert_eq!(with, without, "{}", case.name);
+        checked += 1;
+    }
+    assert!(checked >= 1, "no fixture has a key with `*`");
+}
 
 /// A place left out opens nothing and changes no other grant: the seal is the one of the same
 /// interface without that item.
@@ -326,9 +395,11 @@ fn every_fixture_is_independent_of_input_order() {
 fn a_seal_with_places_left_out_is_the_seal_without_those_items() {
     let mut checked = 0;
     for case in cases() {
-        let Some(mut document) = case.document() else {
+        let Some(document) = case.document() else {
             continue;
         };
+        let config = case.field("config").cloned().unwrap_or(json!({}));
+        let mut document = entry_by_entry(numbered(document), &config);
         let (with, _) = case.compile(Some(&document), &case.library());
         let left_out = match with["seal"]["left_out"].as_array() {
             Some(left_out) => left_out.clone(),
@@ -341,7 +412,12 @@ fn a_seal_with_places_left_out_is_the_seal_without_those_items() {
             };
             items.retain(|item| {
                 !left_out.iter().any(|place| {
+                    let key = ["env", "config"].iter().find_map(|what| {
+                        let key = item["place"][what].as_str()?;
+                        Some(json!({ *what: key }))
+                    });
                     place["effect"] == item["name"]
+                        && place.get("key") == key.as_ref()
                         && place["functions"]
                             .as_array()
                             .expect("functions")

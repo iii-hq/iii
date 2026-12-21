@@ -27,7 +27,7 @@ use serde::Serialize;
 
 use super::checks::{MAX_LISTED, is_loopback, is_unspecified, listed, place};
 use super::diagnostic::{DiagnosticCode, KeyRef, SealDiagnostic};
-use super::interface::At;
+use super::interface::{At, Want};
 use super::shown;
 
 /// A place of `interface.json` that the seal leaves out, once for all the functions with it.
@@ -62,9 +62,18 @@ pub(super) enum Asks {
     Mount(SealMountKind),
 }
 
+impl Asks {
+    pub fn of(want: &Want) -> Self {
+        match want {
+            Want::Address(_) => Asks::Address,
+            Want::Mount { kind, .. } => Asks::Mount(*kind),
+        }
+    }
+}
+
 /// Whether a problem with a place that the operator did not choose leaves the place out. The
 /// other problems refuse the start whoever chose it: a value that the worker can write
-/// (`StoredValue`), a name that compose sets, a grant that the author may not ask for or that
+/// (`StoredValue`), a map with too many entries, a name that compose sets, a grant that the author may not ask for or that
 /// reaches a protected path, a conflict between grants, and an `interface.json` that cannot be
 /// read. No `_` arm: a new code must choose.
 pub(super) fn leaves_out(code: &DiagnosticCode) -> bool {
@@ -73,6 +82,7 @@ pub(super) fn leaves_out(code: &DiagnosticCode) -> bool {
         KeyUnset
         | ValueEmpty
         | ValueNotText
+        | ValueNotMap
         | NotAnAddress
         | NoPort
         | HostNotSealable
@@ -81,6 +91,7 @@ pub(super) fn leaves_out(code: &DiagnosticCode) -> bool {
         | PathRelativeHome
         | PathReserved { .. } => true,
         StoredValue
+        | TooManyEntries
         | KeyReserved
         | UntrustedPath
         | PathProtected
@@ -135,10 +146,14 @@ impl Places {
             }
             .to_string()
         };
-        let to_open = if *code == DiagnosticCode::PathRelativeHome {
-            Some("set HOME in environment to an absolute path".to_string())
-        } else {
-            key.map(|key| to_open(key, asks))
+        let to_open = match code {
+            DiagnosticCode::PathRelativeHome => {
+                Some("set HOME in environment to an absolute path".to_string())
+            }
+            DiagnosticCode::ValueNotMap => {
+                Some("set it in config_override to a map of entries".to_string())
+            }
+            _ => key.map(|key| to_open(key, asks)),
         };
         self.add(
             at,

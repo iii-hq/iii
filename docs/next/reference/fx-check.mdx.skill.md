@@ -742,6 +742,13 @@ The place of an effect type that names an env or configuration key comes from th
 that key, else from the default of the type, else from the value in `cases.json`. When the
 `cases.json` value is another place, the check compares the run with that place.
 
+A part of a configuration key that is `*` is each entry of a map: `buckets.*.endpoint_url` is the
+`endpoint_url` of each entry of `buckets`. The check compares the run with the place of each entry of
+the configuration that the worker gets: the value of the entry, else the default of the type. With no
+entry, it compares with the default. In `interface.json`, the place has the key with `*`, and the
+address or path of the default, never the one of an entry. When the type has no default, `host` and
+`port`, or `folder` or `file`, are `null`. One key can stand for at most 256 keys.
+
 A case:
 
 | Key          | Type   | Required | Default    | Description                                                            |
