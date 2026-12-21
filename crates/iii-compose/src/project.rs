@@ -2922,10 +2922,10 @@ impl Project {
 
         // Anything this process spawned is its own mess to clean up; anything
         // it adopted is dropped, which for an adopted handle signals nothing.
-        let file = self.file.read().await.clone();
         for key in spawned {
             if let Some(child) = inner.children.remove(&key) {
-                child.stop(crate::sandbox::stop_grace(&file, &key)).await;
+                let grace = crate::sandbox::stop_grace(&*self.file.read().await, &key);
+                child.stop(grace).await;
             }
         }
         inner.children.clear();

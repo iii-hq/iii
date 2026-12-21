@@ -591,8 +591,8 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
 /// The compose file with each published `path://` container a `package://` one at its exact
 /// version, without `scripts.build`, `scripts.run` and `runtime` (iii cloud refuses all three on a
 /// package: the bundle's manifest carries the start command and the base image); every other
-/// field is kept. A sealed container (`fx.sealed`) keeps its `scripts.run`: compose refuses a
-/// sealed worker whose run is not `iii call sandbox::start` (`FX_SEALED_NEEDS_VM`).
+/// field is kept. A sealed container (`fx.sealed`) keeps all three: compose refuses a sealed
+/// worker without its VM declaration (`FX_SEALED_NEEDS_VM`, `VM_SCRIPTS_MISSING`).
 fn publish_compose(
     text: &str,
     built: &BuiltFrom,
@@ -606,17 +606,19 @@ fn publish_compose(
             .ok_or_else(|| CliError::failed(format!("{key} is not in the compose file")))?;
         container.insert("worker".into(), format!("package://{name}").into());
         container.insert("version".into(), version.as_str().into());
-        container.remove("runtime");
         let sealed = container
             .get("fx")
             .and_then(|fx| fx.get("sealed"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        // A sealed container keeps its whole VM declaration: compose refuses it without one.
+        if sealed {
+            continue;
+        }
+        container.remove("runtime");
         if let Some(scripts) = container.get_mut("scripts").and_then(Value::as_mapping_mut) {
             scripts.remove("build");
-            if !sealed {
-                scripts.remove("run");
-            }
+            scripts.remove("run");
             if scripts.is_empty() {
                 container.remove("scripts");
             }
@@ -740,14 +742,16 @@ containers:
     }
 
     #[test]
-    fn a_sealed_container_keeps_its_run_when_published() {
+    fn a_sealed_container_keeps_its_vm_declaration_when_published() {
         let text = "\
 containers:
   orders:
     worker: path://./orders
     fx: {sealed: true}
+    runtime:
+      base_image: node:22-slim
     scripts:
-      build: pnpm build
+      build: iii call sandbox::build worker=orders
       run: iii call sandbox::start worker=orders
   plain:
     worker: path://./plain
@@ -779,7 +783,11 @@ containers:
             orders["scripts"]["run"],
             Value::from("iii call sandbox::start worker=orders")
         );
-        assert!(orders["scripts"].get("build").is_none());
+        assert_eq!(
+            orders["scripts"]["build"],
+            Value::from("iii call sandbox::build worker=orders")
+        );
+        assert_eq!(orders["runtime"]["base_image"], Value::from("node:22-slim"));
         assert!(doc["containers"]["plain"].get("scripts").is_none());
     }
 

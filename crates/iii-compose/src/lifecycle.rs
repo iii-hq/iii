@@ -2079,7 +2079,7 @@ async fn await_ready(
     };
     // The child is ours whether or not it registered; it must not outlive
     // the failed attempt.
-    stop_attempt(ctx, child).await;
+    stop_attempt(ctx, key, child).await;
     let why = || match &failure {
         StartFailure::Failed(error) => format!(
             "{}: {}",
@@ -2579,11 +2579,11 @@ async fn start_sealed_inner(
 }
 
 /// Stops a child whose start did not finish; a sealed run is revoked as failed.
-async fn stop_attempt(ctx: &LifecycleCtx<'_>, child: &Child) {
+async fn stop_attempt(ctx: &LifecycleCtx<'_>, key: &str, child: &Child) {
     child
         .stop_for(
             iii_sandbox_contract::SealRevokeReason::Failed,
-            ctx.file.stop_timeout,
+            crate::sandbox::stop_grace(ctx.file, key),
         )
         .await;
 }
@@ -4921,7 +4921,7 @@ containers:
         let parts = SealedParts::new().await;
         let fake = Fake::new();
         let child = Child::Sealed(started(&fake).await);
-        stop_attempt(&parts.ctx(), &child).await;
+        stop_attempt(&parts.ctx(), "api", &child).await;
         assert_eq!(revoke_reasons(&fake), [serde_json::json!("failed")]);
     }
 

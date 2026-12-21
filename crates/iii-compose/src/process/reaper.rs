@@ -35,7 +35,7 @@ use std::{
 use nix::sys::signal::Signal;
 
 use super::{
-    BirthIdentity, DEFAULT_STOP_GRACE,
+    BirthIdentity,
     unix::{group_has_members, is_running, is_same_process, signal_group},
 };
 
