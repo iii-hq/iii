@@ -18,8 +18,10 @@
 //!           package of `fx::generate` (`# iii:generated`), a package of the SDK
 //! bounded   each folder once; at most MOST_DEPENDENCIES folders
 //! refused   a path dependency out of the repository (also of a worker in no
-//!           repository), through a link out of it, with no folder or no
-//!           Cargo.toml there, or past MOST_DEPENDENCIES: the scan cannot read it
+//!           repository), through a link out of it, under a skipped folder, with
+//!           no folder or no Cargo.toml there, with no `.rs` file that the scan
+//!           reads, or past MOST_DEPENDENCIES: the scan cannot read it. Not when
+//!           its name is a package of the SDK or of `fx::generate`
 //! ```
 //!
 //! The repository is the nearest folder at or above the worker with a `.git`.
@@ -69,6 +71,20 @@ pub(crate) struct Dependency {
     /// scan does not read: the crates whose code its code can name. None when
     /// the walk stopped (at [`MOST_DEPENDENCIES`]) before its Cargo.toml.
     pub uses: Option<Vec<PathBuf>>,
+    /// Where a manifest names it (`why` empty): a dependency in which the scan
+    /// finds no file to read is refused there.
+    pub named: Refused,
+}
+
+impl Dependency {
+    /// The refusal of a dependency in which the scan finds no file to read: a
+    /// package of built code only (`dist/`), or of another language.
+    pub(crate) fn no_code(&self) -> Refused {
+        Refused {
+            why: "the scan finds no code of its language in it (built code only?)".to_string(),
+            ..self.named.clone()
+        }
+    }
 }
 
 /// A local dependency that the scan cannot read: its code runs in the worker,
@@ -334,7 +350,14 @@ fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Found> {
                 Some(path) => (dir.clone(), path.to_string()),
                 None if spec.get("workspace").and_then(toml::Value::as_bool) == Some(true) => {
                     if workspace.is_none() {
-                        workspace = Some(workspace_of(&dir, &manifest, &repository)?);
+                        // A root above the repository (a worker with its own `.git` in a
+                        // workspace) only says where each dependency is: one out of the
+                        // repository is refused below.
+                        let found = match workspace_of(&dir, &manifest, &repository)? {
+                            Some(found) => Some(found),
+                            None => workspace_of(&dir, &manifest, &root_of(&dir))?,
+                        };
+                        workspace = Some(found);
                     }
                     let Some(Some((root, table))) = &workspace else {
                         if !is_known {
@@ -371,6 +394,10 @@ fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Found> {
             uses.entry(dir.clone()).or_default().push(real.clone());
             let prefix = relative(&worker, &real);
             if skipped(&prefix) {
+                if !is_known {
+                    let why = "it is under a folder that the scan does not read (`vendor`, `examples`, a hidden folder, ...)";
+                    refused.push(refuse(key, &declared, why.to_string()));
+                }
                 continue;
             }
             // A package of `fx::generate` is known wherever it is: its manifest only is read.
@@ -468,6 +495,7 @@ fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Found> {
                 not_lib,
                 repository: repository.clone(),
                 uses: None,
+                named: refuse(key, &declared, String::new()),
             });
             todo.push_back(real);
         }

@@ -9,22 +9,26 @@
 //! path dependencies (see [`crate::deps`]).
 //!
 //! ```text
-//! Go          go.mod: `replace m => ./path`; go.work: `use ./path`, `replace m => ./path`
-//!             (of the worker only: Go reads no `replace` of a dependency)
+//! Go          go.mod: `replace m => ./path`; the nearest go.work at or above the worker:
+//!             `use ./path`, `replace m => ./path`, from its folder (Go reads no
+//!             `replace` of a dependency)
 //! JavaScript  package.json `dependencies`, `optionalDependencies`, `peerDependencies`:
 //!             `file:path`, `link:path`, `portal:path`, a bare `./path`, and `workspace:`
 //!             (the package of that name in the pnpm, npm or yarn workspace above);
 //!             and theirs in turn
-//! Python      requirements.txt: `-e path`, `path`, `name @ file:...`; pyproject.toml:
-//!             `tool.uv.sources` `{ path }` or `{ workspace = true }` (the member of that
-//!             name in the uv workspace above), `tool.poetry.dependencies` `{ path }`,
-//!             `project.dependencies` `name @ file:...`; and the pyproject.toml of theirs
+//! Python      requirements.txt and its `-r` files: `-e path`, `path`, `name @ file:...`;
+//!             pyproject.toml: `tool.uv.sources` `{ path }` or `{ workspace = true }` (the
+//!             member of that name in the uv workspace above), `tool.poetry` `{ path }`
+//!             (also of a group), `project.dependencies` `name @ file:...`; and the
+//!             pyproject.toml of theirs
 //! not read    a registry, git or URL dependency, a packed one (`.tgz`, `.whl`), a dev
-//!             dependency, a folder in the worker folder (the worker's code), a folder
-//!             under a skipped or hidden folder, a package of the SDK or of `fx::generate`
+//!             dependency, a folder in the worker folder (the worker's code), a package
+//!             of the SDK (by its own manifest) or of `fx::generate`
 //! refused     a folder out of the repository (also of a worker in no repository), through
-//!             a link out of it, not there, with no manifest of its language, a `workspace:`
-//!             package that no workspace has, past MOST_DEPENDENCIES
+//!             a link out of it, not there, under a folder that the scan skips, with no
+//!             manifest of its language, a `workspace:` package that no workspace has, a
+//!             manifest that does not parse, past MOST_DEPENDENCIES; not when the manifest
+//!             names the SDK or `fx::generate`
 //! ```
 
 use std::collections::{BTreeSet, VecDeque};
@@ -62,8 +66,11 @@ const PYTHON_MANIFESTS: [&str; 3] = ["pyproject.toml", "setup.py", "setup.cfg"];
 /// A local dependency as a manifest names it.
 struct Declared {
     lang: Lang,
-    /// The manifest: `go.mod`.
-    manifest: &'static str,
+    /// The manifest, from the folder that it is read for: `go.mod`, `../go.work`.
+    manifest: String,
+    /// The folder that its path is from, when not the folder that it is read for:
+    /// the folder of a `go.work` above the worker.
+    base: Option<PathBuf>,
     line: usize,
     /// What the manifest says: `` `lib` (`file:../lib`) ``.
     what: String,
@@ -133,45 +140,61 @@ pub(crate) fn local_dependencies(folder: &Path) -> Result<Found> {
             prefix => format!("{prefix}/{manifest}"),
         };
         for declared in declared_in(&dir, lang, &bound)? {
-            let refuse = |why: String| Refused {
-                file: file_of(declared.manifest),
+            let named = Refused {
+                file: file_of(&declared.manifest),
                 line: declared.line,
                 what: declared.what.clone(),
-                why,
+                why: String::new(),
             };
-            // A package of the SDK or of `fx::generate`, by its name.
-            if declared
+            // A package of the SDK or of `fx::generate`, by its name: no gap
+            // when the scan cannot read it. One that it can read is known by
+            // its own manifest.
+            let is_known = declared
                 .name
                 .as_deref()
-                .is_some_and(|name| known(declared.lang, name))
-            {
-                continue;
-            }
+                .is_some_and(|name| known(declared.lang, name));
+            let mut refuse = |why: &str| {
+                if !is_known {
+                    found.refused.push(Refused {
+                        why: why.to_string(),
+                        ..named.clone()
+                    });
+                }
+            };
+            let from = declared.base.as_deref().unwrap_or(&dir);
             let real = match &declared.to {
                 To::Broken(why) => {
-                    found.refused.push(refuse(why.clone()));
+                    refuse(why);
                     continue;
                 }
                 To::Path(path) if is_archive(path) => continue,
                 To::Path(path) if path.starts_with('~') => {
-                    found
-                        .refused
-                        .push(refuse("a path from the home folder".to_string()));
+                    refuse("a path from the home folder");
                     continue;
                 }
-                To::Path(path) => fs::canonicalize(dir.join(path)).ok(),
+                To::Path(path) => fs::canonicalize(from.join(path)).ok(),
                 // A workspace whose manifest the scan cannot read has no such package.
                 To::NodeWorkspace(name) => node_workspace(&dir, name, &bound).unwrap_or(None),
                 To::UvWorkspace(name) => uv_workspace(&dir, name, &bound).unwrap_or(None),
             };
             let Some(real) = real else {
-                let why = match declared.to {
+                refuse(match declared.to {
                     To::Path(_) => "its folder is not there",
                     _ => "the scan finds no package of that name in a workspace of the repository",
-                };
-                found.refused.push(refuse(why.to_string()));
+                });
                 continue;
             };
+            // A package of `fx::generate` is known wherever it is: its manifest only is read.
+            if generated_package(declared.lang, &real) {
+                continue;
+            }
+            let prefix = relative(&worker, &real);
+            if skipped(&prefix) {
+                refuse(
+                    "it is under a folder that the scan does not read (`vendor`, `dist`, a hidden folder, ...)",
+                );
+                continue;
+            }
             if real.starts_with(&worker) {
                 // The scan reads its code with the worker's; npm and uv read its own dependencies.
                 if seen.insert(real.clone()) && declared.lang != Lang::Go {
@@ -179,20 +202,11 @@ pub(crate) fn local_dependencies(folder: &Path) -> Result<Found> {
                 }
                 continue;
             }
-            let prefix = relative(&worker, &real);
-            if skipped(&prefix) {
-                continue;
-            }
-            // A package of `fx::generate` is known wherever it is: its manifest only is read.
-            if generated_package(declared.lang, &real) {
-                continue;
-            }
             if in_repository.is_none() || !real.starts_with(&bound) {
-                let why = match in_repository {
+                refuse(match in_repository {
                     None => "the worker is in no repository (no `.git` above it)",
                     Some(_) => "its real folder is out of the repository of the worker",
-                };
-                found.refused.push(refuse(why.to_string()));
+                });
                 continue;
             }
             let manifests: Vec<PathBuf> = package_files(declared.lang)
@@ -201,9 +215,9 @@ pub(crate) fn local_dependencies(folder: &Path) -> Result<Found> {
                 .collect();
             if manifests.is_empty() {
                 let names = package_files(declared.lang).join(" or ");
-                found.refused.push(refuse(format!(
+                refuse(&format!(
                     "it has no {names} in the repository of the worker"
-                )));
+                ));
                 continue;
             }
             if sdk(declared.lang, &manifests) {
@@ -214,9 +228,12 @@ pub(crate) fn local_dependencies(folder: &Path) -> Result<Found> {
             }
             // The worker is in `seen`: at most MOST_DEPENDENCIES folders more, before a read.
             if seen.len() > MOST_DEPENDENCIES {
-                let why =
-                    format!("the worker has more than {MOST_DEPENDENCIES} local dependencies");
-                found.refused.push(refuse(why));
+                found.refused.push(Refused {
+                    why: format!(
+                        "the worker has more than {MOST_DEPENDENCIES} local dependencies of Go, JavaScript and Python"
+                    ),
+                    ..named
+                });
                 return Ok(found);
             }
             seen.insert(real.clone());
@@ -232,6 +249,7 @@ pub(crate) fn local_dependencies(folder: &Path) -> Result<Found> {
                 not_lib: Vec::new(),
                 repository: bound.clone(),
                 uses: None,
+                named,
             });
         }
     }
@@ -315,18 +333,34 @@ fn declared_in(dir: &Path, lang: Option<Lang>, bound: &Path) -> Result<Vec<Decla
         if let Some(text) = read("go.mod")? {
             out.extend(go_replaces(&text, "go.mod"));
         }
-        if let Some(text) = read("go.work")? {
-            out.extend(go_uses(&text));
-            out.extend(go_replaces(&text, "go.work"));
+        // Go reads the nearest go.work at or above the module.
+        let work = dir
+            .ancestors()
+            .take_while(|up| up.starts_with(bound))
+            .find_map(|up| Some((up, file_in(up, "go.work", bound)?)));
+        if let Some((up, file)) = work {
+            let text =
+                fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
+            let manifest = match relative(dir, up).as_str() {
+                "" => "go.work".to_string(),
+                up => format!("{up}/go.work"),
+            };
+            for mut declared in go_uses(&text)
+                .into_iter()
+                .chain(go_replaces(&text, "go.work"))
+            {
+                declared.manifest = manifest.clone();
+                declared.base = Some(up.to_path_buf());
+                out.push(declared);
+            }
         }
-        if let Some(text) = read("requirements.txt")? {
-            out.extend(requirements(&text));
-        }
+        out.extend(requirement_files(dir, bound)?);
     }
     // A manifest that the scan cannot parse can name any dependency.
-    let broken = |lang: Lang, manifest: &'static str, error: anyhow::Error| Declared {
+    let broken = |lang: Lang, manifest: &str, error: anyhow::Error| Declared {
         lang,
-        manifest,
+        manifest: manifest.to_string(),
+        base: None,
         line: 1,
         what: format!("`{manifest}`"),
         name: None,
@@ -406,7 +440,7 @@ fn go_token(text: &str) -> Option<&str> {
 }
 
 /// The local folders of the `replace` directives of a `go.mod` or a `go.work`.
-fn go_replaces(text: &str, manifest: &'static str) -> Vec<Declared> {
+fn go_replaces(text: &str, manifest: &str) -> Vec<Declared> {
     go_lines(text, "replace")
         .into_iter()
         .filter_map(|(line, operand)| {
@@ -414,7 +448,8 @@ fn go_replaces(text: &str, manifest: &'static str) -> Vec<Declared> {
             let path = go_token(path)?;
             is_local(path).then(|| Declared {
                 lang: Lang::Go,
-                manifest,
+                manifest: manifest.to_string(),
+                base: None,
                 line,
                 what: format!("`replace` => `{path}`"),
                 name: go_token(module).map(str::to_string),
@@ -432,7 +467,8 @@ fn go_uses(text: &str) -> Vec<Declared> {
         .filter(|(_, path)| !matches!(*path, "." | "./"))
         .map(|(line, path)| Declared {
             lang: Lang::Go,
-            manifest: "go.work",
+            manifest: "go.work".to_string(),
+            base: None,
             line,
             what: format!("`use` `{path}`"),
             name: None,
@@ -473,7 +509,8 @@ fn node_dependencies(text: &str) -> Result<Vec<Declared>> {
             };
             out.push(Declared {
                 lang: Lang::JavaScript,
-                manifest: "package.json",
+                manifest: "package.json".to_string(),
+                base: None,
                 line: line_of(text, &[&format!("\"{name}\""), spec]),
                 what: format!("`{name}` (`{spec}`)"),
                 name: Some(name.clone()),
@@ -484,7 +521,83 @@ fn node_dependencies(text: &str) -> Result<Vec<Declared>> {
     Ok(out)
 }
 
-/// The lines of a `requirements.txt` that install a local folder.
+/// The most requirement files that one worker reads: its `requirements.txt`
+/// and the ones that `-r` names, in turn.
+const MOST_REQUIREMENT_FILES: usize = 16;
+
+/// The local folders that the `requirements.txt` of `dir` installs, and the
+/// files that its `-r` lines name in turn (from the folder of the file that
+/// names them, in `bound`). A path of a line is from `dir`, where pip runs.
+fn requirement_files(dir: &Path, bound: &Path) -> Result<Vec<Declared>> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    // Each file, and (the file that names it, its line, the name) for a `-r` one.
+    let mut todo: VecDeque<(PathBuf, Option<(String, usize, String)>)> =
+        VecDeque::from([(dir.join("requirements.txt"), None)]);
+    while let Some((file, named_by)) = todo.pop_front() {
+        let broken = |(manifest, line, name): (String, usize, String), why: &str| Declared {
+            lang: Lang::Python,
+            manifest,
+            base: None,
+            line,
+            what: format!("`-r {name}`"),
+            name: None,
+            to: To::Broken(why.to_string()),
+        };
+        let real = fs::canonicalize(&file)
+            .ok()
+            .filter(|real| real.starts_with(bound) && real.is_file());
+        let Some(real) = real else {
+            // The worker's own one is not there: no requirement file.
+            if let Some(named_by) = named_by {
+                let why = "the scan cannot read the file that it names (not there, or out of the repository)";
+                out.push(broken(named_by, why));
+            }
+            continue;
+        };
+        if !seen.insert(real.clone()) {
+            continue;
+        }
+        if seen.len() > MOST_REQUIREMENT_FILES {
+            if let Some(named_by) = named_by {
+                let why =
+                    format!("the worker has more than {MOST_REQUIREMENT_FILES} requirement files");
+                out.push(broken(named_by, &why));
+            }
+            break;
+        }
+        let text = fs::read_to_string(&real).with_context(|| format!("read {}", real.display()))?;
+        let manifest = relative(dir, &real);
+        for (line, include) in requirements_included(&text) {
+            let next = real.parent().unwrap_or(dir).join(include);
+            todo.push_back((next, Some((manifest.clone(), line, include.to_string()))));
+        }
+        for mut declared in requirements(&text) {
+            declared.manifest = manifest.clone();
+            out.push(declared);
+        }
+    }
+    Ok(out)
+}
+
+/// The `-r` and `--requirement` lines of a requirement file: (line, file).
+fn requirements_included(text: &str) -> Vec<(usize, &str)> {
+    text.lines()
+        .enumerate()
+        .filter_map(|(at, line)| {
+            let line = line.split(" #").next().unwrap_or_default().trim();
+            let rest = ["-r", "--requirement"]
+                .iter()
+                .find_map(|flag| line.strip_prefix(flag))
+                .filter(|rest| rest.starts_with([' ', '=']))?;
+            Some((at + 1, rest.trim_start_matches([' ', '=']).trim()))
+        })
+        .filter(|(_, file)| !file.is_empty() && !file.contains("://"))
+        .collect()
+}
+
+/// The lines of a requirement file that install a local folder, with no
+/// extras (`[fast]`) and no markers (`; python_version > "3"`).
 fn requirements(text: &str) -> Vec<Declared> {
     let mut out = Vec::new();
     for (at, line) in text.lines().enumerate() {
@@ -503,18 +616,22 @@ fn requirements(text: &str) -> Vec<Declared> {
             .filter(|rest| rest.starts_with([' ', '=']))
             .map(|rest| rest.trim_start_matches([' ', '=']).trim());
         let target = target.unwrap_or(line);
+        let target = target.split(';').next().unwrap_or_default().trim();
         let (name, url) = match target.split_once(" @ ") {
-            Some((name, url)) => (Some(name.trim().to_string()), url.trim()),
+            Some((name, url)) => (Some(without_extras(name).to_string()), url.trim()),
             None => (None, target),
         };
         let path = url
+            .trim_start_matches("file://localhost")
             .trim_start_matches("file://")
             .trim_start_matches("file:");
+        let path = without_extras(path);
         let named_file = url.starts_with("file:");
         if (named_file || is_local(path)) && !is_archive(path) && !path.contains("://") {
             out.push(Declared {
                 lang: Lang::Python,
-                manifest: "requirements.txt",
+                manifest: "requirements.txt".to_string(),
+                base: None,
                 line: at + 1,
                 what: format!("`{line}`"),
                 name,
@@ -523,6 +640,15 @@ fn requirements(text: &str) -> Vec<Declared> {
         }
     }
     out
+}
+
+/// A requirement with no extras: `../lib[fast]` is `../lib`.
+fn without_extras(text: &str) -> &str {
+    let text = text.trim();
+    match (text.rfind('['), text.ends_with(']')) {
+        (Some(at), true) => text[..at].trim_end(),
+        _ => text,
+    }
 }
 
 /// The local dependencies of a `pyproject.toml`: `tool.uv.sources` with a
@@ -557,7 +683,8 @@ fn pyproject(text: &str) -> Result<Vec<Declared>> {
             };
             out.push(Declared {
                 lang: Lang::Python,
-                manifest: "pyproject.toml",
+                manifest: "pyproject.toml".to_string(),
+                base: None,
                 line: line(name),
                 what: format!("`{name}` (`{said}`)"),
                 name: Some(name.clone()),
@@ -565,17 +692,27 @@ fn pyproject(text: &str) -> Result<Vec<Declared>> {
             });
         }
     }
-    let poetry = tool
-        .and_then(|t| t.get("poetry"))
+    // Poetry installs its groups too, by default.
+    let poetry = tool.and_then(|t| t.get("poetry"));
+    let groups = poetry
+        .and_then(|p| p.get("group"))
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(|groups| groups.values())
+        .filter_map(|group| group.get("dependencies"));
+    let poetry_tables = poetry
         .and_then(|p| p.get("dependencies"))
-        .and_then(toml::Value::as_table);
-    for (name, spec) in poetry.into_iter().flatten() {
+        .into_iter()
+        .chain(groups)
+        .filter_map(toml::Value::as_table);
+    for (name, spec) in poetry_tables.flatten() {
         let Some(path) = spec.get("path").and_then(toml::Value::as_str) else {
             continue;
         };
         out.push(Declared {
             lang: Lang::Python,
-            manifest: "pyproject.toml",
+            manifest: "pyproject.toml".to_string(),
+            base: None,
             line: line(name),
             what: format!("`{name}` (`{path}`)"),
             name: Some(name.clone()),
@@ -599,12 +736,19 @@ fn pyproject(text: &str) -> Result<Vec<Declared>> {
             Some(rest) => format!(".{rest}"),
             None => path.to_string(),
         };
+        let path = path
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         out.push(Declared {
             lang: Lang::Python,
-            manifest: "pyproject.toml",
+            manifest: "pyproject.toml".to_string(),
+            base: None,
             line: line(spec),
             what: format!("`{spec}`"),
-            name: Some(name.trim().to_string()),
+            name: Some(without_extras(name).to_string()),
             to: To::Path(path),
         });
     }

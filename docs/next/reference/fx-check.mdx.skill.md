@@ -164,26 +164,34 @@ function: its types, its calls, and its grade.
   real worker folder: `../crates/console-ui/src/lib.rs`. A module named `tests` or `test`, or under
   `#[cfg(test)]`, is test code.
 - The code of a Go, JavaScript, or Python worker is the code of its folder and of its local
-  dependencies, in the same bounds. Go: a `replace` to a local folder in `go.mod` or `go.work`, and
-  each `use` of `go.work` other than `.`; the scan reads the `.go` files of the module, not a module
-  in a folder below it. JavaScript: `file:`, `link:`, `portal:`, a bare `./` or `../` path, and
-  `workspace:` (the package of that name in the pnpm workspace, `pnpm-workspace.yaml` `packages`, or
-  the npm or yarn workspace, `package.json` `workspaces`, at or above the worker) in `dependencies`,
+  dependencies, in the same bounds. Go: a `replace` to a local folder in `go.mod`, and each `use`
+  other than `.` and each local `replace` of the nearest `go.work` at or above the worker (its paths
+  are from its folder); the scan reads the `.go` files of the module, not a module in a folder
+  below it. JavaScript: `file:`, `link:`, `portal:`, a bare `./` or `../` path, and `workspace:`
+  (the package of that name in the pnpm workspace, `pnpm-workspace.yaml` `packages`, or the npm or
+  yarn workspace, `package.json` `workspaces`, at or above the worker) in `dependencies`,
   `optionalDependencies`, or `peerDependencies`, and theirs in turn; the scan reads the `.js`,
   `.mjs`, `.cjs`, and `.ts` files of the package, not a package in a folder below it. Python: `-e`
-  or a local folder in `requirements.txt`; `path` or `workspace = true` (the member of that name in
-  the uv workspace, `tool.uv.workspace`, at or above the worker) in `tool.uv.sources`; `path` in
-  `tool.poetry.dependencies`; `@ file:` in `project.dependencies`; and those of the `pyproject.toml`
-  of each one in turn; the scan reads the `.py` files of the package without `setup.py`, not a
-  package in a folder below it. It does not read a dev dependency, a registry, git, or URL
-  dependency, a packed one (`.tgz`, `.whl`, ...), a package of the SDK, or a package of the library
-  [`worker-clients`](#the-library-worker-clients).
+  or a local folder in `requirements.txt` and in each file that its `-r` lines name (at most 16
+  files), with no extras or markers; `path` or `workspace = true` (the member of that name in the
+  uv workspace, `tool.uv.workspace`, at or above the worker) in `tool.uv.sources`; `path` in
+  `tool.poetry.dependencies` and in each `tool.poetry.group.<name>.dependencies`; `@ file:` in
+  `project.dependencies`; and those of the `pyproject.toml` of each one in turn; the scan reads the
+  `.py` files of the package without `setup.py`, not a package in a folder below it. It does not
+  read a dev dependency, a registry, git, or URL dependency, a packed one (`.tgz`, `.whl`, ...), a
+  package of the SDK (by the name in its own manifest), or a package of the library
+  [`worker-clients`](#the-library-worker-clients). At most 64 folders of Go, JavaScript, and Python.
 - A local dependency that the scan cannot read makes each function of the worker unread, with an
-  ERROR: a folder out of the repository of the worker (also of a worker in no repository), through
-  a link out of it, not there, with no manifest of its language in the repository (`Cargo.toml`,
-  `go.mod`, `package.json`, `pyproject.toml`, `setup.py`, or `setup.cfg`), a `workspace:` package
-  that no workspace has, and each one past the first 64. A dependency that the scan knows by its
-  name is not one: a package of the SDK, or of the library.
+  ERROR, in each language: a folder out of the repository of the worker (also of a worker in no
+  repository), through a link out of it, not there, under a folder that the scan does not read
+  (`vendor`, `dist`, `examples`, a hidden folder, ...), with no manifest of its language in the
+  repository (`Cargo.toml`, `go.mod`, `package.json`, `pyproject.toml`, `setup.py`, or
+  `setup.cfg`), with no file of its language that the scan reads (a package of built code only), a
+  `workspace:` package that no workspace has, a manifest or a `-r` file that the scan cannot read
+  or parse, and each one past the bound. A dependency that the manifest names as a package of the
+  SDK or of the library is not one when the scan cannot read its folder. A `{ workspace = true }`
+  Rust dependency takes its `path` from a workspace root above the repository too: a registry one
+  is not a local dependency.
 - The id of a registration, and of a call to another function, is a fixed text, a constant, or a
   parameter of a helper whose callers pass one. A caller can pass its own parameter on to another
   helper, up to 8 helpers: `register(ctx, "kanban::ticket::update", update)` calls

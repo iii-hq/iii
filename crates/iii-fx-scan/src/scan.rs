@@ -793,11 +793,14 @@ pub(crate) fn scan(
     // The code of the local path dependencies runs in the worker too.
     let Found {
         read: dependencies,
-        refused,
+        mut refused,
     } = path_dependencies(folder)?;
     let mut crate_of = vec![0; own];
     for (index, dependency) in dependencies.iter().enumerate() {
         let read = dependency_sources(dependency)?;
+        if read.is_empty() {
+            refused.push(dependency.no_code());
+        }
         crate_of.extend(std::iter::repeat_n(index + 1, read.len()));
         files.extend(read);
     }

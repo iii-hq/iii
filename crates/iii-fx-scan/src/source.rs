@@ -315,8 +315,13 @@ pub type LocalFiles = (Vec<(String, String)>, Vec<String>);
 pub fn local_dependency_files(folder: &Path) -> Result<LocalFiles> {
     let found = crate::local::local_dependencies(folder)?;
     let mut files = Vec::new();
+    let mut refused = found.refused;
     for dependency in &found.read {
-        for src in dependency_sources(dependency)? {
+        let read = dependency_sources(dependency)?;
+        if read.is_empty() {
+            refused.push(dependency.no_code());
+        }
+        for src in read {
             let hash = sha256(&src.code);
             files.push((src.name, hash));
         }
@@ -329,8 +334,7 @@ pub fn local_dependency_files(folder: &Path) -> Result<LocalFiles> {
             files.push((format!("{}/{name}", dependency.prefix), sha256(&bytes)));
         }
     }
-    let refused = found
-        .refused
+    let refused = refused
         .iter()
         .map(|refused| {
             format!(

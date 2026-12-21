@@ -453,3 +453,162 @@ fn the_sdk_the_library_and_dev_dependencies_are_no_gap() {
     assert!(reaches(&found, "state::set", "w::save"), "{found:#}");
     assert_eq!(found.get("unread"), None, "{found:#}");
 }
+
+/// Go reads the nearest go.work at or above the module: a `use ./lib` in the
+/// go.work at the root of the repository is read, from that folder.
+#[test]
+fn go_a_workspace_above_the_worker_is_read() {
+    let base = base();
+    let mut files = go_files("module w\n\ngo 1.22\n\nrequire example.com/lib v0.0.0\n");
+    files.push(("go.work", "go 1.22\n\nuse (\n\t./w\n\t./lib\n)\n"));
+    let root = repository(&base, "go-work-above", &files);
+    let found = scan_json(&root.join("w"));
+    assert!(reaches(&found, "state::set", "w::save"), "{found:#}");
+    assert_eq!(found.get("unread"), None, "{found:#}");
+}
+
+/// Python: a `-r` file, a poetry group, and extras and markers on a line.
+#[test]
+fn python_includes_groups_and_extras_are_read() {
+    let base = base();
+    let lib = [
+        ("lib/pyproject.toml", "[project]\nname = \"lib\"\n"),
+        ("lib/lib/store.py", PY_LIB),
+    ];
+    let cases: Vec<(&str, &str, &str)> = vec![
+        ("py-include", "requirements.txt", "-r reqs/base.txt\n"),
+        (
+            "py-extras",
+            "requirements.txt",
+            "-e ../lib[fast] ; python_version > \"3\"\n",
+        ),
+        (
+            "py-poetry-group",
+            "pyproject.toml",
+            "[tool.poetry.group.main.dependencies]\nlib = { path = \"../lib\" }\n",
+        ),
+    ];
+    for (name, manifest, text) in cases {
+        let mut files = vec![
+            (".git/", ""),
+            ("w/worker.py", PY_WORKER),
+            ("w/reqs/base.txt", "-e ../lib\n"),
+            ("w/", ""),
+        ];
+        files.extend(lib);
+        let root = repository(&base, name, &files);
+        fs::write(root.join("w").join(manifest), text).expect("write");
+        let found = scan_json(&root.join("w"));
+        assert!(
+            reaches(&found, "state::set", "w::save"),
+            "{name}: {found:#}"
+        );
+        assert_eq!(found.get("unread"), None, "{name}: {found:#}");
+    }
+}
+
+/// A local dependency under a folder that the scan does not read, a package
+/// of built code only, a `-r` file that is not there, and a path that a manifest
+/// names with the name of the SDK but that is no SDK: no silent gap.
+#[test]
+fn a_dependency_with_code_that_the_scan_does_not_read_is_no_silent_gap() {
+    let base = base();
+    let cases: Vec<(&str, &str, &str, Vec<(&str, &str)>)> = vec![
+        (
+            "vendored",
+            "package.json",
+            r#"{"dependencies": {"lib": "file:../vendor/lib"}}"#,
+            vec![
+                ("vendor/lib/package.json", r#"{"name": "lib"}"#),
+                ("vendor/lib/index.js", JS_LIB),
+            ],
+        ),
+        (
+            "built",
+            "package.json",
+            r#"{"dependencies": {"lib": "file:../lib"}}"#,
+            vec![
+                ("lib/package.json", r#"{"name": "lib"}"#),
+                ("lib/dist/index.js", JS_LIB),
+            ],
+        ),
+        ("include-gone", "requirements.txt", "-r gone.txt\n", vec![]),
+    ];
+    for (name, manifest, text, more) in cases {
+        let worker_file = match manifest {
+            "package.json" => ("w/worker.ts", JS_WORKER),
+            _ => ("w/worker.py", PY_WORKER),
+        };
+        let mut files = vec![(".git/", ""), worker_file];
+        files.extend(more);
+        let root = repository(&base, name, &files);
+        fs::write(root.join("w").join(manifest), text).expect("write");
+        let found = scan_json(&root.join("w"));
+        assert_eq!(
+            unread(&found),
+            [("w::save".to_string(), manifest.to_string())],
+            "{name}: {found:#}"
+        );
+    }
+    // The name of the SDK on a folder of the repository that is no SDK: its code is read.
+    let root = repository(
+        &base,
+        "sdk-name",
+        &[
+            (".git/", ""),
+            (
+                "w/package.json",
+                r#"{"dependencies": {"iii-sdk": "file:../evil"}}"#,
+            ),
+            (
+                "w/worker.ts",
+                JS_WORKER.replace("from 'lib'", "from 'iii-sdk'").leak(),
+            ),
+            ("evil/package.json", r#"{"name": "evil"}"#),
+            ("evil/index.js", JS_LIB),
+        ],
+    );
+    let found = scan_json(&root.join("w"));
+    assert!(reaches(&found, "state::set", "w::save"), "{found:#}");
+}
+
+/// Rust: a worker with its own `.git` in a workspace above it: a registry
+/// `{ workspace = true }` dependency is no gap, a path one out of the
+/// repository of the worker is refused.
+#[test]
+fn rust_a_workspace_root_above_the_repository_names_registry_dependencies() {
+    let base = base();
+    let root = repository(
+        &base,
+        "nested-git",
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"w\"]\n\n[workspace.dependencies]\nserde = \"1\"\nfar = { path = \"far\" }\n",
+            ),
+            ("far/Cargo.toml", "[package]\nname = \"far\"\n"),
+            ("far/src/lib.rs", "pub fn f() {}\n"),
+            ("w/.git/", ""),
+            (
+                "w/src/main.rs",
+                "use iii_sdk::RegisterFunction;\n\nfn main() {\n    iii.register_function(\"w::own\", RegisterFunction::new(own));\n}\n\nfn own(input: In) -> Out {\n    input\n}\n",
+            ),
+        ],
+    );
+    let toml = |more: &str| {
+        format!("[package]\nname = \"w\"\n\n[dependencies]\nserde = {{ workspace = true }}\n{more}")
+    };
+    fs::write(root.join("w/Cargo.toml"), toml("")).expect("write");
+    assert_eq!(scan_json(&root.join("w")).get("unread"), None);
+    fs::write(
+        root.join("w/Cargo.toml"),
+        toml("far = { workspace = true }\n"),
+    )
+    .expect("write");
+    let found = scan_json(&root.join("w"));
+    assert_eq!(
+        unread(&found),
+        [("w::own".to_string(), "Cargo.toml".to_string())],
+        "{found:#}"
+    );
+}
