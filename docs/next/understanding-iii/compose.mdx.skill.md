@@ -395,7 +395,8 @@ row shows the retry attempt, its wait, and the successful recovery.
 
 When `max_attempts` is spent during a start, `required` controls whether the operation fails. At run
 time, the worker is marked `failed`, its dependents are stopped, and `last_error` says the
-supervisor gave up. Each dependent's `last_error` names the worker it was stopped for.
+supervisor gave up. The `last_error` of each dependent that the supervisor stopped names the worker it was stopped for.
+A dependent that had already failed, or whose stop failed, keeps its own error.
 
 ## How compose::add edits a project
 

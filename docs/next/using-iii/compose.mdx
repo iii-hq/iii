@@ -992,8 +992,9 @@ daemon). See
 #### While a change holds the project
 
 An `up`, another change, or a supervised restart holds the project until it ends, through the
-builds, image pulls, and starts of its workers. That can take minutes. When a worker fails or stops
-at run time, the supervisor holds the project until the worker's dependents are stopped too. A
+builds, image pulls, and starts of its workers. That can take minutes. When a worker exits
+at run time and the exit triggers the cascade, the supervisor holds the project until the worker's
+dependents are stopped too. An exit that the restart policy retries stops no dependents. A
 whole-project `compose::restart`, or a `compose::update` that restarts the project, holds it from
 its stop to the end of its start, so `compose::status` never shows its workers `stopped` between
 the two. `compose::status` waits up to 2 seconds for a current snapshot. When the project is still
