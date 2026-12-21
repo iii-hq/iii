@@ -147,6 +147,7 @@ export class ChannelWriter {
     if (globalThis.navigator?.product !== 'ReactNative') return data
     this.ensureConnected()
     if (!this.budget) return data
+    if (this.failure) throw this.failure
     const frames = typeof data === 'string' ? 1 : Math.max(1, Math.ceil(data.byteLength / FRAME_SIZE))
     if (!this.budget.reserve(data, frames)) return undefined
     // A small view can pin a much larger backing buffer or change size while queued.

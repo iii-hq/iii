@@ -82,6 +82,8 @@ describe('React Native channel limits', () => {
     'call input',
     'handler result',
     'reader departure',
+    'reader departure at limit',
+    'stalled cancellation',
   ])('reports only local pump overflow for %s', async (path) => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const worker = registerWorker(binding.wsBase)
@@ -90,14 +92,24 @@ describe('React Native channel limits', () => {
     const resume = new Promise<void>((resolve) => {
       release = resolve
     })
-    const cancelled = vi.fn()
+    const readerLeft = path.startsWith('reader departure')
+    let finishCleanup!: () => void
+    const cleanup = new Promise<void>((resolve) => {
+      finishCleanup = resolve
+    })
+    const cancel = vi.fn(async () => {
+      if (path === 'stalled cancellation') {
+        await cleanup
+        throw new Error('late cleanup failure')
+      }
+    })
     async function* source() {
       try {
         yield new Uint8Array(path === 'reader departure' ? 1 : limit)
         await resume
         yield 'payload'
       } finally {
-        cancelled()
+        await cancel()
       }
     }
 
@@ -127,11 +139,11 @@ describe('React Native channel limits', () => {
       } else {
         expect(control.framesOf('invocationresult')).toHaveLength(1)
       }
-      if (path === 'reader departure') channel.simulateClose()
+      if (readerLeft) channel.simulateClose()
       release()
       await settle()
-      expect(cancelled).toHaveBeenCalledOnce()
-      if (path === 'reader departure') {
+      expect(cancel).toHaveBeenCalledOnce()
+      if (readerLeft) {
         expect(warn).not.toHaveBeenCalled()
       } else {
         expect(channel.closeCode).toBe(ABORT_CLOSE_CODE)
@@ -142,9 +154,20 @@ describe('React Native channel limits', () => {
       }
     } finally {
       release()
+      finishCleanup()
+      await settle()
       warn.mockRestore()
       await worker.shutdown()
     }
+  })
+
+  it('preserves the reader departure on a direct write and close at the limit', async () => {
+    const out = output()
+    await out.write(new Uint8Array(limit))
+    lastSocket().simulateClose()
+    const failure = { code: 'STREAM_CLOSED', message: expect.stringContaining('reader closed') }
+    await expect(out.send('extra')).rejects.toMatchObject(failure)
+    await expect(out.close()).rejects.toMatchObject(failure)
   })
 
   it('aborts before exceeding the unconfirmed byte limit, including UTF-8 JSON', async () => {

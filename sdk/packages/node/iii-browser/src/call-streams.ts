@@ -844,7 +844,14 @@ function overflowOutput(st: OutputState): Error {
 async function enqueueFrame(st: OutputState, data: Uint8Array | string): Promise<void> {
   if (st.overflow) throw st.overflow
   const sink = sinkOf(st)
-  const frame = sink.prepare ? sink.prepare(data) : data
+  let frame: Uint8Array | string | undefined
+  try {
+    frame = sink.prepare ? sink.prepare(data) : data
+  } catch (error) {
+    // A failed submission must also fail a later close, just like a queued write.
+    st.failure ??= error
+    throw error
+  }
   if (frame === undefined) throw overflowOutput(st)
   return enqueue(st, (target) => (typeof frame === 'string' ? target.send(frame) : target.write(frame)))
 }
@@ -1125,7 +1132,9 @@ export async function pumpStream(input: InputStream, output: OutputStream): Prom
     try {
       await enqueueFrame(ost, item.value)
     } catch (error) {
-      await cancelInput(ist, false).catch(noop)
+      const cancellation = cancelInput(ist, false).catch(noop)
+      // An application can hold cancellation indefinitely. Report the local limit immediately.
+      if (!isWriteOverflow(output, error)) await cancellation
       // A sink of this process that failed: the pump fails with that (STREAM_ABORTED, the sink's error its cause).
       throw ost.sinkFailure ?? error
     }
