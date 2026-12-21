@@ -16,11 +16,12 @@ use iii::workers::worker::DEFAULT_PORT;
 ///
 /// `RemoteAlreadyReported` carries no message because `exec::invoke` has
 /// already printed a structured JSON error to stderr; main.rs translates
-/// this variant into a silent exit-code-1 to avoid double-printing.
+/// this variant into a silent exit with its code (1, or the VM's own for
+/// `WORKER_EXITED`) to avoid double-printing.
 #[derive(Debug, thiserror::Error)]
 pub enum CallCliError {
     #[error("remote function returned an error")]
-    RemoteAlreadyReported,
+    RemoteAlreadyReported(i32),
     /// The arguments or `III_CALL_DEFAULTS` cannot make a call: exit 2.
     #[error("{0:#}")]
     Usage(anyhow::Error),

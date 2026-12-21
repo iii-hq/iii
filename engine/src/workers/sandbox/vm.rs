@@ -1017,7 +1017,8 @@ fn stopped(vm: &Vm, exit_code: Option<i32>, signal: Option<i32>) -> SandboxStart
     }
 }
 
-/// The answer for a VM that exited by itself: success only with code 0.
+/// The answer for a VM that exited by itself: success only with code 0. A failure carries the
+/// code and the signal the adapter gave in `details`, so `iii call` can exit with them.
 fn exited(
     worker: &str,
     vm: &Vm,
@@ -1038,10 +1039,18 @@ fn exited(
         (None, Some(signal)) => format!("ended on signal {signal}"),
         (None, None) => "ended without reporting how".to_string(),
     };
+    let mut details = serde_json::Map::new();
+    if let Some(code) = code {
+        details.insert("exit_code".into(), code.into());
+    }
+    if let Some(signal) = signal {
+        details.insert("signal".into(), signal.into());
+    }
     Err(failure(
         WORKER_EXITED,
         format!("{worker}: VM {} instance {} {how}", vm.id, vm.instance),
-    ))
+    )
+    .with_details(details))
 }
 
 #[cfg(test)]
@@ -1092,5 +1101,31 @@ mod tests {
             .await
             .expect("the line gave way once stderr's reader left");
         assert!(matches!(stopped, Err(BuildStop::Cancelled)));
+    }
+
+    /// A VM that exits with another code than 0, or on a signal, fails with `WORKER_EXITED`
+    /// and the adapter's code and signal in `details`; exit 0 is the call's answer.
+    #[test]
+    fn a_vm_that_exits_otherwise_than_0_fails_with_its_code_and_signal_in_details() {
+        let vm = Vm {
+            id: "vm-1".into(),
+            instance: 2,
+        };
+        let details = |code, signal| {
+            let error = exited("api", &vm, code, signal).expect_err("a failure");
+            assert_eq!(error.code, WORKER_EXITED);
+            Value::Object(*error.details.expect("details"))
+        };
+        assert_eq!(
+            details(Some(3), None),
+            serde_json::json!({ "exit_code": 3 })
+        );
+        assert_eq!(
+            details(Some(137), None),
+            serde_json::json!({ "exit_code": 137 })
+        );
+        assert_eq!(details(None, Some(9)), serde_json::json!({ "signal": 9 }));
+        assert_eq!(details(None, None), serde_json::json!({}));
+        assert!(exited("api", &vm, Some(0), None).is_ok());
     }
 }
