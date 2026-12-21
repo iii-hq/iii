@@ -12,7 +12,7 @@ const url = 'wss://example.invalid'
 
 export default function App() {
   const [status, setStatus] = useState('Connecting…')
-  const [observation, setObservation] = useState('pending')
+  const [observation, setObservation] = useState('unavailable')
   useEffect(
     () =>
       foregroundWorker(
@@ -20,9 +20,10 @@ export default function App() {
         () => registerWorker(url),
         (worker, signal) => {
           const target = `mobile::refresh-${randomUUID()}`
+          let connected = false
           let revision = 0
           async function refresh() {
-            if (signal.aborted) return
+            if (signal.aborted || !connected) return
             const current = ++revision
             try {
               const { functions } = await worker.call<object, { functions: unknown[] }>({
@@ -36,16 +37,20 @@ export default function App() {
           }
           worker.registerFunction(target, refresh)
           const observer = worker.observe(EngineSources.FUNCTIONS_CHANGED, target)
-          setObservation(observer.state)
           const unsubscribe = observer.onStateChange((state) => {
-            if (signal.aborted) return
+            if (signal.aborted || !connected) return
             setObservation(state)
             // Include changes between the connection snapshot and observer activation.
             if (state === 'active') void refresh()
           })
           const off = worker.addConnectionStateListener((state) => {
-            if (state === 'connected') void refresh()
-            else {
+            connected = state === 'connected'
+            // Replay can retain the same observer state without another notification.
+            setObservation(connected ? observer.state : 'unavailable')
+            if (connected) {
+              setStatus('Refreshing…')
+              void refresh()
+            } else {
               revision++
               setStatus(state)
             }

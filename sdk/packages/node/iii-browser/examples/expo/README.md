@@ -67,6 +67,10 @@ Even awaited sends consume this allowance. There is no drain
 notification to restore it. A write that would exceed it fails with
 `STREAM_CLOSED` and aborts the channel before sending that write.
 
+When the SDK copies a source into a channel for a call input or handler
+result, it logs a warning on local overflow. The call can finish before the
+copy fails, so a successful function result alone cannot confirm delivery.
+
 For larger uploads, use a **new stream for each bounded part**. Close that
 stream and wait for the receiving function to acknowledge the complete part
 before starting the next. Acknowledgement does not reset a writer's allowance.

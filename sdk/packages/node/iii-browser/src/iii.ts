@@ -12,6 +12,7 @@ import {
   inputFromRef,
   isLocalSink,
   isTransferred,
+  isWriteOverflow,
   markTransferred,
   OutputStream,
   outputDone,
@@ -1200,6 +1201,8 @@ class Sdk implements ISdk {
             const output = end as OutputStream
             const pump = pumpStream(stream, output)
             pump.catch((error) => {
+              // The caller never awaits a source pump. Report its local limit even after the call returned.
+              if (isWriteOverflow(output, error)) return this.logWarn(error.message)
               // A reader that left closes the writer end: not a failure of the source.
               if ((error as { code?: string })?.code === 'STREAM_CLOSED') return
               this.logWarn(`A stream source failed, and its reader got an abort: ${errorText(error)}`)

@@ -991,6 +991,11 @@ export function outputDone(s: OutputStream): Promise<void> {
   return outputState(s).done
 }
 
+// Both a departing reader and a local budget refusal use STREAM_CLOSED.
+export function isWriteOverflow(s: OutputStream, error: unknown): error is Error {
+  return error !== undefined && outputState(s).overflow === error
+}
+
 /** The failure of `s`'s sink (one built by {@link OutputStream.to}) when it failed. */
 export function sinkFailureOf(s: OutputStream): StreamAbortedError | undefined {
   return outputState(s).sinkFailure

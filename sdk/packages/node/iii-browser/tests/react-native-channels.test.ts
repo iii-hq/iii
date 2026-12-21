@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { InputStream, inputFromRef, outputDone, outputFromRef, pumpStream } from '../src/call-streams'
 import { ABORT_CLOSE_CODE } from '../src/channels'
+import { registerWorker } from '../src/index'
 import { FakeSocket, lastSocket, settle } from './observe-fake-engine'
 
 const binding = { wsBase: 'wss://example.test' }
@@ -75,6 +76,75 @@ describe('React Native channel limits', () => {
     expect(lastSocket().sentRaw).toHaveLength(16)
     expect(lastSocket().closeCode).toBe(ABORT_CLOSE_CODE)
     lastSocket().simulateClose(ABORT_CLOSE_CODE)
+  })
+
+  it.each([
+    'call input',
+    'handler result',
+    'reader departure',
+  ])('reports only local pump overflow for %s', async (path) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const worker = registerWorker(binding.wsBase)
+    const control = lastSocket()
+    let release!: () => void
+    const resume = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const cancelled = vi.fn()
+    async function* source() {
+      try {
+        yield new Uint8Array(path === 'reader departure' ? 1 : limit)
+        await resume
+        yield 'payload'
+      } finally {
+        cancelled()
+      }
+    }
+
+    try {
+      await settle()
+      const body = InputStream.from(source())
+      let call: Promise<unknown> | undefined
+      if (path === 'handler result') {
+        worker.registerFunction('files::read', async () => ({ body }))
+        control.deliver({ type: 'invokefunction', invocation_id: 'read', function_id: 'files::read', data: {} })
+      } else {
+        call = worker.call({ function_id: 'files::save', payload: { body } })
+      }
+      await settle()
+      const invoke = (id: string) => control.framesOf('invokefunction').find((f) => f.function_id === id)
+      control.deliver({
+        type: 'invocationresult',
+        invocation_id: invoke('engine::channels::create')?.invocation_id,
+        result: { reader: { ...ref, direction: 'read' }, writer: { ...ref, direction: 'write' } },
+      })
+      await settle()
+      const channel = lastSocket()
+      expect(channel).not.toBe(control)
+      if (call) {
+        control.deliver({ type: 'invocationresult', invocation_id: invoke('files::save')?.invocation_id, result: 'ok' })
+        await expect(call).resolves.toBe('ok')
+      } else {
+        expect(control.framesOf('invocationresult')).toHaveLength(1)
+      }
+      if (path === 'reader departure') channel.simulateClose()
+      release()
+      await settle()
+      expect(cancelled).toHaveBeenCalledOnce()
+      if (path === 'reader departure') {
+        expect(warn).not.toHaveBeenCalled()
+      } else {
+        expect(channel.closeCode).toBe(ABORT_CLOSE_CODE)
+        channel.simulateClose(ABORT_CLOSE_CODE)
+        expect(warn).toHaveBeenCalledExactlyOnceWith(
+          '[iii] STREAM_CLOSED: React Native stream exceeded the unconfirmed write limit',
+        )
+      }
+    } finally {
+      release()
+      warn.mockRestore()
+      await worker.shutdown()
+    }
   })
 
   it('aborts before exceeding the unconfirmed byte limit, including UTF-8 JSON', async () => {
