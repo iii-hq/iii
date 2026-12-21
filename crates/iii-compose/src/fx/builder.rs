@@ -140,7 +140,7 @@ const HOST_PREFIXES: [&str; 10] = [
 /// The tools of the builder image that the build runs, on the `PATH` of [`VM_ENV`].
 const PROBE: &str = r#"export PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 missing=''
-for t in sh tar gzip nohup cc cargo; do
+for t in sh tar gzip nohup cc c++ cargo; do
   command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
 done
 [ -z "$missing" ] || { echo "missing:$missing"; exit 3; }
