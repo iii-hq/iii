@@ -59,23 +59,36 @@ check ended.
 
 `functions[]`:
 
-| Field         | Type    | Description                                                                                                                           |
-| ------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `id`          | string  | The function id.                                                                                                                      |
-| `grade`       | string  | `confirmed` when each line ran in the run of the worker and `not_seen` is empty, else `declared`. `unknown` when an ERROR names it.   |
-| `cases`       | integer | The cases of the function. `0` when `relinked`.                                                                                       |
-| `stopped`     | boolean | A call of a case failed after a refused connection, or after a request that no mock answered.                                         |
-| `not_reached` | object  | The lines of the function that did not run in the run of the worker: `{ "<file>": "<line ranges>" }`.                                 |
-| `not_seen`    | array   | What the check cannot see, one text for each table (see below). Not empty: at most `declared`.                                        |
+| Field         | Type    | Description                                                                                                                         |
+| ------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `id`          | string  | The function id.                                                                                                                    |
+| `grade`       | string  | `confirmed` when each line ran in the run of the worker and `not_seen` is empty, else `declared`. `unknown` when an ERROR names it. |
+| `cases`       | integer | The cases of the function. `0` when `relinked`.                                                                                     |
+| `stopped`     | boolean | A call of a case failed after a refused connection, or after a request that no mock answered.                                       |
+| `not_reached` | object  | The lines of the function that did not run in the run of the worker: `{ "<file>": "<line ranges>" }`.                               |
+| `not_seen`    | array   | What the check did not see, one text for each table (see below). Not empty: at most `declared`.                                     |
 
 `grade` and `not_reached` read the coverage of the whole run of the worker: its start and each case.
 A line of the function that ran only at the start counts as run.
 
 `not_seen` has a text for each table that the function reads, writes, or deletes from by its own
-types: `its table orders is on pg.internal:5432: the check cannot see if the function reads or writes
-there`. The check sees the connection to the host and the port, and not the SQL in it. Then the
-function is at most `declared`, also when each line ran: more cases do not change the grade. The
-report and `list` have the same text; `interface.json` has only the grade. These add no text:
+types, and that the check did not see. Then the function is at most `declared`, also when each line
+ran. The report and `list` have the same text; `interface.json` has only the grade.
+
+- The database has no [fixture](#fixtures): ``its table orders is on pg.internal:5432: the check cannot
+  see if the function reads or writes there. For Postgres, add a `postgres` entry to `fixtures` in
+  cases.json``. The check sees the connection to the host and the port, and not the SQL in it. More
+  cases do not change the grade.
+- The database has a fixture, and no case showed the effect: `no case showed the delete of its table
+  orders on pg:5432: add a case that deletes a row`.
+
+One more text is not of a table of the function: `the test database on pg:5432 did not tell of each
+read: one with no type can be missing`. The database of a [fixture](#fixtures) did not tell of all that
+a case, or the start, did. No other case lifts it.
+
+When `relinked`, no case ran: with a fixture in `cases.json`, `not_seen` is `[]`.
+
+These add no text:
 
 - A `get` or a `post` effect: an `http` mock sees the method. With no mock of the request, or over
   `https` (the mock gets only the start of TLS), the check sees the connection to the host and the
@@ -133,12 +146,13 @@ change to the key changes the hash of `iii.worker.yaml` in `source`. A folder wi
 | Any other case, or two `interface.json` of the run have one called function                                                                                | The run of the cases |
 
 The relink keeps each key, each grade, and each own item of the file, except for one grade: a
-`confirmed` of a function that has a `not_seen` (an older iii wrote it) becomes `declared`. It makes
-each `from` item again, as the run does (see [An item](#an-item)), from the `interface.json` of the
-other workers of the compose file and of the `package://` workers of the run. A call to a function
-that no file has, and that has no `from` item in the file, is a function that the engine hosts: no
-item. Each text of the `errors` of a function stays an ERROR. No engine, adapter, VM, or jail
-starts. `full=true` runs the cases, and gives each grade of this iii.
+`confirmed` of a function that has a `not_seen` (an older iii wrote it) becomes `declared`. With a
+[fixture](#fixtures) in `cases.json` it stays: the cases showed the table, and `source` has the
+`setup` file. The relink makes each `from` item again, as the run does (see [An item](#an-item)), from
+the `interface.json` of the other workers of the compose file and of the `package://` workers of the
+run. A call to a function that no file has, and that has no `from` item in the file, is a function
+that the engine hosts: no item. Each text of the `errors` of a function stays an ERROR. No engine,
+adapter, VM, or jail starts. `full=true` runs the cases, and gives each grade of this iii.
 
 ## The worker folder
 
@@ -336,6 +350,7 @@ tables below.
   `Cargo.toml`, `Cargo.lock`, `go.mod`, `go.sum`, `go.work`, `package.json`, `package-lock.json`,
   `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, `bun.lockb`, `pyproject.toml`,
   `requirements.txt`, `setup.cfg`, `Pipfile`, `Pipfile.lock`, `uv.lock`, `poetry.lock`, `pdm.lock`.
+- The `setup` file of each [fixture](#fixtures) of `cases.json`.
 - Each path dependency of a Rust worker, and each path dependency of those in turn: its code and its
   `Cargo.toml`, not its lockfile. The check reads `dependencies`, `build-dependencies`, and the
   `target` tables, not `dev-dependencies`. A `{ workspace = true }` dependency takes its `path` from
@@ -755,11 +770,12 @@ fails, the error says that the copy cannot keep the place of the worker in the p
 }
 ```
 
-| Key      | Type   | Required | Description                                                                                                                                                                              |
-| -------- | ------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `env`    | object | no       | Env of the worker under test, over its compose env. Each value is sent as text: a text as it is, another value as Python's `str()` of it (`true` as `True`, `[1, null]` as `[1, None]`). |
-| `config` | object | no       | Configuration of the worker under test, merged over its `config_override`.                                                                                                               |
-| `cases`  | array  | yes      | The cases, run in file order, grouped by function.                                                                                                                                       |
+| Key        | Type   | Required | Description                                                                                                                                                                              |
+| ---------- | ------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `env`      | object | no       | Env of the worker under test, over its compose env. Each value is sent as text: a text as it is, another value as Python's `str()` of it (`true` as `True`, `[1, null]` as `[1, None]`). |
+| `config`   | object | no       | Configuration of the worker under test, merged over its `config_override`.                                                                                                               |
+| `fixtures` | array  | no       | The test databases of the cases: see [Fixtures](#fixtures).                                                                                                                              |
+| `cases`    | array  | yes      | The cases, run in file order, grouped by function.                                                                                                                                       |
 
 The place of an effect type that names an env or configuration key comes from the compose value of
 that key, else from the default of the type, else from the value in `cases.json`. When the
@@ -767,13 +783,13 @@ that key, else from the default of the type, else from the value in `cases.json`
 
 A case:
 
-| Key          | Type   | Required | Default    | Description                                                            |
-| ------------ | ------ | -------- | ---------- | ---------------------------------------------------------------------- |
-| `function`   | string | yes      |            | The function to call.                                                  |
-| `name`       | string | no       | `case <n>` | The name in the report. `<n>` counts from 1 in the file.               |
-| `payload`    | any    | no       | `{}`       | The payload of the call.                                               |
-| `mocks`      | array  | no       | `[]`       | The mocks. A case with mocks runs twice: without them, then with them. |
-| `vm_command` | any    | no       |            | Refused with `FX_BAD_REQUEST`.                                         |
+| Key          | Type   | Required | Default    | Description                                                                                                         |
+| ------------ | ------ | -------- | ---------- | ------------------------------------------------------------------------------------------------------------------- |
+| `function`   | string | yes      |            | The function to call.                                                                                               |
+| `name`       | string | no       | `case <n>` | The name in the report. `<n>` counts from 1 in the file.                                                            |
+| `payload`    | any    | no       | `{}`       | The payload of the call.                                                                                            |
+| `mocks`      | array  | no       | `[]`       | The mocks. A case with mocks runs twice: without them, then with them. With [fixtures](#fixtures): with them first. |
+| `vm_command` | any    | no       |            | Refused with `FX_BAD_REQUEST`.                                                                                      |
 
 ### Mock types
 
@@ -796,6 +812,66 @@ A case:
 - A connection to a mock closes when its run ends. The next use must connect again, and the run of
   that use records it.
 - A request that starts in one run and ends in the next is not answered and not recorded.
+
+### Fixtures
+
+A fixture is a real server for the cases. With one, the check sees which tables a function reads and
+changes, and a function with an effect on a table can be `confirmed`.
+
+```json
+{
+  "fixtures": [
+    { "type": "postgres", "host": "pg", "port": 5432, "database": "shop", "setup": "cases/orders.sql" }
+  ],
+  "cases": [{ "function": "orders::get", "payload": { "id": "o-1" } }]
+}
+```
+
+A file has at most 4 fixtures. Each key is required.
+
+| Key            | Description                                                                                                                                                                                                            |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `type`         | `postgres`.                                                                                                                                                                                                            |
+| `host`, `port` | The destination that the worker dials. One destination has one fixture, and no mock.                                                                                                                                   |
+| `database`     | The database that the check makes, empty. 1 to 63 bytes, and not `postgres`, `template0`, or `template1`.                                                                                                              |
+| `setup`        | A SQL file that runs one time in `database`, as the administrator. It makes the tables, the rows, and the logins: the check makes none. A path from the worker folder, to a regular UTF-8 file in it of at most 4 MiB. |
+
+- The server has a VM of its own, and is up before the workers start. Only the worker under test
+  reaches it. In a jail the check stops with an error: Postgres does not run as root, and a jail has
+  no other user.
+- The cases run in file order on the same data: a case sees what the cases before it changed. A case
+  with `mocks` runs two times, in this file first with them and then without them. Both runs are on
+  the same rows: an `INSERT` with a fixed key fails the second time.
+- There is no TLS: a client that requires it (`sslmode=require`) fails.
+- The login of the worker is one that `setup` makes, and no superuser.
+
+What the check does with a table that the database saw, and with a type on a table (`Read<Orders>`):
+
+| The run                                                                                                       | The function                                            |
+| ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| The database saw a table with no type of the function of the same kind, table, and address on a line that ran | An ERROR: `unknown`                                     |
+| Each line ran, and a case showed each of its own types on a table                                             | `confirmed`                                             |
+| No case showed one of its own types on a table: a `DELETE` that finds no row shows nothing                    | At most `declared`: see `not_seen` in [Result](#result) |
+
+- A type that writes or deletes also explains a read of its table: `UPDATE ... WHERE` reads the rows
+  that it changes. The read of a function that states `Read` and `Write` needs its own evidence.
+- A write is an insert, an update, a new or changed table, or a new value of a sequence. A delete is a
+  delete, a `TRUNCATE`, or a `DROP`.
+- A function with no type needs one too, also when it uses a connection that the start opened and the
+  case shows no new one.
+- A statement with no table (`SELECT 1`, `SET`) needs no type. What a statement does out of the tables
+  is not seen: `NOTIFY`, a large object, a call to another server.
+- What a trigger, a rule, or `ON DELETE CASCADE` changes counts as the statement that started it.
+- A write or a delete that the function rolls back counts as done: the function ran it.
+- A case that ends with an error counts as the others.
+- A read of `pg_catalog` or `information_schema` needs no type: a driver reads them when it connects.
+- What the worker does when it starts is an effect of the start, as a file is, and needs its type there.
+- The name in a type is the name in SQL, with its schema when it is not `public`: `orders`,
+  `shop.orders`. `Orders` is the table `orders` or `Orders`; `"Orders"` is only `Orders`.
+
+`confirmed` means what the cases showed: a function that puts a parameter in the text of its SQL can
+still delete with a parameter that no case uses, and in production only the database prevents it (see
+[Limits of the detection](./fx-known-limits#limits-of-the-detection)).
 
 ## Worker kinds
 
@@ -970,7 +1046,7 @@ panic, and a failure before the first log remove the check's folder.
 | An engine call in a Rust macro (`tokio::try_join!(iii.call(..))`), or with a request in a variable (`iii.call(request)` in JavaScript or Python)                                                                                                                                    | The scan does not find the call: it is not an item. The VM run records it when its line runs.                                                                                                                                                                                                                                                                                                                                                                                   |
 | A name of another crate (`use other_crate::handle`) that a local function also has                                                                                                                                                                                                  | The scan finds a function by its name: the code is the local function.                                                                                                                                                                                                                                                                                                                                                                                                          |
 | A line that ran in part, as `if rare { write(..) }` on one line                                                                                                                                                                                                                     | It counts as a line that ran: for `confirmed`, and for the ERRORs of [The functions of the source](#the-functions-of-the-source).                                                                                                                                                                                                                                                                                                                                               |
-| An effect on a table of a host: `Read<Orders>`, `Write<Orders>`, `Delete<Orders>`                                                                                                                                                                                                   | The run sees a connection to the host and the port, and not the SQL in it: a read and a write look the same. The function is at most `declared`, and `not_seen` says why (see [Result](#result)). More cases do not change it.                                                                                                                                                                                                                                                  |
+| An effect on a table of a host with no fixture: `Read<Orders>`, `Write<Orders>`, `Delete<Orders>`                                                                                                                                                                                   | The run sees a connection to the host and the port, and not the SQL in it: a read and a write look the same. The function is at most `declared`, and `not_seen` says why (see [Result](#result)). With a [fixture](#fixtures), the check sees the table.                                                                                                                                                                                                                        |
 | A line that only the case of another function ran, or a file of the function that the coverage does not have                                                                                                                                                                        | `confirmed` counts it as code that ran. The ERRORs of [The functions of the source](#the-functions-of-the-source) do not.                                                                                                                                                                                                                                                                                                                                                       |
 | Code of a path dependency that a function calls (a crate of `../crates`, a local package)                                                                                                                                                                                           | Its calls and types are no items of the function that calls it: that function can be `declared` or `confirmed` without them.                                                                                                                                                                                                                                                                                                                                                    |
 | The scan of calls through the library reads a branch (`if`, `try`, a loop) as a step of the text                                                                                                                                                                                    | A name bound again in a branch is bound again after it on each path: a call through the library after it is not read. The VM run still records the call.                                                                                                                                                                                                                                                                                                                        |
