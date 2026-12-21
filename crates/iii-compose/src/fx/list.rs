@@ -1120,6 +1120,8 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             }
         }
 
+        // A function can be in the run only for the calls of its handler.
+        let tried = function.filter(|f| f.cases > 0);
         let mut entry = Obj::new();
         if is_start {
             entry.insert("effects".into(), Json::Array(effects));
@@ -1129,7 +1131,7 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                 .get(function_id)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let whole = function.is_some()
+            let whole = tried.is_some()
                 && run.coverage.is_some()
                 && !lines.is_empty()
                 && not_reached(lines, run.coverage.as_ref()).is_empty();
@@ -1149,7 +1151,7 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             entry.insert("laws".into(), Json::Null);
             entry.insert("effects".into(), Json::Array(effects));
         }
-        if let Some(data) = function {
+        if let Some(data) = tried {
             entry.insert("cases".into(), data.cases.into());
             entry.insert("stopped".into(), data.stopped.into());
             if !data.lines.is_empty() {
@@ -1755,6 +1757,44 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("a::h has no request schema"))
         );
+    }
+
+    /// A function with no case is not `confirmed`, also when the run holds calls of
+    /// its handler and each of its lines ran.
+    #[test]
+    fn a_function_with_no_case_is_not_confirmed() {
+        use iii_fx_coverage::{FileTotal, Tool};
+        let total = FileTotal {
+            lines: 3,
+            ran: 3,
+            partly: vec![],
+            not_run: vec![],
+        };
+        let plan = Plan {
+            name: "w".into(),
+            handlers: Some(
+                [("w::b".to_string(), vec![("src/a.rs".to_string(), 1, 3)])]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..Plan::default()
+        };
+        let run = RunResult {
+            functions: [("w::b".to_string(), Default::default())]
+                .into_iter()
+                .collect(),
+            coverage: Some(Coverage {
+                tool: Tool::Llvm,
+                files: [("src/a.rs".to_string(), total)].into(),
+            }),
+            ..RunResult::default()
+        };
+        let (list, _, _) = build_list(&plan, &run);
+        let entry = list["functions"].as_obj().expect("functions")["w::b"]
+            .as_obj()
+            .expect("an entry");
+        assert_eq!(entry.get("grade").and_then(Json::as_str), Some("declared"));
+        assert!(entry.get("cases").is_none());
     }
 
     /// The check grades only code that it read. A function that the scan did
