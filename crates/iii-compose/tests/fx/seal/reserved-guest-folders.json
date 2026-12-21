@@ -1,5 +1,5 @@
 {
-  "about": "Guest path = host path, so a grant under a reserved guest folder is refused.",
+  "about": "Guest path = host path, so a path of the type under a reserved guest folder is left out.",
   "interface": {
     "worker": "w",
     "functions": [
@@ -29,21 +29,33 @@
     ]
   },
   "expected": {
-    "diagnostics": [
-      {
-        "code": "path_reserved",
-        "under": "/tmp",
-        "function": "w::f",
-        "item": 0,
-        "effect": "w:Log"
-      },
-      {
-        "code": "path_reserved",
-        "under": "/workspace",
-        "function": "w::f",
-        "item": 1,
-        "effect": "w:Cache"
-      }
-    ]
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        }
+      ],
+      "left_out": [
+        {
+          "effect": "w:Cache",
+          "functions": [
+            "w::f"
+          ],
+          "reason": "the path of the place is at or under /workspace, which a sealed guest keeps for itself"
+        },
+        {
+          "effect": "w:Log",
+          "functions": [
+            "w::f"
+          ],
+          "reason": "the path of the place is at or under /tmp, which a sealed guest keeps for itself"
+        }
+      ],
+      "mounts": [],
+      "digest": "sha256:473b56e8dbb0331f758d3ad543d43727c770965e323b7dde31f4ddfa45ddddc9",
+      "source": "interface",
+      "notes": []
+    }
   }
 }

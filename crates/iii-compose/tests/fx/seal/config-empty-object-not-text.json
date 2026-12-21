@@ -1,5 +1,5 @@
 {
-  "about": "A configuration key that holds an empty object, or only empty objects, is not a text.",
+  "about": "A configuration key that holds an empty object, or only empty objects, is not a text. The operator set it: refused.",
   "interface": {
     "worker": "w",
     "functions": [
@@ -38,6 +38,12 @@
     ]
   },
   "config": {
+    "svc": {},
+    "deep": {
+      "inner": {}
+    }
+  },
+  "operator_config": {
     "svc": {},
     "deep": {
       "inner": {}

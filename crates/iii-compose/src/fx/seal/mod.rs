@@ -18,6 +18,7 @@
 //!                             ▼
 //!                  own items (no `from`)
 //!                   ├─ get/post/connect, table ─► key now, else default ─► host:port
+//!                   │   (a place the operator did not choose, with no grant ─► [`left_out`])
 //!                   ├─ read/write/delete file ──► key now, else default ─► path ─► mount
 //!                   └─ call, unknown, memory ───► nothing
 //!                             ▼
@@ -30,6 +31,11 @@
 //! operator set: see [`author_may_place`]. A value that the stored configuration entry sets,
 //! which a sealed worker may write itself, places no grant for any author: the key must read
 //! the same without it ([`SealInput::grant_config`]).
+//!
+//! A place that the operator did not choose and that gives no grant is left out
+//! ([`left_out`]). So is an address of the operator plane (the engine, or the host's loopback)
+//! that only defaults give; the same address from the operator, or written in the type, stays,
+//! and [`checks::operator_plane`] refuses the start.
 
 mod address;
 pub mod checks;
@@ -37,6 +43,7 @@ pub mod config_refs;
 mod diagnostic;
 pub mod guest_env;
 mod interface;
+pub mod left_out;
 mod merge;
 pub mod package;
 mod path;
@@ -53,6 +60,7 @@ use iii_sandbox_contract::{SealDestination, SealId, SealMount, WorkerMount, Work
 use serde::Serialize;
 
 pub use diagnostic::{DiagnosticCode, KeyRef, SealDiagnostic, SealNote};
+pub use left_out::LeftOut;
 
 /// The exit code of a managed engine whose sealed listener port another process took after
 /// Compose picked it: Compose starts the engine again on another port.
@@ -63,6 +71,7 @@ pub const ENGINE_SEALED_LISTENER_LINE: &str = "iii-fx-sealed-listener:";
 
 use self::address::{Origin, Values};
 use self::interface::{Claim, Want};
+use self::left_out::{Asks, Places, leaves_out};
 use self::merge::MountWant;
 use self::path::Base;
 use crate::fx::places;
@@ -124,6 +133,8 @@ pub struct SealInput<'a> {
     pub paths: PathBase<'a>,
     /// The engine as the sealed guest reaches it: always granted.
     pub engine: &'a SealDestination,
+    /// Every other listener port of the engine: part of the operator plane.
+    pub listener_ports: &'a [u16],
     /// The mounts of the library `worker-clients`: always in the seal, read-only.
     pub library: &'a [WorkerMount],
     /// Host paths no grant may be at, under or above: the compose file, its lock, env files,
@@ -142,8 +153,11 @@ pub enum SealSource {
 /// Where a destination of the seal comes from: names only, never a value.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AddressFrom {
-    /// The value of an env name or of a configuration key.
+    /// The value of an env name or of a configuration key, which the operator set.
     Key(KeyRef),
+    /// The value of a configuration key that the operator did not set: the package's, or a
+    /// stored one that repeats the type's default.
+    PackageDefault(KeyRef),
     /// The default that `interface.json` gives a key that is not set.
     Default {
         key: KeyRef,
@@ -154,23 +168,30 @@ pub enum AddressFrom {
     Fixed { function: String, item: usize },
 }
 
+impl AddressFrom {
+    /// The key whose default this is, when the operator did not set it.
+    fn unset_key(&self) -> Option<&KeyRef> {
+        match self {
+            AddressFrom::PackageDefault(key) | AddressFrom::Default { key, .. } => Some(key),
+            AddressFrom::Key(_) | AddressFrom::Fixed { .. } => None,
+        }
+    }
+}
+
 impl fmt::Display for AddressFrom {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let key = |key: &KeyRef| match key {
-            KeyRef::Env(name) => format!("env {}", shown(name)),
-            KeyRef::Config(dotted) if plain(dotted) => format!("configuration key `{dotted}`"),
-            KeyRef::Config(dotted) => format!("configuration key {dotted:?}"),
-        };
         match self {
-            AddressFrom::Key(name) => f.write_str(&key(name)),
+            AddressFrom::Key(name) => write!(f, "{name}"),
+            AddressFrom::PackageDefault(name) => {
+                write!(f, "the default of {name} (not set in config_override)")
+            }
             AddressFrom::Default {
                 key: name,
                 function,
                 item,
             } => write!(
                 f,
-                "the default of {} (not set) in interface.json, {} item {item}",
-                key(name),
+                "the default of {name} (not set) in interface.json, {} item {item}",
                 shown(function)
             ),
             AddressFrom::Fixed { function, item } => {
@@ -180,12 +201,12 @@ impl fmt::Display for AddressFrom {
     }
 }
 
-/// A name of letters, digits, `_`, `-`, `.` and `:` only.
+/// A name of letters, digits, `_`, `-`, `.`, `:` and `*` only.
 fn plain(name: &str) -> bool {
     !name.is_empty()
         && name
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '*'))
 }
 
 /// A name of the env, the configuration or `interface.json` in a refusal: as it is when it is
@@ -212,6 +233,9 @@ pub struct CompiledSeal {
     /// part of the seal or its digest.
     #[serde(skip)]
     pub sources: AddressSources,
+    /// The places left out of the seal, by effect. Not part of the seal or its digest.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOut>,
     /// By guest path.
     pub mounts: Vec<SealMount>,
     /// `sha256:<hex>` of the network and the mounts: one configuration, one digest.
@@ -225,6 +249,7 @@ impl fmt::Debug for CompiledSeal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CompiledSeal")
             .field("network", &self.network.len())
+            .field("left_out", &self.left_out.len())
             .field("mounts", &self.mounts.len())
             .field("digest", &self.digest)
             .field("source", &self.source)
@@ -290,6 +315,10 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
     let mut network = engine_only(input.engine);
     let mut sources = AddressSources::new();
     let mut wants = Vec::new();
+    // The addresses that a default gives, and the places the seal leaves out.
+    let mut defaults = Vec::new();
+    let mut left_out = Places::default();
+    let by_operator = |key: Option<&KeyRef>| key.is_some_and(|key| values.set_by_operator(key));
     for Claim { at, want } in claims {
         match want {
             Want::Address(source) => match values.destination(&source) {
@@ -304,11 +333,20 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
                             function: at.function.clone(),
                             item: at.item,
                         },
-                        Some(key) => AddressFrom::Key(key.clone()),
+                        Some(key) if by_operator(Some(key)) => AddressFrom::Key(key.clone()),
+                        Some(key) => AddressFrom::PackageDefault(key.clone()),
                     };
                     let key = key_of(&destination);
+                    if let Some(unset) = from.unset_key() {
+                        defaults.push((at, unset.clone(), key.clone()));
+                    }
                     sources.entry(key.clone()).or_default().insert(from);
                     network.insert(key, destination);
+                }
+                Err(code) if leaves_out(&code) && !by_operator(source.key()) => {
+                    let wildcard =
+                        code == DiagnosticCode::HostNotSealable && values.wildcard_host(&source);
+                    left_out.problem(&at, source.key(), Asks::Address, &code, wildcard);
                 }
                 Err(code) => problems.push(at.diagnostic(code, source.key())),
             },
@@ -317,7 +355,10 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
                 writable,
                 path,
             } => {
+                let mut in_operator_folder = false;
                 let resolved = values.get(&path).and_then(|(value, origin)| {
+                    // A relative path is reserved only because the compose folder is.
+                    in_operator_folder = !value.starts_with('/');
                     grant_path(&base, &value, origin, input.ceiling, &protected)
                 });
                 match resolved {
@@ -328,6 +369,14 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
                         at,
                         key: path.key().cloned(),
                     }),
+                    Err(code)
+                        if leaves_out(&code)
+                            && !by_operator(path.key())
+                            && !(in_operator_folder
+                                && matches!(code, DiagnosticCode::PathReserved { .. })) =>
+                    {
+                        left_out.problem(&at, path.key(), Asks::Mount(kind), &code, false);
+                    }
                     Err(code) => problems.push(at.diagnostic(code, path.key())),
                 }
             }
@@ -339,9 +388,21 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
         problems.dedup();
         return Err(problems);
     }
+    let closed = checks::close_defaults(
+        &mut network,
+        &mut sources,
+        input.engine,
+        input.listener_ports,
+    );
+    for (at, key, address) in defaults {
+        if let Some(plane) = closed.get(&address) {
+            left_out.plane(&at, &key, address, plane);
+        }
+    }
     Ok(sealed(
         network,
         sources,
+        left_out.into_list(),
         mounts,
         SealSource::Interface,
         notes,
@@ -405,7 +466,15 @@ fn no_interface(input: &SealInput<'_>, base: &Base) -> CompiledSeal {
     // Library mounts only: no grant to merge, so no conflict.
     let mounts = merge::mounts(Vec::new(), input.library, &base.compose_dir, &mut problems);
     let notes = vec![SealNote::EnvAddresses { names }];
-    sealed(network, sources, mounts, SealSource::NoInterface, notes)
+    // Each address is a value of the container env: the operator set it, so none is left out.
+    sealed(
+        network,
+        sources,
+        Vec::new(),
+        mounts,
+        SealSource::NoInterface,
+        notes,
+    )
 }
 
 type Network = BTreeMap<(String, u16), SealDestination>;
@@ -424,6 +493,7 @@ fn key_of(destination: &SealDestination) -> (String, u16) {
 fn sealed(
     network: Network,
     sources: AddressSources,
+    left_out: Vec<LeftOut>,
     mounts: Vec<SealMount>,
     source: SealSource,
     notes: Vec<SealNote>,
@@ -433,6 +503,7 @@ fn sealed(
         digest: merge::digest(&network, &mounts),
         network,
         sources,
+        left_out,
         mounts,
         source,
         notes,

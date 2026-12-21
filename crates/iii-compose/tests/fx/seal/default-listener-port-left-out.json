@@ -1,0 +1,56 @@
+{
+  "about": "A default at a listener port of the engine on another host: the name can resolve to this host, so it is left out.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "connect",
+            "name": "w:up",
+            "place": {
+              "config": "up.url",
+              "default": "ws://peer.example:49135"
+            },
+            "grade": "in code"
+          }
+        ]
+      }
+    ]
+  },
+  "listener_ports": [
+    49135
+  ],
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        }
+      ],
+      "left_out": [
+        {
+          "effect": "w:up",
+          "functions": [
+            "w::f"
+          ],
+          "key": {
+            "config": "up.url"
+          },
+          "host": "peer.example",
+          "port": 49135,
+          "reason": "the compose file does not set configuration key `up.url`, and its default peer.example:49135 is closed to a sealed worker (a listener port of the engine); a connection there is refused, and is a breach",
+          "to_open": "set it in config_override to one address (a URL or host:port) off this host, whose port is not a listener port of the engine"
+        }
+      ],
+      "mounts": [],
+      "digest": "sha256:473b56e8dbb0331f758d3ad543d43727c770965e323b7dde31f4ddfa45ddddc9",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

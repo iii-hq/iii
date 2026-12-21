@@ -1,5 +1,5 @@
 {
-  "about": "A .. part is refused.",
+  "about": "A .. part in a path of the type: left out.",
   "interface": {
     "worker": "w",
     "functions": [
@@ -21,13 +21,26 @@
     ]
   },
   "expected": {
-    "diagnostics": [
-      {
-        "code": "path_parent",
-        "function": "w::f",
-        "item": 0,
-        "effect": "w:Up"
-      }
-    ]
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        }
+      ],
+      "left_out": [
+        {
+          "effect": "w:Up",
+          "functions": [
+            "w::f"
+          ],
+          "reason": "the path of the place has a `..` part"
+        }
+      ],
+      "mounts": [],
+      "digest": "sha256:473b56e8dbb0331f758d3ad543d43727c770965e323b7dde31f4ddfa45ddddc9",
+      "source": "interface",
+      "notes": []
+    }
   }
 }

@@ -27,11 +27,12 @@ use futures::future::BoxFuture;
 use iii_sandbox_contract::{
     ADAPTER_INFO_SUFFIX, AdapterInfo, AdapterInfoRequest, BOUNDARY_JAIL, BOUNDARY_VM,
     ContentDigest, ControlSecret, SEAL_ARM, SEAL_ARM_DEADLINE_MS, SEAL_EVENTS, SEAL_READY,
-    SEAL_REVOKE, SealArmRequest, SealBoundary, SealControlResponse, SealEventsRequest, SealId,
-    SealLimits, SealReadyRequest, SealRevokeReason, SealRevokeRequest, SealRun, SealState, State,
-    TokenHash, WORKER_SEAL_EVENTS, WORKER_START_SEALED, WORKER_STATUS, WORKER_STOP, WorkerBuildRef,
-    WorkerSealEventsRequest, WorkerSealEventsResponse, WorkerSource, WorkerStartSealedRequest,
-    WorkerStartSealedResponse, WorkerStatus, WorkerStatusRequest, WorkerStopRequest,
+    SEAL_REVOKE, SealArmRequest, SealBoundary, SealControlResponse, SealEvent, SealEventsRequest,
+    SealId, SealLimits, SealReadyRequest, SealRevokeReason, SealRevokeRequest, SealRun, SealState,
+    State, TokenHash, WORKER_SEAL_EVENTS, WORKER_START_SEALED, WORKER_STATUS, WORKER_STOP,
+    WorkerBuildRef, WorkerSealEventsRequest, WorkerSealEventsResponse, WorkerSource,
+    WorkerStartSealedRequest, WorkerStartSealedResponse, WorkerStatus, WorkerStatusRequest,
+    WorkerStopRequest,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -39,12 +40,13 @@ use serde_json::Value;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 
-use super::CompiledSeal;
 use super::checks::{
     ADAPTER_UNAVAILABLE, ADAPTER_UNSUPPORTED, BREACH_NOT_PERSISTED, CONTROL, EVIDENCE_UNDELIVERED,
-    LOST, MEMORY_LIMIT, PACKAGE_CHANGED, PERMANENT, RECEIPT, Refusal, START_REFUSED,
+    LOST, MAX_LISTED, MEMORY_LIMIT, PACKAGE_CHANGED, PERMANENT, RECEIPT, Refusal, START_REFUSED,
     STOP_UNCONFIRMED, WORKLOAD_EXITED,
 };
+use super::left_out::notices;
+use super::{CompiledSeal, LeftOut};
 use crate::process::Outcome;
 use crate::shutdown::ShutdownSignal;
 
@@ -667,6 +669,8 @@ struct Inner {
     failure: StdMutex<Option<Refusal>>,
     /// A run in a jail: why not in a VM ([`why_not_vm`]), once the adapter answered.
     vm_unavailable: std::sync::OnceLock<String>,
+    /// The places that the seal leaves out.
+    left_out: Vec<LeftOut>,
 }
 
 struct Live {
@@ -678,6 +682,8 @@ struct Live {
     /// A page the engine took said the adapter lost events (`dropped`): the evidence of the
     /// run is not whole.
     dropped: bool,
+    /// The places of [`Inner::left_out`] that the guest tried, by index.
+    tried: std::collections::BTreeSet<usize>,
 }
 
 impl SealedRun {
@@ -703,10 +709,11 @@ impl SealedRun {
     /// the boot it started is stopped.
     pub(crate) async fn start_until(
         transport: Arc<dyn SealTransport>,
-        start: SealedStart,
+        mut start: SealedStart,
         package_now: impl FnOnce() -> Result<ContentDigest, String>,
         shutdown: Option<ShutdownSignal>,
     ) -> Result<SealedRun, StartError> {
+        let left_out = std::mem::take(&mut start.seal.left_out);
         let seal_id = SealId::try_from(random_hex::<16>()?)
             .map_err(|error| Refusal::new(START_REFUSED, error))?;
         let arm = SealArmRequest {
@@ -916,6 +923,9 @@ impl SealedRun {
             ),
             false,
         );
+        for notice in notices(&left_out) {
+            crate::report::daemon_line(&format!("{}: {notice}", start.worker), false);
+        }
 
         let (exit, exit_rx) = watch::channel(None);
         let inner = Arc::new(Inner {
@@ -933,6 +943,7 @@ impl SealedRun {
                 ended: false,
                 failed: None,
                 dropped: false,
+                tried: Default::default(),
             }),
             exit,
             reestablish: AtomicBool::new(false),
@@ -940,6 +951,7 @@ impl SealedRun {
             revoked: AtomicBool::new(false),
             failure: StdMutex::new(None),
             vm_unavailable: std::sync::OnceLock::new(),
+            left_out,
         });
         let supervisor = tokio::spawn(supervise(inner.clone()));
         let logs = tokio::spawn({
@@ -985,6 +997,13 @@ impl SealedRun {
     pub fn vm_unavailable(&self) -> Option<String> {
         self.sealed_boundary()?;
         self.inner.vm_unavailable.get().cloned()
+    }
+
+    /// The places that the seal leaves out, while the seal holds.
+    pub fn left_out(&self) -> Vec<LeftOut> {
+        self.sealed_boundary()
+            .map(|_| self.inner.left_out.clone())
+            .unwrap_or_default()
     }
 
     /// `Exited` once the run ended: stopped, lost, or the guest's own end.
@@ -1115,6 +1134,7 @@ impl Inner {
         let Some(page) = fetch_events(transport, &request, budget, Duration::ZERO).await? else {
             return Ok(false);
         };
+        self.note_tried(live, &page.events);
         let next = page.next;
         let dropped = page.dropped > 0;
         let relayed = engine_call(
@@ -1158,6 +1178,46 @@ impl Inner {
                 Err(engine_refusal(&error, "the engine refused a page"))
             }
         }
+    }
+
+    /// Says, once per place and for [`MAX_LISTED`] of them, that the guest tried an address that
+    /// its seal leaves out: the breach itself names only a host and a port.
+    fn note_tried(&self, live: &mut Live, events: &[SealEvent]) {
+        for (index, place) in self.left_out.iter().enumerate() {
+            let tried = events
+                .iter()
+                .any(|event| place.covers(event.host.as_str(), event.port.get()));
+            if tried && live.tried.insert(index) && live.tried.len() <= MAX_LISTED {
+                crate::report::daemon_line(
+                    &format!(
+                        "{}: the sandbox refused a connection to a place left out of the seal: \
+                         {place}. The engine keeps the breach after that change: end it with \
+                         engine::fx::clear-breach",
+                        self.worker,
+                    ),
+                    true,
+                );
+            }
+        }
+    }
+
+    /// `end`, the workload's own, with the first place left out of the seal that the guest
+    /// tried, and a count of the others: a worker that needs one often ends because of it.
+    fn with_tried(&self, mut end: Refusal, live: &Live) -> Refusal {
+        if end.code == WORKLOAD_EXITED
+            && let Some(first) = live.tried.first()
+        {
+            end.reason.push_str(&format!(
+                "; before that, the sandbox refused a connection to a place left out of the \
+                 seal: {}",
+                self.left_out[*first]
+            ));
+            if live.tried.len() > 1 {
+                end.reason
+                    .push_str(&format!(" (and {} more)", live.tried.len() - 1));
+            }
+        }
+        end
     }
 
     /// The catch-up page before the revoke: what the guest did up to now reaches the engine
@@ -1281,8 +1341,8 @@ impl Inner {
         let catch_up = self.catch_up(&mut live).await;
         self.revoke_seal(SealRevokeReason::Stop).await;
         let undelivered = self.final_page(&mut live).await.err();
-        if let Some(failure) =
-            with_undelivered(undelivered, catch_up).or_else(|| workload_end(&status, live.dropped))
+        if let Some(failure) = with_undelivered(undelivered, catch_up)
+            .or_else(|| workload_end(&status, live.dropped).map(|end| self.with_tried(end, &live)))
         {
             lock(&self.failure).get_or_insert(failure);
         }

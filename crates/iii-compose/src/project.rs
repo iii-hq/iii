@@ -2890,6 +2890,7 @@ impl Project {
                     last_error: record.and_then(|record| record.last_error.clone()),
                     boundary: live.and_then(|child| child.boundary()),
                     vm_unavailable: live.and_then(|child| child.vm_unavailable()),
+                    seal_left_out: live.map(|child| child.seal_left_out()).unwrap_or_default(),
                     sealed_run: record.and_then(|record| record.last_sealed_run.clone()),
                 }
             })
@@ -3041,6 +3042,10 @@ pub struct ContainerStatus {
     /// absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vm_unavailable: Option<String>,
+    /// iii fx: the places of `interface.json` that the seal of a live sealed run leaves out, each
+    /// with its reason and what opens it. Absent when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seal_left_out: Vec<crate::fx::seal::LeftOut>,
     /// iii fx: the run of the worker's last sealed start that became ready (its `sealed run ready`
     /// line), `{vm_id, instance, seal_id}` as the adapter's receipt names it: the `run` of
     /// `worker::seal-events`. Present while the run is live, and after it ended or failed to
@@ -4076,6 +4081,45 @@ mod sealed_tests {
             Some(iii_sandbox_contract::SealBoundary::Jail)
         );
         assert_eq!(shown(live), [Some(serde_json::json!(WHY)), None]);
+
+        end_sealed_run(&project).await;
+        assert_eq!(shown(project.status().await.unwrap()), [None, None]);
+    }
+
+    /// iii fx: `compose::status` shows the places that the seal of a live run leaves out. A worker
+    /// with none has no such field, nor has one whose run ended.
+    #[tokio::test]
+    async fn status_shows_the_places_that_a_live_seal_leaves_out() {
+        use crate::fx::seal::run::tests::{Fake, started_with_a_place_left_out};
+        let fake = Fake::new();
+        let (_dir, project) =
+            sealed_project_with("", "  web: {worker: path://./web}\n", &fake).await;
+        let shown = |status: Vec<ContainerStatus>| -> Vec<Option<serde_json::Value>> {
+            serde_json::to_value(&status)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry.get("seal_left_out").cloned())
+                .collect()
+        };
+        assert_eq!(shown(project.status().await.unwrap()), [None, None]);
+        end_sealed_run(&project).await;
+        let child = crate::lifecycle::Child::Sealed(started_with_a_place_left_out(&fake).await);
+        project
+            .inner
+            .lock()
+            .await
+            .children
+            .insert("api".into(), child);
+        let left_out = serde_json::json!([{
+            "effect": "api:Cache", "functions": ["api::f"], "key": {"config": "adapter.redis_url"},
+            "host": "localhost", "port": 6379, "reason": "why", "to_open": "set it",
+        }]);
+        assert_eq!(
+            shown(project.status().await.unwrap()),
+            [Some(left_out), None]
+        );
 
         end_sealed_run(&project).await;
         assert_eq!(shown(project.status().await.unwrap()), [None, None]);

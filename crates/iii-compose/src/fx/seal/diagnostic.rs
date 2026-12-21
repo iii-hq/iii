@@ -10,10 +10,13 @@
 
 use std::fmt;
 
+use schemars::JsonSchema;
 use serde::Serialize;
 
+use super::{plain, shown};
+
 /// The key that gives a place its value. Its value is never kept.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum KeyRef {
     /// An env name.
@@ -22,11 +25,13 @@ pub enum KeyRef {
     Config(String),
 }
 
+/// By its name, quoted and escaped when it is not plain.
 impl fmt::Display for KeyRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            KeyRef::Env(name) => write!(f, "env {name}"),
-            KeyRef::Config(key) => write!(f, "configuration key `{key}`"),
+            KeyRef::Env(name) => write!(f, "env {}", shown(name)),
+            KeyRef::Config(key) if plain(key) => write!(f, "configuration key `{key}`"),
+            KeyRef::Config(key) => write!(f, "configuration key {key:?}"),
         }
     }
 }

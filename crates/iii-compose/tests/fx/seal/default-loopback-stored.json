@@ -1,0 +1,88 @@
+{
+  "about": "The stored entry only repeats the defaults (a worker that saved its whole value): nobody but the author chose them, so they are left out.",
+  "interface": {
+    "worker": "queue",
+    "functions": [
+      {
+        "id": "queue::define",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "connect",
+            "name": "queue:adapter.config.amqp_url",
+            "place": {
+              "config": "adapter.config.amqp_url",
+              "default": "amqp://localhost:5672",
+              "host": "localhost",
+              "port": 5672
+            },
+            "grade": "in code"
+          },
+          {
+            "kind": "connect",
+            "name": "queue:adapter.config.redis_url",
+            "place": {
+              "config": "adapter.config.redis_url",
+              "default": "redis://localhost:6379",
+              "host": "localhost",
+              "port": 6379
+            },
+            "grade": "in code"
+          }
+        ]
+      }
+    ]
+  },
+  "config": {
+    "adapter": {
+      "config": {
+        "amqp_url": "amqp://localhost:5672",
+        "redis_url": "redis://localhost:6379"
+      }
+    }
+  },
+  "grant_config": {},
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        }
+      ],
+      "left_out": [
+        {
+          "effect": "queue:adapter.config.amqp_url",
+          "functions": [
+            "queue::define"
+          ],
+          "key": {
+            "config": "adapter.config.amqp_url"
+          },
+          "host": "localhost",
+          "port": 5672,
+          "reason": "the compose file does not set configuration key `adapter.config.amqp_url`, and its default localhost:5672 is closed to a sealed worker (the host's loopback); a connection there is refused, and is a breach",
+          "to_open": "set it in config_override to one address (a URL or host:port) off this host, whose port is not a listener port of the engine"
+        },
+        {
+          "effect": "queue:adapter.config.redis_url",
+          "functions": [
+            "queue::define"
+          ],
+          "key": {
+            "config": "adapter.config.redis_url"
+          },
+          "host": "localhost",
+          "port": 6379,
+          "reason": "the compose file does not set configuration key `adapter.config.redis_url`, and its default localhost:6379 is closed to a sealed worker (the host's loopback); a connection there is refused, and is a breach",
+          "to_open": "set it in config_override to one address (a URL or host:port) off this host, whose port is not a listener port of the engine"
+        }
+      ],
+      "mounts": [],
+      "digest": "sha256:473b56e8dbb0331f758d3ad543d43727c770965e323b7dde31f4ddfa45ddddc9",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

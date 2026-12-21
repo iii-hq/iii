@@ -111,6 +111,28 @@ impl<'a> Values<'a> {
         }
     }
 
+    /// Whether the operator gives `key` a value of any type, in the container env or in the
+    /// override of the compose file. A null is no value.
+    pub fn set_by_operator(&self, key: &KeyRef) -> bool {
+        match key {
+            KeyRef::Env(name) => self.env.contains_key(name),
+            KeyRef::Config(dotted) => !matches!(self.operator_config.text_at(dotted), Ok(None)),
+        }
+    }
+
+    /// Whether the host of an address that is not sealable is a wildcard, such as
+    /// `*.example.com`.
+    pub fn wildcard_host(&self, source: &Source<(String, u16)>) -> bool {
+        match source {
+            Source::Fixed((host, _)) => host.contains('*'),
+            Source::Keyed { key, default } => self
+                .value(key, default.as_deref())
+                .ok()
+                .and_then(|(value, ..)| places::address_parts(&value).ok())
+                .is_some_and(|(host, _)| host.contains('*')),
+        }
+    }
+
     /// The destination of an address, and whether the type's default of its key gave it. A
     /// fixed host is lowercased; a key's value is a URL or `host:port`, read as the check reads
     /// it ([`places::address_parts`]).

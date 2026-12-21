@@ -1,0 +1,340 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The places a seal leaves out. An effect that the author declares and the operator does not
+//! use must not stop the worker: when a place does not come from the operator and gives no
+//! grant, the seal is the one of the same `interface.json` without that item. So a place left
+//! out never opens anything, and never changes another grant.
+//!
+//! ```text
+//! place ─ the operator set its key ────────────────────► a problem refuses the start
+//!       ├ a rule on who may grant what ([`leaves_out`]) ► a problem refuses the start
+//!       └ else ────────────────────────────────────────► left out, and named
+//! ```
+//!
+//! The texts name effects, functions and keys, and the host and port of a default on the
+//! operator plane. They hold no other value.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use iii_sandbox_contract::{SEALED_ENGINE_GATEWAY, SealMountKind};
+use schemars::JsonSchema;
+use serde::Serialize;
+
+use super::checks::{MAX_LISTED, is_loopback, is_unspecified, listed, place};
+use super::diagnostic::{DiagnosticCode, KeyRef, SealDiagnostic};
+use super::interface::At;
+use super::shown;
+
+/// A place of `interface.json` that the seal leaves out, once for all the functions with it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct LeftOut {
+    /// The name of the effect.
+    pub effect: String,
+    /// The functions with the effect, sorted.
+    pub functions: Vec<String>,
+    /// The key of the place: `{"env": "<name>"}` or `{"config": "<dotted key>"}`. Absent when
+    /// the author wrote the place in the type.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<KeyRef>,
+    /// The host of a default that reaches the engine or the host's loopback; no other value is
+    /// shown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// The port of that default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Why the seal does not open the place.
+    pub reason: String,
+    /// What opens it. Absent when no value of the operator can.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_open: Option<String>,
+}
+
+/// What a place asks for.
+#[derive(Clone, Copy)]
+pub(super) enum Asks {
+    Address,
+    Mount(SealMountKind),
+}
+
+/// Whether a problem with a place that the operator did not choose leaves the place out. The
+/// other problems refuse the start whoever chose it: a value that the worker can write
+/// (`StoredValue`), a name that compose sets, a grant that the author may not ask for or that
+/// reaches a protected path, a conflict between grants, and an `interface.json` that cannot be
+/// read. No `_` arm: a new code must choose.
+pub(super) fn leaves_out(code: &DiagnosticCode) -> bool {
+    use DiagnosticCode::*;
+    match code {
+        KeyUnset
+        | ValueEmpty
+        | ValueNotText
+        | NotAnAddress
+        | NoPort
+        | HostNotSealable
+        | PathParent
+        | PathInvalid
+        | PathRelativeHome
+        | PathReserved { .. } => true,
+        StoredValue
+        | KeyReserved
+        | UntrustedPath
+        | PathProtected
+        | KindConflict
+        | NestedModeConflict
+        | LibraryOverlap
+        | InterfaceUnreadable
+        | InterfaceSyntax { .. }
+        | InterfaceShape
+        | InterfaceUnbound
+        | InterfaceStale
+        | LegacyItem
+        | NoPlace
+        | PlaceConflict
+        | ComposeDirInvalid => false,
+    }
+}
+
+type Item = (
+    String,
+    Option<KeyRef>,
+    Option<(String, u16)>,
+    String,
+    Option<String>,
+);
+
+/// The places left out so far, with the functions that have each one.
+#[derive(Default)]
+pub(super) struct Places(BTreeMap<Item, BTreeSet<String>>);
+
+impl Places {
+    fn add(&mut self, at: &At, item: Item) {
+        self.0.entry(item).or_default().insert(at.function.clone());
+    }
+
+    /// A place with the problem `code`. `wildcard`: its host has a `*`.
+    pub fn problem(
+        &mut self,
+        at: &At,
+        key: Option<&KeyRef>,
+        asks: Asks,
+        code: &DiagnosticCode,
+        wildcard: bool,
+    ) {
+        let reason = if wildcard {
+            let named = key.map_or_else(|| "the place".to_string(), KeyRef::to_string);
+            format!("the host of {named} is a wildcard, and a sealed run opens exact hosts only")
+        } else {
+            SealDiagnostic {
+                key: key.cloned(),
+                ..SealDiagnostic::new(code.clone())
+            }
+            .to_string()
+        };
+        let to_open = if *code == DiagnosticCode::PathRelativeHome {
+            Some("set HOME in environment to an absolute path".to_string())
+        } else {
+            key.map(|key| to_open(key, asks))
+        };
+        self.add(
+            at,
+            (
+                at.effect.clone().unwrap_or_default(),
+                key.cloned(),
+                None,
+                reason,
+                to_open,
+            ),
+        );
+    }
+
+    /// The default `address` of `key`, on the operator plane (`plane` says where).
+    pub fn plane(&mut self, at: &At, key: &KeyRef, address: (String, u16), plane: &str) {
+        let reason = format!(
+            "the compose file does not set {}, and its default {} is closed to a sealed worker \
+             ({plane}); a connection there is refused, and is a breach",
+            key,
+            place(&address.0, address.1),
+        );
+        self.add(
+            at,
+            (
+                at.effect.clone().unwrap_or_default(),
+                Some(key.clone()),
+                Some(address),
+                reason,
+                Some(to_open(key, Asks::Address)),
+            ),
+        );
+    }
+
+    /// Sorted by effect, then key.
+    pub fn into_list(self) -> Vec<LeftOut> {
+        self.0
+            .into_iter()
+            .map(|((effect, key, address, reason, to_open), functions)| {
+                let (host, port) = address.unzip();
+                LeftOut {
+                    effect,
+                    functions: functions.into_iter().collect(),
+                    key,
+                    host,
+                    port,
+                    reason,
+                    to_open,
+                }
+            })
+            .collect()
+    }
+}
+
+fn to_open(key: &KeyRef, asks: Asks) -> String {
+    let set = match key {
+        KeyRef::Env(_) => "set it in environment",
+        KeyRef::Config(_) => "set it in config_override",
+    };
+    let to = match asks {
+        Asks::Address => {
+            "to one address (a URL or host:port) off this host, whose port is not a listener \
+             port of the engine"
+        }
+        Asks::Mount(SealMountKind::File) => {
+            "to the path of a file, outside the folders that a sealed guest keeps for itself"
+        }
+        Asks::Mount(SealMountKind::Directory) => {
+            "to the path of a folder, outside the folders that a sealed guest keeps for itself"
+        }
+    };
+    format!("{set} {to}")
+}
+
+impl fmt::Display for LeftOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} ({}): {}. ",
+            shown(&self.effect),
+            listed(self.functions.iter().map(|function| shown(function))),
+            self.reason
+        )?;
+        match &self.to_open {
+            Some(to_open) => write!(f, "To open it, {to_open}"),
+            None => f.write_str("The author wrote it in the type, so no key opens it"),
+        }
+    }
+}
+
+impl LeftOut {
+    /// Whether a refused connection to `host`:`port` is one to this place. In a sealed guest
+    /// `localhost` is the gateway, so the sandbox sees that address, not the default's own host.
+    pub fn covers(&self, host: &str, port: u16) -> bool {
+        let here =
+            |host: &str| host == SEALED_ENGINE_GATEWAY || is_loopback(host) || is_unspecified(host);
+        let Some(own) = self.host.as_deref().filter(|_| self.port == Some(port)) else {
+            return false;
+        };
+        own == host || (here(own) && here(host))
+    }
+}
+
+/// What the operator reads at the start of a run, one line a place: the first [`MAX_LISTED`],
+/// then a count of the others.
+pub fn notices(left_out: &[LeftOut]) -> Vec<String> {
+    let mut lines: Vec<String> = left_out
+        .iter()
+        .take(MAX_LISTED)
+        .map(|place| format!("left out of the seal: {place}"))
+        .collect();
+    if left_out.len() > MAX_LISTED {
+        lines.push(format!(
+            "left out of the seal: {} more; compose::status lists them all",
+            left_out.len() - MAX_LISTED
+        ));
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(function: &str, effect: &str) -> At {
+        At {
+            function: function.into(),
+            item: 0,
+            effect: Some(effect.into()),
+        }
+    }
+
+    fn plane(host: &str, port: u16) -> LeftOut {
+        let mut places = Places::default();
+        let key = KeyRef::Env("A".into());
+        places.plane(&at("w::f", "w:A"), &key, (host.into(), port), "why");
+        places.into_list().remove(0)
+    }
+
+    #[test]
+    fn a_refused_connection_matches_a_default_on_the_same_host() {
+        let localhost = plane("localhost", 6379);
+        for host in [SEALED_ENGINE_GATEWAY, "localhost", "127.0.0.1", "::1"] {
+            assert!(localhost.covers(host, 6379), "{host}");
+        }
+        assert!(!localhost.covers("127.0.0.1", 6380));
+        assert!(!localhost.covers("10.0.0.2", 6379));
+        let engine = plane("engine.example.com", 49_134);
+        assert!(engine.covers("engine.example.com", 49_134));
+        assert!(!engine.covers("127.0.0.1", 49_134));
+        // A place with no address shown covers nothing.
+        let mut places = Places::default();
+        places.problem(
+            &at("w::f", "w:A"),
+            None,
+            Asks::Address,
+            &DiagnosticCode::HostNotSealable,
+            true,
+        );
+        assert!(!places.into_list()[0].covers("localhost", 443));
+    }
+
+    #[test]
+    fn the_lines_are_bounded_and_quote_a_name_that_is_not_plain() {
+        assert!(notices(&[]).is_empty());
+        let mut places = Places::default();
+        for n in 0..10 {
+            places.problem(
+                &at("w::f", &format!("w:{n}")),
+                Some(&KeyRef::Config("a\n[compose] ok".into())),
+                Asks::Mount(SealMountKind::File),
+                &DiagnosticCode::KeyUnset,
+                false,
+            );
+        }
+        for n in 0..6 {
+            places.problem(
+                &at(&format!("w::{n}\nx"), "w:0"),
+                Some(&KeyRef::Config("a\n[compose] ok".into())),
+                Asks::Mount(SealMountKind::File),
+                &DiagnosticCode::KeyUnset,
+                false,
+            );
+        }
+        let lines = notices(&places.into_list());
+        assert_eq!(lines.len(), MAX_LISTED + 1);
+        assert_eq!(
+            lines[0],
+            "left out of the seal: w:0 (\"w::0\\nx\", \"w::1\\nx\", \"w::2\\nx\", \"w::3\\nx\", 3 \
+             more): configuration key \"a\\n[compose] ok\" is not set, and the type has no \
+             default. To open it, set it in config_override to the path of a file, outside the \
+             folders that a sealed guest keeps for itself"
+        );
+        assert_eq!(
+            lines[MAX_LISTED],
+            "left out of the seal: 2 more; compose::status lists them all"
+        );
+        assert!(lines.iter().all(|line| !line.contains('\n')), "{lines:?}");
+    }
+}

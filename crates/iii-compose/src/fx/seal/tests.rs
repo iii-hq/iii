@@ -45,6 +45,7 @@ fn compile_with(
             home: Some("/home/op"),
         },
         engine: &engine,
+        listener_ports: &[],
         library: &[],
         protected: &[],
     })
@@ -253,7 +254,35 @@ fn no_text_of_a_diagnostic_or_a_seal_holds_a_value() {
         {"kind": "read", "name": "w:C", "place": {"folder": format!("/tmp/{secret}")}},
         {"kind": "read", "name": "w:D", "place": {"folder": format!("../{secret}")}},
     ]}]});
-    let env = BTreeMap::from([("A".to_string(), format!("http://{secret}:x"))]);
+    // The author's values: each place is left out, with no value in its texts.
+    let left_out = compile_with(&interface, Ceiling::Confirmed, &BTreeMap::new())
+        .unwrap()
+        .left_out;
+    assert_eq!(left_out.len(), 4);
+    for place in &left_out {
+        let shown = format!(
+            "{place} {place:?} {}",
+            serde_json::to_string(place).unwrap()
+        );
+        assert!(!shown.contains("CANARY"), "{shown}");
+    }
+    // The operator's values: each one refuses.
+    let keyed = |kind: &str, name: &str| {
+        let mut place = json!({"env": name});
+        if kind == "read" {
+            place["folder"] = json!("/srv/x");
+        }
+        json!({"kind": kind, "name": format!("w:{name}"), "place": place})
+    };
+    let interface = json!({"worker": "w", "functions": [{"id": "w::f", "effects": [
+        keyed("get", "A"), keyed("get", "B"), keyed("read", "C"), keyed("read", "D"),
+    ]}]});
+    let env = BTreeMap::from([
+        ("A".to_string(), format!("http://{secret}:x")),
+        ("B".to_string(), format!("redis://{secret}")),
+        ("C".to_string(), format!("/tmp/{secret}")),
+        ("D".to_string(), format!("../{secret}")),
+    ]);
     let problems = compile_with(&interface, Ceiling::Confirmed, &env).unwrap_err();
     assert_eq!(problems.len(), 4);
     for problem in &problems {
@@ -279,6 +308,7 @@ fn no_text_of_a_diagnostic_or_a_seal_holds_a_value() {
             home: None,
         },
         engine: &engine,
+        listener_ports: &[],
         library: &[],
         protected: &[],
     })
@@ -354,6 +384,7 @@ fn a_non_text_configuration_value_is_a_diagnostic() {
             home: None,
         },
         engine: &engine,
+        listener_ports: &[],
         library: &[],
         protected: &[],
     })

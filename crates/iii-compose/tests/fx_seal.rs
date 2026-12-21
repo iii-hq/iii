@@ -103,6 +103,12 @@ impl Case {
             .unwrap_or_default()
     }
 
+    fn listener_ports(&self) -> Vec<u16> {
+        self.field("listener_ports")
+            .map(|ports| serde_json::from_value(ports.clone()).expect("listener_ports"))
+            .unwrap_or_default()
+    }
+
     fn engine(&self) -> SealDestination {
         serde_json::from_value(
             self.field("engine")
@@ -139,6 +145,7 @@ impl Case {
             .map(str::to_string);
         let engine = self.engine();
         let protected = self.protected();
+        let listener_ports = self.listener_ports();
         let input = SealInput {
             interface: match &interface {
                 Interface::Absent => InterfaceSource::Absent,
@@ -156,6 +163,7 @@ impl Case {
                 home: home.as_deref(),
             },
             engine: &engine,
+            listener_ports: &listener_ports,
             library,
             protected: &protected,
         };
@@ -310,4 +318,45 @@ fn every_fixture_is_independent_of_input_order() {
         }
         assert_eq!(actual, expected, "{}", case.name);
     }
+}
+
+/// A place left out opens nothing and changes no other grant: the seal is the one of the same
+/// interface without that item.
+#[test]
+fn a_seal_with_places_left_out_is_the_seal_without_those_items() {
+    let mut checked = 0;
+    for case in cases() {
+        let Some(mut document) = case.document() else {
+            continue;
+        };
+        let (with, _) = case.compile(Some(&document), &case.library());
+        let left_out = match with["seal"]["left_out"].as_array() {
+            Some(left_out) => left_out.clone(),
+            None => continue,
+        };
+        for function in document["functions"].as_array_mut().expect("functions") {
+            let id = function["id"].clone();
+            let Some(items) = function["effects"].as_array_mut() else {
+                continue;
+            };
+            items.retain(|item| {
+                !left_out.iter().any(|place| {
+                    place["effect"] == item["name"]
+                        && place["functions"]
+                            .as_array()
+                            .expect("functions")
+                            .contains(&id)
+                })
+            });
+        }
+        let (without, _) = case.compile(Some(&document), &case.library());
+        let mut expected = with.clone();
+        expected["seal"]
+            .as_object_mut()
+            .expect("seal")
+            .remove("left_out");
+        assert_eq!(without, expected, "{}", case.name);
+        checked += 1;
+    }
+    assert!(checked >= 12, "only {checked} fixtures leave a place out");
 }

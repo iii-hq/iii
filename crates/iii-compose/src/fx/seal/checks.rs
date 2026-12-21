@@ -11,13 +11,14 @@
 //! and the env name or configuration key it comes from, so the operator can find it; never the
 //! rest of the value (scheme, user, password, path, query, fragment).
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv6Addr};
 
 use iii_sandbox_contract::{
     SEALED_ENGINE_GATEWAY, SealDestination, SealLimits, SealMount, SealMountKind,
 };
 
-use super::AddressSources;
+use super::{AddressFrom, AddressSources, Network};
 
 /// Most destinations the adapter's network seal takes.
 pub const MAX_DESTINATIONS: usize = 4096;
@@ -184,28 +185,91 @@ pub fn network_limits(network: &[SealDestination]) -> Result<(), Refusal> {
 }
 
 /// Most refused destinations that an operator plane refusal lists; it counts the others.
-const MAX_LISTED: usize = 8;
+pub(super) const MAX_LISTED: usize = 8;
 /// Most sources of one refused destination that the refusal names; it counts the others.
 const MAX_SOURCES: usize = 4;
 
-/// Why a destination reaches the engine or the host's loopback, or `None`.
-fn plane_reason(destination: &SealDestination, listener_ports: &[u16]) -> Option<&'static str> {
-    let host = destination.host.as_str();
-    let ip = host.parse::<IpAddr>().ok();
-    if host == SEALED_ENGINE_GATEWAY {
-        Some("the engine gateway of a sealed guest")
-    } else if host == "localhost"
+/// The IP address `host` is, if any; an IPv4 address written as IPv6 is that IPv4 address.
+fn ip_of(host: &str) -> Option<IpAddr> {
+    host.parse::<IpAddr>().ok().map(|ip| ip.to_canonical())
+}
+
+pub(super) fn is_loopback(host: &str) -> bool {
+    host == "localhost"
         || host.ends_with(".localhost")
-        || ip.is_some_and(|ip| ip.is_loopback())
-    {
+        || ip_of(host).is_some_and(|ip| ip.is_loopback())
+}
+
+pub(super) fn is_unspecified(host: &str) -> bool {
+    ip_of(host).is_some_and(|ip| ip.is_unspecified())
+}
+
+/// Why a destination other than `engine` reaches the engine or the host's loopback, or `None`.
+fn plane_reason(
+    destination: &SealDestination,
+    engine: &SealDestination,
+    listener_ports: &[u16],
+) -> Option<&'static str> {
+    let host = destination.host.as_str();
+    if destination.host == engine.host && destination.port == engine.port {
+        None
+    } else if host == SEALED_ENGINE_GATEWAY {
+        Some("the engine gateway of a sealed guest")
+    } else if is_loopback(host) {
         Some("the host's loopback")
-    } else if ip.is_some_and(|ip| ip.is_unspecified()) {
+    } else if is_unspecified(host) {
         Some("an unspecified address, which reaches the host")
     } else if listener_ports.contains(&destination.port.get()) {
         Some("a listener port of the engine")
     } else {
         None
     }
+}
+
+/// `host:port`, with an IPv6 host in brackets.
+pub(super) fn place(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// The first [`MAX_SOURCES`] of `names`, then a count of the others.
+pub(super) fn listed(names: impl ExactSizeIterator<Item = String>) -> String {
+    let more = names.len().saturating_sub(MAX_SOURCES);
+    let mut shown: Vec<String> = names.take(MAX_SOURCES).collect();
+    if more > 0 {
+        shown.push(format!("{more} more"));
+    }
+    shown.join(", ")
+}
+
+/// Takes out of `network` each destination that [`operator_plane`] would refuse and that only
+/// defaults of keys the operator did not set give, and says why for each. One that the operator
+/// set too, or that `interface.json` writes, stays, and so does the engine's.
+pub(super) fn close_defaults(
+    network: &mut Network,
+    sources: &mut AddressSources,
+    engine: &SealDestination,
+    listener_ports: &[u16],
+) -> BTreeMap<(String, u16), &'static str> {
+    let mut closed = BTreeMap::new();
+    network.retain(|at, destination| {
+        let Some(reason) = plane_reason(destination, engine, listener_ports) else {
+            return true;
+        };
+        // A destination with no known source stays, for the refusal.
+        let only_defaults = sources
+            .get(at)
+            .is_some_and(|from| !from.is_empty() && from.iter().all(|f| f.unset_key().is_some()));
+        if only_defaults {
+            sources.remove(at);
+            closed.insert(at.clone(), reason);
+        }
+        !only_defaults
+    });
+    closed
 }
 
 /// No destination but `engine` reaches the engine or the host's loopback: not the gateway at
@@ -221,31 +285,15 @@ pub fn operator_plane(
 ) -> Result<(), Refusal> {
     let reserved: Vec<String> = network
         .iter()
-        .filter(|destination| !(destination.host == engine.host && destination.port == engine.port))
         .filter_map(|destination| {
-            let why = plane_reason(destination, listener_ports)?;
+            let why = plane_reason(destination, engine, listener_ports)?;
             let (host, port) = (destination.host.as_str(), destination.port.get());
-            let place = if host.contains(':') {
-                format!("[{host}]:{port}")
-            } else {
-                format!("{host}:{port}")
-            };
             let from = sources
                 .get(&(host.to_string(), port))
                 .filter(|from| !from.is_empty())
-                .map(|from| {
-                    let mut names: Vec<String> = from
-                        .iter()
-                        .take(MAX_SOURCES)
-                        .map(ToString::to_string)
-                        .collect();
-                    if from.len() > MAX_SOURCES {
-                        names.push(format!("{} more", from.len() - MAX_SOURCES));
-                    }
-                    format!(" from {}", names.join(", "))
-                })
+                .map(|from| format!(" from {}", listed(from.iter().map(AddressFrom::to_string))))
                 .unwrap_or_default();
-            Some(format!("{place}{from} ({why})"))
+            Some(format!("{}{from} ({why})", place(host, port)))
         })
         .collect();
     if reserved.is_empty() {
@@ -501,6 +549,22 @@ mod tests {
              the variable from the container's environment, or run the worker without fx.sealed"
         );
         assert!(!error.reason.contains("api.example.com"), "{error:?}");
+    }
+
+    /// A destination with no known source is never left out.
+    #[test]
+    fn a_destination_of_no_known_source_stays_for_the_refusal() {
+        let engine = sealed_engine_destination(NonZeroU16::new(50_001).unwrap());
+        let loopback = to("localhost", 80);
+        let mut network = Network::from([(("localhost".to_string(), 80), loopback.clone())]);
+        for mut sources in [
+            AddressSources::new(),
+            AddressSources::from([(("localhost".to_string(), 80), Default::default())]),
+        ] {
+            assert!(close_defaults(&mut network, &mut sources, &engine, &[]).is_empty());
+            assert_eq!(network.len(), 1);
+            operator_plane(std::slice::from_ref(&loopback), &sources, &engine, &[]).unwrap_err();
+        }
     }
 
     #[test]
