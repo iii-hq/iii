@@ -17,6 +17,8 @@
 //!                          dependency reads (not its lockfile): `../Cargo.toml`
 //! Rust `#[path]` modules   the file of a `#[path]` module of that code that the scan
 //!                          does not read: `../crates/config-client/src/initialization.rs`
+//! Rust includes            the file out of its package that `include_str!`, `include_bytes!`
+//!                          or `include!` of that code names: `../kits/a.md`
 //! Go, JavaScript, Python   the code that the scan reads of each local dependency, and
 //! local dependencies       its manifest: `../lib/index.ts`, `../lib/package.json`
 //! ```
@@ -41,6 +43,7 @@ use sha2::{Digest, Sha256};
 use super::build::source_files;
 use super::clients::generated_package;
 use super::error::FxError;
+use super::includes::included;
 use super::json::{Json, Obj};
 
 /// The files at the top of a worker folder that its interface depends on:
@@ -137,24 +140,36 @@ pub fn source_of(folder: &Path) -> Result<(Obj, Vec<String>), FxError> {
 }
 
 /// The files that the scan reads in `dir` (the worker folder `folder`, or a
-/// path dependency), and the Rust modules that a `#[path]` of them names, each
-/// keyed from `folder`.
+/// path dependency), the Rust modules that a `#[path]` of them names, and the
+/// files out of `dir` that they include, each keyed from `folder`.
 fn code(folder: &Path, dir: &Path) -> Result<Vec<(String, String)>, FxError> {
     let failed =
         |error: &dyn std::fmt::Display| bad(format!("the source of {}: {error:#}", dir.display()));
     let prefix = prefix_of(folder, dir);
-    let mut files: Vec<(String, String)> = iii_fx_scan::source_files(dir)
-        .map_err(|error| failed(&error))?
+    let listed = iii_fx_scan::source_files(dir).map_err(|error| failed(&error))?;
+    let mut rust = rust_files(dir, &listed);
+    let mut files: Vec<(String, String)> = listed
         .into_iter()
         .map(|(name, hash)| (format!("{prefix}{name}"), hash))
         .collect();
     let roots = crate_roots(dir)?;
-    for file in iii_fx_scan::path_modules(dir, &roots).map_err(|error| failed(&error))? {
+    let modules = iii_fx_scan::path_modules(dir, &roots).map_err(|error| failed(&error))?;
+    rust.extend_from_slice(&modules);
+    for file in modules.into_iter().chain(included(dir, &rust)?) {
         let bytes =
             fs::read(&file).map_err(|e| bad(format!("cannot read {}: {e}", file.display())))?;
         files.push((relative(folder, &file), digest(&bytes)));
     }
     Ok(files)
+}
+
+/// The Rust files of `listed`, the files that the scan reads in `dir`.
+fn rust_files(dir: &Path, listed: &[(String, String)]) -> Vec<PathBuf> {
+    let names = listed.iter().map(|(name, _)| name);
+    names
+        .filter(|name| name.ends_with(".rs"))
+        .map(|name| dir.join(name))
+        .collect()
 }
 
 /// The crate roots that the `Cargo.toml` of `dir` names: `package.build`,
@@ -292,7 +307,7 @@ fn cargo_join(from: &Path, declared: &str) -> PathBuf {
 }
 
 /// `path` with no `.` and with each `..` taken out with the name before it.
-fn lexical(path: &Path) -> PathBuf {
+pub(crate) fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {
@@ -482,6 +497,7 @@ fn path_crates(
 /// roots     the Cargo.toml of the workspace root of each path dependency
 /// #[path]   each module file that a `#[path]` of their code names, at the
 ///           path that rustc opens
+/// include!  each file out of its package that their code includes ([`included`])
 /// config    .cargo/config(.toml) and rust-toolchain(.toml) of `folder` and of
 ///           each folder above it
 /// not       the config of `cargo_home` (the build in the VM has its own)
@@ -560,7 +576,10 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
         // Where rustc opens it: the links on the way go into the upload, and
         // a module folder through a link is uploaded whole (`include_str!`).
         let modules = iii_fx_scan::path_modules_declared(dir, &crate_roots(dir)?);
+        let listed = iii_fx_scan::source_files(dir).map_err(|error| failed(&error))?;
+        let mut rust = rust_files(dir, &listed);
         for (declared, _) in modules.map_err(|error| failed(&error))? {
+            rust.push(declared.clone());
             let mut on_the_way = BTreeSet::new();
             let parent = declared.parent().unwrap_or(dir);
             let real = follow(parent, &mut on_the_way).map_err(|error| failed(&error))?;
@@ -570,6 +589,7 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
             }
             found.insert(declared);
         }
+        found.extend(included(dir, &rust)?);
     }
     // A target folder through a link (`src -> ../shared-src`): the link, and
     // the folder that it reaches.

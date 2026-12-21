@@ -8,7 +8,7 @@
 //! host needs no Rust build tools, on Linux and on a Mac.
 //!
 //! ```text
-//!  host                                        builder VM: rust:<tag>-bookworm
+//!  host                                        builder VM: rust:<tag>-trixie
 //!  the toolchain file above the worker ──▶ the image (and the VM image of the worker)
 //!  the closure of each worker ──tar.gz──▶  <host path>              the same paths, and
 //!                                          the links of the host on the way to them
@@ -43,6 +43,11 @@ use super::vm::{Content, STATE, Size, Vm, archive_with_links, quote};
 
 /// The Rust of a worker with no toolchain file.
 pub const DEFAULT_RUST: &str = "1.97.1";
+/// The first Rust with an image of [`RustImage::reference`].
+const FIRST_IMAGE: (u32, u32) = (1, 88);
+/// The newest glibc that a released worker needs, 2.x: iii-hq/workers builds its releases in
+/// Ubuntu 24.04. The image has a newer one, so [`glibc_script`] looks for its symbols.
+const RELEASE_GLIBC: u32 = 39;
 /// The build files of each worker in the builder VM: `/fx/build/<name>`.
 pub const GUEST_BUILD: &str = "/fx/build";
 /// The target folder of each worker in the builder VM: `/fx/target/<name>`.
@@ -140,7 +145,7 @@ const HOST_PREFIXES: [&str; 10] = [
 /// The tools of the builder image that the build runs, on the `PATH` of [`VM_ENV`].
 const PROBE: &str = r#"export PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 missing=''
-for t in sh tar gzip nohup cc c++ cargo; do
+for t in sh tar gzip nohup cc c++ cargo readelf awk; do
   command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
 done
 [ -z "$missing" ] || { echo "missing:$missing"; exit 3; }
@@ -149,8 +154,8 @@ mkdir -p /run/.iii-fx"#;
 /// The image of the builder of a worker, from the channel of its toolchain file.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RustImage {
-    /// The tag: the channel when it is a version (`1.97.1`, `1.97`), else
-    /// [`DEFAULT_RUST`], and rustup installs the channel in the VM.
+    /// The tag: the channel when it is a version with an image (`1.97.1`, `1.97`),
+    /// else [`DEFAULT_RUST`], and rustup installs the channel in the VM.
     pub tag: String,
     /// The channel of the toolchain file, when there is one.
     pub channel: Option<String>,
@@ -160,7 +165,7 @@ impl RustImage {
     /// The image of `channel`; `None`: no toolchain file.
     pub fn of(channel: Option<&str>) -> RustImage {
         let tag = match channel {
-            Some(channel) if is_version(channel) => channel,
+            Some(channel) if has_image(channel) => channel,
             _ => DEFAULT_RUST,
         };
         RustImage {
@@ -176,25 +181,25 @@ impl RustImage {
 
     /// The OCI reference of the image.
     pub fn reference(&self) -> String {
-        format!("docker.io/library/rust:{}-bookworm", self.tag)
+        format!("docker.io/library/rust:{}-trixie", self.tag)
     }
 
-    /// A channel that is not a version (`stable`, `nightly-<date>`): rustup
+    /// A channel with no image (`stable`, `nightly-<date>`, `1.70.0`): rustup
     /// installs it in the VM. `None`: the Rust of the image builds.
     pub fn named_channel(&self) -> Option<&str> {
         self.channel
             .as_deref()
-            .filter(|channel| !is_version(channel))
+            .filter(|channel| !has_image(channel))
     }
 }
 
-/// `1.97.1` or `1.97`: a channel that names a Rust release.
-fn is_version(channel: &str) -> bool {
-    let parts: Vec<&str> = channel.split('.').collect();
-    (2..=3).contains(&parts.len())
-        && parts
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+/// `1.97.1` or `1.97`: a channel that names a Rust release, from [`FIRST_IMAGE`] on.
+fn has_image(channel: &str) -> bool {
+    let parts: Option<Vec<u32>> = channel
+        .split('.')
+        .map(|part| part.parse().ok().filter(|_| !part.starts_with('+')))
+        .collect();
+    matches!(parts.as_deref(), Some([major, minor] | [major, minor, _]) if (*major, *minor) >= FIRST_IMAGE)
 }
 
 /// The toolchain file that rustup reads for `folder`: the first folder from
@@ -690,6 +695,19 @@ async fn build_one(
     let messages = vm.read(stack, &text(messages)).await?;
     let executable = build::executable_of(&String::from_utf8_lossy(&messages), bin)
         .ok_or_else(|| failed(format!("cargo named no program `{bin}` in its messages.")))?;
+    // The program runs in the image of the builder: with the glibc of it, not of a release.
+    let newer = vm.exec(stack, &glibc_script(&executable), SHORT).await?;
+    if !newer.ok() {
+        let why = format!("cannot read the symbols of {}", executable.display());
+        return Err(failed(format!("{why}: {}", newer.output().trim())));
+    }
+    if !newer.stdout.trim().is_empty() {
+        let symbols: Vec<&str> = newer.stdout.split_whitespace().take(5).collect();
+        return Err(failed(format!(
+            "`{name}` needs a glibc newer than 2.{RELEASE_GLIBC}, the one of a released worker: {}.",
+            symbols.join(", ")
+        )));
+    }
     let program = vm.read(stack, &text(&executable)).await?;
     let binary = plan.build.join(bin);
     write_program(&binary, &program).map_err(&failed)?;
@@ -716,6 +734,18 @@ async fn build_one(
         log: log.path.clone(),
         image: Some(job.image.key()),
     })
+}
+
+/// The script that prints each symbol `<name>@GLIBC_2.<n>` that `program` needs to start, with
+/// `n` over [`RELEASE_GLIBC`]. Not a weak one: the program starts without it.
+fn glibc_script(program: &Path) -> String {
+    format!(
+        "symbols=$(readelf -W --dyn-syms {}) || exit 3\nprintf '%s\\n' \"$symbols\" | \
+         awk '/ GLOBAL / && / UND / && split($0, part, \"@GLIBC_2.\") == 2 \
+         && part[2] + 0 > {RELEASE_GLIBC} \
+         {{ n = split(part[1], word, \" \"); print word[n] \"@GLIBC_2.\" part[2] + 0 }}'",
+        quote(&text(program))
+    )
 }
 
 /// What the log of the check gets of a build in the VM: its whole log, else
@@ -784,8 +814,63 @@ mod tests {
             }
         );
         assert_eq!(image.key(), "rust-1.95.0");
-        assert_eq!(image.reference(), "docker.io/library/rust:1.95.0-bookworm");
+        assert_eq!(image.reference(), "docker.io/library/rust:1.95.0-trixie");
         assert_eq!(RustImage::of(Some("1.97")).tag, "1.97");
+        assert_eq!(RustImage::of(Some("1.88.0")).tag, "1.88.0");
+        assert_eq!(RustImage::of(Some("2.0")).tag, "2.0");
+    }
+
+    #[test]
+    fn a_version_before_the_first_trixie_image_takes_the_default_image() {
+        for channel in ["1.87.0", "1.87", "1.70.0", "0.9"] {
+            let image = RustImage::of(Some(channel));
+            assert_eq!(image.tag, DEFAULT_RUST, "{channel}");
+            // rustup installs it in the VM, and its LLVM tools.
+            assert_eq!(image.named_channel(), Some(channel));
+        }
+        assert_eq!(RustImage::of(Some("1.95.0")).named_channel(), None);
+    }
+
+    #[test]
+    fn the_glibc_step_names_each_symbol_that_a_release_does_not_have() {
+        let symbols = "\
+Symbol table '.dynsym' contains 8 entries:
+   Num:    Value          Size Type    Bind   Vis      Ndx Name
+     1: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND malloc@GLIBC_2.2.5 (2)
+     2: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND strtol@GLIBC_2.38 (3)
+     3: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND pidfd_spawnp@GLIBC_2.39 (4)
+     4: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND sched_getattr@GLIBC_2.41 (5)
+     5: 0000000000000000     0 FUNC    WEAK   DEFAULT  UND new_one@GLIBC_2.41 (5)
+     6: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND _Znwm@GLIBCXX_3.4 (6)
+     7: 0000000000000000     0 FUNC    GLOBAL DEFAULT [VARIANT_PCS]  UND _ZGVnN2v_tanh@GLIBC_2.40 (7)
+";
+        let dir = tree();
+        write(
+            dir.path(),
+            "readelf",
+            &format!("#!/bin/sh\ncat <<'E'\n{symbols}E\n"),
+        );
+        let run = |tool: &str| {
+            let script = glibc_script(Path::new("/fx/a b")).replace("readelf", tool);
+            let done = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .output();
+            let done = done.expect("sh");
+            (
+                done.status.success(),
+                String::from_utf8_lossy(&done.stdout).into_owned(),
+            )
+        };
+        let tool = format!("sh {}", quote(&text(&dir.path().join("readelf"))));
+        assert_eq!(
+            run(&tool),
+            (
+                true,
+                "sched_getattr@GLIBC_2.41\n_ZGVnN2v_tanh@GLIBC_2.40\n".to_string()
+            )
+        );
+        // A tool that fails is not a program with no such symbol.
+        assert!(!run("false").0);
     }
 
     #[test]
