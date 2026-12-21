@@ -99,6 +99,38 @@ pub struct Delivered {
     pub caller_function: Option<String>,
 }
 
+/// What a test database saw in a step. A step has one for each fixture of the
+/// file, also with no statement.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DbSeen {
+    /// `postgres`.
+    pub engine: String,
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    /// What was read or changed.
+    pub tables: Vec<DbTable>,
+    /// The statements of the worker in this step.
+    pub statements: u64,
+    /// The server gave the plan of each statement that can read. False: a read can
+    /// be missing in `tables`, and no read there is not a fact.
+    pub reads_complete: bool,
+}
+
+/// A table that a step read or changed.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DbTable {
+    /// `read`, `write` (insert, update, create, alter) or `delete` (delete, truncate, drop).
+    /// An UPDATE or a DELETE that matched no row gives none; a TRUNCATE or a DDL always does.
+    pub access: String,
+    /// `orders`, or `schema.table` outside `public`: the names of the catalog, with
+    /// no quotes. A sequence that a column owns is the table of the column.
+    pub table: String,
+    pub rows: u64,
+}
+
 /// What the worker under test did in one step: its start, or one run of a case.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -123,6 +155,9 @@ pub struct Step {
     /// warning of the seal, not for the list.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub engine: Vec<EngineCall>,
+    /// What each test database of the file saw.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub databases: Vec<DbSeen>,
 }
 
 /// The start of the target.
@@ -1163,6 +1198,36 @@ mod tests {
             mock_text(&obj(r#"{"type": "file", "path": "/work/x"}"#)),
             "file /work/x"
         );
+    }
+
+    /// A run recorded before the test databases loads, and a step with none is written as before.
+    #[test]
+    fn a_step_with_no_test_database_is_as_before() {
+        let step: Step = serde_json::from_str(r#"{"ok": true}"#).expect("an old step");
+        assert!(step.databases.is_empty());
+        let text = serde_json::to_string(&step).expect("JSON");
+        assert!(!text.contains("databases"), "{text}");
+        let seen = DbSeen {
+            engine: "postgres".into(),
+            host: "pg".into(),
+            port: 5432,
+            database: "shop".into(),
+            tables: vec![DbTable {
+                access: "delete".into(),
+                table: "orders".into(),
+                rows: 1,
+            }],
+            statements: 3,
+            reads_complete: true,
+        };
+        let step = Step {
+            databases: vec![seen],
+            ..step
+        };
+        let text = serde_json::to_string(&step).expect("JSON");
+        assert_eq!(serde_json::from_str::<Step>(&text).expect("a step"), step);
+        let old: DbSeen = serde_json::from_str("{}").expect("a recorded run");
+        assert!(!old.reads_complete);
     }
 
     #[test]

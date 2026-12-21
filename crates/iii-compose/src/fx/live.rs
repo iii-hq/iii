@@ -932,6 +932,7 @@ impl Live {
             used: used.into_iter().collect(),
             snapshot,
             engine: parts.engine,
+            databases: Vec::new(),
         })
     }
 

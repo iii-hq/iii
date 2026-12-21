@@ -16,6 +16,7 @@
 //! boundary where the workers run: a VM, or a jail on Linux without KVM
 //! clients the library worker-clients: the names that the scan reads, its stale files, its VM files
 //! mocks   the listeners of the http and tcp mocks, the function and file mocks
+//! postgres a real test Postgres for the cases: the `fixtures` of cases.json
 //! build   the host build of a worker for the Linux of the VM
 //! error   the errors of the check, each with its code
 //! places  the place of a type that names a key (an env, a key of the configuration)
@@ -54,6 +55,7 @@ pub mod list;
 pub mod live;
 pub mod mocks;
 pub mod places;
+pub mod postgres;
 pub mod report;
 pub mod run;
 pub mod seal;
