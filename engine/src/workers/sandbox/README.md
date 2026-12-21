@@ -261,8 +261,9 @@ Compose ── one engine::fx::seal::events {"final": true} after revoke ──�
   (`engine::workers::register`, `channels::create`, `functions::list`, `functions::info`,
   `fx::check`, `log::*`, `baggage::*`), `engine::workers::list` (a read: a sealed worker sees each
   connected worker's `WorkerSummary`: id, name, description, version, namespace, runtime, os,
-  status, function count, connect time, running invocations, isolation, and IP address), and its
-  own `config_name` entry only: `configuration::get`, `configuration::ensure`, and
+  status, function count, connect time, running invocations, isolation, and IP address),
+  `engine::observers::list` for a function of its own run only (see the next item), and its own
+  `config_name` entry only: `configuration::get`, `configuration::ensure`, and
   `configuration::set` with that `id`, and an observer of `configuration::on-updated`, each as the
   engine hosts it (`Engine::sealed_calls_own_configuration`,
   `Engine::sealed_observes_own_configuration`). The engine narrows that observer's filters to the
@@ -280,7 +281,16 @@ Compose ── one engine::fx::seal::events {"final": true} after revoke ──�
   `configuration::migrate` stay closed. The arm refuses a `config_name` that is the name of an
   engine module or an id an in-process configuration listener applies, or that a live sealed run
   of another worker holds (`FX_SEAL_INVALID`). `engine::fx::check` previews a call with no action,
-  so it can allow a `configuration::set` or `ensure` that the same call through a queue is refused.
+  so it can allow a `configuration::set`, a `configuration::ensure` or an `engine::observers::list`
+  that is refused through a queue.
+- A row of `engine::observers::list` holds the args, filters and target that other workers gave an
+  observer. A bound connection gets the rows of functions that a connection of its own run
+  registered, in two steps. The call is let in only when `function_id` is the exact id of such a
+  function, `namespace` is absent, null or the bound one, and the call does not go through a queue
+  (`Engine::sealed_calls_about_own_function`); any other call is `FORBIDDEN`. Then the engine
+  chooses the rows by the owner of each function when it answers (`Engine::sealed_owns_function`):
+  a function that left the run after the first step, or the same id in another namespace, shows no
+  row. `engine::observers::get` and `engine::observers::dispose` stay closed.
 - The first own-entry `ensure` or `set` of a bound connection claims the entry for its
   (namespace, worker) in the store entry `iii-fx-sealed-entries`
   (`workers/configuration/sealed_entries.rs`). The claim is refused while another connected worker

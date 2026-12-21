@@ -1492,6 +1492,13 @@ The seal opens only these functions to the worker:
 - `engine::workers::list`, in `default`. The worker sees every connected worker: its connection id,
   name, description, version, namespace, runtime, OS, isolation, status, address, connect time,
   function count, and the number of calls it runs now.
+- `engine::observers::list`, in `default`, only with `function_id` equal to the exact id of a
+  function that this run registered. `namespace` is absent, or the namespace of the worker. The
+  answer has the observers of that function only, never those of a function with the same id in
+  another namespace. Each row holds the args, the filters, and the target of an observer, which
+  other workers write. A call without `function_id`, about the function of another worker, or
+  through a queue (`Enqueue`) is refused. `engine::observers::get` and
+  `engine::observers::dispose` stay closed.
 - `configuration::get`, `configuration::ensure`, and `configuration::set`, only with `id` equal to
   `III_CONFIG_NAME`: the worker's own entry, through the configuration functions of the engine. A
   `configuration::ensure` whose `initial_value` holds a `${VAR}` reference is refused: a read of the

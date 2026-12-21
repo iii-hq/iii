@@ -2182,3 +2182,470 @@ async fn a_sealed_observer_gets_no_configuration_value() {
         assert!(!data.contains(absent), "{absent} in {data}");
     }
 }
+
+const LIST_OBSERVERS: &str = "engine::observers::list";
+
+/// An engine that hosts its own functions (`engine::observers::*` among them).
+fn hosting(engine: Engine) -> Arc<Engine> {
+    use crate::workers::traits::Worker;
+    let engine = Arc::new(engine);
+    crate::workers::engine_fn::EngineFunctionsWorker::new(engine.clone())
+        .register_functions(engine.clone());
+    engine
+}
+
+/// Sends an `InvokeFunction` of `engine::observers::list` with `data`, and `more` on the frame.
+fn list_message(invocation_id: Uuid, data: Value, more: Value) -> Message {
+    let mut message = json!({
+        "type": "invokefunction",
+        "invocation_id": invocation_id,
+        "function_id": LIST_OBSERVERS,
+        "data": data,
+    });
+    for (key, value) in more.as_object().expect("an object") {
+        message[key] = value.clone();
+    }
+    serde_json::from_value(message).unwrap()
+}
+
+/// The ids of the rows that `invocation_id` answers, or its refusal.
+async fn listed(
+    rx: &mut mpsc::Receiver<crate::engine::Outbound>,
+    invocation_id: Uuid,
+) -> Result<Vec<String>, ErrorBody> {
+    loop {
+        let outbound = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("an answer")
+            .expect("open");
+        if let crate::engine::Outbound::Protocol(Message::InvocationResult {
+            invocation_id: id,
+            result,
+            error,
+            ..
+        }) = outbound
+            && id == invocation_id
+        {
+            if let Some(error) = error {
+                assert_eq!(result, None, "a refusal has no rows");
+                return Err(error);
+            }
+            let rows = result.expect("a result")["observers"].clone();
+            return Ok(rows
+                .as_array()
+                .expect("rows")
+                .iter()
+                .map(|row| row["id"].as_str().expect("an id").to_owned())
+                .collect());
+        }
+    }
+}
+
+async fn list_observers(
+    engine: &Engine,
+    worker: &WorkerConnectionHandle,
+    rx: &mut mpsc::Receiver<crate::engine::Outbound>,
+    data: Value,
+    more: Value,
+) -> Result<Vec<String>, ErrorBody> {
+    let id = Uuid::new_v4();
+    let message = list_message(id, data, more);
+    engine.router_msg(worker, &message).await.unwrap();
+    listed(rx, id).await
+}
+
+/// The refusal that every function closed by the seal gets.
+fn assert_closed(answer: Result<Vec<String>, ErrorBody>, case: &str) {
+    let refusal = answer.expect_err(case);
+    assert_eq!(refusal.code, crate::protocol::FORBIDDEN, "{case}");
+    assert_eq!(
+        refusal.message,
+        "function 'engine::observers::list' not allowed (the fx seal of this sealed run does \
+         not open it)",
+        "{case}"
+    );
+}
+
+/// A sealed `cron` in `shop` that hosts the private `cron::on-tick`, and observers that a worker
+/// of `watch` made:
+///
+/// ```text
+/// mine       cron::on-tick   @shop   the sealed run's
+/// elsewhere  cron::on-tick   @other  a worker of the same id in another namespace
+/// neighbour  billing::event  @shop   another worker of the namespace
+/// ```
+struct Observed {
+    engine: Arc<Engine>,
+    seal: TestSeal,
+    cron: WorkerConnectionHandle,
+    cron_rx: mpsc::Receiver<crate::engine::Outbound>,
+    host: WorkerConnectionHandle,
+    _sockets: Vec<mpsc::Receiver<crate::engine::Outbound>>,
+}
+
+/// An observer `id` of `source` in `namespace`, made by `observing`, whose filters quote a
+/// private value.
+async fn observed_by(
+    engine: &Arc<Engine>,
+    observing: &WorkerConnectionHandle,
+    id: &str,
+    source: &str,
+    namespace: &str,
+) {
+    use crate::observer::events::test_support;
+    let filters = json!({"input.token": {"$eq": "private"}});
+    let mut request = test_support::request(id, source, "watch::sink", Some(filters));
+    request.source.namespace = Some(namespace.into());
+    request.target.namespace = Some("watch".into());
+    test_support::observe_request(engine, observing, request).await;
+}
+
+async fn observed(engine: Engine) -> Observed {
+    use crate::observer::events::test_support;
+    let engine = hosting(engine);
+    let (host, host_rx) = plain(&engine, "shop").await;
+    register(&engine, &host, "billing::event").await;
+    let (elsewhere, elsewhere_rx) = plain(&engine, "other").await;
+    register(&engine, &elsewhere, "cron::on-tick").await;
+    let seal = testing::arm(&engine, "shop", "cron", None);
+    let (cron, cron_rx) = testing::connect(&engine, &seal).await;
+    // As `cron` registers its event: only its host calls it, anyone observes it.
+    let on_tick: Message = serde_json::from_value(
+        json!({"type": "registerfunction", "id": "cron::on-tick", "private": true}),
+    )
+    .unwrap();
+    engine.router_msg(&cron, &on_tick).await.unwrap();
+
+    let (watch, watch_rx) = plain(&engine, "watch").await;
+    let features: Vec<String> = test_support::CAPTURE_ONLY
+        .iter()
+        .map(|feature| feature.to_string())
+        .collect();
+    assert!(watch.features.set(&features));
+    register(&engine, &watch, "watch::sink").await;
+    for (id, source, namespace) in [
+        ("mine", "cron::on-tick", "shop"),
+        ("elsewhere", "cron::on-tick", "other"),
+        ("neighbour", "billing::event", "shop"),
+    ] {
+        observed_by(&engine, &watch, id, source, namespace).await;
+    }
+    Observed {
+        engine,
+        seal,
+        cron,
+        cron_rx,
+        host,
+        _sockets: vec![host_rx, elsewhere_rx, watch_rx],
+    }
+}
+
+/// iii fx: a sealed worker lists the observers of a function that its run registered, and of
+/// no other one: neither the same id in another namespace, nor another worker's function in
+/// its own.
+#[tokio::test]
+async fn a_sealed_call_lists_the_observers_of_its_own_function_only() {
+    let mut on = observed(engine()).await;
+    let own = "cron::on-tick";
+    for (data, more) in [
+        // As `cron` asks: no namespace.
+        (json!({"function_id": own}), json!({})),
+        // As `state` asks: the namespace of its SDK.
+        (
+            json!({"function_id": own, "namespace": "shop"}),
+            json!({"namespace": "default"}),
+        ),
+        (
+            json!({"function_id": own, "namespace": null, "worker": null}),
+            json!({"namespace": null}),
+        ),
+        // The engine knows no such key: it widens nothing.
+        (
+            json!({"function_id": own, "functions": ["billing::event"], "all": true}),
+            json!({}),
+        ),
+    ] {
+        let rows = list_observers(&on.engine, &on.cron, &mut on.cron_rx, data.clone(), more).await;
+        assert_eq!(rows.expect("open"), ["mine"], "{data}");
+    }
+    // The `worker` filter only narrows.
+    let none = json!({"function_id": own, "worker": "nobody"});
+    let rows = list_observers(&on.engine, &on.cron, &mut on.cron_rx, none, json!({})).await;
+    assert_eq!(rows.expect("open"), Vec::<String>::new());
+
+    for data in [
+        json!({}),
+        json!(null),
+        json!("cron::on-tick"),
+        // serde reads a struct from a list too.
+        json!([own]),
+        json!({"namespace": "shop"}),
+        json!({"worker": "cron"}),
+        json!({"function_id": null}),
+        json!({"function_id": null, "namespace": "shop"}),
+        json!({"function_id": 1}),
+        json!({"function_id": [own]}),
+        json!({"function_id": {"$eq": own}}),
+        json!({"function_id": ""}),
+        json!({"function_id": "*"}),
+        json!({"function_id": "cron::*"}),
+        json!({"function_id": " cron::on-tick"}),
+        json!({"functionId": own}),
+        // Another worker's, nobody's, and one of the engine.
+        json!({"function_id": "billing::event"}),
+        json!({"function_id": "billing::event", "namespace": "shop"}),
+        json!({"function_id": "cron::missing"}),
+        json!({"function_id": "engine::log::info"}),
+        // Another namespace, or none that a filter can name.
+        json!({"function_id": own, "namespace": "other"}),
+        json!({"function_id": own, "namespace": "default"}),
+        json!({"function_id": own, "namespace": ""}),
+        json!({"function_id": own, "namespace": "*"}),
+        json!({"function_id": own, "namespace": 1}),
+        json!({"function_id": own, "namespace": ["shop"]}),
+    ] {
+        let answer = list_observers(
+            &on.engine,
+            &on.cron,
+            &mut on.cron_rx,
+            data.clone(),
+            json!({}),
+        )
+        .await;
+        assert_closed(answer, &data.to_string());
+    }
+    // The engine hosts it in `default` only.
+    for namespace in ["shop", "other"] {
+        let answer = list_observers(
+            &on.engine,
+            &on.cron,
+            &mut on.cron_rx,
+            json!({"function_id": own}),
+            json!({"namespace": namespace}),
+        )
+        .await;
+        assert_closed(answer, namespace);
+    }
+}
+
+/// `state::watchers` asks once for `state::on-changed` and once for each function that
+/// writes, each with the namespace of its SDK: `default` for a worker that named none.
+#[tokio::test]
+async fn a_sealed_state_lists_the_observers_of_its_five_functions() {
+    let functions = [
+        "state::on-changed",
+        "state::set",
+        "state::update",
+        "state::delete",
+        "state::compare-and-set",
+    ];
+    for namespace in ["default", "shop"] {
+        let engine = hosting(engine());
+        let seal = testing::arm(&engine, namespace, "state", None);
+        let (state, mut state_rx) = testing::connect(&engine, &seal).await;
+        let (watch, _watch_rx) = plain(&engine, "watch").await;
+        assert!(watch.features.set(&["observe.capture".to_owned()]));
+        register(&engine, &watch, "watch::sink").await;
+        for function in functions {
+            register(&engine, &state, function).await;
+            observed_by(&engine, &watch, function, function, namespace).await;
+        }
+        for function in functions {
+            let asked = json!({"function_id": function, "namespace": namespace});
+            let rows = list_observers(&engine, &state, &mut state_rx, asked, json!({})).await;
+            assert_eq!(rows.expect("open"), [function], "{namespace}");
+        }
+    }
+}
+
+/// One live worker of a namespace owns an id: the one whose registration was refused does not
+/// list its observers. Every connection of one run is that run, and another sealed run of the
+/// namespace is not.
+#[tokio::test]
+async fn the_owner_of_a_function_id_lists_its_observers_and_no_other_run_does() {
+    let mut on = observed(engine()).await;
+    let own = json!({"function_id": "cron::on-tick"});
+    let taken = json!({"function_id": "billing::event"});
+    register(&on.engine, &on.cron, "billing::event").await;
+    let answer = list_observers(&on.engine, &on.cron, &mut on.cron_rx, taken, json!({})).await;
+    assert_closed(answer, "the id is another live worker's");
+
+    register(&on.engine, &on.host, "cron::on-tick").await;
+    let answer = list_observers(
+        &on.engine,
+        &on.cron,
+        &mut on.cron_rx,
+        own.clone(),
+        json!({}),
+    )
+    .await;
+    assert_eq!(answer.expect("still the run's"), ["mine"]);
+
+    let (again, mut again_rx) = testing::connect(&on.engine, &on.seal).await;
+    let answer = list_observers(&on.engine, &again, &mut again_rx, own.clone(), json!({})).await;
+    assert_eq!(answer.expect("the same run"), ["mine"]);
+
+    let other = testing::arm(&on.engine, "shop", "other", None);
+    let (other, mut other_rx) = testing::connect(&on.engine, &other).await;
+    let answer = list_observers(&on.engine, &other, &mut other_rx, own, json!({})).await;
+    assert_closed(answer, "another sealed run");
+}
+
+/// The rows are chosen when the engine answers, not when it lets the call in: a function that
+/// leaves the run in between, and that another worker then registers, shows no row.
+#[tokio::test]
+async fn a_function_that_leaves_the_run_after_the_check_shows_no_row() {
+    let pause = Arc::new(crate::engine::AdmittedCallPause {
+        function_id: LIST_OBSERVERS.to_owned(),
+        used: false.into(),
+        admitted: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let mut paused = engine();
+    paused.pause_admitted_call = Some(pause.clone());
+    let mut on = observed(paused).await;
+    let id = Uuid::new_v4();
+    let call = {
+        let (engine, cron) = (on.engine.clone(), on.cron.clone());
+        let message = list_message(id, json!({"function_id": "cron::on-tick"}), json!({}));
+        tokio::spawn(async move { engine.router_msg(&cron, &message).await.unwrap() })
+    };
+    tokio::time::timeout(Duration::from_secs(5), pause.admitted.notified())
+        .await
+        .expect("the check let the call in");
+    let gone: Message =
+        serde_json::from_value(json!({"type": "unregisterfunction", "id": "cron::on-tick"}))
+            .unwrap();
+    on.engine.router_msg(&on.cron, &gone).await.unwrap();
+    register(&on.engine, &on.host, "cron::on-tick").await;
+    assert_eq!(
+        on.engine.function_owner("shop", "cron::on-tick"),
+        Some(on.host.id)
+    );
+    pause.release.notify_one();
+    call.await.unwrap();
+    let rows = listed(&mut on.cron_rx, id).await;
+    assert_eq!(rows.expect("let in"), Vec::<String>::new());
+
+    let own = json!({"function_id": "cron::on-tick"});
+    let answer = list_observers(&on.engine, &on.cron, &mut on.cron_rx, own, json!({})).await;
+    assert_closed(answer, "no longer the run's");
+}
+
+/// The rows of a sealed session, whatever the call check let in, and the other readers of
+/// one observer.
+#[tokio::test]
+async fn a_sealed_session_never_reads_a_row_of_another_worker() {
+    let on = observed(engine()).await;
+    let session = on.cron.session.clone().expect("a sealed session");
+    let input = Default::default();
+    let rows = on
+        .engine
+        .observers
+        .list_infos(&on.engine, Some(&session), &input);
+    let ids: Vec<&str> = rows.observers.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(ids, ["mine"], "no filter");
+    for id in ["elsewhere", "neighbour"] {
+        assert!(
+            on.engine
+                .observers
+                .get_info(&on.engine, Some(&session), id)
+                .is_err(),
+            "{id}"
+        );
+    }
+    // A caller with no seal sees what it saw.
+    let all = on.engine.observers.list_infos(&on.engine, None, &input);
+    assert_eq!(all.observers.len(), 3);
+}
+
+/// The other ways to the same rows stay closed: by id, a dispose, through a queue (its
+/// consumer runs the call later, with no sealed session), and as the target of an observer.
+#[tokio::test]
+async fn a_sealed_worker_reaches_the_observers_by_no_other_way() {
+    use crate::observer::events::test_support;
+    use crate::protocol::ObserverState;
+    let mut on = observed(engine()).await;
+    for function in ["engine::observers::get", "engine::observers::dispose"] {
+        for id in ["mine", "neighbour"] {
+            let data = json!({"id": id, "function_id": "cron::on-tick"});
+            let refused = call_error(&on.engine, &on.cron, &mut on.cron_rx, function, data).await;
+            assert_eq!(
+                refused,
+                Some(crate::protocol::FORBIDDEN.to_owned()),
+                "{function} {id}"
+            );
+            assert!(on.engine.observers.get(id).is_some(), "{function} {id}");
+        }
+    }
+    let answer = list_observers(
+        &on.engine,
+        &on.cron,
+        &mut on.cron_rx,
+        json!({"function_id": "cron::on-tick"}),
+        json!({"action": {"type": "enqueue", "queue": "default"}}),
+    )
+    .await;
+    assert_closed(answer, "through a queue");
+
+    assert!(on.cron.features.set(&["observe.capture".to_owned()]));
+    let mut request = test_support::request("to-list", "cron::on-tick", LIST_OBSERVERS, None);
+    request.source.namespace = Some("shop".into());
+    on.engine
+        .observers
+        .observe(&on.engine, &on.cron, request)
+        .await;
+    let state = on
+        .engine
+        .observers
+        .get("to-list")
+        .map(|observer| observer.state());
+    assert!(
+        matches!(
+            state,
+            None | Some(ObserverState::Error | ObserverState::Disposed)
+        ),
+        "{state:?}"
+    );
+}
+
+/// A `void` call gets no rows and no answer: it follows the same check.
+#[tokio::test(flavor = "current_thread")]
+async fn a_void_listing_follows_the_same_check_and_answers_nothing() {
+    let _other_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+    let (_guard, logs) = crate::deprecation::test_support::capture();
+    let mut on = observed(engine()).await;
+    for (function, refused) in [("cron::on-tick", 0), ("billing::event", 1)] {
+        let message: Message = serde_json::from_value(json!({
+            "type": "invokefunction",
+            "function_id": LIST_OBSERVERS,
+            "data": {"function_id": function},
+            "action": {"type": "void"},
+        }))
+        .unwrap();
+        on.engine.router_msg(&on.cron, &message).await.unwrap();
+        assert_eq!(refusals(&logs).len(), refused, "{function}");
+    }
+    while let Ok(outbound) = on.cron_rx.try_recv() {
+        if let crate::engine::Outbound::Protocol(Message::InvocationResult { result, .. }) =
+            outbound
+        {
+            assert_eq!(result, None, "no rows");
+        }
+    }
+}
+
+/// Only the function that the engine hosts: a worker's function of that name in `default`
+/// would get the call instead.
+#[tokio::test]
+async fn a_sealed_listing_never_reaches_a_worker_function() {
+    let engine = engine();
+    let (host, _host_rx) = plain(&engine, "default").await;
+    register(&engine, &host, LIST_OBSERVERS).await;
+    let seal = testing::arm(&engine, "shop", "cron", None);
+    let (cron, mut cron_rx) = testing::connect(&engine, &seal).await;
+    register(&engine, &cron, "cron::on-tick").await;
+    let own = json!({"function_id": "cron::on-tick"});
+    let answer = list_observers(&engine, &cron, &mut cron_rx, own, json!({})).await;
+    assert_closed(answer, "a worker's function");
+}

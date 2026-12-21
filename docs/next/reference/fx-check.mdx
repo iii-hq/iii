@@ -518,33 +518,39 @@ does not open. A function of the engine is one that no worker of the run registe
 
 | Source                                                                                                 | What the check reads                                            |
 | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------- |
-| An own `call` item of a function in the `interface.json` that the check writes                         | The called function. An item has no namespace and no `id`.      |
-| The record of the run: a call of the worker under test, not through an observer, that no mock answered | The called function, its namespace, and the `id` of the payload |
+| An own `call` item of a function in the `interface.json` that the check writes                         | The called function. An item has no namespace and no payload.   |
+| The record of the run: a call of the worker under test, not through an observer, that no mock answered | The function, its namespace, and the names in the payload       |
 
 | Called function                                                                                     | Warning                                                                                           |
 | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
 | A function that the seal opens in `default`, such as `engine::workers::list` or `engine::log::info` | None.                                                                                             |
 | A function that the seal opens for the own entry only, such as `configuration::get`, in `default`   | From the record of the run, when the `id` of the payload is not the own entry. None from an item. |
+| `engine::observers::list`, which the seal opens for an own function only, in `default`              | From the record of the run, when the payload names no own function. None from an item.            |
 | A function of the engine in another namespace                                                       | One warning.                                                                                      |
 | Any other function of the engine, such as `configuration::register` or `configuration::list`        | One warning.                                                                                      |
 
 The check and the engine read one list of the functions that the seal opens: a change to the seal
 changes the warnings. A call outside a handler has no function: the warning names the worker. The
 calls of one function of the worker to one function of the engine give one warning. It names each
-other entry and each other namespace of these calls, and gives the rule of the function in
-`default`.
+other entry, each other function that it asks about, and each other namespace of these calls, and
+gives the rule of the function in `default`.
 
 The own entry is `III_CONFIG_NAME` of the worker in the run: the `env` of `cases.json`, else
 `config_name` of the compose entry, else the container key. See [The compose run](#the-compose-run).
+
+An own function is one that the worker under test registered in the run: the `function_id` of the
+payload names it, and `namespace` is absent, null, or the namespace of the worker.
+
 The check does not read the value or the action of a call: a `configuration::ensure` of the own
 entry whose `initial_value` holds a `${VAR}` reference, a `configuration::set` of the own entry
 whose `value` holds a reference that `config_override` does not hold, and a `configuration::set`
-or `configuration::ensure` of the own entry through a queue get no warning, and the engine refuses
-each of them.
+or `configuration::ensure` of the own entry or an `engine::observers::list` of an own function
+through a queue get no warning, and the engine refuses each of them.
 
 ```text
 orders::create calls configuration::register: a sealed worker cannot call it (FORBIDDEN at run time).
 orders::create calls configuration::get with the id `billing`: a sealed worker can call it only with its own configuration id `orders` (FORBIDDEN at run time).
+orders::create calls engine::observers::list with the function `billing::event`: a sealed worker can call it only with a `function_id` that it registered (FORBIDDEN at run time).
 orders (outside a function) calls configuration::list: a sealed worker cannot call it (FORBIDDEN at run time).
 ```
 
