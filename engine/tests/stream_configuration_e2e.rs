@@ -170,19 +170,45 @@ where
 /// Serializes the whole suite so no two tests contend for TCP ports. The stream
 /// worker binds a real listener in `start_background_tasks`; cargo runs these
 /// `#[tokio::test]`s in parallel, so without this lock two tests could draw the
-/// same just-freed ephemeral port and collide with `EADDRINUSE`. Each test
+/// same just-freed port and collide with `EADDRINUSE`. Each test
 /// holds the lock for its whole lifetime. `tokio::sync::Mutex` never poisons, so
 /// a panicking test still releases it cleanly.
 static PORT_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Reserve a free TCP port by binding to port 0 and dropping the listener.
-/// Safe against cross-test reuse only while [`PORT_SERIAL`] is held.
+/// Ports below the kernel's ephemeral range (32768+ by default), so no
+/// outgoing connection of any process can take one.
+const PORT_RANGE: std::ops::Range<u16> = 20_000..30_000;
+
+/// Lock files that claim a port for the life of this test process.
+static CLAIMED: std::sync::Mutex<Vec<std::fs::File>> = std::sync::Mutex::new(Vec::new());
+
+/// Reserve a free TCP port. Another test process (nextest runs one per test)
+/// may run at the same time, and a port freed by dropping a listener on port 0
+/// can be taken before the test binds it. So each port is claimed with an
+/// exclusive lock file held until this process exits, and checked free.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind ephemeral")
-        .local_addr()
-        .expect("local addr")
-        .port()
+    use std::hash::{BuildHasher, RandomState};
+    let span = PORT_RANGE.len() as u64;
+    let mut at = RandomState::new().hash_one(std::process::id()) % span;
+    for _ in 0..PORT_RANGE.len() {
+        let port = PORT_RANGE.start + at as u16;
+        at = (at + 1) % span;
+        let path = std::env::temp_dir().join(format!("iii-stream-e2e-port-{port}.lock"));
+        let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+        else {
+            continue;
+        };
+        if file.try_lock().is_err() || std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+            continue;
+        }
+        CLAIMED.lock().unwrap().push(file);
+        return port;
+    }
+    panic!("no free port in {PORT_RANGE:?}");
 }
 
 #[tokio::test]
