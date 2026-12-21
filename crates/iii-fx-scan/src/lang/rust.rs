@@ -114,15 +114,16 @@ pub(super) fn function_name(node: N) -> Option<String> {
     (parent.kind() == "let_declaration").then(|| text(parent.field("pattern")))
 }
 
-/// `KvStore` of `KvStore`, `KvStore<T>` or `crate::store::KvStore`.
-fn type_name(node: Option<N>) -> Option<String> {
+/// `KvStore` of `KvStore`, `KvStore<T>`, `KvStore::<T>` or `crate::store::KvStore`.
+pub(crate) fn type_name(node: Option<N>) -> Option<String> {
     let node = node?;
     let bare = GENERICS.replace_all(&node.text(), "").into_owned();
-    Some(last_part(strip(&bare), "::").to_string())
+    let bare = strip(&bare).trim_end_matches("::");
+    Some(last_part(bare, "::").to_string())
 }
 
 /// The type of the nearest `impl` (or trait) around a node, or None.
-fn impl_of(node: N) -> Option<String> {
+pub(crate) fn impl_of(node: N) -> Option<String> {
     let mut parent = node.parent();
     while let Some(p) = parent.filter(|p| !p.is(&["impl_item", "trait_item"])) {
         parent = p.parent();
@@ -257,7 +258,14 @@ pub(super) fn reference_keys(
     for key in keys.clone() {
         match key {
             Key::Fn(name) => {
-                keys.extend(renamed.get(&name).into_iter().flatten().cloned().map(Key::Fn));
+                keys.extend(
+                    renamed
+                        .get(&name)
+                        .into_iter()
+                        .flatten()
+                        .cloned()
+                        .map(Key::Fn),
+                );
             }
             Key::Path(Some(owner), name) => keys.extend(
                 (renamed.get(&owner).into_iter().flatten())

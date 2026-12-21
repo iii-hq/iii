@@ -125,7 +125,11 @@ fn an_alias_of_a_crate_finds_the_caller_of_its_helper() {
 /// The alias of another file, by `use crate::..` and by a glob.
 #[test]
 fn an_alias_of_another_module_is_followed() {
-    for uses in ["use crate::config_client;", "use super::*;", "use crate::*;"] {
+    for uses in [
+        "use crate::config_client;",
+        "use super::*;",
+        "use crate::*;",
+    ] {
         let boot = format!(
             "{uses}\npub fn start() {{\n    config_client::on_change(&iii, \"w::on-config-change\", again);\n}}\n"
         );
@@ -435,7 +439,11 @@ pub fn draw(view: &dyn Render) -> Out { view.render() }
         ["w::own", "w::ui-content"],
         "{found:#}"
     );
-    assert_eq!(callers(&found, "render::blank"), ["w::default"], "{found:#}");
+    assert_eq!(
+        callers(&found, "render::blank"),
+        ["w::default"],
+        "{found:#}"
+    );
 }
 
 // ------------------------------------------------- 3. an id through a struct
@@ -491,7 +499,8 @@ fn an_id_through_a_struct_and_a_parameter_is_read() {
 /// and one that the scan cannot read is unread: an assignment out of the `impl`.
 #[test]
 fn an_id_through_a_struct_keeps_each_value() {
-    let setter = "pub fn id(mut self, id: impl Into<String>) -> Self { self.function_id = id.into(); self }";
+    let setter =
+        "pub fn id(mut self, id: impl Into<String>) -> Self { self.function_id = id.into(); self }";
     let scan_with = |more: &str, main: &str| {
         scan_of(&[
             ("w/src/main.rs", main),
@@ -540,8 +549,312 @@ fn content(input: In) -> Out {{ input }}
             ("w/src/main.rs", "fn main() { my_ui::start(&iii); }\n"),
             ("crates/ui/src/lib.rs", &lib),
         ]);
-        assert_eq!(found["functions"], serde_json::json!({}), "{lib}: {found:#}");
+        assert_eq!(
+            found["functions"],
+            serde_json::json!({}),
+            "{lib}: {found:#}"
+        );
         assert_eq!(found["unread"][0]["id"], Value::Null, "{lib}: {found:#}");
         assert_eq!(found["unread"][0]["line"], 5, "{lib}: {found:#}");
     }
+}
+
+// ------------------------------------------- 2. a field that holds a closure
+
+/// `Reload` of `crates/config-client`, with `more` after it.
+fn reload(more: &str) -> String {
+    format!(
+        r#"type BoxFut = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+#[derive(Clone)]
+pub struct Reload {{
+    f: Arc<dyn Fn() -> BoxFut + Send + Sync>,
+    lock: Arc<Mutex<()>>,
+}}
+
+impl Reload {{
+    pub async fn run(&self) {{
+        let _serialized = self.lock.lock().await;
+        (self.f)().await;
+    }}
+}}
+
+pub fn on_change<F, Fut>(iii: &Arc<IIIClient>, fn_id: &'static str, reload: F) -> Reload
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{{
+    let reload = Reload {{
+        f: Arc::new(move || Box::pin(reload()) as BoxFut),
+        lock: Arc::new(Mutex::new(())),
+    }};
+    let for_handler = reload.clone();
+    iii.register_function(fn_id, RegisterFunction::new_async(move |_event: Event| {{
+        let reload = for_handler.clone();
+        async move {{ reload.run().await; }}
+    }}));
+    reload
+}}
+{more}
+"#
+    )
+}
+
+const HELD: &str = "it calls the function that `self.f` holds, which the scan does not follow";
+
+/// The closure that the worker gives `on_change` runs in `Reload::run`: each
+/// function that calls `run` reaches it, and its code is read.
+#[test]
+fn a_closure_that_a_field_holds_is_followed_to_its_callers() {
+    let found = scan_of(&[
+        (
+            "w/src/main.rs",
+            r#"use my_ui as config_client;
+
+fn main() {
+    let state = Arc::new(State::default());
+    let kept = state.clone();
+    let reload = config_client::on_change(&iii, "w::on-config-change", move || {
+        let state = kept.clone();
+        async move { apply(&state).await }
+    });
+    iii.register_function("w::again", RegisterFunction::new_async(move |x: In| again(reload.clone())));
+    iii.register_function("w::other", RegisterFunction::new(|x: In| x));
+}
+
+async fn again(reload: Reload) { reload.run().await }
+
+async fn apply(state: &State) { iii.call(CallRequest::new("configuration::get", x)).await; }
+"#,
+        ),
+        ("crates/ui/src/lib.rs", &reload("")),
+    ]);
+    assert_eq!(found.get("unread"), None, "{found:#}");
+    assert_eq!(
+        callers(&found, "configuration::get"),
+        ["w::again", "w::on-config-change"],
+        "{found:#}"
+    );
+}
+
+/// Each way in which the code gives the field a function is followed: a
+/// function by its name, one that a function of the worker returns, a setter, a
+/// local variable, another field, a constant.
+#[test]
+fn each_value_of_the_field_is_followed() {
+    let make = r#"
+pub fn hold(f: Arc<dyn Fn() -> BoxFut + Send + Sync>) -> Reload {
+    Reload { f, lock: Arc::new(Mutex::new(())) }
+}
+pub fn set(mut reload: Reload, next: Held) -> Reload { reload.f = next; reload }
+pub type Held = Arc<dyn Fn() -> BoxFut + Send + Sync>;
+"#;
+    let kept = r#"
+pub struct Kept { pub next: Held }
+impl Kept { pub fn hold(&self) -> Reload { hold(self.next.clone()) } }
+"#;
+    for value in [
+        "my_ui::hold(Arc::new(save))",
+        "my_ui::hold(crate::saver(1))",
+        "my_ui::hold(if x { Arc::new(save) } else { Arc::new(nothing) })",
+        "{ let f = Arc::new(|| save()); let g = f.clone(); my_ui::hold(g) }",
+        "{ let f = Arc::new(save); my_ui::hold(f) }",
+        "my_ui::set(my_ui::hold(Arc::new(nothing)), Arc::new(save))",
+        "my_ui::Kept { next: Arc::new(save) }.hold()",
+        "my_ui::hold(SAVE)",
+        "{ for f in [nothing, save] { my_ui::hold(Arc::new(f)); } }",
+        "{ if let Some(f) = Some(save) { my_ui::hold(Arc::new(f)); } }",
+        "relay(Arc::new(save))",
+        "my_ui::hold(Arc::new(wrap(save)))",
+    ] {
+        let main = format!(
+            r#"fn main() {{
+    let reload = {value};
+    iii.register_function("w::run", RegisterFunction::new_async(move |x: In| reload.run()));
+}}
+static SAVE: fn() -> Out = save;
+fn relay(f: Held) -> Reload {{ my_ui::hold(f) }}
+fn wrap<F: Fn() -> Out>(f: F) -> impl Fn() -> Out {{ move || f() }}
+fn saver(n: u8) -> Held {{ Arc::new(move || save()) }}
+fn nothing() -> Out {{ out() }}
+fn save() -> Out {{ iii.call(CallRequest::new("state::set", x)) }}
+"#
+        );
+        let kept = if value.contains("Kept") { kept } else { "" };
+        let found = scan_of(&[
+            ("w/src/main.rs", &main),
+            ("crates/ui/src/lib.rs", &reload(&format!("{make}{kept}"))),
+        ]);
+        assert_eq!(unread(&found, "w::run"), None, "{value}: {found:#}");
+        let found_by = callers(&found, "state::set");
+        assert!(
+            found_by.contains(&"w::run".to_string()),
+            "{value}: {found:#}"
+        );
+    }
+}
+
+/// Where the scan is not sure that it has each value of the field, the function
+/// stays unread, as before.
+#[test]
+fn a_field_with_a_value_that_the_scan_cannot_follow_is_unread() {
+    let hold = "pub fn hold(f: Arc<dyn Fn() -> BoxFut + Send + Sync>) -> Reload {\n    Reload { f, lock: lock() }\n}\n";
+    for (why, more, main) in [
+        ("followed", "", "my_ui::hold(Arc::new(save))"),
+        ("no value", "", "reload()"),
+        (
+            "a mutable borrow",
+            "pub fn swap(r: &mut Reload, f: Held) { std::mem::swap(&mut r.f, &mut f); }",
+            "my_ui::hold(Arc::new(save))",
+        ),
+        (
+            "a pattern",
+            "pub fn put(r: &mut Reload, next: Held) { let Reload { f, .. } = r; *f = next; }",
+            "my_ui::hold(Arc::new(save))",
+        ),
+        (
+            "a macro",
+            "macro_rules! make { ($f:expr) => { Reload { f: $f, lock: lock() } } }",
+            "my_ui::hold(Arc::new(save))",
+        ),
+        (
+            "a macro call",
+            "pub fn all(f: Held) { put(vec![Reload { f, lock: lock() }]) }",
+            "my_ui::hold(Arc::new(save))",
+        ),
+        (
+            "a helper as a value",
+            "pub fn all(v: Vec<Held>) { v.into_iter().map(hold) }",
+            "my_ui::hold(Arc::new(save))",
+        ),
+        (
+            "a helper in a macro",
+            "",
+            "one!(my_ui::hold(Arc::new(save)))",
+        ),
+        (
+            "a closure parameter",
+            "",
+            "fs.into_iter().map(|f| my_ui::hold(f)).last()",
+        ),
+        (
+            "a function of another type",
+            "",
+            "my_ui::hold(other_crate::make())",
+        ),
+        ("a tuple struct", "", "my_ui::hold(wrapped.0)"),
+        (
+            "a part of a tuple",
+            "",
+            "{ let (f, x) = pair(); my_ui::hold(f) }",
+        ),
+        (
+            "a value among others",
+            "",
+            "my_ui::hold(if x { Arc::new(save) } else { other_crate::make() })",
+        ),
+        (
+            "a closure that calls its parameter",
+            "",
+            "fs.for_each(|f| my_ui::hold(Arc::new(move || f())))",
+        ),
+        (
+            "a crate by a name not known",
+            "",
+            "{ other::hold(Arc::new(nothing)); my_ui::hold(Arc::new(save)) }",
+        ),
+        (
+            "a raw pointer",
+            "pub fn raw(r: &mut Reload) { unsafe { *(&raw mut r.f) = other(); } }",
+            "my_ui::hold(Arc::new(save))",
+        ),
+        (
+            "a trait method",
+            "pub trait Make { fn make(&self, f: Held) -> Reload; }\nimpl Make for Ui { fn make(&self, f: Held) -> Reload { Reload { f, lock: lock() } } }",
+            "{ ui.make(Arc::new(nothing)); my_ui::hold(Arc::new(save)) }",
+        ),
+    ] {
+        let main = format!(
+            r#"struct Wrapped(Held);
+fn main() {{
+    let reload = {main};
+    iii.register_function("w::run", RegisterFunction::new_async(move |x: In| reload.run()));
+}}
+fn save() -> Out {{ iii.call(CallRequest::new("state::set", x)) }}
+"#
+        );
+        let more = if why == "no value" {
+            String::new()
+        } else {
+            format!("{hold}{more}")
+        };
+        let lib = reload(&more);
+        // Only the constructors of `more` give the field a value.
+        let lib = match why {
+            "no value" => lib
+                .split("pub fn on_change")
+                .next()
+                .unwrap_or_default()
+                .to_string(),
+            _ => lib
+                .replace(
+                    "pub fn on_change",
+                    "#[cfg(test)]\nmod tests { pub fn on_change",
+                )
+                .replace("    reload\n}\n", "    reload\n} }\n"),
+        };
+        let found = scan_of(&[("w/src/main.rs", &main), ("crates/ui/src/lib.rs", &lib)]);
+        let expected = (why != "followed").then_some(HELD);
+        assert_eq!(
+            unread(&found, "w::run").as_deref(),
+            expected,
+            "{why}: {lib} {found:#}"
+        );
+    }
+    // A derive or an attribute that writes a constructor, and a type with no such field.
+    for (from, to) in [
+        ("#[derive(Clone)]", "#[derive(Clone, Debug)]"),
+        ("#[derive(Clone)]", "#[derive(Clone, TypedBuilder)]"),
+        ("#[derive(Clone)]", "#[bon::builder]"),
+        ("    f: Arc", "    #[builder(into)]\n    f: Arc"),
+        ("    f: Arc", "    g: Arc"),
+    ] {
+        let lib = reload(hold).replace(from, to);
+        let main = "fn main() { let reload = my_ui::hold(Arc::new(save));\n    iii.register_function(\"w::run\", RegisterFunction::new_async(move |x: In| reload.run())); }\nfn save() {}\n";
+        let found = scan_of(&[("w/src/main.rs", main), ("crates/ui/src/lib.rs", &lib)]);
+        let expected = (to != "#[derive(Clone, Debug)]").then_some(HELD);
+        assert_eq!(
+            unread(&found, "w::run").as_deref(),
+            expected,
+            "{to}: {found:#}"
+        );
+    }
+}
+
+/// What the closure takes from the code around it is followed too, but the
+/// handlers that the code gives the client are the code of their functions.
+#[test]
+fn a_held_closure_has_what_it_takes_and_not_the_other_handlers() {
+    let main = r#"fn main() {
+    let iii = Arc::new(connect());
+    let (tx, rx) = tokio::sync::watch::channel(0);
+    let save = Arc::new(move || iii.call(CallRequest::new("state::set", x)));
+    let reload = my_ui::on_change(&iii, "w::on-config-change", move || {
+        let (tx, save) = (tx.clone(), save.clone());
+        async move { tx.send_replace(iii.now()); save().await }
+    });
+    iii.register_function("w::other", RegisterFunction::new(move |_x: In| iii.call(CallRequest::new("state::get", 1))));
+}
+"#;
+    let found = scan_of(&[
+        ("w/src/main.rs", main),
+        ("crates/ui/src/lib.rs", &reload("")),
+    ]);
+    assert_eq!(found.get("unread"), None, "{found:#}");
+    assert_eq!(
+        callers(&found, "state::set"),
+        ["start", "w::on-config-change"],
+        "{found:#}"
+    );
+    assert_eq!(callers(&found, "state::get"), ["w::other"], "{found:#}");
 }

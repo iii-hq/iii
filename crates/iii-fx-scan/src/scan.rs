@@ -6,7 +6,9 @@
 
 //! The scan of a worker folder.
 
-use std::cell::RefCell;
+mod held;
+
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,7 +17,7 @@ use std::sync::LazyLock;
 use anyhow::{Context, Result, anyhow};
 use regex::Regex;
 
-use crate::access::Places;
+use crate::access::{Access, Places, access, parameters};
 use crate::deps::{Found, path_dependencies};
 use crate::lang::{BindingsCache, Held, Id, Key, Lang, Piece, Shapes, Site, Span};
 use crate::schema::Modules;
@@ -215,6 +217,12 @@ struct Scanner<'a> {
     function_reach: BTreeMap<String, Vec<At<'a>>>,
     start_reach: Vec<At<'a>>,
     cache: BindingsCache,
+    /// Who can call each Rust definition, and its number of parameters.
+    callable: RefCell<HashMap<Span, (Access, Option<usize>)>>,
+    /// The types of the Rust code, and the code of each field that holds a
+    /// function (see [`held`]).
+    types: OnceCell<held::Types<'a>>,
+    held_fields: RefCell<held::Fields<'a>>,
 }
 
 impl<'a> Scanner<'a> {
@@ -243,6 +251,9 @@ impl<'a> Scanner<'a> {
             function_reach: BTreeMap::new(),
             start_reach: Vec::new(),
             cache: RefCell::new(HashMap::new()),
+            callable: RefCell::new(HashMap::new()),
+            types: OnceCell::new(),
+            held_fields: RefCell::new(HashMap::new()),
         }
     }
 
@@ -302,20 +313,20 @@ impl<'a> Scanner<'a> {
     /// Whether `x.f(..)` in `file`, with this number of arguments (None: not
     /// known), can be a call of the Rust method `definition` of `to`, as rustc
     /// sees it (see [`crate::access`]): the scan does not know the type of `x`.
-    fn can_call(
-        &self,
-        file: usize,
-        arguments: Option<usize>,
-        to: usize,
-        definition: N,
-    ) -> bool {
+    fn can_call(&self, file: usize, arguments: Option<usize>, to: usize, definition: N) -> bool {
+        let (access, parameters) = *self
+            .callable
+            .borrow_mut()
+            .entry(span_of(to, definition))
+            .or_insert_with(|| (access(definition), parameters(definition)));
         let same_number = arguments
-            .zip(crate::access::parameters(definition))
+            .zip(parameters)
             .is_none_or(|(arguments, parameters)| arguments == parameters);
         same_number
-            && self.places.as_ref().is_none_or(|places| {
-                places.sees(file, to, crate::access::access(definition))
-            })
+            && self
+                .places
+                .as_ref()
+                .is_none_or(|places| places.sees(file, to, access))
     }
 
     /// Whether code in `file` can call the definition `definition` of `to`: a
@@ -728,14 +739,16 @@ impl<'a> Scanner<'a> {
 
     /// The names that a node calls or names, without going into the nodes that `stop`
     /// gives; of a Rust call, with its number of arguments when the scan knows it.
+    /// Then the code that its calls `(self.f)(..)` run (see [`held`]).
     fn references(
         &self,
         file: usize,
         node: N<'a>,
         stop: &dyn Fn(usize, N<'a>) -> bool,
-    ) -> HashSet<(Key, Option<usize>)> {
+    ) -> (HashSet<(Key, Option<usize>)>, Vec<At<'a>>) {
         let lang = self.langs[file];
         let mut out = HashSet::new();
+        let mut held = Vec::new();
         let mut todo = vec![node];
         let mut first = true;
         while let Some(current) = todo.pop() {
@@ -753,9 +766,12 @@ impl<'a> Scanner<'a> {
                 let arguments = crate::access::arguments(current);
                 out.extend(keys.into_iter().map(|key| (key, arguments)));
             }
+            if lang == Lang::Rust && current.kind() == "call_expression" {
+                held.extend(self.held_code(current).into_iter().flatten());
+            }
             todo.extend(current.children());
         }
-        out
+        (out, held)
     }
 
     /// The definitions that the roots name, and the ones those name, and so on.
@@ -768,12 +784,15 @@ impl<'a> Scanner<'a> {
                 continue;
             }
             out.push((file, node));
-            for (name, arguments) in self.references(file, node, stop) {
+            let (names, held) = self.references(file, node, stop);
+            todo.extend(held);
+            for (name, arguments) in names {
                 let named: Vec<At> = (self.definitions.get(&name).into_iter().flatten())
                     .filter(|&&(to, definition)| self.can_name(file, to, definition))
                     .copied()
                     .collect();
-                let can_call = |&(to, definition): &At| self.can_call(file, arguments, to, definition);
+                let can_call =
+                    |&(to, definition): &At| self.can_call(file, arguments, to, definition);
                 // `x.f()` can be a method of any type, also of a crate that the scan does
                 // not read. A name or a path that the scan finds is one of its functions.
                 let sure = matches!(name, Key::Method(_)) || named.iter().any(can_call);
@@ -1261,8 +1280,9 @@ pub(crate) fn scan(
             });
         }
     }
-    // A Rust call through a field that holds a function, `(ctx.save)(x)`: the scan
-    // does not follow it, so the code that it runs is not in the function. A closure
+    // A Rust call through a field that holds a function, `(ctx.save)(x)`: where the
+    // scan does not follow it (see [`held`]), the code that it runs is not in the
+    // function. A closure
     // called at once, `(|| ..)()`, and a name, `(h)(x)`, are read. The handler of
     // another function in the reach is not this function's code.
     let handler_spans: HashSet<(usize, usize, usize)> = s
@@ -1292,7 +1312,7 @@ pub(crate) fn scan(
                             }
                             up = p.parent();
                         }
-                        (call.kind() == "call_expression")
+                        (call.kind() == "call_expression" && s.held_code(call).is_none())
                             .then(|| (s.name(file), call.first_line(), inner.text()))
                     })
                     .collect::<Vec<_>>()

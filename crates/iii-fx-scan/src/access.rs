@@ -62,15 +62,16 @@ pub(crate) enum Access {
     Module,
 }
 
+pub(crate) fn is_inert(attribute: N) -> bool {
+    let path = text(attribute.named().first().copied()).replace(' ', "");
+    INERT.contains(&path.as_str())
+}
+
 /// The attributes of `item`, and of each item around it, are all in [`INERT`].
 pub(crate) fn inert(item: N) -> bool {
     let mut up = Some(item);
     while let Some(node) = up {
-        let known = attributes(node).into_iter().all(|attribute| {
-            let path = text(attribute.named().first().copied()).replace(' ', "");
-            INERT.contains(&path.as_str())
-        });
-        if !known {
+        if !attributes(node).into_iter().all(is_inert) {
             return false;
         }
         up = node.parent();

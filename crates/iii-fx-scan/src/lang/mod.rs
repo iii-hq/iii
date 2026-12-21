@@ -14,7 +14,9 @@ pub(crate) use javascript::string_value;
 pub(crate) use python::imports as python_imports;
 pub(crate) use python::nfkc as python_name;
 mod rust;
-pub(crate) use rust::{Piece, field_values, format_pieces, impl_trait_path, renames, typed_field};
+pub(crate) use rust::{
+    Piece, field_values, format_pieces, impl_of, impl_trait_path, renames, type_name, typed_field,
+};
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
