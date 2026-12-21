@@ -175,8 +175,9 @@ where
 /// a panicking test still releases it cleanly.
 static PORT_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Ports below the kernel's ephemeral range (32768+ by default), so no
-/// outgoing connection of any process can take one.
+/// Ports below the default ephemeral range (32768+ on Linux), so no
+/// outgoing connection takes one. Lock files stay in the temp dir on purpose:
+/// deleting a locked file would let two processes lock two files of one name.
 const PORT_RANGE: std::ops::Range<u16> = 20_000..30_000;
 
 /// Lock files that claim a port for the life of this test process.
