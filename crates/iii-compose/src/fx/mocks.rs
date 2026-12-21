@@ -87,7 +87,7 @@ pub struct Destination {
 }
 
 impl Destination {
-    fn of(mock: &Obj) -> Option<Destination> {
+    pub(super) fn of(mock: &Obj) -> Option<Destination> {
         Some(Destination {
             host: mock.get("host")?.as_str()?.to_lowercase(),
             port: port_of(mock.get("port")?)?,
@@ -96,7 +96,7 @@ impl Destination {
 }
 
 /// A port as Python's `int()` reads it: an integer, or its text.
-fn port_of(value: &Json) -> Option<u16> {
+pub(super) fn port_of(value: &Json) -> Option<u16> {
     let port = match value {
         Json::Number(number) => number.as_u64().and_then(|n| u16::try_from(n).ok()),
         Json::String(text) => text.trim().parse::<u16>().ok(),
@@ -118,6 +118,12 @@ pub fn check_mock(case: &str, mock: &Json) -> Result<(), FxError> {
         return bad("a mock must be an object.".into());
     };
     let kind = mock.get("type");
+    if kind.and_then(Json::as_str) == Some(super::postgres::TYPE) {
+        return bad(
+            "a `postgres` object is a fixture of the file, not a mock of a case. Put it in the list `fixtures` of cases.json."
+                .into(),
+        );
+    }
     let Some((name, needs)) = MOCK_TYPES
         .iter()
         .find(|(name, _)| kind.and_then(Json::as_str) == Some(*name))
@@ -1014,6 +1020,10 @@ mod tests {
         assert_eq!(
             refused(r#"{"type": "file"}"#),
             "case `c`: a `file` mock has no `path`."
+        );
+        assert_eq!(
+            refused(r#"{"type": "postgres", "host": "pg", "port": 5432}"#),
+            "case `c`: a `postgres` object is a fixture of the file, not a mock of a case. Put it in the list `fixtures` of cases.json."
         );
     }
 
