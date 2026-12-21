@@ -513,7 +513,8 @@ fn python_includes_groups_and_extras_are_read() {
 #[test]
 fn a_dependency_with_code_that_the_scan_does_not_read_is_no_silent_gap() {
     let base = base();
-    let cases: Vec<(&str, &str, &str, Vec<(&str, &str)>)> = vec![
+    type Files = Vec<(&'static str, &'static str)>;
+    let cases: Vec<(&str, &str, &str, Files)> = vec![
         (
             "vendored",
             "package.json",

@@ -532,7 +532,8 @@ fn requirement_files(dir: &Path, bound: &Path) -> Result<Vec<Declared>> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     // Each file, and (the file that names it, its line, the name) for a `-r` one.
-    let mut todo: VecDeque<(PathBuf, Option<(String, usize, String)>)> =
+    type NamedBy = Option<(String, usize, String)>;
+    let mut todo: VecDeque<(PathBuf, NamedBy)> =
         VecDeque::from([(dir.join("requirements.txt"), None)]);
     while let Some((file, named_by)) = todo.pop_front() {
         let broken = |(manifest, line, name): (String, usize, String), why: &str| Declared {
