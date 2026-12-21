@@ -1,0 +1,74 @@
+# A foreground worker for Expo
+
+This example lists the number of functions visible to the app. It registers a
+callback for changes and reads a fresh snapshot when the socket reconnects.
+Each foreground session has its own worker and callback name, so a second
+device or a slow disconnect cannot take over another session's callback.
+
+1. In a blank TypeScript Expo app, run `pnpm add iii-browser-sdk` and
+   `pnpm exec expo install expo-crypto`. To test a checkout, build
+   `iii-browser-sdk` and install its packed tarball instead.
+2. Copy [App.tsx](./App.tsx) and [foreground.ts](./foreground.ts) into the
+   app root. Replace the placeholder URL with the app's authorized `wss://`
+   worker listener. Never put a service credential into the bundle.
+3. Use a test namespace where this app may call `engine::functions::list`,
+   register its `mobile::refresh-*` callback, and observe
+   `engine::on-functions-changed`. Run the app on iOS and Android. Check
+   that updates become active, change a registration, and watch the count.
+   Repeat after losing the network and after backgrounding the app.
+
+Expo supplies the web globals used here. In bare React Native, check
+`WebSocket`, `URL`, `URLSearchParams`, `TextEncoder`, `TextDecoder`,
+`AbortController`, `Symbol.asyncIterator` and secure `crypto.getRandomValues`
+before loading the SDK. The example fills in missing randomness with
+`expo-crypto`. Use byte arrays or async iterables for binary data. Some native
+Blob implementations lack `stream()`.
+
+## Lifecycle and streams
+
+Use the cleanup returned by `foregroundWorker` as the effect cleanup. Network
+loss leaves retries and registration replay to the SDK. On background or
+unmount the helper aborts the session signal and shuts down the worker.
+An iOS `inactive` notification alone leaves it running. Ignore late results
+after abort. Shutdown rejects pending calls locally and cannot undo remote
+work. The OS may suspend the app before cleanup completes.
+
+Streams use separate sockets. Cancel streams your session still owns, including
+when an awaited pipe arrives after the session ended.
+
+```ts
+const { input, output } = await worker.pipe()
+const stop = () => {
+  void input.cancel()
+  void output.abort('session ended')
+}
+if (signal.aborted) {
+  stop()
+  return
+}
+signal.addEventListener('abort', stop, { once: true })
+try {
+  await output.write(new Uint8Array([1, 2, 3]))
+  await output.close()
+  const received = await input.bytes()
+  if (!signal.aborted) console.log(received.length)
+} finally {
+  signal.removeEventListener('abort', stop)
+  stop()
+}
+```
+
+[React Native 0.88.2](https://unpkg.com/react-native@0.88.2/Libraries/WebSocket/WebSocket.js)
+declares `bufferedAmount` but never sets it. On React Native sockets with no
+finite count, the SDK allows at most 1 MiB or 1,024 frames per writer, whichever
+comes first. Even awaited sends consume this allowance. There is no drain
+notification to restore it. A write that would exceed it fails with
+`STREAM_CLOSED` and aborts the channel before sending that write. For larger
+uploads use bounded parts and wait for the receiving function to acknowledge
+each part before starting the next.
+
+The same limits apply to **unread queued** frames per reader. Reading frees
+space. Overflow closes the socket and raises `STREAM_ABORTED` after the
+already queued frames. These limits cover channel payloads only. They cannot
+bound native buffers, the worker control socket, or data the app collects
+with `bytes()`. Consume large downloads incrementally with `for await`.

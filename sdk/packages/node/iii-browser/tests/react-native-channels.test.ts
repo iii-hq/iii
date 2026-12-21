@@ -1,0 +1,89 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { inputFromRef, outputFromRef } from '../src/call-streams'
+import { ABORT_CLOSE_CODE } from '../src/channels'
+import { FakeSocket, lastSocket, settle } from './observe-fake-engine'
+
+const binding = { wsBase: 'wss://example.test' }
+const ref = { channel_id: 'channel', access_key: 'sample' }
+const output = () => outputFromRef({ ...ref, direction: 'write' }, binding)
+const input = () => inputFromRef({ ...ref, direction: 'read' }, binding)
+const limit = 1024 * 1024
+
+// React Native 0.88 declares bufferedAmount but never assigns to it.
+class NativeSocket extends FakeSocket {
+  constructor(url: string) {
+    super(url)
+    Reflect.deleteProperty(this, 'bufferedAmount')
+    queueMicrotask(() => this.simulateOpen())
+  }
+}
+
+describe('React Native channel limits', () => {
+  beforeEach(() => {
+    vi.stubGlobal('navigator', { product: 'ReactNative' })
+    vi.stubGlobal('WebSocket', NativeSocket)
+  })
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('aborts before exceeding the unconfirmed byte limit, including UTF-8 JSON', async () => {
+    const out = output()
+    await out.write(new Uint8Array(limit - 4))
+    await out.send('é')
+    const ws = lastSocket()
+    expect(ws.sentRaw).toHaveLength(17)
+    await expect(out.write('x')).rejects.toMatchObject({ code: 'STREAM_CLOSED' })
+    await settle()
+    expect(ws.sentRaw).toHaveLength(17)
+    expect(ws.closeCode).toBe(ABORT_CLOSE_CODE)
+    ws.simulateClose(ABORT_CLOSE_CODE)
+    await expect(out.close()).rejects.toMatchObject({ code: 'STREAM_CLOSED' })
+  })
+
+  it('does not send a prefix of an oversized first write', async () => {
+    await expect(output().write(new Uint8Array(limit + 1))).rejects.toMatchObject({ code: 'STREAM_CLOSED' })
+    await settle()
+    expect(lastSocket().sentRaw).toHaveLength(0)
+    expect(lastSocket().closeCode).toBe(ABORT_CLOSE_CODE)
+    lastSocket().simulateClose(ABORT_CLOSE_CODE)
+  })
+
+  it('bounds tiny frames even when they carry no bytes', async () => {
+    const out = output()
+    for (let i = 0; i < 1024; i++) await out.write('')
+    await expect(out.write('')).rejects.toMatchObject({ code: 'STREAM_CLOSED' })
+    expect(lastSocket().sentRaw).toHaveLength(1024)
+    lastSocket().simulateClose(ABORT_CLOSE_CODE)
+  })
+
+  it('returns queue capacity as a slow reader consumes frames', async () => {
+    const stream = input()
+    const reader = stream[Symbol.asyncIterator]()
+    const first = reader.next()
+    await settle()
+    const ws = lastSocket()
+    ws.simulateMessage(new Uint8Array([1]).buffer)
+    ws.simulateMessage(new ArrayBuffer(limit))
+    expect((await first).value).toEqual(new Uint8Array([1]))
+    expect((await reader.next()).value.byteLength).toBe(limit)
+    ws.simulateMessage(new ArrayBuffer(limit))
+    ws.simulateClose()
+    expect((await reader.next()).value.byteLength).toBe(limit)
+    expect((await reader.next()).done).toBe(true)
+  })
+
+  it('stops a stalled reader and surfaces overflow after queued frames, even on a late clean close', async () => {
+    const reader = input().frames()
+    const first = reader.next()
+    await settle()
+    const ws = lastSocket()
+    ws.simulateMessage('first')
+    await first
+    ws.simulateMessage(new ArrayBuffer(limit - 1))
+    ws.simulateMessage('é')
+    ws.simulateMessage('late')
+    ws.simulateClose()
+    expect(ws.closeCode).toBe(ABORT_CLOSE_CODE)
+    expect((await reader.next()).value.type).toBe('binary')
+    await expect(reader.next()).rejects.toMatchObject({ code: 'STREAM_ABORTED' })
+  })
+})

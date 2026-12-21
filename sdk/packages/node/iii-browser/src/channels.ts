@@ -10,6 +10,7 @@
  */
 import { InvocationError, StreamAbortedError } from './errors'
 import type { StreamChannelRef } from './iii-types'
+import { CHANNEL_HIGH_WATER_BYTES, NativeChannelBudget } from './native-channel-budget'
 
 /**
  * Direction of a streaming channel endpoint. Mirrors the Rust SDK's
@@ -57,12 +58,6 @@ const CLOSE_DELAY_MS = 10
 export const ABORT_CLOSE_CODE = 4011
 /** A WebSocket close reason holds at most 123 bytes. */
 const MAX_CLOSE_REASON_BYTES = 123
-/**
- * A write resolves once the socket holds at most this many bytes not yet sent
- * (`bufferedAmount`). A browser socket has no write callback: this is its
- * backpressure, so a loop of awaited writes follows the reader's pace.
- */
-const WRITE_HIGH_WATER_BYTES = 1024 * 1024
 /** How often a write that waits for the socket to drain looks again. */
 const DRAIN_POLL_MS = 5
 
@@ -121,7 +116,8 @@ function socketErrorText(event: Event): string {
  * Write end of a channel. The socket opens on the first operation; what is
  * sent before it opens waits for it. Binary data goes out in 64 KiB frames,
  * text as one text frame, in order. A write resolves once the socket took the
- * frame and holds no more than {@link WRITE_HIGH_WATER_BYTES} unsent.
+ * frame and holds no more than {@link CHANNEL_HIGH_WATER_BYTES} unsent. On React
+ * Native without a drain signal the limit applies over the whole stream.
  * `close()` ends the stream cleanly (code 1000, after the socket drained and a
  * short flush delay); `abort()` closes with {@link ABORT_CLOSE_CODE}, which the
  * reader gets as an abort. Both open the socket first when it never opened, so
@@ -130,6 +126,7 @@ function socketErrorText(event: Event): string {
  */
 export class ChannelWriter {
   private ws: WebSocket | null = null
+  private budget?: NativeChannelBudget
   /** Settles `true` once the socket opened, `false` when it closed or failed first. */
   private opened: Promise<boolean> | null = null
   private closed: Promise<void> | null = null
@@ -147,6 +144,8 @@ export class ChannelWriter {
 
   /** Sends `data` in binary frames; resolves once the socket took the last one. */
   writeBinary(data: Uint8Array): Promise<void> {
+    const error = this.reserve(data, Math.max(1, Math.ceil(data.byteLength / FRAME_SIZE)))
+    if (error) return Promise.reject(error)
     if (data.byteLength <= FRAME_SIZE) return this.send(copyOf(data))
     const parts: Promise<void>[] = []
     for (let offset = 0; offset < data.byteLength; offset += FRAME_SIZE) {
@@ -157,7 +156,8 @@ export class ChannelWriter {
 
   /** Sends one text frame; resolves once the socket took it. */
   writeText(text: string): Promise<void> {
-    return this.send(text)
+    const error = this.reserve(text, 1)
+    return error ? Promise.reject(error) : this.send(text)
   }
 
   /** Ends the stream cleanly; resolves once the socket closed. */
@@ -174,10 +174,19 @@ export class ChannelWriter {
     return this.ending
   }
 
-  private send(data: ArrayBuffer | string): Promise<void> {
-    if (this.failure) return Promise.reject(this.failure)
-    if (this.ending) return Promise.reject(streamClosedError('the stream was already closed'))
+  // Check the entire write before copying or sending any of its frames.
+  private reserve(data: Uint8Array | string, frames: number): Error | undefined {
+    if (this.failure) return this.failure
+    if (this.ending) return streamClosedError('the stream was already closed')
     this.ensureConnected()
+    if (this.budget && !this.budget.reserve(data, frames)) {
+      const reason = 'React Native stream exceeded the unconfirmed write limit'
+      void this.abort(reason).catch(() => undefined)
+      return streamClosedError(reason)
+    }
+  }
+
+  private send(data: ArrayBuffer | string): Promise<void> {
     const run = this.tail.then(() => this.transmit(data))
     this.tail = run.catch(() => undefined)
     return run
@@ -194,7 +203,7 @@ export class ChannelWriter {
       throw streamClosedError(`the stream's connection failed: ${String(error)}`, error)
     }
     // The browser's backpressure: wait while the socket holds too much it has not sent yet.
-    while (ws.readyState === OPEN && ws.bufferedAmount > WRITE_HIGH_WATER_BYTES) await sleep(DRAIN_POLL_MS)
+    while (ws.readyState === OPEN && ws.bufferedAmount > CHANNEL_HIGH_WATER_BYTES) await sleep(DRAIN_POLL_MS)
     // A socket that closed with this frame still queued did not send it.
     if (ws.readyState !== OPEN && ws.bufferedAmount > 0) throw this.failure ?? this.closedError()
   }
@@ -220,6 +229,7 @@ export class ChannelWriter {
     const ws = new WebSocket(this.url)
     ws.binaryType = 'arraybuffer'
     this.ws = ws
+    this.budget = NativeChannelBudget.forSocket(ws)
     this.opened = new Promise<boolean>((resolve) => {
       ws.addEventListener('open', () => resolve(true))
       ws.addEventListener('close', () => resolve(false))
@@ -261,11 +271,12 @@ type ReaderItem = ChannelItem | null
  * with a {@link StreamAbortedError}, after the frames received before.
  *
  * A browser socket cannot be paused: the frames the engine sends are queued
- * here until they are read, however slow the reader (the Node SDK pauses its
- * socket above 512 KiB).
+ * here until they are read. React Native sockets without bufferedAmount
+ * abort on queue overflow (see NativeChannelBudget).
  */
 export class ChannelReader {
   private ws: WebSocket | null = null
+  private budget?: NativeChannelBudget
   private connected = false
   private closedLocally = false
   private ended = false
@@ -281,7 +292,10 @@ export class ChannelReader {
   /** The next frame; `null` at the end. Rejects with the abort once the frames before it were read. */
   next(): Promise<ReaderItem> {
     const item = this.queue.shift()
-    if (item) return Promise.resolve(item)
+    if (item) {
+      this.budget?.release(item.value)
+      return Promise.resolve(item)
+    }
     if (this.abortError) return Promise.reject(this.abortError)
     if (this.ended) return Promise.resolve(null)
     this.ensureConnected()
@@ -324,6 +338,7 @@ export class ChannelReader {
     const ws = new WebSocket(this.url)
     ws.binaryType = 'arraybuffer'
     this.ws = ws
+    this.budget = NativeChannelBudget.forSocket(ws)
 
     ws.addEventListener('message', (event: MessageEvent) => {
       if (this.ended) return
@@ -338,6 +353,13 @@ export class ChannelReader {
         const { resolve } = this.waiter
         this.waiter = null
         resolve(item)
+        return
+      }
+      if (this.budget && !this.budget.reserve(item.value)) {
+        const reason = 'React Native stream exceeded the read queue limit'
+        this.abortError = new StreamAbortedError(reason)
+        this.ended = true
+        ws.close(ABORT_CLOSE_CODE, reason)
         return
       }
       this.queue.push(item)
