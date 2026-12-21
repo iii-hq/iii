@@ -26,6 +26,8 @@ iii.registerFunction('hello::greet', async (input) => {
 const result = await iii.call({ function_id: 'hello::greet', payload: { name: 'world' } })
 ```
 
+For an Electron app, see the [desktop palette example](../iii-example/src/electron/README.md). It keeps the SDK in main and exposes typed app methods through an isolated preload.
+
 ## API
 
 | Operation                | Signature                                                                     | Description                                                     |
