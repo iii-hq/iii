@@ -1349,7 +1349,8 @@ mod tests {
         .write(
             "workers/web/pyproject.toml",
             &format!(
-                "[project]\ndependencies = [\"worker-clients @ file://{}\"]\n\
+                // A literal TOML string: a Windows path has `\`.
+                "[project]\ndependencies = ['worker-clients @ file://{}']\n\
                  [tool.uv.sources]\nworker-clients = {{ path = \"../../worker-clients/python\" }}\n",
                 tree.path("worker-clients/python").display()
             ),
