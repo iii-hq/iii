@@ -8,6 +8,7 @@ use std::io::IsTerminal;
 use std::time::Instant;
 
 use iii::protocol::DEFAULT_NAMESPACE;
+use iii::workers::sandbox::vm::WORKER_EXITED;
 use iii::workers::telemetry::collector::CLI_WORKER_NAME_PREFIX;
 use iii_sdk::protocol::CallRequest;
 use iii_sdk::{Error, IIIClient, InitOptions, WorkerIdentityMode, register_worker};
@@ -414,6 +415,23 @@ fn after_failed_lookup(error: Error) -> Result<(), Error> {
     }
 }
 
+/// The exit code of a call that the function failed: 1. For an error with the code
+/// `WORKER_EXITED` (what `sandbox::start` gives when its VM ends), the `exit_code` in `details`,
+/// else 128 plus its `signal`, as a shell gives for a process. The rule reads the error, not the
+/// function's name.
+fn remote_exit_code(code: &str, details: Option<&serde_json::Map<String, Value>>) -> i32 {
+    let field = |key: &str| {
+        details
+            .filter(|_| code == WORKER_EXITED)
+            .and_then(|details| details.get(key)?.as_i64())
+    };
+    match (field("exit_code"), field("signal")) {
+        (Some(code @ 1..=255), _) => code as i32,
+        (_, Some(signal @ 1..=127)) => 128 + signal as i32,
+        _ => 1,
+    }
+}
+
 /// Prints a failed call and turns it into this command's error. A function's own error goes to
 /// stderr as JSON, on one line when stderr is not a terminal so a caller can read it.
 fn report_call_error(error: Error) -> CallCliError {
@@ -424,6 +442,7 @@ fn report_call_error(error: Error) -> CallCliError {
             stacktrace,
             details,
         } => {
+            let exit_code = remote_exit_code(&code, details.as_deref());
             let mut err_obj = serde_json::json!({
                 "code": code,
                 "message": message,
@@ -437,12 +456,12 @@ fn report_call_error(error: Error) -> CallCliError {
             } else {
                 serde_json::to_string(&err_obj)
             };
-            // main.rs translates RemoteAlreadyReported into a silent exit(1).
+            // main.rs translates RemoteAlreadyReported into a silent exit with its code.
             eprintln!(
                 "Error: {}",
                 rendered.unwrap_or_else(|_| "(unserializable error body)".to_string())
             );
-            CallCliError::RemoteAlreadyReported
+            CallCliError::RemoteAlreadyReported(exit_code)
         }
         error => CallCliError::Other(map_call_error(error)),
     }
@@ -658,5 +677,26 @@ mod tests {
         as_developer_machine("false", || {
             assert!(cli_worker_metadata("call").is_none());
         });
+    }
+
+    /// A function's error exits 1; `WORKER_EXITED` exits with the VM's code, else 128 plus its
+    /// signal, and 1 when it gives neither in range.
+    #[test]
+    fn a_worker_exited_error_exits_with_the_vm_code_or_its_signal() {
+        let exit = |code: &str, details: Value| remote_exit_code(code, details.as_object());
+        assert_eq!(exit(WORKER_EXITED, json!({ "exit_code": 3 })), 3);
+        assert_eq!(exit(WORKER_EXITED, json!({ "exit_code": 137 })), 137);
+        assert_eq!(exit(WORKER_EXITED, json!({ "signal": 9 })), 137);
+        assert_eq!(
+            exit(WORKER_EXITED, json!({ "exit_code": 0, "signal": 15 })),
+            143
+        );
+        assert_eq!(exit(WORKER_EXITED, json!({ "exit_code": 256 })), 1);
+        assert_eq!(exit(WORKER_EXITED, json!({ "exit_code": -1 })), 1);
+        assert_eq!(exit(WORKER_EXITED, json!({ "signal": 0 })), 1);
+        assert_eq!(exit(WORKER_EXITED, json!({})), 1);
+        assert_eq!(exit(WORKER_EXITED, Value::Null), 1);
+        assert_eq!(exit("TIMED_OUT", json!({ "exit_code": 3 })), 1);
+        assert_eq!(exit("invocation_failed", Value::Null), 1);
     }
 }

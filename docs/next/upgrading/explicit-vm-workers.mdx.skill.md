@@ -381,7 +381,7 @@ See [Keep the data of migrated VMs](#keep-the-data-of-migrated-vms).
 | `SANDBOX_UNSUPPORTED_PLATFORM`      | A container whose `scripts.run` is `iii call sandbox::start`, on Windows. |
 | `SANDBOX_INVALID_REQUEST`           | `sandbox::build` or `sandbox::start` with a request that does not read, such as a hand-run `sandbox::start` without `build_id`, or `command=` on a package. |
 | `SANDBOX_CONTRACT_UNSUPPORTED`      | The adapter implements another major version of the sandbox contract. |
-| `WORKER_EXITED`                     | The VM that `sandbox::start` follows exited with another code than `0`, or on a signal. `iii call` exits with `1`. |
+| `WORKER_EXITED`                     | The VM that `sandbox::start` follows exited with another code than `0`, or on a signal. `iii call` exits with the VM's code, or with 128 plus the signal's number (else `1`). |
 | `BUILD_FAILED`                      | A first build or a package rebuild failed. Carries `{ code, message }`. |
 | `BUILD_INPUT_CHANGED`               | A build whose source was replaced while it built. Nothing is recorded. Build again. |
 | `TIMED_OUT`                         | A build that ran past `scripts.build_timeout`. The previous image stays. |

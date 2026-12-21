@@ -417,7 +417,7 @@ async fn a_reattached_vm_that_exits_by_itself_ends_the_call() {
         &["sandbox::start", "worker=api"],
     );
     let out = output(command).await;
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(3));
     assert!(
         text(&out.stderr).contains("WORKER_EXITED"),
         "{}",
@@ -426,15 +426,17 @@ async fn a_reattached_vm_that_exits_by_itself_ends_the_call() {
     assert_eq!(engine.seen.starts.load(Ordering::SeqCst), 1);
 }
 
+/// The VM's own code is the command's: Compose reads it from the exit status of `scripts.run`.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_vm_that_fails_makes_the_call_fail_with_its_code_in_the_message() {
+async fn a_vm_that_fails_makes_the_call_exit_with_its_code() {
     let engine = start().await;
     let (command, _cwd) = iii_call(&engine, "exit-3", &["sandbox::start", "worker=api"]);
     let out = output(command).await;
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(3));
     let stderr = text(&out.stderr);
     assert!(stderr.contains("WORKER_EXITED"), "{stderr}");
     assert!(stderr.contains("exited with code 3"), "{stderr}");
+    assert!(stderr.contains(r#""details":{"exit_code":3}"#), "{stderr}");
 }
 
 #[cfg(unix)]
