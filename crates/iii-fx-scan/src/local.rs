@@ -22,13 +22,14 @@
 //!             (also of a group), `project.dependencies` `name @ file:...`; and the
 //!             pyproject.toml of theirs
 //! not read    a registry, git or URL dependency, a packed one (`.tgz`, `.whl`), a dev
-//!             dependency, a folder in the worker folder (the worker's code), a package
-//!             of the SDK (by its own manifest) or of `fx::generate`
+//!             dependency, a folder in the worker folder (the worker's code), a folder
+//!             under a skipped folder (`vendor/`: third-party code), a package of the
+//!             SDK (by its own manifest) or of `fx::generate`
 //! refused     a folder out of the repository (also of a worker in no repository), through
-//!             a link out of it, not there, under a folder that the scan skips, with no
-//!             manifest of its language, a `workspace:` package that no workspace has, a
-//!             manifest that does not parse, past MOST_DEPENDENCIES; not when the manifest
-//!             names the SDK or `fx::generate`
+//!             a link out of it, not there, with no manifest of its language, a
+//!             `workspace:` package that no workspace has, a manifest that does not
+//!             parse, past MOST_DEPENDENCIES; not when the manifest names the SDK or
+//!             `fx::generate`
 //! ```
 
 use std::collections::{BTreeSet, VecDeque};
@@ -189,10 +190,8 @@ pub(crate) fn local_dependencies(folder: &Path) -> Result<Found> {
                 continue;
             }
             let prefix = relative(&worker, &real);
+            // Vendored code (`vendor/`, ...) is third-party code, as a registry package: not read.
             if skipped(&prefix) {
-                refuse(
-                    "it is under a folder that the scan does not read (`vendor`, `dist`, a hidden folder, ...)",
-                );
                 continue;
             }
             if real.starts_with(&worker) {

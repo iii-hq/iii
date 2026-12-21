@@ -18,10 +18,10 @@
 //!           package of `fx::generate` (`# iii:generated`), a package of the SDK
 //! bounded   each folder once; at most MOST_DEPENDENCIES folders
 //! refused   a path dependency out of the repository (also of a worker in no
-//!           repository), through a link out of it, under a skipped folder, with
-//!           no folder or no Cargo.toml there, with no `.rs` file that the scan
-//!           reads, or past MOST_DEPENDENCIES: the scan cannot read it. Not when
-//!           its name is a package of the SDK or of `fx::generate`
+//!           repository), through a link out of it, with no folder or no
+//!           Cargo.toml there, with no `.rs` file that the scan reads, or past
+//!           MOST_DEPENDENCIES: the scan cannot read it. Not when its name is a
+//!           package of the SDK or of `fx::generate`
 //! ```
 //!
 //! The repository is the nearest folder at or above the worker with a `.git`.
@@ -393,11 +393,8 @@ fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Found> {
             // Each edge, also to a crate that the scan does not read.
             uses.entry(dir.clone()).or_default().push(real.clone());
             let prefix = relative(&worker, &real);
+            // Vendored code (`vendor/`, ...) is third-party code, as a registry crate: not read.
             if skipped(&prefix) {
-                if !is_known {
-                    let why = "it is under a folder that the scan does not read (`vendor`, `examples`, a hidden folder, ...)";
-                    refused.push(refuse(key, &declared, why.to_string()));
-                }
                 continue;
             }
             // A package of `fx::generate` is known wherever it is: its manifest only is read.

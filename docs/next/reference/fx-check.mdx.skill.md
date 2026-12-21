@@ -179,12 +179,13 @@ function: its types, its calls, and its grade.
   `project.dependencies`; and those of the `pyproject.toml` of each one in turn; the scan reads the
   `.py` files of the package without `setup.py`, not a package in a folder below it. It does not
   read a dev dependency, a registry, git, or URL dependency, a packed one (`.tgz`, `.whl`, ...), a
-  package of the SDK (by the name in its own manifest), or a package of the library
-  [`worker-clients`](#the-library-worker-clients). At most 64 folders of Go, JavaScript, and Python.
+  package of the SDK (by the name in its own manifest), a package of the library
+  [`worker-clients`](#the-library-worker-clients), or a folder under a folder that the scan skips
+  (`vendor`, `dist`, a hidden folder, ...): vendored code is third-party code, as a registry
+  package. At most 64 folders of Go, JavaScript, and Python.
 - A local dependency that the scan cannot read makes each function of the worker unread, with an
   ERROR, in each language: a folder out of the repository of the worker (also of a worker in no
-  repository), through a link out of it, not there, under a folder that the scan does not read
-  (`vendor`, `dist`, `examples`, a hidden folder, ...), with no manifest of its language in the
+  repository), through a link out of it, not there, with no manifest of its language in the
   repository (`Cargo.toml`, `go.mod`, `package.json`, `pyproject.toml`, `setup.py`, or
   `setup.cfg`), with no file of its language that the scan reads (a package of built code only), a
   `workspace:` package that no workspace has, a manifest or a `-r` file that the scan cannot read
