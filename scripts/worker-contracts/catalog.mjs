@@ -42,6 +42,29 @@ function nullableValue(schema) {
   return alternatives.find((t) => t?.type !== 'null')
 }
 
+// SDK dispatch and remote errors can share the same error type and code.
+// In particular a local timeout tells us nothing about the worker's outcome.
+const reservedCodes = new Set([
+  'TIMEOUT',
+  'UNKNOWN',
+  'UNSUPPORTED',
+  'FORBIDDEN',
+  'UNAUTHENTICATED',
+  'STREAM_ABORTED',
+  'STREAM_CLOSED',
+  'STREAM_IN_USE',
+  'STREAM_NOT_ALLOWED',
+  'INVALID_ARGS',
+  'INVALID_FILTER',
+  'LOCAL_DEPTH_EXCEEDED',
+  'OBSERVER_NOT_ACTIVE',
+  'OBSERVE_REJECTED',
+  'OWNER_TIMEOUT',
+  'UNOBSERVED',
+  'FUNCTION_NAMESPACE_CONFLICT',
+  'WORKER_NAMESPACE_CONFLICT',
+])
+
 function project(entry, declare) {
   const { function_id: id, namespace, args_format: args, request_schema: request, response_schema: response } = entry
   if (Object.hasOwn(entry, 'error')) {
@@ -170,6 +193,7 @@ function project(entry, declare) {
       new Set(errors).size === errors.length,
     'Invalid error codes',
   )
+  requireShape(!errors.some((code) => reservedCodes.has(code)), 'Cannot declare a reserved error code')
   if (errors.length) declare(name + 'Failure')
   return { name, id, namespace, records, input, output, observe, options, errors: [...errors].sort() }
 }

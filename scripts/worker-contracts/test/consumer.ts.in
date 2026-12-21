@@ -2,7 +2,10 @@ import type { IIIClient, InputStream } from 'iii-sdk'
 import { ClipsOnReady, type ClipsOnReadyEvent, ClipsOpen, type ClipsOpenFailure } from './workers'
 
 export async function consume(client: IIIClient) {
-  client.registerFunction('app::accept', (event: ClipsOnReadyEvent) => event.input.labels)
+  client.registerFunction('app::accept', (value: unknown) => {
+    const event: ClipsOnReadyEvent = ClipsOnReady.event(value)
+    return event.input.labels
+  })
   const observer = ClipsOnReady.observe(client, 'app::accept', { folder: 'inbox' })
   try {
     const { audio, transcript } = await ClipsOpen.call(client, { clip_id: 'one', preview: null })

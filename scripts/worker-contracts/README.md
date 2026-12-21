@@ -31,10 +31,10 @@ Both use type-only imports. Register a target before observing, retain the SDK
 handle and dispose it when your app stops listening.
 
 ```ts
-import { ClipsOnReady, type ClipsOnReadyEvent, ClipsOpen } from './dist/workers'
+import { ClipsOnReady, ClipsOpen } from './dist/workers'
 
-client.registerFunction('app::accept', (event: ClipsOnReadyEvent) => {
-  return event.input.labels
+client.registerFunction('app::accept', (value: unknown) => {
+  return ClipsOnReady.event(value).input.labels
 })
 const subscription = ClipsOnReady.observe(client, 'app::accept', { folder: 'inbox' })
 await subscription.ready()
@@ -66,7 +66,14 @@ val reader = worker.reader(clip.audio)
 val subscription = ClipsOnReady.observe(worker, "app::accept", ClipsOnReadyArgs("inbox"))
 ```
 
-Decode the target's payload as `ClipsOnReadyEvent`. Its `input` is the event.
+For native targets, decode the payload as `ClipsOnReadyEvent`. Its `input` is the event.
+The native decoders and TypeScript `ClipsOnReady.event(value)` check the delivered
+function ID, namespace, success status and presence of input. An observer
+registration hook can change the source. A different source fails this check
+even if its payload looks identical. Keep the deployed schema aligned with the
+catalog. TypeScript trusts the matched source's input shape. These checks do
+not authenticate a caller or validate arbitrary direct calls to the target.
+
 `ClipsOpen.failure(error)` returns a known code or nil/null. Rethrow unhandled
 errors so cancellation and transport failures reach the caller.
 
@@ -98,8 +105,11 @@ errors so cancellation and transport failures reach the caller.
   input only and use `args_format` for observer arguments. Requests containing
   streams omit observation helpers because delivery redacts streams.
 - The optional `x-iii-error-codes` response schema annotation is specific to this
-  tool. It lists uppercase codes for the generated failure classifier. Calls
-  propagate the original SDK error. The engine does not enforce this list.
+  tool. Use distinct uppercase application codes. The generator rejects reserved
+  runtime codes such as `TIMEOUT` and `STREAM_ABORTED` because the SDK can raise
+  them directly. A timeout leaves the worker's outcome unknown. The helper
+  classifies codes only. Calls propagate the original SDK error and the engine
+  does not enforce the annotation.
 
 ## Verify
 

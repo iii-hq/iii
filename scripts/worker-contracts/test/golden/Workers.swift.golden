@@ -13,6 +13,20 @@ nonisolated struct ClipsOnReadyArgs: Codable, Sendable {
 
 nonisolated struct ClipsOnReadyEvent: Decodable, Sendable {
     let input: ClipsOnReadyInput
+
+    private enum Keys: String, CodingKey { case function_id, namespace, status, input }
+
+    init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: Keys.self)
+        guard try fields.decode(String.self, forKey: .function_id) == "clips::on-ready",
+              try fields.decode(String.self, forKey: .namespace) == "default",
+              try fields.decode(String.self, forKey: .status) == "success" else {
+            throw DecodingError.dataCorrupted(.init(
+                codingPath: decoder.codingPath, debugDescription: "Unexpected observation for clips::on-ready"
+            ))
+        }
+        input = try fields.decode(ClipsOnReadyInput.self, forKey: .input)
+    }
 }
 
 nonisolated enum ClipsOnReady {

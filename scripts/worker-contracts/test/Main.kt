@@ -14,8 +14,13 @@ suspend fun main() {
     }
     check(ClipsOpen.failure(IiiException("UNKNOWN")) == null)
     ClipsOnReady.observe(worker, "app::accept", ClipsOnReadyArgs("inbox"))
-    val event = III.json.decodeFromString<ClipsOnReadyEvent>(
-        """{"input":{"clip_id":"one","labels":["ready"]},"status":"success"}"""
-    )
+    fun decodeEvent(source: String, namespace: String, status: String) =
+        III.json.decodeFromString<ClipsOnReadyEvent>(
+            """{"function_id":"$source","namespace":"$namespace","status":"$status","input":{"clip_id":"one","labels":["ready"]}}"""
+        )
+    val event = decodeEvent("clips::on-ready", "default", "success")
     check(event.input.clip_id == "one" && event.input.labels == listOf("ready"))
+    check(runCatching { decodeEvent("clips::other", "default", "success") }.isFailure)
+    check(runCatching { decodeEvent("clips::on-ready", "other", "success") }.isFailure)
+    check(runCatching { decodeEvent("clips::on-ready", "default", "error") }.isFailure)
 }

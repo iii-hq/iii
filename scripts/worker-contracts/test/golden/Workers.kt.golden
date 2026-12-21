@@ -15,7 +15,18 @@ import kotlinx.serialization.json.encodeToJsonElement
     val `folder`: String,
 )
 
-@Serializable data class ClipsOnReadyEvent(val input: ClipsOnReadyInput)
+@Serializable class ClipsOnReadyEvent(
+    private val function_id: String,
+    private val namespace: String,
+    private val status: String,
+    val input: ClipsOnReadyInput,
+) {
+    init {
+        require(function_id == "clips::on-ready" && namespace == "default" && status == "success") {
+            "Unexpected observation for clips::on-ready"
+        }
+    }
+}
 
 object ClipsOnReady {
     fun observe(worker: Worker, target: String, args: ClipsOnReadyArgs): Observer =

@@ -47,7 +47,23 @@ function swiftFunction({ name, id, namespace, records, input, output, observe, o
     }`)
   }
   if (observe) {
-    parts.push(`struct ${name}Event: Decodable, Sendable {\n    let input: ${type(input, true)}\n}`)
+    parts.push(`struct ${name}Event: Decodable, Sendable {
+    let input: ${type(input, true)}
+
+    private enum Keys: String, CodingKey { case function_id, namespace, status, input }
+
+    init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: Keys.self)
+        guard try fields.decode(String.self, forKey: .function_id) == "${id}",
+              try fields.decode(String.self, forKey: .namespace) == "${namespace}",
+              try fields.decode(String.self, forKey: .status) == "success" else {
+            throw DecodingError.dataCorrupted(.init(
+                codingPath: decoder.codingPath, debugDescription: "Unexpected observation for ${id}"
+            ))
+        }
+        input = try fields.decode(${type(input, true)}.self, forKey: .input)
+    }
+}`)
     methods.push(`    static func observe(_ worker: Worker, target: String${options ? ', args: ' + options.name : ''}) throws -> Observer {
         try worker.observe(
             "${id}", namespace: "${namespace}",${options ? '\n            args: String(decoding: JSONEncoder().encode(args), as: UTF8.self),' : ''}
@@ -75,7 +91,18 @@ function kotlinFunction({ name, id, namespace, records, input, output, observe, 
     }`)
   }
   if (observe) {
-    parts.push(`@Serializable data class ${name}Event(val input: ${type(input, false)})`)
+    parts.push(`@Serializable class ${name}Event(
+    private val function_id: String,
+    private val namespace: String,
+    private val status: String,
+    val input: ${type(input, false)},
+) {
+    init {
+        require(function_id == "${id}" && namespace == "${namespace}" && status == "success") {
+            "Unexpected observation for ${id}"
+        }
+    }
+}`)
     methods.push(`    fun observe(worker: Worker, target: String${options ? ', args: ' + options.name : ''}): Observer =
         worker.observe(
             "${id}", target, namespace = "${namespace}",${options ? '\n            args = III.json.encodeToJsonElement(args),' : ''}

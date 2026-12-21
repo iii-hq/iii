@@ -44,6 +44,16 @@ ${errors.map((code) => `      case '${code}':`).join('\n')}
   }
   if (observe) {
     parts.push(`export type ${name}Event = Required<Pick<SDK.Observed<${type(input)}>, 'input'>>`)
+    methods.push(`  event(value: unknown): ${name}Event {
+    if (!value || typeof value !== 'object' ||
+        !('function_id' in value) || value.function_id !== '${id}' ||
+        !('namespace' in value) || value.namespace !== '${namespace}' ||
+        !('status' in value) || value.status !== 'success' ||
+        !('input' in value) || value.input == null) {
+      throw new TypeError('Unexpected observation for ${id}')
+    }
+    return { input: value.input as ${type(input)} }
+  },`)
     methods.push(`  observe(client: Client, target: string${options ? `, args: ${type(options)}` : ''}): SDK.ObserverHandle {
     return client.observe({ ${route}, capture: ['input']${options ? ', args' : ''} }, target)
   },`)

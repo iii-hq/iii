@@ -141,6 +141,35 @@ test('distinguish optional records from streams and reject ambiguous schema wrap
   assert.throws(() => catalog(batch), /Only optional properties may be nullable/)
 })
 
+test('keep SDK failures out of worker classifiers', () => {
+  for (const code of ['TIMEOUT', 'UNKNOWN', 'STREAM_ABORTED', 'LOCAL_DEPTH_EXCEEDED', 'FORBIDDEN']) {
+    const batch = clips()
+    batch.functions[0].response_schema['x-iii-error-codes'].push(code)
+    assert.throws(() => catalog(batch), /reserved error code/)
+  }
+})
+
+test('check the delivered observation before exposing typed input', async (t) => {
+  const { dir } = generate(t)
+  const input = { clip_id: 'one', labels: ['inbox'] }
+  const event = { function_id: 'clips::on-ready', namespace: 'default', status: 'success', input }
+  for (const file of ['workers.ts', 'workers.browser.ts']) {
+    const { ClipsOnReady } = await import(join(dir, file))
+    assert.equal(ClipsOnReady.event(event).input, input)
+    for (const wrong of [
+      { ...event, function_id: 'clips::other' },
+      { ...event, namespace: 'other' },
+      { ...event, status: 'error' },
+      { ...event, input: null },
+      { ...event, input: undefined },
+      { input },
+      null,
+    ]) {
+      assert.throws(() => ClipsOnReady.event(wrong), /Unexpected observation/)
+    }
+  }
+})
+
 test('never type observed streams as live handles', (t) => {
   const batch = clips()
   const open = batch.functions[0]

@@ -15,6 +15,16 @@ export type ClipsOnReadyArgs = {
 export type ClipsOnReadyEvent = Required<Pick<SDK.Observed<ClipsOnReadyInput>, 'input'>>
 
 export const ClipsOnReady = {
+  event(value: unknown): ClipsOnReadyEvent {
+    if (!value || typeof value !== 'object' ||
+        !('function_id' in value) || value.function_id !== 'clips::on-ready' ||
+        !('namespace' in value) || value.namespace !== 'default' ||
+        !('status' in value) || value.status !== 'success' ||
+        !('input' in value) || value.input == null) {
+      throw new TypeError('Unexpected observation for clips::on-ready')
+    }
+    return { input: value.input as ClipsOnReadyInput }
+  },
   observe(client: Client, target: string, args: ClipsOnReadyArgs): SDK.ObserverHandle {
     return client.observe({ function_id: 'clips::on-ready', namespace: 'default', capture: ['input'], args }, target)
   },
