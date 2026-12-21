@@ -519,7 +519,7 @@ fn interface_functions(checked: &Checked) -> Vec<FunctionResult> {
                 cases: 0,
                 stopped: false,
                 not_reached: json!({}),
-                not_seen: Vec::new(),
+                not_seen: list::not_seen_of(entry).into_iter().collect(),
             })
         })
         .collect()

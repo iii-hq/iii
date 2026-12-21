@@ -13,7 +13,9 @@ use iii_fx_scan::{Derived, START};
 use indexmap::{IndexMap, IndexSet};
 
 use super::json::{Json, Obj, dumps_sorted};
-use super::judge::{Found, Thing, calls_of, does, kind_of, named, not_seen, reads_of, visible};
+use super::judge::{
+    Found, Thing, calls_of, does, flat, kind_of, named, not_seen, reads_of, visible,
+};
 use super::run::{Coverage, Plan, RunResult, spans};
 use crate::fx_obj;
 
@@ -246,6 +248,17 @@ fn own_items(data: &Obj) -> Vec<Obj> {
 /// (`from`, or `by` in the format before `from`).
 fn is_own(item: &Obj) -> bool {
     !item.contains_key("from") && !item.contains_key("by")
+}
+
+/// What the check cannot see of an entry of an `interface.json`: the texts of
+/// [`not_seen`] for its own items, each one once.
+pub(super) fn not_seen_of(entry: &Obj) -> IndexSet<String> {
+    effects_of(entry)
+        .iter()
+        .filter_map(Json::as_obj)
+        .filter(|item| is_own(item))
+        .filter_map(|item| not_seen(&flat(item)))
+        .collect()
 }
 
 /// The functions of the worker: each one of the catalog (it registered them),
@@ -598,8 +611,9 @@ pub fn interface_of(
 
 /// The interface `committed` with each `from` item made again from `files`,
 /// the `interface.json` of the other workers. The own items, the grades and
-/// each other key stay as `committed` has them: no case runs. Returns the
-/// interface and its warnings.
+/// each other key stay as `committed` has them: no case runs. One grade goes
+/// down: an old `confirmed` of a function with a `not_seen` is `declared`, as
+/// in a run. Returns the interface and its warnings.
 ///
 /// The functions that the engine hosts are not known with no run: a call to
 /// a function that no file has, and that has no `from` item in `committed`,
@@ -609,10 +623,13 @@ pub fn relink(committed: &Obj, files: &IndexMap<String, Obj>) -> Option<(Obj, Ve
     let own: IndexMap<String, (Json, Vec<Obj>)> = entries_of(committed)
         .filter_map(|entry| {
             let id = entry.get("id")?.as_str()?;
-            let grade = entry
+            let mut grade = entry
                 .get("grade")
                 .cloned()
                 .unwrap_or_else(|| "unknown".into());
+            if grade.as_str() == Some("confirmed") && !not_seen_of(entry).is_empty() {
+                grade = "declared".into();
+            }
             let items = effects_of(entry)
                 .iter()
                 .filter_map(Json::as_obj)
@@ -668,6 +685,9 @@ pub fn relink(committed: &Obj, files: &IndexMap<String, Obj>) -> Option<(Obj, Ve
                 }
             }
             let mut entry = entry.clone();
+            if let Some(grade) = entry.get_mut("grade") {
+                *grade = own[id].0.clone();
+            }
             let effects = merged(effects).into_iter().map(Json::Object).collect();
             entry.insert("effects".into(), Json::Array(effects));
             Json::Object(entry)
