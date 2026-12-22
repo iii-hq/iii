@@ -12,7 +12,7 @@
 //!                               in the builder VM (super::builder)
 //!                               (no coverage: cargo build --release --bin <bin>)
 //!  go, deploy: binary           go build -cover, in a copy of the source        the binary
-//!                               (no coverage: go build, in the folder)
+//!                               (no coverage: go build, in the copy)
 //!  deploy: binary, no source    none: the binary beside the manifest            the binary
 //!  javascript, typescript,      none                                            the source files
 //!  python
@@ -25,10 +25,9 @@
 //!
 //! ```text
 //!  <temp>/build/<name>/            the Go binary; the Rust binary from the builder VM
-//!                      src/        the copy of the Go source, with no library
-//!                      root/<path of the worker in the project>/  the copy of the Go
-//!                      root/worker-clients/go/                    source, and the
-//!                                  library at its place: a relative `replace` resolves
+//!                      root/<path on the host>/  the copy of the Go source, of its
+//!                                  local modules and of the library: a relative
+//!                                  `replace` resolves, and go reads no other file
 //!  <temp>/logs/build-<name>.log    the output of each step
 //! ```
 //!
@@ -43,8 +42,11 @@ use std::process::Stdio;
 
 use iii_fx_coverage::{BuildAdditions, BuildFile, Tool, build_additions};
 
-use super::builder::{GUEST_BUILD, GUEST_TARGET, guest_join, guest_path};
+use super::builder::{GUEST_BUILD, GUEST_TARGET, guest_join, guest_path, slash_path};
 use super::env::{BuildEnv, go_env};
+use super::gate::{Gate, read_config, read_text};
+use super::includes::{Refused, repository};
+use super::source::{lexical, links_not_uploaded, relative};
 use crate::process::{Outcome, Supervised, spawn_supervised};
 use crate::vm_call::WORKER_CLIENTS_DIR as LIBRARY;
 
@@ -234,14 +236,10 @@ pub struct Plan {
     pub build: PathBuf,
     /// Folders to make, in order.
     pub dirs: Vec<PathBuf>,
-    /// Go with coverage: the source is copied into this folder.
+    /// Go: the copy of the source, which the build reads ([`copy_go`]).
     pub copy: Option<PathBuf>,
-    /// Go with coverage and a library: `worker-clients/go`, and its copy
-    /// beside the copy of the source, at the same relative place.
+    /// Go with a library: `worker-clients/go`, and its copy.
     pub library: Option<(PathBuf, PathBuf)>,
-    /// Go with coverage and a library, when the copy cannot keep the place of
-    /// the worker in the project: why, for the message of a failed step.
-    pub lost_place: Option<String>,
     /// Files to write after the copy, each into its folder.
     pub files: Vec<(PathBuf, BuildFile)>,
     pub steps: Vec<Command>,
@@ -268,6 +266,12 @@ pub struct Built {
     /// The image of the worker's VM, when the build gives one: the image of
     /// the builder of a Rust worker.
     pub image: Option<String>,
+    /// Rust: the paths of the project that rustc read, as its `.d` files have them.
+    pub reads: Vec<PathBuf>,
+    /// What may go to the VM: each one of `files`.
+    pub gate: Gate,
+    /// Source and Go: the links of the worker folder that the upload leaves out.
+    pub refused: Vec<Refused>,
 }
 
 /// What the read of the coverage needs ([`iii_fx_coverage::HostCoverage::new`]).
@@ -346,7 +350,6 @@ pub(crate) fn plan_with(
         dirs: Vec::new(),
         copy: None,
         library: None,
-        lost_place: None,
         files: Vec::new(),
         steps: Vec::new(),
         binary: None,
@@ -496,72 +499,64 @@ fn go(plan: &mut Plan, host: Host, request: &Request, bin: &str) {
     plan.kind = Kind::Go;
     plan.needs.push(Need::Program("go"));
     plan.dirs.push(build.clone());
-    let env = vec![
-        ("CGO_ENABLED".to_string(), "0".to_string()),
-        ("GOOS".to_string(), "linux".to_string()),
-        ("GOARCH".to_string(), host.guest.goarch().to_string()),
-    ];
+    let folder = fs::canonicalize(&request.folder).unwrap_or_else(|_| request.folder.clone());
+    let work = go_work(&folder).map(|work| path_text(&go_place(&build, &work)));
+    let env = [
+        ("CGO_ENABLED", "0"),
+        ("GOOS", "linux"),
+        ("GOARCH", host.guest.goarch()),
+        // Go reads the copy, whatever the environment and the `go env -w` of the host name:
+        // another workspace, or `-modfile` and `-overlay` in `GOFLAGS`. An empty value is no value.
+        ("GOWORK", work.as_deref().unwrap_or("off")),
+        ("GO111MODULE", "on"),
+        ("GOFLAGS", "-buildvcs=false"),
+    ]
+    .map(|(name, value)| (name.to_string(), value.to_string()))
+    .to_vec();
+    let source = go_place(&build, &folder);
+    if let Some(library) = &request.library {
+        let place = go_place(&build, &library.project.join(LIBRARY).join("go"));
+        plan.library = Some((library.folder.join("go"), place));
+    }
     let additions = request
         .coverage
         .then(|| build_additions(Tool::GoCover, &build, bin))
         .flatten();
-    if let Some(BuildAdditions::Go(additions)) = additions {
-        // A copy of the source with one more file: the worker's folder does not change.
-        // With the library, the copy and `worker-clients/go` keep their places in
-        // the project. Known limit: another relative `replace` points outside it.
-        let source = match &request.library {
-            None => build.join("src"),
-            Some(library) => match place_in(&request.folder, &library.project) {
-                Some(place) => {
-                    let root = build.join("root");
-                    plan.library = Some((library.folder.join("go"), root.join(LIBRARY).join("go")));
-                    root.join(place)
-                }
-                None => {
-                    plan.lost_place = Some(format!(
-                        "The copy for the coverage cannot keep the place of {} in the project {}: a relative `replace` to `{LIBRARY}/go` does not resolve in it.",
-                        request.folder.display(),
-                        library.project.display()
-                    ));
-                    build.join("src")
-                }
-            },
-        };
+    let mut args = if let Some(BuildAdditions::Go(additions)) = additions {
+        // One more file in the copy: the worker's folder does not change.
         plan.tool = Some(Tool::GoCover);
-        plan.copy = Some(source.clone());
         plan.files.push((source.clone(), additions.file.clone()));
-        // `go build <flags> -o <binary> .`: the tags after `build`.
-        let mut args = additions.command(&binary);
-        args.splice(2..2, request.tag_options());
-        plan.steps.push(Command {
-            args,
-            cwd: source,
-            env,
-            stdout: None,
-        });
+        additions.command(&binary)
     } else {
-        let mut args = vec!["go".to_string(), "build".to_string()];
-        args.extend(request.tag_options());
-        args.extend(["-o".to_string(), path_text(&binary), ".".to_string()]);
-        plan.steps.push(Command {
-            args,
-            cwd: request.folder.clone(),
-            env,
-            stdout: None,
-        });
-    }
+        ["go", "build", "-o", &path_text(&binary), "."]
+            .map(str::to_string)
+            .to_vec()
+    };
+    // The stamp of the version runs git, or hg, in the folder of the source: the config of a
+    // repository can name programs. The tags after `build`.
+    let options = std::iter::once("-buildvcs=false".to_string()).chain(request.tag_options());
+    args.splice(2..2, options);
+    plan.steps.push(Command {
+        args,
+        cwd: source.clone(),
+        env,
+        stdout: None,
+    });
+    plan.copy = Some(source);
     plan.binary = Some(binary);
 }
 
-/// The place of a worker folder in its project, as plain parts. None for a
-/// folder outside the project, or in its library.
-fn place_in(folder: &Path, project: &Path) -> Option<PathBuf> {
-    use std::path::Component;
-    let place = folder.strip_prefix(project).ok()?;
-    let plain = place
-        .components()
-        .all(|part| matches!(part, Component::Normal(_)));
-    (plain && !place.starts_with(LIBRARY)).then(|| place.to_path_buf())
+/// The nearest `go.work` of the worker in `folder`, a canonical path, in its repository.
+fn go_work(folder: &Path) -> Option<PathBuf> {
+    let bound = repository(folder).unwrap_or(folder);
+    let mut above = folder.ancestors().take_while(|dir| dir.starts_with(bound));
+    above.find_map(|dir| Some(dir.join("go.work")).filter(|work| work.is_file()))
+}
+
+/// Where the Go build in `build` has the copy of the host path `path`: under one root, so a
+/// relative path between two folders resolves as on the host.
+fn go_place(build: &Path, path: &Path) -> PathBuf {
+    build.join("root").join(slash_path(&lexical(path)))
 }
 
 /// The program of a prebuilt worker: `bin`, a path under its folder with no
@@ -610,7 +605,7 @@ pub async fn build(host: Host, request: &Request, temp: &Path) -> Result<Built, 
         return Err(log.error(BuildErrorKind::Worker, message));
     }
     preflight(&plan, &request.name).map_err(|m| log.error(BuildErrorKind::Tools, m))?;
-    prepare(&plan, &request.folder)
+    let mut refused = prepare(&plan, &request.folder)
         .await
         .map_err(|m| log.error(BuildErrorKind::Failed, m))?;
     let env = go_env(std::env::vars_os());
@@ -618,8 +613,8 @@ pub async fn build(host: Host, request: &Request, temp: &Path) -> Result<Built, 
         if let Err(message) = log.run(step, &env).await {
             let mut message = lock_message(step, &tail(&log.path)).unwrap_or(message);
             message = env.said(message, &log.path);
-            if let Some(lost) = &plan.lost_place {
-                message = format!("{message} {lost}");
+            if let Some(links) = links_not_uploaded(&request.folder, &refused) {
+                message = format!("{message} {links}");
             }
             return Err(log.error(BuildErrorKind::Failed, message));
         }
@@ -630,27 +625,45 @@ pub async fn build(host: Host, request: &Request, temp: &Path) -> Result<Built, 
         }
         _ => plan.binary.clone(),
     };
+    let unread = |error: String| {
+        let folder = request.folder.display();
+        log.error(
+            BuildErrorKind::Failed,
+            format!("cannot list {folder}: {error}"),
+        )
+    };
+    let mut gate = Gate::of(&request.folder).map_err(|error| unread(error.to_string()))?;
     let (root, files) = match &binary {
         Some(binary) => {
-            if plan.kind != Kind::Binary {
+            let passed = if plan.kind == Kind::Binary {
+                gate.pass_named(binary)
+            } else {
                 is_program_for(binary, host.guest)
                     .map_err(|m| log.error(BuildErrorKind::Failed, m))?;
-            }
+                gate.pass_own(&plan.build, binary)
+            };
+            passed.map_err(|why| {
+                let message = format!("the check does not use {}: {why}.", binary.display());
+                log.error(BuildErrorKind::Worker, message)
+            })?;
             let root = binary.parent().unwrap_or(Path::new("/")).to_path_buf();
             (root, vec![binary.clone()])
         }
         None => {
             let folder = request.folder.clone();
-            let files = tokio::task::spawn_blocking(move || source_files(&folder))
+            let library = request
+                .library
+                .as_ref()
+                .map(|library| library.folder.clone());
+            let walk = move || {
+                let files = gate.walk(&folder, true, library.as_deref(), &mut refused)?;
+                Ok::<_, std::io::Error>((gate, files, refused))
+            };
+            let walked = tokio::task::spawn_blocking(walk)
                 .await
-                .map_err(|e| e.to_string())
-                .and_then(|files| files.map_err(|e| e.to_string()))
-                .map_err(|e| {
-                    log.error(
-                        BuildErrorKind::Failed,
-                        format!("cannot list {}: {e}", request.folder.display()),
-                    )
-                })?;
+                .map_err(|error| unread(error.to_string()))?;
+            let files;
+            (gate, files, refused) = walked.map_err(|error| unread(error.to_string()))?;
             (request.folder.clone(), files)
         }
     };
@@ -669,6 +682,9 @@ pub async fn build(host: Host, request: &Request, temp: &Path) -> Result<Built, 
         coverage,
         log: log.path,
         image: None,
+        reads: Vec::new(),
+        gate,
+        refused,
     })
 }
 
@@ -753,52 +769,183 @@ fn is_executable(file: &Path) -> bool {
     file.is_file()
 }
 
-/// Makes the folders, the Go copy and the added files.
-async fn prepare(plan: &Plan, folder: &Path) -> Result<(), String> {
+/// Makes the folders, the Go copy and the added files. Gives the links that the copy leaves out.
+async fn prepare(plan: &Plan, folder: &Path) -> Result<Vec<Refused>, String> {
     let plan = plan.clone();
     let folder = folder.to_path_buf();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
+    tokio::task::spawn_blocking(move || -> Result<Vec<Refused>, String> {
         for dir in &plan.dirs {
             fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
         }
-        // The source, then the library when the project has its Go folder.
-        let mut copies: Vec<(&Path, &Path)> = plan
-            .copy
-            .iter()
-            .map(|copy| (folder.as_path(), copy.as_path()))
-            .collect();
-        copies.extend(
-            plan.library
-                .iter()
-                .filter(|(from, _)| from.is_dir())
-                .map(|(from, to)| (from.as_path(), to.as_path())),
-        );
-        for (from, to) in copies {
-            copy_source(from, to)
-                .map_err(|e| format!("cannot copy {} to {}: {e}", from.display(), to.display()))?;
-        }
+        let refused = match plan.copy {
+            Some(_) => copy_go(&plan, &folder)
+                .map_err(|e| format!("cannot copy {}: {e}", folder.display()))?,
+            None => Vec::new(),
+        };
         for (dir, file) in &plan.files {
             file.write(dir)
                 .map_err(|e| format!("cannot write {} in {}: {e}", file.name, dir.display()))?;
         }
-        Ok(())
+        Ok(refused)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Copies what the build of the Go worker in `folder` reads, each folder to its [`go_place`],
+/// made new: the worker, the local modules that its `go.mod` and its `go.work` name, and the
+/// library. Gives the links that it leaves out.
+fn copy_go(plan: &Plan, folder: &Path) -> std::io::Result<Vec<Refused>> {
+    let root = plan.build.join("root");
+    if root.exists() {
+        fs::remove_dir_all(&root)?;
+    }
+    let mut refused = Vec::new();
+    let mut gate = Gate::of(folder)?;
+    let folder = gate.folder().to_path_buf();
+    let place = |path: &Path| go_place(&plan.build, path);
+    // Each folder, and its copy.
+    let mut folders = vec![(folder.clone(), place(&folder))];
+    let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
+    // The modules of the build: go reads the `replace` of each one, and of no other.
+    let mut manifests = vec![folder.join("go.mod")];
+    if let Some(work) = go_work(&folder) {
+        for file in [work.clone(), work.with_extension("work.sum")] {
+            if !file.is_file() {
+                continue;
+            }
+            match gate.pass_config(&file, &file) {
+                Ok(()) => files.push((file.clone(), place(&file))),
+                Err(why) => refused.push(named(&folder, &file, why)),
+            }
+        }
+        manifests.push(work);
+    }
+    // The copy of each manifest has the text that is read here.
+    let mut texts = Vec::new();
+    let mut next = 0;
+    while let Some(manifest) = manifests.get(next).cloned() {
+        next += 1;
+        let work = manifest.ends_with("go.work");
+        let text = match work {
+            true => read_config(&folder, &manifest),
+            false => read_text(&manifest),
+        };
+        // Go says what is not there.
+        let (Ok(text), Some(dir)) = (text, manifest.parent()) else {
+            continue;
+        };
+        let mut copy = text.clone();
+        // From the end, so the places in the text stay.
+        for one in iii_fx_scan::go_folders(&text).into_iter().rev() {
+            let Some(path) = &one.path else {
+                let (file, line) = (manifest.display(), one.line);
+                let why = format!("{file}:{line}: the path of a module has a `\\`");
+                return Err(std::io::Error::other(why));
+            };
+            let at = lexical(&dir.join(path));
+            // An absolute path, or one with more `..` than its place has folders, is of the host.
+            if lexical(&place(dir).join(path)) != place(&at) {
+                copy.replace_range(one.at.clone(), &format!("{:?}", place(&at)));
+            }
+            let Some(real) = fs::canonicalize(&at)
+                .ok()
+                .filter(|real| real.join("go.mod").is_file())
+            else {
+                continue;
+            };
+            if work && one.is_use() {
+                if let Err(why) = gate.member(&real) {
+                    refused.push(named(&folder, &at, why));
+                    // A `replace` can bring its files: go must not take it as a module of the
+                    // workspace.
+                    let start = copy[..one.at.start].rfind('\n').map_or(0, |at| at + 1);
+                    let end = copy[start..].find('\n').map_or(copy.len(), |at| start + at);
+                    copy.replace_range(start..end, "");
+                    continue;
+                }
+                if !manifests.contains(&at.join("go.mod")) {
+                    manifests.push(at.join("go.mod"));
+                }
+            }
+            gate.dependency(&real)?;
+            if !folders.contains(&(real.clone(), place(&at))) {
+                folders.push((real, place(&at)));
+            }
+        }
+        texts.push((place(&manifest), copy));
+    }
+    let library = plan
+        .library
+        .as_ref()
+        .filter(|(from, _)| fs::symlink_metadata(from).is_ok_and(|meta| meta.is_dir()));
+    if let Some((from, to)) = library {
+        gate.dependency(from)?;
+        folders.push((from.clone(), to.clone()));
+    }
+    let library = plan.library.as_ref().and_then(|(from, _)| from.parent());
+    for (from, to) in &folders {
+        for file in gate.walk(from, true, library, &mut refused)? {
+            if let Ok(inner) = file.strip_prefix(from) {
+                files.push((file.clone(), to.join(inner)));
+            }
+        }
+    }
+    for (file, to) in &files {
+        if to.exists() {
+            continue; // of a folder in another one
+        }
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        gate.open(file)?.copy_to(to)?;
+    }
+    for (manifest, text) in texts.iter().filter(|(manifest, _)| manifest.exists()) {
+        // The file keeps the mode of the host, which can be read-only.
+        fs::remove_file(manifest)?;
+        fs::write(manifest, text)?;
+    }
+    refused.sort();
+    refused.dedup();
+    Ok(refused)
+}
+
+/// The ERROR of `path`, a file or a folder that a manifest of the worker in `folder` names.
+fn named(folder: &Path, path: &Path, why: String) -> Refused {
+    Refused {
+        literal: relative(folder, path),
+        path: fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        why,
+        error: true,
+    }
+}
+
+/// The copy of the Go worker of `request` that its build reads, and the links that it leaves out.
+#[cfg(test)]
+pub(crate) async fn go_copy(host: Host, request: &Request, temp: &Path) -> (PathBuf, Vec<Refused>) {
+    let plan = plan(host, request, temp).expect("a plan");
+    let refused = prepare(&plan, &request.folder).await.expect("a copy");
+    (plan.copy.expect("a copy for the coverage"), refused)
 }
 
 /// The files of a worker to upload, as validate.py: each file under `folder`
 /// with no part of its path in [`NOT_SOURCE`], sorted. A link to a file is a
 /// file; a link to a folder is not entered.
 pub fn source_files(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    walk(folder, &mut files)?;
-    // Path orders by parts, as Python's sorted() of paths.
-    files.sort();
-    Ok(files)
+    Ok(source_entries(folder)?.0)
 }
 
-fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
+/// The [`source_files`] of `folder`, and its links to a folder, sorted.
+pub(crate) fn source_entries(folder: &Path) -> std::io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let (mut files, mut links) = (Vec::new(), Vec::new());
+    walk(folder, &mut files, &mut links)?;
+    // Path orders by parts, as Python's sorted() of paths.
+    files.sort();
+    links.sort();
+    Ok((files, links))
+}
+
+fn walk(dir: &Path, files: &mut Vec<PathBuf>, links: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         if NOT_SOURCE.iter().any(|name| entry.file_name() == **name) {
@@ -807,29 +954,12 @@ fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
         let path = entry.path();
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            walk(&path, files)?;
+            walk(&path, files, links)?;
         } else if kind.is_file() || (kind.is_symlink() && path.is_file()) {
             files.push(path);
+        } else if kind.is_symlink() && path.is_dir() {
+            links.push(path);
         }
-    }
-    Ok(())
-}
-
-/// Copies the [`source_files`] of `from` into `to`, made new.
-fn copy_source(from: &Path, to: &Path) -> std::io::Result<()> {
-    if to.exists() {
-        fs::remove_dir_all(to)?;
-    }
-    fs::create_dir_all(to)?;
-    for file in source_files(from)? {
-        let Ok(relative) = file.strip_prefix(from) else {
-            continue;
-        };
-        let target = to.join(relative);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(&file, &target)?;
     }
     Ok(())
 }
@@ -1061,6 +1191,19 @@ mod tests {
             .collect()
     }
 
+    /// Go reads its workspace at `work`, and no option of the host.
+    #[cfg(unix)]
+    fn step_env(work: &str, arch: &str) -> Vec<(String, String)> {
+        env(&[
+            ("CGO_ENABLED", "0"),
+            ("GOOS", "linux"),
+            ("GOARCH", arch),
+            ("GOWORK", work),
+            ("GO111MODULE", "on"),
+            ("GOFLAGS", "-buildvcs=false"),
+        ])
+    }
+
     fn file_names(plan: &Plan) -> Vec<(PathBuf, &'static str)> {
         plan.files
             .iter()
@@ -1277,10 +1420,16 @@ mod tests {
             let plan = plan_of(host, &req, &["/w/stock/go.mod"]).unwrap();
             assert_eq!((plan.kind, plan.tool), (Kind::Go, Some(Tool::GoCover)));
             assert_eq!(plan.needs, [Need::Program("go")]);
-            assert_eq!(plan.copy, Some(PathBuf::from("/t/build/stock/src")));
+            assert_eq!(
+                plan.copy,
+                Some(PathBuf::from("/t/build/stock/root/w/stock"))
+            );
             assert_eq!(
                 file_names(&plan),
-                [(PathBuf::from("/t/build/stock/src"), "zz_iii_fx_coverage.go")]
+                [(
+                    PathBuf::from("/t/build/stock/root/w/stock"),
+                    "zz_iii_fx_coverage.go"
+                )]
             );
             assert_eq!(
                 plan.steps,
@@ -1288,14 +1437,15 @@ mod tests {
                     args: strings(&[
                         "go",
                         "build",
+                        "-buildvcs=false",
                         "-cover",
                         "-covermode=atomic",
                         "-o",
                         "/t/build/stock/stock",
                         "."
                     ]),
-                    cwd: PathBuf::from("/t/build/stock/src"),
-                    env: env(&[("CGO_ENABLED", "0"), ("GOOS", "linux"), ("GOARCH", goarch)]),
+                    cwd: PathBuf::from("/t/build/stock/root/w/stock"),
+                    env: step_env("off", goarch),
                     stdout: None,
                 }]
             );
@@ -1345,6 +1495,7 @@ mod tests {
             strings(&[
                 "go",
                 "build",
+                "-buildvcs=false",
                 "-tags",
                 "netgo",
                 "-o",
@@ -1358,6 +1509,7 @@ mod tests {
             strings(&[
                 "go",
                 "build",
+                "-buildvcs=false",
                 "-tags",
                 "netgo",
                 "-cover",
@@ -1371,17 +1523,25 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_go_dependency_builds_in_its_folder() {
+    fn a_go_dependency_builds_in_a_copy_too() {
         let req = request("stock", "go", Some("binary"), false);
         let plan = plan_of(ARM, &req, &["/w/stock/go.mod"]).unwrap();
-        assert_eq!((plan.copy, plan.tool), (None, None));
+        let copy = PathBuf::from("/t/build/stock/root/w/stock");
+        assert_eq!((plan.copy, plan.tool), (Some(copy.clone()), None));
         assert!(plan.files.is_empty());
         assert_eq!(
             plan.steps,
             [Command {
-                args: strings(&["go", "build", "-o", "/t/build/stock/stock", "."]),
-                cwd: PathBuf::from("/w/stock"),
-                env: env(&[("CGO_ENABLED", "0"), ("GOOS", "linux"), ("GOARCH", "arm64")]),
+                args: strings(&[
+                    "go",
+                    "build",
+                    "-buildvcs=false",
+                    "-o",
+                    "/t/build/stock/stock",
+                    "."
+                ]),
+                cwd: copy,
+                env: step_env("off", "arm64"),
                 stdout: None,
             }]
         );
@@ -1389,79 +1549,47 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn go_with_coverage_keeps_the_place_of_the_library() {
-        let with = |folder: &str, library: &str, coverage: bool| {
-            let mut req = request("stock", "go", Some("binary"), coverage);
-            req.folder = PathBuf::from(folder);
-            req.library = Some(ProjectLibrary {
-                project: PathBuf::from("/p"),
-                folder: PathBuf::from(library),
-            });
-            plan_of(LINUX_X86, &req, &[&format!("{folder}/go.mod")]).unwrap()
-        };
-        // `../../worker-clients/go` from the copy is the copy of the library.
-        // The project is the folder of the compose file, also when
-        // `worker-clients` links to a folder out of it.
-        for (folder, library, copy) in [
-            (
-                "/p/workers/stock",
-                "/p/worker-clients",
-                "/t/build/stock/root/workers/stock",
-            ),
-            ("/p", "/p/worker-clients", "/t/build/stock/root"),
-            (
-                "/p/workers/stock",
-                "/shared/clients",
-                "/t/build/stock/root/workers/stock",
-            ),
-        ] {
-            let plan = with(folder, library, true);
-            let copy = PathBuf::from(copy);
-            assert_eq!(plan.copy.as_ref(), Some(&copy));
-            assert_eq!(
-                plan.library,
-                Some((
-                    Path::new(library).join("go"),
-                    PathBuf::from("/t/build/stock/root/worker-clients/go"),
-                ))
-            );
-            assert_eq!(plan.lost_place, None);
-            assert_eq!(file_names(&plan), [(copy.clone(), "zz_iii_fx_coverage.go")]);
-            assert_eq!(plan.steps[0].cwd, copy);
+    fn go_keeps_the_place_of_the_library() {
+        // `../../worker-clients/go` from the copy is the copy of the library, also when
+        // `worker-clients` links to another folder, and for a worker out of the project of the
+        // compose file or in the library.
+        for coverage in [true, false] {
+            for (folder, library, copy) in [
+                ("/p/workers/stock", "/p/worker-clients", "p/workers/stock"),
+                ("/p", "/p/worker-clients", "p"),
+                ("/p/workers/stock", "/shared/clients", "p/workers/stock"),
+                ("/q/stock", "/p/worker-clients", "q/stock"),
+                ("/p/../stock", "/p/worker-clients", "stock"),
+                (
+                    "/p/worker-clients/go/stock",
+                    "/p/worker-clients",
+                    "p/worker-clients/go/stock",
+                ),
+            ] {
+                let mut req = request("stock", "go", Some("binary"), coverage);
+                req.folder = PathBuf::from(folder);
+                req.library = Some(ProjectLibrary {
+                    project: PathBuf::from("/p"),
+                    folder: PathBuf::from(library),
+                });
+                let plan = plan_of(LINUX_X86, &req, &[&format!("{folder}/go.mod")]).unwrap();
+                let root = PathBuf::from("/t/build/stock/root");
+                let copy = root.join(copy);
+                assert_eq!(plan.copy.as_ref(), Some(&copy));
+                let place = root.join("p/worker-clients/go");
+                assert_eq!(plan.library, Some((Path::new(library).join("go"), place)));
+                let added = coverage.then(|| (copy.clone(), "zz_iii_fx_coverage.go"));
+                assert_eq!(file_names(&plan), Vec::from_iter(added));
+                assert_eq!(plan.steps[0].cwd, copy);
+            }
         }
-        // Out of the project, or in the library: the copy of the source alone,
-        // and the message of a failed step says why.
-        for folder in ["/q/stock", "/p/../stock", "/p/worker-clients/go/stock"] {
-            let plan = with(folder, "/p/worker-clients", true);
-            assert_eq!(
-                plan.copy,
-                Some(PathBuf::from("/t/build/stock/src")),
-                "{folder}"
-            );
-            assert_eq!(plan.library, None, "{folder}");
-            assert_eq!(
-                plan.lost_place.as_deref(),
-                Some(
-                    format!(
-                        "The copy for the coverage cannot keep the place of {folder} in the project /p: a relative `replace` to `worker-clients/go` does not resolve in it."
-                    )
-                    .as_str()
-                )
-            );
-        }
-        // A dependency builds in its folder: no copy.
-        let plan = with("/p/workers/stock", "/p/worker-clients", false);
-        assert_eq!(
-            (plan.copy, plan.library, plan.lost_place),
-            (None, None, None)
-        );
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn the_go_copy_has_the_library_at_its_place() {
         let dir = tempfile::tempdir().unwrap();
-        let project = dir.path().join("p");
+        let project = fs::canonicalize(dir.path()).unwrap().join("p");
         let folder = project.join("workers/stock");
         for (file, text) in [
             ("workers/stock/go.mod", "module stock\n"),
@@ -1487,7 +1615,7 @@ mod tests {
         let temp = dir.path().join("t");
         let plan = plan_with(LINUX_X86, &req, &temp, &|path| path.is_file()).unwrap();
         prepare(&plan, &folder).await.unwrap();
-        let root = temp.join("build/stock/root");
+        let root = go_place(&plan.build, &project);
         let names = |dir: &Path| -> Vec<String> {
             source_files(dir)
                 .unwrap()
@@ -1545,9 +1673,8 @@ mod tests {
         });
         let temp = top.join("t");
         let plan = plan_with(LINUX_X86, &req, &temp, &|path| path.is_file()).unwrap();
-        assert_eq!(plan.lost_place, None);
         prepare(&plan, &folder).await.unwrap();
-        let root = temp.join("build/stock/root");
+        let root = go_place(&plan.build, &project);
         for file in [
             "workers/stock/main.go",
             "workers/stock/zz_iii_fx_coverage.go",
@@ -1799,24 +1926,318 @@ not json: a line of a tool
         assert_eq!(files, expected);
     }
 
-    #[test]
-    fn copy_source_makes_the_copy_new() {
+    #[tokio::test]
+    async fn the_go_copy_is_made_new() {
         let dir = tempfile::tempdir().unwrap();
-        let from = dir.path().join("w");
-        let to = dir.path().join("c");
+        let from = fs::canonicalize(dir.path()).unwrap().join("w");
         fs::create_dir_all(from.join("pkg")).unwrap();
         fs::write(from.join("go.mod"), "module w\n").unwrap();
         fs::write(from.join("pkg/a.go"), "package pkg\n").unwrap();
         fs::write(from.join("cases.json"), "{}").unwrap();
+        let mut req = request("w", "go", Some("binary"), false);
+        req.folder = from.clone();
+        let plan = plan(LINUX_X86, &req, &dir.path().join("t")).unwrap();
+        let to = plan.copy.clone().unwrap();
         fs::create_dir_all(&to).unwrap();
         fs::write(to.join("old.go"), "").unwrap();
-        copy_source(&from, &to).unwrap();
+        prepare(&plan, &from).await.unwrap();
         let copied: Vec<PathBuf> = source_files(&to)
             .unwrap()
             .iter()
             .map(|f| f.strip_prefix(&to).unwrap().to_path_buf())
             .collect();
         assert_eq!(copied, [PathBuf::from("go.mod"), PathBuf::from("pkg/a.go")]);
+    }
+
+    /// A relative path of a `go.mod` and of a `go.work` has its folder in the copy, and an
+    /// absolute one goes to the copy too: go reads no file that the gate did not pass.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_go_copy_has_the_local_modules_of_the_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = fs::canonicalize(dir.path()).unwrap();
+        let far = top.join("far");
+        let write = |file: &str, text: &str| {
+            let path = top.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        write("repo/.git/HEAD", "");
+        write("repo/.hg/hgrc", "");
+        write("repo/.gitignore", "go.work\n");
+        write(
+            "repo/go.work",
+            "go 1.22\nuse (\n\t./w // the worker\n\t\"./used\"\n\t../far\n)\nreplace a => `./a`\n",
+        );
+        write("repo/go.work.sum", "sum");
+        write(
+            "repo/w/go.mod",
+            &format!(
+                "module w\nreplace(\n b v1.0.0 => ../b\n c => {}\n)\nreplace d => x.dev/d v1.0.0\n\
+                 // replace e => ../e\n",
+                far.display()
+            ),
+        );
+        write("repo/w/main.go", "package main\n");
+        write("repo/used/.git/config", "");
+        write("repo/used/go.mod", "module used\nreplace f => ../f\n");
+        // Go does not read the `replace` of a dependency.
+        write("repo/b/go.mod", "module b\nreplace e => ../e\n");
+        for module in ["a", "e", "f"] {
+            write(&format!("repo/{module}/go.mod"), "module x\n");
+        }
+        write("far/go.mod", "module c\n");
+        write("far/c.go", "package c\n");
+        write("secret/s.go", "package c // TOP-SECRET\n");
+        std::os::unix::fs::symlink("../secret/s.go", far.join("s.go")).unwrap();
+        std::os::unix::fs::symlink("../../secret/s.go", top.join("repo/w/s.go")).unwrap();
+        for coverage in [true, false] {
+            let mut req = request("w", "go", Some("binary"), coverage);
+            req.folder = top.join("repo/w");
+            let plan = plan(LINUX_X86, &req, &top.join("check")).unwrap();
+            let refused = prepare(&plan, &req.folder).await.unwrap();
+            let root = go_place(&plan.build, &top);
+            let mut files: Vec<String> = Vec::new();
+            for file in source_files(&root).unwrap() {
+                let text = fs::read_to_string(&file).unwrap();
+                assert!(!text.contains("TOP-SECRET"), "{file:?}");
+                files.push(relative(&root, &file));
+            }
+            files.retain(|file| !file.ends_with("zz_iii_fx_coverage.go"));
+            assert_eq!(
+                files,
+                [
+                    "far/c.go",
+                    "far/go.mod",
+                    "repo/a/go.mod",
+                    "repo/b/go.mod",
+                    "repo/f/go.mod",
+                    "repo/go.work",
+                    "repo/go.work.sum",
+                    "repo/used/go.mod",
+                    "repo/w/go.mod",
+                    "repo/w/main.go",
+                ]
+            );
+            assert!(!root.join("repo/used/.git").exists());
+            // `w` names `far` as a dependency: that does not make it a module of the workspace.
+            assert_eq!(
+                fs::read_to_string(root.join("repo/go.work")).unwrap(),
+                "go 1.22\nuse (\n\t./w // the worker\n\t\"./used\"\n\n)\nreplace a => `./a`\n"
+            );
+            let work = path_text(&root.join("repo/go.work"));
+            assert_eq!(plan.steps[0].env, step_env(&work, "amd64"));
+            let manifest = fs::read_to_string(root.join("repo/w/go.mod")).unwrap();
+            let copy = root.join("far");
+            assert!(
+                manifest.contains(&format!(" c => {copy:?}\n")),
+                "{manifest}"
+            );
+            let refused: Vec<(&str, &str, bool)> = refused
+                .iter()
+                .map(|one| (one.literal.as_str(), one.why.as_str(), one.error))
+                .collect();
+            assert_eq!(
+                refused,
+                [
+                    ("../../far", "it is out of the repository", true),
+                    ("s.go", "it is out of the repository", true),
+                    (
+                        "s.go",
+                        "the project has no `.git`, so its root is not known",
+                        true
+                    ),
+                ]
+            );
+        }
+    }
+
+    /// The copy of the `go.work` has only the modules that the gate takes, in each form of `use`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_go_copy_has_no_refused_module_in_its_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = fs::canonicalize(dir.path()).unwrap();
+        let far = top.join("far");
+        let up = format!("{}{}", "../".repeat(64), &path_text(&far)[1..]);
+        let work = format!(
+            "go 1.22\nuse ./w\nuse ../far // use\n use\t\"../far\"\nuse (\n\t{} // far\n\t{up}\n)\n\
+             replace x.dev/far => ../far\nuse ../far",
+            far.display()
+        );
+        for (file, text) in [
+            ("repo/.git/HEAD", ""),
+            ("repo/go.work", &work),
+            ("repo/w/go.mod", "module w\n"),
+            ("far/go.mod", "module x.dev/far\n"),
+        ] {
+            let path = top.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let mut req = request("w", "go", Some("binary"), false);
+        req.folder = top.join("repo/w");
+        let plan = plan(LINUX_X86, &req, &top.join("check")).unwrap();
+        let refused = prepare(&plan, &req.folder).await.unwrap();
+        assert!(refused.iter().any(|one| one.error && one.path == far));
+        let root = go_place(&plan.build, &top);
+        assert!(root.join("far/go.mod").is_file());
+        assert_eq!(
+            fs::read_to_string(root.join("repo/go.work")).unwrap(),
+            "go 1.22\nuse ./w\n\n\nuse (\n\n\n)\nreplace x.dev/far => ../far\n"
+        );
+    }
+
+    /// `go mod vendor` made it, and the project does not commit it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_go_copy_has_an_ignored_vendor_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = fs::canonicalize(dir.path()).unwrap();
+        let vendored = [
+            "vendor/modules.txt",
+            "vendor/x.dev/m/asm.h",
+            "vendor/x.dev/m/asm.s",
+            "vendor/x.dev/m/m.go",
+        ];
+        let others = [
+            "vendor/.env",
+            "vendor/x.dev/m/LICENSE",
+            "vendor/x.dev/m/modules.txt",
+            "asm.s",
+            "modules.txt",
+        ];
+        for file in [".git/HEAD", "go.mod", "main.go"]
+            .iter()
+            .chain(&vendored)
+            .chain(&others)
+        {
+            let path = top.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let rules = "vendor/\n/asm.s\n/modules.txt\n";
+        fs::write(top.join(".gitignore"), rules).unwrap();
+        let mut req = request("w", "go", Some("binary"), false);
+        req.folder = top.clone();
+        let check = tempfile::tempdir().unwrap();
+        let plan = plan(LINUX_X86, &req, check.path()).unwrap();
+        prepare(&plan, &req.folder).await.unwrap();
+        let root = go_place(&plan.build, &top);
+        for file in vendored {
+            assert!(root.join(file).is_file(), "{file}");
+        }
+        for file in others {
+            assert!(!root.join(file).exists(), "{file}");
+        }
+    }
+
+    /// Each path of a manifest of the copy is in the copy: go reads no folder of the host.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_go_copy_names_no_folder_of_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = fs::canonicalize(dir.path()).unwrap();
+        let write = |file: &str, text: &str| {
+            let path = top.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        write("repo/.git/HEAD", "");
+        write("repo/w/main.go", "package main\n");
+        for module in ["lib", "lib-2", "with space", "up", "used"] {
+            write(&format!("repo/{module}/go.mod"), "module m\n");
+        }
+        // More `..` than the place of the copy has folders.
+        let up = format!("{}{}", "../".repeat(64), &path_text(&top)[1..]);
+        let top_text = path_text(&top);
+        write(
+            "repo/w/go.mod",
+            &format!(
+                "module w\n\nreplace a => {top_text}/repo/lib // {top_text}/repo/lib\n\
+                 replace a2 => {top_text}/repo/lib-2\nreplace b => ../lib\n\
+                 replace c => \"{top_text}/repo/with space\"\nexclude ()\nreplace d => {up}/repo/up\n"
+            ),
+        );
+        write(
+            "repo/go.work",
+            &format!("go 1.22\n\nuse (\n\t./w\n\t{up}/repo/used\n)\n"),
+        );
+        let mut req = request("w", "go", Some("binary"), false);
+        req.folder = top.join("repo/w");
+        let plan = plan(LINUX_X86, &req, &top.join("check")).unwrap();
+        assert_eq!(prepare(&plan, &req.folder).await.unwrap(), []);
+        let root = go_place(&plan.build, &top).join("repo");
+        let read = |file: &str| fs::read_to_string(root.join(file)).unwrap();
+        assert_eq!(
+            read("w/go.mod"),
+            format!(
+                "module w\n\nreplace a => {:?} // {top_text}/repo/lib\nreplace a2 => {:?}\n\
+                 replace b => ../lib\nreplace c => {:?}\nexclude ()\nreplace d => {:?}\n",
+                root.join("lib"),
+                root.join("lib-2"),
+                root.join("with space"),
+                root.join("up"),
+            )
+        );
+        let used = root.join("used");
+        assert_eq!(
+            read("go.work"),
+            format!("go 1.22\n\nuse (\n\t./w\n\t{used:?}\n)\n")
+        );
+        for module in ["lib", "lib-2", "with space", "up", "used"] {
+            assert!(root.join(module).join("go.mod").is_file(), "{module}");
+        }
+
+        // The text is not the path that go reads.
+        write(
+            "repo/w/go.mod",
+            &format!("module w\n\nreplace a => \"\\x2f{}\"\n", &top_text[1..]),
+        );
+        let error = prepare(&plan, &req.folder).await.unwrap_err();
+        assert!(
+            error.ends_with("w/go.mod:3: the path of a module has a `\\`"),
+            "{error}"
+        );
+    }
+
+    /// The program of a worker with no source.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_bin_that_links_out_of_the_project_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = fs::canonicalize(dir.path()).unwrap();
+        for (file, text) in [
+            ("repo/.git/HEAD", ""),
+            ("repo/w/own", "OWN"),
+            ("secret", "TOP-SECRET"),
+        ] {
+            let path = top.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        std::os::unix::fs::symlink("../../secret", top.join("repo/w/out")).unwrap();
+        std::os::unix::fs::symlink("own", top.join("repo/w/in")).unwrap();
+        for (bin, good) in [("own", true), ("in", true), ("out", false)] {
+            let mut req = request("w", "rust", Some("binary"), false);
+            req.folder = top.join("repo/w");
+            req.bin = Some(bin.into());
+            let built = build(LINUX_X86, &req, &top.join("check")).await;
+            match built {
+                Ok(built) => {
+                    assert!(good, "{bin}");
+                    built.gate.open(&built.files[0]).unwrap();
+                }
+                Err(error) => {
+                    assert!(!good, "{bin}: {error}");
+                    assert!(
+                        error
+                            .message
+                            .ends_with("w/out: it is out of the repository.")
+                    );
+                }
+            }
+        }
     }
 
     #[test]

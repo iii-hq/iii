@@ -28,6 +28,7 @@ use regex::Regex;
 
 use super::clients::{self, Library};
 use super::error::FxError;
+use super::gate::{self, read_text};
 use super::generate::text::{id_of, public_functions};
 use super::json::{Json, Obj, py_str};
 use super::list::repeated_id;
@@ -35,6 +36,7 @@ use super::mocks::{Destination, Kind, check_mock, destinations};
 use super::places::{Given, yaml_to_json};
 use super::postgres::{self, Fixture};
 use super::run::{Case, Plan, Read};
+use super::source::{admitted, unquoted};
 use super::verify::Stale;
 use crate::config::{ComposeFile, Container, WorkerSource};
 use crate::registry::{Payload, Platform};
@@ -203,7 +205,7 @@ fn read_dependencies(folder: &Path) -> Result<Vec<String>, FxError> {
 }
 
 fn manifest_yaml(path: &Path) -> Result<Option<serde_yaml::Value>, FxError> {
-    let text = match fs::read_to_string(path) {
+    let text = match read_text(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(bad(format!("cannot read {}: {error}", path.display()))),
@@ -537,7 +539,12 @@ impl Member {
     }
 }
 
-fn describe(name: &str, container: &Container, is_target: bool) -> Result<Member, FxError> {
+fn describe(
+    name: &str,
+    container: &Container,
+    base: &Path,
+    is_target: bool,
+) -> Result<Member, FxError> {
     let mut environment = IndexMap::new();
     environment.insert(
         "III_CONFIG_NAME".to_string(),
@@ -573,7 +580,12 @@ fn describe(name: &str, container: &Container, is_target: bool) -> Result<Member
             };
         }
         WorkerSource::Path { dir, .. } => {
-            let folder = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+            let folder = gate::worker_folder(base, dir).map_err(|why| {
+                let dir = dir.display();
+                bad(format!(
+                    "the check does not use the folder of `{name}`, {dir}: {why}."
+                ))
+            })?;
             let manifest = read_manifest(&folder)?.unwrap_or_default();
             member.needs.extend(manifest.dependencies.iter().cloned());
             let interface = folder.join(INTERFACE_FILE);
@@ -701,7 +713,7 @@ pub fn load_project(compose: &ComposeFile, target: &str) -> Result<Vec<Member>, 
         }
         // Two workers can need each other: one calls, the other observes.
         workers.insert(name.to_string(), None);
-        let member = describe(name, container, name == target)?;
+        let member = describe(name, container, &compose.base_dir, name == target)?;
         for need in &member.needs {
             visit(need, target, compose, workers)?;
         }
@@ -774,7 +786,7 @@ pub struct Cases {
 /// The `cases.json` in the worker folder.
 pub fn read_cases(folder: &Path, name: &str) -> Result<Cases, FxError> {
     let path = folder.join(CASES_FILE);
-    let text = match fs::read_to_string(&path) {
+    let text = match read_text(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(bad(format!(
@@ -1034,7 +1046,7 @@ impl Target {
                     None => continue,
                 },
             };
-            let text = match fs::read_to_string(&file) {
+            let text = match read_text(&file) {
                 Ok(text) => text,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => {
@@ -1070,7 +1082,7 @@ impl Target {
         });
         for (name, folder) in self.containers.iter().cloned().chain(packaged) {
             let file = folder.join(INTERFACE_FILE);
-            let text = match fs::read_to_string(&file) {
+            let text = match read_text(&file) {
                 Ok(text) => text,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => {
@@ -1187,13 +1199,19 @@ impl Target {
             };
             let is_target = index == self.at;
             let worker = read_manifest(folder)?.and_then(|manifest| manifest.name);
-            let scan = iii_fx_scan::scan_with_modules(
+            let mut scan = iii_fx_scan::scan_with_modules(
                 folder,
                 is_target.then_some(&bindings),
                 worker.as_deref(),
-                &super::source::admitted(folder),
+                &admitted(folder),
             )
-            .map_err(|error| bad(format!("the scan of `{}`: {error:#}", member.name)))?;
+            .map_err(|error| {
+                let error = unquoted(&format!("{error:#}"));
+                bad(format!("the scan of `{}`: {error}", member.name))
+            })?;
+            for unread in &mut scan.unread {
+                unread.why = unquoted(&unread.why);
+            }
             out.push(Read {
                 name: member.name.clone(),
                 no_code: super::run::no_code_lines(folder, &scan.functions),
@@ -1428,12 +1446,49 @@ mod tests {
     // ---- the folder
 
     #[cfg(unix)]
+    /// A parser quotes the text of its error: a file out of the project is not read.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_project_is_not_read() {
+        for name in [MANIFEST_FILE, CASES_FILE, INTERFACE_FILE] {
+            let tree = Tree::new();
+            tree.write(".git/HEAD", "")
+                .write("w/iii.worker.yaml", "name: w\nlanguage: python\n")
+                .write("w/cases.json", "{\"cases\": []}")
+                .write("shared/iii.worker.yaml", "name: shared\n")
+                .write("shared/cases.json", "{\"cases\": []}")
+                .write("shared/interface.json", "{}")
+                .write("env", "- TOP-SECRET: [");
+            fs::rename(tree.path("env"), tree.path(".env")).expect("rename");
+            let folder = tree.path("w");
+            let read = |target: &str| {
+                let _ = fs::remove_file(folder.join(name));
+                std::os::unix::fs::symlink(target, folder.join(name)).expect("link");
+                match name {
+                    MANIFEST_FILE => read_manifest(&folder).map(drop),
+                    CASES_FILE => read_cases(&folder, "w").map(drop),
+                    _ => read_text(&folder.join(name)).map(drop).map_err(bad_io),
+                }
+            };
+            read(&format!("../shared/{name}")).expect("a file of the project");
+            let error = refused(read("../.env"));
+            assert!(error.contains("not of the project"), "{error}");
+            assert!(!error.contains("TOP-SECRET"), "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    fn bad_io(error: std::io::Error) -> FxError {
+        bad(error.to_string())
+    }
+
     #[test]
     fn a_relative_path_is_under_the_base() {
         assert_eq!(
             resolve_path("./state", Path::new("/p/."))
                 .display()
-                .to_string(),
+                .to_string()
+                .replace('\\', "/"),
             "/p/state"
         );
         assert_eq!(
@@ -2392,6 +2447,128 @@ mod tests {
         assert_eq!(plan.tool, Some(Tool::V8));
         assert_eq!(plan.cases.len(), 1);
         assert!(plan.has_source());
+    }
+
+    /// The scan of a run opens the `#[path]` files that `source` has, and no other one.
+    #[test]
+    fn a_scan_of_the_run_reads_the_path_modules_of_the_source() {
+        let main = "#[path = \"../../shared/init.rs\"]\nmod shared;\n\
+             struct R { f: Box<dyn Fn(In) -> Out> }\n\
+             impl R { fn run(&self, x: In) -> Out { (self.f)(x) } }\n\
+             fn save(x: In) -> Out { iii.trigger(\"state::set\", x) }\n\
+             fn main() { let r = R { f: Box::new(save) }; \
+             iii.register_function(\"notes::run\", RegisterFunction::new(move |x: In| r.run(x))); }\n";
+        for (ignored, whole) in [("", true), ("shared/\n", false)] {
+            let tree = demo_project(STATE_PACKAGE);
+            tree.write(".git/HEAD", "")
+                .write(".gitignore", ignored)
+                .write("notes/Cargo.toml", "[package]\nname = \"notes\"\n")
+                .write("notes/src/main.rs", main)
+                .write("shared/init.rs", "fn init() {}\n");
+            let compose = ComposeFile::load(tree.path("worker-compose.yaml")).expect("compose");
+            let target = read_target("notes", &compose.base_dir, Some(&compose)).expect("notes");
+            let reads = target.reads(&IndexMap::new()).expect("reads");
+            let notes = reads.iter().find(|read| read.name == "notes");
+            let unread = &notes.expect("the read of notes").scan.unread;
+            assert_eq!(unread.is_empty(), whole, "{ignored}: {unread:?}");
+        }
+    }
+
+    /// The full folder of each worker goes to a VM. A link must stay in the project, and a folder
+    /// out of the project must be the one of a worker.
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_of_a_worker_that_leaves_the_project_is_not_used() {
+        use std::os::unix::fs::symlink;
+        let out = "it is out of the repository";
+        let no_root = "the project has no `.git`, so its root is not known";
+        let no_worker =
+            "it is out of the project of the compose file, and it has no iii.worker.yaml";
+        for (git, link, path, why) in [
+            (true, "../../outside", "./js", Some(out)),
+            (true, "../../worker", "./js", Some(out)),
+            (true, "..", "./js/../outside", Some(out)),
+            (true, "../../outside", "./js/deep", Some(out)),
+            (true, "../../outside", "./js/../outside", Some(out)),
+            (
+                true,
+                "../.keys",
+                "./js",
+                Some("`.keys` is a name that the upload leaves out"),
+            ),
+            (true, "../shared", "./js", None),
+            (true, "../shared", "../shared", None),
+            (true, "../shared", "../.keys", None),
+            (true, "../shared", "../../outside", Some(no_worker)),
+            (true, "../shared", "../../worker", None),
+            (false, "../shared", "./js", Some(no_root)),
+            (false, "../shared", "../shared", Some(no_worker)),
+            (false, "../shared", "../../worker", None),
+            (false, "own", "./js", None),
+        ] {
+            let tree = Tree::new();
+            tree.write("outside/deep/key.txt", "TOP-SECRET")
+                .write("outside/outside/key.txt", "TOP-SECRET")
+                .write("worker/iii.worker.yaml", "name: w\n")
+                .write("repo/.keys/key.txt", "")
+                .write("repo/shared/w.js", "")
+                .write("repo/app/own/w.js", "")
+                .write("repo/app/w/cases.json", "{\"cases\": []}");
+            if git {
+                tree.write("repo/.git/HEAD", "");
+            }
+            symlink(link, tree.path("repo/app/js")).expect("link");
+            let compose = format!(
+                "containers:\n  js:\n    worker: path://{path}\n    scripts:\n      run: node w.js\n  \
+                 w:\n    worker: path://./w\n    start_after: [js]\n"
+            );
+            tree.write("repo/app/worker-compose.yaml", &compose)
+                .write(
+                    "repo/app/w/iii.worker.yaml",
+                    "name: w\nlanguage: javascript\nscripts:\n  start: node w.js\n",
+                )
+                .write(
+                    "worker/iii.worker.yaml",
+                    "name: js\nlanguage: javascript\nscripts:\n  start: node w.js\n",
+                );
+            let file = tree.path("repo/app/worker-compose.yaml");
+            let compose = ComposeFile::load(&file).expect("compose");
+            let read = read_target("w", &compose.base_dir, Some(&compose));
+            let case = format!("{git} {link} {path}");
+            let said = |error: &str| why.is_some_and(|why| error.ends_with(&format!(": {why}.")));
+            match read {
+                Ok(_) => assert_eq!(why, None, "{case}"),
+                Err(error) => assert!(said(&error.to_string()), "{case}: {error}"),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plan_does_not_quote_a_manifest_that_the_scan_cannot_parse() {
+        let tree = demo_project(STATE_PACKAGE);
+        tree.write("secret", "TOKEN: TOP-SECRET\n").write(
+            "orders/worker.ts",
+            "iii.registerFunction('orders::get', async () => 1)\n",
+        );
+        std::os::unix::fs::symlink("../secret", tree.path("orders/pyproject.toml")).expect("link");
+        let compose = ComposeFile::load(tree.path("worker-compose.yaml")).expect("compose");
+        let target = read_target("orders", &compose.base_dir, Some(&compose)).expect("orders");
+        let interfaces = target.interfaces(&HashMap::new()).expect("interfaces");
+        let reads = target.reads(&interfaces).expect("reads");
+        let plan = target.plan(&reads, &interfaces).expect("plan");
+        let why: Vec<&str> = plan
+            .unread
+            .iter()
+            .map(|unread| unread.why.as_str())
+            .collect();
+        assert!(
+            why.iter().any(|why| why.contains("cannot parse it")),
+            "{why:?}"
+        );
+        assert!(!plan.warnings.is_empty());
+        let text = format!("{why:?} {:?}", plan.warnings);
+        assert!(!text.contains("TOP-SECRET"), "{text}");
     }
 
     // ---- the library worker-clients
