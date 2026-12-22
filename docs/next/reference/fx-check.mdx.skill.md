@@ -127,10 +127,10 @@ change to the key changes the hash of `iii.worker.yaml` in `source`. A folder wi
 
 ### The relink
 
-| Condition                                                                                                                                                  | Result               |
-| ---------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
-| `full` is `false`, the file has `source` and `build`, each hash of `source` is the hash of its file now, and `build` is the block of `iii.worker.yaml` now | The relink           |
-| Any other case, or two `interface.json` of the run have one called function                                                                                | The run of the cases |
+| Condition                                                                                                                                                   | Result               |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
+| `full` is `false`, the file has `source` and `build`, each hash of `source` is the hash of its file now, and `build` is the block of `iii.worker.yaml` now  | The relink           |
+| Any other case, two `interface.json` of the run have one called function, or the file of another worker does not read (not a JSON object, or an `id` twice) | The run of the cases |
 
 The relink keeps each key, each grade, and each own item of the file, except for one grade: a
 `confirmed` of a function that has a `not_seen` (an older iii wrote it) becomes `declared`. It makes
