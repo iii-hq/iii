@@ -826,15 +826,39 @@ fn unread_faults(plan: &Plan, run: &RunResult, listed: &Obj, errors: &[Fault]) -
             text
         } else {
             let untyped = plan.types.is_empty();
-            // An item of its own: not an observer, nor an item of another function.
+            // An item of its own: not an observer, nor an item of another function, nor a
+            // call that the run gave to it only by the caller id: it says nothing of the
+            // lines that did not run.
+            let copied = run.functions.get(function_id).map(|f| &f.copied);
+            let by_copy = |item: &Obj| {
+                kind_of(item) == Some("call")
+                    && item.get("at").is_none_or(|at| *at == Json::Null)
+                    && item
+                        .get("function")
+                        .and_then(Json::as_str)
+                        .is_some_and(|called| {
+                            let called = Thing::Call(called.to_string());
+                            copied.is_some_and(|c| c.contains(&called))
+                        })
+            };
             let no_item = listed
                 .get(function_id)
                 .and_then(Json::as_obj)
-                .is_none_or(|entry| own_items(entry).is_empty());
+                .is_none_or(|entry| {
+                    let proof: Vec<Json> = effects_of(entry)
+                        .iter()
+                        .filter(|item| !item.as_obj().is_some_and(by_copy))
+                        .cloned()
+                        .collect();
+                    let mut entry = entry.clone();
+                    entry.insert("effects".into(), Json::Array(proof));
+                    own_items(&entry).is_empty()
+                });
             if !untyped && !no_item {
                 continue; // its types say what its code does (see Limits)
             }
-            let called = run.functions.contains_key(function_id);
+            // A function can be in the run only for the calls of its handler.
+            let called = run.functions.get(function_id).is_some_and(|f| f.cases > 0);
             // The lines that only the cases of other functions ran.
             let own = ran_by.get(function_id.as_str());
             let start = run.start.lines.as_ref();
@@ -952,7 +976,7 @@ fn some_of(texts: &[String]) -> String {
 pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>) {
     let types = &plan.types;
     let mut errors = Vec::new();
-    let mut warnings = Vec::new();
+    let mut warnings = run.refused_warnings.clone();
     let mut out = Obj::new();
     let mut note = NOTE.to_string();
 
@@ -1097,6 +1121,13 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             .filter(|(thing, by)| by.is_empty() && !matches!(thing, Thing::Call(_)))
             .map(|(thing, _)| thing)
             .collect();
+        if is_start {
+            for thing in &run.start.unexplained {
+                if !matches!(thing, Thing::Call(_)) && !unexplained.contains(&thing) {
+                    unexplained.push(thing);
+                }
+            }
+        }
         unexplained.sort_by_cached_key(|thing| thing.repr());
         for thing in unexplained {
             let mut item = match thing {
@@ -1174,6 +1205,8 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             }
         }
 
+        // A function can be in the run only for the calls of its handler.
+        let tried = function.filter(|f| f.cases > 0);
         let mut entry = Obj::new();
         if is_start {
             entry.insert("effects".into(), Json::Array(effects));
@@ -1199,7 +1232,7 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                 .get(function_id)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let whole = function.is_some()
+            let whole = tried.is_some()
                 && run.coverage.is_some()
                 && !lines.is_empty()
                 && not_reached(lines, run.coverage.as_ref()).is_empty()
@@ -1225,7 +1258,7 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             entry.insert("laws".into(), Json::Null);
             entry.insert("effects".into(), Json::Array(effects));
         }
-        if let Some(data) = function {
+        if let Some(data) = tried {
             entry.insert("cases".into(), data.cases.into());
             entry.insert("stopped".into(), data.stopped.into());
             if !data.lines.is_empty() {
@@ -1831,6 +1864,104 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("a::h has no request schema"))
         );
+    }
+
+    /// A call that the function has only by the caller id is no proof that the check
+    /// read its lines.
+    #[test]
+    fn a_copied_call_does_not_stop_the_error_of_a_line_that_did_not_run() {
+        use iii_fx_coverage::{FileTotal, Tool};
+        let total = FileTotal {
+            lines: 3,
+            ran: 2,
+            partly: vec![],
+            not_run: vec![(2, String::new())],
+        };
+        let effect = obj(r#"{"kind": "write", "memory": "m"}"#);
+        let plan = Plan {
+            name: "w".into(),
+            handlers: Some(
+                [("w::c".to_string(), vec![("src/a.rs".to_string(), 1, 3)])]
+                    .into_iter()
+                    .collect(),
+            ),
+            types: vec![Found {
+                file: "src/b.rs".into(),
+                line: 1,
+                lines: (1, 1),
+                text: "Write<M>".into(),
+                effect: Some(effect),
+                why: String::new(),
+                functions: vec!["w::a".into()],
+            }],
+            ..Plan::default()
+        };
+        let claim = Thing::Call("state::claim".into());
+        let function = super::super::run::Function {
+            cases: 1,
+            seen: [(claim.clone(), vec![])].into_iter().collect(),
+            copied: [claim].into_iter().collect(),
+            ..Default::default()
+        };
+        let mut run = RunResult {
+            functions: [("w::c".to_string(), function)].into_iter().collect(),
+            coverage: Some(Coverage {
+                tool: Tool::Llvm,
+                files: [("src/a.rs".to_string(), total)].into(),
+            }),
+            catalog: [("w::c".to_string(), Json::Object(Obj::new()))]
+                .into_iter()
+                .collect(),
+            ..RunResult::default()
+        };
+        let did_not_run = |run: &RunResult| {
+            let (_, errors, _) = build_list(&plan, run);
+            errors
+                .iter()
+                .any(|e| format!("{e:?}").contains("src/a.rs:2 did not run"))
+        };
+        assert!(did_not_run(&run));
+        // A call of its own step is an item of its own.
+        run.functions["w::c"].copied.clear();
+        assert!(!did_not_run(&run));
+    }
+
+    /// A function with no case is not `confirmed`, also when the run holds calls of
+    /// its handler and each of its lines ran.
+    #[test]
+    fn a_function_with_no_case_is_not_confirmed() {
+        use iii_fx_coverage::{FileTotal, Tool};
+        let total = FileTotal {
+            lines: 3,
+            ran: 3,
+            partly: vec![],
+            not_run: vec![],
+        };
+        let plan = Plan {
+            name: "w".into(),
+            handlers: Some(
+                [("w::b".to_string(), vec![("src/a.rs".to_string(), 1, 3)])]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..Plan::default()
+        };
+        let run = RunResult {
+            functions: [("w::b".to_string(), Default::default())]
+                .into_iter()
+                .collect(),
+            coverage: Some(Coverage {
+                tool: Tool::Llvm,
+                files: [("src/a.rs".to_string(), total)].into(),
+            }),
+            ..RunResult::default()
+        };
+        let (list, _, _) = build_list(&plan, &run);
+        let entry = list["functions"].as_obj().expect("functions")["w::b"]
+            .as_obj()
+            .expect("an entry");
+        assert_eq!(entry.get("grade").and_then(Json::as_str), Some("declared"));
+        assert!(entry.get("cases").is_none());
     }
 
     /// The check grades only code that it read. A function that the scan did

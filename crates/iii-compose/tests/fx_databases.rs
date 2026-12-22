@@ -115,6 +115,12 @@ fn worker(body: &str, runs: Vec<(&'static str, Vec<Step>)>) -> Run {
     }
 }
 
+/// What the engine says of a function: `w::private` is private.
+fn detail(id: &str) -> Json {
+    let private = Json::Bool(id == "w::private");
+    Json::Object([("private".to_string(), private)].into_iter().collect())
+}
+
 /// `w::f` with these lines, and its steps.
 fn function(lines: &str, steps: Vec<Step>) -> Run {
     worker(
@@ -188,7 +194,7 @@ impl Run {
                 mine: ids.clone().cloned().collect(),
                 step: ran(self.start),
             },
-            catalog: ids.map(|id| (id.clone(), Json::default())).collect(),
+            catalog: ids.map(|id| (id.clone(), detail(id))).collect(),
             cases,
             runs,
             databases_left: self.left,
@@ -619,6 +625,41 @@ fn what_comes_after_the_last_case_is_of_each_function() {
     for id in ["w::f", "w::g"] {
         assert_eq!(grade(&checked, id), declared(NOT_TOLD));
     }
+}
+
+/// The engine refused the call of a case: what the database saw is not of its function.
+#[test]
+fn a_refused_step_is_of_each_function() {
+    let body = format!(
+        "iii.registerFunction('w::f', async ({{ id }}) => {{\n{READ}\n}})\n\
+         iii.registerFunction('w::private', async ({{ id }}) => {{\n{DELETE}\n}})\n"
+    );
+    let run = |seen: DbSeen| {
+        let refused = Step {
+            ok: false,
+            refused: true,
+            ..step(vec![seen])
+        };
+        let read = step(vec![saw(PG, &["read orders"])]);
+        worker(
+            &body,
+            vec![("w::f", vec![read]), ("w::private", vec![refused])],
+        )
+        .check()
+    };
+    // It is no evidence for a type of the function.
+    let checked = run(saw(PG, &["delete orders"]));
+    assert_eq!(grade(&checked, "w::private"), declared(NO_DELETE));
+    let checked = run(saw(PG, &["delete users"]));
+    for id in ["w::f", "w::private"] {
+        assert_eq!(grade(&checked, id).0, "unknown", "{id}");
+    }
+    let checked = run(DbSeen {
+        complete: false,
+        unexplained: vec!["DROP INDEX".into(), "TRUNCATE CASCADE".into()],
+        ..saw(PG, &[])
+    });
+    assert_eq!(grade(&checked, "w::f"), declared(NOT_TOLD));
 }
 
 /// The file has the database, and no case calls the function: a case is what it needs.

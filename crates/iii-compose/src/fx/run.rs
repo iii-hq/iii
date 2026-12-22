@@ -153,6 +153,13 @@ pub struct Step {
     /// The function ids that the target called, not through an observer.
     pub calls: Vec<String>,
     pub delivered: Vec<Delivered>,
+    /// Of `calls`, the ones with a known caller function.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub called_by: Vec<Delivered>,
+    /// The call of the case ended with `FORBIDDEN`: for a private function, the engine
+    /// refused it and the handler did not run.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
     /// The function ids whose call a function mock answered.
     pub mocked: Vec<String>,
     /// The places of the mocks of the case that answered.
@@ -641,6 +648,9 @@ impl Plan {
 #[derive(Clone, Debug, Default)]
 pub struct Start {
     pub seen: IndexMap<Thing, Vec<usize>>,
+    /// What no type explained in the start step or in a refused step, each step by
+    /// itself: the type that explains it in another step is no proof.
+    pub unexplained: Vec<Thing>,
     /// The types of `start` whose line ran.
     pub ran: BTreeSet<usize>,
     /// The lines that ran at the start, or None without coverage.
@@ -675,6 +685,9 @@ pub struct Function {
     pub mocks: Option<MockSums>,
     /// What the test databases saw.
     pub databases: Databases,
+    /// The calls in `seen` that are there only as the calls of its handler in the
+    /// steps of others: they are no proof that the check read its code.
+    pub copied: std::collections::HashSet<Thing>,
 }
 
 /// The coverage of the target since its start.
@@ -688,6 +701,8 @@ pub struct Coverage {
 #[derive(Clone, Debug, Default)]
 pub struct RunResult {
     pub start: Start,
+    /// A warning for each call of such a step.
+    pub refused_warnings: Vec<String>,
     pub functions: IndexMap<String, Function>,
     pub coverage: Option<Coverage>,
     pub mine: BTreeSet<String>,
@@ -722,6 +737,41 @@ fn add_seen(
     }
 }
 
+/// The calls of a step that are also of other functions, by function, with the lines
+/// of that step.
+type Moved = (IndexMap<String, Vec<String>>, Option<RanLines>);
+
+/// The calls of a step that are also of another function: the one of the worker whose
+/// handler made them. A step loses no call: the SDKs run a call to an own function in
+/// the process, so the record does not show whether the function of the case made the
+/// caller run.
+fn by_caller(
+    step: &Step,
+    own: &[String],
+    mine: &impl Fn(&str) -> bool,
+) -> IndexMap<String, Vec<String>> {
+    let mut out: IndexMap<String, Vec<String>> = IndexMap::new();
+    for call in &step.called_by {
+        if let Some(caller) = call.caller_function.as_deref()
+            && mine(caller)
+            && !own.iter().any(|f| f == caller)
+        {
+            out.entry(caller.into())
+                .or_default()
+                .push(call.function_id.clone());
+        }
+    }
+    out
+}
+
+/// The things that no type explains.
+fn unexplained_of(judged: &IndexMap<Thing, Vec<usize>>) -> impl Iterator<Item = &Thing> {
+    judged
+        .iter()
+        .filter(|(_, by)| by.is_empty())
+        .map(|(thing, _)| thing)
+}
+
 /// Runs the cases of the target. A case with mocks runs two times: without
 /// them, then with them; the difference is what the mocks made run.
 pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResult, RunError> {
@@ -736,7 +786,9 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
     let (judged, active) = judge(types, &start_types, &seen_of(&started.step, &is_mine), ran);
     let mut databases = Databases::default();
     databases.add(types, &started.step.databases, &judged);
+    let mut copies: Vec<Moved> = vec![(by_caller(&started.step, &[], &is_mine), ran.cloned())];
     let mut start = Start {
+        unexplained: unexplained_of(&judged).cloned().collect(),
         seen: judged,
         ran: active.into_iter().collect(),
         lines: ran.cloned(),
@@ -745,6 +797,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
     };
     let catalog = driver.catalog(&mine).await?;
     let mut engine = started.step.engine.clone();
+    let mut refused_warnings: Vec<String> = Vec::new();
 
     let mut functions: IndexMap<String, Function> = IndexMap::new();
     let mut lines_of: BTreeMap<String, BTreeMap<String, BTreeSet<u32>>> = BTreeMap::new();
@@ -792,6 +845,26 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                         observed,
                     })
                     .await?;
+                // The engine refused the call: what the step saw is not of the function.
+                let refused = step.refused
+                    && !step.ok
+                    && catalog
+                        .get(function_id)
+                        .and_then(Json::as_obj)
+                        .and_then(|detail| detail.get("private"))
+                        == Some(&Json::Bool(true));
+                // The function of the case gets its calls here, also of a refused step.
+                let own_keys: Vec<String> = if refused {
+                    vec![function_id.to_string()]
+                } else {
+                    let case_of = std::iter::once(function_id.to_string());
+                    keys.iter().cloned().chain(case_of).collect()
+                };
+                copies.push((
+                    by_caller(&step, &own_keys, &is_mine),
+                    step.snapshot.as_ref().map(|s| s.last.clone()),
+                ));
+                // Also of a refused step: the answer does not say `false` then.
                 let ended = !step.ok
                     && (step.found.iter().any(|f| f.action == "refused")
                         || step.requests.iter().any(|r| r.mock.is_none()));
@@ -805,9 +878,64 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                 let ran = step.snapshot.as_ref().map(|s| s.last.clone());
                 if let Some(snapshot) = &step.snapshot {
                     total = Some(snapshot.total.clone());
+                    // Also of a refused step: they are no lines of the start, and a
+                    // function whose line ran only here did not run it.
                     for (file, numbers) in &snapshot.last {
                         ran_all.entry(file.clone()).or_default().extend(numbers);
                     }
+                }
+                if refused {
+                    // Also the types of the function: it can run in the background
+                    // while the engine refuses its call.
+                    let both: Vec<usize> = start_types.iter().chain(&own).copied().collect();
+                    let (mut judged, active) = judge(types, &both, &seen, ran.as_ref());
+                    // What only a type of the function explains is in its item, and must not
+                    // explain the same thing of the start step.
+                    judged.retain(|_, by| {
+                        let explained = !by.is_empty();
+                        by.retain(|t| start_types.contains(t));
+                        !explained || !by.is_empty()
+                    });
+                    for thing in unexplained_of(&judged) {
+                        if !start.unexplained.contains(thing) {
+                            start.unexplained.push(thing.clone());
+                        }
+                    }
+                    start.databases.add(types, &step.databases, &judged);
+                    add_seen(&mut start.seen, &judged, types);
+                    start.ran.extend(active);
+                    for thing in &seen {
+                        let warning = format!(
+                            "{function_id}, case `{}`: the engine refused the call, and the step had a {}: it counts for the start of the worker, which interface.json does not list",
+                            case.name,
+                            thing.text()
+                        );
+                        if !refused_warnings.contains(&warning) {
+                            refused_warnings.push(warning);
+                        }
+                    }
+                    // Its own calls in the step stay its items.
+                    let itself = step
+                        .called_by
+                        .iter()
+                        .filter(|c| c.caller_function.as_deref() == Some(function_id))
+                        .map(|c| c.function_id.clone())
+                        .collect();
+                    let itself = Step {
+                        calls: itself,
+                        ..Step::default()
+                    };
+                    let (judged, active) =
+                        judge(types, &own, &seen_of(&itself, &is_mine), ran.as_ref());
+                    add_seen(&mut data.seen, &judged, types);
+                    data.ran.extend(active);
+                    used = step.used.clone();
+                    // The two runs of a case with mocks are compared also when refused.
+                    if !with_mocks {
+                        before = ran.clone();
+                    }
+                    after = ran;
+                    continue;
                 }
                 let (judged, active) = judge(types, &own, &seen, ran.as_ref());
                 data.databases.add(types, &step.databases, &judged);
@@ -867,6 +995,29 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             add_seen(&mut into.seen, &data.seen, types);
         }
     }
+    for (by, ran) in copies {
+        for (function_id, calls) in by {
+            let own: Vec<usize> = (0..types.len())
+                .filter(|&t| types[t].functions.contains(&function_id))
+                .collect();
+            let seen = seen_of(
+                &Step {
+                    calls,
+                    ..Step::default()
+                },
+                &is_mine,
+            );
+            let (judged, active) = judge(types, &own, &seen, ran.as_ref());
+            let into = functions.entry(function_id).or_default();
+            for thing in judged.keys() {
+                if !into.seen.contains_key(thing) {
+                    into.copied.insert(thing.clone());
+                }
+            }
+            add_seen(&mut into.seen, &judged, types);
+            into.ran.extend(active);
+        }
+    }
     // What the worker did after the last case can be of any function: a type on a line that ran
     // explains it, else it is an ERROR of all of them, as at the start.
     let left = Step {
@@ -882,10 +1033,11 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
     let ran: Vec<usize> = ran.into_iter().collect();
     let (judged, _) = judge(types, &ran, &seen_of(&left, &is_mine), None);
     start.databases.add(types, &left.databases, &judged);
-    for (thing, by) in judged {
-        if by.is_empty() {
-            start.seen.entry(thing).or_default();
+    for thing in unexplained_of(&judged) {
+        if !start.unexplained.contains(thing) {
+            start.unexplained.push(thing.clone());
         }
+        start.seen.entry(thing.clone()).or_default();
     }
     // At the end, so a client that the worker made at a call counts too.
     start.refused = driver.refused().await?;
@@ -905,6 +1057,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
         mine,
         catalog,
         engine,
+        refused_warnings,
     })
 }
 
@@ -1440,5 +1593,330 @@ mod tests {
                 BTreeMap::from([("w.ts".to_string(), BTreeSet::from([2, 6]))])
             );
         }
+    }
+
+    /// A replay of one case for each step: `w::a`, `w::b`, `w::c`.
+    fn replayed(private: &[&str], steps: Vec<Step>) -> RunResult {
+        let (plan, observed) = recorded(private, Step::default(), steps);
+        futures::executor::block_on(run_cases(&plan, &mut Replay::new(observed))).expect("run")
+    }
+
+    fn recorded(private: &[&str], start: Step, steps: Vec<Step>) -> (Plan, Observed) {
+        let ids = ["w::a", "w::b", "w::c"];
+        let cases: Vec<Case> = ids
+            .iter()
+            .map(|&id| Case {
+                function: id.into(),
+                name: id.into(),
+                ..Case::default()
+            })
+            .collect();
+        let observed = Observed {
+            start: Started {
+                mine: ids.iter().map(|&id| id.to_string()).collect(),
+                step: start,
+            },
+            catalog: ids
+                .iter()
+                .map(|&id| {
+                    let detail = format!("{{\"private\":{}}}", private.contains(&id));
+                    (id.to_string(), Json::Object(obj(&detail)))
+                })
+                .collect(),
+            runs: ids
+                .iter()
+                .zip(steps)
+                .map(|(&id, step)| Recorded {
+                    function: id.into(),
+                    case: id.into(),
+                    with_mocks: false,
+                    step,
+                })
+                .collect(),
+            ..Observed::default()
+        };
+        let plan = Plan {
+            name: "w".into(),
+            cases,
+            ..Plan::default()
+        };
+        (plan, observed)
+    }
+
+    fn step(calls: &[(&str, Option<&str>)]) -> Step {
+        Step {
+            ok: true,
+            calls: calls.iter().map(|(id, _)| id.to_string()).collect(),
+            called_by: calls
+                .iter()
+                .filter_map(|(id, by)| {
+                    by.map(|by| Delivered {
+                        function_id: id.to_string(),
+                        caller_function: Some(by.into()),
+                    })
+                })
+                .collect(),
+            ..Step::default()
+        }
+    }
+
+    fn failed(calls: &[(&str, Option<&str>)], refused: bool) -> Step {
+        Step {
+            ok: false,
+            refused,
+            ..step(calls)
+        }
+    }
+
+    /// Who has a call to `state::claim`: `start` and the functions.
+    fn claimers(run: &RunResult) -> Vec<String> {
+        let has = |seen: &IndexMap<Thing, Vec<usize>>| {
+            seen.contains_key(&Thing::Call("state::claim".into()))
+        };
+        let mut out: Vec<String> = run
+            .functions
+            .iter()
+            .filter(|(_, function)| has(&function.seen))
+            .map(|(id, _)| id.clone())
+            .collect();
+        if has(&run.start.seen) {
+            out.push("start".into());
+        }
+        out.sort();
+        out
+    }
+
+    const CLAIM: (&str, Option<&str>) = ("state::claim", None);
+
+    #[test]
+    fn the_step_of_a_refused_call_goes_to_the_start() {
+        for steps in [
+            vec![failed(&[CLAIM], true), step(&[]), step(&[])],
+            vec![step(&[]), step(&[]), failed(&[CLAIM], true)],
+        ] {
+            let run = replayed(&["w::a", "w::c"], steps);
+            assert_eq!(claimers(&run), ["start"]);
+        }
+    }
+
+    #[test]
+    fn a_failed_call_that_is_not_a_refusal_keeps_its_step() {
+        // An error of the worker or a timeout, also of a private function.
+        let run = replayed(
+            &["w::a"],
+            vec![failed(&[CLAIM], false), step(&[]), step(&[])],
+        );
+        assert_eq!(claimers(&run), ["w::a"]);
+        // The same code from the handler of a public function.
+        let run = replayed(&[], vec![failed(&[CLAIM], true), step(&[]), step(&[])]);
+        assert_eq!(claimers(&run), ["w::a"]);
+    }
+
+    #[test]
+    fn a_call_of_another_handler_is_also_of_its_function() {
+        let by_b = ("state::claim", Some("w::b"));
+        for steps in [
+            vec![step(&[by_b]), step(&[]), step(&[])],
+            vec![step(&[]), step(&[]), step(&[by_b])],
+            vec![failed(&[by_b], true), step(&[]), step(&[])],
+        ] {
+            assert!(claimers(&replayed(&["w::a"], steps)).contains(&"w::b".into()));
+        }
+        // The case keeps the call.
+        let run = replayed(&[], vec![step(&[by_b]), step(&[]), step(&[])]);
+        assert_eq!(claimers(&run), ["w::a", "w::b"]);
+        // A caller that is not a function of the worker moves nothing.
+        let other = ("state::claim", Some("x::y"));
+        let run = replayed(&[], vec![step(&[other]), step(&[]), step(&[])]);
+        assert_eq!(claimers(&run), ["w::a"]);
+    }
+
+    /// `w::a` calls `w::c`, which calls `state::claim`. The SDK runs `w::c` in the
+    /// process: the record has only the call of `w::c`.
+    #[test]
+    fn a_call_through_an_own_function_stays_on_the_case() {
+        let by_c = ("state::claim", Some("w::c"));
+        let run = replayed(&[], vec![step(&[by_c]), step(&[]), step(&[])]);
+        assert_eq!(claimers(&run), ["w::a", "w::c"]);
+    }
+
+    /// The lines and the calls of a refused step are not the start's lines, and each
+    /// call has a warning.
+    #[test]
+    fn a_refused_step_gives_no_line_to_the_start_and_a_warning() {
+        let mut late = failed(&[CLAIM], true);
+        late.snapshot = Some(Snapshot {
+            last: BTreeMap::from([("w.ts".to_string(), vec![24])]),
+            ..Snapshot::default()
+        });
+        let run = replayed(&["w::a"], vec![late, step(&[]), step(&[])]);
+        assert_eq!(run.start.lines, None);
+        assert_eq!(
+            run.functions["w::a"].lines.get("w.ts").map(String::as_str),
+            Some("24")
+        );
+        assert_eq!(run.refused_warnings.len(), 1);
+        assert!(run.refused_warnings[0].contains("state::claim"));
+    }
+
+    fn db() -> Vec<Flow> {
+        vec![Flow {
+            protocol: "tcp".into(),
+            host: "db".into(),
+            port: 5432,
+            action: "allowed".into(),
+            count: 1,
+        }]
+    }
+
+    /// The errors and the warnings of a run where `w::a` states a write to `db`.
+    fn checked(start: Step, refused: Step) -> (Vec<String>, Vec<String>) {
+        let (mut plan, observed) = recorded(&["w::a"], start, vec![refused, step(&[]), step(&[])]);
+        plan.types = vec![Found {
+            file: "w.ts".into(),
+            line: 1,
+            lines: (1, 1),
+            text: "Write<X>".into(),
+            effect: Some(obj(
+                r#"{"kind": "write", "table": "x", "host": "db", "port": 5432}"#,
+            )),
+            why: String::new(),
+            functions: vec!["w::a".into()],
+        }];
+        let checked =
+            futures::executor::block_on(check(&plan, &mut Replay::new(observed))).expect("run");
+        (checked.error_texts(), checked.warnings)
+    }
+
+    /// The function can run in the background while the engine refuses its call: its
+    /// types explain what the step sees, and only what that step sees.
+    #[test]
+    fn a_type_of_the_function_explains_its_refused_step_only() {
+        let flow = || Step {
+            found: db(),
+            ..Step::default()
+        };
+        let refused = Step {
+            found: db(),
+            ..failed(&[], true)
+        };
+        let (errors, warnings) = checked(Step::default(), refused.clone());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            warnings.iter().any(|w| w.contains("tcp db:5432")),
+            "{warnings:?}"
+        );
+        let (errors, _) = checked(flow(), refused);
+        assert!(errors.iter().any(|e| e.starts_with("start:")), "{errors:?}");
+    }
+
+    fn ran(lines: &[u32]) -> Option<Snapshot> {
+        Some(Snapshot {
+            last: BTreeMap::from([("w.ts".to_string(), lines.to_vec())]),
+            ..Snapshot::default()
+        })
+    }
+
+    /// Two refused steps see one flow, and the line of the type of the start ran in only
+    /// one: the other has no explanation.
+    #[test]
+    fn each_refused_step_is_judged_by_itself() {
+        let seen = |lines| Step {
+            found: db(),
+            snapshot: ran(lines),
+            ..failed(&[], true)
+        };
+        let explained_at_start = Step {
+            found: db(),
+            snapshot: ran(&[28]),
+            ..Step::default()
+        };
+        let cases = [
+            (Step::default(), seen(&[28]), seen(&[])),
+            (Step::default(), seen(&[]), seen(&[28])),
+            // The start step explains it, the refused step does not.
+            (explained_at_start, seen(&[]), step(&[])),
+        ];
+        for (start, first, second) in cases {
+            let steps = vec![first, second, step(&[])];
+            let (mut plan, observed) = recorded(&["w::a", "w::b"], start, steps);
+            plan.types = vec![Found {
+                file: "w.ts".into(),
+                line: 28,
+                lines: (28, 28),
+                text: "Write<X>".into(),
+                effect: Some(obj(
+                    r#"{"kind": "write", "table": "x", "host": "db", "port": 5432}"#,
+                )),
+                why: String::new(),
+                functions: vec![START.into()],
+            }];
+            let checked =
+                futures::executor::block_on(check(&plan, &mut Replay::new(observed))).expect("run");
+            let errors = checked.error_texts();
+            assert!(errors.iter().any(|e| e.starts_with("start:")), "{errors:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_step_with_a_refused_connection_is_stopped() {
+        let mut flows = db();
+        flows[0].action = "refused".into();
+        let refused = Step {
+            found: flows,
+            ..failed(&[], true)
+        };
+        let run = replayed(&["w::a"], vec![refused, step(&[]), step(&[])]);
+        assert!(run.functions["w::a"].stopped);
+    }
+
+    #[test]
+    fn a_refused_case_with_mocks_compares_its_two_runs() {
+        let steps = |second: &[u32]| {
+            let run = |lines: &[u32]| Step {
+                snapshot: ran(lines),
+                used: vec![0],
+                ..failed(&[], true)
+            };
+            vec![run(&[24]), run(second), step(&[]), step(&[])]
+        };
+        for (second, lines, warnings) in [(&[24, 25][..], 1, 0), (&[24], 0, 1)] {
+            let (mut plan, mut observed) = recorded(&["w::a"], Step::default(), vec![]);
+            plan.cases[0].mocks = vec![obj(r#"{"type": "tcp", "host": "db", "port": 1}"#)];
+            observed.cases = plan.cases.clone();
+            observed.runs = [
+                ("w::a", false),
+                ("w::a", true),
+                ("w::b", false),
+                ("w::c", false),
+            ]
+            .into_iter()
+            .zip(steps(second))
+            .map(|((id, with_mocks), step)| Recorded {
+                function: id.into(),
+                case: id.into(),
+                with_mocks,
+                step,
+            })
+            .collect();
+            let run = futures::executor::block_on(run_cases(&plan, &mut Replay::new(observed)))
+                .expect("run");
+            let function = &run.functions["w::a"];
+            let mocks = function.mocks.as_ref().expect("mocks");
+            assert_eq!(mocks.new_lines.len(), lines);
+            assert_eq!(function.warnings.len(), warnings, "{:?}", function.warnings);
+        }
+    }
+
+    #[test]
+    fn a_copied_call_is_marked_as_copied() {
+        let by_c = ("state::claim", Some("w::c"));
+        let run = replayed(&[], vec![step(&[by_c]), step(&[]), step(&[])]);
+        let claim = Thing::Call("state::claim".into());
+        assert!(run.functions["w::c"].copied.contains(&claim));
+        assert!(run.functions["w::a"].copied.is_empty());
+        // Its own step also had it: then it is not only a copy.
+        let run = replayed(&[], vec![step(&[by_c]), step(&[]), step(&[by_c])]);
+        assert!(run.functions["w::c"].copied.is_empty());
     }
 }
