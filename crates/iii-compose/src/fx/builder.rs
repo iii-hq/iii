@@ -8,7 +8,7 @@
 //! host needs no Rust build tools, on Linux and on a Mac.
 //!
 //! ```text
-//!  host                                        builder VM: rust:<tag>-bookworm
+//!  host                                        builder VM: rust:<tag>-trixie
 //!  the toolchain file above the worker ──▶ the image (and the VM image of the worker)
 //!  the closure of each worker ──tar.gz──▶  <host path>              the same paths, and
 //!                                          the links of the host on the way to them
@@ -27,7 +27,7 @@
 //! open: cargo downloads the crates, rustup a toolchain or a component. The
 //! record of the check does not see the builder: it is not a worker of the run.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -36,13 +36,20 @@ use iii_sandbox_contract::NetworkMode;
 use super::build::{self, Arch, BuildErrorKind, Built, Coverage, Host, Kind, Log, Plan, Request};
 use super::env::{BuildEnv, build_env};
 use super::error::FxError;
+use super::gate::{Archive, Gate, Payload, has_config, read_config};
+use super::includes::Refused;
 use super::report::Progress;
-use super::source::Symlink;
+use super::source::{Symlink, one_line, toml_table};
 use super::stack::Stack;
-use super::vm::{Content, STATE, Size, Vm, archive_with_links, quote};
+use super::vm::{STATE, Size, Vm, quote};
 
 /// The Rust of a worker with no toolchain file.
 pub const DEFAULT_RUST: &str = "1.97.1";
+/// The first Rust with an image of [`RustImage::reference`].
+const FIRST_IMAGE: (u32, u32) = (1, 88);
+/// The newest glibc that a released worker needs, 2.x: iii-hq/workers builds its releases in
+/// Ubuntu 24.04. The image has a newer one, so [`glibc_script`] looks for its symbols.
+const RELEASE_GLIBC: u32 = 39;
 /// The build files of each worker in the builder VM: `/fx/build/<name>`.
 pub const GUEST_BUILD: &str = "/fx/build";
 /// The target folder of each worker in the builder VM: `/fx/target/<name>`.
@@ -104,7 +111,7 @@ pub const VM_ENV: [(&str, &str); 6] = [
 /// The tools of the builder image that the build runs, on the `PATH` of [`VM_ENV`].
 const PROBE: &str = r#"export PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 missing=''
-for t in sh tar gzip nohup cc c++ cargo; do
+for t in sh tar gzip nohup cc c++ cargo readelf awk find sed sort; do
   command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
 done
 [ -z "$missing" ] || { echo "missing:$missing"; exit 3; }
@@ -113,8 +120,8 @@ mkdir -p /run/.iii-fx"#;
 /// The image of the builder of a worker, from the channel of its toolchain file.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RustImage {
-    /// The tag: the channel when it is a version (`1.97.1`, `1.97`), else
-    /// [`DEFAULT_RUST`], and rustup installs the channel in the VM.
+    /// The tag: the channel when it is a version with an image (`1.97.1`, `1.97`),
+    /// else [`DEFAULT_RUST`], and rustup installs the channel in the VM.
     pub tag: String,
     /// The channel of the toolchain file, when there is one.
     pub channel: Option<String>,
@@ -124,7 +131,7 @@ impl RustImage {
     /// The image of `channel`; `None`: no toolchain file.
     pub fn of(channel: Option<&str>) -> RustImage {
         let tag = match channel {
-            Some(channel) if is_version(channel) => channel,
+            Some(channel) if has_image(channel) => channel,
             _ => DEFAULT_RUST,
         };
         RustImage {
@@ -140,36 +147,36 @@ impl RustImage {
 
     /// The OCI reference of the image.
     pub fn reference(&self) -> String {
-        format!("docker.io/library/rust:{}-bookworm", self.tag)
+        format!("docker.io/library/rust:{}-trixie", self.tag)
     }
 
-    /// A channel that is not a version (`stable`, `nightly-<date>`): rustup
+    /// A channel with no image (`stable`, `nightly-<date>`, `1.70.0`): rustup
     /// installs it in the VM. `None`: the Rust of the image builds.
     pub fn named_channel(&self) -> Option<&str> {
         self.channel
             .as_deref()
-            .filter(|channel| !is_version(channel))
+            .filter(|channel| !has_image(channel))
     }
 }
 
-/// `1.97.1` or `1.97`: a channel that names a Rust release.
-fn is_version(channel: &str) -> bool {
-    let parts: Vec<&str> = channel.split('.').collect();
-    (2..=3).contains(&parts.len())
-        && parts
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+/// `1.97.1` or `1.97`: a channel that names a Rust release, from [`FIRST_IMAGE`] on.
+fn has_image(channel: &str) -> bool {
+    let parts: Option<Vec<u32>> = channel
+        .split('.')
+        .map(|part| part.parse().ok().filter(|_| !part.starts_with('+')))
+        .collect();
+    matches!(parts.as_deref(), Some([major, minor] | [major, minor, _]) if (*major, *minor) >= FIRST_IMAGE)
 }
 
 /// The toolchain file that rustup reads for `folder`: the first folder from
 /// it up with `rust-toolchain` or `rust-toolchain.toml`. With both, rustup
-/// reads `rust-toolchain`.
+/// reads `rust-toolchain`. Not a link that the upload leaves out.
 pub fn toolchain_file(folder: &Path) -> Option<PathBuf> {
     folder.ancestors().find_map(|dir| {
         ["rust-toolchain", "rust-toolchain.toml"]
             .iter()
             .map(|name| dir.join(name))
-            .find(|file| file.is_file())
+            .find(|file| has_config(folder, file))
     })
 }
 
@@ -184,9 +191,7 @@ pub fn channel_of(file: &Path, text: &str) -> Result<Option<String>, String> {
     if legacy && !trimmed.is_empty() && trimmed.lines().count() == 1 && !trimmed.contains('[') {
         return Ok(Some(trimmed.to_string()));
     }
-    let table: toml::Table = text
-        .parse()
-        .map_err(|error| format!("{} is not TOML: {error}", file.display()))?;
+    let table = toml_table(file, text)?;
     Ok(table
         .get("toolchain")
         .and_then(|toolchain| toolchain.get("channel"))
@@ -199,7 +204,7 @@ pub fn rust_image(folder: &Path) -> Result<RustImage, FxError> {
     let Some(file) = toolchain_file(folder) else {
         return Ok(RustImage::of(None));
     };
-    let text = std::fs::read_to_string(&file)
+    let text = read_config(folder, &file)
         .map_err(|error| FxError::bad(format!("cannot read {}: {error}", file.display())))?;
     let channel = channel_of(&file, &text).map_err(FxError::bad)?;
     Ok(RustImage::of(channel.as_deref()))
@@ -293,12 +298,6 @@ pub fn check_place(host: &Path, link: bool) -> Result<(), FxError> {
     Ok(())
 }
 
-/// [`build_script`] as a stream. The engine of the check records the payload of each call, and
-/// each worker of the run can read the record: a text there would show it the env of the build.
-fn script_content(plan: &Plan, env: &BuildEnv) -> Content {
-    Content::Bytes(build_script(plan, &env.vars).into_bytes())
-}
-
 /// The script that builds the worker of `plan` in the builder VM, with `env`
 /// ([`build_env`]) and [`VM_ENV`] over it: the folders, the mode of the
 /// wrapper, then each step after its line for the log. It stops at the first
@@ -312,6 +311,11 @@ pub fn build_script(plan: &Plan, env: &[(String, String)]) -> String {
         .chain(fixed)
     {
         script.push_str(&format!("export {key}={}\n", quote(value)));
+    }
+    // Not the `build.build-dir` of the project: the `.d` files are in the target folder.
+    let mut target = plan.steps.iter().flat_map(|step| &step.env);
+    if let Some((_, target)) = target.find(|(key, _)| key == "CARGO_TARGET_DIR") {
+        script.push_str(&format!("export CARGO_BUILD_BUILD_DIR={}\n", quote(target)));
     }
     if !plan.dirs.is_empty() {
         let dirs: Vec<String> = plan.dirs.iter().map(|dir| quote(&text(dir))).collect();
@@ -375,6 +379,10 @@ pub struct Job {
     /// The links of the host on the way to them: the name in the archive,
     /// then the target ([`link_target`]).
     pub links: Vec<(String, String)>,
+    /// What may go to the VM: each one of `closure`.
+    pub gate: Gate,
+    /// The included files that the closure leaves out.
+    pub refused: Vec<Refused>,
 }
 
 impl Job {
@@ -409,7 +417,9 @@ impl Job {
             plan,
             image,
             closure: closure.files,
+            gate: closure.gate,
             links,
+            refused: closure.refused,
         })
     }
 }
@@ -501,20 +511,8 @@ async fn build_group(
         }
         vm.policy(stack, NetworkMode::Allow, Vec::new(), Vec::new())
             .await?;
-        let files: BTreeSet<&PathBuf> = group
-            .iter()
-            .flat_map(|&index| &jobs[index].closure)
-            .collect();
-        let names: Vec<(PathBuf, String)> = files
-            .into_iter()
-            .map(|file| (file.clone(), archive_name(file)))
-            .collect();
-        let links: BTreeSet<(String, String)> = group
-            .iter()
-            .flat_map(|&index| jobs[index].links.iter().cloned())
-            .collect();
-        let links: Vec<_> = links.into_iter().collect();
-        let bytes = tokio::task::spawn_blocking(move || archive_with_links(&names, &links))
+        let group_jobs: Vec<Job> = group.iter().map(|&index| jobs[index].clone()).collect();
+        let bytes = tokio::task::spawn_blocking(move || upload_of(&group_jobs))
             .await
             .map_err(|error| FxError::bad(format!("the archive stopped: {error}")))?
             .map_err(|error| FxError::bad(format!("the files of the build: {error}")))?;
@@ -550,6 +548,23 @@ async fn build_group(
     Ok(built)
 }
 
+/// The archive of the upload of `jobs`: each file and each link at its host path.
+fn upload_of(jobs: &[Job]) -> std::io::Result<Payload> {
+    let files: BTreeMap<&PathBuf, &Gate> = jobs
+        .iter()
+        .flat_map(|job| job.closure.iter().map(|file| (file, &job.gate)))
+        .collect();
+    let links: BTreeSet<&(String, String)> = jobs.iter().flat_map(|job| &job.links).collect();
+    let mut archive = Archive::new();
+    for (file, gate) in files {
+        archive.add(&archive_name(file), gate.open(file)?)?;
+    }
+    for (name, target) in links {
+        archive.link(name, target)?;
+    }
+    archive.finish()
+}
+
 /// Builds one worker in the builder VM `vm`.
 async fn build_one(
     stack: &Stack,
@@ -566,12 +581,12 @@ async fn build_one(
         vm.write(
             stack,
             &text(&guest_join(dir, file.name)),
-            Content::Text(file.content.to_string()),
+            Payload::made(file.content),
         )
         .await?;
     }
     let script = guest_join(&build_dir, "build.sh");
-    vm.write(stack, &text(&script), script_content(plan, env))
+    vm.write(stack, &text(&script), Payload::build(plan, env))
         .await?;
     let run = format!("build-{name}");
     let done = vm
@@ -590,7 +605,8 @@ async fn build_one(
         Err(_) => "",
     };
     let output = vm.read(stack, &format!("{STATE}/{run}.log")).await;
-    log.write(&log_bytes(output, captured));
+    let output = log_bytes(output, captured);
+    log.write(&output);
     let done = match done {
         Ok(done) => done,
         Err(FxError::BuildFailed { message, .. }) => {
@@ -614,7 +630,8 @@ async fn build_one(
                         .map_or("no exit code".to_string(), |code| format!("exit {code}"))
                 )
             });
-        let message = env.said(message, &log.path);
+        let message = env.said(message, &log.path)
+            + &left_out(&String::from_utf8_lossy(&output), &job.refused);
         return Err(log.error(BuildErrorKind::Failed, message).into());
     }
     let failed = |message: String| -> FxError { log.error(BuildErrorKind::Failed, message).into() };
@@ -629,6 +646,33 @@ async fn build_one(
     let messages = vm.read(stack, &text(messages)).await?;
     let executable = build::executable_of(&String::from_utf8_lossy(&messages), bin)
         .ok_or_else(|| failed(format!("cargo named no program `{bin}` in its messages.")))?;
+    // The program runs in the image of the builder: with the glibc of it, not of a release.
+    let newer = vm.exec(stack, &glibc_script(&executable), SHORT).await?;
+    if !newer.ok() {
+        let why = format!("cannot read the symbols of {}", executable.display());
+        return Err(failed(format!("{why}: {}", newer.output().trim())));
+    }
+    if !newer.stdout.trim().is_empty() {
+        let symbols: Vec<&str> = newer.stdout.split_whitespace().take(5).collect();
+        return Err(failed(format!(
+            "`{name}` needs a glibc newer than 2.{RELEASE_GLIBC}, the one of a released worker: {}.",
+            symbols.join(", ")
+        )));
+    }
+    let list = guest_join(&build_dir, "reads");
+    let target = guest_join(Path::new(GUEST_TARGET), name);
+    let listed = vm.exec(stack, &reads_script(&target, &list), SHORT).await?;
+    if !listed.ok() {
+        let why = "cannot list the files that rustc read";
+        return Err(failed(format!("{why}: {}", listed.output().trim())));
+    }
+    let reads = vm.read(stack, &text(&list)).await?;
+    let reads = reads_of(&String::from_utf8_lossy(&reads));
+    if reads.is_empty() {
+        return Err(failed(
+            "rustc wrote no `.d` file of the project".to_string(),
+        ));
+    }
     let program = vm.read(stack, &text(&executable)).await?;
     let binary = plan.build.join(bin);
     write_program(&binary, &program).map_err(&failed)?;
@@ -646,15 +690,65 @@ async fn build_one(
             .cloned()
             .collect(),
     });
+    let mut gate = job.gate.clone();
+    gate.pass_own(&plan.build, &binary)
+        .map_err(|why| failed(format!("{}: {why}.", binary.display())))?;
     Ok(Built {
         kind: Kind::Rust,
+        gate,
+        refused: Vec::new(),
         root: plan.build.clone(),
         files: vec![binary.clone()],
         binary: Some(binary),
         coverage,
         log: log.path.clone(),
         image: Some(job.image.key()),
+        reads,
     })
+}
+
+/// The script that prints each symbol `<name>@GLIBC_2.<n>` that `program` needs, with `n` over
+/// [`RELEASE_GLIBC`]. Not a weak symbol: a release links with the older glibc, where it is null,
+/// and the code looks before it calls it. This program itself, linked with the glibc of the
+/// image, does not start with an older one: the loader looks for the version of a weak symbol too.
+fn glibc_script(program: &Path) -> String {
+    format!(
+        "symbols=$(readelf -W --dyn-syms {}) || exit 3\nprintf '%s\\n' \"$symbols\" | \
+         awk '/ GLOBAL / && / UND / && split($0, part, \"@GLIBC_2.\") == 2 \
+         && part[2] + 0 > {RELEASE_GLIBC} \
+         {{ n = split(part[1], word, \" \"); print word[n] \"@GLIBC_2.\" part[2] + 0 }}'",
+        quote(&text(program))
+    )
+}
+
+/// The script that writes to `to` the files that rustc read for the target folder `target`: a
+/// `.d` file has a line `<path>:` for each one. Not the files of the image, of the crates of a
+/// registry, or of the target folder: no file of the project is in `/usr` or `/fx`.
+fn reads_script(target: &Path, to: &Path) -> String {
+    let (target, to) = (quote(&text(target)), quote(&text(to)));
+    format!(
+        "find {target} -type f -name '*.d' -exec cat {{}} + > {to}.d && \
+         sed -n -e '\\,^/usr/,d' -e '\\,^/fx/,d' -e 's/:$//p' {to}.d | sort -u > {to}"
+    )
+}
+
+/// The paths of [`reads_script`]: rustc writes a space as `\ `.
+fn reads_of(lines: &str) -> Vec<PathBuf> {
+    let paths = lines.lines().map(|line| line.replace("\\ ", " "));
+    paths.map(PathBuf::from).collect()
+}
+
+/// The reason for each file that a failed build names in its `log` and that the upload
+/// leaves out.
+fn left_out(log: &str, refused: &[Refused]) -> String {
+    let named = refused.iter().filter(|one| log.contains(&one.literal));
+    let texts: BTreeSet<String> = named
+        .map(|one| {
+            let name = one_line(&one.literal);
+            format!(" The upload does not have `{name}`: {}.", one.why)
+        })
+        .collect();
+    texts.into_iter().collect()
 }
 
 /// What the log of the check gets of a build in the VM: its whole log, else
@@ -723,8 +817,606 @@ mod tests {
             }
         );
         assert_eq!(image.key(), "rust-1.95.0");
-        assert_eq!(image.reference(), "docker.io/library/rust:1.95.0-bookworm");
+        assert_eq!(image.reference(), "docker.io/library/rust:1.95.0-trixie");
         assert_eq!(RustImage::of(Some("1.97")).tag, "1.97");
+        assert_eq!(RustImage::of(Some("1.88.0")).tag, "1.88.0");
+        assert_eq!(RustImage::of(Some("2.0")).tag, "2.0");
+    }
+
+    #[test]
+    fn a_version_before_the_first_trixie_image_takes_the_default_image() {
+        for channel in ["1.87.0", "1.87", "1.70.0", "0.9"] {
+            let image = RustImage::of(Some(channel));
+            assert_eq!(image.tag, DEFAULT_RUST, "{channel}");
+            // rustup installs it in the VM, and its LLVM tools.
+            assert_eq!(image.named_channel(), Some(channel));
+        }
+        assert_eq!(RustImage::of(Some("1.95.0")).named_channel(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_reads_of_a_build_are_the_paths_of_its_dep_files() {
+        let dir = tree();
+        write(
+            dir.path(),
+            "target/release/deps/w-1.d",
+            "/fx/target/w/release/deps/w-1.d: src/main.rs src/../a\\ b.md\n\n\
+             src/main.rs:\nsrc/../a\\ b.md:\n/fx/target/w/release/build/w-2/out/made.rs:\n\n\
+             # env-dep:OUT_DIR=/fx/target/w/release/build/w-2/out\n",
+        );
+        write(
+            dir.path(),
+            "target/release/build/w-2/build_script_build-2.d",
+            "build.rs:\n/usr/local/cargo/registry/src/i/serde/src/lib.rs:\nsrc/main.rs:\n",
+        );
+        write(
+            dir.path(),
+            "target/release/w.d",
+            "/fx/target/w/release/w: /w/src/main.rs\n",
+        );
+        // A folder of a build script with such a name.
+        write(
+            dir.path(),
+            "target/release/build/w-2/out/conf.d/a.conf",
+            "a\n",
+        );
+        let to = dir.path().join("reads");
+        let script = reads_script(&dir.path().join("target"), &to);
+        let done = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .expect("sh");
+        assert!(done.status.success(), "{done:?}");
+        let lines = std::fs::read_to_string(&to).expect("the list");
+        assert_eq!(
+            reads_of(&lines),
+            ["build.rs", "src/../a b.md", "src/main.rs"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn a_failed_build_says_why_the_upload_does_not_have_an_included_file() {
+        let refused = |literal: &str| Refused {
+            literal: literal.into(),
+            path: literal.into(),
+            why: "git ignores it".into(),
+            error: false,
+        };
+        let log = "error: couldn't read `src/../../kits/a.md`: No such file or directory";
+        let refused = [refused("../../kits/a.md"), refused("../../kits/b.md")];
+        assert_eq!(
+            left_out(log, &refused),
+            " The upload does not have `../../kits/a.md`: git ignores it."
+        );
+        assert_eq!(left_out("error: x", &refused), "");
+    }
+
+    /// The text of the upload of the worker `w` in `repo`, and what the upload leaves out
+    /// with an ERROR: each file, and why.
+    #[cfg(unix)]
+    fn uploaded(repo: &Path) -> (String, Vec<(String, String)>) {
+        use std::io::Read as _;
+        let request = Request {
+            folder: repo.join("w"),
+            ..request("w", false)
+        };
+        let job = Job::new(host(), request, &repo.join("check")).expect("a job");
+        let bytes = upload_of(std::slice::from_ref(&job))
+            .expect("archive")
+            .bytes();
+        let mut text = Vec::new();
+        flate2::read::GzDecoder::new(bytes.as_slice())
+            .read_to_end(&mut text)
+            .expect("gzip");
+        let errors = job.refused.iter().filter(|one| one.error);
+        let errors = errors.map(|one| {
+            let file = super::super::source::relative(repo, &one.path);
+            (file, one.why.clone())
+        });
+        (
+            String::from_utf8_lossy(&text).into_owned(),
+            errors.collect(),
+        )
+    }
+
+    #[cfg(unix)]
+    fn link(target: &str, at: PathBuf) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, at)
+    }
+
+    /// A repository in a folder, with the worker `w`; the text of a secret is `TOP-SECRET`.
+    #[cfg(unix)]
+    fn repository(main: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tree();
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        for (name, text) in [
+            ("repo/.git/HEAD", ""),
+            ("repo/.gitignore", "private/\n"),
+            ("repo/w/Cargo.toml", "[package]\nname = \"w\"\n"),
+            ("repo/w/src/main.rs", main),
+            ("repo/w/.env", "TOP-SECRET"),
+            ("repo/.env", "TOP-SECRET"),
+            ("repo/private/key.rs", "TOP-SECRET"),
+            ("repo/.git/config", "TOP-SECRET"),
+            ("repo/shared/a.rs", "SHARED-A"),
+            ("outside/secret.rs", "TOP-SECRET"),
+            ("outside/other.rs", "TOP-SECRET"),
+        ] {
+            write(&root, name, text);
+        }
+        (dir, root.join("repo"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_module_out_of_the_rules_is_an_error_and_not_in_the_upload() {
+        let hidden = "`.env` is a name that the upload leaves out";
+        for (path, file, why) in [
+            ("../../.env", ".env", hidden),
+            ("../.env", "w/.env", hidden),
+            (
+                "../../../outside/secret.rs",
+                "../outside/secret.rs",
+                "it is out of the repository",
+            ),
+            ("../../private/key.rs", "private/key.rs", "git ignores it"),
+            (
+                "../../link.rs",
+                "../outside/secret.rs",
+                "it is out of the repository",
+            ),
+            (
+                "../../linked/secret.rs",
+                "../outside/secret.rs",
+                "it is out of the repository",
+            ),
+            ("../../env.rs", ".env", hidden),
+            ("../../large.rs", "large.rs", "it is larger than 64 MiB"),
+        ] {
+            // Code that no build compiles.
+            let main = format!("#[cfg(any())]\n#[path = \"{path}\"]\nmod a;\nfn main() {{}}\n");
+            let (_dir, repo) = repository(&main);
+            if path != "../.env" {
+                // The folder of the worker is uploaded as it is.
+                std::fs::remove_file(repo.join("w/.env")).expect("remove");
+            }
+            link("../outside/secret.rs", repo.join("link.rs")).expect("link");
+            link("../outside", repo.join("linked")).expect("link");
+            link(".env", repo.join("env.rs")).expect("link");
+            let large = std::fs::File::create(repo.join("large.rs")).expect("create");
+            large.set_len((64 << 20) + 1).expect("a sparse file");
+            let (bytes, errors) = uploaded(&repo);
+            assert!(!bytes.contains("TOP-SECRET"), "{path}");
+            assert!(bytes.len() < 1 << 20, "{path}: {}", bytes.len());
+            assert_eq!(errors, [(file.to_string(), why.to_string())], "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_of_the_package_out_of_the_rules_is_an_error_and_not_in_the_upload() {
+        for (target, file, why) in [
+            (
+                "../../outside/secret.rs",
+                "../outside/secret.rs",
+                "it is out of the repository",
+            ),
+            (
+                "../.env",
+                ".env",
+                "`.env` is a name that the upload leaves out",
+            ),
+            ("../private/key.rs", "private/key.rs", "git ignores it"),
+            (
+                "../.git/config",
+                ".git/config",
+                "`.git` is a name that the upload leaves out",
+            ),
+        ] {
+            for name in ["notes.md", "src/linked.rs"] {
+                let (_dir, repo) = repository("fn main() {}\n");
+                std::fs::remove_file(repo.join("w/.env")).expect("remove");
+                let target = format!("{}{target}", if name.contains('/') { "../" } else { "" });
+                link(&target, repo.join("w").join(name)).expect("link");
+                let (bytes, errors) = uploaded(&repo);
+                assert!(!bytes.contains("TOP-SECRET"), "{name} -> {target}");
+                assert_eq!(
+                    errors,
+                    [(file.to_string(), why.to_string())],
+                    "{name} -> {target}"
+                );
+            }
+        }
+    }
+
+    /// The target of a manifest, and the folder of the code, through a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_target_out_of_the_repository_is_an_error_and_not_in_the_upload() {
+        let (_dir, repo) = repository("fn main() {}\n");
+        std::fs::remove_file(repo.join("w/.env")).expect("remove");
+        write(
+            &repo,
+            "w/Cargo.toml",
+            "[package]\nname = \"w\"\n[lib]\npath = \"../../outside/secret.rs\"\n",
+        );
+        let out = |file: &str| (file.to_string(), "it is out of the repository".to_string());
+        let (bytes, errors) = uploaded(&repo);
+        assert!(!bytes.contains("TOP-SECRET"));
+        assert_eq!(errors, [out("../outside/secret.rs")]);
+
+        write(&repo, "w/Cargo.toml", "[package]\nname = \"w\"\n");
+        std::fs::remove_dir_all(repo.join("w/src")).expect("remove");
+        write(&repo, "../outside/main.rs", "TOP-SECRET");
+        std::os::unix::fs::symlink("../../outside", repo.join("w/src")).expect("link");
+        let (bytes, errors) = uploaded(&repo);
+        assert!(!bytes.contains("TOP-SECRET"));
+        assert!(errors.contains(&out("../outside")), "{errors:?}");
+    }
+
+    /// Cargo takes `.cargo/config` before `config.toml`, and goes on with a bad `rust-toolchain`.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_of_the_repository_behind_a_link_out_of_it_is_an_error() {
+        for (at, target) in [
+            (".cargo/config.toml", "../../outside/secret.rs"),
+            ("rust-toolchain", "../outside/secret.rs"),
+            ("w/rust-toolchain", "../../outside/secret.rs"),
+            (".cargo", "../outside/cargo"),
+        ] {
+            let (_dir, repo) = repository("fn main() {}\n");
+            std::fs::remove_file(repo.join("w/.env")).expect("remove");
+            write(&repo, "../outside/cargo/config.toml", "TOP-SECRET");
+            write(&repo, "config/cargo.toml", "SHARED-CONFIG");
+            std::fs::create_dir_all(repo.join("w/.cargo")).expect("mkdir");
+            link("../../config/cargo.toml", repo.join("w/.cargo/config.toml")).expect("link");
+            let at = repo.join(at);
+            std::fs::create_dir_all(at.parent().expect("a parent")).expect("mkdir");
+            link(target, at.clone()).expect("link");
+            let (bytes, errors) = uploaded(&repo);
+            assert!(!bytes.contains("TOP-SECRET"), "{}", at.display());
+            assert!(bytes.contains("SHARED-CONFIG"), "{}", at.display());
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].1, "it is out of the repository");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_module_and_a_link_in_the_project_are_in_the_upload() {
+        let main = "#[path = \"../../shared/a.rs\"]\nmod a;\n#[path = \"../../data/t.rs\"]\nmod t;\n\
+                    const T: &str = include_str!(\"../../data/t.md\");\n";
+        let (_dir, repo) = repository(main);
+        // Tracked, in spite of the pattern.
+        write(&repo, ".gitignore", "data/\nw/gen.rs\n");
+        write(&repo, "data/t.rs", "TRACKED-T");
+        write(&repo, "data/t.md", "TRACKED-MD");
+        write(&repo, "shared/b.md", "SHARED-B");
+        std::os::unix::fs::symlink("../shared/b.md", repo.join("w/b.md")).expect("link");
+        std::fs::remove_dir_all(repo.join(".git")).expect("remove");
+        for args in [&["init", "-q"][..], &["add", "-f", "data"]] {
+            let done = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(done.status.success(), "{done:?}");
+        }
+        let (bytes, errors) = uploaded(&repo);
+        assert_eq!(errors, []);
+        for text in ["SHARED-A", "SHARED-B", "TRACKED-T", "TRACKED-MD"] {
+            assert!(bytes.contains(text), "{text}");
+        }
+    }
+
+    /// The config of the parent repository of a submodule, and one above each repository.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_above_the_repository_of_the_worker_has_the_rule_of_its_own_place() {
+        let out = "it is out of the repository";
+        for (at, target, error) in [
+            (".cargo/config.toml", "../../outside/secret.rs", true),
+            ("rust-toolchain", "../outside/secret.rs", true),
+            (".cargo", "../outside/cargo", true),
+            // Of the person who runs the check, or of an archive with no `.git`: no ERROR.
+            ("../.cargo/config.toml", "../outside/secret.rs", false),
+            ("../rust-toolchain.toml", "outside/secret.rs", false),
+        ] {
+            let (_dir, repo) = repository("fn main() {}\n");
+            std::fs::remove_file(repo.join("w/.env")).expect("remove");
+            write(&repo, "w/.git", "gitdir: ../.git/modules/w\n");
+            write(&repo, "../outside/cargo/config.toml", "TOP-SECRET");
+            write(
+                &repo,
+                "config/tools.toml",
+                "[toolchain]\nchannel = \"1.96.0\"\n",
+            );
+            link("config/tools.toml", repo.join("rust-toolchain.toml")).expect("link");
+            let link_at = super::super::source::lexical(&repo.join(at));
+            std::fs::create_dir_all(link_at.parent().expect("a parent")).expect("mkdir");
+            link(target, link_at).expect("link");
+            let (bytes, errors) = uploaded(&repo);
+            assert!(!bytes.contains("TOP-SECRET"), "{at}");
+            // A link in the parent repository is of the project.
+            assert!(bytes.contains("1.96.0"), "{at}");
+            assert_eq!(rust_image(&repo.join("w")).expect("image").tag, "1.96.0");
+            let whys: Vec<&str> = errors.iter().map(|(_, why)| why.as_str()).collect();
+            assert_eq!(whys, if error { vec![out] } else { vec![] }, "{at}");
+        }
+    }
+
+    /// Each folder of a workspace goes to the VM as it is: it must be of the project.
+    #[cfg(unix)]
+    #[test]
+    fn a_workspace_out_of_the_repository_is_an_error_and_not_in_the_upload() {
+        let w = "[package]\nname = \"w\"\n";
+        let depends = "[dependencies]\nm = { path = \"../../outside/m\" }\n";
+        let root = |members: &str| format!("[workspace]\nmembers = [\"w\", {members}]\n");
+        for (root, w, left_out) in [
+            (root("\"../outside/m\""), w.to_string(), "../outside/m"),
+            // Also when it is a path dependency.
+            (
+                root("\"../outside/m\""),
+                format!("{w}{depends}"),
+                "../outside/m",
+            ),
+            (root("\"../outside/*\""), w.to_string(), "../outside/m"),
+            (root("\"linked/*\""), w.to_string(), "../outside/m"),
+            (
+                String::new(),
+                format!("{w}workspace = \"../../outside\"\n"),
+                "../outside",
+            ),
+        ] {
+            let (_dir, repo) = repository("fn main() {}\n");
+            std::fs::remove_file(repo.join("w/.env")).expect("remove");
+            if !root.is_empty() {
+                write(&repo, "Cargo.toml", &root);
+            }
+            write(&repo, "w/Cargo.toml", &w);
+            write(&repo, "../outside/Cargo.toml", "[workspace] # TOP-SECRET\n");
+            write(
+                &repo,
+                "../outside/m/Cargo.toml",
+                "[package]\nname = \"m\"\n",
+            );
+            write(&repo, "../outside/m/src/lib.rs", "TOP-SECRET");
+            write(&repo, "../outside/m/.env", "TOP-SECRET");
+            link("../outside", repo.join("linked")).expect("link");
+            write(&repo, ".gitignore", ".env\nprivate/\n");
+            std::fs::remove_file(repo.join("private/key.rs")).expect("remove");
+            let (bytes, errors) = uploaded(&repo);
+            let case = format!("{root}{w}");
+            assert!(!bytes.contains("TOP-SECRET"), "{case}");
+            let out = "it is out of the repository".to_string();
+            assert!(
+                errors.contains(&(left_out.to_string(), out)),
+                "{case}: {errors:?}"
+            );
+        }
+    }
+
+    /// The folder of the workspace goes to the VM, with the other workers in it.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_of_the_workspace_that_git_ignores_is_not_in_the_upload() {
+        let (_dir, repo) = repository("fn main() {}\n");
+        write(&repo, ".gitignore", ".env\nprivate/\ndist/\n");
+        write(
+            &repo,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"w\", \"other\"]\n",
+        );
+        write(&repo, "other/Cargo.toml", "[package]\nname = \"other\"\n");
+        write(&repo, "other/.env", "TOP-SECRET");
+        write(&repo, "private/key.pem", "TOP-SECRET");
+        write(&repo, "w/ui/dist/index.html", "BUILT");
+        std::fs::remove_file(repo.join("private/key.rs")).expect("remove");
+        let (bytes, errors) = uploaded(&repo);
+        assert!(!bytes.contains("TOP-SECRET"));
+        assert!(bytes.contains("BUILT") && bytes.contains("SHARED-A"));
+        assert_eq!(errors, []);
+    }
+
+    /// A workspace above that excludes the worker, as the parent of a submodule does, is not
+    /// the one of its build.
+    #[test]
+    fn a_workspace_above_that_excludes_the_worker_is_not_in_the_upload() {
+        let dir = tree();
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        for (name, text) in [
+            ("repo/.git/HEAD", ""),
+            ("repo/Cargo.toml", "[workspace]\nexclude = [\"w\"]\n"),
+            ("repo/other.txt", "OTHER"),
+            ("repo/w/.git/HEAD", ""),
+            ("repo/w/Cargo.toml", "[package]\nname = \"w\"\n"),
+            ("repo/w/src/main.rs", "fn main() {}\n"),
+        ] {
+            write(&root, name, text);
+        }
+        let folder = root.join("repo/w");
+        let closure = super::super::source::build_closure(&folder, None).expect("closure");
+        assert_eq!(closure.refused, []);
+        assert!(closure.files.iter().all(|file| file.starts_with(&folder)));
+    }
+
+    /// A parser quotes the line of its error: a secret behind a link is not read.
+    #[cfg(unix)]
+    #[test]
+    fn an_error_of_a_manifest_does_not_quote_a_file_out_of_the_project() {
+        for (at, target) in [
+            ("w/Cargo.toml", "../../outside/secret.rs"),
+            ("Cargo.toml", "../outside/secret.rs"),
+            ("w/rust-toolchain.toml", "../../outside/secret.rs"),
+            ("rust-toolchain.toml", ".env"),
+        ] {
+            let (_dir, repo) = repository("fn main() {}\n");
+            let _ = std::fs::remove_file(repo.join(at));
+            link(target, repo.join(at)).expect("link");
+            let request = Request {
+                folder: repo.join("w"),
+                ..request("w", false)
+            };
+            match Job::new(host(), request, &repo.join("check")) {
+                Ok(job) => assert!(job.refused.iter().any(|one| one.error), "{at}"),
+                Err(error) => {
+                    let text = error.to_string();
+                    assert!(text.contains("not of the project"), "{at}: {text}");
+                    assert!(!text.contains("TOP-SECRET"), "{at}: {text}");
+                }
+            }
+        }
+        // A file of the project: the line, and not its text.
+        let (_dir, repo) = repository("fn main() {}\n");
+        for name in ["Cargo.toml", "rust-toolchain.toml"] {
+            write(
+                &repo,
+                &format!("w/{name}"),
+                "[package]\nTOKEN: TOP-SECRET\n",
+            );
+            let folder = repo.join("w");
+            let error = match name {
+                "Cargo.toml" => super::super::source::build_closure(&folder, None).err(),
+                _ => rust_image(&folder).err(),
+            };
+            let text = error.expect("an error").to_string();
+            assert!(
+                text.contains(&format!("{name} is not TOML: line 2: ")),
+                "{text}"
+            );
+            assert!(
+                !text.contains("TOP-SECRET") && !text.contains("TOKEN"),
+                "{text}"
+            );
+        }
+    }
+
+    /// The links that the tools of a person make: they are not in the upload, and no ERROR.
+    #[cfg(unix)]
+    #[test]
+    fn the_links_of_the_tools_of_a_rust_worker_are_no_error() {
+        let (_dir, repo) = repository("fn main() {}\n");
+        std::fs::remove_file(repo.join("w/.env")).expect("remove");
+        write(
+            &repo,
+            ".gitignore",
+            "private/\n.env\n.pre-commit-config.yaml\n",
+        );
+        write(&repo, "w/venv/pyvenv.cfg", "home = /usr/bin\n");
+        std::fs::create_dir_all(repo.join("w/venv/bin")).expect("mkdir");
+        for (at, target) in [
+            ("w/.env", "../../outside/secret.rs"),
+            ("w/.pre-commit-config.yaml", "../../outside/secret.rs"),
+            ("w/venv/bin/python3", "../../../../outside/secret.rs"),
+            ("w/venv/bin/python", "python3"),
+        ] {
+            link(target, repo.join(at)).expect("link");
+        }
+        let (bytes, errors) = uploaded(&repo);
+        assert!(!bytes.contains("TOP-SECRET"));
+        assert_eq!(errors, []);
+        // A build that reads one of them says why it is not there.
+        let folder = repo.join("w");
+        let closure = super::super::source::build_closure(&folder, None).expect("closure");
+        assert_eq!(
+            left_out("couldn't read `w/.env`", &closure.refused),
+            " The upload does not have `.env`: it is out of the repository."
+        );
+    }
+
+    /// With no `.git`, the check does not know what is of the project.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_module_out_of_a_package_with_no_repository_is_an_error() {
+        let (_dir, repo) = repository("#[path = \"../../shared/a.rs\"]\nmod a;\n");
+        std::fs::remove_dir_all(repo.join(".git")).expect("remove");
+        let (bytes, errors) = uploaded(&repo);
+        assert!(!bytes.contains("SHARED-A"));
+        let why = "the project has no `.git`, so its root is not known";
+        assert_eq!(errors, [("shared/a.rs".to_string(), why.to_string())]);
+    }
+
+    /// Cargo makes each path dependency of a member in the workspace a member. With no `.git`,
+    /// the workspace is the project of its members, and of no other crate in its folder.
+    #[cfg(unix)]
+    #[test]
+    fn an_implicit_member_of_a_workspace_with_no_repository_builds() {
+        let dir = tree();
+        let top = std::fs::canonicalize(dir.path()).expect("canonical");
+        write(
+            &top,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"app\"]\nexclude = [\"out\"]\n\
+             [workspace.package]\nversion = \"1.0.0\"\n",
+        );
+        let package = |name: &str, more: &str| {
+            let text = format!("[package]\nname = \"{name}\"\n{more}");
+            write(&top, &format!("{name}/Cargo.toml"), &text);
+            write(&top, &format!("{name}/src/lib.rs"), "");
+        };
+        package("app", "[dependencies]\nmid = { path = \"../mid\" }\n");
+        package(
+            "mid",
+            "version.workspace = true\n[dev-dependencies]\nw = { path = \"../w\" }\n\
+             out = { path = \"../out\" }\n",
+        );
+        package("w", "version.workspace = true\n");
+        for name in ["out", "alone"] {
+            package(name, "workspace = \"..\"\n");
+        }
+        for (name, member) in [("mid", true), ("w", true), ("out", false), ("alone", false)] {
+            let closure = super::super::source::build_closure(&top.join(name), None);
+            let closure = closure.expect("closure");
+            assert_eq!(closure.refused.is_empty(), member, "{name}");
+            for file in ["Cargo.toml", "app/src/lib.rs"] {
+                let has = closure.files.contains(&top.join(file));
+                assert_eq!(has, member, "{name}: {file}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_glibc_step_names_each_symbol_that_a_release_does_not_have() {
+        let symbols = "\
+Symbol table '.dynsym' contains 8 entries:
+   Num:    Value          Size Type    Bind   Vis      Ndx Name
+     1: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND malloc@GLIBC_2.2.5 (2)
+     2: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND strtol@GLIBC_2.38 (3)
+     3: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND pidfd_spawnp@GLIBC_2.39 (4)
+     4: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND sched_getattr@GLIBC_2.41 (5)
+     5: 0000000000000000     0 FUNC    WEAK   DEFAULT  UND new_one@GLIBC_2.41 (5)
+     6: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND _Znwm@GLIBCXX_3.4 (6)
+     7: 0000000000000000     0 FUNC    GLOBAL DEFAULT [VARIANT_PCS]  UND _ZGVnN2v_tanh@GLIBC_2.40 (7)
+";
+        let dir = tree();
+        write(
+            dir.path(),
+            "readelf",
+            &format!("#!/bin/sh\ncat <<'E'\n{symbols}E\n"),
+        );
+        let run = |tool: &str| {
+            let script = glibc_script(Path::new("/fx/a b")).replace("readelf", tool);
+            let done = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .output();
+            let done = done.expect("sh");
+            (
+                done.status.success(),
+                String::from_utf8_lossy(&done.stdout).into_owned(),
+            )
+        };
+        let tool = format!("sh {}", quote(&text(&dir.path().join("readelf"))));
+        assert_eq!(
+            run(&tool),
+            (
+                true,
+                "sched_getattr@GLIBC_2.41\n_ZGVnN2v_tanh@GLIBC_2.40\n".to_string()
+            )
+        );
+        // A tool that fails is not a program with no such symbol.
+        assert!(!run("false").0);
     }
 
     #[test]
@@ -974,15 +1666,17 @@ mod tests {
     #[test]
     fn the_archive_has_the_files_and_the_links_at_their_host_paths() {
         let dir = tree();
-        let root = dir.path();
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
         std::fs::create_dir_all(root.join("ws/real/m")).expect("mkdir");
         std::fs::write(root.join("ws/real/m/Cargo.toml"), "m").expect("write");
-        let names = vec![(
-            root.join("ws/real/m/Cargo.toml"),
-            "h/ws/real/m/Cargo.toml".to_string(),
-        )];
-        let links = vec![("h/ws/alias".to_string(), "real/m".to_string())];
-        let bytes = archive_with_links(&names, &links).expect("archive");
+        let mut gate = Gate::of(&root).expect("a gate");
+        let file = root.join("ws/real/m/Cargo.toml");
+        gate.pass(&root, &file).expect("passed");
+        let file = gate.open(&file).expect("open");
+        let mut archive = Archive::new();
+        archive.add("h/ws/real/m/Cargo.toml", file).expect("add");
+        archive.link("h/ws/alias", "real/m").expect("link");
+        let bytes = archive.finish().expect("archive").bytes();
         let out = root.join("vm");
         std::fs::create_dir_all(&out).expect("mkdir");
         std::fs::write(root.join("a.tar.gz"), bytes).expect("write");
@@ -1118,6 +1812,7 @@ mod tests {
              export CARGO_HOME='/usr/local/cargo'\n\
              export RUSTC_WRAPPER=''\n\
              export RUSTC_WORKSPACE_WRAPPER=''\n\
+             export CARGO_BUILD_BUILD_DIR='/fx/target/state'\n\
              mkdir -p '/fx/build/state' '/fx/build/state/profiles' || exit $?\n\
              chmod 755 '/fx/build/state/rustc-coverage' || exit $?\n\
              printf '%s\\n' '$ cd /fx/build/state && cc -c -fPIC -O2 -o /fx/build/state/coverage.o /fx/build/state/coverage.c'\n\
@@ -1144,6 +1839,8 @@ mod tests {
         assert_eq!(
             lines,
             [
+                // The project can give another one in `build.build-dir`.
+                "export CARGO_BUILD_BUILD_DIR='/fx/target/notes'",
                 "mkdir -p '/fx/build/notes' || exit $?",
                 "printf '%s\\n' '$ cd /home/u/workers/notes && CARGO_TARGET_DIR=/fx/target/notes \
                  cargo build --release --locked --message-format=json-render-diagnostics --features a,b \
@@ -1160,8 +1857,8 @@ mod tests {
     #[test]
     fn the_script_with_the_env_goes_as_a_stream() {
         let env = build_env([("LANG".into(), "C".into())]);
-        let Content::Bytes(script) = script_content(&plan_of(&request("notes", false)), &env)
-        else {
+        let plan = plan_of(&request("notes", false));
+        let super::super::gate::Body::Bytes(script) = Payload::build(&plan, &env).body() else {
             panic!("the script is a text");
         };
         let script = String::from_utf8(script).expect("a text");
@@ -1209,7 +1906,9 @@ mod tests {
             plan: plan_of(&request(name, false)),
             image: RustImage::of(Some(tag)),
             closure: Vec::new(),
+            gate: Gate::default(),
             links: Vec::new(),
+            refused: Vec::new(),
         };
         let jobs = [job("a", "1.97.1"), job("b", "1.95.0"), job("c", "stable")];
         let keys: Vec<String> = images(&jobs).iter().map(RustImage::key).collect();

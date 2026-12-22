@@ -118,6 +118,7 @@
 
 mod access;
 mod deps;
+mod gomod;
 mod lang;
 mod local;
 mod roots;
@@ -133,6 +134,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub use deps::{MOST_DEPENDENCIES, path_dependency_folders};
+pub use gomod::{GoFolder, go_folders};
 pub use schema::{Derived, Schemas};
 pub use source::{
     LANGUAGES, LocalFiles, Source, language_of, local_dependency_files, path_modules,

@@ -43,6 +43,7 @@ use crate::deps::{
     Dependency, Found, LIBRARY, MOST_DEPENDENCIES, Refused, file_in, line_of, relative, repository,
     root_of, skipped,
 };
+use crate::gomod::{go_folders, go_module};
 use crate::lang::Lang;
 
 /// The packages of the iii SDK of JavaScript and of Python, and the module of Go.
@@ -298,10 +299,7 @@ fn sdk(lang: Lang, manifests: &[PathBuf]) -> bool {
             Some("package.json") => serde_json::from_str::<Json>(&text)
                 .ok()
                 .and_then(|value| value.get("name")?.as_str().map(str::to_string)),
-            Some("go.mod") => go_lines(&text, "module")
-                .first()
-                .and_then(|(_, line)| go_token(line))
-                .map(str::to_string),
+            Some("go.mod") => go_module(&text),
             Some("pyproject.toml") => text.parse::<toml::Table>().ok().and_then(|table| {
                 table
                     .get("project")?
@@ -330,7 +328,7 @@ fn declared_in(dir: &Path, lang: Option<Lang>, bound: &Path) -> Result<Vec<Decla
     let mut out = Vec::new();
     if lang.is_none() {
         if let Some(text) = read("go.mod")? {
-            out.extend(go_replaces(&text, "go.mod"));
+            out.extend(go_declared(&text, "go.mod"));
         }
         // Go reads the nearest go.work at or above the module.
         let work = dir
@@ -344,11 +342,7 @@ fn declared_in(dir: &Path, lang: Option<Lang>, bound: &Path) -> Result<Vec<Decla
                 "" => "go.work".to_string(),
                 up => format!("{up}/go.work"),
             };
-            for mut declared in go_uses(&text)
-                .into_iter()
-                .chain(go_replaces(&text, "go.work"))
-            {
-                declared.manifest = manifest.clone();
+            for mut declared in go_declared(&text, &manifest) {
                 declared.base = Some(up.to_path_buf());
                 out.push(declared);
             }
@@ -384,94 +378,24 @@ fn declared_in(dir: &Path, lang: Option<Lang>, bound: &Path) -> Result<Vec<Decla
     Ok(out)
 }
 
-/// A Go line without its `//` comment; a `//` inside a quoted path stays.
-fn go_code(line: &str) -> &str {
-    let mut quote = None;
-    let mut slash = false;
-    for (at, c) in line.char_indices() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None if c == '"' || c == '`' => quote = Some(c),
-            None if c == '/' && slash => return &line[..at - 1],
-            None => {}
-        }
-        slash = quote.is_none() && c == '/';
-    }
-    line
-}
-
-/// The operands of the Go directives `keyword` of a file, one line or a
-/// block, each with its line from 1.
-fn go_lines<'a>(text: &'a str, keyword: &str) -> Vec<(usize, &'a str)> {
-    let mut out = Vec::new();
-    let mut block = false;
-    for (at, line) in text.lines().enumerate() {
-        let line = go_code(line).trim();
-        if block {
-            if line == ")" {
-                block = false;
-            } else if !line.is_empty() {
-                out.push((at + 1, line));
-            }
-        } else if let Some(rest) = line.strip_prefix(keyword) {
-            let rest = rest.trim();
-            if rest == "(" {
-                block = true;
-            } else if !rest.is_empty() && line.as_bytes()[keyword.len()].is_ascii_whitespace() {
-                out.push((at + 1, rest));
-            }
-        }
-    }
-    out
-}
-
-/// The first token of a Go directive operand: a quoted path (`"..."` or
-/// a backquoted one) without its quotes, or the first word.
-fn go_token(text: &str) -> Option<&str> {
-    let text = text.trim_start();
-    for quote in ['"', '`'] {
-        if let Some(rest) = text.strip_prefix(quote) {
-            return rest.find(quote).map(|end| &rest[..end]);
-        }
-    }
-    text.split_whitespace().next()
-}
-
-/// The local folders of the `replace` directives of a `go.mod` or a `go.work`.
-fn go_replaces(text: &str, manifest: &str) -> Vec<Declared> {
-    go_lines(text, "replace")
-        .into_iter()
-        .filter_map(|(line, operand)| {
-            let (module, path) = operand.split_once("=>")?;
-            let path = go_token(path)?;
-            is_local(path).then(|| Declared {
-                lang: Lang::Go,
-                manifest: manifest.to_string(),
-                base: None,
-                line,
-                what: format!("`replace` => `{path}`"),
-                name: go_token(module).map(str::to_string),
-                to: To::Path(path.to_string()),
-            })
-        })
-        .collect()
-}
-
-/// The folders of the `use` directives of a `go.work`, but the worker's own.
-fn go_uses(text: &str) -> Vec<Declared> {
-    go_lines(text, "use")
-        .into_iter()
-        .filter_map(|(line, operand)| Some((line, go_token(operand)?)))
-        .filter(|(_, path)| !matches!(*path, "." | "./"))
-        .map(|(line, path)| Declared {
+/// The local folders of the `replace` and the `use` lines of `text`, a `go.mod` or a `go.work`
+/// with the name `manifest`; not a `use` of the worker itself.
+fn go_declared(text: &str, manifest: &str) -> Vec<Declared> {
+    let folders = go_folders(text).into_iter();
+    let folders = folders
+        .filter(|folder| !folder.is_use() || !matches!(folder.path.as_deref(), Some("." | "./")));
+    folders
+        .map(|folder| Declared {
             lang: Lang::Go,
-            manifest: "go.work".to_string(),
+            manifest: manifest.to_string(),
             base: None,
-            line,
-            what: format!("`use` `{path}`"),
-            name: None,
-            to: To::Path(path.to_string()),
+            line: folder.line,
+            what: folder.what(text),
+            to: match folder.path {
+                Some(path) => To::Path(path),
+                None => To::Broken("its path has a `\\`".into()),
+            },
+            name: folder.module,
         })
         .collect()
 }
@@ -1031,7 +955,7 @@ mod tests {
     #[test]
     fn manifests_name_their_local_dependencies() {
         let go = "module w\n\nreplace a => ../a // a fork\nreplace (\n\tb v1 => ./b\n\tc => c.org/c v1.0.0\n\te => \"../local e\"\n)\n";
-        let found: Vec<(usize, String)> = go_replaces(go, "go.mod")
+        let found: Vec<(usize, String)> = go_declared(go, "go.mod")
             .into_iter()
             .map(|d| (d.line, d.what))
             .collect();
@@ -1044,7 +968,7 @@ mod tests {
             ]
         );
         let work = "go 1.26\n\nuse (\n\t.\n\t../lib\n)\n";
-        assert_eq!(go_uses(work).len(), 1);
+        assert_eq!(go_declared(work, "go.work").len(), 1);
         let node = r#"{"dependencies": {"x": "file:../x", "y": "^1", "z": "link:./z", "w": "workspace:^"},
             "devDependencies": {"d": "file:../d"}}"#;
         let found: Vec<String> = node_dependencies(node)

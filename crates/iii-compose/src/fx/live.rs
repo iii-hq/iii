@@ -39,7 +39,8 @@ use super::builder::{self, Job};
 use super::clients::{self, Alias, Library};
 use super::env;
 use super::error::FxError;
-use super::json::{Json, dumps, py_str};
+use super::gate::{Gate, Payload};
+use super::json::{Json, Obj, dumps, py_str};
 use super::list::Checked;
 use super::mocks::{FunctionMocks, Mocks, file_mocks};
 use super::places::{Given, over};
@@ -48,12 +49,13 @@ use super::run::{
     self, Driver, Run as CaseRun, RunError, Started, Step, publication_detail, recorded_identity,
 };
 use super::sealed_calls::EngineCall;
+use super::source::{links_not_uploaded, not_uploaded, unlisted};
 use super::stack::{
     self, CallsReader, IMAGES, Options, RecordedCall, Sandbox, Stack, WORKER_UP, calls_of,
     set_mocks,
 };
 use super::target::{self, BINARY_IMAGE, Member, Run, Target};
-use super::vm::{Measure, STATE, Size, Vm, archive};
+use super::vm::{Measure, STATE, Size, Vm};
 use crate::spawn::INTERFACE_ENV;
 use crate::vm_call::WORKER_CLIENTS_GUEST_PATH;
 
@@ -169,6 +171,9 @@ async fn check_in(
 
     progress.phase("reading the source").await;
     target.read_library(compose.as_ref());
+    if let Some(library) = &target.library {
+        clients::gate(library)?; // before a build reads it
+    }
     let aliases = aliases(&target, &binaries)?;
     let interfaces = target.interfaces(&folders)?;
     let (files, unread) = target.files(&folders);
@@ -242,6 +247,13 @@ async fn check_in(
                 .await;
             chosen = Some(boundary);
             let built = build_all(&stack, host, &on_host, &jobs, scratch.dir(), progress).await;
+            let built = built.and_then(|built| {
+                let source = plan.source.clone().unwrap_or_default();
+                let folder = target.target().folder.clone().unwrap_or_default();
+                plan.faults = build_faults(&target.name, &folder, &jobs, &built, &source)?;
+                plan.warnings.extend(build_warnings(&target, &jobs, &built));
+                Ok(built)
+            });
             match built {
                 Ok(built) => ready(&target, &binaries, built, aliases, scratch.dir()).await,
                 Err(error) => Err(error),
@@ -409,6 +421,47 @@ async fn build_all(
         .collect())
 }
 
+/// The ERRORs of the build of the target `name`: a link that the upload leaves out. For a Rust
+/// worker of `jobs`: it names a file that the upload leaves out, or it read a file of the
+/// project that `source`, the one of its interface, does not have.
+fn build_faults(
+    name: &str,
+    folder: &Path,
+    jobs: &[Job],
+    built: &BuiltWorkers,
+    source: &Obj,
+) -> Result<Vec<String>, FxError> {
+    let Some(built) = built.get(name) else {
+        return Ok(Vec::new()); // a package
+    };
+    let Some(job) = jobs.iter().find(|job| job.request.name == name) else {
+        let errors = built.refused.iter().filter(|one| one.error);
+        return Ok(links_not_uploaded(folder, errors).into_iter().collect());
+    };
+    let faults = [
+        not_uploaded(folder, &job.refused),
+        unlisted(folder, &built.reads, source, &job.refused)?,
+    ];
+    Ok(faults.into_iter().flatten().collect())
+}
+
+/// The links and the files that the upload of each other worker of the run leaves out.
+fn build_warnings(target: &Target, jobs: &[Job], built: &BuiltWorkers) -> Vec<String> {
+    let others = target.members.iter().filter(|one| one.name != target.name);
+    let texts = others.filter_map(|member| {
+        let (name, folder) = (&member.name, member.folder.as_ref()?);
+        let text = match jobs.iter().find(|job| job.request.name == *name) {
+            Some(job) => not_uploaded(folder, &job.refused),
+            None => {
+                let refused = &built.get(name)?.refused;
+                links_not_uploaded(folder, refused.iter().filter(|one| one.error))
+            }
+        };
+        Some(format!("`{name}`, a worker of the run: {}", text?))
+    });
+    texts.collect()
+}
+
 /// The workers of the run in their order, the coverage of the target, and the
 /// listeners of the mocks.
 async fn ready(
@@ -422,7 +475,7 @@ async fn ready(
     let mut coverage = None;
     for member in &target.members {
         let worker = match binaries.get(&member.name) {
-            Some(binary) => Worker::package(member, binary),
+            Some(binary) => Worker::package(member, binary)?,
             None => {
                 let built = built
                     .remove(&member.name)
@@ -431,7 +484,7 @@ async fn ready(
                     coverage = built.coverage.clone();
                 }
                 let alias = aliases.remove(&member.name);
-                Worker::built(member, &built, target.library.as_ref(), alias)
+                Worker::built(member, built, target.library.as_ref(), alias)?
             }
         };
         workers.push(worker);
@@ -534,6 +587,10 @@ struct Worker {
     image: String,
     /// Each file and its name in `/work`.
     files: Vec<(PathBuf, String)>,
+    /// What may go to its VM: each one of `files`.
+    gate: Gate,
+    /// The links that `files` does not have, for the message of a failed install.
+    left_out: Option<String>,
     /// Where its VM has the library (see [`clients::guest_place`]).
     library: String,
     /// The second place of a linked library (see [`clients::alias_of`]).
@@ -545,31 +602,38 @@ struct Worker {
 }
 
 impl Worker {
-    fn package(member: &Member, binary: &Path) -> Worker {
+    fn package(member: &Member, binary: &Path) -> Result<Worker, FxError> {
         let name = binary
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        Worker {
+        let folder = binary.parent().unwrap_or(binary);
+        let refused = |why: String| not_used(member, binary, &why);
+        let mut gate = Gate::of(folder).map_err(|error| refused(error.to_string()))?;
+        gate.pass_own(folder, binary).map_err(refused)?;
+        Ok(Worker {
             name: member.name.clone(),
             image: BINARY_IMAGE.to_string(),
             files: vec![(binary.to_path_buf(), name.clone())],
+            gate,
+            left_out: None,
             library: WORKER_CLIENTS_GUEST_PATH.to_string(),
             alias: None,
             install: String::new(),
             start: format!("./{name}"),
             environment: member.environment.clone(),
             config: member.config.clone(),
-        }
+        })
     }
 
     /// A built worker. A file of the library in its folder (a worker in the
     /// compose folder) is not its own: the VM gets it with the library.
     fn built(
         member: &Member,
-        built: &Built,
+        built: Built,
         library: Option<&Library>,
         alias: Option<Alias>,
-    ) -> Worker {
+    ) -> Result<Worker, FxError> {
+        let mut gate = built.gate;
         let mut files: Vec<(PathBuf, String)> = built
             .files
             .iter()
@@ -581,6 +645,8 @@ impl Worker {
             .collect();
         // Beside its program, as a package has it: its SDK reads it.
         if let Some(interface) = &member.interface {
+            gate.pass_named(interface)
+                .map_err(|why| not_used(member, interface, &why))?;
             files.push((interface.clone(), target::INTERFACE_FILE.to_string()));
         }
         let (install, start) = match &member.run {
@@ -595,29 +661,48 @@ impl Worker {
         // A Rust worker runs in the image of its build.
         let image = built
             .image
-            .clone()
             .unwrap_or_else(|| member.run.image().to_string());
-        Worker {
+        Ok(Worker {
             name: member.name.clone(),
             image,
             files,
+            left_out: links_not_uploaded(gate.folder(), &built.refused),
+            gate,
             library,
             alias,
             install,
             start,
             environment: member.environment.clone(),
             config: member.config.clone(),
-        }
+        })
     }
 }
 
+/// A file of `member` that the gate refuses.
+fn not_used(member: &Member, file: &Path, why: &str) -> FxError {
+    let (name, file) = (&member.name, file.display());
+    FxError::bad(format!("the check does not use {file} of `{name}`: {why}."))
+}
+
 /// The files of the library as one tar.gz, for each VM.
-async fn library_archive(library: Library) -> Result<Vec<u8>, FxError> {
-    let folder = library.folder.clone();
-    tokio::task::spawn_blocking(move || archive(&clients::files(&library)?))
-        .await
-        .map_err(|error| FxError::bad(format!("the archive stopped: {error}")))?
-        .map_err(|error| FxError::bad(format!("the files of {}: {error}", folder.display())))
+async fn library_archive(library: Library) -> Result<Payload, FxError> {
+    tokio::task::spawn_blocking(move || {
+        let (gate, files) = clients::files(&library)?;
+        gate.pack(&files).map_err(|error| {
+            let folder = library.folder.display();
+            FxError::bad(format!("the files of {folder}: {error}"))
+        })
+    })
+    .await
+    .map_err(|error| FxError::bad(format!("the archive stopped: {error}")))?
+}
+
+/// The error of a failed install, with the links that the VM does not have.
+fn with_links(mut error: FxError, left_out: Option<&str>) -> FxError {
+    if let (FxError::BuildFailed { message, .. }, Some(links)) = (&mut error, left_out) {
+        *message = format!("{message} {links}");
+    }
+    error
 }
 
 /// The env of a worker's start: the check's engine and the worker's name, then
@@ -730,8 +815,8 @@ impl Live {
         progress.phase("putting the workers in their VMs").await;
         let mut archives = Vec::new();
         for worker in &self.workers {
-            let files = worker.files.clone();
-            let bytes = tokio::task::spawn_blocking(move || archive(&files))
+            let (gate, files) = (worker.gate.clone(), worker.files.clone());
+            let bytes = tokio::task::spawn_blocking(move || gate.pack(&files))
                 .await
                 .map_err(|error| FxError::bad(format!("the archive stopped: {error}")))?
                 .map_err(|error| {
@@ -770,7 +855,8 @@ impl Live {
                 vm.policy(stack, NetworkMode::Allow, Vec::new(), Vec::new())
                     .await?;
                 progress.working(&worker.name, "installing").await;
-                vm.install(stack, &worker.install).await?;
+                let installed = vm.install(stack, &worker.install).await;
+                installed.map_err(|error| with_links(error, worker.left_out.as_deref()))?;
                 if index == at
                     && let Some(measure) = measure
                 {
@@ -1442,18 +1528,21 @@ mod tests {
                 let folder = member.folder.clone().expect("a folder");
                 let built = build::Built {
                     kind: build::Kind::Source,
+                    gate: Gate::of(&folder).expect("a gate"),
                     files: build::source_files(&folder).expect("files"),
                     root: folder,
                     binary: None,
                     coverage: None,
                     log: root.join("build.log"),
                     image: None,
+                    reads: vec![],
+                    refused: vec![],
                 };
                 assert!(checked.library.is_some(), "the library of the project");
                 let alias = aliases(&checked, &HashMap::new())
                     .expect("aliases")
                     .remove(&member.name);
-                Worker::built(member, &built, checked.library.as_ref(), alias)
+                Worker::built(member, built, checked.library.as_ref(), alias).expect("a worker")
             };
             let web = worker(".");
             let names: Vec<&str> = web.files.iter().map(|(_, name)| name.as_str()).collect();
@@ -1561,14 +1650,17 @@ mod tests {
             let folder = member.folder.clone().expect("a folder");
             let built = build::Built {
                 kind: build::Kind::Source,
+                gate: Gate::of(&folder).expect("a gate"),
                 files: build::source_files(&folder).expect("files"),
                 root: folder,
                 binary: None,
                 coverage: None,
                 log: root.join("build.log"),
                 image: None,
+                reads: vec![],
+                refused: vec![],
             };
-            Worker::built(member, &built, None, None)
+            Worker::built(member, built, None, None).expect("a worker")
         };
         let web = worker_of(checked.target());
         let names: Vec<&str> = web.files.iter().map(|(_, name)| name.as_str()).collect();
@@ -1607,6 +1699,71 @@ mod tests {
             !env.iter().any(|(key, _)| key == "III_INTERFACE"),
             "{env:?}"
         );
+    }
+
+    /// The install of a worker that the run needs has an open network too.
+    #[cfg(unix)]
+    #[test]
+    fn the_interface_of_a_worker_of_the_run_that_links_out_of_the_project_is_not_used() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        for folder in ["repo/.git", "repo/w", "repo/shared"] {
+            std::fs::create_dir_all(root.join(folder)).expect("mkdir");
+        }
+        let write = |name: &str, text: &str| std::fs::write(root.join(name), text).expect("write");
+        write("repo/w/w.py", "");
+        write("repo/shared/interface.json", "SHARED");
+        write("secret", "TOP-SECRET");
+        let folder = root.join("repo/w");
+        let interface = folder.join("interface.json");
+        let member = Member {
+            name: "w".into(),
+            folder: Some(folder.clone()),
+            environment: IndexMap::new(),
+            config: Json::Object(Obj::new()),
+            needs: Vec::new(),
+            run: Run::Binary {
+                start: "./w".into(),
+                path: folder.join("w"),
+            },
+            interface: Some(interface.clone()),
+        };
+        let built = || {
+            let mut gate = Gate::of(&folder).expect("a gate");
+            let files = gate.walk(&folder, true, None, &mut Vec::new());
+            Built {
+                kind: Kind::Source,
+                files: files.expect("files"),
+                gate,
+                root: folder.clone(),
+                binary: None,
+                coverage: None,
+                log: root.join("build.log"),
+                image: None,
+                reads: vec![],
+                refused: vec![],
+            }
+        };
+        for (target, good) in [
+            ("../shared/interface.json", true),
+            ("../../secret", false),
+            ("../.git/config", false),
+        ] {
+            write("repo/.git/config", "TOP-SECRET");
+            let _ = std::fs::remove_file(&interface);
+            std::os::unix::fs::symlink(target, &interface).expect("link");
+            match Worker::built(&member, built(), None, None) {
+                Ok(worker) => {
+                    assert!(good, "{target}");
+                    worker.gate.pack(&worker.files).expect("archive");
+                }
+                Err(error) => {
+                    assert!(!good, "{target}: {error}");
+                    let text = error.to_string();
+                    assert!(text.contains("interface.json of `w`: "), "{text}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1728,5 +1885,85 @@ mod tests {
         scratch.failed();
         drop(scratch);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn the_build_of_the_target_that_reads_a_file_out_of_source_is_an_error() {
+        let dir = tempfile::tempdir().expect("dir");
+        let folder = std::fs::canonicalize(dir.path()).expect("canonical");
+        let write = |name: &str, text: &str| std::fs::write(folder.join(name), text).expect(name);
+        write("Cargo.toml", "[package]\nname = \"w\"\n");
+        write("main.rs", "");
+        write("a.md", "");
+        let host = Host {
+            guest: build::Arch::X86_64,
+        };
+        let request = Request {
+            name: "w".into(),
+            folder: folder.clone(),
+            language: Some("rust".into()),
+            deploy: Some("binary".into()),
+            bin: Some("w".into()),
+            ..Request::default()
+        };
+        let job = Job::new(host, request, &folder.join("check")).expect("a job");
+        let built = |reads: &[&str]| {
+            let built = Built {
+                kind: Kind::Rust,
+                root: folder.clone(),
+                files: vec![],
+                binary: None,
+                coverage: None,
+                log: folder.join("log"),
+                image: None,
+                reads: reads.iter().map(PathBuf::from).collect(),
+                gate: Default::default(),
+                refused: vec![],
+            };
+            HashMap::from([("w".to_string(), built)])
+        };
+        let (source, _) = crate::fx::source::source_of(&folder).expect("source");
+        let jobs = [job];
+        let faults = |name: &str, reads: &[&str]| {
+            build_faults(name, &folder, &jobs, &built(reads), &source).expect("faults")
+        };
+        assert!(faults("w", &["main.rs"]).is_empty());
+        let found = faults("w", &["main.rs", "a.md"]);
+        assert!(found[0].contains("stale: a.md. Give"), "{found:?}");
+        // A file that the upload leaves out: also when the build does not read it.
+        let mut left_out = jobs.clone();
+        left_out[0].refused = vec![super::super::includes::Refused {
+            literal: "../.env".into(),
+            path: folder.parent().expect("a parent").join(".env"),
+            why: "`.env` is a name that the upload leaves out".into(),
+            error: true,
+        }];
+        let found =
+            build_faults("w", &folder, &left_out, &built(&["main.rs"]), &source).expect("faults");
+        assert_eq!(
+            found,
+            [
+                "a `#[path]`, a Cargo.toml, or a link names a file that the upload leaves \
+              out: ../.env (`.env` is a name that the upload leaves out)."
+            ]
+        );
+        // Another worker of the run: its `source` is not of this check.
+        assert!(faults("other", &["a.md"]).is_empty());
+        // JavaScript, Python and Go: a link of the folder.
+        let mut web = built(&[]);
+        web.get_mut("w").expect("a build").refused = vec![super::super::includes::Refused {
+            literal: "data".into(),
+            path: folder.parent().expect("a parent").join("far"),
+            why: "it is out of the repository".into(),
+            error: true,
+        }];
+        let found = build_faults("w", &folder, &[], &web, &source).expect("faults");
+        assert_eq!(
+            found,
+            [
+                "a link goes to a place that the upload leaves out: data -> ../far \
+              (it is out of the repository)."
+            ]
+        );
     }
 }

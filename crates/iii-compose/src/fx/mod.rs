@@ -26,6 +26,7 @@
 //! list    the list of the worker, and its interface (with `from` items)
 //! source  the files that the interface depends on (`source`), with their hashes
 //! json    an ordered JSON value, and the text of Python's json module
+//! gate    the one way of a host file to a VM: which files, and their archive
 //! vm      one worker in its VM: upload, install, start, the disk, the coverage
 //! live    the live Driver: the build, the stack and a VM for each worker
 //! report  the progress rows and the end report of the demo
@@ -49,6 +50,7 @@ pub mod builder;
 pub mod clients;
 pub mod env;
 pub mod error;
+pub mod gate;
 pub mod generate;
 mod includes;
 pub mod json;

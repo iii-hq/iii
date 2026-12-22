@@ -87,8 +87,7 @@ const PLACES: [&str; 18] = [
 
 /// The settings of Go. Not `GOAUTH`, `NETRC`, `SSH_*` or `GIT_*`: the operator names what a
 /// private module needs.
-const GO: [&str; 25] = [
-    "GO111MODULE",
+const GO: [&str; 22] = [
     "GOAMD64",
     "GOARM64",
     "GOCACHE",
@@ -96,7 +95,6 @@ const GO: [&str; 25] = [
     "GOENV",
     "GOEXPERIMENT",
     "GOFIPS140",
-    "GOFLAGS",
     "GOGC",
     "GOINSECURE",
     "GOMAXPROCS",
@@ -112,11 +110,18 @@ const GO: [&str; 25] = [
     "GOTMPDIR",
     "GOTOOLCHAIN",
     "GOVCS",
-    "GOWORK",
 ];
 
-/// What each step of a Go build sets for itself, over its env.
-const GO_STEP: [&str; 3] = ["CGO_ENABLED", "GOARCH", "GOOS"];
+/// What each step of a Go build sets for itself, over its env. The last three can name files of
+/// the host for the build to read.
+const GO_STEP: [&str; 6] = [
+    "CGO_ENABLED",
+    "GOARCH",
+    "GOOS",
+    "GO111MODULE",
+    "GOFLAGS",
+    "GOWORK",
+];
 
 /// The names that are of the host, its places and its tools: the build in the VM never gets
 /// them, also when [`BUILD_ENV`] names them. Also each `RUSTC_*WRAPPER`, and each
@@ -566,24 +571,35 @@ mod tests {
 
     #[test]
     fn go_on_the_host_gets_its_places_and_its_settings() {
-        let kept = ["GOCACHE", "GOFLAGS", "GOPROXY", "HOME", "PATH", "TMPDIR"];
+        let kept = ["GOCACHE", "GOPROXY", "HOME", "PATH", "TMPDIR"];
         let mut all = vars(&kept);
         all.extend(vars(&OTHERS));
         assert_eq!(names(&go_env(all)), kept);
         // The log of each step names them, and the step sets them.
-        let step = ["CGO_ENABLED", "GOARCH", "GOOS"];
+        let step = [
+            "CGO_ENABLED",
+            "GO111MODULE",
+            "GOARCH",
+            "GOFLAGS",
+            "GOOS",
+            "GOWORK",
+        ];
         let dir = tempfile::tempdir().expect("a folder");
         let log = dir.path().join("build.log");
         std::fs::write(
             &log,
-            "$ cd /w && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build",
+            "$ cd /w && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOWORK=off GO111MODULE=on \
+             GOFLAGS=-buildvcs=false go build",
         )
         .unwrap();
         let env = go_env(vars(&step));
         assert_eq!((names(&env), env.hint(&log)), (vec![], None));
-        let env = go_env(with(&step, "GOOS"));
+        let env = go_env(with(&step, &step.join(",")));
         let why = "but a Go build does not get it: it is of iii, or the check sets it.";
-        assert!(env.warnings[0].ends_with(why), "{:?}", env.warnings);
+        assert_eq!((names(&env), env.warnings.len()), (vec![], step.len()));
+        for warning in &env.warnings {
+            assert!(warning.ends_with(why), "{warning}");
+        }
     }
 
     #[test]
