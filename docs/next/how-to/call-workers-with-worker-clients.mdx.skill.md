@@ -123,10 +123,10 @@ library exists for JavaScript and TypeScript, Python, Rust, and Go.
 
   </Step>
   <Step title="Call the other worker">
-    Import the worker by its container key, and call its functions by name. The calls use the iii
-    client of the handler that runs. Here the caller is the worker `orders` (`name: orders` in its
-    `iii.worker.yaml`), so the handler `save` is the function `orders::save` (see
-    [Functions](../creating-workers/functions#register-a-function)):
+    Import the worker by the first part of its function ids (in Go, by its container key), and call
+    its functions by name. The calls use the iii client of the handler that runs. Here the caller is
+    the worker `orders` (`name: orders` in its `iii.worker.yaml`), so the handler `save` is the
+    function `orders::save` (see [Functions](../creating-workers/functions#register-a-function)):
 
     <Tabs>
       <Tab title="Node / TypeScript">
@@ -185,7 +185,7 @@ library exists for JavaScript and TypeScript, Python, Rust, and Go.
         }
 
         fn main() {
-            let worker = register_worker_from_env(InitOptions::default());
+            let _worker = register_worker_from_env(InitOptions::default());
 
             // the connection runs on a thread of its own: park so the process stays up
             loop {

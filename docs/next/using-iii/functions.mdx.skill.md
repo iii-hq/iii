@@ -70,7 +70,7 @@ name: math
 
     fn main() {
         let url = std::env::var("III_URL").expect("III_URL must be set");
-        let worker = register_worker(
+        let _worker = register_worker(
             &url,
             InitOptions {
                 namespace: Some("orders".into()),
@@ -103,8 +103,12 @@ name: math
     	B float64 `json:"b"`
     }
 
-    func add(ctx context.Context, input AddInput) (map[string]float64, error) {
-    	return map[string]float64{"c": input.A + input.B}, nil
+    type AddOutput struct {
+    	C float64 `json:"c"`
+    }
+
+    func add(ctx context.Context, input AddInput) (AddOutput, error) {
+    	return AddOutput{C: input.A + input.B}, nil
     }
 
     var _ = iii.Fn(add)
@@ -175,9 +179,10 @@ worker `math` has an `interface.json` and you generated the library from it:
   </Tab>
 </Tabs>
 
-Such a call takes the payload only. To set how the call is delivered, its namespace, or its timeout,
-use `worker.call`, or `iii call` from the terminal. The `action` field sets the delivery: by default
-the call waits for the function to return its result, or for the configured timeout to fire.
+Such a call takes the payload only. It resolves in the namespace of the calling worker. To set how
+the call is delivered, its namespace, or its timeout, use `worker.call`, or `iii call` from the
+terminal. The `action` field sets the delivery: by default the call waits for the function to return
+its result, or for the configured timeout to fire.
 
 <Tabs>
   <Tab title="CLI">
