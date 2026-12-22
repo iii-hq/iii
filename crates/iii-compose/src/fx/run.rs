@@ -1529,10 +1529,23 @@ fn renamed(inferred: &[Inferred], mine: &BTreeSet<String>) -> Vec<String> {
     out
 }
 
-/// The warnings on the cases that failed. A function with no case that passed is at most `declared`.
-/// Many cases fail as planned, so a function that has another reason for its grade has none.
-fn failed_cases(run: &RunResult, errors: &[Fault], list: &mut Obj) -> Vec<String> {
+/// The warnings on the cases and the calls of observers (`events`) that failed. A function with no
+/// case that passed, or with one of `events`, is at most `declared`. Many cases fail as planned, so
+/// a function that has another reason for its grade has none.
+fn failed_cases(
+    run: &RunResult,
+    events: &BTreeMap<String, String>,
+    errors: &[Fault],
+    list: &mut Obj,
+) -> Vec<String> {
     let mut out = Vec::new();
+    for (id, why) in events {
+        let is_confirmed = refusals::is_confirmed(list, id);
+        refusals::lower(list, &BTreeSet::from([id.clone()]));
+        if is_confirmed && !errors.iter().any(|fault| fault.names(id)) {
+            out.push(format!("{id}: {why}. A call that fails can stop before the function does what it does. At most declared."));
+        }
+    }
     for (id, first) in &run.failed {
         let is_confirmed = refusals::is_confirmed(list, id);
         let passed = run.passed.contains(id);
@@ -1632,7 +1645,7 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
     }
     errors.extend(plan.faults.iter().map(Fault::all));
     // The last one: it reads the grades and the ERRORs.
-    warnings.extend(failed_cases(&run, &errors, &mut list));
+    warnings.extend(failed_cases(&run, &refusals.events, &errors, &mut list));
     warnings.extend(plan.warnings.iter().cloned());
     warnings.extend(renamed(&plan.inferred, &run.mine));
     let (owners, mut hosted) = if plan.has_source() {
@@ -2247,6 +2260,21 @@ mod tests {
             assert_eq!(entry_of(&checked, "w::a").0, grade, "{ends:?}");
             assert_eq!(on_cases(&checked, "w::a").len(), warnings, "{ends:?}");
         }
+    }
+
+    /// The handler of an event that failed did not show what it does.
+    #[test]
+    fn a_failed_call_of_an_observer_is_declared() {
+        let checked = with_ends(&[(false, None)], |_, run| {
+            let why = "a call of its observer failed with `TARGET_ERROR`";
+            let of = |id: &str| (id.to_string(), why.to_string());
+            run.refusals.events = ["w::a", "x::other"].map(of).into();
+        });
+        assert_eq!(entry_of(&checked, "w::a").0, "declared");
+        assert_eq!(entry_of(&checked, "w::c").0, "confirmed");
+        let mut warnings = checked.warnings.iter();
+        assert!(warnings.any(|w| w.starts_with("w::a: a call of its observer failed")));
+        assert!(!checked.warnings.iter().any(|w| w.contains("x::other")));
     }
 
     /// Each function is `unknown` when the worker stopped, with one ERROR and no more warnings.

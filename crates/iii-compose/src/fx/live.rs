@@ -1347,6 +1347,7 @@ impl Driver for Live {
 
     async fn refused(&mut self) -> Result<bool, RunError> {
         wait_back(self, |live| live.reads_gone().boxed()).await?;
+        self.calls.read_events(self.stack.client()).await?;
         self.progress.done(&self.target, "checked").await;
         Ok(self.calls.refused(&self.target))
     }

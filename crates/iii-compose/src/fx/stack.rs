@@ -1097,7 +1097,27 @@ pub struct CallsReader {
     ended: Option<String>,
     /// The attempts of the workers of the run that the record does not decide yet.
     attempts: BTreeMap<u64, Attempt>,
+    /// The calls of each observer, by its id and its target.
+    events: BTreeMap<(String, String), u64>,
 }
+
+/// An observer in `engine::observers::list`.
+#[derive(Clone, Debug, Deserialize)]
+struct ListedObserver {
+    id: String,
+    target: ListedTarget,
+    /// Its calls until now.
+    fires: u64,
+    /// The ones that failed, by reason.
+    activation_failures: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct ListedTarget {
+    function_id: String,
+}
+
+const EVENT_LOST: &str = "the engine no longer has the observer that called it, so the check cannot see how the call ended";
 
 #[derive(Clone, Debug, Default)]
 struct Publication {
@@ -1229,7 +1249,47 @@ impl CallsReader {
                 CallEvent::Other => self.refusals.unread = true,
             }
         }
+        for call in &calls {
+            if let Some(observer) = &call.observer {
+                let key = (observer.clone(), call.function_id.clone());
+                *self.events.entry(key).or_default() += 1;
+            }
+        }
         calls
+    }
+
+    /// Asks the engine how the calls of the observers ended, for [`Refusals::events`].
+    pub async fn read_events(&mut self, client: &IIIClient) -> Result<(), FxError> {
+        let failed = |why: String| FxError::EngineFailed {
+            message: format!("engine::observers::list: {why}"),
+            log: None,
+        };
+        let reply = call(client, "engine::observers::list", json!({}), SHORT).await;
+        let mut reply = reply.map_err(|error| failed(error.to_string()))?;
+        let listed: Vec<ListedObserver> = serde_json::from_value(reply["observers"].take())
+            .map_err(|error| failed(error.to_string()))?;
+        self.ended_events(&listed);
+        Ok(())
+    }
+
+    fn ended_events(&mut self, listed: &[ListedObserver]) {
+        let mut out = BTreeMap::new();
+        for ((id, target), &calls) in &self.events {
+            // A new observer with the id of an old one starts at zero.
+            let mut same = listed
+                .iter()
+                .filter(|o| o.id == *id && o.target.function_id == *target);
+            if !same.any(|o| o.fires >= calls) {
+                out.insert(target.clone(), EVENT_LOST.to_string());
+            }
+        }
+        for observer in listed {
+            if let Some(reason) = observer.activation_failures.keys().next() {
+                let why = format!("a call of its observer failed with `{reason}`");
+                out.insert(observer.target.function_id.clone(), why);
+            }
+        }
+        self.refusals.events = out;
     }
 
     /// What the engine refuses from now on, and each [`Act`], is of a case of `function`.
@@ -2402,6 +2462,46 @@ mod tests {
             caller_function: caller.map(String::from),
             id: id.map(String::from),
             ..EngineCall::default()
+        }
+    }
+
+    /// A handler of an event that fails is no proof of its function, and an observer that is gone
+    /// or that is made again does not say how its calls ended.
+    #[test]
+    fn a_failed_call_of_an_observer_is_kept_for_its_target() {
+        let failed = "a call of its observer failed with `TARGET_ERROR`";
+        for (listed, why) in [
+            (json!([["o", "w::f", 2, {}]]), None),
+            (
+                json!([["o", "w::f", 2, { "TARGET_ERROR": 1 }]]),
+                Some(failed),
+            ),
+            (json!([["o", "w::f", 1, {}]]), Some(EVENT_LOST)),
+            (json!([["o", "w::g", 2, {}]]), Some(EVENT_LOST)),
+            (json!([["p", "w::f", 2, {}]]), Some(EVENT_LOST)),
+            (json!([]), Some(EVENT_LOST)),
+        ] {
+            let mut reader = CallsReader::new();
+            for _ in 0..2 {
+                reader.take(vec![
+                    from_value(json!({
+                        "kind": "deliver", "function_id": "w::f", "host": { "worker": "w" },
+                        "observer": "o", "source_function_id": "x::saved",
+                        "observing": { "worker": "w", "proof": "run-token" },
+                    }))
+                    .expect("an event"),
+                ]);
+            }
+            let observers = listed.as_array().expect("a list").iter().map(|o| {
+                from_value(json!({
+                    "id": o[0], "target": { "function_id": o[1], "namespace": "default" },
+                    "fires": o[2], "activation_failures": o[3], "state": "active",
+                }))
+                .expect("an observer")
+            });
+            reader.ended_events(&observers.collect::<Vec<_>>());
+            let of_it = reader.refusals().events.get("w::f");
+            assert_eq!(of_it.map(String::as_str), why, "{listed}");
         }
     }
 

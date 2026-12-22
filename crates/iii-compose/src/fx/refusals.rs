@@ -182,6 +182,10 @@ pub struct Refusals {
     /// At the end, the engine has no function of the target: it stopped.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub gone: bool,
+    /// The functions that an observer called, when the call failed or the check cannot see how it
+    /// ended, each with the reason.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub events: BTreeMap<String, String>,
     /// The workers with more than [`MAX_REFUSALS`].
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub too_many: BTreeSet<String>,
