@@ -453,7 +453,8 @@ cancellation. Retrying will fail until the worker that owns this function reconn
 
 The caller imports `math` from the generated library `worker-clients` (see
 [Call workers with worker-clients](../how-to/call-workers-with-worker-clients)). `worker.call` fails
-with the same error.
+with the same error. The examples read the field `c`, so they need the `math::add` that declares its
+output (see [Attach request and response schemas](./functions#attach-request-and-response-schemas)).
 
   <Tabs>
     <Tab title="Node / TypeScript">
