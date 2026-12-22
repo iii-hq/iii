@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use iii_fx_scan::{Call, EFFECT, START, Type, Value};
+use iii_fx_scan::{Call, EFFECT, OTHER_ID, START, Type, Value};
 use indexmap::IndexMap;
 
 use super::json::{Json, Obj, dumps_sorted, py_repr, py_str};
@@ -360,7 +360,9 @@ pub fn judge(
 pub type Site = (Option<String>, Option<usize>);
 
 /// The calls of a function: {function id: where, and its `Call` type}. The key is
-/// None for a call whose id is not known and that has no type.
+/// None for a call whose id is not known and that has no type. The type of a call says
+/// one id: when a part of the request can give another one ([`OTHER_ID`]), the key None
+/// has the type too.
 pub fn calls_of(
     function_id: &str,
     types: &[Found],
@@ -394,15 +396,17 @@ pub fn calls_of(
                     && site.line <= types[t].lines.1
             })
             .collect();
-        let said = site.target.is_none()
+        let other_id = site.target.is_none() && site.how == OTHER_ID;
+        let said = site.target.is_none() && !other_id
             || on
                 .iter()
                 .any(|&t| target(t).and_then(Json::as_str) == site.target.as_deref());
         if !on.is_empty() && said {
             continue; // its type says it
         }
+        let typed = on.first().copied().filter(|_| other_id);
         out.entry(site.target.clone())
-            .or_insert((Some(format!("{}:{}", site.file, site.line)), None));
+            .or_insert((Some(format!("{}:{}", site.file, site.line)), typed));
     }
     out
 }
@@ -929,6 +933,41 @@ mod tests {
             ]
         );
         assert!(calls_of("o::g", &types, &sites).is_empty());
+    }
+
+    #[test]
+    fn a_call_type_does_not_say_the_id_that_a_spread_can_give() {
+        let types = vec![found(
+            "Call<NotesSave>",
+            r#"{"kind": "call", "function": "notes::save"}"#,
+            (5, 7),
+            &["o::f"],
+        )];
+        // `iii.call({ function_id: 'notes::save', ...rest })`
+        let site = |target: Option<&str>, how: &str| Call {
+            file: "worker.ts".into(),
+            line: 6,
+            target: target.map(str::to_string),
+            how: how.into(),
+            text: String::new(),
+            functions: vec!["o::f".into()],
+        };
+        let sites = [
+            site(Some("notes::save"), "fixed text"),
+            site(None, OTHER_ID),
+        ];
+        assert_eq!(
+            calls_of("o::f", &types, &sites)
+                .into_iter()
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    Some("notes::save".into()),
+                    (Some("worker.ts:5".into()), Some(0))
+                ),
+                (None, (Some("worker.ts:6".into()), Some(0))),
+            ]
+        );
     }
 
     #[test]

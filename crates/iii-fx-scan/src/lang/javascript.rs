@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 use anyhow::Result;
 use regex::Regex;
 
-use super::scopes::{Declared, Scopes, Uses};
+use super::scopes::{Declared, Own, Scopes, Uses};
 use super::{
     Asked, Bound, Lang, REQUEST_STEPS, Site, TypeDefinition, bound, fn_id, is_field, walk_down,
 };
@@ -43,6 +43,11 @@ pub(super) fn engine_calls<'a>(scopes: &Scopes<'a>) -> Vec<(N<'a>, Vec<Asked<'a>
             continue;
         };
         if !is_client_call(scopes, function) {
+            continue;
+        }
+        // The code of `bump.call` is in the file: a request that `bump.call(r)` names is one
+        // of the code there. One that the call writes counts, as with another object.
+        if object_of(first).is_none() && own_method(scopes, function) == Some(Own::Sure) {
             continue;
         }
         let mut asked = asked(scopes, first, REQUEST_STEPS);
@@ -118,6 +123,149 @@ fn is_function<'a>(scopes: &Scopes<'a>, object: N<'a>) -> bool {
     !names.is_empty()
         && (names.iter().any(|name| name == "prototype")
             || start.is_some_and(|start| start.is(&["array", "string", "object"])))
+}
+
+/// The method that the file writes for the object of a call: `bump.call` of
+/// `const bump = { call(r) { .. } }`, or of `new Bump()` with a method `call` in the class,
+/// and `this.call`. None for `{ call: iii.call }`: it is the client.
+fn own_method<'a>(scopes: &Scopes<'a>, function: N<'a>) -> Option<Own> {
+    let object = function.field("object").map(inside)?;
+    let method = member(function)?;
+    let mut bodies = Vec::new();
+    if object.kind() == "this" {
+        // An arrow function has the `this` of the code around it.
+        let holds = |part: &N| {
+            part.is(&FUNCTIONS) && part.kind() != "arrow_function"
+                || part.is(&["field_definition", "public_field_definition"])
+        };
+        let mut around = object.parent();
+        while let Some(part) = around.filter(|part| !holds(part)) {
+            around = part.parent();
+        }
+        let value = around.filter(|part| part.is(&["function_expression", "generator_function"]));
+        let pair = value
+            .and_then(N::parent)
+            .filter(|part| part.kind() == "pair");
+        let body = pair.or(around).and_then(N::parent);
+        bodies.extend(body.filter(|body| body.is(&["object", "class_body"])));
+    } else if object.kind() == "identifier" {
+        let Bound::Value(made, _) = bound_to(scopes, object, &object.text()) else {
+            return None;
+        };
+        let made = inside(made);
+        if made.kind() == "object" {
+            bodies.push(made);
+        } else if let Some(class) = made.field("constructor").map(inside) {
+            let classes = &scopes.uses(uses).classes;
+            bodies.extend(classes.get(&class.text()).into_iter().flatten());
+        }
+    }
+    let mut own = false;
+    let mut once = true;
+    for body in bodies {
+        let mut found = 0;
+        for part in body.named() {
+            let shorthand = part.kind() == "shorthand_property_identifier";
+            let key = match part.kind() {
+                "shorthand_property_identifier" => Some(part),
+                "method_definition" | "field_definition" => {
+                    part.field("name").or(part.field("property"))
+                }
+                "pair" | "public_field_definition" => part.field("key").or(part.field("name")),
+                "comment" => continue,
+                kind => {
+                    once &= !["spread_element", "decorator"].contains(&kind);
+                    continue;
+                }
+            };
+            let key = key.and_then(key_name);
+            once &= key.is_some();
+            if key.is_none_or(|key| key != method) {
+                continue;
+            }
+            found += 1;
+            let value = part
+                .field("value")
+                .map(inside)
+                .or(shorthand.then_some(part));
+            own |= part.kind() == "method_definition"
+                || value.is_some_and(|value| {
+                    value.is(&FUNCTIONS)
+                        || ["identifier", "shorthand_property_identifier"].contains(&value.kind())
+                            && function_named(scopes, value, &value.text()).is_some()
+                });
+            let other = |token: &N| ["get", "static"].contains(&token.kind());
+            once &= !part.children().iter().any(other);
+        }
+        once &= found == 1;
+    }
+    own.then(|| scopes.uses(uses).own(&method, once))
+}
+
+/// The members that `node` writes, into `out`. See [`Uses::members`].
+fn written_members(node: N, out: &mut HashSet<String>) {
+    let mut add = |name: Option<String>| out.insert(name.unwrap_or_else(|| "*".to_string()));
+    match node.kind() {
+        "member_expression" => {
+            add(member(node));
+        }
+        // `pending[id] = f` can write the method of a name, `this.pending[id] = f` cannot.
+        "subscript_expression" => {
+            let object = node.field("object").map(inside);
+            let name = member(node);
+            if name.is_some() || object.is_some_and(|o| o.is(&["identifier", "this"])) {
+                add(name);
+            }
+        }
+        "field_definition" | "public_field_definition" => {
+            let value = node.field("value").map(inside);
+            if !value.is_some_and(|value| value.is(&FUNCTIONS)) {
+                add(node
+                    .field("property")
+                    .or(node.field("name"))
+                    .and_then(key_name));
+            }
+        }
+        "call_expression" => {
+            let args = node.field("arguments").map(N::named).unwrap_or_default();
+            let on_literal = args.first().is_some_and(|first| first.kind() == "object");
+            match text(node.field("function")).as_str() {
+                "Object.assign" | "Object.defineProperties" | "Object.setPrototypeOf"
+                    if !on_literal =>
+                {
+                    add(None);
+                }
+                "Object.defineProperty" | "Reflect.defineProperty" | "Reflect.set" => {
+                    add(string_value(args.get(1).copied()));
+                }
+                _ => {}
+            }
+        }
+        // `constructor() { return iii }`
+        "method_definition" if text(node.field("name")) == "constructor" => {
+            let mut todo: Vec<N> = node.field("body").into_iter().collect();
+            while let Some(part) = todo.pop() {
+                if part.kind() == "return_statement" && !part.named().is_empty() {
+                    add(None);
+                }
+                let inner = part.named().into_iter();
+                todo.extend(
+                    inner.filter(|part| !part.is(&FUNCTIONS) && part.kind() != "class_body"),
+                );
+            }
+        }
+        "object_pattern"
+        | "array_pattern"
+        | "pair_pattern"
+        | "assignment_pattern"
+        | "rest_pattern"
+        | "object_assignment_pattern" => {
+            for part in node.named() {
+                written_members(part, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The call is on a client that the file makes: `const iii = registerWorker(..)`.
@@ -286,6 +434,15 @@ fn changed<'a>(scopes: &Scopes<'a>, scope: N<'a>, at: N<'a>) -> bool {
 fn uses(root: N) -> Uses {
     let mut out = Uses::default();
     for node in root.walk() {
+        if node.is(&[
+            "call_expression",
+            "field_definition",
+            "public_field_definition",
+            "method_definition",
+        ]) {
+            written_members(node, &mut out.members);
+            continue;
+        }
         let left = match node.kind() {
             "identifier" | "shorthand_property_identifier" => {
                 out.names.entry(node.text()).or_default().push(node);
@@ -298,10 +455,24 @@ fn uses(root: N) -> Uses {
                     let from = out.imports.entry(name).or_default();
                     from.push((module, original));
                 }
+                // `const Bump = class { .. }`
+                let class = node.field("value").filter(|value| value.kind() == "class");
+                if let Some(body) = class.and_then(|class| class.field("body")) {
+                    let name = text(node.field("name"));
+                    out.classes.entry(name).or_default().push(body);
+                }
+                continue;
+            }
+            "class_declaration" => {
+                let bodies = out.classes.entry(text(node.field("name")));
+                bodies.or_default().extend(node.field("body"));
                 continue;
             }
             _ => continue,
         };
+        if let Some(left) = left {
+            written_members(left, &mut out.members);
+        }
         let mut names = Vec::new();
         pattern_names(left, &mut names);
         for name in names {
@@ -420,7 +591,7 @@ fn only_read<'a>(scopes: &Scopes<'a>, name: N<'a>) -> bool {
         "arguments" => parent.parent().is_some_and(|call| {
             called(call).is_some_and(|function| {
                 let name = function.text();
-                is_client_call(scopes, function)
+                is_client_call(scopes, function) && own_method(scopes, function).is_none()
                     || name.starts_with("console.")
                     || ["JSON.stringify", "Object.keys", "structuredClone"].contains(&name.as_str())
             })

@@ -154,6 +154,10 @@ pub const START: &str = "start";
 /// the registration or the engine call that uses it.
 pub const HELPER_STEPS: usize = 8;
 
+/// The [`Call::how`] of an id that is not known, of a request that can also have another
+/// id: `rest` of `{ function_id: 'a::b', ...rest }` can change `a::b`.
+pub const OTHER_ID: &str = "another id";
+
 /// A name as Python reads it: in NFKC. `ｓｔａｔｅ` is `state`.
 pub fn python_name(name: &str) -> String {
     lang::python_name(name)
@@ -198,7 +202,7 @@ pub struct Call {
     pub line: usize,
     /// The function id, or None when it is not known.
     pub target: Option<String>,
-    /// "fixed text", "constant", "helper", "binding" or "not known".
+    /// "fixed text", "constant", "helper", "binding", "not known" or [`OTHER_ID`].
     pub how: String,
     /// The id expression, as written.
     pub text: String,

@@ -30,7 +30,9 @@ use crate::source::{
 };
 use crate::tree::{N, keyed, last_part, object_of, squeeze, starts_upper, text, unquote, within};
 use crate::value::{Defined, Definition, read_laws, read_type, statement};
-use crate::{Bindings, Call, HELPER_STEPS, Inferred, Observer, START, Scan, Type, Unread};
+use crate::{
+    Bindings, Call, HELPER_STEPS, Inferred, OTHER_ID, Observer, START, Scan, Type, Unread,
+};
 use structs::Named;
 
 // A private function is one that only its worker can call. Python's `\s` also has U+001C to U+001F.
@@ -748,12 +750,20 @@ impl<'a> Scanner<'a> {
     /// The calls that the request `asked` of the engine call `call` gives: one
     /// for each id, on the line of the call or of the caller that gives the id
     /// or the request. A request that the scan does not know is a call with no
-    /// target.
-    fn engine_call(&self, file: usize, call: N<'a>, asked: Vec<Asked<'a>>) -> Vec<Call> {
+    /// target. Each one with its place: two calls on one line can be equal.
+    fn engine_call(&self, file: usize, call: N<'a>, asked: Vec<Asked<'a>>) -> Vec<(Span, Call)> {
         let mut found = Vec::new();
         let mut seen = HashSet::new();
         let mut todo = vec![(file, call, asked, 1)];
         while let Some((file, call, asked, depth)) = todo.pop() {
+            let with_id = asked.iter().any(|part| matches!(part, Asked::Id(_)));
+            let not_known = |part| {
+                let (at, mut found) = self.call(file, call, None, Some(part));
+                if with_id {
+                    found.how = OTHER_ID.to_string();
+                }
+                (at, found)
+            };
             for part in asked {
                 let name = match part {
                     Asked::Id(id) => {
@@ -761,7 +771,7 @@ impl<'a> Scanner<'a> {
                         continue;
                     }
                     Asked::Unread(part) => {
-                        found.push(self.call(file, call, None, Some(part)));
+                        found.push(not_known(part));
                         continue;
                     }
                     Asked::Text | Asked::Nothing => continue,
@@ -788,7 +798,7 @@ impl<'a> Scanner<'a> {
                     }
                 }
                 if !read {
-                    found.push(self.call(file, call, None, Some(name)));
+                    found.push(not_known(name));
                 }
             }
         }
@@ -797,12 +807,18 @@ impl<'a> Scanner<'a> {
 
     /// The calls of the id `expression` of a request, into `found`: the id, or
     /// one for each caller of the helper whose parameter it is.
-    fn call_of_id(&self, file: usize, call: N<'a>, expression: N<'a>, found: &mut Vec<Call>) {
+    fn call_of_id(
+        &self,
+        file: usize,
+        call: N<'a>,
+        expression: N<'a>,
+        found: &mut Vec<(Span, Call)>,
+    ) {
         let (target, how) = self.resolve(file, Some(expression));
         if target.is_some() {
             let how = how.to_string();
-            let known = self.call(file, call, target, Some(expression));
-            return found.push(Call { how, ..known });
+            let (at, known) = self.call(file, call, target, Some(expression));
+            return found.push((at, Call { how, ..known }));
         }
         // `expression` can be in a request of another function than the call.
         let lang = self.langs[file];
@@ -841,20 +857,27 @@ impl<'a> Scanner<'a> {
     }
 
     /// A call in `file` of `target`, which `written` gives.
-    fn call(&self, file: usize, call: N, target: Option<String>, written: Option<N>) -> Call {
+    fn call(
+        &self,
+        file: usize,
+        call: N,
+        target: Option<String>,
+        written: Option<N>,
+    ) -> (Span, Call) {
         let how = if truthy(&target) {
             "helper"
         } else {
             "not known"
         };
-        Call {
+        let found = Call {
             file: self.name(file).to_string(),
             line: call.first_line(),
             target,
             how: how.to_string(),
             text: text(written),
             functions: self.owners(file, call),
-        }
+        };
+        (span_of(file, call), found)
     }
 
     fn is_handler(&self, file: usize, node: N) -> bool {
@@ -1554,8 +1577,8 @@ pub(crate) fn scan(
             let calls = s.engine_call(file, call, asked);
             // `client.call(r)` can be a call of the client and of a wrapper `call`: one entry.
             let twice = matches!(lang, Lang::JavaScript | Lang::Python);
-            for call in calls {
-                if !twice || seen.insert(call.clone()) {
+            for (at, call) in calls {
+                if !twice || seen.insert((at, call.clone())) {
                     found.push(call);
                 }
             }

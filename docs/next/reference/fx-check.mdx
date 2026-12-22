@@ -270,7 +270,9 @@ function: its types, its calls, and its grade.
   request, or that gets the request (`route(request)`); a request of an `export`, an import, a field
   (`this.request`), or the result of a call; a parameter that no caller gives. `{ ...base, payload }`
   has the id of `base`. A spread after `function_id` that the scan cannot read adds an `unknown`
-  item to the call of that id.
+  item to the call of that id, and a `Call` type of the call does not take it away: write
+  `function_id` after the spread. The scan does not see a change of the request in another Python
+  module: see [Limits of the detection](./fx-known-limits#limits-of-the-detection).
 - JavaScript, TypeScript, and Python: the name of an id is its nearest declaration. A constant with
   the same name in another function is not the id.
   An imported name is the constant at the top of the file that the import names: `./ids.js`,

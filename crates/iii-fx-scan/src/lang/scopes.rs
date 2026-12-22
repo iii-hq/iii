@@ -36,6 +36,8 @@ pub(super) struct Declared<'a> {
     /// Python: the names of another scope (`global`), and the ones that a function in this
     /// scope writes: their value is not known.
     pub(super) shared: HashSet<String>,
+    /// Python: the modules of the imports that give each name.
+    pub(super) modules: HashMap<String, Vec<String>>,
     /// What each parameter gives its names, and each other binding.
     pub(super) parameters: HashMap<String, Vec<Bound<'a>>>,
     pub(super) bindings: HashMap<String, Vec<Bound<'a>>>,
@@ -50,11 +52,33 @@ pub(super) struct Uses<'a> {
     /// The module and the name there (`*` for all of it) of each imported name. Python:
     /// `*` has each module that gives all its names.
     pub(super) imports: HashMap<String, Vec<(String, String)>>,
-    /// Python: the names of the imports of a module with another `call` (`subprocess`).
-    pub(super) others: HashSet<String>,
+    /// The body of each class with a name.
+    pub(super) classes: HashMap<String, Vec<N<'a>>>,
+    /// The members that the file writes (`client.call = f`), and `*` when it does not say
+    /// their names: `Object.assign(client, iii)`, `setattr(client, name, f)`.
+    pub(super) members: HashSet<String>,
+}
+
+/// The function of a call is a method that the file writes for its object.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Own {
+    /// The object has no other value for the method.
+    Sure,
+    /// The file can give the method another value: `client.call = iii.call`.
+    Maybe,
 }
 
 impl<'a> Uses<'a> {
+    /// What a method `name` is that is in each of the `found` places, `once` in each one.
+    pub(super) fn own(&self, name: &str, once: bool) -> Own {
+        let written = self.members.contains(name) || self.members.contains("*");
+        if once && !written {
+            Own::Sure
+        } else {
+            Own::Maybe
+        }
+    }
+
     /// The uses of `name` in `scope`.
     pub(super) fn named(&self, name: &str, scope: N<'a>) -> Vec<N<'a>> {
         inside(&self.names, name, scope).collect()

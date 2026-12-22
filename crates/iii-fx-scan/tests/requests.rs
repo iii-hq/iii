@@ -405,6 +405,66 @@ fn javascript_call_of_a_function_is_no_call_of_the_client() {
             "async function run(p) { const r = { observer: p.observer }; return iii.call(r) }",
             "",
         ),
+        // The code of `bump.call` is in the file: it can change the request.
+        (
+            "const bump = { call(r) { r.function_id = 'x::y' } }\nasync function run() { const request = { function_id: 'db::write' }; bump.call(request); return iii.call(request) }",
+            "?",
+        ),
+        (
+            "class Bump { call(r) { r.function_id = 'x::y' } }\nconst bump = new Bump()\nasync function run() { const request = { function_id: 'db::write' }; bump.call(request); return iii.call(request) }",
+            "?",
+        ),
+        (
+            "class Bump { trigger = (r) => { r.function_id = 'x::y' }; go(request) { this.trigger(request) } }\nasync function run(p) { return new Bump().go(p) }",
+            "",
+        ),
+        (
+            "const bump = { call(r) { r.done = true } }\nasync function run(p) { return bump.call(p.request) }",
+            "",
+        ),
+        // The file can give the method another value, or `this` is another object.
+        (
+            "const client = { call(r) { return r } }\nclient.call = iii.call\nasync function run(p) { return client.call(p.request) }",
+            "?",
+        ),
+        (
+            "const client = { call(r) { return r } }\nObject.assign(client, p)\nasync function run(p) { return client.call(p.request) }",
+            "?",
+        ),
+        (
+            "const client = { call(r) { return r }, ...p }\nasync function run(p) { return client.call(p.request) }",
+            "?",
+        ),
+        (
+            "class Client { constructor() { return iii } call(r) { return r } }\nconst client = new Client()\nasync function run(p) { return client.call(p.request) }",
+            "?",
+        ),
+        (
+            "const client = { get call() { return iii.call } }\nasync function run(p) { return client.call(p.request) }",
+            "?",
+        ),
+        (
+            "class Client { call(r) { return r } go(p) { return make({ call: this.other, go: function () { return this.call(p.request) } }) } }\nconst client = new Client()\nasync function run(p) { return client.go(p) }",
+            "?",
+        ),
+        // A client in a local name, and an object that has its method.
+        (
+            "async function run() { const client = p.iii; const request = { function_id: 'db::write' }; client.call(request); return iii.call(request) }\nconst p = { iii }",
+            "db::write",
+        ),
+        (
+            "const client = { call: iii.call }\nasync function run() { const request = { function_id: 'db::write' }; return client.call(request) }",
+            "db::write",
+        ),
+        // An object of the worker that is a client: the call that writes its id counts.
+        (
+            "const client = { call(r) { return socket.send(r) } }\nasync function run() { return client.call({ function_id: 'db::write' }) }",
+            "db::write",
+        ),
+        (
+            "class Client { call(r) { return socket.send(r) } save() { return this.call({ function_id: 'db::write' }) } }\nconst client = new Client()\nasync function run() { return client.save() }",
+            "db::write",
+        ),
         // The page API of a client takes the id first.
         (
             "async function run(p) { return p.host.call(SAVE) }\nconst SAVE = 'db::write'",
@@ -554,6 +614,20 @@ fn python_does_not_guess_a_request() {
             "def run(p):\n    match p:\n        case {\"r\": r}:\n            return iii.call(r)\nr = {\"function_id\": \"db::a\"}",
             "?",
         ),
+        // A name of the function with no value yet, and one with a value.
+        (
+            "r = {\"function_id\": \"db::a\"}\ndef run(p):\n    r: dict\n    return iii.call(r)",
+            "?",
+        ),
+        (
+            "r = {\"function_id\": \"db::a\"}\ndef run(p):\n    r: dict\n    r = {\"function_id\": \"db::b\"}\n    return iii.call(r)",
+            "db::b",
+        ),
+        // A class body reads the name of the module.
+        (
+            "r = {\"function_id\": \"db::a\"}\ndef run(p):\n    class Made:\n        r: dict\n        made = iii.call(r)\n    return Made.made",
+            "db::a",
+        ),
         ("def run(p):\n    return iii.call({**p})", "?"),
         ("def run(p):\n    return iii.call(CallRequest(**p))", "?"),
         ("def run(p):\n    return iii.call({p.key: \"db::a\"})", "?"),
@@ -650,6 +724,40 @@ fn python_call_of_a_module_is_no_call_of_the_client() {
             "",
         ),
         (
+            "def run(p):\n    import subprocess as sh\n    from unittest import mock as iii\n    iii.call(p)\n    return sh.call(p)",
+            "",
+        ),
+        // The code of `bump.call` is in the file: it can change the request.
+        (
+            "class Bump:\n    def call(self, r):\n        r[\"function_id\"] = \"x::y\"\nbump = Bump()\ndef run(p):\n    request = {\"function_id\": \"db::write\"}\n    bump.call(request)\n    return iii.call(request)",
+            "?",
+        ),
+        (
+            "class Bump:\n    def call(self, r):\n        r.done = True\n    def go(self, r):\n        self.call(r.request)\ndef run(p):\n    return Bump().go(p)",
+            "",
+        ),
+        // The file can give the method another value.
+        (
+            "class Client:\n    def call(self, r):\n        return r\nclient = Client()\nclient.call = iii.call\ndef run(p):\n    return client.call(p.request)",
+            "?",
+        ),
+        (
+            "class Client:\n    def __init__(self):\n        self.call, self.done = iii.call, False\n    def call(self, r):\n        return r\nclient = Client()\ndef run(p):\n    return client.call(p.request)",
+            "?",
+        ),
+        (
+            "class Client:\n    def call(self, r):\n        return r\nclient = Client()\nsetattr(client, \"call\", iii.call)\ndef run(p):\n    return client.call(p.request)",
+            "?",
+        ),
+        (
+            "class Client:\n    @property\n    def call(self):\n        return iii.call\nclient = Client()\ndef run(p):\n    return client.call(p.request)",
+            "?",
+        ),
+        (
+            "class Client:\n    def call(self, r):\n        return self.socket.send(r)\n    def save(self):\n        return self.call({\"function_id\": \"db::write\"})\ndef run(p):\n    return Client().save()",
+            "db::write",
+        ),
+        (
             "def save(id: str):\n    return client.call(id)\ndef run(p):\n    return save(\"db::write\")",
             "",
         ),
@@ -680,6 +788,23 @@ fn python_client_can_be_a_module() {
         (
             "from unittest import mock\ndef run(p):\n    return mock.call(p.name)",
             "",
+        ),
+        // The import of another function has no part in it: the nearest one counts.
+        (
+            "from app import client\ndef files():\n    import subprocess as client\n    return client.call([\"ls\"])\ndef run(p):\n    files()\n    return client.call({\"function_id\": \"db::write\"})",
+            "db::write",
+        ),
+        (
+            "from app import client\ndef files():\n    import subprocess as client\ndef run(p):\n    return client.call(p.request)",
+            "?",
+        ),
+        (
+            "from app import client\ndef run(p):\n    import subprocess as client\n    return client.call(p.command)",
+            "",
+        ),
+        (
+            "try:\n    from app import client\nexcept ImportError:\n    import subprocess as client\ndef run(p):\n    return client.call(p.request)",
+            "?",
         ),
         // The parameter is not the module.
         (
@@ -784,6 +909,23 @@ fn an_imported_id_is_the_one_of_its_file() {
 }
 
 /// The scan reads each file a fixed number of times. One time for each call takes minutes here.
+/// Two calls on one line are two calls, and one that the scan finds in two ways is one.
+#[test]
+fn each_call_of_a_line_is_one_entry() {
+    let calls = |file: &str, code: &str| {
+        let folder = tempfile::tempdir().expect("a temp folder");
+        fs::write(folder.path().join(file), code).expect("write the file");
+        let found = scan(folder.path(), None).expect("the scan reads the worker");
+        found.calls.len()
+    };
+    let twice = "iii.call({ function_id: 'db::a' }); iii.call({ function_id: 'db::a' })\n";
+    assert_eq!(calls("index.js", twice), 2);
+    let twice = "iii.call({'function_id': 'db::a'}); iii.call({'function_id': 'db::a'})\n";
+    assert_eq!(calls("main.py", twice), 2);
+    let wrapper = "const db = { call: (r) => iii.call(r) }\ndb.call({ function_id: 'db::a' })\n";
+    assert_eq!(calls("index.js", wrapper), 1);
+}
+
 #[test]
 fn many_calls_in_a_file_take_a_short_time() {
     let lines = |line: &dyn Fn(usize) -> String| (0..2_000).map(line).collect::<String>();
