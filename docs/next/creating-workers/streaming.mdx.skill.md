@@ -46,6 +46,7 @@ name: files
       return { filename, bytes };
     }
 
+    // `process` is a global of Node.js, so the handler has another name and the id is given
     fn(processFile, { function_id: "files::process" });
 
     const worker = registerWorker(process.env.III_URL ?? "ws://localhost:49134");

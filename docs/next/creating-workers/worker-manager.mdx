@@ -353,7 +353,9 @@ acts as a proxy: forward the (optionally rewritten) call and return its result, 
           namespace: browser
 ```
 
-In the same worker `auth`:
+The engine looks for the middleware in the namespace of the call. Here the calls go to `browser`, so
+the worker `auth` also needs a client in that namespace. Keep the client in `default` for
+`auth::browser`.
 
 <Tabs>
   <Tab title="Node / TypeScript">
@@ -379,6 +381,11 @@ In the same worker `auth`:
 
     const worker = registerWorker(process.env.III_URL ?? "ws://localhost:49134", {
       workerName: "auth",
+    });
+    // the calls go to `browser`, and the engine looks for the middleware there
+    registerWorker(process.env.III_URL ?? "ws://localhost:49134", {
+      workerName: "auth",
+      namespace: "browser",
     });
     ```
 
@@ -406,6 +413,11 @@ In the same worker `auth`:
     worker = register_worker(
         os.environ.get("III_URL", "ws://localhost:49134"),
         InitOptions(worker_name="auth"),
+    )
+    # the calls go to `browser`, and the engine looks for the middleware there
+    browser_client = register_worker(
+        os.environ.get("III_URL", "ws://localhost:49134"),
+        InitOptions(worker_name="auth", namespace="browser"),
     )
     ```
 
@@ -435,6 +447,14 @@ In the same worker `auth`:
     fn main() {
         let url = std::env::var("III_URL").unwrap_or_else(|_| "ws://localhost:49134".into());
         let _worker = register_worker(&url, InitOptions::default());
+        // the calls go to `browser`, and the engine looks for the middleware there
+        let _browser = register_worker(
+            &url,
+            InitOptions {
+                namespace: Some("browser".into()),
+                ..Default::default()
+            },
+        );
 
         // The connection runs on a background thread; keep the process alive.
         std::thread::park();
@@ -493,13 +513,17 @@ In the same worker `auth`:
     		url = iii.DefaultEngineURL
     	}
     	client := iii.RegisterWorker(url, iii.WithName("auth"))
+    	// the calls go to `browser`, and the engine looks for the middleware there
+    	browser := iii.RegisterWorker(url, iii.WithName("auth"), iii.WithNamespace("browser"))
 
     	// Serve until interrupted.
     	stop := make(chan os.Signal, 1)
     	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
     	<-stop
-    	if err := client.Close(); err != nil {
-    		log.Printf("close: %v", err)
+    	for _, c := range []*iii.Client{client, browser} {
+    		if err := c.Close(); err != nil {
+    			log.Printf("close: %v", err)
+    		}
     	}
     }
     ```
