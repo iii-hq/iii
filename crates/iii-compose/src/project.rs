@@ -220,8 +220,9 @@ struct Inner {
     children: Children,
     state: DaemonState,
     restarts: RestartBookkeeping,
-    /// Workers that a `compose::up` gave a new declaration and did not restart, as it was
-    /// cancelled first: the next `compose::up` restarts them.
+    /// Workers that run an older declaration than the one held: a `compose::up` was cancelled
+    /// before it restarted them, or a restart of another worker adopted a new
+    /// `fx.trust.authors`. The next `compose::up` restarts them.
     unapplied: std::collections::BTreeSet<String>,
 }
 
@@ -454,6 +455,30 @@ impl Project {
                 container.resolved_package = source.resolved_package.clone();
             }
         }
+    }
+
+    /// Takes `fx.trust.authors` of `declared`, the compose file read again: each later start gives
+    /// the ceiling of this trust. A running worker that the change gives another ceiling keeps its
+    /// own, and the next `compose::up` restarts it.
+    pub(crate) async fn adopt_trusted_authors(&self, declared: &ComposeFile) {
+        use crate::fx::trust::ceiling;
+        let mut inner = self.inner.lock().await;
+        let mut file = self.file.write().await;
+        if file.fx.trusted_authors == declared.fx.trusted_authors {
+            return;
+        }
+        let changed: Vec<String> = file
+            .containers
+            .iter()
+            .filter(|(key, container)| {
+                runs(&inner, key)
+                    && ceiling(container, &file.fx.trusted_authors)
+                        != ceiling(container, &declared.fx.trusted_authors)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        inner.unapplied.extend(changed);
+        file.fx.trusted_authors = declared.fx.trusted_authors.clone();
     }
 
     /// Re-checks every ready container against the engine after the connection

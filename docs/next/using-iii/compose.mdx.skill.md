@@ -588,8 +588,8 @@ Other calls that read the file:
 - A new start of Compose, such as `iii compose --up`, also reads the file.
 - `compose::restart worker=<key>` restarts the worker from the declaration that Compose holds. It
   does not apply an edit of the file, as `docker compose restart` does not. It reads the file only
-  to check it and to resolve its packages, and it fails when the file does not load. Each start
-  reads its `env_file` again.
+  to check it, to resolve its packages, and to take `fx.trust.authors`, so a removed author counts
+  no more. It fails when the file does not load. Each start reads its `env_file` again.
 - When `compose::add` or `compose::remove` changes the file, Compose then holds the file as it is
   on disk, with that change. The call starts, restarts, or stops the workers its change touches,
   then starts every declared worker that is not running, from that file. An edit by hand of another
@@ -1308,8 +1308,11 @@ The compare is exact: `anthony-iii` is not `iii`. The author is the one that the
 `trust.authors` that is not a handle, or a value of `stale` other than `warn`, `refuse`, and
 `ignore` fails with `INVALID_COMPOSE_FILE`.
 
-Compose sets the ceiling when the worker starts. After you change `fx.trust.authors`, restart the
-worker: `iii call compose::restart worker=<name>`.
+Compose sets the ceiling when the worker starts: a running worker keeps its ceiling. After you
+change `fx.trust.authors`, apply it with one of these:
+
+- `iii compose --up` (`compose::up`) restarts each worker that the change gives another ceiling.
+- `iii call compose::restart worker=<name>` restarts one worker with its new ceiling.
 
 #### Worker tiers
 

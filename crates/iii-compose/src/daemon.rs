@@ -1090,18 +1090,8 @@ impl Daemon {
         frozen: bool,
         shutdown: &crate::shutdown::ShutdownSignal,
     ) -> Result<Arc<Project>> {
-        // Only metadata, acquisition and commit are safe to drop. A replacement owns children.
-        let (project, updated_adapter, _) = shutdown
-            .run(crate::report::in_project_scope(
-                file,
-                Box::pin(self.prepare_start_project_scoped(file, frozen, false)),
-            ))
-            .await
-            .ok_or_else(|| ComposeError::OperationCancelled {
-                operation_id: "prepare-start".to_string(),
-            })??;
-        Self::restart_updated_adapter(&project, updated_adapter, shutdown).await?;
-        Ok(project)
+        let prepared = self.prepare_declared_project(file, frozen, false, shutdown);
+        Ok(prepared.await?.0)
     }
 
     /// [`Self::prepare_start_project`] for `compose::up`, which applies the file: also the file
@@ -1113,10 +1103,23 @@ impl Daemon {
         frozen: bool,
         shutdown: &crate::shutdown::ShutdownSignal,
     ) -> Result<(Arc<Project>, ComposeFile)> {
+        self.prepare_declared_project(file, frozen, true, shutdown)
+            .await
+    }
+
+    /// The prepared project, and the file as declared on disk, resolved.
+    async fn prepare_declared_project(
+        &self,
+        file: &Path,
+        frozen: bool,
+        applying: bool,
+        shutdown: &crate::shutdown::ShutdownSignal,
+    ) -> Result<(Arc<Project>, ComposeFile)> {
+        // Only metadata, acquisition and commit are safe to drop. A replacement owns children.
         let (project, updated_adapter, declared) = shutdown
             .run(crate::report::in_project_scope(
                 file,
-                Box::pin(self.prepare_start_project_scoped(file, frozen, true)),
+                Box::pin(self.prepare_start_project_scoped(file, frozen, applying)),
             ))
             .await
             .ok_or_else(|| ComposeError::OperationCancelled {
@@ -2613,9 +2616,11 @@ impl Daemon {
                     self.lock_mutation(path, "compose::restart", &operation_id),
                 )
                 .await?;
-            let project = self
-                .prepare_start_project(path, false, &self.cancellation(&operation_id))
+            let (project, declared) = self
+                .prepare_declared_project(path, false, false, &self.cancellation(&operation_id))
                 .await?;
+            // iii fx: an author that left `fx.trust.authors` counts no more from this start on.
+            project.adopt_trusted_authors(&declared).await;
             let result = project.restart_one(key, operation_id).await;
             return Ok(MutationOutcome::from_operations(
                 result.status,
@@ -6860,6 +6865,73 @@ containers:
                 assert_eq!(finished.status, OpStatus::Ok, "{finished:?}");
                 assert!(finished.changed, "{finished:?}");
                 assert_ne!(pid_of(&root, "web"), before, "the up did not restart web");
+                daemon.shutdown().await;
+            })
+            .await;
+    }
+
+    /// The `III_FX` that container `key` runs with.
+    #[cfg(target_os = "linux")]
+    fn fx_env_of(root: &Path, key: &str) -> String {
+        let environ = std::fs::read(format!("/proc/{}/environ", pid_of(root, key))).unwrap();
+        environ
+            .split(|byte| *byte == 0)
+            .find_map(|entry| entry.strip_prefix(b"III_FX="))
+            .map(|value| String::from_utf8_lossy(value).into_owned())
+            .unwrap_or_default()
+    }
+
+    /// iii fx: a restart of one worker applies an author that left `fx.trust.authors`. Another
+    /// running worker of that author keeps its ceiling until its own restart or `compose::up`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_restart_applies_a_trust_that_left_the_file() {
+        const TRUSTED: &str = r#"{"ceiling":"confirmed"}"#;
+        const UNTRUSTED: &str = r#"{"ceiling":"self-declared"}"#;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let cache = tempfile::tempdir().unwrap();
+        crate::state::TEST_PACKAGE_CACHE
+            .scope(cache.path().to_path_buf(), async {
+                let (server, path, daemon, _project) =
+                    running_package_project(&root, &["web", "job"]).await;
+                let text = std::fs::read_to_string(&path).unwrap();
+                let lock = crate::lockfile::lock_path(&path);
+                let locked = std::fs::read_to_string(&lock).unwrap();
+                std::fs::write(
+                    &lock,
+                    locked.replace(
+                        "      type: bundle\n",
+                        "      type: bundle\n      author: acme\n",
+                    ),
+                )
+                .unwrap();
+                std::fs::write(&path, format!("{text}fx: {{trust: {{authors: [acme]}}}}\n"))
+                    .unwrap();
+                let restart = |key: Option<&'static str>| {
+                    let (daemon, path) = (Arc::clone(&daemon), path.clone());
+                    crate::registry::TEST_REGISTRY.scope(server.uri(), async move {
+                        let done = daemon.restart(Some(&path), key, "restart".into()).await;
+                        assert_eq!(done.as_ref().unwrap().status, OpStatus::Ok, "{done:?}");
+                    })
+                };
+                restart(None).await;
+                assert_eq!(fx_env_of(&root, "web"), TRUSTED);
+                assert_eq!(fx_env_of(&root, "job"), TRUSTED);
+
+                std::fs::write(&path, &text).unwrap();
+                restart(Some("web")).await;
+                assert_eq!(fx_env_of(&root, "web"), UNTRUSTED);
+                assert_eq!(fx_env_of(&root, "job"), TRUSTED, "job restarted");
+
+                let web = pid_of(&root, "web");
+                let up = crate::registry::TEST_REGISTRY
+                    .scope(server.uri(), daemon.up(Some(&path), None, "up".to_string()))
+                    .await
+                    .unwrap();
+                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                assert_eq!(fx_env_of(&root, "job"), UNTRUSTED);
+                assert_eq!(pid_of(&root, "web"), web, "the up restarted web again");
                 daemon.shutdown().await;
             })
             .await;
