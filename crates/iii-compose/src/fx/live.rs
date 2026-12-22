@@ -803,6 +803,7 @@ impl Live {
                     files,
                     calls: parts.calls,
                     delivered: parts.delivered,
+                    called_by: parts.called_by,
                     engine: parts.engine,
                     snapshot,
                     ..Step::default()
@@ -890,7 +891,12 @@ impl Live {
             Some(payload) => serde_json::to_value(payload).unwrap_or(Value::Null),
             None => json!({}),
         };
-        let ok = stack.call(run.function, payload, CALL).await.is_ok();
+        let reply = stack.call(run.function, payload, CALL).await;
+        let ok = reply.is_ok();
+        let refused = matches!(
+            reply,
+            Err(iii_sdk::Error::Remote { code, .. }) if code == "FORBIDDEN"
+        );
         if run.observed {
             tokio::time::sleep(OBSERVER).await;
         }
@@ -928,6 +934,8 @@ impl Live {
             requests: taken.requests,
             calls: parts.calls,
             delivered: parts.delivered,
+            called_by: parts.called_by,
+            refused,
             mocked: parts.mocked,
             used: used.into_iter().collect(),
             snapshot,
