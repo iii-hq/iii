@@ -372,6 +372,21 @@ fn a_value_is_the_one_of_a_normal_build() {
             "r.go(x)",
         ),
         (
+            "a let of each build",
+            field("#[cfg(all())] let f = Box::new(real); R { f }"),
+            "r.go(x)",
+        ),
+        (
+            "a later value of the tests",
+            field("let mut f = Box::new(real); T { f = other_crate::make(); } R { f }"),
+            "r.go(x)",
+        ),
+        (
+            "a field of the tests in a tuple",
+            "struct Ids(T Held, u32);\nfn name(ids: Ids) -> u32 { ids.0 }".to_string(),
+            "name(ids); real(x)",
+        ),
+        (
             "two blocks",
             handler("U { Box::new(real) } T { Box::new(mock) }"),
             "pick()(x)",
@@ -476,6 +491,43 @@ fn a_call_with_another_number_of_arguments_is_not_known() {
         let mut calls = found.calls.iter().filter(|c| c.functions == ["w::run"]);
         let known = calls.any(|c| c.target.is_none() || c.target.as_deref() == Some("db::write"));
         assert!(known, "{argument}");
+    }
+    // The same number, and another place for `id` in some builds.
+    let ask =
+        "fn ask(#[cfg(unix)] n: u8, id: &str, x: In) -> Out { iii.call(CallRequest::new(id, x)) }";
+    for (body, target) in [
+        ("ask(\"db::write\", #[cfg(unix)] \"state::set\", x)", None),
+        ("ask(#[cfg(unix)] 1, \"db::write\", x)", Some("db::write")),
+    ] {
+        let found = scan_of(ask, body);
+        let mut calls = found.calls.iter().filter(|c| c.functions == ["w::run"]);
+        assert!(calls.any(|c| c.target.as_deref() == target), "{body}");
+    }
+}
+
+/// The same with a method: `r.reg(..)` can be a call of another object, and the
+/// function that it registers does not go away in silence.
+#[test]
+fn a_method_that_registers_with_an_id_that_is_not_known_is_unread() {
+    let items = |n: &str| {
+        format!(
+            "struct R;\nimpl R {{ fn reg(&self, {n}, id: &str, h: fn(In) -> Out) {{\n\
+             iii.register_function(id, RegisterFunction::new(h)); }} }}"
+        )
+    };
+    for (parameter, call) in [
+        (
+            "#[cfg(test)] n: (u8, u8)",
+            "r.reg(#[cfg(test)] (1, #[cfg(unix)] 2), \"w::more\", real)",
+        ),
+        (
+            "#[cfg(unix)] n: u8",
+            "r.reg(\"w::more\", #[cfg(unix)] real, real)",
+        ),
+    ] {
+        let found = scan_of(&items(parameter), call);
+        let unread = found.unread.iter().any(|u| u.id.is_none());
+        assert!(unread || found.functions.contains_key("w::more"), "{call}");
     }
 }
 

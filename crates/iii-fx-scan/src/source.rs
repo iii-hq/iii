@@ -658,15 +658,17 @@ pub(crate) fn sometimes(node: N) -> bool {
         parts.first().is_some_and(|p| p.text() == "cfg_attr")
             && a.walk().any(|token| token.text() == "cfg")
     });
-    by_macro
-        || cfgs(&all).any(|list| {
-            let predicates = predicates(list);
-            let always = match predicates.first().map(Vec::as_slice) {
-                Some([not, list]) => not.text() == "not" && any_needs_test(*list),
-                _ => false,
-            };
-            !always
-        })
+    by_macro || cfgs(&all).any(|list| !predicates(list).iter().any(|p| always(p)))
+}
+
+/// The predicate is true in each normal build: `not(test)`, `all()`.
+fn always(predicate: &[N]) -> bool {
+    match predicate {
+        [name, list] if name.text() == "not" => any_needs_test(*list),
+        [name, list] if name.text() == "all" => predicates(*list).iter().all(|p| always(p)),
+        [name, list] if name.text() == "any" => predicates(*list).iter().any(|p| always(p)),
+        _ => false,
+    }
 }
 
 /// In code of the tests (see [`of_tests`]): code that is surely not in the
@@ -861,6 +863,15 @@ pub(crate) fn built_parts(list: N) -> Vec<N> {
 /// or the grammar does not read one.
 pub(crate) fn unsure_parts(list: N) -> bool {
     list.has_error() || elements(list).into_iter().any(sometimes)
+}
+
+/// For each part of `list`, the attributes that take it out of some builds.
+pub(crate) fn conditions(list: N) -> Vec<Vec<String>> {
+    let of_part = |part: N| match sometimes(part) {
+        true => attributes(part).into_iter().map(N::text).collect(),
+        false => vec![],
+    };
+    elements(list).into_iter().map(of_part).collect()
 }
 
 /// The arguments, the parameters or the elements of a list in a normal build.

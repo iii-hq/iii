@@ -161,10 +161,10 @@ impl<'a> Types<'a> {
                                 Some(name) => name.text(),
                                 None => "0".to_string(),
                             };
-                            let types = match field.field("type") {
-                                Some(one) => vec![one],
-                                None => field.fields("type"),
-                            };
+                            // Of a tuple struct, the first type of a normal build.
+                            let mut types = field.fields("type");
+                            types.retain(|one| !of_tests(*one));
+                            types.truncate(1);
                             out.fields
                                 .entry(name.clone())
                                 .or_default()
@@ -1447,7 +1447,9 @@ fn later_values<'a>(
             "assignment_expression"
                 if node.field("left").and_then(first_name).as_deref() == Some(name) =>
             {
-                out.push(node.field("right")?);
+                if !in_test_code(node) {
+                    out.push(node.field("right")?);
+                }
             }
             "assignment_expression" if parts_of(node).any(|n| is_name(n, name)) => return None,
             "token_tree" => {
@@ -1473,6 +1475,7 @@ fn later_values<'a>(
                 let callee = node.field("function")?;
                 if callee.kind() == "field_expression"
                     && first_name(callee).as_deref() == Some(name)
+                    && !in_test_code(node)
                 {
                     out.extend(elements(node.field("arguments")?));
                 }
