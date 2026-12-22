@@ -168,6 +168,50 @@ impl Reader {
     }
 }
 
+/// The turns of a client, and how many of them are a `CopyEnd`: a client can send many
+/// messages in one, and each asks for it.
+#[derive(Debug, Default)]
+struct Turns {
+    list: VecDeque<Turn>,
+    ends: usize,
+}
+
+impl Turns {
+    fn push(&mut self, turn: Turn) {
+        self.ends += usize::from(turn == Turn::CopyEnd);
+        self.list.push_back(turn);
+    }
+
+    /// Takes the first one, after each `CopyEnd` before it: the data end of a COPY that the
+    /// server did not wait for.
+    fn answered(&mut self) {
+        while self.list.pop_front() == Some(Turn::CopyEnd) {
+            self.ends -= 1;
+        }
+    }
+
+    /// The server ended a COPY.
+    fn end_copy(&mut self) {
+        if self.ends > 0
+            && let Some(at) = self.list.iter().position(|turn| *turn == Turn::CopyEnd)
+        {
+            self.list.remove(at);
+            self.ends -= 1;
+        }
+    }
+
+    /// The client sent the end of the data after the server had ended the COPY with an error.
+    fn forget_ends(&mut self) {
+        while self
+            .list
+            .pop_back_if(|turn| *turn == Turn::CopyEnd)
+            .is_some()
+        {
+            self.ends -= 1;
+        }
+    }
+}
+
 /// What the client sent that the server must answer with `ReadyForQuery`.
 #[derive(Debug, PartialEq, Eq)]
 enum Turn {
@@ -196,7 +240,7 @@ pub struct Counts {
 pub struct Session {
     client: Reader,
     server: Reader,
-    turns: VecDeque<Turn>,
+    turns: Turns,
     /// The client sent a part of a turn that has no `Sync` yet.
     open: bool,
     copying: bool,
@@ -219,24 +263,24 @@ impl Session {
         } = self;
         client.feed(bytes, |tag, _| match tag {
             b'Q' | b'F' => {
-                forget_ends(turns);
-                turns.push_back(Turn::Simple);
+                turns.forget_ends();
+                turns.push(Turn::Simple);
             }
             b'S' => {
                 *open = false;
                 // The server ignores a Sync between the data of a COPY.
-                if !*copying || turns.contains(&Turn::CopyEnd) {
-                    turns.push_back(Turn::Sync);
+                if !*copying || turns.ends > 0 {
+                    turns.push(Turn::Sync);
                 }
             }
-            b'c' | b'f' => turns.push_back(Turn::CopyEnd),
+            b'c' | b'f' => turns.push(Turn::CopyEnd),
             b'P' | b'B' | b'E' | b'D' | b'C' | b'H' => {
-                forget_ends(turns);
+                turns.forget_ends();
                 *open = true;
             }
             _ => {}
         })?;
-        if self.turns.len() > TURNS_MAX {
+        if self.turns.list.len() > TURNS_MAX {
             Err(Broken)
         } else {
             Ok(())
@@ -257,9 +301,7 @@ impl Session {
         server.feed(bytes, |tag, body| match tag {
             b'Z' => {
                 if *status != 0 {
-                    // The data end of a COPY that the server did not wait for.
-                    while turns.pop_front_if(|turn| *turn == Turn::CopyEnd).is_some() {}
-                    turns.pop_front();
+                    turns.answered();
                 }
                 *status = body.first().copied().unwrap_or(b'I');
                 *copying = false;
@@ -272,20 +314,26 @@ impl Session {
             b'C' => {
                 counts.statements += 1;
                 counts.plans += u64::from(planned(body));
-                end_copy(copying, turns);
+                if std::mem::take(copying) {
+                    turns.end_copy();
+                }
             }
-            b'E' if *status != 0 && !turns.is_empty() => {
+            b'E' if *status != 0 && !turns.list.is_empty() => {
                 counts.statements += 1;
                 counts.failed += 1;
-                end_copy(copying, turns);
+                if std::mem::take(copying) {
+                    turns.end_copy();
+                }
             }
             b'V' => counts.statements += 1,
             b'G' => {
                 *copying = true;
                 // A Sync that came before the data: the server reads it in the COPY and ignores it.
-                if turns.front() == Some(&Turn::Sync) {
-                    while turns.pop_front_if(|turn| *turn == Turn::Sync).is_some() {}
-                }
+                while turns
+                    .list
+                    .pop_front_if(|turn| *turn == Turn::Sync)
+                    .is_some()
+                {}
             }
             b'H' => counts.copied_out = true,
             _ => {}
@@ -301,7 +349,7 @@ impl Session {
     pub fn quiet(&self) -> bool {
         self.status != 0
             && !self.open
-            && self.turns.iter().all(|turn| *turn == Turn::CopyEnd)
+            && self.turns.list.len() == self.turns.ends
             && self.client.at_start()
             && self.server.at_start()
     }
@@ -315,19 +363,6 @@ impl Session {
     pub fn take(&mut self) -> Counts {
         std::mem::take(&mut self.counts)
     }
-}
-
-fn end_copy(copying: &mut bool, turns: &mut VecDeque<Turn>) {
-    if std::mem::take(copying)
-        && let Some(at) = turns.iter().position(|turn| *turn == Turn::CopyEnd)
-    {
-        turns.remove(at);
-    }
-}
-
-/// The client sent the end of the data after the server had ended the COPY with an error.
-fn forget_ends(turns: &mut VecDeque<Turn>) {
-    while turns.pop_back_if(|turn| *turn == Turn::CopyEnd).is_some() {}
 }
 
 /// True for the tag of a statement that runs through the executor.
@@ -603,6 +638,24 @@ mod tests {
         session.answered(&answer.concat()).expect("answered");
         assert!(session.idle());
         assert!(session.take().copied_out);
+    }
+
+    #[test]
+    fn many_syncs_in_a_copy_cost_no_more_than_their_bytes() {
+        let mut session = ready();
+        let syncs = message(b'S', &[]).repeat(60_000);
+        session
+            .sent(&message(b'Q', b"COPY t FROM STDIN\0"))
+            .expect("the copy");
+        session.sent(&syncs).expect("before the answer");
+        session
+            .answered(&message(b'G', &[0; 3]))
+            .expect("the start");
+        let began = std::time::Instant::now();
+        for _ in 0..20 {
+            session.sent(&syncs).expect("in the copy");
+        }
+        assert!(began.elapsed().as_secs() < 5, "{:?}", began.elapsed());
     }
 
     #[test]
