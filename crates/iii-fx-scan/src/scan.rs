@@ -20,9 +20,7 @@ use regex::Regex;
 
 use crate::access::{Access, Places, access, parameters};
 use crate::deps::{Found, path_dependencies};
-use crate::lang::{
-    BindingsCache, Held, Id, Key, Lang, Library, Piece, Renames, Shapes, Site, Span,
-};
+use crate::lang::{Held, Id, Key, Lang, Library, Piece, Renames, Shapes, Site, Span};
 use crate::schema::Modules;
 use crate::source::{Source, dependency_sources, in_test_code, sources};
 use crate::tree::{N, keyed, last_part, squeeze, starts_upper, text, unquote, within};
@@ -199,7 +197,6 @@ struct Scanner<'a> {
     bound_names: HashSet<Span>,
     function_reach: BTreeMap<String, Vec<At<'a>>>,
     start_reach: Vec<At<'a>>,
-    cache: BindingsCache,
     /// Who can call each Rust definition, and its number of parameters.
     callable: RefCell<HashMap<Span, (Access, Option<usize>)>>,
     /// The types of the Rust code, and the code of each field that holds a
@@ -207,7 +204,7 @@ struct Scanner<'a> {
     types: OnceCell<held::Types<'a>>,
     held_fields: RefCell<held::Fields<'a>>,
     /// The functions in the values of a field whose type the scan does not know.
-    given_fields: RefCell<HashMap<(String, String), Vec<At<'a>>>>,
+    given_fields: RefCell<held::Fields<'a>>,
 }
 
 impl<'a> Scanner<'a> {
@@ -236,7 +233,6 @@ impl<'a> Scanner<'a> {
             bound_names: HashSet::new(),
             function_reach: BTreeMap::new(),
             start_reach: Vec::new(),
-            cache: RefCell::new(HashMap::new()),
             callable: RefCell::new(HashMap::new()),
             types: OnceCell::new(),
             held_fields: RefCell::new(HashMap::new()),
@@ -679,7 +675,7 @@ impl<'a> Scanner<'a> {
             {
                 continue;
             }
-            let keys = lang.reference_keys(current, file, &self.cache, &self.shapes);
+            let keys = lang.reference_keys(current, file, &self.shapes);
             if !keys.is_empty() {
                 let arguments = crate::access::arguments(current);
                 out.extend(keys.into_iter().map(|key| (key, arguments)));
@@ -768,6 +764,12 @@ impl<'a> Scanner<'a> {
             vec![]
         }
     }
+}
+
+/// What a call names. A function of the library as a value names itself.
+fn callee(call: N) -> Option<N> {
+    let is_name = call.is(&["identifier", "scoped_identifier"]);
+    call.field("function").or(is_name.then_some(call))
 }
 
 /// A registration at `call` whose id the scan cannot read.
@@ -976,7 +978,7 @@ pub(crate) fn scan(
             }
             // A call in a Rust `mod tests` is not a caller of a helper.
             if node.is(lang.call_types()) && !in_test_code(node) {
-                for (key, sure) in lang.callee_keys(node, file, &s.cache, &s.shapes) {
+                for (key, sure) in lang.callee_keys(node, file, &s.shapes) {
                     let calls = s.calls_by_key.entry(key).or_default();
                     calls.push((file, node, sure));
                 }
@@ -1145,21 +1147,28 @@ pub(crate) fn scan(
         .map(|(file, &root)| s.langs[file].binding_calls(root, bindings))
         .collect();
     let mut unsure: HashSet<Span> = HashSet::new();
+    let mut not_followed: HashSet<Span> = HashSet::new();
     if let Some(places) = &s.places {
-        let library = Library::new(&rust, s.files, places, &s.modules, bindings);
-        for (file, found) in library.calls() {
+        let library = Library::new(&rust, s.files, places, &s.modules, bindings).calls();
+        for (file, found) in library.calls {
+            let span = span_of(file, found.call);
             if !found.sure {
-                unsure.insert(span_of(file, found.call));
+                unsure.insert(span);
             }
             bound[file].push((found.call, found.id));
         }
+        not_followed.extend(
+            library
+                .unread
+                .iter()
+                .map(|&(file, node)| span_of(file, node)),
+        );
     }
     for (file, calls) in bound.iter_mut().enumerate() {
         // A call in a Rust `mod tests` is not one of the worker.
         calls.retain(|(call, _)| !in_test_code(*call));
         for (call, _) in calls {
-            let function = call
-                .field("function")
+            let function = callee(*call)
                 .ok_or_else(|| anyhow!("a call through a binding without a function"))?;
             // A name that can be of the worker too: the reach goes to its function.
             if !unsure.contains(&span_of(file, *call)) {
@@ -1256,7 +1265,10 @@ pub(crate) fn scan(
         for &(file, node) in reached.iter().filter(|at| s.langs[at.0] == Lang::Rust) {
             let places = places.entry(span_of(file, node)).or_insert_with(|| {
                 node.walk()
-                    .filter(|&n| matches!(s.kept(file, n), Some(None)))
+                    .filter(|&n| {
+                        not_followed.contains(&span_of(file, n))
+                            || matches!(s.kept(file, n), Some(None))
+                    })
                     .collect()
             });
             for place in places.iter() {
@@ -1271,21 +1283,24 @@ pub(crate) fn scan(
                     }
                     false
                 };
-                let at = (s.name(file), place.first_line(), place.text());
+                let why = match not_followed.contains(&span_of(file, *place)) {
+                    true => ("it uses", "of the library `worker_clients`, "),
+                    false => ("it calls the function that", "holds, "),
+                };
+                let at = (s.name(file), place.first_line(), place.text(), why);
                 if first.as_ref().is_none_or(|first| at < *first) && !of_other() {
                     first = Some(at);
                 }
             }
         }
-        if let Some((file, line, place)) = first {
+        if let Some((file, line, place, (before, after))) = first {
+            let place = shortened(&squeeze(&place));
+            let why = format!("{before} `{place}` {after}which the scan does not follow");
             unread.push(Unread {
                 file: file.to_string(),
                 line,
                 id: Some(id.clone()),
-                why: format!(
-                    "it calls the function that `{}` holds, which the scan does not follow",
-                    shortened(&squeeze(&place))
-                ),
+                why,
             });
         }
     }
@@ -1368,7 +1383,7 @@ pub(crate) fn scan(
                 line: call.first_line(),
                 target: Some(target.clone()),
                 how: "binding".to_string(),
-                text: text(call.field("function")),
+                text: text(callee(*call)),
                 functions: s.owners(file, *call),
             });
         }

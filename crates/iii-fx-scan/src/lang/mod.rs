@@ -19,13 +19,11 @@ mod rust;
 pub(crate) use library::Library;
 pub(crate) use names::{Name, Renamed, Renames};
 pub(crate) use rust::{
-    Piece, field_of_type, format_pieces, impl_of, impl_trait_path, impl_type, named_type,
-    type_name, typed_field,
+    Piece, field_of_type, format_pieces, impl_of, impl_trait_path, impl_type, in_use,
+    is_value_name, named_type, type_name, typed_field,
 };
 
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::collections::HashSet;
 
 use anyhow::Result;
 
@@ -150,9 +148,6 @@ pub(crate) struct Site<'a> {
     pub(crate) handler: N<'a>,
 }
 
-/// The names that a Rust function binds, by (file, start, end) of the function: one cache for each scan.
-pub(crate) type BindingsCache = RefCell<HashMap<(usize, usize, usize), Rc<HashSet<String>>>>;
-
 impl Lang {
     pub(crate) fn of(language: &str) -> Lang {
         match language {
@@ -258,13 +253,7 @@ impl Lang {
     /// The keys of the functions that a call can call: the keys of the name
     /// it calls (see [`Lang::reference_keys`]).
     /// A Rust call of a function of another crate (`events::register(..)`) has none.
-    pub(crate) fn callee_keys(
-        self,
-        call: N,
-        file: usize,
-        cache: &BindingsCache,
-        shapes: &Shapes,
-    ) -> Vec<(Key, bool)> {
+    pub(crate) fn callee_keys(self, call: N, file: usize, shapes: &Shapes) -> Vec<(Key, bool)> {
         let Some(mut function) = call.field("function") else {
             return vec![];
         };
@@ -290,9 +279,9 @@ impl Lang {
             return vec![];
         };
         if self == Lang::Rust {
-            return rust::reference_keys(name, file, cache, &shapes.renames);
+            return rust::reference_keys(name, file, &shapes.renames);
         }
-        let keys = self.reference_keys(name, file, cache, shapes);
+        let keys = self.reference_keys(name, file, shapes);
         keys.into_iter().map(|key| (key, true)).collect()
     }
 
@@ -380,16 +369,10 @@ impl Lang {
     /// The keys of the functions that a node can name. JavaScript, Python and
     /// Go: a member (`x.save`) finds a method or a held free function, a bare
     /// name (`save`) a free function (see [`Lang::definition_keys`]).
-    pub(crate) fn reference_keys(
-        self,
-        node: N,
-        file: usize,
-        cache: &BindingsCache,
-        shapes: &Shapes,
-    ) -> Vec<Key> {
+    pub(crate) fn reference_keys(self, node: N, file: usize, shapes: &Shapes) -> Vec<Key> {
         match self {
             Lang::Rust => {
-                let keys = rust::reference_keys(node, file, cache, &shapes.renames);
+                let keys = rust::reference_keys(node, file, &shapes.renames);
                 keys.into_iter().map(|(key, _)| key).collect()
             }
             _ if node.is(&[

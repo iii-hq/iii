@@ -22,25 +22,32 @@
 //! that goes to a module of the worker is read there: `pub use
 //! worker_clients::state;` gives the library again.
 //!
-//! With `#[cfg]`, with a `use` in a macro, or with two globs, the library and
-//! the function of the worker are both possible: the scan takes the two.
+//! With `#[cfg]`, with a `use` or a `mod` in a macro, or with two globs, the
+//! library and the function of the worker are both possible: the scan takes
+//! the two.
+//!
+//! A name of the library that is not called is a call too: `map(state::set)`,
+//! `join!(state::set(x))`. The code around a name that the scan cannot follow
+//! is unread: `let c = with_client(&other)`, and a name behind too many `use`.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::Path;
 use std::rc::Rc;
 
 use super::bound;
-use super::rust::{joined, parts, shadowed, uses};
+use super::rust::{in_use, is_macro, is_value_name, joined, parts, shadowed, uses, uses_in_macro};
 use crate::Bindings;
 use crate::access::{Access, Places, is_root};
-use crate::source::{Source, attributes, in_test_code, parse_rust};
-use crate::tree::{N, text};
+use crate::source::{Source, attributes, conditional, in_test_code};
+use crate::tree::{N, starts_upper, text};
 
-/// The most `use` declarations that the search goes through at one time, and
-/// the most before it goes in a `use path::*`.
-const MOST_USES: usize = 8;
-const MOST_BEFORE_GLOB: usize = 3;
+/// The most `use` declarations that the search is in at one time, and the most
+/// paths that it reads for one name. Past them, the name is not known.
+const MOST_USES: usize = 64;
+const MOST_PATHS: usize = 1024;
+
+/// The function of the library that gives a client.
+const CLIENT: &str = "with_client";
 
 /// The library crate, and the module of a demo.
 const ROOTS: [&str; 2] = ["worker_clients", "workers"];
@@ -51,7 +58,18 @@ struct Import {
     path: Vec<String>,
     /// `pub use`, `pub(crate) use`.
     shared: bool,
-    /// Not in a macro.
+    /// Not in a macro, and not under a `#[cfg(..)]`.
+    sure: bool,
+}
+
+/// An item with a name.
+struct Item<'a> {
+    name: String,
+    /// None for one in the tokens of a macro.
+    node: Option<N<'a>>,
+    /// A `mod`.
+    module: bool,
+    /// Each build has it.
     sure: bool,
 }
 
@@ -59,7 +77,7 @@ struct Import {
 struct Scope<'a> {
     imports: HashMap<String, Vec<Import>>,
     globs: Vec<Import>,
-    items: Vec<(String, N<'a>)>,
+    items: Vec<Item<'a>>,
 }
 
 /// What a scope says of a path.
@@ -81,6 +99,10 @@ struct Readings {
     other: bool,
     /// The path ends at a function that has the name of a module, or the reverse.
     other_kind: bool,
+    /// The search stopped before its end.
+    stopped: bool,
+    /// The name can be of code that only a macro has.
+    of_macro: bool,
     /// The number of names after the first name of the call.
     tail: usize,
     /// The scopes and the paths that the search read.
@@ -113,6 +135,8 @@ impl Readings {
     fn end(&mut self, part: Readings, keep: bool) {
         self.seen = part.seen;
         self.active = part.active;
+        self.stopped |= part.stopped;
+        self.of_macro |= part.of_macro;
         if keep {
             self.library.extend(part.library);
             self.other |= part.other;
@@ -127,10 +151,19 @@ fn other_kind(out: &mut Readings) -> Answer {
 
 /// A call of the library.
 pub(crate) struct LibraryCall<'a> {
+    /// The call; the name itself for a function that is a value, or in a macro.
     pub(crate) call: N<'a>,
     pub(crate) id: String,
     /// It can be no other function.
     pub(crate) sure: bool,
+}
+
+/// What the files have of the library, each with its file.
+#[derive(Default)]
+pub(crate) struct LibraryCalls<'a> {
+    pub(crate) calls: Vec<(usize, LibraryCall<'a>)>,
+    /// The names that can be of the library, and that the scan does not follow.
+    pub(crate) unread: Vec<At<'a>>,
 }
 
 type At<'a> = (usize, N<'a>);
@@ -165,65 +198,98 @@ impl<'a, 'b> Library<'a, 'b> {
         }
     }
 
-    /// The calls of the library in all the files, with the file of each one.
-    pub(crate) fn calls(&self) -> Vec<(usize, LibraryCall<'a>)> {
-        let mut out = Vec::new();
+    /// The calls of the library in all the files.
+    pub(crate) fn calls(&self) -> LibraryCalls<'a> {
+        let mut out = LibraryCalls::default();
         let named = |node: N| ROOTS.contains(&node.text().as_str());
         let uses_it = |&(_, root): &At| root.walk().any(|n| n.kind() == "identifier" && named(n));
         if self.bindings.names.is_empty() || !self.roots.iter().any(uses_it) {
             return out;
         }
+        // The names that a function of the library can have in the code.
+        let own = self.bindings.names.keys().filter_map(|path| path.last());
+        let mut names: HashSet<String> = own.cloned().collect();
+        names.insert(CLIENT.to_string());
+        let mut others = HashSet::new();
+        for node in self.roots.iter().flat_map(|(_, root)| root.walk()) {
+            if node.kind() == "as" || node.kind() == "identifier" && node.text() == "as" {
+                others.extend(node.next_sibling().map(N::text));
+            }
+        }
         for &(file, root) in self.roots {
             for node in root.walk() {
-                if node.kind() == "call_expression" {
-                    let calls = self.call(file, node).into_iter();
-                    out.extend(calls.map(|call| (file, call)));
+                let Some(path) = named_path(node) else {
+                    continue;
+                };
+                let last = &path[path.len() - 1];
+                // `Store::set` is of a type.
+                let of_type = path.len() > 1 && starts_upper(&path[0]);
+                if (names.contains(last) || others.contains(last))
+                    && (!of_type || others.contains(&path[0]))
+                {
+                    self.name((file, node), &path, &mut out);
                 }
             }
         }
         out
     }
 
-    fn call(&self, file: usize, call: N<'a>) -> Vec<LibraryCall<'a>> {
-        // A chain of methods on `with_client(&other)`: the bindings with one client.
-        let mut methods = Vec::new();
-        let mut start = call.field("function");
-        while let Some(value) = start.filter(|v| v.kind() == "field_expression") {
-            methods.insert(0, text(value.field("field")));
-            start = value
-                .field("value")
-                .filter(|inner| inner.kind() == "call_expression")
-                .and_then(|inner| inner.field("function"));
-        }
-        let Some(start) = start.filter(|v| v.is(&["identifier", "scoped_identifier"])) else {
-            return vec![];
-        };
-        // The names are read for a call that can be of the library only.
-        if !methods.is_empty() && bound(self.bindings, &methods).is_none() {
-            return vec![];
-        }
-        let path = parts(Some(start));
+    /// Adds what the name or the path `path` at `at` is of the library.
+    fn name(&self, at: At<'a>, path: &[String], found: &mut LibraryCalls<'a>) {
+        let (file, node) = at;
         let mut out = Readings {
             tail: path.len() - 1,
             ..Readings::default()
         };
-        let (_, scope) = self.path((file, start), &path, &mut out);
+        let (_, scope) = self.path(at, path, &mut out);
         // `set` of `|set| set(x)`, and not of a `use` that is nearer.
-        let hidden = shadowed(start);
+        let hidden = (path.len() == 1).then(|| shadowed(node)).flatten();
         let nearer = |hidden: N| {
             scope.is_some_and(|s| s.start() > hidden.start() && s.end() <= hidden.end())
         };
         if hidden.is_some_and(|hidden| !nearer(hidden)) {
-            return vec![];
+            return;
         }
         let sure = !out.other;
-        let ids = out.library.into_iter().filter_map(|path| {
-            if methods.is_empty() {
-                return bound(self.bindings, &path);
+        let mut unread = out.of_macro || out.stopped && out.library.is_empty();
+        for path in &out.library {
+            let call = called(node);
+            let given = match bound(self.bindings, path) {
+                Some(id) => Some((call, id)),
+                None if path == &[CLIENT] => {
+                    let given = self.of_client(call);
+                    unread |= given.is_none();
+                    given
+                }
+                None => None,
+            };
+            let given = given.map(|(call, id)| LibraryCall { call, id, sure });
+            found.calls.extend(given.map(|call| (file, call)));
+        }
+        if unread {
+            found.unread.push(at);
+        }
+    }
+
+    /// The function that a chain of methods on `call`, a call of `with_client`,
+    /// calls: `with_client(&other).state().set(x)`.
+    fn of_client(&self, call: N<'a>) -> Option<(N<'a>, String)> {
+        let mut methods = Vec::new();
+        let mut value = call;
+        loop {
+            let field = value.parent().filter(|p| p.kind() == "field_expression")?;
+            if !field.field("value")?.same(value) {
+                return None;
             }
-            (path == ["with_client"]).then(|| bound(self.bindings, &methods))?
-        });
-        ids.map(|id| LibraryCall { call, id, sure }).collect()
+            methods.push(text(field.field("field")));
+            value = called(field);
+            if value.same(field) {
+                return None;
+            }
+            if let Some(id) = bound(self.bindings, &methods) {
+                return Some((value, id));
+            }
+        }
     }
 
     /// What `path` is, written at the node `at`. With the scope that says it.
@@ -245,6 +311,8 @@ impl<'a, 'b> Library<'a, 'b> {
                 _ => self.parents(module),
             };
             if scopes.is_empty() {
+                // A file that no `mod` names.
+                out.stopped = true;
                 return (self.unknown(out), None);
             }
             let each = scopes.into_iter().map(|scope| match rest.first() {
@@ -280,7 +348,9 @@ impl<'a, 'b> Library<'a, 'b> {
                 .scope(root)
                 .items
                 .iter()
-                .any(|(name, item)| name == first && item.kind() == "extern_crate_declaration");
+                .filter(|item| item.name == *first)
+                .filter_map(|item| item.node)
+                .any(|item| item.kind() == "extern_crate_declaration");
             if named && !root.1.same(module_of(node)) {
                 return (self.scope_path(root, path, at, out), None);
             }
@@ -308,7 +378,7 @@ impl<'a, 'b> Library<'a, 'b> {
     }
 
     fn library(&self, path: &[String], out: &mut Readings) -> Answer {
-        let known = path == ["with_client"]
+        let known = path == [CLIENT]
             || path.is_empty()
             || self
                 .bindings
@@ -337,6 +407,10 @@ impl<'a, 'b> Library<'a, 'b> {
         if !out.seen.insert((at.1.node.id(), path.to_vec())) {
             return Answer::No;
         }
+        if out.seen.len() > MOST_PATHS || out.active.len() > MOST_USES {
+            out.stopped = true;
+            return self.unknown(out);
+        }
         let scope = self.scope(at);
         // The parent of a `use`: its names are the ones of this scope and around it.
         let inside = (at.0, at.1.children().first().copied().unwrap_or(at.1));
@@ -345,7 +419,7 @@ impl<'a, 'b> Library<'a, 'b> {
         let has_name = rest.len() <= out.tail;
         let mut answer = Answer::No;
         for import in scope.imports.get(name).into_iter().flatten() {
-            if out.active.len() >= MOST_USES || !out.enter(import) {
+            if !out.enter(import) {
                 answer = answer.max(Answer::Unknown);
                 continue;
             }
@@ -367,37 +441,17 @@ impl<'a, 'b> Library<'a, 'b> {
             });
             out.other |= given == Answer::No && of_kind && has_name;
         }
-        for (_, item) in scope.items.iter().filter(|(item, _)| item == name) {
-            answer = answer.max(match item.kind() {
-                "extern_crate_declaration" => self.other(&text(item.field("name")), rest, out),
-                "mod_item" if !rest.is_empty() => match self.module(at.0, *item, rest, out) {
-                    Answer::No if !has_name => Answer::No,
-                    Answer::Found => Answer::Found,
-                    _ => {
-                        out.other = true;
-                        Answer::Found
-                    }
-                },
-                // A path goes through a module or a type; a function is called alone.
-                "mod_item" => other_kind(out),
-                "function_item" | "const_item" | "static_item" if !rest.is_empty() => {
-                    other_kind(out)
-                }
-                "macro_definition" => Answer::No,
-                _ => {
-                    out.other = true;
-                    Answer::Found
-                }
+        for item in scope.items.iter().filter(|item| item.name == *name) {
+            answer = answer.max(match self.item(at, item, rest, out) {
+                // Another build has another item, or none.
+                Answer::Found if !item.sure => Answer::Unknown,
+                given => given,
             });
         }
         if answer == Answer::Found {
             return answer;
         }
         for glob in &scope.globs {
-            if out.active.len() > MOST_BEFORE_GLOB {
-                answer = answer.max(Answer::Unknown);
-                break;
-            }
             if !out.enter(glob) {
                 continue;
             }
@@ -418,6 +472,44 @@ impl<'a, 'b> Library<'a, 'b> {
             out.other = true;
         }
         answer
+    }
+
+    /// What `rest` is in the item `item` of the scope `at`.
+    fn item(&self, at: At<'a>, item: &Item<'a>, rest: &[String], out: &mut Readings) -> Answer {
+        // A path goes through a module or a type; a function is called alone.
+        if item.module && rest.is_empty() {
+            return other_kind(out);
+        }
+        let Some(node) = item.node else {
+            let files = match item.module {
+                true => self.files_of(at.0, &item.name),
+                false => vec![],
+            };
+            out.of_macro |= files.is_empty();
+            out.other = true;
+            for file in files {
+                self.scope_path(file, rest, at, out);
+            }
+            return Answer::Unknown;
+        };
+        match node.kind() {
+            "extern_crate_declaration" => self.other(&text(node.field("name")), rest, out),
+            "mod_item" => {
+                match self.module(at.0, node, rest, out) {
+                    Answer::Found => return Answer::Found,
+                    // The name of the call is here (see `has_name`).
+                    Answer::No if rest.len() > out.tail => return Answer::No,
+                    _ => out.other = true,
+                }
+                Answer::Found
+            }
+            "function_item" | "const_item" | "static_item" if !rest.is_empty() => other_kind(out),
+            "macro_definition" => Answer::No,
+            _ => {
+                out.other = true;
+                Answer::Found
+            }
+        }
     }
 
     /// The path `full` of a `use` whose first name is the name that it gives:
@@ -459,15 +551,24 @@ impl<'a, 'b> Library<'a, 'b> {
         if let Some(body) = item.field("body") {
             return vec![(file, body)];
         }
-        let name = text(item.field("name"));
-        let name = name.strip_prefix("r#").unwrap_or(&name);
         let moved = attributes(item).iter().any(|a| a.text().contains("path"));
-        (self.roots.iter().copied())
-            .filter(|&(child, _)| {
-                self.places.parents(child).contains(&file)
-                    && (moved || module_name(&self.files[child].name) == name)
-            })
-            .collect()
+        match moved {
+            true => self.files_in(file).collect(),
+            false => self.files_of(file, &text(item.field("name"))),
+        }
+    }
+
+    /// The files of the modules of `file`.
+    fn files_in(&self, file: usize) -> impl Iterator<Item = At<'a>> + '_ {
+        let all = self.roots.iter().copied();
+        all.filter(move |&(child, _)| self.places.parents(child).contains(&file))
+    }
+
+    /// The files of a `mod name;` in `file`.
+    fn files_of(&self, file: usize, name: &str) -> Vec<At<'a>> {
+        let name = name.strip_prefix("r#").unwrap_or(name);
+        let is_it = |&(child, _): &At| module_name(&self.files[child].name) == name;
+        self.files_in(file).filter(is_it).collect()
     }
 
     /// The modules with the module `at` in them.
@@ -535,10 +636,7 @@ impl<'a> Scope<'a> {
             items: Vec::new(),
         };
         for child in scope.named() {
-            let is_macro = child.is(&["macro_invocation", "macro_definition"])
-                || child.kind() == "expression_statement"
-                    && (child.named().first()).is_some_and(|n| n.kind() == "macro_invocation");
-            if is_macro {
+            if is_macro(child) {
                 out.of_macro(child);
             }
             // A `use` for the tests is not of the worker.
@@ -546,11 +644,16 @@ impl<'a> Scope<'a> {
                 continue;
             }
             match child.kind() {
-                "use_declaration" => out.import(child, true),
+                "use_declaration" => out.import(child, !conditional(child)),
                 "let_declaration" | "impl_item" => {}
                 _ => {
                     let name = child.field("alias").or_else(|| child.field("name"));
-                    out.items.extend(name.map(|name| (name.text(), child)));
+                    out.items.extend(name.map(|name| Item {
+                        name: name.text(),
+                        node: Some(child),
+                        module: child.kind() == "mod_item",
+                        sure: !conditional(child),
+                    }));
                 }
             }
         }
@@ -581,26 +684,81 @@ impl<'a> Scope<'a> {
         self.globs.extend(globs.into_iter().map(import));
     }
 
-    /// Each `use .. ;` in the tokens of a macro.
+    /// Each `use .. ;`, `mod name` and `fn name` in the tokens of a macro.
     fn of_macro(&mut self, node: N) {
         let tokens: Vec<N> = node.walk().filter(|n| n.children().is_empty()).collect();
-        for (at, _) in tokens.iter().enumerate().filter(|(_, t)| t.text() == "use") {
-            let written: Vec<String> = (tokens[at..].iter())
-                .map(|t| t.text())
-                .take_while(|t| t != ";")
-                .collect();
-            let code = format!("{};", written.join(" "));
-            let Ok(tree) = parse_rust(Path::new("a macro"), code.as_bytes()) else {
-                continue;
-            };
-            let root = N::new(tree.root_node(), code.as_bytes());
-            for child in root.named() {
-                if child.kind() == "use_declaration" {
-                    self.import(child, false);
-                }
+        for pair in tokens.windows(2) {
+            let kind = pair[0].text();
+            if ["mod", "fn"].contains(&kind.as_str()) && pair[1].kind() == "identifier" {
+                self.items.push(Item {
+                    name: pair[1].text(),
+                    node: None,
+                    module: kind == "mod",
+                    sure: false,
+                });
             }
         }
+        uses_in_macro(node, &mut |item| self.import(item, false));
     }
+}
+
+/// The name or the path that `node` ends, when the code has it as a value or as
+/// a function: `state::set`, not the `state` of it, a pattern or a `use`.
+fn named_path(node: N) -> Option<Vec<String>> {
+    let parent = node.parent()?;
+    if parent.kind() == "token_tree" {
+        return (node.kind() == "identifier").then(|| path_in_macro(node))?;
+    }
+    let names_it = node.is(&["identifier", "scoped_identifier"])
+        && is_value_name(node)
+        && !in_use(node)
+        && parent.kind() != "attribute"
+        && !parent.field("name").is_some_and(|name| name.same(node));
+    names_it.then(|| parts(Some(node)))
+}
+
+/// The same in the tokens of a macro: `state::set`, `state::set::<T>`, and `set`
+/// with `( .. )` after it.
+fn path_in_macro(node: N) -> Option<Vec<String>> {
+    let text_of = |node: Option<N>| node.map(N::text).unwrap_or_default();
+    let next = node.next_sibling();
+    if text_of(next) == "::" && text_of(next.and_then(N::next_sibling)) != "<" {
+        return None;
+    }
+    let mut path = vec![node.text()];
+    let mut before = node.prev_sibling();
+    while let Some(colons) = before.filter(|b| b.text() == "::") {
+        let part = colons.prev_sibling();
+        let part = part.filter(|p| p.is(&["identifier", "crate", "self", "super"]));
+        path.insert(0, text_of(part));
+        before = part.and_then(N::prev_sibling);
+    }
+    if text_of(before) == "." {
+        return None;
+    }
+    if path.len() == 1 {
+        return text_of(next).starts_with('(').then_some(path);
+    }
+    // `use a::b;`, `use a::{b::c}`
+    let list = node.parent()?.prev_sibling();
+    (text_of(before) != "use" && text_of(list) != "::").then_some(path)
+}
+
+/// The call of `name`, as `state::set::<T>(x)`; the name itself when the code
+/// does not call it.
+fn called(name: N) -> N {
+    let mut function = name;
+    while let Some(up) = function.parent() {
+        if !up.field("function").is_some_and(|f| f.same(function)) {
+            break;
+        }
+        match up.kind() {
+            "generic_function" => function = up,
+            "call_expression" => return up,
+            _ => break,
+        }
+    }
+    name
 }
 
 fn is_module(node: N) -> bool {

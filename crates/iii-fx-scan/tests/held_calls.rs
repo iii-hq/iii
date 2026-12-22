@@ -218,6 +218,211 @@ fn a_type_of_another_crate_that_holds_a_function() {
     check(&cases);
 }
 
+/// `struct K<F> { f: F }`: only the `impl` says that `F` is a function.
+#[test]
+fn a_field_with_the_type_of_a_parameter() {
+    let main = |imp: &str, value: &str| {
+        format!(
+            "{imp}\n\
+             fn call<G: Fn(In) -> Out>(g: &G, x: In) -> Out {{ g(x) }}\n\
+             fn make() -> impl Fn(In) -> Out {{ move |x| save(x) }}\n\
+             fn main() {{ let k = {value};\n\
+             \x20   iii.register_function(\"w::run\", RegisterFunction::new(move |x: In| k.run(x))); }}\n"
+        )
+    };
+    let of_impl = "struct K<F> { f: F }\n\
+         impl<F: Fn(In) -> Out> K<F> {\n\
+         \x20   fn new(f: F) -> Self { K { f } }\n\
+         \x20   fn run(&self, x: In) -> Out { call(&self.f, x) }\n\
+         }";
+    let of_where = "struct K<F> { f: F }\n\
+         impl<F> K<F> where F: Fn(In) -> Out { fn run(&self, x: In) -> Out { call(&self.f, x) } }";
+    let of_method = "struct K<F> { f: F }\n\
+         impl<T> K<T> { fn run(&self, x: In) -> Out where T: Fn(In) -> Out { call(&self.f, x) } }";
+    let of_trait = "trait Sink { fn put(&self, x: In) -> Out; }\n\
+         impl<F: Fn(In) -> Out> Sink for F { fn put(&self, x: In) -> Out { self(x) } }\n\
+         struct K<S> { f: S }\n\
+         impl<S: Sink> K<S> { fn run(&self, x: In) -> Out { self.f.put(x) } }";
+    let cases = [
+        ("a name", Found, main(of_impl, "K { f: save }")),
+        (
+            "a function that gives it",
+            Found,
+            main(of_impl, "K { f: make() }"),
+        ),
+        ("new", Found, main(of_impl, "K::new(make())")),
+        ("where", Found, main(of_where, "K { f: make() }")),
+        (
+            "the where of a method",
+            Found,
+            main(of_method, "K { f: make() }"),
+        ),
+        (
+            "a function of another crate",
+            Unread,
+            main(of_impl, "K { f: other::wrap(save) }"),
+        ),
+        ("a trait", Unread, main(of_trait, "K { f: other::load() }")),
+    ];
+    for (name, want, text) in cases {
+        let name = format!("parameter: {name}");
+        let found = scan_of(&name.replace([' ', ':'], "-"), &text, &[]);
+        let says = says(&found);
+        assert!(says == want || says == Unread, "{name}: {says:?}");
+    }
+    // Data in the same struct is not a function.
+    let data = "struct Page<T> { items: Vec<T> }\n\
+         impl<T: Clone> Page<T> { fn run(&self, x: In) -> Out { first(&self.items) } }\n\
+         fn main() { let k = Page { items: vec![1] };\n\
+         \x20   iii.register_function(\"w::run\", RegisterFunction::new(move |x: In| k.run(x))); }\n";
+    let found = scan_of("parameter-data", data, &[]);
+    assert!(!unread(&found, "w::run"), "{:?}", found.unread);
+    // A trait that functions have, and that a struct with a parameter has too.
+    let data = "trait Job { fn go(&self); }\n\
+         impl<F: Fn()> Job for F { fn go(&self) { self() } }\n\
+         impl<T: Clone + Copy> Job for Page<T> { fn go(&self) {} }\n\
+         struct Page<T> { items: Vec<T> }\n\
+         struct List<T: Clone> { items: Vec<T> }\n\
+         impl<T: Clone> List<T> { fn run(&self, x: In) -> Out { first(&self.items) } }\n\
+         fn main() { let k = List { items: vec![1] };\n\
+         \x20   iii.register_function(\"w::run\", RegisterFunction::new(move |x: In| k.run(x))); }\n";
+    let found = scan_of("parameter-data-trait", data, &[]);
+    assert!(!unread(&found, "w::run"), "{:?}", found.unread);
+}
+
+/// The name of a function as the value of an expression.
+#[test]
+fn a_name_that_an_expression_gives() {
+    let main = |code: &str| {
+        format!(
+            "{code}\nfn main() {{ iii.register_function(\"w::run\", RegisterFunction::new(run)); }}\n"
+        )
+    };
+    let cases = [
+        (
+            "a match",
+            "fn run(x: In) -> Out { let f = match x { 1 => save, _ => nothing }; f(x) }",
+        ),
+        (
+            "an if",
+            "fn run(x: In) -> Out { let f = if x { save } else { nothing }; f(x) }",
+        ),
+        (
+            "an array",
+            "fn run(x: In) -> Out { for f in [save, nothing] { f(x); } }",
+        ),
+        (
+            "a pair",
+            "fn run(x: In) -> Out { for (n, f) in [(\"a\", save as fn(In) -> Out)] { f(x); } }",
+        ),
+        (
+            "the end of a function",
+            "fn pick(x: In) -> fn(In) -> Out { save }\nfn run(x: In) -> Out { pick(x)(x) }",
+        ),
+        (
+            "a return",
+            "fn pick(x: In) -> fn(In) -> Out { return save; }\nfn run(x: In) -> Out { pick(x)(x) }",
+        ),
+        (
+            "a variable that has the name after it",
+            "fn go(f: Held, x: In) -> Out { f(x) }\n\
+             fn run(x: In) -> Out { let save = Arc::new(save); go(save, x) }",
+        ),
+        (
+            "a variable of another block",
+            "fn go(f: fn(In) -> Out, x: In) -> Out { f(x) }\n\
+             fn run(x: In) -> Out { { let save = 1; } go(save, x) }",
+        ),
+        (
+            "a function of a block",
+            "fn run(x: In) -> Out { fn inner(x: In) -> Out { save(x) } let f = [inner]; f[0](x) }",
+        ),
+        (
+            "a closure",
+            "fn run(x: In) -> Out { let pick = |n: u8| save; pick(1)(x) }",
+        ),
+    ];
+    let cases = cases.map(|(name, code)| (name, main(code)));
+    let cases = cases
+        .each_ref()
+        .map(|(name, text)| (*name, Found, text.as_str()));
+    check(&cases);
+    // A variable with the name of a function is not that function.
+    for code in [
+        "fn run(save: In) -> Out { let x = if save { 1 } else { 2 }; save }",
+        "static ALL: LazyLock<Out> = LazyLock::new(|| { let mut save = 1; save });\n\
+         fn run(x: In) -> Out { ALL.clone() }",
+    ] {
+        let found = scan_of("a-variable", &main(code), &[]);
+        assert!(!calls(&found, "state::set", "w::run"), "{code}");
+    }
+}
+
+/// The code that gives a `static` its value runs when a function reads it.
+#[test]
+fn a_static_that_code_fills_at_the_first_read() {
+    let start = "fn main() { iii.register_function(\"w::run\", RegisterFunction::new(run)); }\n";
+    let main = |value: &str| {
+        format!(
+            "static SETTINGS: LazyLock<Out> = LazyLock::new({value});\n\
+             fn load() -> Out {{ save(1) }}\n\
+             fn run(x: In) -> Out {{ SETTINGS.clone() }}\n{start}"
+        )
+    };
+    check(&[
+        ("a closure for a static", Found, &main("|| save(1)")),
+        ("a function for a static", Found, &main("load")),
+    ]);
+}
+
+/// `type S = Spec;` and `use inner::Spec as S;`
+#[test]
+fn a_pattern_with_another_name_of_the_struct() {
+    let main = |other: &str| {
+        format!(
+            "mod inner {{ pub struct Spec {{ pub f: super::Held }} }}\n{other}\n\
+             fn go(s: &S, x: In) -> Out {{ let S {{ f }} = s; f(x) }}\n\
+             fn main() {{ let s = S {{ f: Arc::new(save) }};\n\
+             \x20   iii.register_function(\"w::run\", RegisterFunction::new(move |x: In| go(&s, x))); }}\n"
+        )
+    };
+    check(&[
+        ("a type alias", Unread, &main("type S = inner::Spec;")),
+        ("a use as", Unread, &main("use inner::Spec as S;")),
+    ]);
+}
+
+/// A type of another crate gets its function far from the field.
+#[test]
+fn a_value_that_the_scan_does_not_read_to_its_end() {
+    let main = "struct R { client: other::Client }\n\
+         impl R { fn run(&self, x: In) -> Out { self.client.go(x) } }\n\
+         fn main() {\n\
+         \x20   let a = other::Hook::new(save); let b = a.on(); let c = b.on(); let d = c.on();\n\
+         \x20   let e = d.on(); let f = e.on(); let g = f.on(); let h = g.on(); let i = h.on();\n\
+         \x20   let r = R { client: other::Client::new(i) };\n\
+         \x20   iii.register_function(\"w::run\", RegisterFunction::new(move |x: In| r.run(x)));\n\
+         }\n";
+    let found = scan_of("a-far-value", main, &[]);
+    assert_ne!(says(&found), Says::Lost);
+}
+
+/// `use` and `mod` of one name in two builds: `db` is a module of the worker too.
+#[test]
+fn a_module_that_only_some_builds_have() {
+    let main = "#[cfg(windows)]\nuse other_crate::fake as db;\n#[cfg(unix)]\nmod db;\n\
+         fn run(x: In) -> Out { db::go(x) }\n\
+         fn main() { iii.register_function(\"w::run\", RegisterFunction::new(run)); }\n";
+    let db = "pub fn go(x: In) -> Out { crate::save(x) }\n";
+    let found = scan_of("cfg-mod", main, &[("src/db.rs", db)]);
+    assert_eq!(says(&found), Found, "{:?}", found.unread);
+    let tests = main
+        .replace("#[cfg(windows)]", "#[cfg(test)]")
+        .replace("#[cfg(unix)]\n", "");
+    let found = scan_of("cfg-test-use", &tests, &[("src/db.rs", db)]);
+    assert_eq!(says(&found), Found, "{:?}", found.unread);
+}
+
 /// The other places of a function, and the values that the scan cannot follow.
 #[test]
 fn each_other_place_of_a_function() {
@@ -317,6 +522,21 @@ fn a_module_in_a_macro_is_a_module_of_the_worker() {
     let unix = "pub fn go(x: In) -> Out { crate::save(x) }\n";
     let found = scan_of("macro-mod-call", main, &[("src/unix.rs", unix)]);
     assert_eq!(says(&found), Found, "{:?}", found.unread);
+}
+
+/// Each build has its own `use`; the scan reads the two.
+#[test]
+fn a_use_in_a_macro_gives_another_name() {
+    for path in ["crate::db::go as put", "crate::db::{go as put}"] {
+        let main = format!(
+            "mod db;\ncfg_if! {{ if #[cfg(unix)] {{ use {path}; }} }}\n\
+             fn run(x: In) -> Out {{ put(x) }}\n\
+             fn main() {{ iii.register_function(\"w::run\", RegisterFunction::new(run)); }}\n"
+        );
+        let db = "pub fn go(x: In) -> Out { crate::save(x) }\n";
+        let found = scan_of("macro-use", &main, &[("src/db.rs", db)]);
+        assert_eq!(says(&found), Found, "{:?}", found.unread);
+    }
 }
 
 /// A handler that takes a struct of the worker has only the functions of the

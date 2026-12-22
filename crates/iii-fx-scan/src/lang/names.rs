@@ -20,14 +20,16 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use super::rust::{parts, uses};
+use super::rust::{is_macro, parts, uses, uses_in_macro};
+use crate::source::{conditional, in_test_code};
 use crate::tree::{N, starts_lower, starts_upper, text};
 
 /// What the code around a name says of it.
 pub(crate) enum Name {
     /// `use path`, `use path as name`, `extern crate path as name`: the path,
-    /// and the place of the block or of the module that has it.
-    Import(Vec<String>, (usize, usize)),
+    /// the place of the block or of the module that has it, and whether each
+    /// build has it: a `#[cfg(..)]` can take it out.
+    Import(Vec<String>, (usize, usize), bool),
     /// An item of a block or of a module around it.
     Item,
     /// Nothing but these `use path::*`, if any.
@@ -36,7 +38,7 @@ pub(crate) enum Name {
 
 /// The names of a block or of a module.
 struct Scope {
-    imports: HashMap<String, Vec<String>>,
+    imports: HashMap<String, (Vec<String>, bool)>,
     globs: Vec<Vec<String>>,
     items: HashSet<String>,
 }
@@ -51,9 +53,24 @@ impl Scope {
         for child in scope.named() {
             match child.kind() {
                 "use_declaration" | "extern_crate_declaration" => {
-                    imports(child, &mut out.imports, &mut out.globs);
+                    // A `use` for the tests is not of the worker.
+                    if in_test_code(child) && !in_test_code(scope) {
+                        continue;
+                    }
+                    let mut names = HashMap::new();
+                    imports(child, &mut names, &mut out.globs);
+                    let sure = !conditional(child);
+                    let names = names.into_iter().map(|(name, path)| (name, (path, sure)));
+                    out.imports.extend(names);
                 }
                 "let_declaration" | "impl_item" => {}
+                _ if is_macro(child) => uses_in_macro(child, &mut |item| {
+                    let mut names = HashMap::new();
+                    imports(item, &mut names, &mut out.globs);
+                    for (name, path) in names {
+                        out.imports.entry(name).or_insert((path, false));
+                    }
+                }),
                 _ => out.items.extend(child.field("name").map(N::text)),
             }
         }
@@ -88,6 +105,8 @@ struct Rename {
     shared: bool,
     /// `extern crate path as name`: a name of each module.
     everywhere: bool,
+    /// Not in a macro, and not under a `#[cfg(..)]`.
+    sure: bool,
     path: Vec<String>,
     /// The names of the code of the worker that it can be, and whether each one
     /// is sure. None for a crate that the scan does not read.
@@ -121,14 +140,25 @@ impl Renames {
         };
         for &(file, root) in roots {
             for node in root.walk() {
-                if !node.is(&["use_declaration", "extern_crate_declaration"])
-                    || crate::source::in_test_code(node)
-                {
-                    continue;
+                let mut names = Vec::new();
+                let mut read = |item: N| {
+                    let mut found = HashMap::new();
+                    imports(item, &mut found, &mut Vec::new());
+                    names.extend(found);
+                };
+                let in_macro = is_macro(node);
+                match node.kind() {
+                    "use_declaration" | "extern_crate_declaration" => read(node),
+                    _ if in_macro => uses_in_macro(node, &mut read),
+                    _ => continue,
                 }
-                let Some(scope) = node.parent() else { continue };
-                let mut names = HashMap::new();
-                imports(node, &mut names, &mut Vec::new());
+                // Not the macro of a statement again: its parent is the statement.
+                let scopes = ["source_file", "declaration_list", "block"];
+                let scope = node.parent().filter(|scope| scope.is(&scopes));
+                let Some(scope) = scope.filter(|_| !in_test_code(node)) else {
+                    continue;
+                };
+                let sure = !in_macro && !conditional(node);
                 for (name, path) in names {
                     let same = path.last().is_none_or(|last| *last == name);
                     if same || ["", "_"].contains(&name.as_str()) {
@@ -139,6 +169,7 @@ impl Renames {
                         scope: (scope.start(), scope.end()),
                         shared: scope.kind() != "block",
                         everywhere: node.kind() == "extern_crate_declaration",
+                        sure,
                         path,
                         names: HashMap::new(),
                     });
@@ -195,8 +226,8 @@ impl Renames {
             let scope = scopes
                 .entry(node.node.id())
                 .or_insert_with(|| Scope::new(node));
-            if let Some(path) = scope.imports.get(name) {
-                return Name::Import(path.clone(), (node.start(), node.end()));
+            if let Some((path, sure)) = scope.imports.get(name) {
+                return Name::Import(path.clone(), (node.start(), node.end()), *sure);
             }
             if scope.items.contains(name) {
                 return Name::Item;
@@ -246,21 +277,26 @@ impl Renames {
             return shared();
         }
         match self.named(node, name) {
-            Name::Import(path, scope) => {
+            Name::Import(path, scope, sure) => {
+                // In another build, a module of the worker can have the name.
+                let foreign = || sure.then_some(Renamed::Foreign);
                 // More than one of them: each has its `#[cfg]`.
                 let own = all.iter().filter(|r| r.file == file && r.scope == scope);
                 let own: Vec<&Rename> = own.collect();
                 if own.is_empty() {
                     return match self.is_local(&path) {
                         true => shared(),
-                        false => Some(Renamed::Foreign),
+                        false => foreign(),
                     };
                 }
                 let one = own.len() == 1;
-                let names = own.iter().flat_map(|r| r.names.iter());
-                let names: Vec<_> = names.map(|(n, sure)| (n.clone(), *sure && one)).collect();
+                let names = own.iter().flat_map(|r| {
+                    let sure = one && r.sure;
+                    r.names.iter().map(move |(n, s)| (n.clone(), *s && sure))
+                });
+                let names: Vec<_> = names.collect();
                 match names.is_empty() {
-                    true => Some(Renamed::Foreign),
+                    true => foreign(),
                     false => Some(Renamed::To(names)),
                 }
             }

@@ -34,7 +34,10 @@ use std::collections::{HashMap, HashSet};
 use super::structs::{Named, change};
 use super::{At, Scanner, enclosing_function, span_of, starts_upper};
 use crate::access::{Access, arguments, field_access, inert, is_inert, of_trait, parameters};
-use crate::lang::{Key, Lang, Name, Renamed, Span, field_of_type, impl_of, type_name, typed_field};
+use crate::lang::{
+    Key, Lang, Name, Renamed, Span, field_of_type, impl_of, in_use, is_value_name, named_type,
+    type_name, typed_field,
+};
 use crate::source::{attributes, in_test_code};
 use crate::tree::{N, text, within};
 
@@ -103,6 +106,10 @@ pub(super) struct Types<'a> {
     owners: HashMap<String, Vec<Place<'a>>>,
     /// The constants and the statics.
     globals: HashMap<String, Vec<At<'a>>>,
+    /// The bounds that an `impl` gives a type parameter of a struct or an enum,
+    /// by the name of the type and the place of the parameter: `F: Fn()` of
+    /// `impl<F: Fn()> Job<F>`. With where the bound is written.
+    bounds: HashMap<(String, usize), Vec<(N<'a>, N<'a>)>>,
     /// Each place that has a name, by the name.
     places: HashMap<String, Vec<At<'a>>>,
     /// The nodes that can give a field a value (see [`field_value`]), by each
@@ -166,15 +173,15 @@ impl<'a> Types<'a> {
                         }
                     }
                     "impl_item" => {
+                        out.bounds_of_impl(node);
                         let own: HashSet<String> = (node.field("type_parameters").into_iter())
                             .flat_map(N::named)
                             .map(|p| text(p.field("name")))
                             .collect();
+                        // Not `impl<T> Job for Page<T>`: `Page` is no function.
                         let of_functions = node.field("type").is_some_and(|written| {
-                            written.walk().any(|n| {
-                                n.kind() == "function_type"
-                                    || n.kind() == "type_identifier" && own.contains(&n.text())
-                            })
+                            named_type(written).is_some_and(|t| own.contains(&t.text()))
+                                || written.walk().any(|n| n.kind() == "function_type")
                         });
                         if of_functions {
                             out.of_functions.extend(type_name(node.field("trait")));
@@ -237,9 +244,9 @@ impl<'a> Types<'a> {
             if !seen.insert(name.clone()) {
                 continue;
             }
-            let bounds = bounds_of(&name, scope);
+            let bounds = self.bounds_of(&name, scope);
             let known = if let Some(bounds) = bounds {
-                let each = bounds.into_iter().map(|b| self.function(b, scope, seen));
+                let each = bounds.into_iter().map(|(b, at)| self.function(b, at, seen));
                 each.max().unwrap_or(Function::No)
             } else if self.of_functions.contains(&name) {
                 Function::Yes
@@ -255,6 +262,42 @@ impl<'a> Types<'a> {
             out = out.max(known);
         }
         out
+    }
+
+    /// The bounds of the type parameter `name` at `scope`, with where each one is
+    /// written; None for a name that is no type parameter. The ones of a struct
+    /// or an enum can be on its `impl` blocks only.
+    fn bounds_of(&self, name: &str, scope: N<'a>) -> Option<Vec<(N<'a>, N<'a>)>> {
+        let (item, bounds) = bounds_of(name, scope)?;
+        let mut out: Vec<(N, N)> = bounds.into_iter().map(|b| (b, scope)).collect();
+        if item.is(&["struct_item", "enum_item", "union_item"]) {
+            let at = type_parameters(item).iter().position(|p| p == name)?;
+            let key = (text(item.field("name")), at);
+            out.extend(self.bounds.get(&key).into_iter().flatten());
+        }
+        Some(out)
+    }
+
+    /// Reads the bounds of `impl<F: Fn()> Job<F> { fn go() where F: Send {} }`.
+    fn bounds_of_impl(&mut self, item: N<'a>) {
+        let written = item.field("type").filter(|t| t.kind() == "generic_type");
+        let Some(given) = written.and_then(|t| t.field("type_arguments")) else {
+            return;
+        };
+        let given = given.named().into_iter().filter(|n| n.kind() != "lifetime");
+        let own = type_parameters(item);
+        let methods = item.field("body").map(N::named).unwrap_or_default();
+        for (at, name) in given.enumerate() {
+            let name = name.text();
+            if !own.contains(&name) {
+                continue;
+            }
+            let each = [item].into_iter().chain(methods.iter().copied());
+            let bounds =
+                each.flat_map(|node| bounds_in(node, &name).into_iter().map(move |b| (b, node)));
+            let key = (type_name(written).unwrap_or_default(), at);
+            self.bounds.entry(key).or_default().extend(bounds);
+        }
     }
 
     /// The type is a function itself, through references, `Arc`, `Rc`, `Box`
@@ -284,8 +327,9 @@ impl<'a> Types<'a> {
             }
             "type_identifier" => {
                 let name = written.text();
-                if let Some(bounds) = bounds_of(&name, scope) {
-                    return bounds.into_iter().any(|b| inner(Some(b)));
+                if let Some(bounds) = self.bounds_of(&name, scope) {
+                    let mut bounds = bounds.into_iter();
+                    return bounds.any(|(b, at)| self.is_function(b, at, depth - 1));
                 }
                 self.aliases.get(&name).is_some_and(|all| {
                     all.iter()
@@ -310,28 +354,41 @@ fn fields_of(item: N) -> Vec<N> {
     }
 }
 
-/// The bounds of the type parameter `name` of the items around `scope`, also in
-/// their `where`; None for a name that is no type parameter.
-fn bounds_of<'a>(name: &str, scope: N<'a>) -> Option<Vec<N<'a>>> {
+/// The type parameters of an item, without its lifetimes.
+fn type_parameters(item: N) -> Vec<String> {
+    let all = item.field("type_parameters").map(N::named);
+    (all.into_iter().flatten())
+        .filter(|p| p.is(&["type_parameter", "const_parameter"]))
+        .map(|p| text(p.field("name")))
+        .collect()
+}
+
+/// The bounds that `item` gives the type parameter `name`, also in its `where`.
+fn bounds_in<'a>(item: N<'a>, name: &str) -> Vec<N<'a>> {
+    let parameters = item.field("type_parameters").map(N::named);
+    let mut out: Vec<N> = (parameters.into_iter().flatten())
+        .filter(|p| p.kind() == "type_parameter" && text(p.field("name")) == name)
+        .filter_map(|p| p.field("bounds"))
+        .collect();
+    for clause in item.named() {
+        if clause.kind() == "where_clause" {
+            out.extend(clause.named().into_iter().filter_map(|predicate| {
+                (text(predicate.field("left")) == name)
+                    .then(|| predicate.field("bounds"))
+                    .flatten()
+            }));
+        }
+    }
+    out
+}
+
+/// The item around `scope` with the type parameter `name`, and the bounds that
+/// it gives it; None for a name that is no type parameter.
+fn bounds_of<'a>(name: &str, scope: N<'a>) -> Option<(N<'a>, Vec<N<'a>>)> {
     let mut item = Some(scope);
     while let Some(node) = item {
-        let parameter = node.field("type_parameters").and_then(|all| {
-            all.named()
-                .into_iter()
-                .find(|p| p.kind() == "type_parameter" && text(p.field("name")) == name)
-        });
-        if let Some(parameter) = parameter {
-            let mut out: Vec<N> = parameter.field("bounds").into_iter().collect();
-            for clause in node.named() {
-                if clause.kind() == "where_clause" {
-                    out.extend(clause.named().into_iter().filter_map(|predicate| {
-                        (text(predicate.field("left")) == name)
-                            .then(|| predicate.field("bounds"))
-                            .flatten()
-                    }));
-                }
-            }
-            return Some(out);
+        if type_parameters(node).iter().any(|p| p == name) {
+            return Some((node, bounds_in(node, name)));
         }
         item = node.parent();
     }
@@ -676,7 +733,10 @@ impl<'a> Search<'_, 'a> {
             return Some(true);
         }
         match renames.named(node, first) {
-            Name::Import(path, _) => Some(renames.is_local(&path)),
+            Name::Import(path, _, sure) => match renames.is_local(&path) {
+                false if !sure => None,
+                local => Some(local),
+            },
             Name::Item => Some(true),
             Name::Globs(globs) => {
                 if to == file || self.scanner.modules.contains(first) && first != path {
@@ -738,7 +798,7 @@ impl<'a> Search<'_, 'a> {
         if Lang::Rust.foreign(node, file, &scanner.shapes) {
             return vec![];
         }
-        let mut keys = Lang::Rust.reference_keys(node, file, &scanner.cache, &scanner.shapes);
+        let mut keys = Lang::Rust.reference_keys(node, file, &scanner.shapes);
         if keys.is_empty() && node.kind() == "identifier" {
             let name = node.text();
             if let Some(Renamed::To(names)) = scanner.shapes.renames.at(file, node, &name, false) {
@@ -1157,7 +1217,7 @@ impl<'a> Search<'_, 'a> {
                 && self.names_type(&text(part.field("path")), &keys, node);
             if is_called(part) {
                 let same = Lang::Rust
-                    .reference_keys(part, from, &scanner.cache, &scanner.shapes)
+                    .reference_keys(part, from, &scanner.shapes)
                     .iter()
                     .any(|key| keys.contains(key));
                 // `<Reload>::new(..)`, `module::hold(..)`
@@ -1229,22 +1289,6 @@ fn enclosing_item(node: N) -> Option<N> {
     function
 }
 
-fn in_use(node: N) -> bool {
-    let mut up = node.parent();
-    while let Some(p) = up.filter(|p| {
-        p.is(&[
-            "scoped_identifier",
-            "use_as_clause",
-            "use_list",
-            "scoped_use_list",
-            "use_wildcard",
-        ])
-    }) {
-        up = p.parent();
-    }
-    up.is_some_and(|p| p.is(&["use_declaration", "extern_crate_declaration"]))
-}
-
 /// The call whose callee is `name`, a name or a path: `f(..)`, `x.f(..)`,
 /// `T::f(..)`, `f::<T>(..)`, `(f)(..)`.
 fn call_of(name: N) -> Option<N> {
@@ -1287,25 +1331,6 @@ fn is_called_field(field: N) -> bool {
     field
         .parent()
         .is_some_and(|p| p.is(&["parenthesized_expression", "unary_expression"]))
-}
-
-/// A name or a path that names a value: not a part of a longer path or of a
-/// pattern, the name of a macro or of an argument (`error = %e`), or a label.
-fn is_value_name(node: N) -> bool {
-    let Some(parent) = node.parent() else {
-        return false;
-    };
-    match parent.kind() {
-        "token_tree" => {
-            let before = node.prev_sibling().map(N::kind);
-            let after = node.next_sibling().map(N::kind);
-            !matches!(before, Some("." | "::")) && !matches!(after, Some("::" | "!" | "="))
-        }
-        "scoped_identifier" | "scoped_type_identifier" | "closure_parameters" | "label" => false,
-        "macro_invocation" => !parent.field("macro").is_some_and(|m| m.same(node)),
-        kind if kind.ends_with("_pattern") => false,
-        _ => !parent.field("pattern").is_some_and(|p| p.same(node)),
-    }
 }
 
 /// The value of a block: its last expression, or the value of `return x;`.

@@ -589,12 +589,20 @@ fn predicates(list: N) -> Vec<Vec<N>> {
         .collect()
 }
 
-/// In a `#[cfg(test)]` module, or in a test function: code that is surely not
-/// in the worker. A `mod tests` with no attribute is in it.
+/// An item under a `#[cfg(..)]`: only some builds have it.
+pub(crate) fn conditional(item: N) -> bool {
+    (attributes(item).iter()).any(|a| a.named().first().is_some_and(|p| p.text() == "cfg"))
+}
+
+/// In an item under `#[cfg(test)]`, or in a test function: code that is surely
+/// not in the worker. A `mod tests` with no attribute is in it.
 pub(crate) fn in_test_code(node: N) -> bool {
     let mut up = Some(node);
     while let Some(item) = up {
-        if item.is(&["mod_item", "function_item"]) && test_item(&attributes(item)) {
+        let kind = item.kind();
+        if (kind.ends_with("_item") || kind.ends_with("_declaration"))
+            && test_item(&attributes(item))
+        {
             return true;
         }
         up = item.parent();

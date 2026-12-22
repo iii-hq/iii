@@ -28,7 +28,11 @@ const LIBRARY: &str = "state::set";
 /// The module `state` of the worker.
 const OWN: &str = "db::write";
 
-/// The ids that `w::run` calls. `main`: `src/main.rs` with no `fn main`.
+/// The mark of a function that the scan cannot read in full.
+const UNREAD: &str = "unread";
+
+/// The ids that `w::run` calls, and [`UNREAD`]. `main`: `src/main.rs` with no
+/// `fn main`.
 fn run(name: &str, main: &str, more: &[(&str, &str)]) -> Vec<String> {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("iii-fx-scan-library-use")
@@ -62,6 +66,9 @@ fn run(name: &str, main: &str, more: &[(&str, &str)]) -> Vec<String> {
     let mut ids: Vec<String> = calls.filter_map(|c| c.target.clone()).collect();
     ids.sort();
     ids.dedup();
+    if found.unread.iter().any(|u| u.id.as_ref() == Some(&id)) {
+        ids.push(UNREAD.to_string());
+    }
     ids
 }
 
@@ -417,6 +424,150 @@ fn two_ways_that_are_possible_are_both_read() {
              }\n\
              fn run(x: In) -> Out { inner::go(x) }\n",
             &[OWN, LIBRARY],
+        ),
+    ]);
+}
+
+/// A name that only some builds have does not hide the library.
+#[test]
+fn a_name_under_a_cfg() {
+    let set = "pub fn set(x: In) -> Out { iii.call(CallRequest::new(\"db::write\", x)) }";
+    let go = "fn run(x: In) -> Out { state::set(x) }\n";
+    let module = format!("use worker_clients::*;\n#[cfg(windows)]\nmod state {{ {set} }}\n{go}");
+    let file = format!("use worker_clients::*;\n#[cfg(feature = \"own\")]\nmod state;\n{go}");
+    let in_macro =
+        format!("use worker_clients::*;\ncfg_if! {{ if #[cfg(unix)] {{ mod state; }} }}\n{go}");
+    let body = format!(
+        "use worker_clients::state::set;\nfn run(x: In) -> Out {{ #[cfg(windows)] {set} set(x) }}\n"
+    );
+    let of_tests = format!(
+        "use worker_clients::*;\n#[cfg(test)]\nuse crate::own as state;\n#[cfg(test)]\nmod own {{ {set} }}\n{go}"
+    );
+    let module_of_tests =
+        format!("use worker_clients::*;\n#[cfg(test)]\nmod state {{ {set} }}\n{go}");
+    let library_of_tests = format!("mod state;\n#[cfg(test)]\nuse worker_clients::state;\n{go}");
+    each(&[
+        ("a module", &module, &[OWN, LIBRARY]),
+        ("a module file", &file, &[OWN, LIBRARY]),
+        ("a module in a macro", &in_macro, &[OWN, LIBRARY]),
+        ("a function of a body", &body, &[OWN, LIBRARY]),
+        (
+            "a use",
+            "mod state;\n\
+             mod inner {\n\
+             \x20   use worker_clients::*;\n\
+             \x20   #[cfg(windows)] use crate::state;\n\
+             \x20   pub fn go(x: In) { state::set(x) }\n\
+             }\n\
+             fn run(x: In) -> Out { inner::go(x) }\n",
+            &[OWN, LIBRARY],
+        ),
+        (
+            "a use of the library in a body",
+            "mod state;\n\
+             use state::set;\n\
+             fn run(x: In) -> Out { #[cfg(windows)] use worker_clients::state::set; set(x) }\n",
+            &[OWN, LIBRARY],
+        ),
+        ("a use for the tests", &of_tests, &[LIBRARY]),
+        ("a module for the tests", &module_of_tests, &[LIBRARY]),
+        ("the library for the tests", &library_of_tests, &[OWN]),
+    ]);
+}
+
+/// Each limit of the search leaves a mark.
+#[test]
+fn a_name_far_away() {
+    let start = "use worker_clients::state;\nfn run(x: In) -> Out { m::go(x) }\n";
+    let go = "pub fn go(x: In) { state::set(x) }".to_string();
+    // `use super::*` in each of `levels` modules.
+    let nested = |levels: usize| {
+        let inner = (1..levels).fold(go.clone(), |inner, _| {
+            format!("pub use m::go; mod m {{ use super::*; {inner} }}")
+        });
+        format!("{start}mod m {{ use super::*; {inner} }}\n")
+    };
+    // `pub use <next module>::<what>;`
+    let chain = |levels: usize, what: &str| {
+        let modules: String = (1..levels)
+            .map(|at| format!("mod p{at} {{ pub use crate::p{}::{what}; }}\n", at + 1))
+            .collect();
+        format!(
+            "{modules}mod p{levels} {{ pub use worker_clients::{what}; }}\n\
+             mod m {{ use crate::p1::{what}; {go} }}\n\
+             fn run(x: In) -> Out {{ m::go(x) }}\n"
+        )
+    };
+    for levels in [1, 4, 5, 6, 9] {
+        let found = run(&format!("nested-{levels}"), &nested(levels), &[]);
+        assert_eq!(found, [LIBRARY], "{levels} nested modules");
+        for what in ["*", "state"] {
+            let name = format!("chain-{levels}-{}", what.replace('*', "all"));
+            let found = run(&name, &chain(levels, what), &[]);
+            assert_eq!(found, [LIBRARY], "{levels} times `pub use ..::{what}`");
+        }
+    }
+    let far = run("chain-far", &chain(200, "*"), &[]);
+    assert_eq!(far, [UNREAD]);
+    // Globs that the scan cannot follow: it stops, and the function has the mark.
+    let globs: String = (0..12).map(|at| format!("use other_{at}::*;\n")).collect();
+    let main =
+        format!("{globs}use worker_clients::queue;\nfn run(x: In) -> Out {{ state::set(x) }}\n");
+    let many = run("many-globs", &main, &[]);
+    assert!(many.is_empty() || many == [UNREAD], "{many:?}");
+}
+
+/// A function of the library that the code does not call by its name.
+#[test]
+fn the_library_as_a_value() {
+    let cases = [
+        (
+            "an argument",
+            "xs.into_iter().map(worker_clients::state::set)",
+        ),
+        (
+            "a name",
+            "{ use worker_clients::state::set; retry(set, x) }",
+        ),
+        ("in parentheses", "(worker_clients::state::set)(x)"),
+        ("a variable", "let f = worker_clients::state::set; f(x)"),
+        (
+            "a field",
+            "let k = K { f: worker_clients::state::set }; (k.f)(x)",
+        ),
+        (
+            "a client",
+            "let c = worker_clients::with_client(&other); c.state().set(x)",
+        ),
+        (
+            "a macro",
+            "tokio::join!(worker_clients::state::set(x), other(x))",
+        ),
+        (
+            "a macro with a short name",
+            "{ use worker_clients::state; vec![state::set(x)] }",
+        ),
+    ];
+    for (name, body) in cases {
+        let main = format!("fn run(x: In) -> Out {{ {body} }}\n");
+        let found = run(&format!("value-{}", name.replace(' ', "-")), &main, &[]);
+        assert!(
+            found == [LIBRARY] || found.contains(&UNREAD.to_string()),
+            "{name}: {found:?}"
+        );
+    }
+    each(&[
+        (
+            "type arguments",
+            "fn run(x: In) -> Out { worker_clients::state::set::<Order>(x) }\n",
+            &[LIBRARY],
+        ),
+        (
+            "a name of the worker in a macro",
+            "mod state;\n\
+             fn other() { worker_clients::queue::push(1) }\n\
+             fn run(x: In) -> Out { tokio::join!(state::set(x)) }\n",
+            &[OWN],
         ),
     ]);
 }

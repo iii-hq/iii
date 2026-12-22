@@ -7,13 +7,14 @@
 //! Rust.
 
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::path::Path;
 use std::sync::LazyLock;
 
 use anyhow::{Result, anyhow};
 use regex::Regex;
 
-use super::{BindingsCache, Id, Key, Lang, Renamed, Renames, Site, TypeDefinition};
+use super::{Id, Key, Lang, Renamed, Renames, Site, TypeDefinition};
+use crate::source::{conditional, parse_rust};
 use crate::tree::{N, last_part, starts_upper, strip, text, unquote, within};
 use crate::value::{dict_set, effect_field, value_of};
 
@@ -191,48 +192,6 @@ fn path_key(owner: &str, name: String, at: N) -> Key {
     Key::Fn(name)
 }
 
-/// The names that the function around a node binds: its parameters, and each
-/// `let`, `for`, closure and `match` pattern in it.
-fn bindings(node: N, file: usize, cache: &BindingsCache) -> Rc<HashSet<String>> {
-    let mut function = node.parent();
-    while let Some(f) = function.filter(|f| f.kind() != "function_item") {
-        function = f.parent();
-    }
-    let Some(function) = function else {
-        return Rc::new(HashSet::new());
-    };
-    let key = (file, function.start(), function.end());
-    if let Some(found) = cache.borrow().get(&key) {
-        return found.clone();
-    }
-    let mut out = HashSet::new();
-    for n in function.walk() {
-        let pattern = if n.is(&[
-            "let_declaration",
-            "parameter",
-            "for_expression",
-            "let_condition",
-        ]) {
-            n.field("pattern")
-        } else if n.is(&["closure_parameters", "match_pattern"]) {
-            Some(n)
-        } else {
-            None
-        };
-        if let Some(pattern) = pattern {
-            out.extend(
-                pattern
-                    .walk()
-                    .filter(|i| i.kind() == "identifier")
-                    .map(|i| i.text()),
-            );
-        }
-    }
-    let out = Rc::new(out);
-    cache.borrow_mut().insert(key, out.clone());
-    out
-}
-
 /// A call in the tokens of a macro: `f(`, `.f(` or `T::f(`. A name alone is a variable.
 fn macro_keys(node: N) -> Vec<Key> {
     let after = node.next_sibling();
@@ -251,13 +210,8 @@ fn macro_keys(node: N) -> Vec<Key> {
 
 /// The keys of a name, and of the names that a `use .. as ..` gives it there
 /// (see [`Renames`]): with whether the scan is sure of each one.
-pub(super) fn reference_keys(
-    node: N,
-    file: usize,
-    cache: &BindingsCache,
-    renames: &Renames,
-) -> Vec<(Key, bool)> {
-    let written = written_keys(node, file, cache);
+pub(super) fn reference_keys(node: N, file: usize, renames: &Renames) -> Vec<(Key, bool)> {
+    let written = written_keys(node);
     let mut keys: Vec<(Key, bool)> = written.iter().map(|key| (key.clone(), true)).collect();
     // The path before the name, also in the tokens of a macro.
     let path = || match node.kind() {
@@ -290,7 +244,7 @@ pub(super) fn reference_keys(
     keys
 }
 
-fn written_keys(node: N, file: usize, cache: &BindingsCache) -> Vec<Key> {
+fn written_keys(node: N) -> Vec<Key> {
     match node.kind() {
         "scoped_identifier" => {
             let parent = node.parent();
@@ -336,13 +290,26 @@ fn written_keys(node: N, file: usize, cache: &BindingsCache) -> Vec<Key> {
                 return vec![Key::Fn(node.text())];
             }
             // A function as a value, as `.map(parse)`, `Ctx { save: save_file }`,
-            // `let f = save_file`, `ctx.f = save_file`; a variable of the same name is not one.
-            let value = parent.kind() == "arguments"
-                || ["field_initializer", "let_declaration"].contains(&parent.kind())
-                    && parent.field("value").is_some_and(|v| v.same(node))
-                || parent.kind() == "assignment_expression"
-                    && parent.field("right").is_some_and(|v| v.same(node));
-            if value && !bindings(node, file, cache).contains(&node.text()) {
+            // `let f = save_file`, `ctx.f = save_file`, `[save_file]`, `1 => save_file`,
+            // `{ save_file }`; a variable of the same name is not one.
+            let is = |field: &str| parent.field(field).is_some_and(|v| v.same(node));
+            let value = match parent.kind() {
+                "arguments"
+                | "array_expression"
+                | "tuple_expression"
+                | "parenthesized_expression"
+                | "return_expression"
+                | "block" => true,
+                "field_initializer"
+                | "let_declaration"
+                | "match_arm"
+                | "type_cast_expression"
+                | "reference_expression" => is("value"),
+                "assignment_expression" => is("right"),
+                "closure_expression" => is("body"),
+                _ => false,
+            };
+            if value && !is_variable(node) {
                 return vec![Key::Fn(node.text())];
             }
             vec![]
@@ -418,6 +385,34 @@ pub(super) fn markers<'a>(root: N<'a>) -> Vec<(N<'a>, N<'a>)> {
 /// reqwest::get, std::fs::write: the first name is a crate, not a module of the worker.
 pub(super) fn foreign(node: N, file: usize, renames: &Renames) -> bool {
     node.kind() == "scoped_identifier" && renames.foreign(file, node, &text(node.field("path")))
+}
+
+/// A macro as an item, or as a statement of a block: `cfg_if! { .. }`.
+pub(super) fn is_macro(node: N) -> bool {
+    node.is(&["macro_invocation", "macro_definition"])
+        || node.kind() == "expression_statement"
+            && (node.named().first()).is_some_and(|n| n.kind() == "macro_invocation")
+}
+
+/// Gives `read` each `use .. ;` in the tokens of the macro `node`.
+pub(super) fn uses_in_macro(node: N, read: &mut dyn FnMut(N)) {
+    let tokens: Vec<N> = node.walk().filter(|n| n.children().is_empty()).collect();
+    for (at, _) in tokens.iter().enumerate().filter(|(_, t)| t.text() == "use") {
+        let written: Vec<String> = (tokens[at..].iter())
+            .map(|t| t.text())
+            .take_while(|t| t != ";")
+            .collect();
+        let code = format!("{};", written.join(" "));
+        let Ok(tree) = parse_rust(Path::new("a macro"), code.as_bytes()) else {
+            continue;
+        };
+        let root = N::new(tree.root_node(), code.as_bytes());
+        for child in root.named() {
+            if child.kind() == "use_declaration" {
+                read(child);
+            }
+        }
+    }
 }
 
 /// The parts of a path: `workers :: state` is ["workers", "state"].
@@ -581,6 +576,14 @@ pub(super) fn fn_sites<'a>(root: N<'a>) -> Vec<Site<'a>> {
     out
 }
 
+/// The name `node` is of a parameter, of a `let` or of a pattern around it.
+fn is_variable(node: N) -> bool {
+    // `fn save(..)` of a block is no variable.
+    let is_function =
+        |item: &N| item.kind() == "function_item" && text(item.field("name")) == node.text();
+    shadowed(node).is_some_and(|scope| !scope.named().iter().any(is_function))
+}
+
 /// A local name hides a function of a `use`: `set(x)` is not the library's
 /// in `|set| set(x)`, or after `let set = ..;`. A path (`state::set`) is not a
 /// local value, so a local name does not hide it. The node that has the name.
@@ -632,7 +635,8 @@ pub(super) fn shadowed(function: N) -> Option<N> {
                 }
             }
             "block" => {
-                for statement in scope.named() {
+                let sure = scope.named().into_iter().filter(|s| !conditional(*s));
+                for statement in sure {
                     match statement.kind() {
                         "let_declaration" if !items_only && statement.end() <= at => {
                             pattern_names(statement.field("pattern"), &mut local);
@@ -1012,4 +1016,39 @@ fn self_field(expression: N) -> Option<(N, String)> {
         }
     }
     None
+}
+
+pub(crate) fn in_use(node: N) -> bool {
+    let mut up = node.parent();
+    while let Some(p) = up.filter(|p| {
+        p.is(&[
+            "scoped_identifier",
+            "use_as_clause",
+            "use_list",
+            "scoped_use_list",
+            "use_wildcard",
+        ])
+    }) {
+        up = p.parent();
+    }
+    up.is_some_and(|p| p.is(&["use_declaration", "extern_crate_declaration"]))
+}
+
+/// A name or a path that names a value: not a part of a longer path or of a
+/// pattern, the name of a macro or of an argument (`error = %e`), or a label.
+pub(crate) fn is_value_name(node: N) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        "token_tree" => {
+            let before = node.prev_sibling().map(N::kind);
+            let after = node.next_sibling().map(N::kind);
+            !matches!(before, Some("." | "::")) && !matches!(after, Some("::" | "!" | "="))
+        }
+        "scoped_identifier" | "scoped_type_identifier" | "closure_parameters" | "label" => false,
+        "macro_invocation" => !parent.field("macro").is_some_and(|m| m.same(node)),
+        kind if kind.ends_with("_pattern") => false,
+        _ => !parent.field("pattern").is_some_and(|p| p.same(node)),
+    }
 }

@@ -41,6 +41,10 @@ const CHANGED_INSIDE: [&str; 9] = [
     "UnsafeCell",
 ];
 
+/// The most values that the scan goes back through, from a field of a type of
+/// another crate to the function in it.
+const MOST_VALUES: usize = 64;
+
 /// The type of a value that is a tuple: it has no field of a type of the worker.
 const TUPLE: &str = "()";
 
@@ -65,7 +69,7 @@ impl<'a> Scanner<'a> {
         }
         match node.kind() {
             "field_expression" => self.kept_field(file, node),
-            "field_pattern" | "tuple_struct_pattern" => self.kept_part(node),
+            "field_pattern" | "tuple_struct_pattern" => self.kept_part(file, node),
             _ if in_tokens(node) && follows_dot(node) => self.kept_token(file, node),
             _ => self.kept_global(file, node),
         }
@@ -213,23 +217,26 @@ impl<'a> Scanner<'a> {
             let known = self.given_fields.borrow().get(&key).cloned();
             let found = known.unwrap_or_else(|| {
                 let mut search = self.search();
+                let mut all = true;
                 for (file, value) in search.each_value(&place.owner, name) {
                     if let Some(value) = value {
-                        search.evidence(file, value, 4);
+                        all &= search.evidence(file, value, MOST_VALUES);
                     }
                 }
-                self.given_fields
-                    .borrow_mut()
-                    .insert(key, search.code.clone());
-                search.code
+                let found = all.then_some(search.code);
+                self.given_fields.borrow_mut().insert(key, found.clone());
+                found
             });
+            let Some(found) = found else {
+                return Some(None);
+            };
             code.extend(found);
         }
         (!code.is_empty()).then_some(Some(code))
     }
 
     /// `Cmd::Run { f }`, `Cmd::Run(f)`, `let Spec { f, .. } = spec`.
-    fn kept_part(&self, node: N<'a>) -> Option<Kept<'a>> {
+    fn kept_part(&self, file: usize, node: N<'a>) -> Option<Kept<'a>> {
         let types = self.types();
         let (written, name) = match node.kind() {
             "field_pattern" => (node.parent()?.field("type"), text(node.field("name"))),
@@ -245,12 +252,35 @@ impl<'a> Scanner<'a> {
                 && !written.is_some_and(|written| within(n, written))
         });
         let places = types.owners.get(&name)?;
-        let places: Vec<&Place> = places.iter().filter(|p| p.owner == owner).collect();
+        // `type S = Spec;`, `use Spec as S;`
+        let owners = self.types_of(file, node, owner);
+        let places: Vec<&Place> = (places.iter())
+            .filter(|p| owners.contains(&p.owner))
+            .collect();
         match places.iter().map(|place| types.of_place(place)).max() {
             Some(Function::Yes) if binds => Some(None),
             Some(Function::Maybe) if binds => self.given(&places, &name),
             _ => None,
         }
+    }
+
+    /// The type `name` at `node`, and what a `type` or a `use .. as ..` says it is.
+    fn types_of(&self, file: usize, node: N<'a>, name: String) -> HashSet<String> {
+        let types = self.types();
+        let mut out = HashSet::new();
+        let mut todo = vec![name];
+        while let Some(name) = todo.pop() {
+            if out.contains(&name) {
+                continue;
+            }
+            let aliases = types.aliases.get(&name).into_iter().flatten();
+            todo.extend(aliases.filter_map(|&written| type_name(Some(written))));
+            if let Some(Renamed::To(names)) = self.shapes.renames.at(file, node, &name, false) {
+                todo.extend(names.into_iter().map(|(name, _)| name));
+            }
+            out.insert(name);
+        }
+        out
     }
 
     /// `HOOK`, `TABLE`: a `const` or a `static`.
@@ -266,8 +296,14 @@ impl<'a> Scanner<'a> {
                 types.function(written, *item, &mut HashSet::new()) == Function::Yes
             })
         };
+        // `static CFG: LazyLock<Config> = LazyLock::new(|| load())`: the first read runs it.
+        let runs = |item: &N<'a>| {
+            item.kind() == "static_item"
+                && (item.field("value")).is_some_and(|value| value.kind() == "call_expression")
+        };
         let globals = types.globals.get(&name)?;
-        if !globals.iter().any(|(_, item)| holds(item)) || !is_value_name(node) {
+        let held = globals.iter().any(|(_, item)| holds(item));
+        if !(held || globals.iter().any(|(_, item)| runs(item))) || !is_value_name(node) {
             return None;
         }
         let search = self.search();
@@ -278,10 +314,14 @@ impl<'a> Scanner<'a> {
         let items = search.constants(file, node);
         if items.is_empty() {
             // A name that the scan cannot place can be the one with the function.
-            return Some(None);
+            return held.then_some(None);
         }
         for (to, item) in items {
             if !holds(&item) {
+                let value = item.field("value").filter(|_| runs(&item));
+                if value.is_some_and(|value| !search.evidence(to, value, MOST_VALUES)) {
+                    return Some(None);
+                }
                 continue;
             }
             let changes = item.field("type")?.walk().any(|n| {
@@ -403,10 +443,15 @@ impl<'a> Search<'_, 'a> {
 
     /// Adds the functions that `value` surely gives: a closure, or the name of
     /// a function, also through a local name and the callers of the function.
-    pub(super) fn evidence(&mut self, file: usize, value: N<'a>, depth: usize) {
+    /// False when it stops before the last value (see [`MOST_VALUES`]).
+    pub(super) fn evidence(&mut self, file: usize, value: N<'a>, depth: usize) -> bool {
+        if !self.functions.insert(span_of(file, value)) {
+            return true;
+        }
         let Some(depth) = depth.checked_sub(1) else {
-            return;
+            return false;
         };
+        let mut all = true;
         for node in value.walk() {
             if node.kind() == "closure_expression" {
                 self.code.push((file, node));
@@ -426,7 +471,7 @@ impl<'a> Search<'_, 'a> {
                 }
                 Some(binding) if within(binding.at(), value) => {}
                 Some(Binding::Value(source) | Binding::Part(source)) => {
-                    self.evidence(file, source, depth);
+                    all &= self.evidence(file, source, depth);
                 }
                 Some(Binding::Parameter(parameter)) => {
                     let function = enclosing_item(node);
@@ -438,12 +483,13 @@ impl<'a> Search<'_, 'a> {
                         });
                     let given = (!data).then(|| self.arguments(file, parameter)).flatten();
                     for (from, argument) in given.into_iter().flatten() {
-                        self.evidence(from, argument, depth);
+                        all &= self.evidence(from, argument, depth);
                     }
                 }
                 Some(Binding::Unknown(_)) => {}
             }
         }
+        all
     }
 }
 

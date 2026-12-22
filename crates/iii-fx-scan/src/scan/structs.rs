@@ -18,6 +18,9 @@ use crate::lang::{Name, Span, field_of_type, impl_type, type_name};
 use crate::source::in_test_code;
 use crate::tree::{N, text};
 
+/// The most `use` that the scan follows from a name to its type.
+const MOST_STEPS: usize = 16;
+
 /// What a type names.
 pub(super) enum Named<'a> {
     One(At<'a>),
@@ -133,11 +136,21 @@ impl<'a> Scanner<'a> {
             };
         }
         // Each step replaces the first name by the path of its `use`.
-        for _ in 0..4 {
+        for step in 0.. {
+            if step == MOST_STEPS {
+                return Named::Unsure;
+            }
             let first = path[0].clone();
             match self.shapes.renames.named(written, &first) {
-                Name::Import(import, _) if import != path[..1] => {
+                // `#[cfg(windows)] use other::Spec;`
+                Name::Import(_, _, false) => return Named::Unsure,
+                Name::Import(import, ..) if import != path[..1] => {
+                    // `use spec::spec;` names a module or a crate.
+                    let ends = import[0] == first;
                     path.splice(..1, import);
+                    if ends {
+                        break;
+                    }
                 }
                 Name::Item if path.len() == 1 => return self.nearest_struct(file, written, &first),
                 Name::Globs(globs) if path.len() == 1 => {
