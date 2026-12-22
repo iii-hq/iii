@@ -358,10 +358,15 @@ In the same worker `auth`:
       function_id: string;
       payload: Record<string, unknown>;
       context: Record<string, unknown>;
+      namespace?: string;
     }) {
       // stamp the authenticated caller onto every payload, then forward the call
       const payload = { ...input.payload, _source: input.context.source };
-      return worker.call({ function_id: input.function_id, payload });
+      return worker.call({
+        function_id: input.function_id,
+        payload,
+        namespace: input.namespace,
+      });
     }
 
     fn(middleware);
@@ -383,7 +388,13 @@ In the same worker `auth`:
     def middleware(req: dict) -> dict:
         # stamp the authenticated caller onto every payload, then forward the call
         payload = {**req["payload"], "_source": req["context"]["source"]}
-        return worker.call({"function_id": req["function_id"], "payload": payload})
+        return worker.call(
+            {
+                "function_id": req["function_id"],
+                "payload": payload,
+                "namespace": req.get("namespace"),
+            }
+        )
 
 
     worker = register_worker(
@@ -408,8 +419,10 @@ In the same worker `auth`:
                 input.context.get("source").cloned().unwrap_or(Value::Null),
             );
         }
+        // an absent namespace means the engine's default namespace
+        let namespace = input.namespace.unwrap_or_else(|| "default".into());
         iii_sdk::current_client()?
-            .call(CallRequest::new(input.function_id, payload))
+            .call(CallRequest::new(input.function_id, payload).namespace(namespace))
             .await
     }
 
