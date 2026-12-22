@@ -1,15 +1,15 @@
 ---
 title: "Call workers with worker-clients"
 description:
-  "Generate the typed library of the workers of a compose project, install it in a JavaScript or
-  TypeScript worker, and call another worker with it."
+  "Generate the typed library of the workers of a compose project, install it in a JavaScript,
+  TypeScript, Python, Rust, or Go worker, and call another worker with it."
 owner: "devrel"
 type: "how-to"
 ---
 
-Use the library `worker-clients` when a JavaScript or TypeScript worker calls the functions of
-another worker of its compose project, and the compiler must check the names, the payloads, and the
-results.
+Use the library `worker-clients` when a worker calls the functions of another worker of its compose
+project, and a compiler or a type checker must check the names, the payloads, and the results. The
+library exists for JavaScript and TypeScript, Python, Rust, and Go.
 
 ## Before you start
 
@@ -28,14 +28,34 @@ results.
 
 <Steps>
   <Step title="Generate the library">
-    Name each container that you call:
+    Name the target of your language and each container that you call:
 
-    ```bash
-    iii call fx::generate target=javascript worker=state
-    ```
+    <Tabs>
+      <Tab title="Node / TypeScript">
+        ```bash
+        iii call fx::generate target=javascript worker=state
+        ```
+      </Tab>
+      <Tab title="Python">
+        ```bash
+        iii call fx::generate target=python worker=state
+        ```
+      </Tab>
+      <Tab title="Rust">
+        ```bash
+        iii call fx::generate target=rust worker=state
+        ```
+      </Tab>
+      <Tab title="Go">
+        ```bash
+        iii call fx::generate target=go worker=state
+        ```
+      </Tab>
+    </Tabs>
 
-    The call writes `worker-clients/javascript/` beside the compose file. Its result has one
-    `installs` item for each JavaScript or TypeScript `path://` worker of the project:
+    The call writes `worker-clients/<target>/` beside the compose file. Its result has one
+    `installs` item for each `path://` worker of the project in the language of the target. For
+    `target=javascript`:
 
     ```json
     "installs": [
@@ -45,7 +65,8 @@ results.
 
   </Step>
   <Step title="Install the library in each worker">
-    Run the `command` of the worker in its `folder`. With pnpm, use the same path with `pnpm add`:
+    Run the `command` of the worker in its `folder`. With pnpm, use the path of the JavaScript
+    command with `pnpm add`:
 
     <Tabs>
       <Tab title="npm">
@@ -72,6 +93,30 @@ results.
           install: COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm install --prod
         ```
       </Tab>
+      <Tab title="Python">
+        ```bash
+        cd workers/orders
+        pip install -e ../../worker-clients/python
+        ```
+
+        For a VM worker, also add the line `../../worker-clients/python` to its
+        `requirements.txt`.
+      </Tab>
+      <Tab title="Rust">
+        ```bash
+        cd workers/orders
+        cargo add --path ../../worker-clients/rust
+        ```
+      </Tab>
+      <Tab title="Go">
+        ```bash
+        cd workers/orders
+        go mod edit -require=worker-clients@v0.0.0 -replace=worker-clients=../../worker-clients/go
+        ```
+
+        Run `go mod tidy` after you add the import, when `go.sum` has no line for the Go SDK at
+        the version of the library.
+      </Tab>
     </Tabs>
 
     Keep the path relative. A VM worker installs from the same path. For a worker in
@@ -83,46 +128,215 @@ results.
   </Step>
   <Step title="Call the other worker">
     Import the worker by its container key, and call its functions by name. The calls use the iii
-    client of the handler that runs:
+    client of the handler that runs. Here the caller is the worker `orders` (`name: orders` in its
+    `iii.worker.yaml`), so the handler `save` is the function `orders::save` (see
+    [Functions](../creating-workers/functions#register-a-function)):
 
-    ```typescript worker.ts
-    import { registerWorker } from 'iii-sdk'
-    import { state } from 'worker-clients'
+    <Tabs>
+      <Tab title="Node / TypeScript">
+        ```typescript worker.ts
+        import { fn, registerWorker } from 'iii-sdk'
+        import { state } from 'worker-clients'
 
-    const worker = registerWorker()
+        async function save(input: { order: string; total: number }) {
+          const written = await state.set({ scope: 'orders', key: input.order, value: { total: input.total } })
+          return written.new_value
+        }
 
-    worker.registerFunction('orders::save', async (input: { order: string; total: number }) => {
-      const written = await state.set({ scope: 'orders', key: input.order, value: { total: input.total } })
-      return written.new_value
-    })
-    ```
+        fn(save)
+
+        const worker = registerWorker()
+        ```
+      </Tab>
+      <Tab title="Python">
+        ```python main.py
+        from iii import fn, register_worker
+        from worker_clients import state
+
+        @fn
+        def save(input: dict):
+            written = state.set({"scope": "orders", "key": input["order"], "value": {"total": input["total"]}})
+            return written["new_value"]
+
+        worker = register_worker()
+        ```
+
+        In an `async def` handler, use `await state.set_async(...)`.
+      </Tab>
+      <Tab title="Rust">
+        ```rust src/main.rs
+        use iii_sdk::{Error, InitOptions, register_worker_from_env};
+        use schemars::JsonSchema;
+        use serde::Deserialize;
+        use serde_json::{Value, json};
+        use worker_clients::state;
+
+        #[derive(Deserialize, JsonSchema)]
+        struct SaveInput {
+            order: String,
+            total: f64,
+        }
+
+        #[iii_sdk::function]
+        async fn save(input: SaveInput) -> Result<Value, Error> {
+            let written = state::set(state::SetInput {
+                scope: "orders".into(),
+                key: input.order,
+                value: json!({ "total": input.total }),
+            })
+            .await?;
+            Ok(written.new_value)
+        }
+
+        fn main() {
+            let worker = register_worker_from_env(InitOptions::default());
+
+            // the connection runs on a thread of its own: park so the process stays up
+            loop {
+                std::thread::park();
+            }
+        }
+        ```
+      </Tab>
+      <Tab title="Go">
+        ```go main.go
+        package main
+
+        import (
+        	"context"
+        	"os"
+        	"os/signal"
+
+        	iii "github.com/iii-hq/iii/sdk/packages/go/iii"
+        	"worker-clients/state"
+        )
+
+        type SaveInput struct {
+        	Order string  `json:"order"`
+        	Total float64 `json:"total"`
+        }
+
+        func save(ctx context.Context, input SaveInput) (any, error) {
+        	written, err := state.Set(ctx, state.SetInput{
+        		Scope: "orders",
+        		Key:   input.Order,
+        		Value: map[string]any{"total": input.Total},
+        	})
+        	if err != nil {
+        		return nil, err
+        	}
+        	return written.NewValue, nil
+        }
+
+        var _ = iii.Fn(save)
+
+        func main() {
+        	client := iii.RegisterWorker(os.Getenv("III_URL"))
+        	defer client.Close()
+
+        	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+        	defer stop()
+        	<-ctx.Done()
+        }
+        ```
+      </Tab>
+    </Tabs>
 
     Out of a handler, in a process with more than one client, give the client:
 
-    ```javascript worker.js
-    import { withClient } from 'worker-clients'
+    <Tabs>
+      <Tab title="Node / TypeScript">
+        ```javascript worker.js
+        import { withClient } from 'worker-clients'
 
-    const total = await withClient(worker).state.get({ scope: 'orders', key: 'o-1' })
-    ```
+        const total = await withClient(worker).state.get({ scope: 'orders', key: 'o-1' })
+        ```
+      </Tab>
+      <Tab title="Python">
+        ```python
+        from worker_clients import with_client
+
+        total = with_client(worker).state.get({"scope": "orders", "key": "o-1"})
+        ```
+      </Tab>
+      <Tab title="Rust">
+        ```rust
+        use worker_clients::{state, with_client};
+
+        let total = with_client(&worker)
+            .state()
+            .get(state::GetInput {
+                scope: "orders".into(),
+                key: "o-1".into(),
+            })
+            .await?;
+        ```
+      </Tab>
+      <Tab title="Go">
+        ```go
+        import "worker-clients/state"
+
+        total, err := state.With(client).Get(ctx, state.GetInput{Scope: "orders", Key: "o-1"})
+        if err != nil {
+            log.Fatal(err)
+        }
+        log.Printf("total: %v", total)
+        ```
+      </Tab>
+    </Tabs>
 
   </Step>
   <Step title="Check the types">
-    ```bash
-    pnpm exec tsc --noEmit
-    ```
+    Run the check of your language. A payload field that the function does not have stops it:
 
-    A payload field that the function does not have stops the compile:
+    <Tabs>
+      <Tab title="Node / TypeScript">
+        ```bash
+        pnpm exec tsc --noEmit
+        ```
 
-    ```text
-    worker.ts(4,48): error TS2561: Object literal may only specify known properties, but 'valeu' does not exist in type 'StateSetInput'. Did you mean to write 'value'?
-    ```
+        ```text
+        worker.ts(5,72): error TS2561: Object literal may only specify known properties, but 'valeu' does not exist in type 'StateSetInput'. Did you mean to write 'value'?
+        ```
+      </Tab>
+      <Tab title="Python">
+        ```bash
+        mypy main.py
+        ```
+
+        ```text
+        main.py:6: error: Missing key "value" for TypedDict "SetInput"  [typeddict-item]
+        main.py:6: error: Extra key "valeu" for TypedDict "SetInput"  [typeddict-unknown-key]
+        ```
+      </Tab>
+      <Tab title="Rust">
+        ```bash
+        cargo check
+        ```
+
+        ```text
+        error[E0560]: struct `SetInput` has no field named `valeu`
+          --> src/main.rs:18:9
+        ```
+      </Tab>
+      <Tab title="Go">
+        ```bash
+        go vet ./...
+        ```
+
+        ```text
+        vet: ./main.go:21:3: unknown field Valeu in struct literal of type state.SetInput
+        ```
+      </Tab>
+    </Tabs>
 
   </Step>
   <Step title="Add the library to git">
     Commit `worker-clients/` with the compose file.
   </Step>
   <Step title="Generate again after an interface changes">
-    With no `worker=`, the call makes each worker file of the library again:
+    With no `worker=`, the call makes each worker file of the library again. Use the `target` of
+    your library:
 
     ```bash
     iii call fx::generate target=javascript
@@ -136,7 +350,8 @@ results.
 
 ## Result
 
-The worker calls `state::set` as `state.set(input)`, on the host and in a VM. The compiler checks
-the function name, the payload, and the result. `iii call fx::check` of the worker reads
-`state.set(..)` as a call to `state::set`. See
+The worker calls `state::set` through the library, on the host and in a VM: `state.set(input)` in
+JavaScript, TypeScript, and Python, `state::set(input)` in Rust, and `state.Set(ctx, input)` in Go.
+The compiler or the type checker checks the function name, the payload, and the result.
+`iii call fx::check` of the worker reads this call as a call to `state::set`. See
 [Calls through the library](../reference/fx-check#calls-through-the-library).
