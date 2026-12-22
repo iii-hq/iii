@@ -1713,6 +1713,14 @@ impl Engine {
                     });
                     return Ok(());
                 }
+                // `engine::workers::register` takes its input as an object or
+                // as a positional array. From here on it is read as the
+                // object, so the session's grant check below, the caller id
+                // stamp and the handler see the same name and namespace.
+                let register_object = (function_id == "engine::workers::register")
+                    .then(|| crate::workers::engine_fn::RegisterWorkerInput::object_form(data))
+                    .flatten();
+                let data = register_object.as_ref().unwrap_or(data);
                 tracing::debug!(
                     worker_id = %worker.id,
                     invocation_id = %crate::logging::display_option(invocation_id),
@@ -1798,76 +1806,68 @@ impl Engine {
                         return Ok(());
                     }
 
-                    // The namespace a connection declares is an authorization
-                    // decision, not a preference. Once the auth function scopes
-                    // a session to a set of namespaces, registering outside them
-                    // is refused here — before the lease is claimed, so nothing
-                    // has to be undone. An unscoped session (empty map) declares
-                    // freely, which is every deployment that has not adopted
-                    // scoped grants.
-                    if function_id == "engine::workers::register" && !session.namespaces.is_empty()
+                    // The namespace a connection declares, and the worker name
+                    // it registers under, are authorization decisions, not
+                    // preferences. Once the auth function scopes a session to a
+                    // set of namespaces or worker names, registering outside
+                    // them is refused here — before the lease is claimed or
+                    // waited for, so nothing has to be undone. A session the
+                    // auth function scoped to neither declares freely, which is
+                    // every deployment that has not adopted scoped grants.
+                    if function_id == "engine::workers::register"
+                        && let Some((code, message)) = session.register_refusal(data)
                     {
-                        let declared = data
-                            .get("namespace")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(crate::protocol::DEFAULT_NAMESPACE);
-                        if !session.namespaces.contains_key(declared) {
-                            let mut permitted: Vec<&str> =
-                                session.namespaces.keys().map(String::as_str).collect();
-                            permitted.sort_unstable();
-                            // A caller that awaits the call still gets its error.
-                            if let Some(inv_id) = *invocation_id {
-                                self.send_msg(
-                                    worker,
-                                    Message::InvocationResult {
-                                        invocation_id: inv_id,
-                                        function_id: function_id.clone(),
-                                        result: None,
-                                        error: Some(ErrorBody::new(
-                                            crate::protocol::FORBIDDEN,
-                                            format!(
-                                                "namespace '{}' not allowed for this session \
-                                                 (permitted: {})",
-                                                declared,
-                                                permitted.join(", ")
-                                            ),
-                                        )),
-                                        traceparent: traceparent.clone(),
-                                        baggage: baggage.clone(),
-                                        matched: None,
-                                        delivered: false,
-                                    },
-                                )
-                                .await;
-                            }
-                            // SDKs register fire-and-forget, so the refusal must
-                            // also end the connection: otherwise the worker keeps
-                            // running, and registering, in `default`. Drop what it
-                            // buffered and anything it sends next first, so a peer
-                            // that never acknowledges the Close can't have the grace
-                            // timer drain its registrations into `default`.
-                            self.cancel_namespace_grace_timer(&worker.id);
-                            self.abort_namespace_resolution(worker);
+                        // A caller that awaits the call still gets its error.
+                        if let Some(inv_id) = *invocation_id {
                             self.send_msg(
                                 worker,
-                                Message::RegistrationRejected {
-                                    code: NAMESPACE_FORBIDDEN.to_string(),
-                                    namespace: declared.to_string(),
-                                    worker_name: data
-                                        .get("name")
-                                        .and_then(|v| v.as_str())
-                                        .map(str::to_string),
-                                    function_id: None,
-                                    owner_worker_id: String::new(),
+                                Message::InvocationResult {
+                                    invocation_id: inv_id,
+                                    function_id: function_id.clone(),
+                                    result: None,
+                                    error: Some(ErrorBody::new(
+                                        crate::protocol::FORBIDDEN,
+                                        message,
+                                    )),
+                                    traceparent: traceparent.clone(),
+                                    baggage: baggage.clone(),
+                                    matched: None,
+                                    delivered: false,
                                 },
                             )
                             .await;
-                            let _ = worker
-                                .channel
-                                .send(Outbound::Raw(WsMessage::Close(None)))
-                                .await;
-                            return Ok(());
                         }
+                        // SDKs register fire-and-forget, so the refusal must
+                        // also end the connection: otherwise the worker keeps
+                        // running, and registering, in `default`. Drop what it
+                        // buffered and anything it sends next first, so a peer
+                        // that never acknowledges the Close can't have the grace
+                        // timer drain its registrations into `default`.
+                        self.cancel_namespace_grace_timer(&worker.id);
+                        self.abort_namespace_resolution(worker);
+                        self.send_msg(
+                            worker,
+                            Message::RegistrationRejected {
+                                code: code.to_string(),
+                                namespace: data
+                                    .get("namespace")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(crate::protocol::DEFAULT_NAMESPACE)
+                                    .to_string(),
+                                worker_name: data
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string),
+                                function_id: None,
+                                owner_worker_id: String::new(),
+                            },
+                        )
+                        .await;
+                        let _ = worker
+                            .channel
+                            .send(Outbound::Raw(WsMessage::Close(None)))
+                            .await;
+                        return Ok(());
                     }
 
                     // Bypass middleware for the engine's own `engine::*` builtins
@@ -1952,6 +1952,40 @@ impl Engine {
 
                 match action {
                     Some(crate::protocol::CallAction::Enqueue { queue }) => {
+                        // A queue worker would run it later on its own
+                        // connection, as if it had called it itself.
+                        if crate::observer::is_connection_only(function_id) {
+                            if let Some(invocation_id) = *invocation_id {
+                                self.send_msg(
+                                    worker,
+                                    Message::InvocationResult {
+                                        invocation_id,
+                                        function_id: function_id.clone(),
+                                        result: None,
+                                        error: Some(ErrorBody::new(
+                                            crate::protocol::FORBIDDEN,
+                                            format!(
+                                                "`{function_id}` cannot be enqueued: a worker \
+                                                 calls it directly, for its own connection"
+                                            ),
+                                        )),
+                                        traceparent: traceparent.clone(),
+                                        baggage: baggage.clone(),
+                                        matched: None,
+                                        delivered: false,
+                                    },
+                                )
+                                .await;
+                            } else {
+                                tracing::warn!(
+                                    worker_id = %worker.id,
+                                    function_id = %function_id,
+                                    queue = %queue,
+                                    "enqueue of a connection-only function refused"
+                                );
+                            }
+                            return Ok(());
+                        }
                         let engine = self.clone();
                         let worker = worker.clone();
                         let invocation_id = *invocation_id;
@@ -2129,7 +2163,7 @@ impl Engine {
                         let Message::InvokeFunction {
                             function_id,
                             namespace,
-                            data,
+                            data: sent,
                             traceparent,
                             baggage,
                             metadata,
@@ -2140,6 +2174,7 @@ impl Engine {
                         else {
                             unreachable!("matched InvokeFunction above");
                         };
+                        let data = register_object.unwrap_or(sent);
                         self.spawn_invoke_function(
                             worker,
                             function_id,
@@ -2778,7 +2813,14 @@ impl Engine {
                         .expect("moved lease poisoned")
                         .clone(),
                 };
+                // A name this connection's session may not hold (its auth
+                // result's `worker_names`) is not moved: it is released with
+                // the old connection, as this one's register would be refused.
                 if let Some(key) = key
+                    && worker
+                        .session
+                        .as_ref()
+                        .is_none_or(|session| session.may_hold_worker_name(&key.1))
                     && let Some(mut owner) = self.worker_name_owners.get_mut(&key)
                     && *owner == prev
                 {
@@ -4923,6 +4965,7 @@ mod tests {
                 allow_function_registration: true,
                 context: json!({}),
                 function_registration_prefix: None,
+                worker_names: None,
             }));
             engine.worker_registry.register_worker(worker.clone());
             worker
@@ -5002,6 +5045,7 @@ mod tests {
                 allow_function_registration: true,
                 context: json!({}),
                 function_registration_prefix: None,
+                worker_names: None,
             }));
             engine.worker_registry.register_worker(worker.clone());
             worker
@@ -5067,6 +5111,7 @@ mod tests {
                 allow_function_registration: true,
                 context: json!({}),
                 function_registration_prefix: None,
+                worker_names: None,
             }));
             engine.begin_namespace_resolution(&worker);
             worker
@@ -5458,6 +5503,7 @@ mod tests {
             allow_function_registration: true,
             context: serde_json::json!({}),
             function_registration_prefix: Some(prefix.to_string()),
+            worker_names: None,
         }
     }
 
@@ -9435,6 +9481,7 @@ mod tests {
             allow_function_registration: true,
             context: serde_json::json!({ "tenant": "acme" }),
             function_registration_prefix: None,
+            worker_names: None,
         }
     }
 

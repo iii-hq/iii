@@ -1188,7 +1188,23 @@ impl ObserverRegistry {
                     });
                 continue;
             }
-            if let Some(session) = &observer.observing().session {
+            let observing = observer.observing();
+            if let Some(session) = &observing.session {
+                // A session whose `worker_names` leaves out the observing
+                // worker's name may never register under it, so its observers
+                // do not come back to this connection. Decided from the grant
+                // alone, whether or not the worker has registered yet.
+                if let Some(name) = &observing.worker_name
+                    && !session.may_hold_worker_name(name)
+                {
+                    self.dispose(
+                        &observer,
+                        observe_codes::FORBIDDEN,
+                        format!("worker name '{name}' not allowed for the reconnected worker"),
+                    );
+                    self.note_tombstone_of(connection, &observer.id);
+                    continue;
+                }
                 let denied = [&*observer.function, &*observer.target].into_iter().find(
                     |(namespace, function)| {
                         !engine.is_function_allowed(session, Some(namespace), function)

@@ -7,6 +7,19 @@ type: "reference"
 
 <Visibility for="humans">
 
+<Update label="Unreleased" description="Next release">
+  ## Bind worker names to a session
+
+  An RBAC auth function can return `worker_names` to limit a session to exact worker names.
+  An empty list allows no name. Omit the field or return `null` to allow any name. See
+  [Bind worker names to a session](/next/creating-workers/worker-manager#bind-worker-names-to-a-session).
+
+  Engines without this change ignore `worker_names` and register any name: that is every release
+  and prerelease published so far, 0.28.1-rc.2 included. Enforcement starts with the first release
+  that includes it, so the list protects a name only once every engine that accepts the credential
+  runs such a release.
+</Update>
+
 <Update label="0.28.0" description="December 11, 2026">
   ## Publish and deploy workers from CI
 

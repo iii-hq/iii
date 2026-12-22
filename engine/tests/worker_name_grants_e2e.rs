@@ -1,0 +1,579 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! `worker_names` in the RBAC auth result, end to end: a session whose auth
+//! result lists worker names registers under those names only. A name outside
+//! the list is refused with `WORKER_NAME_FORBIDDEN` and the connection closed,
+//! before the lease is granted and, under `worker_name_conflict: wait`, before
+//! the claim waits. An auth result without the field limits nothing.
+//!
+//! The auth function below reads the upgrade's query string: `name=<n>` (any
+//! number of times) lists the names, `grant=none` returns an empty list,
+//! `grant=null` returns `null`, and no query returns no `worker_names` at all.
+
+mod observe_support;
+
+use std::time::Duration;
+
+use iii::protocol::ObserverState;
+use observe_support::{
+    Client, Setup, TestEngine, connect, connect_query, eventually, in_process, registered, spawn,
+};
+use serde_json::{Value, json};
+
+fn grants(input: Value) -> Value {
+    let query = &input["query_params"];
+    let mut result = match query["grant"][0].as_str() {
+        Some("null") => json!({ "worker_names": null }),
+        Some("none") => json!({ "worker_names": [] }),
+        _ => match query["name"].as_array() {
+            Some(names) => json!({ "worker_names": names }),
+            None => json!({}),
+        },
+    };
+    if let Some(namespace) = query["namespace"][0].as_str() {
+        result["namespaces"] = json!({ namespace: ["*"] });
+    }
+    if let Some(prefix) = query["prefix"][0].as_str() {
+        result["function_registration_prefix"] = json!(prefix);
+    }
+    result
+}
+
+/// An engine whose RBAC listener authenticates with [`grants`], with
+/// `worker_name_conflict` set to `conflict` when given.
+async fn engine(conflict: Option<&str>) -> TestEngine {
+    let t = spawn(Setup {
+        rbac: Some(json!({ "auth_function_id": "test::auth" })),
+        worker_manager: conflict.map(|conflict| json!({ "worker_name_conflict": conflict })),
+        ..Setup::default()
+    })
+    .await;
+    in_process(&t.engine, "test::auth", grants);
+    t
+}
+
+fn rejected(frame: &Value) -> bool {
+    frame["type"] == "registrationrejected"
+}
+
+fn name_of(t: &TestEngine, worker: &Client) -> Option<String> {
+    t.engine.worker_registry.get_worker_name(&worker.worker_id)
+}
+
+/// `engine::workers::register` the way the SDKs send it, declaring `namespace`.
+async fn announce_in(client: &mut Client, namespace: &str) {
+    let name = client.name.clone();
+    client
+        .send(json!({
+            "type": "invokefunction",
+            "function_id": "engine::workers::register",
+            "data": { "runtime": "test", "name": name, "namespace": namespace },
+            "action": { "type": "void" },
+        }))
+        .await;
+}
+
+/// The refusal `client` gets for its register, after which the engine closes
+/// its connection and the name stays free.
+async fn refused(t: &TestEngine, client: &mut Client) -> Value {
+    let rejection = client.expect("registrationrejected", rejected).await;
+    let id = client.worker_id;
+    assert!(
+        eventually(|| t.engine.worker_registry.get_worker(&id).is_none()).await,
+        "the engine closes the refused connection"
+    );
+    assert_eq!(name_of(t, client), None, "the refused worker has no name");
+    rejection
+}
+
+#[tokio::test]
+async fn a_session_registers_under_a_name_its_auth_result_lists() {
+    let t = engine(None).await;
+    let mut billing = connect_query(&t, "billing", true, "name=billing&name=audit").await;
+    let mut audit = connect_query(&t, "audit", true, "name=billing&name=audit").await;
+    assert!(!billing.has_seen(rejected));
+    assert!(!audit.has_seen(rejected));
+}
+
+#[tokio::test]
+async fn a_name_outside_the_list_is_refused_and_left_free() {
+    let t = engine(None).await;
+    let mut ops = Client::open_query(t.port, "ops", "name=billing").await;
+    ops.announce(true).await;
+
+    let rejection = refused(&t, &mut ops).await;
+    assert_eq!(rejection["code"], "WORKER_NAME_FORBIDDEN");
+    assert_eq!(rejection["worker_name"], "ops");
+    assert_eq!(rejection["namespace"], "default");
+    assert_eq!(rejection["owner_worker_id"], "");
+
+    // Nothing was leased: a session that may hold the name takes it.
+    connect_query(&t, "ops", true, "name=ops").await;
+}
+
+#[tokio::test]
+async fn an_awaited_register_outside_the_list_answers_forbidden_with_the_permitted_names() {
+    let t = engine(None).await;
+    let mut ops = Client::open_query(t.port, "ops", "name=billing&name=audit").await;
+    let call = ops
+        .call(
+            "engine::workers::register",
+            json!({ "runtime": "test", "name": "ops" }),
+        )
+        .await;
+
+    let answer = ops.result(call).await;
+    assert_eq!(answer["error"]["code"], "FORBIDDEN", "{answer}");
+    assert_eq!(
+        answer["error"]["message"],
+        "worker name 'ops' not allowed for this session (permitted: audit, billing)",
+        "{answer}"
+    );
+    assert_eq!(refused(&t, &mut ops).await["code"], "WORKER_NAME_FORBIDDEN");
+}
+
+#[tokio::test]
+async fn an_empty_list_allows_no_name() {
+    let t = engine(None).await;
+    let mut billing = Client::open_query(t.port, "billing", "grant=none").await;
+    let call = billing
+        .call(
+            "engine::workers::register",
+            json!({ "runtime": "test", "name": "billing" }),
+        )
+        .await;
+
+    let answer = billing.result(call).await;
+    assert_eq!(
+        answer["error"]["message"],
+        "worker name 'billing' not allowed for this session (permitted: none)",
+        "{answer}"
+    );
+    assert_eq!(
+        refused(&t, &mut billing).await["code"],
+        "WORKER_NAME_FORBIDDEN"
+    );
+}
+
+/// `engine::workers::register` with its input as a positional array (the
+/// fields in declaration order: caller id, runtime, version, name, ...), which
+/// its decoder takes as well as an object. The namespace is at index 9.
+fn positional(worker_id: &str, name: &str) -> Value {
+    json!([
+        worker_id,
+        "test",
+        "0.25.0",
+        name,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        []
+    ])
+}
+
+/// [`positional`], declaring `namespace`.
+fn positional_in(worker_id: &str, name: &str, namespace: &str) -> Value {
+    let mut data = positional(worker_id, name);
+    data[9] = json!(namespace);
+    data
+}
+
+/// Every form the register's input decodes from is checked against the
+/// list: the object the SDKs send, and the positional array.
+#[tokio::test]
+async fn every_encoding_of_the_register_is_checked_against_the_list() {
+    let t = engine(None).await;
+    for encoding in ["object", "array"] {
+        let mut ops = Client::open_query(t.port, "ops", "name=billing").await;
+        let data = match encoding {
+            "object" => json!({ "runtime": "test", "version": "0.25.0", "name": "ops" }),
+            _ => positional(&ops.worker_id.to_string(), "ops"),
+        };
+        ops.send(json!({
+            "type": "invokefunction",
+            "function_id": "engine::workers::register",
+            "data": data,
+            "action": { "type": "void" },
+        }))
+        .await;
+
+        let rejection = refused(&t, &mut ops).await;
+        assert_eq!(rejection["code"], "WORKER_NAME_FORBIDDEN", "{encoding}");
+        assert_eq!(rejection["worker_name"], "ops", "{encoding}");
+    }
+}
+
+/// A positional register reads as the object would: a listed name registers,
+/// on the calling connection, whatever caller id the array carries.
+#[tokio::test]
+async fn a_positional_register_registers_the_caller_under_a_listed_name() {
+    let t = engine(None).await;
+    let mut billing = Client::open_query(t.port, "billing", "name=billing").await;
+    let call = billing
+        .call(
+            "engine::workers::register",
+            positional(&uuid::Uuid::new_v4().to_string(), "billing"),
+        )
+        .await;
+
+    let answer = billing.result(call).await;
+    assert_eq!(answer["result"]["success"], true, "{answer}");
+    assert_eq!(name_of(&t, &billing).as_deref(), Some("billing"));
+}
+
+/// The namespace a positional register declares is checked as an object's
+/// is: outside the session's `namespaces`, it is refused with
+/// `NAMESPACE_FORBIDDEN`, whatever the name.
+#[tokio::test]
+async fn a_positional_register_outside_the_granted_namespaces_is_refused() {
+    let t = engine(None).await;
+    let mut billing = Client::open_query(t.port, "billing", "namespace=orders&name=billing").await;
+    let data = positional_in(&billing.worker_id.to_string(), "billing", "analytics");
+    billing
+        .send(json!({
+            "type": "invokefunction",
+            "function_id": "engine::workers::register",
+            "data": data,
+            "action": { "type": "void" },
+        }))
+        .await;
+
+    let rejection = refused(&t, &mut billing).await;
+    assert_eq!(rejection["code"], "NAMESPACE_FORBIDDEN");
+    assert_eq!(rejection["namespace"], "analytics");
+}
+
+/// `engine::workers::register` is never an observer's target: run through
+/// an observer, it would take its caller id and name from a payload the
+/// host chose, outside the session's grants. The observe is refused, so a
+/// call through it finds no observer, no name is leased and no other
+/// connection is renamed.
+#[tokio::test]
+async fn the_register_cannot_be_reached_through_an_observer() {
+    let t = spawn(Setup {
+        rbac: Some(json!({
+            "auth_function_id": "test::auth",
+            "expose_functions": ["match(\"api::*\")"],
+        })),
+        ..Setup::default()
+    })
+    .await;
+    in_process(&t.engine, "test::auth", grants);
+    let victim = connect_query(&t, "victim", true, "").await;
+    let mut billing = connect_query(&t, "billing", true, "name=billing").await;
+    billing.register_function("api::x").await;
+    registered(&t.engine, "default", "api::x").await;
+
+    let observed = billing
+        .observe(json!({
+            "id": "rename",
+            "source": { "function_id": "api::x" },
+            "target": { "function_id": "engine::workers::register" },
+        }))
+        .await;
+    // Were the observer created, it would be active once its owner acks.
+    assert!(
+        eventually(|| t
+            .engine
+            .observers
+            .get("rename")
+            .is_none_or(|observer| observer.state() == ObserverState::Active))
+        .await
+    );
+
+    let through = billing
+        .call_with(
+            "api::x",
+            positional(&victim.worker_id.to_string(), "ops"),
+            json!({ "activation": { "observer_id": "rename" } }),
+        )
+        .await;
+    let answer = billing.result(through).await;
+    assert_eq!(name_of(&t, &victim).as_deref(), Some("victim"), "{answer}");
+    assert_eq!(name_of(&t, &billing).as_deref(), Some("billing"));
+    assert_eq!(answer["error"]["code"], "OBSERVER_NOT_FOUND", "{answer}");
+    assert_eq!(observed["error"]["code"], "FORBIDDEN", "{observed}");
+    assert!(t.engine.observers.get("rename").is_none());
+    // `ops` was never leased: a session that may hold it takes it.
+    connect_query(&t, "ops", true, "name=ops").await;
+}
+
+/// `engine::workers::register` cannot be enqueued: a queue worker would run
+/// it later on its own connection, renaming that worker or getting it
+/// refused. The call is answered `FORBIDDEN` and names no worker.
+#[tokio::test]
+async fn the_register_cannot_be_enqueued() {
+    let t = engine(None).await;
+    let mut caller = Client::open_query(t.port, "billing", "").await;
+    let call = caller
+        .call_with(
+            "engine::workers::register",
+            json!({ "runtime": "test", "version": "0.25.0", "name": "billing" }),
+            json!({ "action": { "type": "enqueue", "queue": "default" } }),
+        )
+        .await;
+
+    let answer = caller.result(call).await;
+    assert_eq!(answer["error"]["code"], "FORBIDDEN", "{answer}");
+    assert_eq!(name_of(&t, &caller), None);
+}
+
+/// An auth result without `worker_names`, or with `null`, constrains no
+/// name: the session registers under any name, as before the field existed.
+#[tokio::test]
+async fn without_worker_names_any_name_registers() {
+    let t = engine(None).await;
+    let mut absent = connect_query(&t, "anything", true, "").await;
+    let mut null = connect_query(&t, "something-else", true, "grant=null").await;
+    assert!(!absent.has_seen(rejected));
+    assert!(!null.has_seen(rejected));
+}
+
+/// A register that names no worker claims no name, so the list does not
+/// apply to it.
+#[tokio::test]
+async fn a_register_without_a_name_is_not_refused() {
+    let t = engine(None).await;
+    let mut unnamed = Client::open_query(t.port, "", "grant=none").await;
+    let call = unnamed
+        .call("engine::workers::register", json!({ "runtime": "test" }))
+        .await;
+    let answer = unnamed.result(call).await;
+    assert!(answer["error"].is_null(), "{answer}");
+    assert_eq!(answer["result"]["success"], true, "{answer}");
+}
+
+/// Under `worker_name_conflict: wait`, a name the session may not hold is
+/// refused at once, not waited for: the holder keeps it.
+#[tokio::test]
+async fn under_wait_a_name_outside_the_list_is_refused_before_it_waits() {
+    let t = engine(Some("wait")).await;
+    let holder = connect(&t, "billing", true).await;
+
+    let mut claimant = Client::open_query(t.port, "billing", "name=ops").await;
+    claimant.announce(true).await;
+
+    assert_eq!(
+        refused(&t, &mut claimant).await["code"],
+        "WORKER_NAME_FORBIDDEN"
+    );
+    assert_eq!(name_of(&t, &holder).as_deref(), Some("billing"));
+}
+
+/// Under `wait`, a name the session may hold is waited for as before.
+#[tokio::test]
+async fn under_wait_a_listed_name_still_waits_for_its_holder() {
+    let t = engine(Some("wait")).await;
+    let holder = connect(&t, "billing", true).await;
+
+    let mut waiter = Client::open_query(t.port, "billing", "name=billing").await;
+    waiter.announce(true).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!waiter.has_seen(rejected), "the waiter waits");
+    assert_eq!(name_of(&t, &waiter), None);
+
+    holder.disconnect().await;
+    assert!(
+        eventually(|| name_of(&t, &waiter).as_deref() == Some("billing")).await,
+        "the waiter takes the name once its holder is gone"
+    );
+}
+
+/// A worker that comes back (`Reattach`) on a session that may not hold its
+/// old name does not take that name along: the name is released with the
+/// retired connection, and a worker waiting for it gets it.
+#[tokio::test]
+async fn a_reattach_does_not_move_a_name_its_new_session_may_not_hold() {
+    let t = engine(Some("wait")).await;
+    let owner = connect_query(&t, "billing", true, "name=billing").await;
+    let waiter = Client::connect_with(t.port, "billing", true, None).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(name_of(&t, &waiter), None, "the waiter waits");
+
+    let mut back = Client::open_query(t.port, "billing", "name=ops").await;
+    back.send(json!({
+        "type": "reattach",
+        "previous_worker_id": owner.worker_id.to_string(),
+        "reattach_token": owner.reattach_token,
+    }))
+    .await;
+
+    assert!(
+        eventually(|| name_of(&t, &waiter).as_deref() == Some("billing")).await,
+        "the name goes to the waiter, not to the session that may not hold it"
+    );
+    drop(owner);
+}
+
+/// An engine as [`engine`] whose sessions may invoke `api::*`, with a host
+/// for `api::orders` and `api::sink`, and a worker `billing`, on a session
+/// whose grants are `query`, observing one with the other (observer
+/// `watch`). Returns the engine and the live clients.
+async fn observed_by_billing(query: &str) -> (TestEngine, Client, Client) {
+    let t = spawn(Setup {
+        rbac: Some(json!({
+            "auth_function_id": "test::auth",
+            "expose_functions": ["match(\"api::*\")"],
+        })),
+        ..Setup::default()
+    })
+    .await;
+    in_process(&t.engine, "test::auth", grants);
+    let mut host = connect_query(&t, "host", true, "").await;
+    for function in ["api::orders", "api::sink"] {
+        host.register_function(function).await;
+        registered(&t.engine, "default", function).await;
+    }
+    let mut billing = connect_query(&t, "billing", true, query).await;
+    billing
+        .observe_active(json!({
+            "id": "watch",
+            "source": { "function_id": "api::orders" },
+            "target": { "function_id": "api::sink" },
+        }))
+        .await;
+    (t, host, billing)
+}
+
+/// A `Reattach` from a session that may not hold the previous connection's
+/// name gets none of its observers back: they are disposed `FORBIDDEN`, as an
+/// observer the new session may not invoke is, rather than kept under a name
+/// the new connection does not hold.
+#[tokio::test]
+async fn a_reattach_on_a_session_without_the_name_disposes_its_observers() {
+    let (t, _host, billing) = observed_by_billing("name=billing").await;
+
+    let mut back = Client::open_query(t.port, "ops", "name=ops").await;
+    back.send(json!({
+        "type": "reattach",
+        "previous_worker_id": billing.worker_id.to_string(),
+        "reattach_token": billing.reattach_token,
+    }))
+    .await;
+    back.announce(true).await;
+
+    let disposed = back.state_becomes("watch", "disposed").await;
+    assert_eq!(disposed["reason"]["code"], "FORBIDDEN", "{disposed}");
+    assert!(
+        eventually(|| t.engine.observers.get("watch").is_none()).await,
+        "the observer is gone, not attributed to `billing` on the new connection"
+    );
+    assert_eq!(name_of(&t, &back).as_deref(), Some("ops"));
+    drop(billing);
+}
+
+/// A `Reattach` from a session that lists the name keeps the observers, as
+/// one without `worker_names` does.
+#[tokio::test]
+async fn a_reattach_on_a_session_with_the_name_keeps_its_observers() {
+    let (t, _host, billing) = observed_by_billing("name=billing").await;
+
+    let mut back = Client::open_query(t.port, "billing", "name=billing").await;
+    back.send(json!({
+        "type": "reattach",
+        "previous_worker_id": billing.worker_id.to_string(),
+        "reattach_token": billing.reattach_token,
+    }))
+    .await;
+    back.announce(true).await;
+
+    let id = back.worker_id.to_string();
+    assert!(
+        eventually(|| t
+            .engine
+            .observers
+            .get_info(&t.engine, None, "watch")
+            .is_ok_and(|info| info.worker.worker_id == id && info.state == "active"))
+        .await,
+        "the observer moves to the new connection"
+    );
+    assert_eq!(name_of(&t, &back).as_deref(), Some("billing"));
+    drop(billing);
+}
+
+/// A `Reattach` on a session whose grant leaves out the previous name, after
+/// the old connection is gone and with the namespace grace period ending
+/// before any register: the observers are disposed `FORBIDDEN` all the same.
+/// The grant decides, not the register.
+#[tokio::test]
+async fn a_reattach_without_the_name_disposes_its_observers_before_any_register() {
+    let (t, _host, billing) = observed_by_billing("name=billing").await;
+    let (id, token) = (billing.worker_id, billing.reattach_token.clone());
+    billing.disconnect().await;
+    assert!(
+        eventually(|| t.engine.worker_registry.get_worker(&id).is_none()
+            && t.engine.observers.get("watch").map(|o| o.state())
+                == Some(ObserverState::Suspended))
+        .await,
+        "the old connection is gone and its observer suspended"
+    );
+    t.engine.set_registration_namespace_grace_ms(50);
+
+    let mut back = Client::open_query(t.port, "ops", "name=ops").await;
+    back.send(json!({
+        "type": "reattach",
+        "previous_worker_id": id.to_string(),
+        "reattach_token": token,
+    }))
+    .await;
+
+    let disposed = back.state_becomes("watch", "disposed").await;
+    assert_eq!(disposed["reason"]["code"], "FORBIDDEN", "{disposed}");
+    assert!(eventually(|| t.engine.observers.get("watch").is_none()).await);
+    assert_eq!(name_of(&t, &back), None, "no register was sent");
+}
+
+/// The list applies in every namespace the session may declare, and the
+/// namespace is checked first: a namespace outside the session's scope is
+/// refused as `NAMESPACE_FORBIDDEN` whatever the name.
+#[tokio::test]
+async fn worker_names_and_namespace_grants_both_apply() {
+    let t = engine(None).await;
+    let query = "namespace=orders&name=billing";
+
+    let mut billing = Client::open_query(t.port, "billing", query).await;
+    announce_in(&mut billing, "orders").await;
+    let id = billing.worker_id;
+    assert!(
+        eventually(|| t.engine.worker_registry.get_worker_name(&id).as_deref() == Some("billing"))
+            .await,
+        "a listed name registers in a granted namespace"
+    );
+
+    let mut ops = Client::open_query(t.port, "ops", query).await;
+    announce_in(&mut ops, "orders").await;
+    assert_eq!(refused(&t, &mut ops).await["code"], "WORKER_NAME_FORBIDDEN");
+
+    let mut elsewhere = Client::open_query(t.port, "ops", query).await;
+    announce_in(&mut elsewhere, "analytics").await;
+    assert_eq!(
+        refused(&t, &mut elsewhere).await["code"],
+        "NAMESPACE_FORBIDDEN"
+    );
+}
+
+/// `function_registration_prefix` shapes the session's function IDs and not
+/// its worker name: the name is checked as declared.
+#[tokio::test]
+async fn the_function_prefix_does_not_apply_to_the_worker_name() {
+    let t = engine(None).await;
+    let mut billing = connect_query(&t, "billing", true, "name=billing&prefix=tenant").await;
+    billing.register_function("svc::run").await;
+    registered(&t.engine, "default", "tenant::svc::run").await;
+    assert!(!billing.has_seen(rejected));
+
+    let mut prefixed =
+        Client::open_query(t.port, "tenant::billing", "name=billing&prefix=tenant").await;
+    prefixed.announce(true).await;
+    assert_eq!(
+        refused(&t, &mut prefixed).await["code"],
+        "WORKER_NAME_FORBIDDEN"
+    );
+}

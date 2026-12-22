@@ -39,7 +39,7 @@ type AuthInput struct {
 //
 // Every field is optional; the zero value of a field means "use the engine default":
 // no namespace-scoped grants, no extra allowed or forbidden functions, function
-// registration allowed, an empty context and no function ID prefix.
+// registration allowed, an empty context, no function ID prefix and any worker name.
 type AuthResult struct {
 	// Namespaces grants functions scoped to one namespace each, for example
 	// {"orders": ["svc::*"]}. A value is an exact function ID or a wildcard, in either
@@ -67,6 +67,15 @@ type AuthResult struct {
 	// FunctionRegistrationPrefix is an optional prefix applied to every function ID this
 	// worker registers (the engine registers prefix::id). Empty means no prefix.
 	FunctionRegistrationPrefix string `json:"function_registration_prefix,omitempty"`
+	// WorkerNames lists the worker names the session may register under on
+	// engine::workers::register, matched exactly. A nil pointer omits the field.
+	// A pointer to a nil slice sends null. Both allow any name. A pointer to a
+	// non-nil empty slice sends [] and allows no name. The engine rejects every
+	// named registration in that case with WORKER_NAME_FORBIDDEN. Engines
+	// without this field ignore it and allow any name: every release and
+	// prerelease published so far, 0.28.1-rc.2 included. Enforcement starts with
+	// the first release that includes it.
+	WorkerNames *[]string `json:"worker_names,omitempty"`
 }
 
 // OnFunctionRegistrationInput is the input passed to the

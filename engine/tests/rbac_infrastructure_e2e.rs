@@ -77,6 +77,7 @@ fn session_with(
         allow_function_registration: true,
         context: json!({}),
         function_registration_prefix: None,
+        worker_names: None,
     }
 }
 

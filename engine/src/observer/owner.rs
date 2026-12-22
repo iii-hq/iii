@@ -192,6 +192,36 @@ struct OwnerSync {
     host_view: HostView,
 }
 
+/// Functions a worker connection calls only for itself, directly:
+/// `engine::workers::register` names the connection and claims its worker
+/// name, under the connection's session grants (`worker_names`,
+/// `namespaces`). Run as an observer's target, it would run under the
+/// observing worker's session with no calling connection, and enqueued,
+/// a queue worker would run it later on its own connection. So no observer
+/// may name it, and no call may enqueue it.
+const CONNECTION_ONLY_TARGETS: &[&str] = &["engine::workers::register"];
+
+/// Whether `function_id` is in [`CONNECTION_ONLY_TARGETS`].
+pub(crate) fn is_connection_only(function_id: &str) -> bool {
+    CONNECTION_ONLY_TARGETS.contains(&function_id)
+}
+
+/// `FORBIDDEN` when `function_id` is in [`CONNECTION_ONLY_TARGETS`]: checked
+/// when an observer is created, when its target registers again, and again
+/// before every activation or call through an observer.
+pub(crate) fn connection_only_target(function_id: &str) -> Result<(), ErrorBody> {
+    if is_connection_only(function_id) {
+        return Err(ErrorBody::new(
+            observe_codes::FORBIDDEN,
+            format!(
+                "the target `{function_id}` is not invocable through an observer: a worker \
+                 calls it directly, for its own connection"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// `entry`'s `sync`, unless the entry was dropped (between finding it and
 /// locking it): a dropped entry is never used.
 fn lock_if_live(entry: &FunctionEntry) -> Option<dashmap::RwLockWriteGuard<'_, OwnerSync>> {
@@ -1127,8 +1157,11 @@ impl ObserverRegistry {
     }
 
     /// `FORBIDDEN` when `target` is private: only its host invokes it, so
-    /// every activation would be refused.
+    /// every activation would be refused. Also when `target` is one of the
+    /// functions a connection calls only for itself
+    /// ([`connection_only_target`]).
     pub(crate) fn check_target_invocable(&self, target: &FnKey) -> Result<(), ErrorBody> {
+        connection_only_target(&target.1)?;
         let private = self
             .function_entry(target)
             .and_then(|entry| entry.options())

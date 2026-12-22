@@ -54,6 +54,7 @@ pub use dispatch::{
 };
 pub use engine_owned::{ENGINE_CONNECTION, EngineObserver, StandingObserver};
 pub use lifecycle::{Deliver, Observer};
+pub(crate) use owner::is_connection_only;
 pub use owner::{ActiveSet, FunctionOptions, validate_args_format};
 pub use registry::ObserveRequest;
 

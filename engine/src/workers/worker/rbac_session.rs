@@ -14,7 +14,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::engine::{Engine, EngineTrait};
-use crate::protocol::ErrorBody;
+use crate::protocol::{DEFAULT_NAMESPACE, ErrorBody, NAMESPACE_FORBIDDEN, WORKER_NAME_FORBIDDEN};
+use crate::workers::engine_fn::sanitize_worker_text;
 use crate::workers::stream::utils::{headers_to_map, query_to_multi_map};
 use crate::workers::worker::WorkerManagerConfig;
 
@@ -54,6 +55,10 @@ pub struct Session {
     pub allow_function_registration: bool,
     pub context: Value,
     pub function_registration_prefix: Option<String>,
+    /// The worker names this connection may register under, matched exactly.
+    /// `None` (the auth result has no `worker_names`, or it is `null`) limits
+    /// nothing; an empty list allows no name.
+    pub worker_names: Option<Vec<String>>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -70,6 +75,8 @@ pub(crate) struct AuthResult {
     context: Value,
     #[serde(default)]
     function_registration_prefix: Option<String>,
+    #[serde(default)]
+    worker_names: Option<Vec<String>>,
 }
 
 /// Auth result fields this engine ignores, with one warning per process.
@@ -99,6 +106,63 @@ fn warn_removed_fields(result: &Value, warned: &std::sync::atomic::AtomicBool) {
 }
 
 impl Session {
+    /// Whether this session may hold the worker name `name`: any name when the
+    /// auth result has no `worker_names`, otherwise only a name the list holds.
+    pub(crate) fn may_hold_worker_name(&self, name: &str) -> bool {
+        self.worker_names
+            .as_ref()
+            .is_none_or(|names| names.iter().any(|allowed| allowed == name))
+    }
+
+    /// Why this session may not make the `engine::workers::register` call
+    /// whose input is `data`: the [`Message::RegistrationRejected`] code, and
+    /// the message for a caller that awaits the call. `None` when it may.
+    ///
+    /// The declared namespace must be one the session is scoped to, then the
+    /// declared worker name one it may hold. The name is the one the engine
+    /// stores and leases (see `sanitize_worker_text`); a register that declares
+    /// none claims no name and is not refused for it.
+    ///
+    /// [`Message::RegistrationRejected`]: crate::protocol::Message::RegistrationRejected
+    pub(crate) fn register_refusal(&self, data: &Value) -> Option<(&'static str, String)> {
+        let namespace = data
+            .get("namespace")
+            .and_then(Value::as_str)
+            .unwrap_or(DEFAULT_NAMESPACE);
+        if !self.namespaces.is_empty() && !self.namespaces.contains_key(namespace) {
+            let mut permitted: Vec<&str> = self.namespaces.keys().map(String::as_str).collect();
+            permitted.sort_unstable();
+            return Some((
+                NAMESPACE_FORBIDDEN,
+                format!(
+                    "namespace '{}' not allowed for this session (permitted: {})",
+                    namespace,
+                    permitted.join(", ")
+                ),
+            ));
+        }
+        let allowed = self.worker_names.as_ref()?;
+        let name = data
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .and_then(sanitize_worker_text)?;
+        if self.may_hold_worker_name(&name) {
+            return None;
+        }
+        let mut permitted: Vec<&str> = allowed.iter().map(String::as_str).collect();
+        permitted.sort_unstable();
+        let permitted = if permitted.is_empty() {
+            "none".to_string()
+        } else {
+            permitted.join(", ")
+        };
+        Some((
+            WORKER_NAME_FORBIDDEN,
+            format!("worker name '{name}' not allowed for this session (permitted: {permitted})"),
+        ))
+    }
+
     pub(crate) async fn authenticate(
         engine: &Engine,
         rbac_config: Option<RbacConfig>,
@@ -116,6 +180,7 @@ impl Session {
                 allow_function_registration: true,
                 context: json!({}),
                 function_registration_prefix: None,
+                worker_names: None,
             });
         };
 
@@ -174,6 +239,7 @@ pub async fn handle_session(
         allow_function_registration: auth.allow_function_registration,
         context: auth.context,
         function_registration_prefix: auth.function_registration_prefix,
+        worker_names: auth.worker_names,
     })
 }
 
@@ -227,6 +293,109 @@ mod tests {
         .expect("authenticates");
         assert_eq!(auth.allowed_functions, vec!["orders::create".to_string()]);
         assert!(!auth.allow_function_registration);
+    }
+
+    fn session(namespaces: &[&str], worker_names: Option<&[&str]>) -> Session {
+        crate::workers::observability::metrics::ensure_default_meter();
+        Session {
+            engine: Arc::new(Engine::new()),
+            config: Arc::new(WorkerManagerConfig::default()),
+            ip_address: "127.0.0.1".to_string(),
+            session_id: Uuid::new_v4(),
+            namespaces: namespaces
+                .iter()
+                .map(|namespace| (namespace.to_string(), vec!["*".to_string()]))
+                .collect(),
+            allowed_functions: vec![],
+            forbidden_functions: vec![],
+            allow_function_registration: true,
+            context: json!({}),
+            function_registration_prefix: None,
+            worker_names: worker_names.map(|names| names.iter().map(|n| n.to_string()).collect()),
+        }
+    }
+
+    /// `worker_names` absent or `null` limits nothing; a list, an empty one
+    /// included, is kept as given.
+    #[test]
+    fn an_auth_result_reads_worker_names() {
+        let read = |value: Value| {
+            serde_json::from_value::<AuthResult>(value)
+                .expect("decodes")
+                .worker_names
+        };
+        assert_eq!(read(json!({})), None);
+        assert_eq!(read(json!({ "worker_names": null })), None);
+        assert_eq!(read(json!({ "worker_names": [] })), Some(vec![]));
+        assert_eq!(
+            read(json!({ "worker_names": ["billing"] })),
+            Some(vec!["billing".to_string()])
+        );
+    }
+
+    /// A register is refused for a namespace outside the session's scope
+    /// first, then for a name outside its `worker_names`, matched exactly
+    /// against the name the engine stores. A session scoped to neither, and a
+    /// register that declares no name, are not refused for a name.
+    #[test]
+    fn register_refusal_follows_the_namespace_and_worker_name_grants() {
+        let code =
+            |session: &Session, data: Value| session.register_refusal(&data).map(|(code, _)| code);
+
+        let unscoped = session(&[], None);
+        assert_eq!(
+            code(&unscoped, json!({ "name": "anything", "namespace": "x" })),
+            None
+        );
+
+        let listed = session(&[], Some(&["billing", "audit"]));
+        assert_eq!(code(&listed, json!({ "name": "billing" })), None);
+        assert_eq!(code(&listed, json!({ "name": " bill\u{7}ing " })), None);
+        for name in ["Billing", "billing-2", "audit::billing"] {
+            assert_eq!(
+                code(&listed, json!({ "name": name })),
+                Some(WORKER_NAME_FORBIDDEN),
+                "{name}"
+            );
+        }
+        assert_eq!(code(&listed, json!({})), None);
+        assert_eq!(code(&listed, json!({ "name": " \u{1b} " })), None);
+        assert_eq!(
+            listed.register_refusal(&json!({ "name": "ops" })),
+            Some((
+                WORKER_NAME_FORBIDDEN,
+                "worker name 'ops' not allowed for this session (permitted: audit, billing)"
+                    .to_string()
+            ))
+        );
+
+        let none = session(&[], Some(&[]));
+        assert_eq!(
+            none.register_refusal(&json!({ "name": "billing" })),
+            Some((
+                WORKER_NAME_FORBIDDEN,
+                "worker name 'billing' not allowed for this session (permitted: none)".to_string()
+            ))
+        );
+        assert_eq!(code(&none, json!({})), None);
+
+        let scoped = session(&["orders"], Some(&["billing"]));
+        assert_eq!(
+            code(&scoped, json!({ "name": "billing", "namespace": "orders" })),
+            None
+        );
+        assert_eq!(
+            code(&scoped, json!({ "name": "ops", "namespace": "orders" })),
+            Some(WORKER_NAME_FORBIDDEN)
+        );
+        assert_eq!(
+            code(&scoped, json!({ "name": "billing" })),
+            Some(NAMESPACE_FORBIDDEN)
+        );
+        assert_eq!(
+            code(&scoped, json!({ "name": "ops", "namespace": "analytics" })),
+            Some(NAMESPACE_FORBIDDEN)
+        );
     }
 
     /// The removed fields log one warning, naming them and what gates event

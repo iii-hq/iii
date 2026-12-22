@@ -20,6 +20,7 @@ are mounted on every listener at `/ws/channels/{channel_id}`.
 - Restricting which functions a connected worker can invoke — combine `expose_functions` filters (operator-side) with `forbidden_functions` from `AuthResult` (per-session, hard deny).
 - Auditing, rate-limiting, or enriching every invocation — set `middleware_function_id` on the listener; the middleware decides whether to call the target and what to return.
 - Per-tenant or per-session namespace isolation — return `function_registration_prefix` from the auth function so every function this session registers (and every observer target it names) is transparently prefixed without the worker code knowing.
+- Binding worker names to a credential — return `worker_names` from the auth function; `engine::workers::register` refuses any name outside the list with `WORKER_NAME_FORBIDDEN` before it grants the name, and before a `worker_name_conflict: wait` claim waits.
 - Gating dynamic registration — wire `on_function_registration_function_id` or `on_observer_registration_function_id` to validate or rewrite registrations.
 
 ## Boundaries
@@ -83,7 +84,7 @@ iii.registerFunction(
 )
 ```
 
-`AuthResult` defaults: `allow_function_registration: true`. An event source is a function, so `allow_function_registration` and the function registration hook gate event sources too. Setting `function_registration_prefix` makes the engine transparently rewrite IDs in both directions; the worker SDK never sees the prefix.
+`AuthResult` defaults: `allow_function_registration: true`. An event source is a function, so `allow_function_registration` and the function registration hook gate event sources too. Setting `function_registration_prefix` makes the engine transparently rewrite IDs in both directions; the worker SDK never sees the prefix. Omitting `worker_names` (or returning `null`) leaves worker names unbound; `[]` allows no name.
 
 ## Middleware function
 

@@ -29,7 +29,7 @@ func TestJSONNamesMatchNode(t *testing.T) {
 		{"AuthInput", AuthInput{}, []string{"headers", "query_params", "ip_address"}},
 		{"AuthResult", AuthResult{}, []string{
 			"namespaces", "allowed_functions", "forbidden_functions", "allow_function_registration", "context",
-			"function_registration_prefix",
+			"function_registration_prefix", "worker_names",
 		}},
 		{"OnFunctionRegistrationInput", OnFunctionRegistrationInput{}, []string{
 			"function_id", "description", "metadata", "namespace", "context", "private", "observable", "args_format",
@@ -105,7 +105,8 @@ func TestAuthResultDecodesDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if r.Namespaces != nil || r.AllowedFunctions != nil || r.ForbiddenFunctions != nil ||
-		r.AllowFunctionRegistration != nil || r.Context != nil || r.FunctionRegistrationPrefix != "" {
+		r.AllowFunctionRegistration != nil || r.Context != nil || r.FunctionRegistrationPrefix != "" ||
+		r.WorkerNames != nil {
 		t.Fatalf("decoded {} = %+v, want the zero value", r)
 	}
 }
@@ -160,5 +161,33 @@ func mustUnmarshal(t *testing.T, raw string, v any) {
 	t.Helper()
 	if err := json.Unmarshal([]byte(raw), v); err != nil {
 		t.Fatalf("unmarshal %s: %v", raw, err)
+	}
+}
+
+func TestAuthResultWorkerNames(t *testing.T) {
+	var nilSlice []string
+	for _, tc := range []struct {
+		names *[]string
+		want  string
+	}{
+		{nil, `{}`},
+		{&nilSlice, `{"worker_names":null}`},
+		{&[]string{}, `{"worker_names":[]}`},
+		{&[]string{"billing"}, `{"worker_names":["billing"]}`},
+	} {
+		out, err := json.Marshal(AuthResult{WorkerNames: tc.names})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(out) != tc.want {
+			t.Errorf("AuthResult = %s, want %s", out, tc.want)
+		}
+	}
+	var r AuthResult
+	if err := json.Unmarshal([]byte(`{"worker_names":[]}`), &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.WorkerNames == nil || *r.WorkerNames == nil || len(*r.WorkerNames) != 0 {
+		t.Fatalf("decoded worker_names [] = %v, want a pointer to an empty slice", r.WorkerNames)
 	}
 }

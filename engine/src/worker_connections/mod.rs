@@ -885,6 +885,7 @@ mod tests {
             allow_function_registration: false,
             context: serde_json::json!({}),
             function_registration_prefix: None,
+            worker_names: None,
         };
         let worker = WorkerConnection::with_session(tx, session);
         assert_eq!(
