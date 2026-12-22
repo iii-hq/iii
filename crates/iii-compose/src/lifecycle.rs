@@ -617,10 +617,13 @@ async fn up_scoped(
                 })
             })
             .collect();
+        let mut outdated = starting.clone();
+        outdated.retain(|key| has_outdated_trust(ctx, key, records));
         let mut outcomes = futures::stream::iter(starting.into_iter().map(|key| {
             let shutdown = shutdown.clone();
             let start_operation_id = operation_id.clone();
             let unresolved = unresolved.get(&key).cloned();
+            let outdated = outdated.contains(&key);
             async move {
                 let began = Instant::now();
                 // An undelivered final page does not hold the start: the daemon log names it.
@@ -635,6 +638,16 @@ async fn up_scoped(
                         StartAttempt::Failed(error, None),
                         true,
                     );
+                }
+                if outdated
+                    && !matches!(
+                        crate::sandbox::stop_own_vm(ctx, &key).await,
+                        crate::sandbox::VmStop::None
+                    )
+                    && let Err(error) = await_name_release(ctx, &key).await
+                {
+                    let failed = StartAttempt::Failed(error, None);
+                    return (key, began.elapsed(), failed, false);
                 }
                 let outcome =
                     start_one_with_retries(ctx, &key, shutdown, Some(&start_operation_id)).await;
@@ -825,6 +838,7 @@ fn record_unconfirmed(
             last_error: None,
             sealed_run: None,
             last_sealed_run: None,
+            ceiling: None,
         });
     record.status = ChildStatus::Failed;
     record.last_error = Some(error.to_string());
@@ -843,6 +857,17 @@ pub(crate) fn record_of(ctx: &LifecycleCtx<'_>, child: &Child, status: ChildStat
         });
     }
     record
+}
+
+/// iii fx: whether container `key` last started with another trust than the file gives it now. Its
+/// VM keeps that trust, so no start reattaches to it.
+fn has_outdated_trust(
+    ctx: &LifecycleCtx<'_>,
+    key: &str,
+    records: &BTreeMap<String, ChildRecord>,
+) -> bool {
+    let record = records.get(key);
+    record.is_some_and(|record| crate::fx::trust::is_outdated(ctx.file, key, record))
 }
 
 /// The record of a supervisor attempt that failed: the supervisor retries, or marks the
@@ -880,6 +905,7 @@ fn record_start_failure(
             last_error: None,
             sealed_run: None,
             last_sealed_run: None,
+            ceiling: None,
         });
     record.status = ChildStatus::Failed;
     record.last_error = Some(error.to_string());
@@ -1087,8 +1113,9 @@ async fn restart_one_scoped(
     // it stays failed, and the new one never starts.
     let unresolved = match stop {
         Stop::Unconfirmed(failure) => Some(sealed_refusal(key, failure)),
-        // An undelivered final page does not hold the start: the daemon log names it.
-        Stop::Absent if holds_unconfirmed_stop(records.get(key)) => {
+        // An undelivered final page does not hold the start: the daemon log names it. A
+        // supervised retry does not settle: its preflight waits for the boot, and is retried.
+        Stop::Absent if retry.is_none() && holds_unconfirmed_stop(records.get(key)) => {
             let boot = records
                 .get(key)
                 .and_then(|record| record.sealed_run.clone());
@@ -1100,6 +1127,10 @@ async fn restart_one_scoped(
         Stop::Absent | Stop::Stopped | Stop::Failed(_) => None,
     };
     let held = unresolved.is_some();
+    let mut earlier = match retry {
+        Some(_) => EarlierBoot::of(records.get(key)),
+        None => EarlierBoot::Settled,
+    };
     let (outcome, took) = if let Some(error) = unresolved {
         (StartAttempt::Failed(error, None), Duration::ZERO)
     } else {
@@ -1111,14 +1142,16 @@ async fn restart_one_scoped(
         //
         // The VM of a dead `iii call sandbox::start` stays up under the name. A supervised
         // retry has no release to wait for, as its command reattaches; a restart
-        // someone asked for, after an edit say, boots that VM anew. A sealed run never reattaches.
+        // someone asked for, after an edit say, boots that VM anew. A sealed run never
+        // reattaches, nor does a VM that booted with another trust than the file gives now.
         let sealed = ctx
             .file
             .containers
             .get(key)
             .is_some_and(|container| container.fx.sealed);
+        let outdated = has_outdated_trust(ctx, key, records);
         let released = async {
-            if retry.is_none() || sealed {
+            if retry.is_none() || sealed || outdated {
                 // A sealed start checks this stop again, before it goes on.
                 crate::sandbox::stop_own_vm(ctx, key).await;
             } else if crate::sandbox::own_vm_running(ctx, key).await.is_some() {
@@ -1146,8 +1179,14 @@ async fn restart_one_scoped(
         let started = Instant::now();
         // Public individual restarts finish their replacement. Preparation's explicit signal
         // instead drains the replacement, as daemon shutdown does, without dropping ownership.
-        let outcome =
-            start_one_attempt(ctx, key, Some(replacement_shutdown), Some(&operation_id)).await;
+        let outcome = start_one_attempt(
+            ctx,
+            key,
+            Some(replacement_shutdown),
+            Some(&operation_id),
+            &mut earlier,
+        )
+        .await;
         (outcome, started.elapsed())
     };
 
@@ -1181,6 +1220,11 @@ async fn restart_one_scoped(
             emit(&operation_id, key, "failed", &error.to_string()).await;
             if retry.is_some() {
                 record_supervised_failure(records, key, &error);
+                if earlier == EarlierBoot::NoFinalEvidence
+                    && let Some(record) = records.get_mut(key)
+                {
+                    record.last_error = Some(format!("{error}; {NO_FINAL_EVIDENCE}"));
+                }
             } else if held {
                 record_unconfirmed(records, key, &error);
             } else {
@@ -1594,8 +1638,9 @@ async fn start_one_with_retries(
         .get(key)
         .map(|container| container.restart.clone())
         .unwrap_or_default();
+    let mut earlier = EarlierBoot::Settled;
     let (mut error, mut run) =
-        match start_one_attempt(ctx, key, shutdown.clone(), operation_id).await {
+        match start_one_attempt(ctx, key, shutdown.clone(), operation_id, &mut earlier).await {
             StartAttempt::Failed(error, run)
                 if retries_start_failure(restart_config.condition, &error) =>
             {
@@ -1620,7 +1665,7 @@ async fn start_one_with_retries(
         }
 
         let began = Instant::now();
-        match start_one_attempt(ctx, key, shutdown.clone(), operation_id).await {
+        match start_one_attempt(ctx, key, shutdown.clone(), operation_id, &mut earlier).await {
             StartAttempt::Ready {
                 record,
                 child,
@@ -1640,6 +1685,10 @@ async fn start_one_with_retries(
             StartAttempt::Failed(next_error, next_run) => {
                 error = next_error;
                 run = next_run.or(run);
+            }
+            // iii fx: `error` holds the boot that an earlier attempt left.
+            StartAttempt::Interrupted(next_run) if earlier == EarlierBoot::MayRun => {
+                return StartAttempt::Failed(error, next_run.or(run));
             }
             StartAttempt::Interrupted(next_run) => {
                 return StartAttempt::Interrupted(next_run.or(run));
@@ -1665,6 +1714,9 @@ async fn start_one_with_retries(
                 .await;
         }
         if !wait_for_retry(&mut shutdown, delay).await {
+            if earlier == EarlierBoot::MayRun {
+                return StartAttempt::Failed(error, run);
+            }
             return StartAttempt::Interrupted(run);
         }
     }
@@ -1714,32 +1766,83 @@ async fn wait_for_retry(
     }
 }
 
+/// iii fx: what an earlier start left of a sealed boot whose stop was not confirmed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EarlierBoot {
+    /// No such boot, or an operation settled it.
+    Settled,
+    MayRun,
+    /// A retry found that it ended: its final evidence never came.
+    NoFinalEvidence,
+}
+
+/// The end of the `last_error` of a worker that a retry started, or tried to start, past a boot
+/// with no final evidence.
+const NO_FINAL_EVIDENCE: &str = "FX_SEAL_EVIDENCE_UNDELIVERED: an earlier run ended, but its \
+     final evidence was not delivered, as its stop was not confirmed, and it may hold a breach: \
+     look at the log of the worker";
+
+impl EarlierBoot {
+    /// What the `record` of a worker says, for a retry of the supervisor.
+    fn of(record: Option<&ChildRecord>) -> Self {
+        let error = record.and_then(|record| record.last_error.as_deref());
+        if holds_unconfirmed_stop(record) {
+            Self::MayRun
+        } else if error.is_some_and(|error| error.ends_with(NO_FINAL_EVIDENCE)) {
+            Self::NoFinalEvidence
+        } else {
+            Self::Settled
+        }
+    }
+}
+
+/// iii fx: `earlier` is what the attempts before left, and is set to what this attempt leaves. An
+/// attempt that fails before the adapter says that the boot ended keeps it in its error
+/// ([`boot_may_still_run`]).
 async fn start_one_attempt(
     ctx: &LifecycleCtx<'_>,
     key: &str,
     shutdown: Option<crate::shutdown::ShutdownSignal>,
     operation_id: Option<&str>,
+    earlier: &mut EarlierBoot,
 ) -> StartAttempt {
     let mut run = None;
-    match start_one_until_shutdown(ctx, key, shutdown, operation_id, &mut run).await {
-        Ok((record, child)) => StartAttempt::Ready {
-            record,
-            child: Box::new(child),
-            recovery: None,
-        },
-        Err(StartFailure::Failed(error)) => StartAttempt::Failed(error, run),
+    match start_one_until_shutdown(ctx, key, shutdown, operation_id, &mut run, earlier).await {
+        Ok((mut record, child)) => {
+            if *earlier == EarlierBoot::NoFinalEvidence {
+                record.last_error = Some(NO_FINAL_EVIDENCE.to_string());
+            }
+            StartAttempt::Ready {
+                record,
+                child: Box::new(child),
+                recovery: None,
+            }
+        }
+        Err(StartFailure::Failed(error)) => {
+            let error = if *earlier == EarlierBoot::MayRun {
+                boot_may_still_run(error)
+            } else {
+                error
+            };
+            if leaves_a_boot(&OpError::from(&error)) {
+                *earlier = EarlierBoot::MayRun;
+            }
+            StartAttempt::Failed(error, run)
+        }
         Err(StartFailure::Interrupted) => StartAttempt::Interrupted(run),
     }
 }
 
 /// iii fx: `run` is set to the run of a sealed start once it is ready, so that a start that fails
-/// after it still names its run.
+/// after it still names its run. `earlier` changes once the adapter says that no boot of an
+/// earlier start runs.
 async fn start_one_until_shutdown(
     ctx: &LifecycleCtx<'_>,
     key: &str,
     mut shutdown: Option<crate::shutdown::ShutdownSignal>,
     operation_id: Option<&str>,
     run: &mut Option<iii_sandbox_contract::SealRun>,
+    earlier: &mut EarlierBoot,
 ) -> std::result::Result<(ChildRecord, Child), StartFailure> {
     macro_rules! wait_or_interrupt {
         ($future:expr) => {{
@@ -1779,7 +1882,12 @@ async fn start_one_until_shutdown(
     // iii fx: a sealed worker needs the engine Compose manages and an adapter that seals. A run
     // left from before goes first: a sealed run never reattaches.
     let seal_limits = if container.fx.sealed {
-        Some(wait_or_interrupt!(sealed_preflight(ctx, key))?)
+        let limits = wait_or_interrupt!(sealed_preflight(ctx, key))?;
+        if *earlier == EarlierBoot::MayRun {
+            report::daemon_line(&format!("{key}: {NO_FINAL_EVIDENCE}"), true);
+            *earlier = EarlierBoot::NoFinalEvidence;
+        }
+        Some(limits)
     } else {
         None
     };
@@ -2059,7 +2167,9 @@ async fn start_one_until_shutdown(
     )
     .await?;
 
-    let record = record_of(ctx, &child, ChildStatus::Ready);
+    let mut record = record_of(ctx, &child, ChildStatus::Ready);
+    let ceiling = crate::fx::trust::ceiling(container, &ctx.file.fx.trusted_authors);
+    record.ceiling = Some(ceiling.as_str().to_string());
     Ok((record, child))
 }
 
@@ -2224,10 +2334,11 @@ fn leading_code(error: &str) -> Option<&str> {
     rest.split_once(':').map(|(code, _)| code)
 }
 
-/// iii fx: whether `record` holds a sealed stop that the adapter did not confirm.
+/// iii fx: whether `record` holds a sealed stop that the adapter did not confirm, also while a
+/// supervised retry is due or runs.
 pub(crate) fn holds_unconfirmed_stop(record: Option<&ChildRecord>) -> bool {
     record.is_some_and(|record| {
-        record.status == ChildStatus::Failed
+        matches!(record.status, ChildStatus::Failed | ChildStatus::Restarting)
             && record
                 .last_error
                 .as_deref()
@@ -2568,6 +2679,19 @@ async fn start_sealed_inner(
     let fx = user_env
         .get(crate::spawn::FX_ENV)
         .and_then(|value| serde_json::from_str(value).ok());
+    let config_override = container
+        .config_override
+        .as_ref()
+        .filter(|config_override| !config_override.is_null())
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|_| {
+            refused(Refusal::new(
+                START_REFUSED,
+                "the config_override does not convert to JSON",
+            ))
+        })?
+        .map(iii_sandbox_contract::ConfigOverride);
     let sealed = run::SealedStart {
         control: control.secret().clone(),
         namespace: ctx.project_namespace.to_string(),
@@ -2586,6 +2710,7 @@ async fn start_sealed_inner(
         config_references: crate::fx::seal::config_refs::operator_references(
             container.config_override.as_ref(),
         ),
+        config_override,
         host_runs_vms: crate::fx::boundary::host_vm().is_ok(),
     };
     let transport = std::sync::Arc::new(sealed_transport(ctx, key));
@@ -3972,6 +4097,7 @@ containers:
                     last_error: Some(format!("{STOP_UNCONFIRMED}: the stop was not confirmed")),
                     sealed_run: Some(exact_boot()),
                     last_sealed_run: None,
+                    ceiling: None,
                 },
             )])
         };
@@ -4093,6 +4219,7 @@ containers:
             last_error: None,
             sealed_run: None,
             last_sealed_run: None,
+            ceiling: None,
         };
         let failed = |code| sealed_refusal("api", Refusal::new(code, "the attempt failed"));
 
@@ -4129,6 +4256,7 @@ containers:
             last_error: Some(error),
             sealed_run: None,
             last_sealed_run: None,
+            ceiling: None,
         };
         let refusal =
             |code, reason: String| sealed_refusal("api", Refusal::new(code, reason)).to_string();
@@ -4171,6 +4299,7 @@ containers:
             last_error: Some(error),
             sealed_run: None,
             last_sealed_run: None,
+            ceiling: None,
         };
         let refusal =
             |code, reason: String| sealed_refusal("api", Refusal::new(code, reason)).to_string();
@@ -4378,6 +4507,290 @@ containers:
         assert_eq!(runs, 1, "post_run ran for a boot that may still run");
     }
 
+    /// iii fx: the answer of the first sealed start names no run, so a boot of it may still run,
+    /// and then the adapter is gone. The retry fails before it can ask for that boot, and the
+    /// record still holds it: a `down` does not say `stopped`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_retry_keeps_the_boot_of_the_first_start() {
+        a_boot_is_held_after_its_first_start("1ms").await;
+    }
+
+    /// iii fx: as above, and compose shuts down while the start waits for its retry.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shutdown_in_a_backoff_keeps_the_boot_of_the_first_start() {
+        a_boot_is_held_after_its_first_start("60s").await;
+    }
+
+    /// The sealed `api`, with more `fields`, behind the adapter `sb`. The engine and the adapter
+    /// answer each call of its start, and it registers once sealed; `first` answers before them.
+    #[cfg(unix)]
+    async fn sealed_api(
+        fields: &str,
+        first: impl Fn(&str, &serde_json::Value) -> Option<serde_json::Value> + Send + Sync + 'static,
+    ) -> (SealedParts, tempfile::TempDir) {
+        use crate::sandbox::tests::{answered, not_found, refused, status};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let sealed = AtomicBool::new(false);
+        let mut parts = SealedParts::with_engine(move |function, data| {
+            if let Some(answer) = first(function, data) {
+                return answer;
+            }
+            match function {
+                "sandbox-libkrun::adapter::info" => sealing_adapter_info(),
+                "sandbox-libkrun::worker::status" if data["instance"] == 0 => {
+                    refused(iii_sandbox_contract::SandboxErrorCode::S504, 0)
+                }
+                "sandbox-libkrun::worker::status" => {
+                    answered(status(iii_sandbox_contract::State::Running, None, None))
+                }
+                "sandbox-libkrun::worker::start-sealed" => {
+                    sealed.store(true, Ordering::SeqCst);
+                    let run =
+                        json!({"vm_id": "v", "instance": 1, "seal_id": data["seal"]["seal_id"]});
+                    answered(json!({"run": run, "boundary": "vm"}))
+                }
+                "sandbox-libkrun::worker::seal-events" => answered(json!({
+                    "run": data["run"], "events": [], "next": data["after"], "dropped": 0,
+                })),
+                "engine::functions::list" => answered(json!({ "functions": [] })),
+                "engine::workers::list" if sealed.load(Ordering::SeqCst) => answered(json!({
+                    "workers": [{ "name": "api", "namespace": "shop" }]
+                })),
+                "engine::workers::list" => answered(json!({ "workers": [] })),
+                "configuration::migration-capabilities" => {
+                    answered(json!({ "source_priority_archive_revision": 1 }))
+                }
+                "configuration::migrate" => answered(json!({ "action": "missing" })),
+                "configuration::get" => {
+                    json!({ "error": { "code": "NOT_FOUND", "message": "none" } })
+                }
+                "configuration::set" => answered(json!({})),
+                "engine::fx::seal::events" => answered(json!({
+                    "state": "live", "cursor": data["page"]["next"], "breached": false,
+                })),
+                name if name.starts_with("engine::fx::seal::") => {
+                    answered(json!({ "state": "live", "breached": false }))
+                }
+                _ => not_found(),
+            }
+        })
+        .await;
+        // Not under /tmp: a sealed guest keeps it for itself.
+        let root = tempfile::Builder::new()
+            .prefix(".seal-retry-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .unwrap();
+        for (folder, name) in [("api", "api"), ("sb", "sandbox-libkrun")] {
+            std::fs::create_dir(root.path().join(folder)).unwrap();
+            std::fs::write(
+                root.path().join(folder).join("iii.worker.yaml"),
+                format!("name: {name}\nscripts: {{start: exit 1}}\n"),
+            )
+            .unwrap();
+        }
+        parts.file = ComposeFile::parse(
+            &format!(
+                "stop_timeout: 100ms\ncontainers:\n  sb: {{worker: path://./sb}}\n  api:\n    \
+                 worker: path://./api\n    start_after: [sb]\n    fx: {{sealed: true}}\n    \
+                 scripts: {{build: '', run: iii call sandbox::start}}\n    {fields}\n"
+            ),
+            root.path().join("worker-compose.yaml"),
+        )
+        .unwrap();
+        let control = crate::managed_engine::SealControl::for_tests(parts.dir.path());
+        parts.engine.set_seal_control(control);
+        (parts, root)
+    }
+
+    /// With a `delay` of 60 s, compose shuts down in the backoff after the first retry.
+    #[cfg(unix)]
+    async fn a_boot_is_held_after_its_first_start(delay: &str) {
+        use crate::fx::seal::checks::{ADAPTER_UNAVAILABLE, STOP_UNCONFIRMED};
+        use crate::sandbox::tests::{answered, not_found};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let gone = std::sync::Arc::new(AtomicBool::new(false));
+        let retried = std::sync::Arc::new(AtomicBool::new(false));
+        let (goes, retries) = (gone.clone(), retried.clone());
+        let fields = format!(
+            "restart: {{condition: on-failure, max_attempts: 2, delay: {delay}, max_delay: 60s}}"
+        );
+        let (parts, _root) = sealed_api(&fields, move |function, _| {
+            if !function.starts_with("sandbox-libkrun::") {
+                return None;
+            }
+            if goes.load(Ordering::SeqCst) {
+                retries.store(true, Ordering::SeqCst);
+                return Some(not_found());
+            }
+            (function == "sandbox-libkrun::worker::start-sealed").then(|| {
+                goes.store(true, Ordering::SeqCst);
+                answered(serde_json::json!({ "run": null }))
+            })
+        })
+        .await;
+        let ctx = parts.ctx();
+        let (mut children, mut records) = (Children::new(), BTreeMap::new());
+
+        let shuts_down = delay == "60s";
+        let shutdown = async {
+            while shuts_down && !retried.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if shuts_down {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                parts.shutdown.cancel();
+            }
+        };
+        let up = async {
+            let result = up(&ctx, &mut children, &mut records, None, "up".into()).await;
+            // In the backoff: the start went on until the shutdown.
+            assert_eq!(parts.shutdown.signal().requested(), shuts_down);
+            result
+        };
+        let (result, ()) = tokio::join!(up, shutdown);
+
+        assert!(gone.load(Ordering::SeqCst), "no sealed start: {result:?}");
+        if !shuts_down {
+            let api = |container: &&ContainerResult| container.container == "api";
+            let error = result.containers.iter().find(api).unwrap().error.as_ref();
+            assert_eq!(error.unwrap().code, ADAPTER_UNAVAILABLE, "{result:?}");
+        }
+        assert!(holds_unconfirmed_stop(records.get("api")), "{records:?}");
+        let down = down(&ctx, &mut children, &mut records, None, "down".into()).await;
+        assert_eq!(down.status, OpStatus::Failed, "{down:?}");
+        let error = down.primary_error.as_ref().unwrap();
+        assert_eq!(error.code, STOP_UNCONFIRMED, "{down:?}");
+    }
+
+    /// iii fx: a retry that starts the worker again after a boot whose stop was not confirmed
+    /// says that the final evidence of that boot never came: in the daemon log, and in the record
+    /// of the new run, also when another retry failed between.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_retry_past_a_held_boot_names_its_missing_evidence() {
+        use crate::fx::seal::checks::EVIDENCE_UNDELIVERED;
+        use crate::sandbox::tests::{answered, not_found};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        for supervised in [false, true] {
+            let starts = AtomicU32::new(0);
+            let fields = "restart: {condition: on-failure, max_attempts: 3, delay: 1ms}";
+            let (parts, _root) = sealed_api(fields, move |function, _| match function {
+                // No run in the answer: a boot of it may still run.
+                "sandbox-libkrun::worker::start-sealed"
+                    if !supervised && starts.fetch_add(1, Ordering::SeqCst) == 0 =>
+                {
+                    Some(answered(serde_json::json!({ "run": null })))
+                }
+                "engine::fx::seal::arm"
+                    if supervised && starts.fetch_add(1, Ordering::SeqCst) == 0 =>
+                {
+                    Some(not_found())
+                }
+                _ => None,
+            })
+            .await;
+            let ctx = parts.ctx();
+            let (mut children, mut records) = (Children::new(), BTreeMap::new());
+            let mut errors = Vec::new();
+            let start = async {
+                if !supervised {
+                    up(&ctx, &mut children, &mut records, None, "up".into()).await;
+                    return;
+                }
+                records = held_stop(None);
+                records.get_mut("api").unwrap().status = ChildStatus::Restarting;
+                for attempt in 1..=2 {
+                    let name = "supervisor:api".to_string();
+                    restart_one_scoped(
+                        &ctx,
+                        &mut children,
+                        &mut records,
+                        "api",
+                        name,
+                        None,
+                        Some((attempt, 2)),
+                        true,
+                    )
+                    .await;
+                    errors.push(records["api"].last_error.clone().unwrap_or_default());
+                }
+            };
+            let ((), lines) = crate::report::capture_daemon_lines(start).await;
+            let api = &records["api"];
+            assert_eq!(api.status, ChildStatus::Ready, "{api:?} {lines:?}");
+            let named = lines
+                .iter()
+                .filter(|line| line.contains(EVIDENCE_UNDELIVERED));
+            assert_eq!(named.count(), 1, "{lines:?}");
+            let error = api.last_error.as_deref().unwrap_or_default();
+            assert!(error.starts_with(EVIDENCE_UNDELIVERED), "{api:?}");
+            if supervised {
+                assert!(errors[0].len() > error.len(), "{errors:?}");
+                assert!(errors[0].ends_with(error), "{errors:?}");
+            }
+            children["api"].stop(Duration::ZERO).await;
+        }
+    }
+
+    /// iii fx: the `config_override` of a sealed start goes to the engine in the seal's `arm`,
+    /// with no key for none. No configuration call has it as a field, or the control token.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sealed_start_gives_its_override_to_the_arm_only() {
+        use serde_json::json;
+        for (fields, expected) in [
+            (
+                "config_override: {token: mine}",
+                Some(json!({"token": "mine"})),
+            ),
+            ("", None),
+        ] {
+            let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = calls.clone();
+            let (parts, _root) = sealed_api(fields, move |function, data| {
+                seen.lock()
+                    .unwrap()
+                    .push((function.to_string(), data.clone()));
+                (function == "configuration::get").then(|| {
+                    crate::sandbox::tests::answered(
+                        json!({"value": {"port": 1, "token": "stored"}}),
+                    )
+                })
+            })
+            .await;
+            let ctx = parts.ctx();
+            let (mut children, mut records) = (Children::new(), BTreeMap::new());
+            up(&ctx, &mut children, &mut records, None, "up".into()).await;
+            assert_eq!(records["api"].status, ChildStatus::Ready, "{records:?}");
+            children["api"].stop(Duration::ZERO).await;
+
+            let secret = ctx
+                .engine
+                .seal_control()
+                .unwrap()
+                .secret()
+                .as_str()
+                .to_owned();
+            let calls = calls.lock().unwrap();
+            let mut arms = calls
+                .iter()
+                .filter(|(name, _)| name == "engine::fx::seal::arm");
+            let (_, arm) = arms.next().expect("an arm");
+            assert_eq!(arm.get("config_override"), expected.as_ref());
+            for (name, data) in calls.iter() {
+                let control = name.starts_with("engine::fx::seal::");
+                assert_eq!(data.to_string().contains(&secret), control, "{name}");
+                if name == "configuration::set" {
+                    let keys: Vec<_> = data.as_object().unwrap().keys().collect();
+                    assert_eq!(keys, ["flush", "id", "value"]);
+                }
+            }
+        }
+    }
+
     /// iii fx: the preflight stops an earlier run that is running, and goes on only once the
     /// adapter confirms that stop. A stop answered with a run that has not ended goes no further.
     #[tokio::test]
@@ -4547,6 +4960,7 @@ containers:
                 )),
                 sealed_run: boot,
                 last_sealed_run: None,
+                ceiling: None,
             },
         )])
     }

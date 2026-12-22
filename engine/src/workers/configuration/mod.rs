@@ -20,6 +20,8 @@ pub mod structs;
 
 #[cfg(test)]
 mod injection_tests;
+#[cfg(test)]
+mod override_tests;
 
 pub use self::configuration::ConfigurationWorker;
 pub use self::sealed_entries::SEALED_ENTRIES;

@@ -74,6 +74,7 @@ pub struct HostCoverage {
     /// each line of their `last`, and the newest total.
     summaries: Option<Snapshot>,
     note: Option<String>,
+    lost: Option<String>,
 }
 
 impl HostCoverage {
@@ -138,6 +139,7 @@ impl HostCoverage {
             outside: BTreeSet::new(),
             summaries: None,
             note: None,
+            lost: None,
         })
     }
 
@@ -159,19 +161,15 @@ impl HostCoverage {
     /// Data that the tool accepts, and that a later step fails on, stays
     /// pending: the `last` of the next good snapshot has it.
     pub fn add(&mut self, archives: &[(Archive, Vec<u8>)]) -> Option<Snapshot> {
-        self.note = None;
+        // What is left out for good, and why the rest waits for the next snapshot.
         let mut notes = Vec::new();
-        let mut stopped = false;
+        let mut later = None;
         for (archive, bytes) in archives {
             if archive.seq <= self.taken {
                 continue;
             }
             if let Err(why) = check(archive, bytes) {
-                notes.push(format!(
-                    "archive {}: {why}; it stays in the VM for the next snapshot",
-                    archive.seq
-                ));
-                stopped = true;
+                later = Some(format!("archive {}: {why}", archive.seq));
                 break;
             }
             match self.take(archive.seq, bytes, &mut notes) {
@@ -181,22 +179,19 @@ impl HostCoverage {
                     notes.push(note);
                 }
                 Err(Failure::Host(note)) => {
-                    notes.push(format!(
-                        "archive {}: {note}; it stays in the VM for the next snapshot",
-                        archive.seq
-                    ));
-                    stopped = true;
+                    later = Some(format!("archive {}: {note}", archive.seq));
                     break;
                 }
             }
         }
         let pending =
             !self.pending.is_empty() || self.exports.is_some() || self.summaries.is_some();
-        let snapshot = if stopped {
+        let snapshot = if let Some(why) = &mut later {
+            why.push_str("; it stays in the VM for the next snapshot");
             None
         } else if !pending {
             if notes.is_empty() {
-                notes.push("no new data since the last good snapshot".to_string());
+                later = Some("no new data since the last good snapshot".to_string());
             }
             None
         } else {
@@ -205,11 +200,15 @@ impl HostCoverage {
                 Tool::Llvm => Ok(self.llvm(&mut notes)),
                 Tool::V8 | Tool::CoveragePy => Ok(self.summaries.take().unwrap_or_default()),
             };
-            done.map_err(|note| notes.push(note)).ok()
+            done.map_err(|failure| match failure {
+                Failure::Rejected(note) => notes.push(note),
+                Failure::Host(note) => later = Some(note),
+            })
+            .ok()
         };
-        if !notes.is_empty() {
-            self.note = Some(notes.join("; "));
-        }
+        self.lost = (!notes.is_empty()).then(|| notes.join("; "));
+        notes.extend(later);
+        self.note = (!notes.is_empty()).then(|| notes.join("; "));
         snapshot
     }
 
@@ -222,6 +221,11 @@ impl HostCoverage {
     /// Why the last [`HostCoverage::add`] gave `None`, or left an archive out.
     pub fn note(&self) -> Option<&str> {
         self.note.as_deref()
+    }
+
+    /// The part of [`HostCoverage::note`] on data that no later snapshot has.
+    pub fn lost(&self) -> Option<&str> {
+        self.lost.as_deref()
     }
 
     /// The snapshot of `last` and `total`, with the text of each file that
@@ -345,18 +349,21 @@ impl HostCoverage {
     }
 
     /// The Go snapshot of the pending folders: the profile of the check of
-    /// the one folder, or else of all of them.
-    fn go(&mut self, notes: &mut Vec<String>) -> Result<Snapshot, String> {
+    /// the one folder, or else of all of them. After a [`Failure::Host`], they stay pending.
+    fn go(&mut self, notes: &mut Vec<String>) -> Result<Snapshot, Failure> {
         let newest = self.pending.last().cloned().unwrap_or_default();
         let mut profile = newest.join("profile.txt");
         if self.pending.len() > 1 || !profile.exists() {
             profile = newest.join("pending.txt");
             let _ = fs::remove_file(&profile);
             self.textfmt(&self.pending, &profile)
-                .map_err(Failure::into_note)?;
+                .map_err(|failure| Failure::Host(failure.into_note()))?;
         }
         let Ok(bytes) = fs::read(&profile) else {
-            return Err(format!("go tool covdata wrote no {}", profile.display()));
+            return Err(Failure::Host(format!(
+                "go tool covdata wrote no {}",
+                profile.display()
+            )));
         };
         let text = String::from_utf8_lossy(&bytes).into_owned();
         let bounds = Bounds {
@@ -369,8 +376,9 @@ impl HostCoverage {
         // read it again.
         let lines = go_lines_in(&text, &self.module, &bounds, &mut self.go_totals, notes);
         self.pending.clear();
-        let (last, total) =
-            lines.map_err(|error| format!("its Go coverage is left out: {error:#}"))?;
+        let (last, total) = lines.map_err(|error| {
+            Failure::Rejected(format!("its Go coverage is left out: {error:#}"))
+        })?;
         Ok(self.render(&last, &total, notes))
     }
 

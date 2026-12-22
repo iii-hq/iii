@@ -112,6 +112,10 @@ pub struct ChildRecord {
         skip_serializing_if = "Option::is_none"
     )]
     pub last_sealed_run: Option<iii_sandbox_contract::SealRun>,
+    /// iii fx: the ceiling of the grade that the child started with ([`crate::fx::trust`]).
+    /// `None` for a child that never became ready, and in state written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ceiling: Option<String>,
 }
 
 /// iii fx: [`ChildRecord::last_sealed_run`], or `None` when the stored value does not read, as
@@ -145,6 +149,7 @@ impl ChildRecord {
             last_error: None,
             sealed_run: None,
             last_sealed_run: None,
+            ceiling: None,
         }
     }
 
@@ -166,6 +171,7 @@ impl ChildRecord {
                 last_error: None,
                 sealed_run: None,
                 last_sealed_run: Some(run.run().clone()),
+                ceiling: None,
             },
         }
     }
@@ -498,6 +504,7 @@ mod reconcile_tests {
             last_error: Some("container 'mailer' was not ready after 2s".into()),
             sealed_run: None,
             last_sealed_run: None,
+            ceiling: None,
         };
         assert_eq!(reconcile(&never_ran), Reconciliation::Stopped);
         // A restart that failed reuses the stopped record, dead pid and all.
@@ -604,6 +611,7 @@ mod reconcile_tests {
             last_error: None,
             sealed_run: None,
             last_sealed_run: None,
+            ceiling: None,
         };
         let text = serde_json::to_string(&record).unwrap();
         assert_eq!(serde_json::from_str::<ChildRecord>(&text).unwrap(), record);

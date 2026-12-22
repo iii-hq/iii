@@ -1021,6 +1021,80 @@ async fn the_seal_control_calls_are_never_recorded() {
     assert!(engine.calls.events(0).events.is_empty());
 }
 
+/// The arm carries the control secret and the `config_override` of the operator. Neither is in
+/// the record, in a call to the middleware, in the logs or in an answer.
+#[tokio::test]
+async fn the_override_of_a_sealed_start_shows_nowhere() {
+    use crate::fx::seal::testing;
+    use crate::workers::{
+        engine_fn::EngineFunctionsWorker,
+        traits::Worker,
+        worker::{WorkerManagerConfig, rbac_session::Session},
+    };
+    let (_guard, logs) = crate::deprecation::test_support::capture_at(tracing::Level::TRACE);
+    let engine = on_engine();
+    testing::enable(&engine);
+    EngineFunctionsWorker::create(engine.clone(), None)
+        .await
+        .unwrap()
+        .register_functions(engine.clone());
+    let mut middleware = connect(&engine, "middleware");
+    engine
+        .router_msg(&middleware.worker, &register_message("test::middleware"))
+        .await
+        .expect("register");
+    let (tx, mut answers) = mpsc::channel::<Outbound>(16);
+    let compose = WorkerConnection::with_session(
+        tx,
+        Session {
+            engine: engine.clone(),
+            config: Arc::new(WorkerManagerConfig {
+                middleware_function_id: Some("test::middleware".into()),
+                ..Default::default()
+            }),
+            ip_address: "127.0.0.1".into(),
+            session_id: Uuid::new_v4(),
+            namespaces: Default::default(),
+            allowed_functions: vec!["engine::fx::seal::arm".into(), "configuration::set".into()],
+            forbidden_functions: vec![],
+            allow_function_registration: true,
+            context: json!({}),
+            function_registration_prefix: None,
+            fx_seal: None,
+        },
+    );
+    engine.worker_registry.register_worker(compose.clone());
+
+    let mut seal = testing::new_seal("shop", "api", None);
+    seal.config_override = Some(json!({"token": "of-the-run"}));
+    let frames = [("engine::fx::seal::arm", testing::arm_request(&seal))];
+    let mut shown = String::new();
+    for (function_id, data) in frames {
+        let frame = invoke_message(function_id, data, Some(Uuid::new_v4()));
+        engine.router_msg(&compose, &frame).await.expect("invoke");
+    }
+    let Message::InvocationResult { result, .. } = next_frame(&mut answers).await else {
+        panic!("no answer of the arm");
+    };
+    assert_eq!(result.expect("armed")["state"], "armed");
+    let mut unknown = testing::arm_request(&seal);
+    unknown["unknown"] = json!("of-the-run");
+    let refused = invoke_message("engine::fx::seal::arm", unknown, Some(Uuid::new_v4()));
+    engine.router_msg(&compose, &refused).await.expect("invoke");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while let Ok(frame) = answers.try_recv() {
+        shown += &format!("{frame:?}\n");
+    }
+    while let Ok(frame) = middleware.rx.try_recv() {
+        shown += &format!("{frame:?}\n");
+    }
+    shown += &format!("{:?}\n", engine.calls.events(0).events);
+    shown += &logs.contents();
+    for secret in [testing::secret().as_str(), "of-the-run"] {
+        assert!(!shown.contains(secret), "{shown}");
+    }
+}
+
 #[tokio::test]
 async fn a_call_through_an_observer_to_the_seal_control_is_never_recorded() {
     use crate::{
