@@ -82,6 +82,7 @@ effect.
 | A grant on vfat, msdos, exFAT, cifs/smb/smb2, ntfs/ntfs3 or any file system that runs in user space | Refused, read-only too: `S305` that names the file system type. |
 | A grant on overlayfs | Refused. |
 | Two grants on different devices | Counted as disjoint. A file system that shows one object under two devices (NFS mounted twice with `nosharecache`, 9p, ecryptfs, aufs) can hide an overlap. |
+| A writable grant on a folder with a SQLite database that programs of the host open | The worker can leave a `-journal` file there. When a program of the host opens the database later, some versions of SQLite (3.46.1 and the one of macOS, not 3.54.1) can then delete a file, also outside the folder. Give the database a folder of its own, and give a worker that you do not trust no writable grant on it. |
 | Live sealed runs with a writable grant | At most 128 per adapter (and 128 build writers). Further sealed starts are refused until runs end. |
 
 ### Files and output of a sealed worker
