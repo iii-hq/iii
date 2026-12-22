@@ -20,7 +20,9 @@ use regex::Regex;
 
 use crate::access::{Access, Places, access, parameters};
 use crate::deps::{Found, path_dependencies};
-use crate::lang::{Held, Id, Key, Lang, Library, Piece, Renames, Shapes, Site, Span};
+use crate::lang::{
+    Held, Id, Key, Lang, Library, Piece, Renames, Shapes, Site, Span, varied_constants,
+};
 use crate::schema::Modules;
 use crate::source::{
     Source, built, conditions, dependency_sources, in_test_code, sources, unsure_parts,
@@ -173,6 +175,9 @@ struct Scanner<'a> {
     roots: Vec<N<'a>>,
     /// The constants of each crate: the worker first, then each path dependency.
     constants: Vec<HashMap<String, String>>,
+    /// The Rust constants with another value in another build, with their crate:
+    /// the value is not known.
+    varied: HashSet<(usize, String)>,
     /// The crate of each file: an index in `constants`.
     crate_of: Vec<usize>,
     /// For each crate, the crates whose code its code can name: itself and
@@ -219,6 +224,7 @@ impl<'a> Scanner<'a> {
                 .map(|src| N::new(src.root(), &src.code))
                 .collect(),
             constants: vec![HashMap::new()],
+            varied: HashSet::new(),
             crate_of: vec![0; files.len()],
             sees: vec![HashSet::from([0])],
             places: None,
@@ -344,8 +350,14 @@ impl<'a> Scanner<'a> {
     /// other crates give it. A dependency's constant does not replace the worker's.
     fn constant(&self, file: usize, name: &str) -> Option<String> {
         let own = self.crate_of.get(file).copied().unwrap_or(0);
+        if self.varied.contains(&(own, name.to_string())) {
+            return None;
+        }
         if let Some(value) = self.constants.get(own).and_then(|c| c.get(name)) {
             return Some(value.clone());
+        }
+        if self.varied.iter().any(|(_, varied)| varied == name) {
+            return None;
         }
         let mut values = self.constants.iter().filter_map(|c| c.get(name));
         let first = values.next()?;
@@ -983,6 +995,10 @@ pub(crate) fn scan(
                         .insert(s.crate_of[file]);
                 }
             }
+        }
+        if lang == Lang::Rust {
+            let names = varied_constants(root).into_iter();
+            s.varied.extend(names.map(|name| (s.crate_of[file], name)));
         }
         for (name, value) in lang.constants(root) {
             if s.constants[s.crate_of[file]]

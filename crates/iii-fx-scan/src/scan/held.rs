@@ -675,7 +675,7 @@ impl<'a> Search<'_, 'a> {
         let at = binding.at();
         match binding {
             // `#[cfg(unix)] let f = a; #[cfg(windows)] let f = b;`
-            Binding::Value(source) if of_some_builds(source) => return None,
+            Binding::Value(source) if let_of(source).is_some_and(sometimes) => return None,
             Binding::Value(source) => self.function(file, source)?,
             Binding::Parameter(parameter) => {
                 for (from, argument) in self.arguments(file, parameter)? {
@@ -963,9 +963,19 @@ impl<'a> Search<'_, 'a> {
             None => return self.named_item(file, node),
         };
         let at = binding.at();
+        let mut item = false;
         let mut sources = Vec::new();
         match binding {
-            Binding::Value(source) | Binding::Part(source) => sources.push((file, source)),
+            Binding::Value(source) | Binding::Part(source) => {
+                sources.push((file, source));
+                let (others, or_item) = self.other_values(node, source)?;
+                sources.extend(others.into_iter().map(|other| (file, other)));
+                if or_item {
+                    item = self.named_item(file, node)?;
+                    let found = self.definitions(file, node);
+                    self.code.extend(found);
+                }
+            }
             Binding::Parameter(parameter) => {
                 let function = enclosing_item(node)?;
                 let written = parameter.field("type")?;
@@ -982,7 +992,7 @@ impl<'a> Search<'_, 'a> {
         let later = self.later_values(node, at)?;
         let later = later.into_iter().map(|value| (file, value));
         sources.extend(later.filter(|&(from, value)| !self.is_handler(from, value)));
-        self.sources(sources)
+        self.sources(sources).map(|found| found || item)
     }
 
     /// Adds the ones of `sources` that have a function: whether there is one.
@@ -1060,8 +1070,44 @@ impl<'a> Search<'_, 'a> {
 
     /// What binds the name `node` where it is; None for a name that is no local one.
     fn binding(&self, node: N<'a>) -> Option<Binding<'a>> {
+        self.binding_around(node, node)
+    }
+
+    /// The values that the name `node` has in other builds than the one of `source`:
+    /// `a` of `#[cfg(unix)] let c = a; #[cfg(windows)] let c = b;`. With true when
+    /// a build can have no such `let`: the name is then the one of an item. None
+    /// when the scan does not know one of the values.
+    fn other_values(&self, node: N<'a>, source: N<'a>) -> Option<(Vec<N<'a>>, bool)> {
+        let mut out = Vec::new();
+        let mut last = source;
+        while let Some(own) = let_of(last).filter(|own| sometimes(*own)) {
+            let name = node.text();
+            let mut before = own.prev_sibling();
+            let mut found = None;
+            while let Some(one) = before.filter(|_| found.is_none()) {
+                if one.kind() == "let_declaration" {
+                    found = self.bound(one, &name).filter(|_| !of_tests(one));
+                }
+                before = one.prev_sibling();
+            }
+            last = match found.or_else(|| self.binding_around(node, own.parent()?)) {
+                Some(Binding::Value(other) | Binding::Part(other)) => other,
+                Some(_) => return None,
+                None => return Some((out, true)),
+            };
+            // `let mut c = a; c = b;` before the other `let`
+            if let_of(last).is_some_and(|before| can_change(before, own, &name)) {
+                return None;
+            }
+            out.push(last);
+        }
+        Some((out, false))
+    }
+
+    /// What binds the name `node`, out of the node `below` around it.
+    fn binding_around(&self, node: N<'a>, below: N<'a>) -> Option<Binding<'a>> {
         let name = node.text();
-        let mut below = node;
+        let mut below = below;
         while let Some(scope) = below.parent() {
             let inside = |field: &str| scope.field(field).is_some_and(|part| within(node, part));
             let before = |one: N| one.end() <= node.start();
@@ -1358,14 +1404,25 @@ fn is_called_field(field: N) -> bool {
         .is_some_and(|p| p.is(&["parenthesized_expression", "unary_expression"]))
 }
 
-/// The `let` that gives a name the value `source`, also as a part of a tuple, is
-/// in some builds only: another build has another value.
-fn of_some_builds(source: N) -> bool {
+/// The code between the two `let` has the mutable variable `name` of the first one.
+fn can_change(first: N, second: N, name: &str) -> bool {
+    let mutable = |n: &N| n.kind() == "mutable_specifier";
+    let used = |n: N| {
+        n.kind() == "identifier"
+            && n.text() == name
+            && first.end() <= n.start()
+            && n.end() <= second.start()
+    };
+    first.walk().any(|n| mutable(&n)) && first.parent().is_some_and(|all| all.walk().any(used))
+}
+
+/// The `let` that gives a name the value `source`, also as a part of a tuple.
+fn let_of(source: N) -> Option<N> {
     let mut up = source.parent();
     while let Some(tuple) = up.filter(|p| p.kind() == "tuple_expression") {
         up = tuple.parent();
     }
-    up.is_some_and(|up| up.kind() == "let_declaration" && sometimes(up))
+    up.filter(|up| up.kind() == "let_declaration")
 }
 
 /// The last statement of a block in a normal build.

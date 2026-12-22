@@ -14,7 +14,7 @@ use anyhow::{Result, anyhow};
 use regex::Regex;
 
 use super::{Id, Key, Lang, Renamed, Renames, Site, TypeDefinition};
-use crate::source::{conditional, elements, in_test_code, of_tests, parse_rust};
+use crate::source::{conditional, elements, in_test_code, of_tests, parse_rust, sometimes};
 use crate::tree::{N, last_part, starts_upper, strip, text, unquote, within};
 use crate::value::{dict_set, effect_field, value_of};
 
@@ -106,12 +106,43 @@ pub(super) fn unwrap(node: Option<N>) -> Option<N> {
 }
 
 pub(super) fn constants(root: N) -> Vec<(String, String)> {
-    root.walk()
-        .filter(|node| node.is(&["const_item", "static_item"]) && !in_test_code(*node))
+    constant_items(root)
         .filter_map(|node| {
             unquote(node.field("value")).map(|value| (text(node.field("name")), value))
         })
         .collect()
+}
+
+/// The constants of a file that are not in test code.
+fn constant_items(root: N) -> impl Iterator<Item = N> {
+    root.walk()
+        .filter(|node| node.is(&["const_item", "static_item"]) && !in_test_code(*node))
+}
+
+/// The names of the constants that have another value in another build:
+/// `#[cfg(unix)] const ID: &str = "a"; #[cfg(windows)] const ID: &str = "b";`.
+pub(crate) fn varied_constants(root: N) -> HashSet<String> {
+    let mut all: HashMap<String, Vec<N>> = HashMap::new();
+    for node in constant_items(root) {
+        all.entry(text(node.field("name"))).or_default().push(node);
+    }
+    all.retain(|_, items| {
+        let other = |one: &N| text(one.field("value")) != text(items[0].field("value"));
+        items.iter().any(other) && items.iter().any(|one| of_some_builds(*one))
+    });
+    all.into_keys().collect()
+}
+
+/// The item, or a module around it, is in some normal builds only.
+fn of_some_builds(item: N) -> bool {
+    let mut up = Some(item);
+    while let Some(part) = up {
+        if part.kind().ends_with("_item") && sometimes(part) {
+            return true;
+        }
+        up = part.parent();
+    }
+    false
 }
 
 pub(super) fn function_name(node: N) -> Option<String> {

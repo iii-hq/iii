@@ -703,20 +703,9 @@ const LISTS: [&str; 8] = [
     "type_parameters",
 ];
 
-/// The nodes that start with another expression, as `a(b)`, `a[b]` and `a = b`.
-const STARTS_WITH_ANOTHER: [&str; 8] = [
-    "assignment_expression",
-    "binary_expression",
-    "call_expression",
-    "compound_assignment_expr",
-    "expression_statement",
-    "index_expression",
-    "range_expression",
-    "type_cast_expression",
-];
-
-/// An expression that is a whole statement: what is after it is another
-/// statement, also where the grammar reads one: `m! { .. } (save)(x)`.
+/// An expression that ends its statement: what is after it is another statement,
+/// also where the grammar reads one: `m! { .. } (save)(x)?`. Only a `.` or a `?`
+/// after it continues the statement (see [`first_statement`]).
 fn ends_statement(node: N) -> bool {
     match node.kind() {
         "macro_invocation" => {
@@ -751,11 +740,12 @@ fn is_of_tests<'a>(node: N<'a>, parent: Option<N<'a>>) -> bool {
             .collect();
         return cfg_test(&own) && is_read(node);
     }
-    // The part with the attribute, and the list that it is in.
+    // The part with the attribute, and the list that it is in. `m! { .. }` of
+    // `m! { .. } (save)(x)?` can have the attribute of the whole.
     let mut part = node;
     let mut list = parent;
     if ends_statement(node) {
-        while let Some(up) = list.filter(|up| up.is(&STARTS_WITH_ANOTHER) && part.starts(*up)) {
+        while let Some(up) = list.filter(|up| up.start() == node.start()) {
             part = up;
             list = up.parent();
         }
@@ -767,21 +757,36 @@ fn is_of_tests<'a>(node: N<'a>, parent: Option<N<'a>>) -> bool {
     if !can_be || !cfg_test(&own_attributes(part)) || !is_read(part) {
         return false;
     }
-    let of_block = !in_list || list.is_some_and(|list| list.kind() == "block");
-    if !of_block || !part.same(node) {
+    if in_list && list.is_some_and(|list| list.kind() != "block") {
         return true;
     }
-    // `m! { .. } (save)(x)` is two statements: the first one is its first node only.
-    let mut first = node;
-    while let Some(next) = first
-        .children()
-        .first()
-        .filter(|_| first.is(&STARTS_WITH_ANOTHER))
-    {
-        first = *next;
+    match first_statement(part) {
+        Some(first) => first.same(node),
+        None => true,
     }
-    let only = || node.kind() == "expression_statement" && node.named().len() == 1;
-    first.same(node) || !ends_statement(first) || only() && first.starts(node)
+}
+
+/// The first expression of `part`, a statement of the grammar, when rustc reads
+/// another statement after it. The kinds of the nodes around it do not say so:
+/// only the token after the first expression.
+fn first_statement(part: N) -> Option<N> {
+    let mut first = part;
+    while !ends_statement(first) {
+        first = *first.children().first()?;
+    }
+    let mut at = first;
+    while !at.same(part) {
+        let mut next = at.next_sibling();
+        while let Some(n) = next.filter(|n| n.is(&["line_comment", "block_comment"])) {
+            next = n.next_sibling();
+        }
+        match next.map(N::kind) {
+            None => at = at.parent()?,
+            Some("." | "?" | ";") => return None,
+            Some(_) => return Some(first),
+        }
+    }
+    None
 }
 
 /// The attributes before a part of a list.
@@ -822,13 +827,12 @@ pub(crate) fn built(node: N) -> Vec<N> {
         | "match_block"
         | "source_file" => all.iter().map(|n| n.kind()).collect(),
         kind if LISTS.contains(&kind) => all.iter().map(|n| n.kind()).collect(),
-        // Only the first one can be another statement than the rest.
-        kind if STARTS_WITH_ANOTHER.contains(&kind) => {
+        // The first one can be another statement than the rest.
+        _ => {
             let first = all.first().filter(|first| ends_statement(**first));
             let of_tests = first.is_some_and(|first| is_of_tests(*first, Some(node)));
             return all.into_iter().skip(usize::from(of_tests)).collect();
         }
-        _ => return all,
     };
     let marked = kinds.contains(&"attribute_item");
     if !marked && !kinds.iter().any(|kind| HOLDS_ATTRIBUTES.contains(kind)) {

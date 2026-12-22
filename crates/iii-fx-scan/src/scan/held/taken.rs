@@ -75,9 +75,6 @@ impl<'a> Search<'_, 'a> {
         }
         let at = binding.at();
         let source = match binding {
-            Binding::Value(source) | Binding::Part(source) if given && of_some_builds(source) => {
-                return None;
-            }
             Binding::Value(source) | Binding::Part(source) => source,
             Binding::Unknown(at) => {
                 let unread = given || self.binds_function(at, &node.text());
@@ -107,6 +104,13 @@ impl<'a> Search<'_, 'a> {
             }
         };
         self.taken(file, source, given)?;
+        let (others, or_item) = self.other_values(node, source)?;
+        for other in others {
+            self.taken(file, other, given)?;
+        }
+        if or_item {
+            self.taken_item(file, node, value, given)?;
+        }
         let Some(later) = self.later_values(node, at) else {
             // Something can put another function in it.
             return None;

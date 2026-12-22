@@ -252,6 +252,22 @@ fn the_statement_after_a_block_stays() {
             "(real)(x)",
             "*real(x)",
             "+ real(x)",
+            "(real)(x)?; 1",
+            "(real)(x).await; 1",
+            "(real)(x).await?; 1",
+            "(real)(x).f; 1",
+            "(real)(x).m(); 1",
+            "(real)(x).g::<u8>(1); 1",
+            "(real(x), 1).0",
+            "((real)(x)).await + 1",
+            "(real)(x).b as u8 > 1",
+            "(a)(real(x))?; 1",
+            "(a)(real(x)).await?; 1",
+            "(a).b::<u8>(real(x))",
+            "(a.b).c = real(x); 1",
+            "[real(x)].len(); 1",
+            "[1, 2].iter().for_each(|y| real(y)); 1",
+            "/* c */ (real)(x)?; 1",
         ] {
             cases.push(format!("T {first} {next}"));
         }
@@ -591,4 +607,116 @@ fn a_value_of_some_builds_is_never_lost() {
     let found = scan_of(handler, "1");
     let found = says_of(&found, "w::more");
     assert!(!found.is_empty(), "a handler: {found:?}");
+}
+
+/// Two `let` of one name under different `cfg`: the scan has the function of each.
+#[test]
+fn a_client_of_some_builds_has_the_function_of_each_build() {
+    let lets = [
+        "#[cfg(unix)] let c = Client::new(real); #[cfg(windows)] let c = Client::new(save);",
+        "#[cfg(windows)] let c = Client::new(save); #[cfg(unix)] let c = Client::new(real);",
+        "let c = Client::new(real); #[cfg(windows)] let c = Client::new(save);",
+        "#[cfg(unix)] let c = Client::new(real); #[cfg(windows)] let c = Client::new(save); \
+         #[cfg(wasm)] let c = Client::new(save);",
+        "let c = Client::new(real); { #[cfg(windows)] let c = Client::new(save); USE }",
+        "#[cfg(unix)] let (c, d) = (Client::new(real), 1); \
+         #[cfg(windows)] let (c, d) = (Client::new(save), 1);",
+    ];
+    for one in lets {
+        let with = |used: &str| match one.contains("USE") {
+            true => one.replace("USE", used),
+            false => format!("{one} {used}"),
+        };
+        let captured = "iii.register_function(\"w::more\", \
+                        RegisterFunction::new(move |x| c.send(x)));";
+        let more = format!("fn more() {{ {} }}", with(captured));
+        let found = scan_of(&more, "1");
+        let found = says_of(&found, "w::more");
+        assert_eq!(found, ["db::write"], "captured: {one}");
+
+        let held = format!(
+            "struct R {{ c: Client }}\n\
+             impl R {{ fn go(&self, x: In) -> Out {{ self.c.send(x) }} }}\n\
+             fn make() -> R {{ {} }}",
+            with("R { c }")
+        );
+        let found = says(&scan_of(&held, "r.go(x)")).join(" ");
+        assert_eq!(found, "db::write", "in a field: {one}");
+    }
+    // A build without the `let` has the function `real`.
+    let item = "fn more() { #[cfg(windows)] let real = save;\n\
+                iii.register_function(\"w::more\", RegisterFunction::new(real)); }";
+    assert_eq!(says_of(&scan_of(item, "1"), "w::more"), ["db::write"]);
+    for (kind, held) in [
+        ("fn(In) -> Out", "real"),
+        ("Box<dyn Fn(In) -> Out>", "Box::new(real)"),
+        ("Client", "Client::new(real)"),
+    ] {
+        for used in [
+            format!("R {{ f: {held} }}"),
+            format!("let g = {held}; R {{ f: g }}"),
+        ] {
+            let item = format!(
+                "struct R {{ f: {kind} }}\n\
+                 impl R {{ fn go(&self, x: In) -> Out {{ (self.f)(x) }} }}\n\
+                 fn make() -> R {{ #[cfg(windows)] let real = save; {used} }}"
+            );
+            let found = says(&scan_of(&item, "r.go(x)"));
+            // With `fn(In) -> Out` the scan says that it does not know the value.
+            let sound = found.contains(&"db::write") || found.contains(&"unread");
+            assert!(sound, "{kind}, {used}: {found:?}");
+        }
+    }
+}
+
+/// The scan does not know what the name has in another build.
+#[test]
+fn a_client_with_an_unknown_value_in_some_builds_is_unread() {
+    let last = "#[cfg(windows)] let c = Client::new(save);";
+    let used = "iii.register_function(\"w::more\", RegisterFunction::new(move |x| c.send(x)));";
+    for (parameters, before) in [
+        ("", "let mut c = Client::new(save); c = Client::new(real);"),
+        ("", "let mut c = Client::new(save); c.add(real);"),
+        ("", "let mut c = Client::new(save); { put(&mut c, real); }"),
+        ("c: Client", ""),
+    ] {
+        let more = format!("fn more({parameters}) {{ {before} {last} {used} }}");
+        let found = says_of(&scan_of(&more, "1"), "w::more");
+        assert!(found.contains(&"unread"), "{before}: {found:?}");
+    }
+}
+
+/// A constant with two values is not known: a build has the one or the other.
+#[test]
+fn a_constant_of_some_builds_is_not_known() {
+    let unix = "#[cfg(unix)] const ID: &str = \"db::write\";";
+    let windows = "#[cfg(windows)] const ID: &str = \"state::set\";";
+    let joined = "#[cfg(windows)] const ID: &str = concat!(\"state\", \"::set\");";
+    for items in [
+        format!("{unix} {windows}"),
+        format!("{windows} {unix}"),
+        format!("{unix} {joined}"),
+        format!("#[cfg(unix)] mod a {{ {unix} }} mod b {{ {windows} }}"),
+    ] {
+        let found = scan_of(&items, "iii.call(CallRequest::new(ID, x))");
+        let run: Vec<_> = (found.calls.iter())
+            .filter(|c| c.functions.iter().any(|one| one == "w::run"))
+            .map(|c| c.target.as_deref())
+            .collect();
+        assert_eq!(run, [None], "{items}");
+    }
+}
+
+/// Two constants with one name in two modules are not of two builds.
+#[test]
+fn a_constant_of_each_build_is_known() {
+    for items in [
+        "#[cfg(unix)] const ID: &str = \"db::write\"; #[cfg(windows)] const ID: &str = \"db::write\";",
+        "#[cfg(feature = \"x\")] const ID: &str = \"db::write\";",
+        "mod a { const ID: &str = \"a::b\"; } const ID: &str = \"db::write\";",
+        "#[cfg(not(test))] const ID: &str = \"db::write\"; #[cfg(test)] const ID: &str = \"state::set\";",
+    ] {
+        let found = scan_of(items, "iii.call(CallRequest::new(ID, x))");
+        assert_eq!(says(&found), ["db::write"], "{items}");
+    }
 }

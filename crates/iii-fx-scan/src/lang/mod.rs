@@ -20,7 +20,7 @@ pub(crate) use library::Library;
 pub(crate) use names::{Name, Renamed, Renames};
 pub(crate) use rust::{
     Piece, field_of_type, format_pieces, impl_of, impl_trait_path, impl_type, in_use,
-    is_value_name, named_type, shorthand, type_name, typed_field,
+    is_value_name, named_type, shorthand, type_name, typed_field, varied_constants,
 };
 
 use std::collections::HashSet;

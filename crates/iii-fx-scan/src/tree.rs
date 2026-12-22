@@ -107,11 +107,6 @@ impl<'a> N<'a> {
         self.node.has_error()
     }
 
-    /// The node is the first child of `parent`.
-    pub(crate) fn starts(self, parent: Self) -> bool {
-        self.node.parent() == Some(parent.node) && self.node.prev_sibling().is_none()
-    }
-
     /// The text of the node. An invalid UTF-8 byte becomes U+FFFD, as with
     /// Python's `decode(errors="replace")`.
     pub(crate) fn text(self) -> String {
