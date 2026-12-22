@@ -1071,8 +1071,9 @@ async fn restart_one_scoped(
     // it stays failed, and the new one never starts.
     let unresolved = match stop {
         Stop::Unconfirmed(failure) => Some(sealed_refusal(key, failure)),
-        // An undelivered final page does not hold the start: the daemon log names it.
-        Stop::Absent if holds_unconfirmed_stop(records.get(key)) => {
+        // An undelivered final page does not hold the start: the daemon log names it. A
+        // supervised retry does not settle: its preflight waits for the boot, and is retried.
+        Stop::Absent if retry.is_none() && holds_unconfirmed_stop(records.get(key)) => {
             let boot = records
                 .get(key)
                 .and_then(|record| record.sealed_run.clone());
@@ -1130,8 +1131,15 @@ async fn restart_one_scoped(
         let started = Instant::now();
         // Public individual restarts finish their replacement. Preparation's explicit signal
         // instead drains the replacement, as daemon shutdown does, without dropping ownership.
-        let outcome =
-            start_one_attempt(ctx, key, Some(replacement_shutdown), Some(&operation_id)).await;
+        let mut boot_left = retry.is_some() && holds_unconfirmed_stop(records.get(key));
+        let outcome = start_one_attempt(
+            ctx,
+            key,
+            Some(replacement_shutdown),
+            Some(&operation_id),
+            &mut boot_left,
+        )
+        .await;
         (outcome, started.elapsed())
     };
 
@@ -1578,8 +1586,9 @@ async fn start_one_with_retries(
         .get(key)
         .map(|container| container.restart.clone())
         .unwrap_or_default();
+    let mut boot_left = false;
     let (mut error, mut run) =
-        match start_one_attempt(ctx, key, shutdown.clone(), operation_id).await {
+        match start_one_attempt(ctx, key, shutdown.clone(), operation_id, &mut boot_left).await {
             StartAttempt::Failed(error, run)
                 if retries_start_failure(restart_config.condition, &error) =>
             {
@@ -1604,7 +1613,7 @@ async fn start_one_with_retries(
         }
 
         let began = Instant::now();
-        match start_one_attempt(ctx, key, shutdown.clone(), operation_id).await {
+        match start_one_attempt(ctx, key, shutdown.clone(), operation_id, &mut boot_left).await {
             StartAttempt::Ready {
                 record,
                 child,
@@ -1624,6 +1633,10 @@ async fn start_one_with_retries(
             StartAttempt::Failed(next_error, next_run) => {
                 error = next_error;
                 run = next_run.or(run);
+            }
+            // iii fx: `error` holds the boot that an earlier attempt left.
+            StartAttempt::Interrupted(next_run) if boot_left => {
+                return StartAttempt::Failed(error, next_run.or(run));
             }
             StartAttempt::Interrupted(next_run) => {
                 return StartAttempt::Interrupted(next_run.or(run));
@@ -1649,6 +1662,9 @@ async fn start_one_with_retries(
                 .await;
         }
         if !wait_for_retry(&mut shutdown, delay).await {
+            if boot_left {
+                return StartAttempt::Failed(error, run);
+            }
             return StartAttempt::Interrupted(run);
         }
     }
@@ -1698,32 +1714,46 @@ async fn wait_for_retry(
     }
 }
 
+/// iii fx: `boot_left` says whether a sealed boot of an earlier attempt may still run, and is set
+/// to what this attempt leaves. An attempt that fails before the adapter says that the boot ended
+/// keeps it in its error ([`boot_may_still_run`]).
 async fn start_one_attempt(
     ctx: &LifecycleCtx<'_>,
     key: &str,
     shutdown: Option<crate::shutdown::ShutdownSignal>,
     operation_id: Option<&str>,
+    boot_left: &mut bool,
 ) -> StartAttempt {
     let mut run = None;
-    match start_one_until_shutdown(ctx, key, shutdown, operation_id, &mut run).await {
+    match start_one_until_shutdown(ctx, key, shutdown, operation_id, &mut run, boot_left).await {
         Ok((record, child)) => StartAttempt::Ready {
             record,
             child: Box::new(child),
             recovery: None,
         },
-        Err(StartFailure::Failed(error)) => StartAttempt::Failed(error, run),
+        Err(StartFailure::Failed(error)) => {
+            let error = if *boot_left {
+                boot_may_still_run(error)
+            } else {
+                error
+            };
+            *boot_left = leaves_a_boot(&OpError::from(&error));
+            StartAttempt::Failed(error, run)
+        }
         Err(StartFailure::Interrupted) => StartAttempt::Interrupted(run),
     }
 }
 
 /// iii fx: `run` is set to the run of a sealed start once it is ready, so that a start that fails
-/// after it still names its run.
+/// after it still names its run. `boot_left` is cleared once the adapter says that no boot of an
+/// earlier start runs.
 async fn start_one_until_shutdown(
     ctx: &LifecycleCtx<'_>,
     key: &str,
     mut shutdown: Option<crate::shutdown::ShutdownSignal>,
     operation_id: Option<&str>,
     run: &mut Option<iii_sandbox_contract::SealRun>,
+    boot_left: &mut bool,
 ) -> std::result::Result<(ChildRecord, Child), StartFailure> {
     macro_rules! wait_or_interrupt {
         ($future:expr) => {{
@@ -1763,7 +1793,9 @@ async fn start_one_until_shutdown(
     // iii fx: a sealed worker needs the engine Compose manages and an adapter that seals. A run
     // left from before goes first: a sealed run never reattaches.
     let seal_limits = if container.fx.sealed {
-        Some(wait_or_interrupt!(sealed_preflight(ctx, key))?)
+        let limits = wait_or_interrupt!(sealed_preflight(ctx, key))?;
+        *boot_left = false;
+        Some(limits)
     } else {
         None
     };
@@ -2208,10 +2240,11 @@ fn leading_code(error: &str) -> Option<&str> {
     rest.split_once(':').map(|(code, _)| code)
 }
 
-/// iii fx: whether `record` holds a sealed stop that the adapter did not confirm.
+/// iii fx: whether `record` holds a sealed stop that the adapter did not confirm, also while a
+/// supervised retry is due or runs.
 pub(crate) fn holds_unconfirmed_stop(record: Option<&ChildRecord>) -> bool {
     record.is_some_and(|record| {
-        record.status == ChildStatus::Failed
+        matches!(record.status, ChildStatus::Failed | ChildStatus::Restarting)
             && record
                 .last_error
                 .as_deref()
@@ -4360,6 +4393,117 @@ containers:
         let runs = std::fs::read_to_string(working_dir.join("post_run"))
             .map_or(0, |text| text.lines().count());
         assert_eq!(runs, 1, "post_run ran for a boot that may still run");
+    }
+
+    /// iii fx: the answer of the first sealed start names no run, so a boot of it may still run,
+    /// and then the adapter is gone. The retry fails before it can ask for that boot, and the
+    /// record still holds it: a `down` does not say `stopped`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_retry_keeps_the_boot_of_the_first_start() {
+        a_boot_is_held_after_its_first_start("1ms").await;
+    }
+
+    /// iii fx: as above, and compose shuts down while the start waits for its retry.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shutdown_in_a_backoff_keeps_the_boot_of_the_first_start() {
+        a_boot_is_held_after_its_first_start("60s").await;
+    }
+
+    /// With a `delay` of 60 s, compose shuts down after the first start.
+    #[cfg(unix)]
+    async fn a_boot_is_held_after_its_first_start(delay: &str) {
+        use crate::fx::seal::checks::{ADAPTER_UNAVAILABLE, STOP_UNCONFIRMED};
+        use crate::sandbox::tests::{answered, not_found, refused};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let gone = std::sync::Arc::new(AtomicBool::new(false));
+        let goes = gone.clone();
+        let mut parts = SealedParts::with_engine(move |function, _| {
+            if function.starts_with("sandbox-libkrun::") && goes.load(Ordering::SeqCst) {
+                return not_found();
+            }
+            match function {
+                "sandbox-libkrun::adapter::info" => sealing_adapter_info(),
+                "sandbox-libkrun::worker::status" => {
+                    refused(iii_sandbox_contract::SandboxErrorCode::S504, 0)
+                }
+                "sandbox-libkrun::worker::start-sealed" => {
+                    goes.store(true, Ordering::SeqCst);
+                    answered(serde_json::json!({ "run": null }))
+                }
+                "engine::functions::list" => answered(serde_json::json!({ "functions": [] })),
+                "engine::workers::list" => answered(serde_json::json!({ "workers": [] })),
+                "configuration::migration-capabilities" => {
+                    answered(serde_json::json!({ "source_priority_archive_revision": 1 }))
+                }
+                "configuration::migrate" => answered(serde_json::json!({ "action": "missing" })),
+                "configuration::get" => {
+                    serde_json::json!({ "error": { "code": "NOT_FOUND", "message": "none" } })
+                }
+                name if name.starts_with("engine::fx::seal::") => {
+                    answered(serde_json::json!({ "state": "live", "breached": false }))
+                }
+                _ => not_found(),
+            }
+        })
+        .await;
+        // Not under /tmp: a sealed guest keeps it for itself.
+        let root = tempfile::Builder::new()
+            .prefix(".seal-retry-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .unwrap();
+        for (folder, name) in [("api", "api"), ("sb", "sandbox-libkrun")] {
+            std::fs::create_dir(root.path().join(folder)).unwrap();
+            std::fs::write(
+                root.path().join(folder).join("iii.worker.yaml"),
+                format!("name: {name}\nscripts: {{start: exit 1}}\n"),
+            )
+            .unwrap();
+        }
+        parts.file = ComposeFile::parse(
+            &format!(
+                "stop_timeout: 100ms\ncontainers:\n  sb: {{worker: path://./sb}}\n  api:\n    \
+                 worker: path://./api\n    start_after: [sb]\n    fx: {{sealed: true}}\n    \
+                 scripts: {{build: '', run: iii call sandbox::start}}\n    \
+                 restart: {{condition: on-failure, max_attempts: 1, delay: {delay}, \
+                 max_delay: 60s}}\n"
+            ),
+            root.path().join("worker-compose.yaml"),
+        )
+        .unwrap();
+        parts
+            .engine
+            .set_seal_control(crate::managed_engine::SealControl::for_tests(
+                parts.dir.path(),
+            ));
+        let ctx = parts.ctx();
+        let (mut children, mut records) = (Children::new(), BTreeMap::new());
+
+        let shuts_down = delay == "60s";
+        let shutdown = async {
+            while shuts_down && !gone.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if shuts_down {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                parts.shutdown.cancel();
+            }
+        };
+        let up = up(&ctx, &mut children, &mut records, None, "up".into());
+        let (result, ()) = tokio::join!(up, shutdown);
+
+        assert!(gone.load(Ordering::SeqCst), "no sealed start: {result:?}");
+        if !shuts_down {
+            let api = |container: &&ContainerResult| container.container == "api";
+            let error = result.containers.iter().find(api).unwrap().error.as_ref();
+            assert_eq!(error.unwrap().code, ADAPTER_UNAVAILABLE, "{result:?}");
+        }
+        assert!(holds_unconfirmed_stop(records.get("api")), "{records:?}");
+        let down = down(&ctx, &mut children, &mut records, None, "down".into()).await;
+        assert_eq!(down.status, OpStatus::Failed, "{down:?}");
+        let error = down.primary_error.as_ref().unwrap();
+        assert_eq!(error.code, STOP_UNCONFIRMED, "{down:?}");
     }
 
     /// iii fx: the preflight stops an earlier run that is running, and goes on only once the

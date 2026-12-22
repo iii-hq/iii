@@ -3595,6 +3595,58 @@ mod sealed_tests {
         );
     }
 
+    /// iii fx: a sealed boot that may still run stays held while the supervisor waits for the
+    /// next attempt, and after an attempt that the adapter does not answer: `down` then fails.
+    #[tokio::test]
+    async fn a_boot_that_may_still_run_is_held_during_a_backoff_and_a_retry() {
+        use crate::fx::seal::checks::{ADAPTER_UNAVAILABLE, START_REFUSED, STOP_UNCONFIRMED};
+        use crate::fx::seal::run::tests::Fake;
+        for retried in [false, true] {
+            let fake = Fake::new();
+            let (dir, project) = sealed_project(", restart: always", &fake).await;
+            // Compose manages this engine, and no adapter answers on it.
+            project
+                .engine
+                .set_seal_control(crate::managed_engine::SealControl::for_tests(dir.path()));
+            {
+                // As the attempt before left it: the adapter did not answer its sealed start.
+                let mut inner = project.inner.lock().await;
+                inner.children.remove("api");
+                let record = inner.state.containers.get_mut("api").unwrap();
+                record.status = ChildStatus::Restarting;
+                record.last_error = Some(format!(
+                    "container 'api': sealed start: {START_REFUSED}: no answer; \
+                     {STOP_UNCONFIRMED}: the boot may still run"
+                ));
+                let attempt = inner.restarts.attempts.entry("api".into()).or_default();
+                attempt.spent = 1;
+                attempt.due = Some(Instant::now());
+            }
+            if retried {
+                project.drive_restarts().await;
+                let inner = project.inner.lock().await;
+                let record = &inner.state.containers["api"];
+                assert_eq!(record.status, ChildStatus::Restarting, "{record:?}");
+                let error = record.last_error.as_deref().unwrap();
+                assert!(error.contains(ADAPTER_UNAVAILABLE), "{error}");
+                assert_eq!(inner.restarts.attempts["api"].spent, 2);
+                assert!(
+                    lifecycle::holds_unconfirmed_stop(Some(record)),
+                    "{record:?}"
+                );
+            }
+
+            let down = project.down(None, "down".into()).await;
+
+            assert_eq!(down.status, OpStatus::Failed, "retried {retried}: {down:?}");
+            let error = down.primary_error.as_ref().unwrap();
+            assert_eq!(error.code, STOP_UNCONFIRMED, "{down:?}");
+            let inner = project.inner.lock().await;
+            let record = &inner.state.containers["api"];
+            assert_eq!(record.status, ChildStatus::Failed, "{record:?}");
+        }
+    }
+
     /// iii fx: an adapter that does not answer `adapter::info`, down or restarting after a crash,
     /// is no permanent refusal: the supervisor tries the start again.
     #[tokio::test]
