@@ -78,6 +78,9 @@ pub enum DiagnosticCode {
     StoredValue,
     /// Only the stored configuration entry has this entry of a map: it places no grant.
     StoredEntry,
+    /// Only the stored configuration entry has this list, or other value that is not a map, where
+    /// a map must be.
+    StoredShape,
     /// The value is not a URL or `host:port`.
     NotAnAddress,
     /// The value names no port, and its scheme has no default one.
@@ -221,6 +224,12 @@ impl fmt::Display for Worded<'_> {
                 "only the stored configuration entry has {key} (written at run time, or left by \
                  an earlier start), so it gives no grant; to remove it, set {key} to null in \
                  config_override; to keep it, write it there"
+            ),
+            DiagnosticCode::StoredShape => write!(
+                f,
+                "the stored configuration entry gives {key} a value that is not a map (written at \
+                 run time, or left by an earlier start), so it gives no grant; to remove it, set \
+                 {key} to null in config_override"
             ),
             DiagnosticCode::NotAnAddress => write!(f, "{key} does not hold a URL or host:port"),
             DiagnosticCode::NoPort => write!(

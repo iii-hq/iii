@@ -77,7 +77,7 @@ impl Asks {
 
 /// Whether a problem with a place that the operator did not choose leaves the place out. The
 /// other problems refuse the start whoever chose it: a value that the worker can write
-/// (`StoredValue`, `StoredEntry`), a map with too many entries, a name that compose sets, a grant that the author may not ask for or that
+/// (`StoredValue`, `StoredEntry`, `StoredShape`), a map with too many entries, a name that compose sets, a grant that the author may not ask for or that
 /// reaches a protected path, a conflict between grants, and an `interface.json` that cannot be
 /// read. No `_` arm: a new code must choose.
 pub(super) fn leaves_out(code: &DiagnosticCode) -> bool {
@@ -97,6 +97,7 @@ pub(super) fn leaves_out(code: &DiagnosticCode) -> bool {
         | PathReserved { .. } => true,
         StoredValue
         | StoredEntry
+        | StoredShape
         | TooManyEntries
         | TooManyPlaces
         | KeyReserved
@@ -207,9 +208,7 @@ impl Places {
                 Some("set HOME in environment to an absolute path".to_string())
             }
             DiagnosticCode::KeyInList => None,
-            DiagnosticCode::ValueNotMap => {
-                Some("set it in config_override to a map of entries".to_string())
-            }
+            DiagnosticCode::ValueNotMap => Some("set it in config_override to a map".to_string()),
             _ => from.key().map(|key| to_open(key, asks)),
         };
         let effect = at.effect.clone().unwrap_or_default();

@@ -1800,7 +1800,13 @@ always refuses the start.
 
 A seal does not read lists. A key such as `peers.0.url` gives no grant when `peers` is a list, also
 when the type has a default: a list of the operator, or one that only the stored entry has, refuses
-the start with `FX_SEAL_NOT_COMPILED`. The place is left out when the package ships the list.
+the start with `FX_SEAL_NOT_COMPILED`. The place is left out when the package ships the list. For a
+list that only the stored entry has, set the key that holds it to null in `config_override`:
+`peers: null`.
+
+A map, a list, a number, or a boolean where the text of a key must be is not a key with no value: a
+value of the operator like this refuses the start, also when the type has a default. A key under a
+text, a number, or a boolean is not set: with `tls: false`, the key `tls.ca` has no value.
 
 A configuration key of an effect can have `*` as one of its parts, for each entry of a map:
 `buckets.*.endpoint_url`. The seal has one place for each entry of `buckets`: the value of the entry,
@@ -1812,6 +1818,7 @@ the place of another is left out. A message has the key of the entry, such as
 | ------------------------------------------------------------------------------ | ------------------------------------ |
 | No map, a map with no entry, or an entry that is null                          | No place, and no line                |
 | A value of the operator that is not a map, at the `*` or on the way to it      | `FX_SEAL_NOT_COMPILED`               |
+| An entry of the operator that is not a map, such as `a: "redis://..."`         | `FX_SEAL_NOT_COMPILED`, with its key |
 | An entry that only the stored configuration entry adds or takes away           | `FX_SEAL_NOT_COMPILED`, with its key |
 | More than 256 keys for one key with `*`                                        | `FX_SEAL_NOT_COMPILED`               |
 | Too many places for all the keys with `*` of a worker (32 MiB, with defaults)  | `FX_SEAL_NOT_COMPILED`               |

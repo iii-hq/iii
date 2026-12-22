@@ -8,7 +8,7 @@
 //! configuration. The list has the value of the compose file, or the default of
 //! the type. The check sees the value of the test (`test_host`, `test_folder`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -122,6 +122,66 @@ fn collect_leaves(config: &Json, path: &str, out: &mut Vec<(String, Json)>) {
     }
 }
 
+/// Why a key gives no text although a value is there. A reader never takes such a key for one with
+/// no value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WrongShape<'k> {
+    /// The key holds a map, a list, a number or a boolean.
+    NotText,
+    /// This part of the key holds a list, and the key is in it. Empty: the root.
+    InList(&'k str),
+}
+
+/// The values of a configuration by dotted key, as [`leaves`] reads them. The seal and the check
+/// read a key here, so both agree on which key has no value.
+pub struct Keys {
+    is_list: bool,
+    leaves: BTreeMap<String, Json>,
+    maps: BTreeSet<String>,
+}
+
+impl Keys {
+    pub fn new(config: &Json) -> Self {
+        let mut maps = BTreeSet::new();
+        collect_maps(config, "", &mut maps);
+        Self {
+            is_list: matches!(config, Json::Array(_)),
+            // Of two leaves with one key the last one counts.
+            leaves: leaves(config).into_iter().collect(),
+            maps,
+        }
+    }
+
+    /// The text at a dotted key. None when the key has no value: it is not there or is null, or
+    /// a part before it is a text, a number or a boolean, such as `tls: false` for `tls.ca`.
+    pub fn text_at<'k>(&self, dotted: &'k str) -> Result<Option<&str>, WrongShape<'k>> {
+        match self.leaves.get(dotted) {
+            Some(Json::String(text)) => return Ok(Some(text)),
+            Some(Json::Null) | None if !self.maps.contains(dotted) => {}
+            _ => return Err(WrongShape::NotText),
+        }
+        if self.is_list {
+            return Err(WrongShape::InList(""));
+        }
+        let is_list = |part: &&str| matches!(self.leaves.get(*part), Some(Json::Array(_)));
+        let mut parts = dotted.match_indices('.').map(|(dot, _)| &dotted[..dot]);
+        parts
+            .find(is_list)
+            .map_or(Ok(None), |part| Err(WrongShape::InList(part)))
+    }
+}
+
+/// The dotted key of each map in `config`, also of an empty one.
+fn collect_maps(config: &Json, path: &str, out: &mut BTreeSet<String>) {
+    for (key, value) in config.as_obj().into_iter().flatten() {
+        if let Json::Object(_) = value {
+            let dotted = format!("{path}{key}");
+            collect_maps(value, &format!("{dotted}."), out);
+            out.insert(dotted);
+        }
+    }
+}
+
 /// The part of a configuration key that stands for each entry of a map: `buckets.*.url`.
 const EACH: &str = "*";
 
@@ -134,7 +194,8 @@ pub enum EntryKey {
     /// The key of the entry: `buckets.photos.url`. It is read as it is written: a `*` in it is
     /// the name of an entry.
     Key(String),
-    /// This key holds a value that is not a map, so it has no entries.
+    /// This key holds a value that is not a map, where the map of a `*` or an entry of it must be.
+    /// Empty: the root.
     NotMap(String),
 }
 
@@ -189,7 +250,13 @@ fn collect_entries(
     out: &mut BTreeSet<EntryKey>,
 ) -> Result<(), TooManyEntries> {
     let Some((before, after)) = split_each(key) else {
-        out.insert(EntryKey::Key(format!("{path}{key}")));
+        out.insert(match (node, path.strip_suffix('.')) {
+            // Below a `*` the node is an entry, and an entry is a map.
+            (node, Some(entry)) if !matches!(node, Json::Object(_) | Json::Null) => {
+                EntryKey::NotMap(entry.to_string())
+            }
+            _ => EntryKey::Key(format!("{path}{key}")),
+        });
         return Ok(());
     };
     let mut maps = Vec::new();
@@ -258,17 +325,21 @@ fn values_under<'a>(
     }
 }
 
-/// The value of an env, or of a key of the configuration. `Json::Null` when none.
-pub fn value_at(given: &Given, what: &str, key: &Json) -> Json {
-    let Some(key) = key.as_str() else {
-        return Json::Null;
-    };
-    // The last one, as `dict(leaves(...))` keeps it.
-    leaves(given.part(what))
-        .into_iter()
-        .rev()
-        .find(|(path, _)| path == key)
-        .map_or(Json::Null, |(_, value)| value)
+/// The text of an env, or of a key of the configuration.
+fn text_of<'k>(
+    given: &Given,
+    keys: &Keys,
+    what: &str,
+    key: &'k str,
+) -> Result<Option<String>, WrongShape<'k>> {
+    if what != "env" {
+        return Ok(keys.text_at(key)?.map(str::to_string));
+    }
+    match given.env.as_obj().and_then(|env| env.get(key)) {
+        Some(Json::String(text)) => Ok(Some(text.clone())),
+        Some(Json::Null) | None => Ok(None),
+        Some(_) => Err(WrongShape::NotText),
+    }
 }
 
 /// What gives the place of an effect that is not fixed: `("env", key)` or `("config", key)`.
@@ -381,14 +452,14 @@ fn split_url(url: &str) -> Option<(String, Option<String>, Option<u16>)> {
 /// The places of a type whose configuration key has `*`: what the key of each entry gives, else
 /// the default of the type. The entries are those of the configuration that the worker under
 /// test gets: `test` over `real`. None when it has no entry. An entry with no value, of a type
-/// with no default, has no place. `read` makes the place of a value, or says why the value of a
-/// key gives none.
+/// with no default, has no place: its key is in the second list. `read` makes the place of a
+/// value, or says why the value of a key gives none.
 fn entry_places(
     effect: &Obj,
     real: &Given,
     test: &Given,
     read: impl Fn(&str, &Json) -> Result<Json, String>,
-) -> Result<Option<Vec<Json>>, String> {
+) -> Result<Option<(Vec<Json>, Vec<Json>)>, String> {
     let Some(key) = effect
         .get("config")
         .and_then(Json::as_str)
@@ -407,47 +478,71 @@ fn entry_places(
     if keys.is_empty() {
         return Ok(None);
     }
-    let given = Given {
-        env: Json::Null,
-        config,
-    };
+    let config = Keys::new(&config);
     let default = effect.get("default").unwrap_or(&Json::Null);
-    let mut places = Vec::new();
+    let (mut places, mut unset) = (Vec::new(), Vec::new());
     for key in keys {
         let key = match key {
             EntryKey::Key(key) => key,
             EntryKey::NotMap(key) => {
+                let at = match key.as_str() {
+                    "" => "its root".to_string(),
+                    key => format!("`{key}`"),
+                };
                 return Err(format!(
-                    "the configuration has no map at `{key}`, in the compose file or in the test"
+                    "the configuration has no map at {at}, in the compose file or in the test"
                 ));
             }
         };
-        let value = value_at(&given, "config", &Json::from(key.as_str()));
-        let value = if value.is_null() { default } else { &value };
+        let value = match config.text_at(&key) {
+            Ok(text) => text.map_or_else(|| default.clone(), Json::from),
+            // `read` says why a value that is not a text gives no place.
+            Err(WrongShape::NotText) => Json::Bool(false),
+            Err(WrongShape::InList(_)) => return Err(in_list(&key)),
+        };
         if value.is_null() {
+            unset.push(Json::from(key));
             continue;
         }
-        let place = read(&key, value)?;
+        let place = read(&key, &value)?;
         if !places.contains(&place) {
             places.push(place);
         }
     }
-    Ok(Some(places))
+    Ok(Some((places, unset)))
 }
 
-/// Whether the check knows a place of an effect. It knows none when a key gives the place, the
-/// key has no value in the compose file or in the test, and the type has no default. Nothing that
-/// the test sees is explained by such an effect, and no run proves it.
+/// Gives an effect the places of the entries of its key, and the keys of the entries with none.
+fn insert_entries(effect: &mut Obj, (places, unset): (Vec<Json>, Vec<Json>)) {
+    effect.insert("test_places".into(), Json::Array(places));
+    if !unset.is_empty() {
+        effect.insert("test_unset".into(), Json::Array(unset));
+    }
+}
+
+/// Whether the check knows each place of an effect. It does not when a key gives the place, the
+/// key has no value in the compose file or in the test, and the type has no default; for a key
+/// with `*`, when this is so for one entry. No run proves such an effect.
 pub fn resolved(effect: &Obj) -> bool {
-    if given_by(effect).is_none() {
-        return true;
+    unset_key(effect).is_none()
+}
+
+/// The key that keeps an effect from being [`resolved`]: `("env", "API_URL")`. For a key with
+/// `*`, the key of the first entry with no place, and how many more there are.
+pub fn unset_key(effect: &Obj) -> Option<(&'static str, String)> {
+    let (what, key) = given_by(effect)?;
+    if let Some(unset) = effect.get("test_unset").and_then(Json::as_array) {
+        let more = match unset.len() {
+            0 | 1 => String::new(),
+            count => format!(" (and {} more)", count - 1),
+        };
+        return Some((what, format!("{}{more}", py_str(unset.first()?))));
     }
-    match effect.get("test_places").and_then(Json::as_array) {
-        Some(places) => !places.is_empty(),
-        None => ["host", "folder", "file"]
+    let known = effect.contains_key("test_places")
+        || ["host", "folder", "file"]
             .iter()
-            .any(|place| effect.get(*place).is_some_and(|value| !value.is_null())),
-    }
+            .any(|place| effect.get(*place).is_some_and(|value| !value.is_null()));
+    (!known).then(|| (what, py_str(key)))
 }
 
 /// The host and the port of an effect that names a key. Both are null when the key has no one
@@ -470,25 +565,55 @@ fn no_address(what: &str, key: &str) -> String {
     format!("{no_address} in the compose file or in the test")
 }
 
+/// Why a type whose key is in a list is not readable.
+fn in_list(key: &str) -> String {
+    format!(
+        "the configuration has a list above `{key}`, in the compose file or in the test, and no \
+         key reads a list"
+    )
+}
+
+/// The texts of the key of a type in the compose file and in the test, or why the type is not
+/// readable. `not_text`: why, for a value that is not a text.
+fn texts_of(
+    [real, test]: [(&Given, &Keys); 2],
+    what: &str,
+    key: &str,
+    not_text: impl Fn() -> String,
+) -> Result<(Option<String>, Option<String>), String> {
+    let text = |(given, keys)| text_of(given, keys, what, key);
+    text(real)
+        .and_then(|real| Ok((real, text(test)?)))
+        .map_err(|shape| match shape {
+            WrongShape::NotText => not_text(),
+            WrongShape::InList(_) => in_list(key),
+        })
+}
+
 /// Why a type whose key gives no path is not readable.
-fn no_path(what: &str, key: &str) -> String {
+fn no_path(what: &str, key: &str, default: &Json) -> String {
     let place_of = if what == "env" {
         format!("the env {key}")
     } else {
         format!("the configuration at `{key}`")
     };
-    format!(
-        "{place_of} has no path in the compose file or in the test, and the type has no default"
-    )
+    let no_default = if default.is_null() {
+        ", and the type has no default"
+    } else {
+        ""
+    };
+    format!("{place_of} has no path in the compose file or in the test{no_default}")
 }
 
 /// Gives its host and its port to each type that names a key in their place.
 /// The list has the address of `real` (the compose file), or the default of the
 /// type; the check uses the address of `test`. With no value in either and no
 /// default, the effect keeps its key and has no place (see [`resolved`]); a
-/// value that is no address makes the type not readable. A key with `*` has no one address: the list has the default of the type,
-/// and the check uses the address of each entry (`test_places`).
+/// value that is no address, or that has the wrong shape, makes the type not readable. A key with
+/// `*` has no one address: the list has the default of the type, and the check uses the address of
+/// each entry (`test_places`).
 pub fn resolve_addresses(types: &mut [Found], real: &Given, test: &Given) {
+    let (real_keys, test_keys) = (Keys::new(&real.config), Keys::new(&test.config));
     for found in types {
         let Some(effect) = found.effect.as_mut() else {
             continue;
@@ -506,10 +631,10 @@ pub fn resolve_addresses(types: &mut [Found], real: &Given, test: &Given) {
         });
         match entries {
             Ok(None) => {}
-            Ok(Some(places)) => {
+            Ok(Some(entries)) => {
                 let default = address_of(effect.get("default").unwrap_or(&Json::Null));
                 insert_address(effect, default);
-                effect.insert("test_places".into(), Json::Array(places));
+                insert_entries(effect, entries);
                 continue;
             }
             Err(why) => {
@@ -518,11 +643,21 @@ pub fn resolve_addresses(types: &mut [Found], real: &Given, test: &Given) {
                 continue;
             }
         }
-        let mut value = value_at(real, what, &key);
-        if value.is_null() {
-            value = effect.get("default").cloned().unwrap_or(Json::Null);
-        }
-        let in_test = value_at(test, what, &key);
+        let key = py_str(&key);
+        let givens = [(real, &real_keys), (test, &test_keys)];
+        let (in_real, in_test) = match texts_of(givens, what, &key, || no_address(what, &key)) {
+            Ok(texts) => texts,
+            Err(why) => {
+                found.effect = None;
+                found.why = why;
+                continue;
+            }
+        };
+        let value = match in_real {
+            Some(text) => Json::from(text),
+            None => effect.get("default").cloned().unwrap_or(Json::Null),
+        };
+        let in_test = in_test.map_or(Json::Null, Json::from);
         let at_test = address_of(&in_test);
         let Some((host, port)) = address_of(&value).or_else(|| at_test.clone()) else {
             if value.is_null() && in_test.is_null() {
@@ -530,7 +665,7 @@ pub fn resolve_addresses(types: &mut [Found], real: &Given, test: &Given) {
                 continue;
             }
             found.effect = None;
-            found.why = no_address(what, &py_str(&key));
+            found.why = no_address(what, &key);
             continue;
         };
         insert_address(effect, Some((host.clone(), port)));
@@ -547,6 +682,7 @@ pub fn resolve_addresses(types: &mut [Found], real: &Given, test: &Given) {
 /// `real`, or the default of the type. The check uses the path of `test`. A key with `*` is as
 /// in [`resolve_addresses`].
 pub fn resolve_paths(types: &mut [Found], real: &Given, test: &Given) {
+    let (real_keys, test_keys) = (Keys::new(&real.config), Keys::new(&test.config));
     for found in types {
         let Some(effect) = found.effect.as_mut() else {
             continue;
@@ -560,16 +696,16 @@ pub fn resolve_paths(types: &mut [Found], real: &Given, test: &Given) {
         let Some((what, key)) = given_by(effect).map(|(what, key)| (what, key.clone())) else {
             continue;
         };
+        let default = effect.get("default").cloned().unwrap_or(Json::Null);
         let entries = entry_places(effect, real, test, |key, value| {
             let path = value.as_str().map(Json::from);
-            path.ok_or_else(|| no_path("config", key))
+            path.ok_or_else(|| no_path("config", key, &default))
         });
         match entries {
             Ok(None) => {}
-            Ok(Some(places)) => {
-                let default = effect.get("default").cloned().unwrap_or(Json::Null);
+            Ok(Some(entries)) => {
                 effect.insert(place.to_string(), default);
-                effect.insert("test_places".into(), Json::Array(places));
+                insert_entries(effect, entries);
                 continue;
             }
             Err(why) => {
@@ -578,28 +714,25 @@ pub fn resolve_paths(types: &mut [Found], real: &Given, test: &Given) {
                 continue;
             }
         }
-        let value = value_at(real, what, &key);
-        let at_test = value_at(test, what, &key);
-        let unset = value.is_null();
-        let path = match value {
-            Json::String(_) => value,
-            _ => effect.get("default").cloned().unwrap_or(Json::Null),
-        };
-        if path.is_null() && at_test.as_str().is_none() {
-            if unset && at_test.is_null() {
-                continue; // its folder or file stays null: no place
+        let key = py_str(&key);
+        let givens = [(real, &real_keys), (test, &test_keys)];
+        let not_text = || no_path(what, &key, &default);
+        let (in_real, at_test) = match texts_of(givens, what, &key, not_text) {
+            Ok(texts) => texts,
+            Err(why) => {
+                found.effect = None;
+                found.why = why;
+                continue;
             }
-            found.effect = None;
-            found.why = no_path(what, &py_str(&key));
-            continue;
-        }
-        let path = if path.is_null() {
-            at_test.clone()
-        } else {
-            path
+        };
+        let path = match (in_real, &default, &at_test) {
+            (Some(path), ..) => Json::from(path),
+            (None, Json::Null, Some(at_test)) => Json::from(at_test.as_str()),
+            (None, Json::Null, None) => continue, // its folder or file stays null: no place
+            (None, default, _) => default.clone(),
         };
         effect.insert(place.to_string(), path.clone());
-        if at_test.as_str().is_some() && at_test != path {
+        if let Some(at_test) = at_test.map(Json::from).filter(|at_test| *at_test != path) {
             effect.insert(format!("test_{place}"), at_test);
         }
     }
@@ -709,15 +842,24 @@ mod tests {
             env: Json::Null,
             config,
         };
-        assert_eq!(
-            value_at(&given, "config", &json(r#""supplier.url""#)),
-            json(r#""https://s.example""#)
-        );
-        assert_eq!(
-            value_at(&given, "config", &json(r#""supplier""#)),
-            Json::Null
-        );
-        assert_eq!(value_at(&given, "env", &json(r#""FLAG""#)), Json::Null);
+        let keys = Keys::new(&given.config);
+        let text = |what: &str, key: &'static str| text_of(&given, &keys, what, key);
+        let url = Some("https://s.example".to_string());
+        assert_eq!(text("config", "supplier.url"), Ok(url));
+        // A value that is there and is no text is not a key with no value.
+        for key in ["supplier", "supplier.retry", "supplier.retry.max", "flag"] {
+            assert_eq!(text("config", key), Err(WrongShape::NotText), "{key}");
+        }
+        for key in [
+            "none",
+            "supplier.none",
+            "none.url",
+            "flag.url",
+            "supplier.retry.max.a",
+        ] {
+            assert_eq!(text("config", key), Ok(None), "{key}");
+        }
+        assert_eq!(text("env", "FLAG"), Ok(None));
     }
 
     #[test]
@@ -745,7 +887,7 @@ mod tests {
                     "buckets.*.url",
                     "buckets.a.dot.url",
                     "buckets.b.url",
-                    "buckets.text.url",
+                    "no map: buckets.text",
                 ],
             ),
             ("empty.*.url", vec![]),
@@ -767,7 +909,7 @@ mod tests {
             ("none.in.*", vec![]),
             (
                 "deep.*.*.p",
-                vec!["deep.x.in.p", "deep.y.in.p", "no map: deep.z"],
+                vec!["deep.x.in.p", "no map: deep.y.in", "no map: deep.z"],
             ),
             // `*` is a whole part only.
             ("buckets.b*.url", vec!["buckets.b*.url"]),
@@ -975,14 +1117,20 @@ mod tests {
                 assert!(!sees(found, host, 0) && !sees(found, host, 443), "{want}");
             }
         }
-        // One entry with a value: the check knows a place.
+        // The warning names the first entry, and says how many more there are.
+        assert_eq!(
+            types[4].effect.as_ref().and_then(unset_key),
+            Some(("config", "dbs.a.url (and 1 more)".to_string()))
+        );
+        // One entry with a value, and one with none: the check sees the first, and does not know
+        // each place.
         let mut types = vec![found(r#"{"kind": "post", "config": "dbs.*.url"}"#)];
         let real = given(
             "{}",
             r#"{"dbs": {"a": {}, "b": {"url": "http://b.example"}}}"#,
         );
         resolve_addresses(&mut types, &real, &Given::default());
-        assert!(resolved(types[0].effect.as_ref().expect("readable")));
+        assert!(!resolved(types[0].effect.as_ref().expect("readable")));
         assert!(sees(&types[0], "b.example", 80));
         // A place with no key, and a key with a default.
         for effect in [
@@ -1013,6 +1161,110 @@ mod tests {
             types[1].why,
             "the configuration has no address at `a.url`, in the compose file or in the test"
         );
+    }
+
+    /// A value that is there with the wrong shape is not a key with no value: the type is not
+    /// readable, with a default too, and the text has the key and never the value.
+    #[test]
+    fn a_value_with_the_wrong_shape_makes_the_type_unreadable() {
+        let above = "the configuration has a list above";
+        for (key, config, address, path) in [
+            (
+                "a.url",
+                r#"{"a": {"url": {}}}"#,
+                "the configuration has no address at `a.url`",
+                "the configuration at `a.url` has no path",
+            ),
+            (
+                "a.url",
+                r#"{"a": {"url": {"CANARY": 1}}}"#,
+                "the configuration has no address at `a.url`",
+                "the configuration at `a.url` has no path",
+            ),
+            (
+                "a.url",
+                r#"{"a": {"url": 1}}"#,
+                "the configuration has no address at `a.url`",
+                "the configuration at `a.url` has no path",
+            ),
+            (
+                "a.url",
+                r#"{"a": {"url": ["CANARY"]}}"#,
+                "the configuration has no address at `a.url`",
+                "the configuration at `a.url` has no path",
+            ),
+            ("a.b.url", r#"{"a": [{"b": "CANARY"}]}"#, above, above),
+            ("0.url", r#"[{"url": "redis://CANARY:1"}]"#, above, above),
+            (
+                "m.*.url",
+                r#"{"m": {"a": {"url": {}}}}"#,
+                "the configuration has no address at `m.a.url`",
+                "the configuration at `m.a.url` has no path",
+            ),
+            (
+                "m.*.url",
+                r#"{"m": {"a": {"url": "http://a.example"}, "b": "redis://:CANARY@h:1"}}"#,
+                "the configuration has no map at `m.b`",
+                "the configuration has no map at `m.b`",
+            ),
+            (
+                "m.*.url",
+                r#"{"m": {"a": ["CANARY"]}}"#,
+                "the configuration has no map at `m.a`",
+                "the configuration has no map at `m.a`",
+            ),
+            (
+                "*.url",
+                r#"[{"url": "redis://CANARY:1"}]"#,
+                "the configuration has no map at its root",
+                "the configuration has no map at its root",
+            ),
+        ] {
+            for default in ["", r#", "default": "redis://cache.example:6379""#] {
+                for in_test in [false, true] {
+                    let mut types = vec![
+                        found(&format!(
+                            r#"{{"kind": "post", "config": "{key}"{default}}}"#
+                        )),
+                        found(&format!(
+                            r#"{{"kind": "write", "file": null, "config": "{key}"{default}}}"#
+                        )),
+                    ];
+                    let (real, test) = if in_test {
+                        (Given::default(), given("{}", config))
+                    } else {
+                        (given("{}", config), Given::default())
+                    };
+                    resolve_addresses(&mut types, &real, &test);
+                    resolve_paths(&mut types, &real, &test);
+                    for (found, want) in types.iter().zip([address, path]) {
+                        let case = format!("{key} {config} {default} {in_test}: {:?}", found.why);
+                        assert!(found.effect.is_none(), "{case}");
+                        assert!(found.why.starts_with(want), "{case}");
+                        assert!(!found.why.contains("CANARY"), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// `tls: false` switches a part off: a key under it is not set, also in an entry of a map.
+    #[test]
+    fn a_key_under_a_part_that_is_off_is_not_set() {
+        for (key, config) in [
+            ("tls.ca", r#"{"tls": false}"#),
+            ("dbs.*.tls.ca", r#"{"dbs": {"a": {"tls": false}}}"#),
+        ] {
+            let effect = |default: &str| {
+                let mut types = vec![found(&format!(
+                    r#"{{"kind": "read", "file": null, "config": "{key}"{default}}}"#
+                ))];
+                resolve_paths(&mut types, &given("{}", config), &Given::default());
+                types.remove(0).effect.expect("readable")
+            };
+            assert!(!resolved(&effect("")), "{key}");
+            assert!(resolved(&effect(r#", "default": "/etc/ca.pem""#)), "{key}");
+        }
     }
 
     #[test]

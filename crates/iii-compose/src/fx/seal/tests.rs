@@ -303,6 +303,56 @@ fn many_places_give_a_small_seal() {
     assert!(text.contains("too many places"), "{text}");
 }
 
+/// A configuration that is a list at its root has no key, and is not an empty one: the list of the
+/// operator refuses the start. The same for a text where the map of a `*` must be.
+#[test]
+fn a_configuration_that_is_a_list_is_not_an_empty_one() {
+    let in_list = "is in a list, and a seal does not read lists";
+    let list = json!([{"url": "http://localhost:9000"}]);
+    for (config, key, why) in [
+        (&list, "0.url", in_list),
+        (&list, "*.url", in_list),
+        (&list, "0.dbs.*.url", in_list),
+        (&json!("CANARY"), "*.url", "does not hold a map"),
+    ] {
+        for default in [None, Some("redis://cache.example:6379")] {
+            let mut item = json!({"kind": "connect", "name": "w:A", "place": {"config": key}});
+            if let Some(default) = default {
+                item["place"]["default"] = json!(default);
+            }
+            let bytes = serde_json::to_vec(&one_item(item)).unwrap();
+            let compiled = |operator_config: &serde_json::Value| {
+                let (env, engine) = (BTreeMap::new(), engine());
+                compile(&SealInput {
+                    interface: InterfaceSource::Bytes(&bytes),
+                    provenance: Provenance::PathCurrent,
+                    ceiling: Ceiling::Confirmed,
+                    env: &env,
+                    config,
+                    grant_config: config,
+                    operator_config,
+                    paths: PathBase {
+                        compose_dir: "/home/op/shop",
+                        home: None,
+                    },
+                    engine: &engine,
+                    listener_ports: &[],
+                    library: &[],
+                    protected: &[],
+                })
+            };
+            let want = format!("configuration key `{key}` {why}");
+            let refused = compiled(config).err().unwrap_or_default();
+            assert_eq!(refused.len(), 1, "{key} {config}");
+            assert!(refused[0].to_string().ends_with(&want), "{}", refused[0]);
+            // From the author: left out, with its reason.
+            let seal = compiled(&json!({})).unwrap();
+            assert_eq!(seal.network.len(), 1);
+            assert_eq!(seal.left_out[0].reason, want);
+        }
+    }
+}
+
 /// The operator can set `HOME` for a trusted author only: with a `HOME`, the path of an author
 /// that is not trusted refuses the start. The note says to set the key instead.
 #[test]

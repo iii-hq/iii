@@ -780,7 +780,9 @@ check does not know the place. This is a WARNING, not an ERROR:
   `cases.json`.
 - A connection or a write that the check sees on that line has no type, so it is an ERROR.
 
-A value that is not an address or a path is an ERROR.
+A value that is not an address or a path is an ERROR, also when the type has a default. This
+includes a map, a list, a number, or a boolean at the key, and a list that has the key in it. A key
+under a text, a number, or a boolean has no value: with `tls: false`, `tls.ca` has none.
 
 A part of a configuration key that is `*` is each entry of a map: `buckets.*.endpoint_url` is the
 `endpoint_url` of each entry of `buckets`. The check compares the run with the place of each entry of
@@ -788,6 +790,10 @@ the configuration that the worker gets: the value of the entry, else the default
 entry, it compares with the default. In `interface.json`, the place has the key with `*`, and the
 address or path of the default, never the one of an entry. When the type has no default, `host` and
 `port`, or `folder` or `file`, are `null`. One key can stand for at most 256 keys.
+
+An entry with no value, of a type with no default, has the result of a key with no value, also when
+another entry has a value. The WARNING names the first of these entries and counts the others. An
+entry that is not a map is an ERROR.
 
 A case:
 

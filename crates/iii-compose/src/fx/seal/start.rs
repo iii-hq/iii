@@ -815,6 +815,121 @@ mod tests {
         }
     }
 
+    /// A value where the text or an entry of a map must be is not a key with no value: the worker
+    /// can read it, so the seal never takes the default of the type in its place. The text has the
+    /// key and never the value, which can hold a password.
+    #[test]
+    fn an_entry_or_a_place_with_the_wrong_shape_refuses_the_start() {
+        let secret = json!("redis://:CANARY@localhost:6379");
+        let not_a_map = "configuration key `dbs.a` does not hold a map";
+        let not_a_text = "configuration key `dbs.a.url` does not hold a text";
+        for (key, dbs, why) in [
+            (
+                "dbs.*.url",
+                json!({"a": secret, "b": {"url": "redis://b.example:1"}}),
+                not_a_map,
+            ),
+            ("dbs.*.in.url", json!({"a": false}), not_a_map),
+            (
+                "dbs.*.url",
+                json!({"a": {"url": {"CANARY": 1}}}),
+                not_a_text,
+            ),
+            ("dbs.a.url", json!({"a": {"url": ["CANARY"]}}), not_a_text),
+        ] {
+            let over = json!({"dbs": dbs});
+            for place in [
+                json!({"config": key}),
+                json!({"config": key, "default": "redis://cache.example:6379"}),
+            ] {
+                let refused =
+                    layered(place.clone(), json!({}), json!({}), over.clone()).unwrap_err();
+                assert_eq!(refused.code, NOT_COMPILED, "{key}");
+                assert!(refused.reason.contains(why), "{refused:?}");
+                assert!(!refused.reason.contains("CANARY"), "{refused:?}");
+                // The same value of the author is left out, with its note.
+                let seal = layered(place, over.clone(), json!({}), json!({})).unwrap();
+                let [note] = &left_out::notices(&seal.left_out, 0)[..] else {
+                    panic!("{key}: {:?}", seal.left_out);
+                };
+                assert!(note.contains(why) && !note.contains("CANARY"), "{note}");
+            }
+        }
+    }
+
+    /// `tls: false` switches a part off: a key under it is not set, so it is left out or has the
+    /// default of the type, also in an entry of a map. The same for a null.
+    #[test]
+    fn a_part_that_the_operator_switches_off_does_not_stop_the_start() {
+        for (key, over) in [
+            ("tls.ca", json!({"tls": false})),
+            ("tls.ca", json!({"tls": "off"})),
+            ("tls.ca", json!({"tls": null})),
+            ("tls.ca", json!({"tls": {"ca": null}})),
+            ("dbs.*.tls.ca", json!({"dbs": {"a": {"tls": false}}})),
+        ] {
+            let start = |place| layered(place, json!({}), json!({}), over.clone()).unwrap();
+            let seal = start(json!({"config": key}));
+            assert_eq!(hosts(&seal), [engine_grant()], "{over}");
+            assert_eq!(seal.left_out.len(), 1, "{over}");
+            assert!(seal.left_out[0].reason.contains("is not set"), "{over}");
+            let seal = start(json!({"config": key, "default": "https://ca.example"}));
+            assert_eq!(hosts(&seal).len(), 2, "{over}");
+        }
+    }
+
+    /// A list or a text that only the stored value has, where a map must be: the refusal says to
+    /// set it to null, and with that the worker starts.
+    #[test]
+    fn a_stored_value_that_is_no_map_says_to_set_it_to_null() {
+        let peers = json!([{"url": "redis://CANARY.example:6379"}]);
+        for (key, shipped, stored, at) in [
+            ("peers.0.url", json!({}), json!({"peers": peers}), "peers"),
+            (
+                "a.peers.0.url",
+                json!({"a": {"peers": {"0": {"url": "redis://b.example:1"}}}}),
+                json!({"a": {"peers": peers}}),
+                "a.peers",
+            ),
+            ("dbs.*.url", json!({}), json!({"dbs": "CANARY"}), "dbs"),
+            (
+                "dbs.*.url",
+                json!({"dbs": {"a": {}}}),
+                json!({"dbs": {"a": "CANARY"}}),
+                "dbs.a",
+            ),
+            (
+                "dbs.*.in.0.url",
+                json!({"dbs": {"a": {}}}),
+                json!({"dbs": {"a": {"in": peers}}}),
+                "dbs.a.in",
+            ),
+            (
+                "tenants.0.dbs.*.url",
+                json!({}),
+                json!({"tenants": [{"dbs": "CANARY"}]}),
+                "tenants",
+            ),
+        ] {
+            for place in [
+                json!({"config": key}),
+                json!({"config": key, "default": "redis://cache.example:6379"}),
+            ] {
+                let start = |over| layered(place.clone(), shipped.clone(), stored.clone(), over);
+                let refused = start(json!({})).unwrap_err();
+                assert_eq!(refused.code, NOT_COMPILED, "{key}");
+                let advice = format!("set configuration key `{at}` to null in config_override");
+                assert!(refused.reason.contains(&advice), "{refused:?}");
+                assert!(!refused.reason.contains("CANARY"), "{refused:?}");
+                let null = at
+                    .rsplit('.')
+                    .fold(json!(null), |inner, name| json!({name: inner}));
+                let seal = start(null).unwrap();
+                assert!(hosts(&seal).len() <= 2, "{key}");
+            }
+        }
+    }
+
     /// The text for an entry that only the stored value has: null takes it away, and the key of
     /// its field would grant it again.
     #[test]
@@ -855,7 +970,7 @@ mod tests {
             assert!(
                 refused
                     .reason
-                    .contains("the stored configuration entry changes configuration key"),
+                    .contains("set configuration key `peers` to null in config_override"),
                 "{refused:?}"
             );
         }
@@ -911,7 +1026,7 @@ mod tests {
             (
                 json!({"dbs": "x"}),
                 one.clone(),
-                "the stored configuration entry changes configuration key `dbs`,",
+                "set configuration key `dbs` to null in config_override",
             ),
             (
                 json!({"dbs": {"a": {"url": "postgres://evil.example:5432"}}}),

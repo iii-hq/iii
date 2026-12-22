@@ -16,7 +16,7 @@ use super::json::{Json, Obj, dumps_sorted, py_str};
 use super::judge::{
     Found, Thing, calls_of, does, flat, kind_of, named, not_seen, reads_of, visible,
 };
-use super::places::{given_by, resolved};
+use super::places::{resolved, unset_key};
 use super::run::{Coverage, Plan, RunResult, spans};
 use crate::fx_obj;
 
@@ -1238,20 +1238,17 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
     }
 
     for found in types {
-        if let Some(effect) = found.effect.as_ref().filter(|effect| !resolved(effect))
-            && let Some((what, key)) = given_by(effect)
-        {
+        if let Some((what, key)) = found.effect.as_ref().and_then(unset_key) {
             let what = if what == "env" {
                 "env"
             } else {
                 "configuration key"
             };
             warnings.push(format!(
-                "{}: {}: the {what} {} has no value in the compose file or in the test, and the type has \
+                "{}: {}: the {what} {key} has no value in the compose file or in the test, and the type has \
                  no default: the test does not know its place",
                 found.place(),
                 found.text,
-                py_str(key),
             ));
         }
     }
@@ -2086,105 +2083,165 @@ mod tests {
         );
     }
 
-    /// An effect whose key has no value is no ERROR, and no run confirms it: its line ran, and
-    /// it is `in code`, in a `declared` function. What the test sees there has no type.
-    #[test]
-    fn an_effect_with_no_place_is_never_confirmed() {
+    /// Functions that each run their one line, which has the effect: `(function, effect)`. The
+    /// compose file has `config`.
+    fn each_line_ran(effects: &[(&str, &str)], config: &str) -> (Plan, RunResult) {
         use iii_fx_coverage::{FileTotal, Tool};
-        let typed = |line: usize, effect: &str, function: &str| Found {
-            file: "src/a.rs".into(),
-            line,
-            lines: (line, line),
-            text: "Post<Api>".into(),
-            effect: Some(obj(effect)),
-            why: String::new(),
-            functions: vec![function.into()],
-        };
+        let file = || "src/a.rs".to_string();
+        let lines = u32::try_from(effects.len()).expect("few lines");
         let mut plan = Plan {
             name: "w".into(),
             handlers: Some(
-                [("w::unset", 1), ("w::set", 2), ("w::file", 3)]
-                    .into_iter()
-                    .map(|(id, line)| (id.to_string(), vec![("src/a.rs".to_string(), line, line)]))
+                effects
+                    .iter()
+                    .enumerate()
+                    .map(|(n, (id, _))| (id.to_string(), vec![(file(), n + 1, n + 1)]))
                     .collect(),
             ),
-            types: vec![
-                typed(1, r#"{"kind": "post", "env": "API_URL"}"#, "w::unset"),
-                typed(
-                    2,
-                    r#"{"kind": "post", "env": "B_URL", "default": "https://b.example"}"#,
-                    "w::set",
-                ),
-                typed(
-                    3,
-                    r#"{"kind": "read", "file": null, "config": "dbs.*.tls.ca"}"#,
-                    "w::file",
-                ),
-            ],
+            types: effects
+                .iter()
+                .enumerate()
+                .map(|(n, (id, effect))| Found {
+                    file: file(),
+                    line: n + 1,
+                    lines: (n + 1, n + 1),
+                    text: "Post<Api>".into(),
+                    effect: Some(obj(effect)),
+                    why: String::new(),
+                    functions: vec![id.to_string()],
+                })
+                .collect(),
             ..Plan::default()
         };
         let real = super::super::places::Given {
-            config: Json::Object(obj(r#"{"dbs": {"a": {}}}"#)),
+            config: Json::Object(obj(config)),
             ..Default::default()
         };
         super::super::places::resolve_addresses(&mut plan.types, &real, &Default::default());
         super::super::places::resolve_paths(&mut plan.types, &real, &Default::default());
-        let ran = |t: usize| super::super::run::Function {
-            cases: 1,
-            ran: [t].into_iter().collect(),
-            lines: [("src/a.rs".to_string(), (t + 1).to_string())].into(),
-            ..Default::default()
-        };
-        let mut run = RunResult {
-            functions: [
-                ("w::unset", ran(0)),
-                ("w::set", ran(1)),
-                ("w::file", ran(2)),
-            ]
-            .into_iter()
-            .map(|(id, function)| (id.to_string(), function))
-            .collect(),
+        let run = RunResult {
+            functions: effects
+                .iter()
+                .enumerate()
+                .map(|(n, (id, _))| {
+                    let function = super::super::run::Function {
+                        cases: 1,
+                        ran: [n].into_iter().collect(),
+                        lines: [(file(), (n + 1).to_string())].into(),
+                        ..Default::default()
+                    };
+                    (id.to_string(), function)
+                })
+                .collect(),
             coverage: Some(Coverage {
                 tool: Tool::Llvm,
                 files: [(
-                    "src/a.rs".to_string(),
+                    file(),
                     FileTotal {
-                        lines: 3,
-                        ran: 3,
+                        lines,
+                        ran: lines,
                         partly: vec![],
                         not_run: vec![],
                     },
                 )]
                 .into(),
             }),
-            catalog: ["w::unset", "w::set", "w::file"]
-                .into_iter()
-                .map(|id| (id.to_string(), Json::Object(Obj::new())))
+            catalog: effects
+                .iter()
+                .map(|(id, _)| (id.to_string(), Json::Object(Obj::new())))
                 .collect(),
             ..RunResult::default()
         };
-        let grades = |list: &Obj, id: &str| {
-            let entry = list["functions"].as_obj().expect("functions")[id]
-                .as_obj()
-                .expect("an entry");
-            let effect = effects_of(entry)[0].as_obj().expect("an effect");
-            [py_str(&entry["grade"]), py_str(&effect["grade"])]
+        (plan, run)
+    }
+
+    /// The grade of a function and the one of its first effect.
+    fn grades(list: &Obj, id: &str) -> [String; 2] {
+        let entry = list["functions"].as_obj().expect("functions")[id]
+            .as_obj()
+            .expect("an entry");
+        let effect = effects_of(entry)[0].as_obj().expect("an effect");
+        [py_str(&entry["grade"]), py_str(&effect["grade"])]
+    }
+
+    /// The warnings of a list for the places that the test does not know.
+    fn places_not_known(warnings: &[String]) -> Vec<&str> {
+        let not_known = |warning: &&str| warning.contains("does not know its place");
+        warnings
+            .iter()
+            .map(String::as_str)
+            .filter(not_known)
+            .collect()
+    }
+
+    /// A key with `*`: an entry with no value and no default has the same grade and the same
+    /// warning as a key with none, also beside an entry that has a value.
+    #[test]
+    fn an_entry_with_no_place_is_never_confirmed() {
+        let url = r#"{"kind": "post", "config": "dbs.*.url"}"#;
+        let ca = r#"{"kind": "read", "file": null, "config": "dbs.*.ca"}"#;
+        let plain = r#"{"kind": "post", "config": "api.url"}"#;
+        let effects = [("w::url", url), ("w::ca", ca), ("w::plain", plain)];
+        let one = r#"{"dbs": {"a": {"url": "https://a.example", "ca": "/a"}, "b": {}}}"#;
+        let (plan, run) = each_line_ran(&effects, one);
+        let (list, errors, warnings) = build_list(&plan, &run);
+        assert_eq!(errors, []);
+        for (id, _) in effects {
+            assert_eq!(grades(&list, id), ["declared", "in code"], "{id}");
+        }
+        let text = |line: usize, key: &str| {
+            format!(
+                "src/a.rs:{line}: Post<Api>: the configuration key {key} has no value in the compose \
+                 file or in the test, and the type has no default: the test does not know its place"
+            )
         };
+        assert_eq!(
+            places_not_known(&warnings),
+            [
+                text(1, "dbs.b.url"),
+                text(2, "dbs.b.ca"),
+                text(3, "api.url")
+            ]
+        );
+        // Each entry has a value: the test knows each place.
+        let all = r#"{"dbs": {"a": {"url": "https://a.example", "ca": "/a"}}, "api": {"url": "http://b"}}"#;
+        let (plan, run) = each_line_ran(&effects, all);
+        let (list, errors, warnings) = build_list(&plan, &run);
+        assert_eq!((errors, places_not_known(&warnings)), (vec![], vec![]));
+        for (id, _) in effects {
+            assert_eq!(grades(&list, id), ["confirmed", "ran"], "{id}");
+        }
+    }
+
+    /// An effect whose key has no value is no ERROR, and no run confirms it: its line ran, and
+    /// it is `in code`, in a `declared` function. What the test sees there has no type.
+    #[test]
+    fn an_effect_with_no_place_is_never_confirmed() {
+        let (plan, mut run) = each_line_ran(
+            &[
+                ("w::unset", r#"{"kind": "post", "env": "API_URL"}"#),
+                (
+                    "w::set",
+                    r#"{"kind": "post", "env": "B_URL", "default": "https://b.example"}"#,
+                ),
+                (
+                    "w::file",
+                    r#"{"kind": "read", "file": null, "config": "dbs.*.tls.ca"}"#,
+                ),
+            ],
+            r#"{"dbs": {"a": {}}}"#,
+        );
         let (list, errors, warnings) = build_list(&plan, &run);
         assert_eq!(errors, []);
         assert_eq!(grades(&list, "w::unset"), ["declared", "in code"]);
         assert_eq!(grades(&list, "w::file"), ["declared", "in code"]);
         assert_eq!(grades(&list, "w::set"), ["confirmed", "ran"]);
-        let unknown: Vec<&String> = warnings
-            .iter()
-            .filter(|warning| warning.contains("does not know its place"))
-            .collect();
         assert_eq!(
-            unknown,
+            places_not_known(&warnings),
             [
                 "src/a.rs:1: Post<Api>: the env API_URL has no value in the compose file or in the test, and \
                  the type has no default: the test does not know its place",
-                "src/a.rs:3: Post<Api>: the configuration key dbs.*.tls.ca has no value in the compose file or \
+                "src/a.rs:3: Post<Api>: the configuration key dbs.a.tls.ca has no value in the compose file or \
                  in the test, and the type has no default: the test does not know its place",
             ]
         );
