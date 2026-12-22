@@ -251,7 +251,7 @@ function: its types, its calls, and its grade.
 `no case calls it (src/store.rs:320 did not run)`, `no case calls it`, or
 `the run measured no coverage of it`. Here a line ran when a case of the function, or the start, ran
 it: a line of code that only the case of another function ran did not run. A line that ran in part
-ran. A line that ran only in the step of a refused call did not run here. A line with no code (blank, a comment, or only closing brackets such as `})`) is not counted.
+ran. A line with no code (blank, a comment, or only closing brackets such as `})`) is not counted.
 The line is in the code that the fewest functions reach: the function's own code before a helper
 that many functions share.
 
@@ -405,8 +405,8 @@ What a step sees belongs to the function of its case, with these rules:
 
 | Step                                                                                                    | Where it goes                                                                                      |
 | ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| The engine refused the call of the case: `FORBIDDEN` for a private function, so its handler did not run | The start of the worker, not the function. `interface.json` does not list the start. A warning names each call. |
-| A call that has another function of the worker as its `caller.function_id`                              | Also that function. The function of the case keeps the call.                                       |
+| The engine refused the call of the case: `FORBIDDEN` for a private function, so its handler did not run | The start of the worker, not the function. `interface.json` does not list the start. A type of the start or of the function can explain what it saw. A warning names each thing. |
+| A call that has another function of the worker as its `caller.function_id`                              | Also that function. The function of the case keeps the call. The copy does not stop the ERROR of a line that did not run. |
 | A call with no `caller.function_id`                                                                     | The function of the case, or the start.                                                            |
 
 #### Schemas from TypeScript types

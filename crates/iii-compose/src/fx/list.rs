@@ -777,10 +777,6 @@ fn unread_faults(plan: &Plan, run: &RunResult, listed: &Obj, errors: &[Fault]) -
             ran_all.entry(file).or_default().extend(numbers);
         }
     }
-    // Lines of a refused step ran too, but in no case and not at the start.
-    for (file, numbers) in &run.refused_lines {
-        ran_all.entry(file).or_default().extend(numbers);
-    }
     let mut out = Vec::new();
     for function_id in run.catalog.keys() {
         if !errors_of(errors, function_id).is_empty() {
@@ -823,11 +819,34 @@ fn unread_faults(plan: &Plan, run: &RunResult, listed: &Obj, errors: &[Fault]) -
             text
         } else {
             let untyped = plan.types.is_empty();
-            // An item of its own: not an observer, nor an item of another function.
+            // An item of its own: not an observer, nor an item of another function, nor a
+            // call that the run gave to it only by the caller id: it says nothing of the
+            // lines that did not run.
+            let copied = run.functions.get(function_id).map(|f| &f.copied);
+            let by_copy = |item: &Obj| {
+                kind_of(item) == Some("call")
+                    && item.get("at").is_none_or(|at| *at == Json::Null)
+                    && item
+                        .get("function")
+                        .and_then(Json::as_str)
+                        .is_some_and(|called| {
+                            let called = Thing::Call(called.to_string());
+                            copied.is_some_and(|c| c.contains(&called))
+                        })
+            };
             let no_item = listed
                 .get(function_id)
                 .and_then(Json::as_obj)
-                .is_none_or(|entry| own_items(entry).is_empty());
+                .is_none_or(|entry| {
+                    let proof: Vec<Json> = effects_of(entry)
+                        .iter()
+                        .filter(|item| !item.as_obj().is_some_and(by_copy))
+                        .cloned()
+                        .collect();
+                    let mut entry = entry.clone();
+                    entry.insert("effects".into(), Json::Array(proof));
+                    own_items(&entry).is_empty()
+                });
             if !untyped && !no_item {
                 continue; // its types say what its code does (see Limits)
             }
@@ -1802,16 +1821,18 @@ mod tests {
         );
     }
 
-    /// A line that ran only in a refused step did not run for its function.
+    /// A call that the function has only by the caller id is no proof that the check
+    /// read its lines.
     #[test]
-    fn a_line_of_a_refused_step_did_not_run_for_the_function() {
+    fn a_copied_call_does_not_stop_the_error_of_a_line_that_did_not_run() {
         use iii_fx_coverage::{FileTotal, Tool};
         let total = FileTotal {
             lines: 3,
-            ran: 3,
+            ran: 2,
             partly: vec![],
-            not_run: vec![],
+            not_run: vec![(2, String::new())],
         };
+        let effect = obj(r#"{"kind": "write", "memory": "m"}"#);
         let plan = Plan {
             name: "w".into(),
             handlers: Some(
@@ -1819,20 +1840,26 @@ mod tests {
                     .into_iter()
                     .collect(),
             ),
+            types: vec![Found {
+                file: "src/b.rs".into(),
+                line: 1,
+                lines: (1, 1),
+                text: "Write<M>".into(),
+                effect: Some(effect),
+                why: String::new(),
+                functions: vec!["w::a".into()],
+            }],
             ..Plan::default()
         };
-        let run = RunResult {
-            functions: [(
-                "w::c".to_string(),
-                super::super::run::Function {
-                    cases: 1,
-                    lines: [("src/a.rs".to_string(), "1,3".to_string())].into(),
-                    ..Default::default()
-                },
-            )]
-            .into_iter()
-            .collect(),
-            refused_lines: [("src/a.rs".to_string(), [2].into())].into(),
+        let claim = Thing::Call("state::claim".into());
+        let function = super::super::run::Function {
+            cases: 1,
+            seen: [(claim.clone(), vec![])].into_iter().collect(),
+            copied: [claim].into_iter().collect(),
+            ..Default::default()
+        };
+        let mut run = RunResult {
+            functions: [("w::c".to_string(), function)].into_iter().collect(),
             coverage: Some(Coverage {
                 tool: Tool::Llvm,
                 files: [("src/a.rs".to_string(), total)].into(),
@@ -1842,14 +1869,16 @@ mod tests {
                 .collect(),
             ..RunResult::default()
         };
-        let (list, errors, _) = build_list(&plan, &run);
-        assert!(list.contains_key("functions"));
-        assert!(
+        let did_not_run = |run: &RunResult| {
+            let (_, errors, _) = build_list(&plan, run);
             errors
                 .iter()
-                .any(|e| format!("{e:?}").contains("src/a.rs:2 did not run")),
-            "{errors:?}"
-        );
+                .any(|e| format!("{e:?}").contains("src/a.rs:2 did not run"))
+        };
+        assert!(did_not_run(&run));
+        // A call of its own step is an item of its own.
+        run.functions["w::c"].copied.clear();
+        assert!(!did_not_run(&run));
     }
 
     /// A function with no case is not `confirmed`, also when the run holds calls of
