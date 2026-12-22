@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use iii_fx_coverage::Tool;
-use iii_sandbox_contract::{NetworkMode, referenced_names};
+use iii_sandbox_contract::{NetworkMode, config_references, referenced_names};
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 
@@ -279,11 +279,14 @@ fn finished(mut checked: Checked, left_out: Vec<String>, boundary: Option<Chosen
     checked
 }
 
-/// The names of the `${NAME}` references in the `config_override` of the workers of the run.
+/// The names of the `${NAME}` references in the `config_override` of the workers of the run:
+/// those of each string alone, as the engine reads them.
 fn references(members: &[Member]) -> BTreeSet<String> {
     members
         .iter()
-        .flat_map(|member| referenced_names(&dumps(&member.config)))
+        .filter_map(|member| serde_json::from_str(&dumps(&member.config)).ok())
+        .flat_map(|config: Value| config_references(&config))
+        .flat_map(|reference| referenced_names(&reference.value))
         .collect()
 }
 
@@ -1214,7 +1217,7 @@ mod tests {
             "containers:\n  web:\n    worker: path://./web\n    start_after: [other]\n    \
              config_override:\n      db: {url: 'pg://${DB_USER}:${DB_PASSWORD:x}@db'}\n  \
              other:\n    worker: path://./other\n    \
-             config_override: {keys: ['${API_KEY}']}\n",
+             config_override: {keys: ['open ${', '${API_KEY}']}\n",
         );
         for name in ["web", "other"] {
             write(

@@ -115,6 +115,9 @@ const GO: [&str; 25] = [
     "GOWORK",
 ];
 
+/// What each step of a Go build sets for itself, over its env.
+const GO_STEP: [&str; 3] = ["CGO_ENABLED", "GOARCH", "GOOS"];
+
 /// The names that are of the host, its places and its tools: the build in the VM never gets
 /// them, also when [`BUILD_ENV`] names them. Also each `RUSTC_*WRAPPER`, and each
 /// `CARGO_TARGET_*_LINKER` and `CARGO_TARGET_*_RUNNER`.
@@ -175,7 +178,8 @@ pub fn build_env(vars: impl IntoIterator<Item = (OsString, OsString)>) -> BuildE
         vars,
         is_permitted,
         is_host_name,
-        "the builder VM has its own, or it is a tool or a place of the host",
+        "a build in the builder VM",
+        "the VM has its own, or it is a tool or a place of the host",
     )
 }
 
@@ -184,8 +188,9 @@ pub fn go_env(vars: impl IntoIterator<Item = (OsString, OsString)>) -> BuildEnv 
     pass(
         vars,
         |name| is_permitted(name) || PLACES.contains(&name) || GO.contains(&name),
-        |name| name.starts_with("III_"),
-        "it is of iii",
+        |name| name.starts_with("III_") || GO_STEP.contains(&name),
+        "a Go build",
+        "it is of iii, or the check sets it",
     )
 }
 
@@ -209,22 +214,25 @@ pub fn not_for_engine(
 }
 
 /// The variables that `permits` takes and those that [`BUILD_ENV`] names, but no name that
-/// `refuses` takes, for the reason `why`. Only names that a shell can export, with a text value.
+/// `refuses` takes, for the reason `why`. `build`: what gets them, for a warning. Only names that
+/// a shell can export, with a text value.
 fn pass(
     vars: impl IntoIterator<Item = (OsString, OsString)>,
     permits: impl Fn(&str) -> bool,
     refuses: impl Fn(&str) -> bool,
+    build: &str,
     why: &str,
 ) -> BuildEnv {
     let vars: Vec<(OsString, OsString)> = vars.into_iter().collect();
     let value_of = |wanted: &str| {
         vars.iter()
             .find(|(name, _)| name.to_str() == Some(wanted))
-            .and_then(|(_, value)| value.to_str())
+            .map(|(_, value)| value)
     };
     let mut env = BuildEnv::default();
     let mut named = BTreeSet::new();
-    let list = value_of(BUILD_ENV).unwrap_or_default();
+    let list = value_of(BUILD_ENV).map(|list| list.to_string_lossy());
+    let list = list.unwrap_or_default();
     for (at, name) in list.split(',').map(str::trim).enumerate() {
         let problem = if name.is_empty() {
             continue;
@@ -238,14 +246,16 @@ fn pass(
             continue;
         } else if refuses(name) {
             why
-        } else if value_of(name).is_none_or(str::is_empty) {
+        } else if value_of(name).is_none_or(|value| value.is_empty()) {
             "it has no value in the environment of the daemon"
+        } else if value_of(name).is_some_and(|value| value.to_str().is_none()) {
+            "its value is not UTF-8 text"
         } else {
             named.insert(name.to_string());
             continue;
         };
         env.warnings.push(format!(
-            "{BUILD_ENV} names `{name}`, but the build does not get it: {problem}."
+            "{BUILD_ENV} names `{name}`, but {build} does not get it: {problem}."
         ));
     }
     for (name, value) in vars {
@@ -280,7 +290,7 @@ impl std::fmt::Debug for BuildEnv {
 
 impl BuildEnv {
     /// `message` of a failed build, with [`BuildEnv::hint`] of its log.
-    pub(crate) fn said(&self, message: String, log: &Path) -> String {
+    pub(super) fn said(&self, message: String, log: &Path) -> String {
         match self.hint(log) {
             Some(hint) => format!("{message} {hint}"),
             None => message,
@@ -455,12 +465,23 @@ mod tests {
             "NOT_SET,EMPTY,PATH,III_REGISTRY_TOKEN,MY_TOKEN=CANARY,A B",
         );
         all.push(("EMPTY".into(), "".into()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bytes = OsString::from_vec(vec![0xff]);
+            let env = build_env([(BUILD_ENV.into(), "X".into()), ("X".into(), bytes)]);
+            assert_eq!(names(&env), [""; 0]);
+            assert!(env.warnings[0].ends_with("its value is not UTF-8 text."));
+        }
         let env = build_env(all.clone());
         assert_eq!(names(&env), [""; 0]);
         let no_value = "it has no value in the environment of the daemon";
-        let of_host = "the builder VM has its own, or it is a tool or a place of the host";
+        let of_host = "the VM has its own, or it is a tool or a place of the host";
         let not_get = |name: &str, why: &str| {
-            format!("III_FX_BUILD_ENV names `{name}`, but the build does not get it: {why}.")
+            format!(
+                "III_FX_BUILD_ENV names `{name}`, but a build in the builder VM does not get it: \
+                 {why}."
+            )
         };
         let not_name = |at: usize| {
             format!(
@@ -537,6 +558,20 @@ mod tests {
         let mut all = vars(&kept);
         all.extend(vars(&OTHERS));
         assert_eq!(names(&go_env(all)), kept);
+        // The log of each step names them, and the step sets them.
+        let step = ["CGO_ENABLED", "GOARCH", "GOOS"];
+        let dir = tempfile::tempdir().expect("a folder");
+        let log = dir.path().join("build.log");
+        std::fs::write(
+            &log,
+            "$ cd /w && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build",
+        )
+        .unwrap();
+        let env = go_env(vars(&step));
+        assert_eq!((names(&env), env.hint(&log)), (vec![], None));
+        let env = go_env(with(&step, "GOOS"));
+        let why = "but a Go build does not get it: it is of iii, or the check sets it.";
+        assert!(env.warnings[0].ends_with(why), "{:?}", env.warnings);
     }
 
     #[test]
@@ -570,6 +605,7 @@ mod tests {
             "cargo:rerun-if-env-changed=MY_SETTING\n",
         ] {
             let hint = hint(&env, text).expect("a hint");
+            assert_eq!(env.said("failed".into(), &log), format!("failed {hint}"));
             assert!(hint.contains("names `MY_SETTING`, which"), "{hint}");
             assert!(hint.contains("III_FX_BUILD_ENV"), "{hint}");
             assert!(!hint.contains("CANARY"), "{hint}");

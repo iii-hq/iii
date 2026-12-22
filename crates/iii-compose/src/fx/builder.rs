@@ -293,6 +293,12 @@ pub fn check_place(host: &Path, link: bool) -> Result<(), FxError> {
     Ok(())
 }
 
+/// [`build_script`] as a stream. The engine of the check records the payload of each call, and
+/// each worker of the run can read the record: a text there would show it the env of the build.
+fn script_content(plan: &Plan, env: &BuildEnv) -> Content {
+    Content::Bytes(build_script(plan, &env.vars).into_bytes())
+}
+
 /// The script that builds the worker of `plan` in the builder VM, with `env`
 /// ([`build_env`]) and [`VM_ENV`] over it: the folders, the mode of the
 /// wrapper, then each step after its line for the log. It stops at the first
@@ -565,12 +571,8 @@ async fn build_one(
         .await?;
     }
     let script = guest_join(&build_dir, "build.sh");
-    vm.write(
-        stack,
-        &text(&script),
-        Content::Text(build_script(plan, &env.vars)),
-    )
-    .await?;
+    vm.write(stack, &text(&script), script_content(plan, env))
+        .await?;
     let run = format!("build-{name}");
     let done = vm
         .run_long_in(
@@ -1152,6 +1154,18 @@ mod tests {
                  > '/fx/build/notes/cargo-messages.json' || exit $?",
             ]
         );
+    }
+
+    /// A text is in the payload of the call, which the engine of the check records.
+    #[test]
+    fn the_script_with_the_env_goes_as_a_stream() {
+        let env = build_env([("LANG".into(), "C".into())]);
+        let Content::Bytes(script) = script_content(&plan_of(&request("notes", false)), &env)
+        else {
+            panic!("the script is a text");
+        };
+        let script = String::from_utf8(script).expect("a text");
+        assert!(script.contains("export LANG='C'\n"), "{script}");
     }
 
     #[cfg(unix)]
