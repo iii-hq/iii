@@ -203,7 +203,9 @@ The engine removes Unicode control characters (U+0000–U+001F and U+007F–U+00
 
 The list applies in every namespace the session may declare. The namespace is checked first: a register outside the session's `namespaces` is refused with `NAMESPACE_FORBIDDEN`, whatever its name. `function_registration_prefix` applies only to function IDs.
 
-A worker that reconnects (`Reattach`) keeps its name across the reconnect only when the new session may hold it. Otherwise the name is released with the connection it retires and, when the reattach is applied, the previous connection's observers that carry that name are disposed with `FORBIDDEN`, whether or not the worker has registered yet. A worker whose new session may hold its previous name keeps its observers under that name, as before `worker_names`, also when it then registers under another name the session lists.
+A worker that reconnects (`Reattach`) keeps its previous name only if the new session may hold it. Otherwise the engine releases the name when the old connection retires. When reattach is applied, the engine disposes the remaining observers under that name with `FORBIDDEN`, even before registration. If a restart under the same name, namespace and principal already replaced a suspended observer, its disposal reason stays `OBSERVER_DISCONNECTED`. The replacement starts with fresh counters and expiry.
+
+If the new session may hold the previous name, its observers keep that name even when the worker registers under another permitted name.
 
 `engine::workers::register` applies to the calling connection. The engine reads an object or a positional array input as the object before it checks the namespace and the name. An `observe` that names it as the target is refused with `FORBIDDEN`, so no observer can reach it; the engine checks again before any activation (not run, counted as a `TARGET_ERROR` failure) or call through an observer (`FORBIDDEN`), in case one ever exists. The engine also refuses `CallAction::Enqueue` for this function with `FORBIDDEN` because a queue worker would run it on its own connection.
 

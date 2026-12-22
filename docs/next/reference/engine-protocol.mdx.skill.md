@@ -680,14 +680,18 @@ severity:
 On a listener with `worker_name_conflict: wait`, the engine sends no `WORKER_NAMESPACE_CONFLICT`. It
 holds the worker's `engine::workers::register` until the owner's connection closes, then registers
 the worker and processes its held messages. A name the session's `worker_names` does not list is
-still refused with `WORKER_NAME_FORBIDDEN`, before any wait. A `Reattach` takes the previous
-connection's observers only once the worker holds its name: a worker refused its name, or still
-waiting for it, gets none of them back. An observer whose worker name the new session's
-`worker_names` leaves out is disposed with `FORBIDDEN` when the reattach is applied, whether or not
-the worker has registered yet. A worker that registers under another name its session may hold keeps
-its observers under the previous name, as before `worker_names`. Engines without this change ignore
-`worker_names` and send no `WORKER_NAME_FORBIDDEN`: that is every release and prerelease published so
-far, 0.28.1-rc.2 included.
+still refused with `WORKER_NAME_FORBIDDEN`, before any wait. A worker waiting for a name gets
+no observers back while it waits.
+
+If a reconnecting session's `worker_names` excludes the old name, the engine releases that name
+when the previous connection retires. Observer reattachment can happen later. When it runs, the
+engine disposes any remaining observers under the excluded name with `FORBIDDEN`, even if the
+worker has yet to register. If a restart already replaced a suspended observer, the old observer
+keeps its `OBSERVER_DISCONNECTED` reason. If the new session permits the old name, its observers
+keep that name even when the worker registers under another permitted name.
+
+Engine releases and prereleases through 0.28.1-rc.2 ignore `worker_names` and send no
+`WORKER_NAME_FORBIDDEN`.
 
 A function id refused because it is [reserved](#reserved-ids) also arrives as
 `FUNCTION_NAMESPACE_CONFLICT`. No worker owns it, so `owner_worker_id` is `engine (reserved prefix)`.
@@ -914,14 +918,14 @@ sends nothing more about it, and holds nothing under the `id`. A different spec,
 connection, fails with `OBSERVER_ID_CONFLICT`, except for a worker back on a new connection. When
 the observer is `suspended` because its observing worker is away, an `Observe` of its `id` from a
 connection under the same worker name in the same namespace (as declared on
-`engine::workers::register`) replaces it. Any connection can declare any name, so the two
-connections must also be the same principal: both on ports without `rbac`, or both on RBAC ports
-where the auth function gave them the same `context`, one that is not empty. A session with no
-`context` replaces nothing, and a connection on a port without `rbac` and an RBAC session never
-replace each other's observers. A restarted worker re-observes under the ids it used before this
-way, and a queue consumer keyed by observer id keeps its backlog. The engine runs every check above
-first, and replaces the suspended observer when it creates the new one: it disposes the suspended
-observer with `OBSERVER_DISCONNECTED`, sends its host nothing more about it (the host got
+`engine::workers::register`) replaces it. The new connection must be allowed to register that
+name. Both connections must also belong to the same principal. They must both use ports without
+`rbac`, or both use RBAC ports where the auth function gave them the same non-empty `context`.
+An RBAC session with no `context` replaces nothing. A connection on a port without `rbac` and an
+RBAC session never replace each other's observers. A restarted worker can reuse its observer ids
+this way, and a queue consumer keyed by observer id keeps its backlog. The engine runs every check
+above first. When it creates the replacement, it disposes the suspended observer with
+`OBSERVER_DISCONNECTED`, sends its host nothing more about it (the host got
 `ObserverRemoved` when the worker left), and the host gets an `ObserverAdded` for the new observer,
 as for any new `id`. An `Observe` the engine refuses leaves the suspended observer holding its `id`.
 The earlier connection, reattaching, has its replay of that observer answered with `disposed`.
