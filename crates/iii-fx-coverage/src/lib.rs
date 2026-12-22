@@ -153,6 +153,8 @@
 mod build;
 mod host;
 mod snapshot;
+#[cfg(all(test, unix))]
+mod test_tools;
 mod vm;
 
 pub mod shims;

@@ -19,6 +19,16 @@
 //! With `III_FX_COVERAGE_RECORD=<dir>`, a `*_lines_of_each_call` test also
 //! writes its raw data and its snapshots into `<dir>/<tool>`, and keeps its
 //! work folder: the input of a reference run of validate.py.
+//!
+//! The scripts get a private home, and a `PATH` with only the tool of the test
+//! (see `test_tools`): an install changes no toolchain of this machine. Only
+//! `go tool covdata`, which [`HostCoverage`] runs, is the `go` of the machine.
+
+#![cfg(unix)]
+
+#[allow(dead_code)]
+#[path = "../src/test_tools.rs"]
+mod test_tools;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -33,6 +43,7 @@ use iii_fx_coverage::{
     confirm_command, decode_read, install_command, prepare_command, read_commands, read_manifest,
     snapshot_command, snapshot_failure, start_env, vm_files, without_fx,
 };
+use test_tools::{Tools, script};
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
@@ -58,6 +69,8 @@ struct Run {
     dir: tempfile::TempDir,
     /// The Rust binary, whose coverage map the snapshot exports.
     program: std::cell::OnceCell<String>,
+    /// The programs that its scripts find.
+    tools: Tools,
 }
 
 impl Run {
@@ -83,11 +96,20 @@ impl Run {
         let dir = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
         fs::create_dir_all(dir.path().join("work")).unwrap();
         fs::create_dir_all(dir.path().join("state")).unwrap();
-        Run {
+        let tools = Tools::at(&dir.path().join("tools"));
+        let run = Run {
             name,
             dir,
+            tools,
             program: std::cell::OnceCell::new(),
+        };
+        match name.split('-').next() {
+            Some("v8") => run.add_node(),
+            Some("llvm") => run.add_rust(),
+            // `python_env` and `build_go` add theirs.
+            _ => {}
         }
+        run
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -107,11 +129,11 @@ impl Run {
         for (name, content) in vm_files(tool) {
             fs::write(self.path("state").join(name), content).unwrap();
         }
-        assert!(shell(&prepare_command(&self.state()), &[]).0);
+        assert!(self.shell(&prepare_command(&self.state()), &[]).0);
         // LLVM: the install links the tools of the Rust of this machine.
         if tool == Tool::Llvm {
             let install = install_command(tool, &self.state(), None).unwrap();
-            let (ok, output) = shell(&install, &[]);
+            let (ok, output) = self.shell(&install, &[]);
             assert!(ok, "the LLVM install failed: {output}");
         }
     }
@@ -121,6 +143,8 @@ impl Run {
         let log = fs::File::create(self.path("state").join("worker.log")).unwrap();
         let mut child = worker
             .current_dir(self.path("work"))
+            .env_clear()
+            .envs(self.tools.env(None))
             .envs(start_env(tool, &self.state(), &self.root()))
             .envs(env.iter().cloned())
             .stdin(Stdio::piped())
@@ -148,10 +172,58 @@ impl Run {
         worker
     }
 
+    /// Runs a script with /bin/sh, as the exec of the VM does: did it succeed, and
+    /// its stdout, then its stderr.
+    fn shell(&self, script: &str, env: &[(String, String)]) -> (bool, String) {
+        let out = (self.tools.command("/bin/sh", None))
+            .arg("-c")
+            .arg(script)
+            .envs(env.iter().cloned())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        (out.status.success(), text)
+    }
+
+    fn exec(&self, command: &[String], dir: &Path, env: &[(String, String)]) {
+        let status = (self.tools.command(&command[0], None))
+            .args(&command[1..])
+            .current_dir(dir)
+            .envs(env.iter().cloned())
+            .status()
+            .unwrap_or_else(|error| panic!("cannot run {}: {error}", command[0]));
+        assert!(status.success(), "{command:?} failed");
+    }
+
+    /// Adds the `node` of this machine. A version manager can put a script on
+    /// `PATH`, which needs its own home: this is the program behind it.
+    fn add_node(&self) {
+        let node = ask(&["node", "-p", "process.execPath"]);
+        self.tools.link("node", &node);
+    }
+
+    /// Adds the Rust and the C compiler that run this test, and a `rustup` that
+    /// adds nothing: the install then finds the LLVM tools that are here, or fails.
+    fn add_rust(&self) {
+        let cargo = PathBuf::from(std::env::var_os("CARGO").expect("run the test with cargo"));
+        let rustc = cargo.with_file_name("rustc");
+        self.tools.link("cargo", &cargo);
+        self.tools.link("rustc", &rustc);
+        for name in ["cc", "ld", "as"] {
+            let which = ask(&["/bin/sh", "-c", &format!("command -v {name}")]);
+            self.tools.link(name, &which);
+        }
+        script(
+            &self.tools.bin().join("rustup"),
+            "[ \"$*\" = 'component add llvm-tools' ]\n",
+        );
+    }
+
     /// Runs the snapshot command: did it succeed, and its output.
     fn snapshot(&self, tool: Tool, env: &[(String, String)]) -> (bool, String) {
         let program = self.program.get().map(String::as_str);
-        shell(
+        self.shell(
             &snapshot_command(tool, &self.state(), &self.root(), program),
             env,
         )
@@ -182,7 +254,7 @@ impl Run {
                     reads = reads.max(commands.len());
                     let mut bytes = Vec::new();
                     for command in commands {
-                        let (ok, part) = shell(&command, &[]);
+                        let (ok, part) = self.shell(&command, &[]);
                         assert!(ok && part.len() < 1 << 20, "{part}");
                         bytes.extend(decode_read(&part).unwrap());
                     }
@@ -193,7 +265,7 @@ impl Run {
         }
         let read: Vec<u8> = archives.iter().flat_map(|(_, b)| b.clone()).collect();
         let snapshot = host.add(&archives);
-        let (ok, out) = shell(&confirm_command(&self.state(), host.taken()), &[]);
+        let (ok, out) = self.shell(&confirm_command(&self.state(), host.taken()), &[]);
         assert!(ok, "{out}");
         (snapshot, read, reads)
     }
@@ -317,33 +389,11 @@ impl Drop for Worker {
     }
 }
 
-/// Runs a script with /bin/sh, as the exec of the VM does: did it succeed, and
-/// its stdout, then its stderr.
-fn shell(script: &str, env: &[(String, String)]) -> (bool, String) {
-    let out = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(script)
-        .envs(env.iter().cloned())
-        .output()
-        .unwrap();
-    let text =
-        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-    (out.status.success(), text)
-}
-
-fn exec(command: &[String], dir: &Path, env: &[(String, String)]) {
-    let status = Command::new(&command[0])
-        .args(&command[1..])
-        .current_dir(dir)
-        .envs(env.iter().cloned())
-        .status()
-        .unwrap_or_else(|error| panic!("cannot run {}: {error}", command[0]));
-    assert!(status.success(), "{command:?} failed");
-}
-
-fn path_with(bin: &Path) -> Vec<(String, String)> {
-    let path = std::env::var("PATH").unwrap_or_default();
-    vec![("PATH".to_string(), format!("{}:{path}", bin.display()))]
+/// What the program `ask` of this machine prints: a path.
+fn ask(ask: &[&str]) -> PathBuf {
+    let out = Command::new(ask[0]).args(&ask[1..]).output().unwrap();
+    assert!(out.status.success(), "{ask:?} failed");
+    PathBuf::from(String::from_utf8(out.stdout).unwrap().trim())
 }
 
 /// A venv with coverage.py and the `.pth` file of the install command, and the
@@ -355,9 +405,10 @@ fn python_env(run: &Run) -> (PathBuf, Vec<(String, String)>) {
             .unwrap_or_else(|error| panic!("III_FX_COVERAGE_VENV {venv:?}: {error}")),
         None => {
             let venv = run.path("venv");
-            exec(
+            let python = ask(&["python3", "-c", "import sys; print(sys.executable)"]);
+            run.exec(
                 &[
-                    "python3".into(),
+                    python.display().to_string(),
                     "-m".into(),
                     "venv".into(),
                     venv.display().to_string(),
@@ -368,9 +419,9 @@ fn python_env(run: &Run) -> (PathBuf, Vec<(String, String)>) {
             venv
         }
     };
-    let env = path_with(&venv.join("bin"));
+    let env = run.tools.env(Some(&venv.join("bin")));
     let install = install_command(Tool::CoveragePy, &run.state(), None).unwrap();
-    exec(
+    run.exec(
         &["/bin/sh".into(), "-c".into(), install],
         &run.path("work"),
         &env,
@@ -389,9 +440,17 @@ fn build_go(run: &Run) -> PathBuf {
     copy_dir(&run.path("work"), &source);
     go.file.write(&source).unwrap();
     let binary = build.join("worker");
-    let env = [("CGO_ENABLED", "0"), ("GOWORK", "off"), ("GOFLAGS", "")]
-        .map(|(k, v)| (k.to_string(), v.to_string()));
-    exec(&go.command(&binary), &source, &env);
+    let go_root = ask(&["go", "env", "GOROOT"]);
+    run.tools.link("go", &go_root.join("bin/go"));
+    let env = [
+        ("CGO_ENABLED", "0"),
+        ("GOWORK", "off"),
+        ("GOFLAGS", ""),
+        ("GOTOOLCHAIN", "local"),
+        ("GOPROXY", "off"),
+    ]
+    .map(|(k, v)| (k.to_string(), v.to_string()));
+    run.exec(&go.command(&binary), &source, &env);
     binary
 }
 
@@ -406,14 +465,14 @@ fn build_rust(run: &Run, bin: &str, link: &[String]) -> RustBuild {
     for file in &rust.files {
         file.write(&build).unwrap();
     }
-    exec(&rust.compile, &build, &[]);
+    run.exec(&rust.compile, &build, &[]);
     let mut env = rust.env.clone();
     env.push(("RUSTFLAGS".to_string(), String::new()));
     let mut command = rust.command(&[]);
     for object in link {
         command.extend(["-C".to_string(), format!("link-arg={object}")]);
     }
-    exec(&command, &run.path("work"), &env);
+    run.exec(&command, &run.path("work"), &env);
     let _ = run.program.set(rust.binary.display().to_string());
     rust
 }
@@ -617,7 +676,7 @@ fn llvm_snapshot_thread_reads_again_after_eintr() {
     )
     .unwrap();
     let object = run.path("block.o");
-    exec(
+    run.exec(
         &[
             "cc".into(),
             "-c".into(),
@@ -715,7 +774,7 @@ fn v8_summary_to(run: &Run, archive: &Path) -> (bool, String) {
 /// The V8 summary with `node_args` (a `--require` of a test hook).
 fn v8_summary_with(run: &Run, archive: &Path, node_args: &str) -> (bool, String) {
     let _ = fs::remove_file(archive);
-    let (ok, mut output) = shell(
+    let (ok, mut output) = run.shell(
         &format!(
             "node {node_args} {state}/coverage-summary.cjs {state}/coverage {root} {state}/coverage-state.json {}",
             archive.display(),
@@ -1219,22 +1278,14 @@ fn coverage_py_summary_drops_its_temp_archive_last() {
         return remove(p, *a, **k)\nos.remove = no_next\nsys.argv = sys.argv[1:]\n\
         runpy.run_path(sys.argv[0], run_name='__main__')\n";
     let wrapper = bin.join("python");
-    fs::write(
+    let python = venv.join("bin/python").display().to_string();
+    script(
         &wrapper,
-        format!(
-            "#!/bin/sh\nexec '{}' -c \"$HOOK\" \"$@\"\n",
-            venv.join("bin/python")
-                .display()
-                .to_string()
-                .replace('\'', "'\\''")
+        &format!(
+            "exec '{}' -c \"$HOOK\" \"$@\"\n",
+            python.replace('\'', "'\\''")
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     let mut hooked = env.clone();
     hooked[0].1 = format!("{}:{}", bin.display(), env[0].1);
     hooked.push(("HOOK".to_string(), hook.to_string()));
@@ -1319,7 +1370,10 @@ fn v8_archive_cut_in_transfer_is_in_the_next_snapshot() {
     let note = host.note().unwrap();
     assert!(note.contains("it stays in the VM"), "{note}");
     assert_eq!(host.taken(), 1);
-    assert!(shell(&confirm_command(&run.state(), host.taken()), &[]).0);
+    assert!(
+        run.shell(&confirm_command(&run.state(), host.taken()), &[])
+            .0
+    );
     assert!(Path::new(&archive.path).exists());
 
     worker.call("b");

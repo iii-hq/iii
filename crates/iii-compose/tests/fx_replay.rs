@@ -693,7 +693,10 @@ fn orders_with_get(body: &str, calls: Vec<iii_fx_scan::Call>) -> Checked {
     let folder = tempfile::tempdir().expect("a temp folder");
     copy(&source, folder.path());
     let worker = folder.path().join("worker.ts");
-    let text = fs::read_to_string(&worker).expect("worker.ts");
+    // Git on Windows can write the fixture with CRLF.
+    let text = fs::read_to_string(&worker)
+        .expect("worker.ts")
+        .replace("\r\n", "\n");
     assert_eq!(text.matches(GET_BODY).count(), 1);
     assert_eq!(body.lines().count(), GET_BODY.lines().count());
     fs::write(&worker, text.replace(GET_BODY, body)).expect("write worker.ts");

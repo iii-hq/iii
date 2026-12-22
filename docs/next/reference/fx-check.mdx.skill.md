@@ -809,8 +809,8 @@ A case:
 - A `tcp` mock answers when the bytes received start with its `request` and no mock before it in the
   case can still match. With no more bytes in 3 s, the first mock whose `request` the bytes start
   with answers.
-- A connection to a mock closes when its run ends. The next use must connect again, and the run of
-  that use records it.
+- A connection to a mock closes when its run ends. Between two runs, a mock answers nothing: it closes
+  each new connection at once. The next use must connect again, and the run of that use records it.
 - A request that starts in one run and ends in the next is not answered and not recorded.
 
 ### Fixtures
