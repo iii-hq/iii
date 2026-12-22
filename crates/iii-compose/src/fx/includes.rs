@@ -7,8 +7,9 @@
 //! The files that the code of a Rust package includes by a literal path:
 //! `include_str!("../../kits/a.md")`. The build reads them, and `source` has them.
 //!
-//! Not: test code; a path that a macro makes (`concat!`); the output of a build
-//! in a `dist` folder of the package; a file that [`Refused`] gives the reason of.
+//! `concat!(env!("CARGO_MANIFEST_DIR"), "/assets/a.svg")` is such a path too, from the
+//! folder of the package. Not: test code; another path that a macro makes; the output of
+//! a build in a `dist` folder of the package; a file that [`Refused`] gives the reason of.
 //! A build that reads another file of the project is an ERROR: see
 //! [`super::source::unlisted`].
 
@@ -73,8 +74,19 @@ pub(crate) fn included(
         // rustc reads the path from the folder of the file, through the links to it.
         let folder = file.parent().unwrap_or(package);
         let folder = fs::canonicalize(folder).map_err(|error| bad(&error.to_string()))?;
-        for (name, literal) in found {
-            let path = lexical(&folder.join(literal));
+        for Include {
+            name,
+            literal,
+            manifest,
+        } in found
+        {
+            let path = if manifest {
+                let mut path = package.as_os_str().to_os_string();
+                path.push(literal);
+                lexical(Path::new(&path))
+            } else {
+                lexical(&folder.join(literal))
+            };
             if !path.is_file() {
                 continue; // the build makes it, or rustc names it
             }
@@ -197,9 +209,18 @@ fn tracked(root: &Path, path: &Path) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// The macro and the path of each include below `node`, not in an item of tests.
-fn includes<'a>(node: Node, code: &'a [u8], out: &mut Vec<(&'a str, &'a str)>) {
-    let text = |node: Node| std::str::from_utf8(&code[node.byte_range()]).unwrap_or_default();
+/// An include in the code: `include_str!("../a.md")`.
+struct Include<'a> {
+    /// The macro: `include_str`.
+    name: &'a str,
+    literal: &'a str,
+    /// The literal comes after the folder of the package ([`from_manifest`]).
+    manifest: bool,
+}
+
+/// Each include below `node`, not in an item of tests.
+fn includes<'a>(node: Node, code: &'a [u8], out: &mut Vec<Include<'a>>) {
+    let text = |node| text(node, code);
     let mut test = false;
     for child in node.children(&mut node.walk()) {
         match child.kind() {
@@ -210,23 +231,81 @@ fn includes<'a>(node: Node, code: &'a [u8], out: &mut Vec<(&'a str, &'a str)>) {
                     || attribute.ends_with("::test]");
             }
             _ if std::mem::take(&mut test) => continue,
-            // `include_str`, `!`, then a token tree with one string of one part (no escape).
+            // `include_str`, `!`, then a token tree with the path.
             "identifier" | "scoped_identifier" => {
                 let name = text(child).rsplit("::").next().unwrap_or_default();
                 let bang = child.next_sibling().filter(|next| next.kind() == "!");
                 if matches!(name, "include" | "include_str" | "include_bytes")
-                    && let Some(literal) = bang.and_then(|b| b.next_sibling()).and_then(only)
-                    && matches!(literal.kind(), "string_literal" | "raw_string_literal")
-                    && let Some(path) = only(literal)
-                    && path.kind() == "string_content"
+                    && let Some(path) = bang.and_then(|bang| bang.next_sibling())
                 {
-                    out.push((name, text(path)));
+                    let plain = only(path).and_then(|string| content(string, code));
+                    let manifest = plain.is_none();
+                    if let Some(literal) = plain.or_else(|| from_manifest(path, code)) {
+                        out.push(Include {
+                            name,
+                            literal,
+                            manifest,
+                        });
+                    }
                 }
             }
             _ => {}
         }
         includes(child, code, out);
     }
+}
+
+fn text<'a>(node: Node, code: &'a [u8]) -> &'a str {
+    std::str::from_utf8(&code[node.byte_range()]).unwrap_or_default()
+}
+
+/// The text of the string literal `node` of one part: with no escape.
+fn content<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
+    let part = only(node).filter(|part| part.kind() == "string_content")?;
+    matches!(node.kind(), "string_literal" | "raw_string_literal").then(|| text(part, code))
+}
+
+/// The literal of the token tree `(concat!(env!("CARGO_MANIFEST_DIR"), "/a.svg"))`: only
+/// this form, a comma at an end or not.
+fn from_manifest<'a>(node: Node, code: &'a [u8]) -> Option<&'a str> {
+    /// The token tree of the macro `name` at the start of `tokens`, and the tokens after it.
+    fn call<'t, 'n>(name: &str, tokens: &'t [Node<'n>], code: &[u8]) -> Option<Split<'t, 'n>> {
+        let [macro_name, bang, tree, rest @ ..] = tokens else {
+            return None;
+        };
+        let found = macro_name.kind() == "identifier"
+            && text(*macro_name, code) == name
+            && bang.kind() == "!";
+        found.then_some((*tree, rest))
+    }
+    type Split<'t, 'n> = (Node<'n>, &'t [Node<'n>]);
+    let end = |rest: &[Node]| rest.is_empty() || (rest.len() == 1 && rest[0].kind() == ",");
+
+    let outer = inner(node);
+    let (concat, _) = call("concat", &outer, code).filter(|(_, rest)| end(rest))?;
+    let parts = inner(concat);
+    let (env, rest) = call("env", &parts, code)?;
+    let folder = only(env).and_then(|string| content(string, code));
+    let [comma, literal, rest @ ..] = rest else {
+        return None;
+    };
+    let form = folder == Some("CARGO_MANIFEST_DIR") && comma.kind() == "," && end(rest);
+    content(*literal, code).filter(|_| form)
+}
+
+/// The children of the token tree `node` between its brackets, with no comment.
+fn inner(node: Node) -> Vec<Node> {
+    let mut walk = node.walk();
+    let children = node.children(&mut walk);
+    let mut parts: Vec<Node> = children
+        .filter(|part| !matches!(part.kind(), "line_comment" | "block_comment"))
+        .collect();
+    if node.kind() != "token_tree" || parts.len() < 2 {
+        return Vec::new();
+    }
+    parts.pop();
+    parts.remove(0);
+    parts
 }
 
 /// The one named child of `node` that is no comment.
@@ -341,6 +420,54 @@ async fn t() { include_str!("../../kits/test.md"); }
         fs::write(repo.join("kits/a.md"), "changed").expect("write");
         let stale = "it is older than its source: ../kits/a.md changed";
         assert_eq!(compare(&w, "it"), Compared::Stale(stale.into()));
+    }
+
+    /// As `assets/icon.svg` of the provider workers: the one form of `concat!` that is read,
+    /// from the folder of the package, with the rules of a literal path.
+    #[test]
+    fn a_path_from_the_manifest_folder_is_read_as_a_literal_path() {
+        let main = r##"
+#[path = "../../shared/m.rs"]
+mod m;
+const A: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kits/a.md"));
+const B: &[u8] = std::include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"), // the package
+    r"/../kits/b.md",
+));
+const C: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../.env"));
+const D: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/dist/page.js"));
+const E: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kits/", "no.md"));
+const F: &str = include_str!(concat!(env!("OUT_DIR"), "/../kits/no.md"));
+const G: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR", "no"), "/../kits/no.md"));
+const H: &str = include_str!(concat!("/../kits/no.md", env!("CARGO_MANIFEST_DIR")));
+const I: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kits/n\x6f.md"));
+const J: &str = include_str!(concat!(option_env!("CARGO_MANIFEST_DIR"), "/../kits/no.md"));
+fn main() {}
+"##;
+        let files = [
+            // Compiled as a part of `w`: from the folder of `w`.
+            (
+                "shared/m.rs",
+                "pub const M: &str = include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../kits/m.md\"));",
+            ),
+            ("kits/a.md", ""),
+            ("kits/b.md", ""),
+            ("kits/m.md", ""),
+            ("kits/no.md", ""),
+            (".env", ""),
+            ("w/ui/dist/page.js", ""),
+        ];
+        let (_temp, repo) = worker(main, &files);
+        let expected = ["kits/a.md", "kits/b.md", "kits/m.md", "shared/m.rs", "x.md"];
+        assert_eq!(outside(&repo), expected);
+        let expected = [
+            ("/../.env", "`.env` is a name that the upload leaves out"),
+            ("/ui/dist/page.js", "it is the output of a build, in `dist`"),
+        ];
+        assert_eq!(
+            refused(&repo),
+            expected.map(|(path, why)| (path.to_string(), why.to_string()))
+        );
     }
 
     /// `src/vendor` is a folder that the scan skips: the build reads it.

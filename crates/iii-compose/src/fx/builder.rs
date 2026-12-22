@@ -377,6 +377,11 @@ pub fn build_script(plan: &Plan, env: &[(String, String)]) -> String {
     {
         script.push_str(&format!("export {key}={}\n", quote(value)));
     }
+    // Not the `build.build-dir` of the project: the `.d` files are in the target folder.
+    let mut target = plan.steps.iter().flat_map(|step| &step.env);
+    if let Some((_, target)) = target.find(|(key, _)| key == "CARGO_TARGET_DIR") {
+        script.push_str(&format!("export CARGO_BUILD_BUILD_DIR={}\n", quote(target)));
+    }
     if !plan.dirs.is_empty() {
         let dirs: Vec<String> = plan.dirs.iter().map(|dir| quote(&text(dir))).collect();
         script.push_str(&format!("mkdir -p {} || exit $?\n", dirs.join(" ")));
@@ -782,7 +787,7 @@ fn glibc_script(program: &Path) -> String {
 fn reads_script(target: &Path, to: &Path) -> String {
     let (target, to) = (quote(&text(target)), quote(&text(to)));
     format!(
-        "find {target} -name '*.d' -exec cat {{}} + > {to}.d && \
+        "find {target} -type f -name '*.d' -exec cat {{}} + > {to}.d && \
          sed -n -e '\\,^/usr/,d' -e '\\,^/fx/,d' -e 's/:$//p' {to}.d | sort -u > {to}"
     )
 }
@@ -906,6 +911,12 @@ mod tests {
             dir.path(),
             "target/release/w.d",
             "/fx/target/w/release/w: /w/src/main.rs\n",
+        );
+        // A folder of a build script with such a name.
+        write(
+            dir.path(),
+            "target/release/build/w-2/out/conf.d/a.conf",
+            "a\n",
         );
         let to = dir.path().join("reads");
         let script = reads_script(&dir.path().join("target"), &to);
@@ -1103,16 +1114,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_module_and_a_link_in_the_project_are_in_the_upload() {
-        let main =
-            "#[path = \"../../shared/a.rs\"]\nmod a;\n#[path = \"../../data/t.rs\"]\nmod t;\n";
+        let main = "#[path = \"../../shared/a.rs\"]\nmod a;\n#[path = \"../../data/t.rs\"]\nmod t;\n\
+                    const T: &str = include_str!(\"../../data/t.md\");\n";
         let (_dir, repo) = repository(main);
         // Tracked, in spite of the pattern.
         write(&repo, ".gitignore", "data/\nw/gen.rs\n");
         write(&repo, "data/t.rs", "TRACKED-T");
+        write(&repo, "data/t.md", "TRACKED-MD");
         write(&repo, "shared/b.md", "SHARED-B");
         std::os::unix::fs::symlink("../shared/b.md", repo.join("w/b.md")).expect("link");
         std::fs::remove_dir_all(repo.join(".git")).expect("remove");
-        for args in [&["init", "-q"][..], &["add", "-f", "data/t.rs"]] {
+        for args in [&["init", "-q"][..], &["add", "-f", "data"]] {
             let done = std::process::Command::new("git")
                 .arg("-C")
                 .arg(&repo)
@@ -1123,7 +1135,7 @@ mod tests {
         }
         let (bytes, errors) = uploaded(&repo);
         assert_eq!(errors, []);
-        for text in ["SHARED-A", "SHARED-B", "TRACKED-T"] {
+        for text in ["SHARED-A", "SHARED-B", "TRACKED-T", "TRACKED-MD"] {
             assert!(bytes.contains(text), "{text}");
         }
     }
@@ -1640,6 +1652,7 @@ Symbol table '.dynsym' contains 8 entries:
              export CARGO_HOME='/usr/local/cargo'\n\
              export RUSTC_WRAPPER=''\n\
              export RUSTC_WORKSPACE_WRAPPER=''\n\
+             export CARGO_BUILD_BUILD_DIR='/fx/target/state'\n\
              mkdir -p '/fx/build/state' '/fx/build/state/profiles' || exit $?\n\
              chmod 755 '/fx/build/state/rustc-coverage' || exit $?\n\
              printf '%s\\n' '$ cd /fx/build/state && cc -c -fPIC -O2 -o /fx/build/state/coverage.o /fx/build/state/coverage.c'\n\
@@ -1666,6 +1679,8 @@ Symbol table '.dynsym' contains 8 entries:
         assert_eq!(
             lines,
             [
+                // The project can give another one in `build.build-dir`.
+                "export CARGO_BUILD_BUILD_DIR='/fx/target/notes'",
                 "mkdir -p '/fx/build/notes' || exit $?",
                 "printf '%s\\n' '$ cd /home/u/workers/notes && CARGO_TARGET_DIR=/fx/target/notes \
                  cargo build --release --locked --message-format=json-render-diagnostics --features a,b \

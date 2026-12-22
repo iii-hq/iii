@@ -35,7 +35,7 @@
 //! the `iii:generated` mark) is not in `source` and gives no warning: the
 //! library is made from the interfaces of other workers, not from this one.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -330,16 +330,26 @@ pub(crate) fn read_toml(path: &Path) -> Result<toml::Table, FxError> {
         .map_err(|e| bad(format!("{} is not TOML: {e}", path.display())))
 }
 
-/// The folders of the Rust path dependencies of the crate in `folder`, and of
-/// theirs in turn, each once (`seen`), as canonical paths. `roots` gets the
-/// root of each workspace that a `{ workspace = true }` dependency reads.
+/// The folders of the Rust path dependencies of the crate in `folder`, of its
+/// [`patched`] crates, and of theirs in turn, each once (`seen`), as canonical
+/// paths. `roots` gets the root of each workspace that a `{ workspace = true }`
+/// dependency or a patch reads.
 fn path_dependencies(
     folder: &Path,
     seen: &mut BTreeSet<PathBuf>,
     roots: &mut BTreeSet<PathBuf>,
 ) -> Result<Vec<PathBuf>, FxError> {
     let mut links = BTreeSet::new();
-    let crates = path_crates(folder, folder, seen, roots, &mut links, &CARGO_TABLES, None)?;
+    let mut crates = path_crates(folder, folder, seen, roots, &mut links, &CARGO_TABLES, None)?;
+    let mut refused = Vec::new(); // the build gives the ERROR
+    crates.extend(patched(
+        folder,
+        seen,
+        roots,
+        &mut links,
+        false,
+        &mut refused,
+    )?);
     Ok(crates
         .into_iter()
         .map(|(_, crate_folder)| crate_folder)
@@ -530,6 +540,57 @@ fn path_crates(
     Ok(out)
 }
 
+/// The path crates of the `[patch]` tables that the build of the crate in `folder` reads,
+/// the ones of its workspace root, as [`path_crates`] gives them: no registry has their code.
+/// A crate out of that root has the rule of [`project_rule`]: `refused` gets another one.
+fn patched(
+    folder: &Path,
+    seen: &mut BTreeSet<PathBuf>,
+    roots: &mut BTreeSet<PathBuf>,
+    links: &mut BTreeSet<Symlink>,
+    upload: bool,
+    refused: &mut Vec<Refused>,
+) -> Result<Vec<(PathBuf, PathBuf)>, FxError> {
+    let manifest = folder.join("Cargo.toml");
+    if !manifest.is_file() {
+        return Ok(Vec::new());
+    }
+    let table = read_toml(&manifest)?;
+    let (root, table) = workspace_root(folder, &table)?.unwrap_or((folder.to_path_buf(), table));
+    let registries = table.get("patch").and_then(toml::Value::as_table);
+    let crates = registries
+        .into_iter()
+        .flat_map(|registries| registries.values());
+    let mut out = Vec::new();
+    for (name, spec) in crates.filter_map(toml::Value::as_table).flatten() {
+        let Some(declared) = spec.get("path").and_then(toml::Value::as_str) else {
+            continue; // from git
+        };
+        let at = cargo_join(&root, declared);
+        let failed = |e: std::io::Error| {
+            let manifest = root.join("Cargo.toml");
+            let (manifest, at) = (manifest.display(), at.display());
+            bad(format!("the patch `{name}` of {manifest}: {at}: {e}"))
+        };
+        let mut on_the_way = BTreeSet::new();
+        let real = follow(&at, &mut on_the_way).map_err(failed)?;
+        let package = fs::canonicalize(&root).map_err(failed)?;
+        roots.insert(root.clone());
+        if !real.starts_with(&package) && !of_project(&package, &real, upload, refused) {
+            continue;
+        }
+        links.extend(on_the_way);
+        if !seen.insert(real.clone()) {
+            continue;
+        }
+        // A patch is no member: cargo does not read its dev-dependencies.
+        let more = path_crates(&real, &at, seen, roots, links, &CARGO_TABLES, None)?;
+        out.push((at, real));
+        out.extend(more);
+    }
+    Ok(out)
+}
+
 /// The host files that the build of the Rust worker in `folder` (a canonical
 /// path) reads, sorted, and the links of the host on the way to them: the
 /// upload to the builder VM, where each one is at its host path. So cargo
@@ -539,7 +600,8 @@ fn path_crates(
 /// folders   the worker folder; the folder of its workspace and each member of
 ///           it; each Rust path dependency of them, a package of the library
 ///           `worker-clients` too, and the dev-dependencies of each member (a
-///           path dependency in the root too); a target folder of them through
+///           path dependency in the root too); each path crate of a `[patch]`
+///           ([`patched`]); a target folder of them through
 ///           a link ([`target_folders`]): each file of them, as `source_files`
 ///           lists it
 /// roots     the Cargo.toml of the workspace root of each path dependency
@@ -603,6 +665,15 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
             })),
         )?);
     }
+    let mut refused = Vec::new();
+    crates.extend(patched(
+        folder,
+        &mut seen,
+        &mut roots,
+        &mut links,
+        true,
+        &mut refused,
+    )?);
     // A path dependency reads the fields that it inherits from its workspace.
     for (place, dependency) in &crates {
         let table = read_toml(&dependency.join("Cargo.toml"))?;
@@ -621,7 +692,6 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
         }
     }
     let mut found = BTreeSet::new();
-    let mut refused = Vec::new();
     // The folders that a link of a package reaches.
     let mut linked = BTreeSet::new();
     for dir in &packages {
@@ -760,7 +830,8 @@ const NAMED: usize = 5;
 /// `reads` has the paths that rustc wrote in its `.d` files, from the folder where it runs,
 /// the root of the workspace. Not an ERROR: a file that is not on the host (the build made
 /// it), the output of a build in a `dist` folder of the worker or of a path dependency, a
-/// file with the `iii:generated` mark, and the library `worker-clients`.
+/// file with the `iii:generated` mark, the library `worker-clients`, and a crate of
+/// `cargo vendor` ([`Vendored`]).
 pub(crate) fn unlisted(
     folder: &Path,
     reads: &[PathBuf],
@@ -772,7 +843,9 @@ pub(crate) fn unlisted(
     let mut seen = BTreeSet::from([folder.to_path_buf()]);
     let mut packages = path_dependencies(folder, &mut seen, &mut BTreeSet::new())?;
     packages.push(folder.to_path_buf());
+    let mut vendored = Vendored::new(&root);
     let mut found = BTreeSet::new();
+    let mut advice = [None; 2];
     for read in reads {
         let read = root.join(read);
         let (Some(name), Ok(real)) = (read.file_name(), fs::canonicalize(&read)) else {
@@ -787,8 +860,15 @@ pub(crate) fn unlisted(
             || packages.iter().any(|package| output(package, &file))
             || file.ancestors().skip(1).any(generated_package)
             || marked(&file)
+            || vendored.has(&file)
         {
             continue;
+        }
+        match file.extension().and_then(|extension| extension.to_str()) {
+            Some("rs") => advice[1] = Some(" Make Rust code a module (`mod`)."),
+            // Of a C compiler that a `build.rs` runs, with `-MP`.
+            Some("h" | "hh" | "hpp" | "hxx" | "inc" | "c" | "cc" | "cpp" | "cxx" | "m" | "S") => {}
+            _ => advice[0] = Some(INCLUDE_ADVICE),
         }
         let why = refused.iter().find(|one| one.path == file);
         let why = why.map_or(String::new(), |one| format!(" ({})", one.why));
@@ -799,10 +879,63 @@ pub(crate) fn unlisted(
     }
     Ok(Some(format!(
         "the build reads files that `source` does not have, so a change of them does not make \
-         interface.json stale: {}. Give `include_str!` or `include_bytes!` a literal path \
-         (`\"../kits/a.md\"`), and make Rust code a module (`mod`).",
-        named(found)
+         interface.json stale: {}.{}",
+        named(found),
+        advice.into_iter().flatten().collect::<String>()
     )))
+}
+
+const INCLUDE_ADVICE: &str =
+    " Give `include_str!` or `include_bytes!` a literal path (`\"../kits/a.md\"`).";
+
+/// The crates of `cargo vendor` that the `Cargo.lock` of a build pins: cargo compares the sum
+/// of the crate in `.cargo-checksum.json` with the one of the lockfile.
+struct Vendored {
+    /// The name, the version and the sum of each crate of a registry.
+    lock: BTreeSet<[String; 3]>,
+    /// Each folder of a crate, and whether it is pinned.
+    known: BTreeMap<PathBuf, bool>,
+}
+
+impl Vendored {
+    fn new(root: &Path) -> Self {
+        let lock = read_toml(&root.join("Cargo.lock")).unwrap_or_default();
+        let crates = lock.get("package").and_then(toml::Value::as_array);
+        let pins = crates.into_iter().flatten().filter_map(|one| {
+            let text = |key| one.get(key).and_then(toml::Value::as_str);
+            Some([text("name")?, text("version")?, text("checksum")?].map(str::to_string))
+        });
+        Vendored {
+            lock: pins.collect(),
+            known: BTreeMap::new(),
+        }
+    }
+
+    fn has(&mut self, file: &Path) -> bool {
+        let sums = |dir: &Path| dir.join(".cargo-checksum.json");
+        let Some(dir) = file.ancestors().skip(1).find(|dir| sums(dir).is_file()) else {
+            return false;
+        };
+        if let Some(pinned) = self.known.get(dir) {
+            return *pinned;
+        }
+        let pin = || {
+            let sums: Json = serde_json::from_slice(&fs::read(sums(dir)).ok()?).ok()?;
+            let table = read_toml(&dir.join("Cargo.toml")).ok()?;
+            let text = |key| table.get("package")?.get(key)?.as_str();
+            Some(
+                [
+                    text("name")?,
+                    text("version")?,
+                    sums.get("package")?.as_str()?,
+                ]
+                .map(str::to_string),
+            )
+        };
+        let pinned = pin().is_some_and(|pin| self.lock.contains(&pin));
+        self.known.insert(dir.to_path_buf(), pinned);
+        pinned
+    }
 }
 
 /// The ERROR of the files that a `#[path]`, the manifest or a link names and that the upload
@@ -2183,7 +2316,7 @@ mod tests {
             "the build reads files that `source` does not have, so a change of them does not make \
              interface.json stale: ../.env (`.env` is a name that the upload leaves out), \
              ../kits/b c.md, ../kits/dist/d.md. Give `include_str!` or `include_bytes!` a literal \
-             path (`\"../kits/a.md\"`), and make Rust code a module (`mod`)."
+             path (`\"../kits/a.md\"`)."
         );
         let many: Vec<String> = (0..7).map(|n| format!("../kits/{n}.md")).collect();
         for name in &many {
@@ -2192,6 +2325,144 @@ mod tests {
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         let text = text(&many).expect("an ERROR");
         assert!(text.contains("../kits/4.md, and 2 more. Give"), "{text}");
+    }
+
+    /// As `voice` in iii-hq/workers: its code is of the project, and no registry has it.
+    #[test]
+    fn a_patched_path_crate_of_the_project_is_in_the_source_and_in_the_upload() {
+        let tree = Tree::repository();
+        // Out of the repository: an ERROR, and not in the upload.
+        let outside = tempfile::tempdir().expect("a folder");
+        let place = fs::canonicalize(outside.path()).expect("canonical");
+        fs::write(place.join("Cargo.toml"), "[package]\nname = \"far\"\n").expect("write");
+        let far = place.to_str().expect("UTF-8").replace('\\', "/");
+        let manifest = "[workspace]\nmembers = [\"w\"]\n[patch.crates-io]\n\
+             sys = { path = \"vendor/sys\" }\nlog = { path = \"../forks/log\" }\n\
+             far = { path = \"FAR\" }\nweb = { git = \"https://x.dev/web\" }\n\
+             [patch.\"https://x.dev/y\"]\ny = { path = \"vendor/y\" }\n";
+        tree.write("ws/Cargo.toml", &manifest.replace("FAR", &far))
+            .write("ws/w/Cargo.toml", "[package]\nname = \"w\"\n")
+            .write("ws/w/src/main.rs", "")
+            .write(
+                "ws/vendor/sys/Cargo.toml",
+                "[package]\nname = \"sys\"\n[dependencies]\nin = { path = \"../in\" }\n",
+            )
+            .write("ws/vendor/sys/src/lib.rs", "")
+            .write("ws/vendor/sys/build.rs", "")
+            .write("ws/vendor/in/Cargo.toml", "[package]\nname = \"in\"\n")
+            .write("ws/vendor/in/src/lib.rs", "")
+            .write("ws/vendor/y/Cargo.toml", "[package]\nname = \"y\"\n")
+            .write("ws/vendor/y/src/lib.rs", "")
+            .write("forks/log/Cargo.toml", "[package]\nname = \"log\"\n")
+            .write("forks/log/src/lib.rs", "");
+        let folder = tree.path("ws/w");
+        let (source, _) = source_of(&folder).expect("source");
+        let keys: Vec<&str> = source.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "../../forks/log/Cargo.toml",
+                "../../forks/log/src/lib.rs",
+                "../Cargo.toml",
+                "../vendor/in/Cargo.toml",
+                "../vendor/in/src/lib.rs",
+                "../vendor/sys/Cargo.toml",
+                "../vendor/sys/build.rs",
+                "../vendor/sys/src/lib.rs",
+                "../vendor/y/Cargo.toml",
+                "../vendor/y/src/lib.rs",
+                "Cargo.toml",
+                "src/main.rs",
+            ]
+        );
+        let closure = build_closure(&folder, None).expect("closure");
+        for file in [
+            "forks/log/src/lib.rs",
+            "ws/vendor/sys/build.rs",
+            "ws/vendor/in/src/lib.rs",
+        ] {
+            assert!(closure.files.contains(&tree.path(file)), "{file}");
+        }
+        assert!(!closure.files.iter().any(|file| file.starts_with(&place)));
+        let refused: Vec<_> = closure
+            .refused
+            .iter()
+            .map(|one| (&one.path, one.error))
+            .collect();
+        assert_eq!(refused, [(&place, true)]);
+        let reads = ["vendor/sys/src/lib.rs", "../forks/log/src/lib.rs"].map(PathBuf::from);
+        assert_eq!(
+            unlisted(&folder, &reads, &source, &[]).expect("unlisted"),
+            None
+        );
+    }
+
+    /// `cargo vendor`: cargo compares the sum of the crate with the one of `Cargo.lock`.
+    #[test]
+    fn a_vendored_crate_that_the_lock_pins_is_no_error() {
+        let tree = Tree::repository();
+        let krate = |name: &str, version: &str| {
+            tree.write(
+                &format!("w/vendor/{name}/Cargo.toml"),
+                &format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\n"),
+            )
+            .write(&format!("w/vendor/{name}/src/lib.rs"), "")
+            .write(
+                &format!("w/vendor/{name}/.cargo-checksum.json"),
+                "{\"files\": {}, \"package\": \"aa11\"}",
+            );
+        };
+        tree.write("w/Cargo.toml", "[package]\nname = \"w\"\n")
+            .write("w/src/main.rs", "")
+            .write(
+                "w/Cargo.lock",
+                "[[package]]\nname = \"good\"\nversion = \"1.0.0\"\nchecksum = \"aa11\"\n\
+                 [[package]]\nname = \"sum\"\nversion = \"1.0.0\"\nchecksum = \"bb22\"\n\
+                 [[package]]\nname = \"old\"\nversion = \"0.9.0\"\nchecksum = \"aa11\"\n\
+                 [[package]]\nname = \"none\"\nversion = \"1.0.0\"\n",
+            );
+        for name in ["good", "sum", "old", "none", "absent"] {
+            krate(name, "1.0.0");
+        }
+        let folder = tree.path("w");
+        let (source, _) = source_of(&folder).expect("source");
+        let text = |name: &str| {
+            let read = PathBuf::from(format!("vendor/{name}/src/lib.rs"));
+            unlisted(&folder, &[read], &source, &[]).expect("unlisted")
+        };
+        assert_eq!(text("good"), None);
+        for name in ["sum", "old", "none", "absent"] {
+            let error = text(name).expect("an ERROR");
+            assert!(
+                error.contains(&format!("vendor/{name}/src/lib.rs")),
+                "{error}"
+            );
+        }
+    }
+
+    /// `cc -MP` writes the headers of C code in a `.d` file too.
+    #[test]
+    fn the_advice_of_the_error_is_for_the_files_that_it_names() {
+        let tree = Tree::repository();
+        tree.write("w/Cargo.toml", "[package]\nname = \"w\"\n")
+            .write("w/src/main.rs", "")
+            .write("w/a.md", "")
+            .write("b.rs", "")
+            .write("w/c/x.h", "");
+        let folder = tree.path("w");
+        let (source, _) = source_of(&folder).expect("source");
+        let text = |read: &str| {
+            let error = unlisted(&folder, &[PathBuf::from(read)], &source, &[]);
+            let error = error.expect("unlisted").expect("an ERROR");
+            let (_, after) = error.split_once("stale: ").expect("the files");
+            after.to_string()
+        };
+        assert_eq!(
+            text("a.md"),
+            "a.md. Give `include_str!` or `include_bytes!` a literal path (`\"../kits/a.md\"`)."
+        );
+        assert_eq!(text("../b.rs"), "../b.rs. Make Rust code a module (`mod`).");
+        assert_eq!(text("c/x.h"), "c/x.h.");
     }
 
     /// rustc runs in the root of the workspace: its paths are from there.
@@ -2233,6 +2504,6 @@ mod tests {
             |read: &str| unlisted(&folder, &[PathBuf::from(read)], &source, &[]).expect("unlisted");
         assert_eq!(text("src/../../shared/a.rs"), None);
         let error = text("src/../../shared/b.rs").expect("an ERROR");
-        assert!(error.contains("stale: ../shared/b.rs. Give"), "{error}");
+        assert!(error.contains("stale: ../shared/b.rs. Make"), "{error}");
     }
 }
