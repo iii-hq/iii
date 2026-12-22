@@ -489,11 +489,18 @@ fn is_connection_error(e: &io::Error) -> bool {
 ///
 /// The header is static, so this router must only be served through
 /// [`accept_worker_connection`], which sets the `TCP_NODELAY` it promises.
+///
+/// On the engine of an `fx::check`, each request needs the token of the check.
 fn worker_router(state: AppState) -> Router {
+    let engine = state.engine.clone();
     Router::new()
         .route("/", get(ws_handler))
         .route("/otel", get(otel_ws_handler))
         .route("/ws/channels/{channel_id}", get(channel_ws_upgrade))
+        .layer(axum::middleware::from_fn_with_state(
+            engine,
+            crate::fx::seal::check::require_check_token,
+        ))
         .layer(axum::middleware::map_response(advertise_capabilities))
         .with_state(state)
 }

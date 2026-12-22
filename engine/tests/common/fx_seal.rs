@@ -25,6 +25,9 @@ use uuid::Uuid;
 
 pub const SECRET: [u8; 32] = [0x5d; 32];
 
+/// The token of the check's own connections, in [`SealedEngine::start_check`].
+pub const CHECK_TOKEN: &str = "the-token-of-the-check";
+
 pub struct SealedEngine {
     pub builder: EngineBuilder,
     /// The main listener: trusted workers, Compose, the operator.
@@ -52,19 +55,36 @@ impl SealedEngine {
 
     /// [`Self::start`] with its breach table in `dir`: a restart of the same project.
     pub async fn start_at(dir: tempfile::TempDir) -> Self {
+        Self::start_with(dir, None).await
+    }
+
+    /// The engine of an `fx::check`, as the check starts it: with the record of calls and the
+    /// sandbox router, and with [`CHECK_TOKEN`] on its main listener.
+    pub async fn start_check() -> Self {
+        Self::start_with(tempfile::tempdir().unwrap(), Some(CHECK_TOKEN)).await
+    }
+
+    async fn start_with(dir: tempfile::TempDir, check: Option<&str>) -> Self {
         let port = free_port();
         let breaches = dir.path().join("fx-breaches.v1.json");
         let bootstrap = FxBootstrap {
             control: ControlSecret::from_bytes(SECRET),
             sealed_listener: format!("127.0.0.1:{}", free_port()).parse().unwrap(),
             breaches: breaches.clone(),
+            check_token: check.map(TokenHash::of),
         };
         // The configuration store stays in `dir` too, never in the checkout.
         let configuration =
             json!({"adapter": {"name": "fs", "config": {"directory": dir.path().join("config")}}});
         let mut builder = EngineBuilder::new()
             .with_fx_bootstrap(bootstrap)
-            .add_worker("configuration", Some(configuration))
+            .add_worker("configuration", Some(configuration));
+        if check.is_some() {
+            builder = builder
+                .add_worker("iii-calls-record", None)
+                .add_worker("iii-sandbox", Some(json!({"adapter": "sandbox-libkrun"})));
+        }
+        let mut builder = builder
             .add_worker(
                 "iii-worker-manager",
                 Some(json!({"host": "127.0.0.1", "port": port})),

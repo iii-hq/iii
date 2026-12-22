@@ -83,6 +83,7 @@ use crate::{
         ObservedItem, ObservedItems, RawJson, observe_codes,
     },
     worker_connections::WorkerConnection,
+    workers::calls_record::{self, CallEvent},
 };
 
 mod projection;
@@ -1944,6 +1945,28 @@ impl ObserverRegistry {
                 return;
             }
         };
+        // Nothing gets the activation of a target that is private by now.
+        let routed = |refused: Option<&ErrorBody>| {
+            if refused.is_some() || !deps.calls.is_on() || observer.is_engine_owned() {
+                return;
+            }
+            deps.calls
+                .record(CallEvent::Deliver(calls_record::Delivered {
+                    at_ms: calls_record::now_ms(),
+                    namespace: target_namespace.clone(),
+                    function_id: target_function.clone(),
+                    host: calls_record::host_of(
+                        &deps.functions,
+                        &deps.function_owners,
+                        &deps.workers,
+                        target_namespace,
+                        target_function,
+                    ),
+                    observer: observer.id.clone(),
+                    observing: calls_record::observing_worker(&deps.workers, &observer.observing()),
+                    source_function_id: observer.function.1.clone(),
+                }));
+        };
         // One atomic add: `iii.observer.activations.total` follows from the
         // counters (see [`export_drops`]).
         observer
@@ -2008,6 +2031,7 @@ impl ObserverRegistry {
             observer.metadata.clone().map(Arc::new),
             ctx,
             &mut delivery,
+            Some(&routed),
         );
         let timeout = Duration::from_millis(self.config.load().activation_timeout_ms);
         let outcome = tokio::time::timeout(timeout, call).await;
@@ -2406,6 +2430,9 @@ impl ObserverRegistry {
         let (observer, _slot, depth, checked) = match admitted {
             Ok(admitted) => admitted,
             Err(refusal) => {
+                if let Some(deps) = self.deps.get() {
+                    deps.calls.denied(call.attempt, &refusal.code);
+                }
                 if call.fire_and_forget {
                     tracing::debug!(
                         worker_id = %worker.id,
@@ -2420,6 +2447,12 @@ impl ObserverRegistry {
         };
         self.route_observer_call(worker, &observer, call, depth, checked)
             .await
+    }
+
+    /// Whether `connection` hosts the function that `observer` observes.
+    fn hosts_source(&self, connection: Uuid, observer: &Observer) -> bool {
+        self.owner_of(&observer.function)
+            .is_some_and(|owner| owner.connection == connection)
     }
 
     /// The checks before policy: the observer exists, `worker` hosts its
@@ -2448,11 +2481,7 @@ impl ObserverRegistry {
                 format!("no observer `{observer_id}`"),
             );
         };
-        if self
-            .owner_of(&observer.function)
-            .map(|owner| owner.connection)
-            != Some(worker)
-        {
+        if !self.hosts_source(worker, &observer) {
             return refuse(
                 Some(&observer),
                 observe_codes::NOT_FUNCTION_OWNER,
@@ -2595,6 +2624,9 @@ impl ObserverRegistry {
         }
         // One read for the context, the session and the routing connection.
         let observing = observer.observing();
+        let row = call
+            .attempt
+            .map(|attempt| recorded_call(deps, worker, observer, &observing, &call, attempt));
         let ctx = InvocationCtx::observer_call(
             worker.id,
             deps.workers.clone(),
@@ -2621,6 +2653,25 @@ impl ObserverRegistry {
         // the observing worker chose the target, so the host's authority
         // never reaches the target (decisions 49, 57).
         let mut delivery = ObserverDelivery::default();
+        let routed = |refused: Option<&ErrorBody>| {
+            let Some(row) = &row else {
+                return;
+            };
+            match refused {
+                Some(refusal) => deps.calls.denied(row.attempt, &refusal.code),
+                None => deps.calls.record(CallEvent::Call(calls_record::Call {
+                    at_ms: calls_record::now_ms(),
+                    host: calls_record::host_of(
+                        &deps.functions,
+                        &deps.function_owners,
+                        &deps.workers,
+                        target_namespace,
+                        target_function,
+                    ),
+                    ..row.clone()
+                })),
+            }
+        };
         let invocation = invocations.handle_observer_call(
             invocation_id,
             worker,
@@ -2635,6 +2686,7 @@ impl ObserverRegistry {
             observer.metadata.clone().map(Arc::new),
             ctx,
             &mut delivery,
+            Some(&routed),
         );
         let timeout = Duration::from_millis(self.config().activation_timeout_ms);
         let outcome = tokio::time::timeout(timeout, invocation).await;
@@ -2744,6 +2796,47 @@ pub struct ObserverCall {
     pub baggage: Option<String>,
     /// Nobody waits for the answer (`action: void`, or no `invocation_id`).
     pub fire_and_forget: bool,
+    /// The number of the call in the record.
+    pub attempt: Option<u64>,
+}
+
+/// The `call` event of the call that `worker` sent through `observer`: a call of the worker that
+/// made it, to its target. `host` is for the place that routes it.
+fn recorded_call(
+    deps: &super::Deps,
+    worker: &WorkerConnection,
+    observer: &Observer,
+    observing: &super::lifecycle::Observing,
+    call: &ObserverCall,
+    attempt: u64,
+) -> calls_record::Call {
+    let (namespace, function_id) = &*observer.target;
+    let payload = if calls_record::has_secrets(function_id) {
+        Value::Null
+    } else {
+        call.data.clone()
+    };
+    calls_record::Call {
+        at_ms: 0,
+        namespace: namespace.clone(),
+        function_id: function_id.clone(),
+        host: None,
+        payload,
+        invocation_id: call.invocation_id.map(|id| id.to_string()),
+        caller: calls_record::Caller {
+            worker: calls_record::worker_label(&deps.workers, worker),
+            proof: calls_record::proof_of(worker),
+            function_id: Some(observer.function.1.clone()),
+            invocation_id: call
+                .caller
+                .as_deref()
+                .and_then(|caller| caller.invocation_id.clone()),
+        },
+        observer: Some(observer.id.clone()),
+        observing: Some(calls_record::observing_worker(&deps.workers, observing)),
+        attempt: Some(attempt),
+        mock: None,
+    }
 }
 
 /// An SDK-side drop reason as a metric label: the reasons SDKs report
@@ -3530,7 +3623,14 @@ mod tests {
         test_support::observe_request(&engine, &worker, request).await;
 
         for n in 1..=2 {
-            engine.call("test::src", json!({ "n": n })).await.unwrap();
+            engine
+                .call(
+                    crate::engine::Cause::unknown(),
+                    "test::src",
+                    json!({ "n": n }),
+                )
+                .await
+                .unwrap();
         }
         let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
             .await
@@ -3575,6 +3675,7 @@ mod tests {
             traceparent: None,
             baggage: None,
             fire_and_forget,
+            attempt: None,
         };
         let dropped = |id: &str, reason: &str| {
             engine
@@ -4191,6 +4292,7 @@ mod tests {
                     traceparent: None,
                     baggage: None,
                     fire_and_forget: false,
+                    attempt: None,
                 },
             )
             .await
@@ -4230,7 +4332,14 @@ mod tests {
             test_support::observe_request(&engine, &worker, request).await;
         }
         for n in 1..=2 {
-            engine.call("test::src", json!({ "n": n })).await.unwrap();
+            engine
+                .call(
+                    crate::engine::Cause::unknown(),
+                    "test::src",
+                    json!({ "n": n }),
+                )
+                .await
+                .unwrap();
         }
         // Each observer runs the first event and queues the second.
         until(|| {
@@ -4266,7 +4375,14 @@ mod tests {
         request.max_in_flight = Some(1);
         test_support::observe_request(&engine, &worker, request).await;
         for n in 0..200 {
-            engine.call("test::src", json!({ "n": n })).await.unwrap();
+            engine
+                .call(
+                    crate::engine::Cause::unknown(),
+                    "test::src",
+                    json!({ "n": n }),
+                )
+                .await
+                .unwrap();
         }
         until(|| engine.observers.in_flight("obs") == Some((1, 199))).await;
         let observer = engine.observers.get("obs").unwrap();
@@ -4315,7 +4431,10 @@ mod tests {
                 };
                 for n in 0..50u64 {
                     let body = json!({ "caller": caller, "n": n });
-                    engine.call(function, body).await.unwrap();
+                    engine
+                        .call(crate::engine::Cause::unknown(), function, body)
+                        .await
+                        .unwrap();
                 }
             });
         }
@@ -4548,7 +4667,14 @@ mod tests {
             test_support::observe_request(&engine, &worker, request).await;
         }
         for n in 1..=2 {
-            engine.call("test::src", json!({ "n": n })).await.unwrap();
+            engine
+                .call(
+                    crate::engine::Cause::unknown(),
+                    "test::src",
+                    json!({ "n": n }),
+                )
+                .await
+                .unwrap();
         }
         until(|| {
             ["a", "b"]
@@ -4588,7 +4714,14 @@ mod tests {
         // The first runs, the second queues: the budget is then made room
         // for two events like it.
         for n in 0..2 {
-            engine.call("test::src", json!({ "n": n })).await.unwrap();
+            engine
+                .call(
+                    crate::engine::Cause::unknown(),
+                    "test::src",
+                    json!({ "n": n }),
+                )
+                .await
+                .unwrap();
         }
         until(|| engine.observers.in_flight("obs") == Some((1, 1))).await;
         let cost = {
@@ -4603,7 +4736,14 @@ mod tests {
             .limit
             .store(limit, Ordering::SeqCst);
         for n in 2..6 {
-            engine.call("test::src", json!({ "n": n })).await.unwrap();
+            engine
+                .call(
+                    crate::engine::Cause::unknown(),
+                    "test::src",
+                    json!({ "n": n }),
+                )
+                .await
+                .unwrap();
         }
         until(|| engine.observers.evaluated() >= 6).await;
         assert_eq!(engine.observers.in_flight("obs"), Some((1, 2)));
@@ -4855,6 +4995,7 @@ mod tests {
                     traceparent: None,
                     baggage: None,
                     fire_and_forget: false,
+                    attempt: None,
                 },
             )
             .await;
@@ -4880,6 +5021,7 @@ mod tests {
                     None,
                     None,
                     InvocationCtx::engine_internal(),
+                    None,
                 )
                 .await
                 .expect("answered");
@@ -5625,6 +5767,7 @@ mod tests {
             traceparent: None,
             baggage: None,
             fire_and_forget: false,
+            attempt: None,
         };
         engine
             .observers

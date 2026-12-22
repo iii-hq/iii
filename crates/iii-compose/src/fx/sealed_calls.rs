@@ -51,6 +51,9 @@ pub struct EngineCall {
     /// The `namespace` of the payload, when it is there and not null.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub about_namespace: Option<String>,
+    /// Nobody had the function: nothing ran.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub nobody: bool,
 }
 
 /// What is the worker's own in a run of the check.
@@ -226,12 +229,14 @@ impl Refusal {
 /// One warning per function of the worker and engine function that the seal refuses to it:
 /// from the own `call` items of `interface`, and from `run`, the engine calls that the run
 /// recorded. The warning names each other entry, function and namespace of these calls.
-/// `hosted`: the functions that the engine hosts. Sorted.
+/// `hosted`: the functions that the engine hosts. `told`: the function of the worker and the
+/// engine function of each item that another warning is about. Sorted.
 pub fn warnings(
     interface: &Obj,
     hosted: &BTreeSet<String>,
     run: &[EngineCall],
     own: Own,
+    told: &BTreeSet<(String, String)>,
 ) -> Vec<String> {
     let worker = interface
         .get("worker")
@@ -260,7 +265,9 @@ pub fn warnings(
                 && open(DEFAULT_NAMESPACE, called) == Open::Never
             {
                 let key = (id.to_string(), called.to_string());
-                refusals.entry(key).or_default().in_default = true;
+                if !told.contains(&key) {
+                    refusals.entry(key).or_default().in_default = true;
+                }
             }
         }
     }
@@ -324,6 +331,7 @@ mod tests {
     }
 
     static NO_FUNCTIONS: BTreeSet<String> = BTreeSet::new();
+    static NOTHING_TOLD: BTreeSet<(String, String)> = BTreeSet::new();
 
     /// The own entry `entry`, and no function.
     fn entry(entry: &str) -> Own<'_> {
@@ -360,13 +368,28 @@ mod tests {
             "engine::workers::list",
         ]);
         assert_eq!(
-            warnings(&interface(STORAGE), &all, &[], entry("storage")),
+            warnings(
+                &interface(STORAGE),
+                &all,
+                &[],
+                entry("storage"),
+                &NOTHING_TOLD
+            ),
             [
                 "storage::saveBucket calls configuration::register: a sealed worker cannot call it (FORBIDDEN at run time)."
             ]
         );
         // A function that the engine does not host is a worker's, or nobody's.
-        assert!(warnings(&interface(STORAGE), &hosted(&[]), &[], entry("storage")).is_empty());
+        assert!(
+            warnings(
+                &interface(STORAGE),
+                &hosted(&[]),
+                &[],
+                entry("storage"),
+                &NOTHING_TOLD
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -409,7 +432,7 @@ mod tests {
         ];
         let empty = interface(r#"{ "worker": "storage", "functions": [] }"#);
         assert_eq!(
-            warnings(&empty, &all, &run, entry("storage")),
+            warnings(&empty, &all, &run, entry("storage"), &NOTHING_TOLD),
             [
                 "storage (outside a function) calls configuration::ensure with no text `id`: a sealed worker can call it only with its own configuration id `storage` (FORBIDDEN at run time).",
                 "storage (outside a function) calls configuration::register: a sealed worker cannot call it (FORBIDDEN at run time).",
@@ -429,7 +452,14 @@ mod tests {
             Some("storage"),
         )];
         assert_eq!(
-            warnings(&interface(STORAGE), &all, &run, entry("storage")).len(),
+            warnings(
+                &interface(STORAGE),
+                &all,
+                &run,
+                entry("storage"),
+                &NOTHING_TOLD
+            )
+            .len(),
             1
         );
     }
@@ -445,15 +475,21 @@ mod tests {
                  "effects": [ { "kind": "call", "function": "configuration::set" } ] } ] }"#,
         );
         let all = hosted(&[set]);
-        assert_eq!(warnings(&item, &all, &[], entry("storage")).is_empty(), own);
+        assert_eq!(
+            warnings(&item, &all, &[], entry("storage"), &NOTHING_TOLD).is_empty(),
+            own
+        );
         let mine = [call(set, Some("storage::saveBucket"), Some("storage"))];
         let empty = interface(r#"{ "worker": "storage", "functions": [] }"#);
         assert_eq!(
-            warnings(&empty, &all, &mine, entry("storage")).is_empty(),
+            warnings(&empty, &all, &mine, entry("storage"), &NOTHING_TOLD).is_empty(),
             own
         );
         let other = [call(set, Some("storage::saveBucket"), Some("secrets"))];
-        assert_eq!(warnings(&empty, &all, &other, entry("storage")).len(), 1);
+        assert_eq!(
+            warnings(&empty, &all, &other, entry("storage"), &NOTHING_TOLD).len(),
+            1
+        );
     }
 
     /// The lists are the engine's: a function that the seal opens gives no warning.
@@ -466,7 +502,7 @@ mod tests {
             .collect();
         let all: BTreeSet<String> = run.iter().map(|c| c.function_id.clone()).collect();
         let empty = interface(r#"{ "worker": "w", "functions": [] }"#);
-        assert!(warnings(&empty, &all, &run, entry("w")).is_empty());
+        assert!(warnings(&empty, &all, &run, entry("w"), &NOTHING_TOLD).is_empty());
         // Nothing to ask the engine about.
         assert!(refused_functions(&run, entry("w")).is_empty());
     }
@@ -496,7 +532,7 @@ mod tests {
             about(Some("cron::on-tick"), None),
             about(Some("cron::on-tick"), Some("default")),
         ];
-        assert!(warnings(&item, &all, &open, own).is_empty());
+        assert!(warnings(&item, &all, &open, own, &NOTHING_TOLD).is_empty());
         assert!(refused_functions(&open, own).is_empty());
 
         let closed = [
@@ -524,7 +560,7 @@ mod tests {
             );
         }
         assert_eq!(
-            warnings(&item, &all, &closed, own),
+            warnings(&item, &all, &closed, own, &NOTHING_TOLD),
             [
                 "cron (outside a function) calls engine::observers::list with no text `function_id`: a sealed worker can call it only with a `function_id` that it registered (FORBIDDEN at run time).",
                 "cron::list calls engine::observers::get: a sealed worker cannot call it (FORBIDDEN at run time).",
@@ -566,7 +602,7 @@ mod tests {
         );
         let all = hosted(&["configuration::get", "configuration::register"]);
         assert_eq!(
-            warnings(&item, &all, &run, entry("w")),
+            warnings(&item, &all, &run, entry("w"), &NOTHING_TOLD),
             [
                 "w::f calls configuration::get with the ids `billing`, `secrets` and no text `id`, and in the namespaces `audit`, `ops`: a sealed worker can call it only in `default` with its own configuration id `w` (FORBIDDEN at run time).",
                 "w::f calls configuration::register in the namespaces `default`, `ops`: a sealed worker cannot call it (FORBIDDEN at run time).",

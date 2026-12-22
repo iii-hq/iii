@@ -410,7 +410,11 @@ mod tests {
             vec![crate::protocol::Capture::Input]
         );
         engine
-            .call("test::source", json!({ "n": 1 }))
+            .call(
+                crate::engine::Cause::unknown(),
+                "test::source",
+                json!({ "n": 1 }),
+            )
             .await
             .expect("called");
         assert_eq!(test_support::next(&mut sink).await, json!({ "n": 1 }));

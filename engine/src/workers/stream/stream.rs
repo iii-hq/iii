@@ -30,7 +30,7 @@ use tokio::{net::TcpListener, task::AbortHandle};
 
 use crate::{
     deprecation::{self, Caller},
-    engine::{Engine, EngineTrait, Handler, RegisterFunctionRequest},
+    engine::{Cause, Engine, EngineTrait, Handler, RegisterFunctionRequest},
     event_formats::StreamChangedEvent,
     function::FunctionResult,
     observer::{
@@ -40,6 +40,7 @@ use crate::{
     protocol::{DEFAULT_NAMESPACE, ErrorBody},
     telemetry::inject_traceparent_from_context,
     workers::{
+        calls_record::Why,
         stream::{
             StreamOutboundMessage, StreamSocketManager, StreamWrapperMessage,
             adapters::StreamAdapter,
@@ -142,7 +143,7 @@ async fn ws_handler(
         let input = serde_json::to_value(input);
 
         match input {
-            Ok(input) => match engine.call(&auth_function, input).await {
+            Ok(input) => match engine.call(Cause::unknown(), &auth_function, input).await {
                 Ok(Some(result)) => {
                     let context = serde_json::from_value::<StreamAuthContext>(result);
 
@@ -893,7 +894,14 @@ impl StreamWorker {
                         });
                     }
                 };
-                let result = self.engine.call(&function_id, input).await;
+                let result = self
+                    .engine
+                    .call(
+                        self.engine.cause_of_invocation(Why::Stream),
+                        &function_id,
+                        input,
+                    )
+                    .await;
 
                 match result {
                     Ok(Some(result)) => match serde_json::from_value::<StreamSetResult>(result) {
@@ -1005,7 +1013,14 @@ impl StreamWorker {
                     }
                 };
 
-                let result = self.engine.call(&function_id, input).await;
+                let result = self
+                    .engine
+                    .call(
+                        self.engine.cause_of_invocation(Why::Stream),
+                        &function_id,
+                        input,
+                    )
+                    .await;
 
                 match result {
                     Ok(result) => FunctionResult::Success(result),
@@ -1059,7 +1074,14 @@ impl StreamWorker {
                         });
                     }
                 };
-                let result = self.engine.call(&function_id, input).await;
+                let result = self
+                    .engine
+                    .call(
+                        self.engine.cause_of_invocation(Why::Stream),
+                        &function_id,
+                        input,
+                    )
+                    .await;
                 match result {
                     Ok(Some(result)) => {
                         let result = match serde_json::from_value::<StreamDeleteResult>(result) {
@@ -1160,7 +1182,14 @@ impl StreamWorker {
                     }
                 };
 
-                let result = self.engine.call(&function_id, input).await;
+                let result = self
+                    .engine
+                    .call(
+                        self.engine.cause_of_invocation(Why::Stream),
+                        &function_id,
+                        input,
+                    )
+                    .await;
 
                 match result {
                     Ok(result) => FunctionResult::Success(result),
@@ -1216,7 +1245,14 @@ impl StreamWorker {
                         });
                     }
                 };
-                let result = self.engine.call(&function_id, input).await;
+                let result = self
+                    .engine
+                    .call(
+                        self.engine.cause_of_invocation(Why::Stream),
+                        &function_id,
+                        input,
+                    )
+                    .await;
 
                 match result {
                     Ok(result) => FunctionResult::Success(result),
@@ -1340,7 +1376,14 @@ impl StreamWorker {
                         });
                     }
                 };
-                let result = self.engine.call(&function_id, input).await;
+                let result = self
+                    .engine
+                    .call(
+                        self.engine.cause_of_invocation(Why::Stream),
+                        &function_id,
+                        input,
+                    )
+                    .await;
 
                 match result {
                     Ok(Some(result)) => {
@@ -2244,7 +2287,7 @@ mod tests {
                         async move { FunctionResult::Failure(body) }
                     }),
                 );
-                let error = module.engine.call(&format!("stream::{op}"), serde_json::json!({"stream_name": name, "group_id":"g", "item_id":"i", "ops":[], "data":1})).await.unwrap_err();
+                let error = module.engine.call(crate::engine::Cause::unknown(), &format!("stream::{op}"), serde_json::json!({"stream_name": name, "group_id":"g", "item_id":"i", "ops":[], "data":1})).await.unwrap_err();
                 assert_eq!(error.code, format!("STREAM_{}_ERROR", op.to_uppercase()));
                 assert_eq!(error.message, expected);
                 assert_eq!(error.stacktrace, None);
@@ -2307,6 +2350,7 @@ mod tests {
             let error = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 module.engine.call(
+                    crate::engine::Cause::unknown(),
                     "stream::get",
                     serde_json::json!({"stream_name":"s","group_id":"g","item_id":"i"}),
                 ),
@@ -2694,7 +2738,11 @@ mod tests {
         for _ in 0..2 {
             let value = module
                 .engine
-                .call("stream::set", call_input.clone())
+                .call(
+                    crate::engine::Cause::unknown(),
+                    "stream::set",
+                    call_input.clone(),
+                )
                 .await
                 .expect("stream::set must still succeed")
                 .expect("stream::set returns its result");

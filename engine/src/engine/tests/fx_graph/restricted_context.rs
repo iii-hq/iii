@@ -127,7 +127,13 @@ async fn internal_forwarder_preserves_the_restricted_path() {
             let engine = forwarder.clone();
             async move {
                 let result = engine
-                    .call_value_with_metadata_ns("stock", "stock::get", Value::Null, None)
+                    .call_value_with_metadata_ns(
+                        crate::engine::Cause::unknown(),
+                        "stock",
+                        "stock::get",
+                        Value::Null,
+                        None,
+                    )
                     .await
                     .expect("forwarded call");
                 FunctionResult::Success(result)

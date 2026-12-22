@@ -92,7 +92,11 @@ async fn empty_query_reports_held_scopes_and_exposes_wire_schemas() {
     // A trusted connection context with no inherited delivery still sees its
     // current tier. A payload stamp by itself must not identify a worker.
     let internal = engine
-        .call(FX_CHECK, json!({"_caller_worker_id": worker.id}))
+        .call(
+            crate::engine::Cause::unknown(),
+            FX_CHECK,
+            json!({"_caller_worker_id": worker.id}),
+        )
         .await
         .unwrap()
         .unwrap();
@@ -110,7 +114,11 @@ async fn empty_query_reports_held_scopes_and_exposes_wire_schemas() {
     );
 
     let listed = engine
-        .call("engine::functions::info", json!({"function_id": FX_CHECK}))
+        .call(
+            crate::engine::Cause::unknown(),
+            "engine::functions::info",
+            json!({"function_id": FX_CHECK}),
+        )
         .await
         .unwrap()
         .unwrap();
@@ -688,6 +696,7 @@ async fn preview_info_and_dispatch_agree_on_a_call_to_an_engine_function() {
     );
     let info = engine
         .call(
+            crate::engine::Cause::unknown(),
             "engine::functions::info",
             json!({"function_id": "app::claim", "namespace": "shop"}),
         )

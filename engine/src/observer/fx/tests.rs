@@ -947,6 +947,7 @@ async fn a_missing_ordinary_target_remains_unavailable_when_fx_is_enabled_elsewh
                 traceparent: None,
                 baggage: None,
                 fire_and_forget: false,
+                attempt: None,
             },
         )
         .await;

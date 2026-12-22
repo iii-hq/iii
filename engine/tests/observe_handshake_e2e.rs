@@ -373,7 +373,11 @@ async fn the_receive_limit_follows_the_declared_sdk_not_the_reported_version() {
 
         let result = tokio::time::timeout(
             Duration::from_secs(30),
-            engine.call(&function_id, payload.as_str()),
+            engine.call(
+                iii::engine::Cause::unknown(),
+                &function_id,
+                payload.as_str(),
+            ),
         )
         .await
         .unwrap_or_else(|_| panic!("{case}: the call completes"));

@@ -30,7 +30,7 @@ pub mod engine_owned;
 pub mod events;
 mod fx;
 mod host_view;
-mod lifecycle;
+pub(crate) mod lifecycle;
 mod owner;
 mod persistent;
 mod registry;
@@ -59,8 +59,11 @@ pub use owner::{ActiveSet, FunctionOptions, validate_args_format};
 pub use registry::ObserveRequest;
 
 use crate::{
-    function::FunctionsRegistry, invocation::InvocationHandler, protocol::ObserverState,
-    worker_connections::WorkerConnectionRegistry, workers::observability::metrics::EngineMetrics,
+    function::FunctionsRegistry,
+    invocation::InvocationHandler,
+    protocol::ObserverState,
+    worker_connections::WorkerConnectionRegistry,
+    workers::{calls_record::CallRecord, observability::metrics::EngineMetrics},
 };
 
 /// `(namespace, function_id)`. The registry shares one per function, in an
@@ -78,6 +81,7 @@ pub(crate) struct Deps {
     /// may report for, deliver for and ack observers of a function.
     pub function_owners: Arc<DashMap<FnKey, (Uuid, crate::engine::InvocationKind)>>,
     pub fx: Arc<crate::engine::fx_graph::FxGraphs>,
+    pub calls: Arc<CallRecord>,
 }
 
 /// One observer in an index, by identity: two observers under the same id
@@ -443,6 +447,7 @@ impl ObserverRegistry {
         invocations: Weak<InvocationHandler>,
         function_owners: Arc<DashMap<FnKey, (Uuid, crate::engine::InvocationKind)>>,
         fx: Arc<crate::engine::fx_graph::FxGraphs>,
+        calls: Arc<CallRecord>,
     ) {
         let _ = self.this.set(Arc::downgrade(self));
         let _ = self.deps.set(Deps {
@@ -451,6 +456,7 @@ impl ObserverRegistry {
             invocations,
             function_owners,
             fx,
+            calls,
         });
     }
 

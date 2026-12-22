@@ -129,7 +129,11 @@ async fn drive_apply(worker: &StreamWorker) {
 async fn stored_value(harness: &Harness, raw: bool) -> Value {
     harness
         .engine
-        .call("configuration::get", json!({ "id": CONFIG_ID, "raw": raw }))
+        .call(
+            iii::engine::Cause::unknown(),
+            "configuration::get",
+            json!({ "id": CONFIG_ID, "raw": raw }),
+        )
         .await
         .expect("configuration::get")
         .expect("get returns a body")

@@ -83,6 +83,30 @@ pub const SEALED_OWN_CONFIGURATION_CALLS: [&str; 3] = [
 /// `engine::observers::get` and `engine::observers::dispose` stay closed.
 pub const SEALED_OWN_FUNCTION_CALLS: [&str; 1] = ["engine::observers::list"];
 
+/// What a worker of `fx::check` may call in `default` past [`SEALED_ENGINE_FUNCTIONS`]. The
+/// check binds each worker with [`SealArmRequest::check`], so the lists above hold for it too.
+/// Nothing here controls the check: a function that no list names is closed.
+pub const CHECK_ENGINE_FUNCTIONS: [&str; 1] = [
+    // A read of what `engine::workers::list` and `engine::functions::info` tell.
+    "engine::workers::info",
+];
+
+/// The configuration calls of a worker of `fx::check` past [`SEALED_OWN_CONFIGURATION_CALLS`],
+/// of its own entry only too.
+pub const CHECK_OWN_CONFIGURATION_CALLS: [&str; 2] = [
+    // Compose registers no schema in a check: a worker that registers its own keeps working.
+    "configuration::register",
+    // The schema of the entry that it can read.
+    "configuration::schema",
+];
+
+/// The events that a worker of `fx::check` may observe. It cannot call them.
+pub const CHECK_ENGINE_EVENTS: [&str; 2] = [
+    // They tell that a list changed that the worker can read.
+    "engine::on-functions-changed",
+    "engine::on-workers-changed",
+];
+
 /// A live binding needs a continuous [`SEAL_EVENTS`] page at least this often.
 pub const SEAL_LEASE_MS: u64 = 10_000;
 /// An armed binding with no [`SEAL_READY`] by then is revoked.
@@ -129,6 +153,11 @@ pub struct FxBootstrap {
     /// The breach table: `<compose state dir>/fx-breaches.v1.json`, absolute, in an owner-only
     /// folder that no seal can mount.
     pub breaches: PathBuf,
+    /// The engine of `fx::check`: the hash of the token that every other listener asks for.
+    /// Only the check's client and its adapter have the token. Without it (every other
+    /// engine), those listeners do not ask, and no [`SealArmRequest::check`] is armed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_token: Option<TokenHash>,
 }
 
 impl FxBootstrap {
@@ -277,6 +306,13 @@ pub struct SealArmRequest {
     /// other. Absent: no reference expands, and a value with a reference is not written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_references: Option<Vec<crate::ConfigReference>>,
+    /// A worker of a run of `fx::check`, not a sealed run: the token says which worker a
+    /// connection is, and holds it to the lists of the seal and of the check
+    /// ([`CHECK_ENGINE_FUNCTIONS`]). The binding stays [`SealState::Armed`] until the engine
+    /// ends, so it is never evidence of a seal. Only an engine with
+    /// [`FxBootstrap::check_token`] arms one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check: bool,
     /// The operator's `config_override`. The engine merges it over the entry in each answer to
     /// the bound connection, as the entry can change during the run. Absent: there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]

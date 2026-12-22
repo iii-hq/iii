@@ -588,7 +588,11 @@ async fn hosted_takeover_survives_a_prepared_http_replacement_and_cleanup() {
     assert!(!engine.function_owners.contains_key(&key));
     assert!(!http.http_functions().contains_key(&key));
     assert_eq!(
-        engine.call(name, json!({})).await.unwrap_err().code,
+        engine
+            .call(crate::engine::Cause::unknown(), name, json!({}))
+            .await
+            .unwrap_err()
+            .code,
         crate::protocol::FORBIDDEN
     );
 }

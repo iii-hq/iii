@@ -5042,6 +5042,7 @@ mod tests {
                     None,
                     None,
                     InvocationCtx::engine_internal_at(InvocationCtx::current_depth()),
+                    None,
                 )
                 .await;
             assert!(matches!(result, Ok(Ok(_))), "{message}: {result:?}");

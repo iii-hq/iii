@@ -86,7 +86,11 @@ mod tests {
     async fn ask(engine: &Arc<Engine>) -> Value {
         crate::workers::observability::metrics::ensure_default_meter();
         engine
-            .call(SETTINGS_FN_ID, json!({ "ignored": true }))
+            .call(
+                crate::engine::Cause::unknown(),
+                SETTINGS_FN_ID,
+                json!({ "ignored": true }),
+            )
             .await
             .expect("settings call succeeds")
             .expect("settings returns a value")

@@ -34,7 +34,7 @@ fn core_runtime_benchmark(c: &mut Criterion) {
             let payload = payload.clone();
             async move {
                 let response = engine
-                    .call("bench.echo", payload)
+                    .call(iii::engine::Cause::unknown(), "bench.echo", payload)
                     .await
                     .expect("engine call should succeed");
                 assert!(response.is_some());

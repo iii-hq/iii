@@ -53,6 +53,8 @@ pub(crate) struct TestSeal {
     pub cursor: u64,
     /// The digest character of the package before the start.
     pub package: char,
+    /// A worker of `fx::check`: see [`enable_check`].
+    pub check: bool,
 }
 
 pub(crate) fn secret() -> ControlSecret {
@@ -91,6 +93,7 @@ pub(crate) fn arm_unwatched(engine: &Engine, namespace: &str, worker: &str) -> T
             fx: None,
             config_name: seal.config_name.clone(),
             config_references: seal.config_references.iter().cloned().collect(),
+            check: false,
             config_override: None,
         }),
         token_hash: TokenHash::of(&seal.token),
@@ -124,6 +127,7 @@ pub(crate) fn new_seal(namespace: &str, worker: &str, fx: Option<Value>) -> Test
         config_override: None,
         cursor: 0,
         package: '1',
+        check: false,
     }
 }
 
@@ -161,6 +165,9 @@ pub(crate) fn arm_request(seal: &TestSeal) -> Value {
     if !seal.config_references.is_empty() {
         request["config_references"] = json!(seal.config_references);
     }
+    if seal.check {
+        request["check"] = json!(true);
+    }
     if let Some(config_override) = &seal.config_override {
         request["config_override"] = config_override.clone();
     }
@@ -173,6 +180,24 @@ pub(crate) fn rearm(engine: &Engine, seal: &TestSeal) -> Result<SealControlRespo
     let mut request = arm_request(seal);
     request["_caller_worker_id"] = json!(seal.control.to_string());
     engine.fx_seal_arm(request)
+}
+
+/// The token of the check's own connections, in [`enable_check`].
+pub(crate) const CHECK_TOKEN: &str = "the-token-of-the-check";
+
+/// [`enable`], as the engine of an `fx::check`.
+pub(crate) fn enable_check(engine: &Engine) {
+    enable(engine);
+    engine.fx_seal.set_check_token(TokenHash::of(CHECK_TOKEN));
+}
+
+/// Arms `worker` as a worker of a check, in `default`, with its name as its entry.
+pub(crate) fn arm_check(engine: &Engine, worker: &str) -> TestSeal {
+    let mut seal = new_seal("default", worker, None);
+    seal.check = true;
+    seal.config_name = Some(worker.to_owned());
+    rearm(engine, &seal).expect("arm");
+    seal
 }
 
 /// A guest connection with the run token of `seal`, bound as the sealed listener binds

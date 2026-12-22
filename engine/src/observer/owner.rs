@@ -2350,7 +2350,10 @@ impl ObserverRegistry {
             {
                 return Ok(());
             }
-            Some(bond) => session.engine.sealed_allows(bond, Some(&key.0), &key.1),
+            Some(bond) => {
+                *key == *observer.function && session.engine.check_observes(bond, &key.0, &key.1)
+                    || session.engine.sealed_allows(bond, Some(&key.0), &key.1)
+            }
         };
         let allowed = sealed
             && deps.functions.with_function(&key.0, &key.1, |function| {
@@ -2516,6 +2519,7 @@ mod tests {
             Arc::new(crate::worker_connections::WorkerConnectionRegistry::new()),
             Arc::downgrade(&invocations),
             owners,
+            Arc::default(),
             Arc::default(),
         );
         let (namespace, function_id) = key();
