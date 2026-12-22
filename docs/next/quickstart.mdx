@@ -33,6 +33,8 @@ sum in state, and a TypeScript worker that exposes an http endpoint and calls th
 through the iii engine.
 
 ```
+worker-clients/
+  python/               # typed calls of the state worker
 workers/
   math-worker/
     src/math_worker.py  # Python worker
@@ -143,29 +145,26 @@ From the folder containing `worker-compose.yaml`, run:
 iii call compose::add worker=state
 ```
 
-Now open `workers/math-worker/src/math_worker.py` in your code editor and uncomment the state block
-so the handler looks like this:
+`math-worker` calls the state worker through `worker-clients`, a library in the project folder, in
+`worker-clients/python/`. It has one typed call for each public function of `state`, so the code
+does not write the ids of those functions. [`fx::generate`](./reference/fx-generate) wrote it, and
+the worker installed it when its image was built.
+
+Now open `workers/math-worker/src/math_worker.py` in your code editor. Uncomment the import of
+`state` and the state block so that the import and the handler look like this:
 
 ```python
+from worker_clients import state
+
 def add_handler(payload: dict) -> dict:
     a = payload.get("a", 0)
     b = payload.get("b", 0)
     logger.info(f"math::add called in Python with a={a}, b={b}")
     result = {"c": a + b}
 
-    running_total = worker.call(
-        {
-            "function_id": "state::get",
-            "payload": {"scope": "math", "key": "running_total"},
-        }
-    )
+    running_total = state.get({"scope": "math", "key": "running_total"})
     new_total = (running_total or 0) + result["c"]
-    worker.call(
-        {
-            "function_id": "state::set",
-            "payload": {"scope": "math", "key": "running_total", "value": new_total},
-        }
-    )
+    state.set({"scope": "math", "key": "running_total", "value": new_total})
     result["running_total"] = new_total
 
     return result
@@ -202,26 +201,26 @@ From the folder containing `worker-compose.yaml`, run:
 iii call compose::add worker=http
 ```
 
-Open `workers/caller-worker/src/worker.ts` and uncomment the HTTP block at the bottom of the file:
+Open `workers/caller-worker/src/worker.ts` and uncomment the HTTP block at the bottom of the file.
+It defines the function with `fn`. The id of the function does not come from the names of the worker
+and the handler, so `fn` takes it as `function_id`:
 
 ```typescript
-worker.registerFunction(
-  "http::add_two_numbers",
-  async (payload: { body: { a: number; b: number } }) => {
-    const result = await worker.call<
-      { a: number; b: number },
-      { c: number; running_total: number }
-    >({
-      function_id: "math::add_two_numbers",
-      payload: payload.body,
-    });
-    return {
-      status_code: 200,
-      body: { c: result.c, running_total: result.running_total },
-      headers: { "Content-Type": "application/json" },
-    };
-  },
-);
+import { fn } from "iii-sdk";
+
+async function httpAddTwoNumbers(payload: { body: { a: number; b: number } }) {
+  const result = await worker.call<{ a: number; b: number }, { c: number; running_total: number }>({
+    function_id: "math::add_two_numbers",
+    payload: payload.body,
+  });
+  return {
+    status_code: 200,
+    body: { c: result.c, running_total: result.running_total },
+    headers: { "Content-Type": "application/json" },
+  };
+}
+
+fn(httpAddTwoNumbers, { function_id: "http::add_two_numbers" });
 
 worker.observe(
   {
@@ -234,7 +233,8 @@ worker.observe(
 
 Each request the http worker receives is a call of its function `http::on-request`. The observer
 tells the http worker which route it wants in `args`, so each `POST /math/add-two-numbers` request
-runs `http::add_two_numbers`, and the value it returns is the HTTP response.
+runs `http::add_two_numbers`, and the value it returns is the HTTP response. The call of
+`math::add_two_numbers` stays `worker.call`: it is a function of the same worker.
 
 Save the file, then call the new endpoint with curl:
 
