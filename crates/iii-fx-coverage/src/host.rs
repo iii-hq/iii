@@ -1142,6 +1142,8 @@ fn segment(value: &Value) -> Option<Segment> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::test_tools::{common, script_with_tools as script};
 
     const PROFILE_1: &str = "mode: atomic\n\
         example.com/w/main.go:3.13,5.2 1 1\n\
@@ -1854,7 +1856,7 @@ mod tests {
         let work = tempfile::tempdir().unwrap();
         let (host, _) = rust_worker(work.path());
         let fifo = host.folder.join("src/pipe.rs");
-        let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        let made = Command::new(common("mkfifo")).arg(&fifo).status().unwrap();
         assert!(made.success());
         let zero = "[[1,1,0,true,true,false],[3,9,0,false,false,false]]";
         let json = export(&[
@@ -1892,7 +1894,7 @@ mod tests {
         let (mut host, _) = rust_worker(work.path());
         let fifo = host.folder.join("src/pipe.rs");
         assert!(
-            Command::new("mkfifo")
+            Command::new(common("mkfifo"))
                 .arg(&fifo)
                 .status()
                 .unwrap()
@@ -2105,13 +2107,6 @@ mod tests {
     /// The next archive of the host, a tar.gz of `files`.
     fn next(host: &HostCoverage, files: &[(&str, &[u8])]) -> Vec<(Archive, Vec<u8>)> {
         vec![archive(host.taken() + 1, &targz(files))]
-    }
-
-    #[cfg(unix)]
-    fn script(path: &Path, text: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        fs::write(path, format!("#!/bin/sh\n{text}")).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     /// The archive of a Rust snapshot, with `files` as `(name, text)`.

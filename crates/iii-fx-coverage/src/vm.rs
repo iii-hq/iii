@@ -468,6 +468,8 @@ exit $status"#,
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::test_tools::{Tools, common, script};
 
     const STATE: &str = "/run/.iii-fx";
 
@@ -579,19 +581,10 @@ mod tests {
             &format!("echo 'ERROR: pip says {exit}'\nexit {exit}\n"),
         );
         script(&bin.join("python"), &format!("echo {}\n", site.display()));
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-        let out = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(install_command(Tool::CoveragePy, STATE, None).unwrap())
-            .env("PATH", path)
-            .output()
-            .unwrap();
+        let command = install_command(Tool::CoveragePy, STATE, None).unwrap();
+        let (code, out, _) = run_sh_with(&command, Some(&bin));
         let pth = std::fs::read_to_string(site.join("iii_fx_coverage.pth")).ok();
-        (
-            out.status.success(),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            pth,
-        )
+        (code == Some(0), out, pth)
     }
 
     #[cfg(unix)]
@@ -655,21 +648,16 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    fn script(path: &std::path::Path, text: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(path, format!("#!/bin/sh\n{text}")).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
     /// A worker process in sh: it writes its pid file, and runs `on_usr2` on SIGUSR2.
     #[cfg(unix)]
-    struct FakeWorker(std::process::Child);
+    struct FakeWorker(std::process::Child, #[allow(dead_code)] Tools);
 
     #[cfg(unix)]
     impl FakeWorker {
         fn start(pids: &std::path::Path, on_usr2: &str) -> Self {
-            let child = std::process::Command::new("/bin/sh")
+            let tools = Tools::new();
+            let child = tools
+                .command("/bin/sh", None)
                 .arg("-c")
                 .arg(format!(
                     "trap '{on_usr2}' USR2\n: > {}/$$\nwhile :; do sleep 0.05; done\n",
@@ -685,7 +673,7 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             assert!(pid.exists(), "the fake worker did not start");
-            FakeWorker(child)
+            FakeWorker(child, tools)
         }
 
         fn file(&self, pids: &std::path::Path, end: &str) -> std::path::PathBuf {
@@ -718,16 +706,13 @@ mod tests {
         run_sh_with(text, None)
     }
 
-    /// Runs `text` with `bin` first on PATH, when given.
+    /// Runs `text` with the stubs of `bin`, when given, and the common tools:
+    /// no other program is on PATH.
     #[cfg(unix)]
     fn run_sh_with(text: &str, bin: Option<&std::path::Path>) -> (Option<i32>, String, String) {
-        let mut command = std::process::Command::new("/bin/sh");
-        command.arg("-c").arg(text);
-        if let Some(bin) = bin {
-            let path = std::env::var("PATH").unwrap_or_default();
-            command.env("PATH", format!("{}:{path}", bin.display()));
-        }
-        let out = command.output().unwrap();
+        let tools = Tools::new();
+        let mut command = tools.command("/bin/sh", bin);
+        let out = command.arg("-c").arg(text).output().unwrap();
         (
             out.status.code(),
             String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -776,13 +761,12 @@ mod tests {
         let (dir, pids, data) = go_state();
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let (_, real, _) = run_sh("command -v tar");
         script(
             &bin.join("tar"),
             &format!(
                 "case \"$1\" in -czf) echo late > {}/covcounters.late;; esac\nexec {} \"$@\"\n",
                 data.display(),
-                real.trim()
+                common("tar").display()
             ),
         );
         let first = newest_files(&pids, Some(&bin));
@@ -809,12 +793,11 @@ mod tests {
         let (dir, pids, data) = go_state();
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let (_, real, _) = run_sh("command -v rm");
         script(
             &bin.join("rm"),
             &format!(
                 "case \"$*\" in *.published*) echo 'rm: busy' >&2; exit 1;; esac\nexec {} \"$@\"\n",
-                real.trim()
+                common("rm").display()
             ),
         );
         let first = newest_files(&pids, Some(&bin));
@@ -1023,10 +1006,9 @@ mod tests {
     #[cfg(unix)]
     fn wrap(bin: &std::path::Path, tool: &str, text: &str) {
         std::fs::create_dir_all(bin).unwrap();
-        let (_, real, _) = run_sh(&format!("command -v {tool}"));
         script(
             &bin.join(tool),
-            &format!("{text}\nexec {} \"$@\"\n", real.trim()),
+            &format!("{text}\nexec {} \"$@\"\n", common(tool).display()),
         );
     }
 
@@ -1654,9 +1636,7 @@ printf '{"profile":"%s","program":"%s"}\n' "$(tr '\n' ' ' < "$p")" "$program"
             ),
         );
         let command = install_command(Tool::Llvm, &state.display().to_string(), toolchain).unwrap();
-        // The VM has no RUSTUP_TOOLCHAIN; cargo sets one for its tests.
-        let (code, out, err) =
-            run_sh_with(&format!("unset RUSTUP_TOOLCHAIN\n{command}"), Some(&bin));
+        let (code, out, err) = run_sh_with(&command, Some(&bin));
         let link = std::fs::read_link(state.join(LLVM_TOOLS)).ok();
         let log = std::fs::read_to_string(&log).unwrap_or_default();
         (
@@ -1692,5 +1672,50 @@ printf '{"profile":"%s","program":"%s"}\n' "$(tr '\n' ' ' < "$p")" "$program"
         let (ok, out, link, _) = install_llvm(None, 0, false);
         assert!(!ok && link.is_none(), "{out}");
         assert!(out.contains("iii-fx-coverage: no LLVM tools in"), "{out}");
+    }
+    /// A stub that is missing or does not start fails the install: sh finds no
+    /// other rustup, rustc, pip or python.
+    #[cfg(unix)]
+    #[test]
+    fn an_install_with_a_broken_stub_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, state) = (dir.path().join("bin"), dir.path().join("state"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let state = state.display().to_string();
+        for (tool, stub, good) in [
+            (Tool::Llvm, "rustup", None),
+            (Tool::Llvm, "rustc", Some("rustup")),
+            (Tool::CoveragePy, "pip", None),
+            (Tool::CoveragePy, "python", Some("pip")),
+        ] {
+            if let Some(good) = good {
+                script(&bin.join(good), "exit 0\n");
+            }
+            let command = install_command(tool, &state, Some("stable")).unwrap();
+            let fails = |why: &str, says: &str| {
+                let (code, out, err) = run_sh_with(&command, Some(&bin));
+                assert!(code.is_some_and(|c| c != 0), "{stub} {why}: {out}{err}");
+                let text = out + &err;
+                // Bash and dash have other words between the two.
+                let told = |line: &str| line.contains(&format!("{stub}: ")) && line.contains(says);
+                assert!(text.lines().any(told), "{why}: {text}");
+            };
+            let path = bin.join(stub);
+            fails("is missing", "not found");
+            script(&path, "echo ran\n");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            fails("has no x mode", "Permission denied");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Linux does not start a program that is open for write.
+            #[cfg(target_os = "linux")]
+            {
+                let open = std::fs::OpenOptions::new().append(true).open(&path);
+                fails("is busy", "Text file busy");
+                drop(open.unwrap());
+            }
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 }
