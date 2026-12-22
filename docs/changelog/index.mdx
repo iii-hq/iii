@@ -12,7 +12,20 @@ type: "reference"
 
   A worker listener without `rbac`, such as the default one on port `49134`, now refuses WebSocket
   connections from browser pages with `403`. To admit a page, list its origin in the new
-  `allowed_origins` key of `iii-worker-manager`, or connect it through a listener with `rbac`:
+  `allowed_origins` key of `iii-worker-manager`, or connect it through a listener with `rbac`.
+
+  When Compose starts the engine, set the key in the compose file:
+
+  ```yaml worker-compose.yaml
+  engine:
+    workers:
+      iii-worker-manager:
+        port: 49134
+        allowed_origins:
+          - http://localhost:5173
+  ```
+
+  When you start the engine yourself, set it in the engine config:
 
   ```yaml config.yaml
   workers:
