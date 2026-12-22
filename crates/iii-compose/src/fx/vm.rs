@@ -131,14 +131,19 @@ fn python_sources(state: &str) -> String {
 }
 
 /// The source of a cache that Python makes when it imports: `/a/m.py` for
-/// `/a/__pycache__/m.cpython-312.pyc`, also with `.opt-1`. None for any other path.
-fn source_of_cache(path: &str) -> Option<String> {
+/// `/a/__pycache__/m.cpython-312.pyc`, also with `.opt-1`, and whether the path is the temporary
+/// name (`.pyc.<number>`) that Python renames to it. None for any other path.
+fn source_of_cache(path: &str) -> Option<(String, bool)> {
     static CACHE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"^(.*/)__pycache__/([^/]+)\.(?:cpython-|pypy)[0-9]+t?(?:\.opt-[0-9]+)?\.pyc$")
-            .expect("a regex")
+        Regex::new(concat!(
+            r"^(.*/)__pycache__/([^/]+)\.(?:cpython-|pypy)[0-9]+t?(?:\.opt-[0-9]+)?",
+            r"\.pyc(\.[0-9]+)?$",
+        ))
+        .expect("a regex")
     });
     let parts = CACHE.captures(path)?;
-    Some(format!("{}{}.py", &parts[1], &parts[2]))
+    let source = format!("{}{}.py", &parts[1], &parts[2]);
+    Some((source, parts.get(3).is_some()))
 }
 
 /// `changes` without the writes that Python itself makes: the cache of a file of `sources`, and
@@ -149,8 +154,9 @@ pub fn without_python_caches(
 ) -> Vec<FileChange> {
     let mut folders = BTreeSet::new();
     changes.retain(|change| {
-        let made = change.access == "write"
-            && source_of_cache(&change.path).is_some_and(|source| sources.contains(&source));
+        let made = source_of_cache(&change.path).is_some_and(|(source, temporary)| {
+            sources.contains(&source) && (change.access == "write" || temporary)
+        });
         if made && let Some((folder, _)) = change.path.rsplit_once('/') {
             folders.insert(folder.to_string());
         }
@@ -1596,14 +1602,18 @@ mod tests {
             "__pycache__/worker.cpython-312.pyc",
             "__pycache__/alias.cpython-313t.opt-1.pyc",
             "lib/__pycache__/__init__.cpython-312.pyc",
+            // Before Python renames it.
+            "__pycache__/worker.cpython-312.pyc.139871204377568",
         ] {
             write(name);
         }
         let hidden = [
             // No source, a source of the run, and names that Python does not write.
             "__pycache__/dump.cpython-312.pyc",
+            "__pycache__/dump.cpython-312.pyc.139871204377568",
             "__pycache__/dump.json",
             "__pycache__/later.cpython-312.pyc",
+            "__pycache__/worker.cpython-312.pyc.data",
             "__pycache__/worker.pyc",
             "data.pyc",
             "later.py",
@@ -1625,7 +1635,10 @@ mod tests {
             .collect();
         assert_eq!(left, hidden);
 
-        // Python deletes no cache.
+        // Python renames the temporary name, and deletes no cache.
+        std::fs::remove_file(root.join("__pycache__/worker.cpython-312.pyc.139871204377568"))
+            .expect("rm");
+        assert!(without_python_caches(changes_of(&sh(&command)), &sources).is_empty());
         std::fs::remove_file(root.join("__pycache__/worker.cpython-312.pyc")).expect("rm");
         let left = without_python_caches(changes_of(&sh(&command)), &sources);
         assert_eq!(left.len(), 1, "{left:?}");
