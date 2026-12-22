@@ -918,6 +918,8 @@ pub struct Observed {
 /// The engine called the target of an observer.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Delivery {
+    #[serde(default)]
+    pub at_ms: u64,
     /// The observer's target.
     pub function_id: String,
     #[serde(default)]
@@ -957,6 +959,8 @@ pub struct Registered {
 /// A worker called a function, or called through an observer.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct RecordedCall {
+    #[serde(default)]
+    pub at_ms: u64,
     /// Through an observer: the observer's target.
     pub function_id: String,
     #[serde(default)]
@@ -1097,8 +1101,10 @@ pub struct CallsReader {
     ended: Option<String>,
     /// The attempts of the workers of the run that the record does not decide yet.
     attempts: BTreeMap<u64, Attempt>,
-    /// The calls of each observer, by its id and its target.
+    /// The time of the first call of each observer, by its id and its target.
     events: BTreeMap<(String, String), u64>,
+    /// The calls of a [`Self::read`] that did not end.
+    unread: Vec<RecordedCall>,
 }
 
 /// An observer in `engine::observers::list`.
@@ -1106,9 +1112,8 @@ pub struct CallsReader {
 struct ListedObserver {
     id: String,
     target: ListedTarget,
-    /// Its calls until now.
-    fires: u64,
-    /// The ones that failed, by reason.
+    created_at_ms: u64,
+    /// Its calls that failed, by reason.
     activation_failures: BTreeMap<String, u64>,
 }
 
@@ -1132,7 +1137,8 @@ impl CallsReader {
     }
 
     /// The calls since the last read. The engine decides an [`Attempt`] at once, in another
-    /// task: this waits until none is open, so a call is read in the step of its attempt.
+    /// task: this waits until none is open, so a call is read in the step of its attempt. When the
+    /// caller stops it, no call is lost: see [`Self::unread`].
     pub async fn read(&mut self, client: &IIIClient) -> Result<Vec<RecordedCall>, FxError> {
         self.read_with(|after| calls_page(client, after)).await
     }
@@ -1142,18 +1148,23 @@ impl CallsReader {
         F: FnMut(u64) -> Fut,
         Fut: Future<Output = Result<Page<CallEvent>, FxError>>,
     {
-        let mut calls = Vec::new();
         for _ in 0..DECIDE_TRIES {
             let mut after = self.after;
             let events = read_pages("engine::calls::events", &mut after, &mut fetch).await?;
             self.after = after;
-            calls.extend(self.take(events));
+            let calls = self.take(events);
+            self.unread.extend(calls);
             if self.attempts.is_empty() {
                 break;
             }
             tokio::time::sleep(DECIDE).await;
         }
-        Ok(calls)
+        Ok(self.unread())
+    }
+
+    /// The calls of a read that its caller stopped.
+    pub fn unread(&mut self) -> Vec<RecordedCall> {
+        std::mem::take(&mut self.unread)
     }
 
     /// Keeps the registrations and the refusals; returns the calls. A connection that no
@@ -1221,6 +1232,7 @@ impl CallsReader {
                     self.stranger(delivery.observing.worker, delivery.function_id, false);
                 }
                 CallEvent::Deliver(delivery) => calls.push(RecordedCall {
+                    at_ms: delivery.at_ms,
                     function_id: delivery.function_id,
                     namespace: delivery.namespace,
                     host: delivery.host,
@@ -1252,7 +1264,7 @@ impl CallsReader {
         for call in &calls {
             if let Some(observer) = &call.observer {
                 let key = (observer.clone(), call.function_id.clone());
-                *self.events.entry(key).or_default() += 1;
+                self.events.entry(key).or_insert(call.at_ms);
             }
         }
         calls
@@ -1274,12 +1286,12 @@ impl CallsReader {
 
     fn ended_events(&mut self, listed: &[ListedObserver]) {
         let mut out = BTreeMap::new();
-        for ((id, target), &calls) in &self.events {
-            // A new observer with the id of an old one starts at zero.
+        for ((id, target), &first) in &self.events {
+            // A new observer can have the id of an old one, and has none of its failures.
             let mut same = listed
                 .iter()
                 .filter(|o| o.id == *id && o.target.function_id == *target);
-            if !same.any(|o| o.fires >= calls) {
+            if !same.any(|o| o.created_at_ms <= first) {
                 out.insert(target.clone(), EVENT_LOST.to_string());
             }
         }
@@ -1348,6 +1360,7 @@ impl CallsReader {
             }
         }
         Some(RecordedCall {
+            at_ms: 0,
             function_id: made.function_id,
             namespace: made.namespace,
             host: made.host,
@@ -2418,6 +2431,33 @@ mod tests {
         }
     }
 
+    /// A caller can stop a read while it waits for what came of an attempt.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_that_its_caller_stops_loses_no_call() {
+        let caller = json!({ "worker": "w", "proof": "run-token" });
+        let rows = json!([
+            { "kind": "call", "function_id": "h::sink", "caller": caller },
+            { "kind": "attempt", "attempt": 1, "observer": "o", "caller": caller },
+        ]);
+        let events: Vec<CallEvent> = from_value(rows).expect("the events");
+        let mut reader = CallsReader::new();
+        let read = reader.read_with(|after| {
+            let events = if after == 0 { events.clone() } else { vec![] };
+            let next = after + events.len() as u64;
+            async move {
+                Ok(Page {
+                    events,
+                    next,
+                    dropped: 0,
+                })
+            }
+        });
+        let stopped = tokio::time::timeout(DECIDE / 2, read).await;
+        assert!(stopped.is_err(), "it waits for the attempt");
+        assert_eq!(reader.unread().len(), 1);
+        assert_eq!(reader.unread().len(), 0);
+    }
+
     /// The record keeps what a payload names: a namespace that is no text stays another one.
     #[test]
     fn the_record_keeps_the_names_of_a_payload() {
@@ -2471,21 +2511,22 @@ mod tests {
     fn a_failed_call_of_an_observer_is_kept_for_its_target() {
         let failed = "a call of its observer failed with `TARGET_ERROR`";
         for (listed, why) in [
-            (json!([["o", "w::f", 2, {}]]), None),
+            (json!([["o", "w::f", 5, {}]]), None),
             (
-                json!([["o", "w::f", 2, { "TARGET_ERROR": 1 }]]),
+                json!([["o", "w::f", 5, { "TARGET_ERROR": 1 }]]),
                 Some(failed),
             ),
-            (json!([["o", "w::f", 1, {}]]), Some(EVENT_LOST)),
-            (json!([["o", "w::g", 2, {}]]), Some(EVENT_LOST)),
-            (json!([["p", "w::f", 2, {}]]), Some(EVENT_LOST)),
+            // Made after the first call: another observer with the same id.
+            (json!([["o", "w::f", 6, {}]]), Some(EVENT_LOST)),
+            (json!([["o", "w::g", 5, {}]]), Some(EVENT_LOST)),
+            (json!([["p", "w::f", 5, {}]]), Some(EVENT_LOST)),
             (json!([]), Some(EVENT_LOST)),
         ] {
             let mut reader = CallsReader::new();
-            for _ in 0..2 {
+            for at_ms in [5, 7] {
                 reader.take(vec![
                     from_value(json!({
-                        "kind": "deliver", "function_id": "w::f", "host": { "worker": "w" },
+                        "kind": "deliver", "at_ms": at_ms, "function_id": "w::f", "host": { "worker": "w" },
                         "observer": "o", "source_function_id": "x::saved",
                         "observing": { "worker": "w", "proof": "run-token" },
                     }))
@@ -2495,7 +2536,7 @@ mod tests {
             let observers = listed.as_array().expect("a list").iter().map(|o| {
                 from_value(json!({
                     "id": o[0], "target": { "function_id": o[1], "namespace": "default" },
-                    "fires": o[2], "activation_failures": o[3], "state": "active",
+                    "created_at_ms": o[2], "activation_failures": o[3], "state": "active",
                 }))
                 .expect("an observer")
             });
@@ -2663,6 +2704,7 @@ mod tests {
         };
         read(1, vec![registration("chosen", "w", "first")], &mut reader).unwrap();
         let event = CallEvent::Call(RecordedCall {
+            at_ms: 0,
             function_id: "other::run".into(),
             namespace: "chosen".into(),
             host: None,

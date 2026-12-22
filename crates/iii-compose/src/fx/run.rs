@@ -1153,6 +1153,13 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             vec![function_id.to_string()]
         };
         let observed = keys.len() != 1 || keys[0] != function_id;
+        // The ones that its cases say something of: only the targets of an observer of this
+        // function get its event.
+        let of_it = plan.observing.iter().filter(|o| o.source == function_id);
+        let mut about: Vec<String> = of_it.map(|o| o.target.clone()).collect();
+        if !observed || about.is_empty() {
+            about = vec![function_id.to_string()];
+        }
         let own: Vec<usize> = (0..types.len())
             .filter(|&t| keys.iter().any(|key| types[t].functions.contains(key)))
             .collect();
@@ -1251,16 +1258,12 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                     }
                 }
                 if is_last && !step.refused {
-                    if step.ok && observed {
-                        // Only the ones that observe this function had its event.
-                        let of_it = plan.observing.iter().filter(|o| o.source == function_id);
-                        passed.extend(of_it.map(|o| o.target.clone()));
-                    } else if step.ok {
-                        passed.extend(keys.iter().cloned());
+                    if step.ok {
+                        passed.extend(about.iter().cloned());
                     } else {
                         let error = step.error.as_deref().unwrap_or("an error");
                         let ended = format!("the case `{}` ended with {error}", case.name);
-                        for id in &keys {
+                        for id in &about {
                             if error == NO_ANSWER {
                                 no_answer.push((id.clone(), ended.clone()));
                             }
@@ -2521,8 +2524,13 @@ mod tests {
     #[test]
     fn a_failed_case_of_another_worker_is_one_of_the_observer() {
         let (pass, fail) = ((false, None), (false, Some("the error `E`")));
+        let slow = (false, Some(NO_ANSWER));
         let of_a = "x::saved";
         for (ends, ids, grade, warnings) in [
+            // A case of `x::other` that fails says nothing of `w::a`.
+            (vec![pass, fail], [of_a, "x::other"], "confirmed", 0),
+            (vec![fail], ["x::other"; 2], "declared", 0),
+            (vec![slow], ["x::other"; 2], "declared", 0),
             (vec![pass], [of_a; 2], "confirmed", 0),
             (vec![fail], [of_a; 2], "declared", 1),
             (vec![pass, fail], [of_a; 2], "confirmed", 1),
@@ -2548,6 +2556,8 @@ mod tests {
             });
             assert_eq!(entry_of(&checked, "w::a").0, grade, "{ends:?} {ids:?}");
             assert_eq!(on_cases(&checked, "w::a").len(), warnings, "{ends:?}");
+            let of_other = on_cases(&checked, "x::other").len();
+            assert_eq!(of_other, usize::from(ends == [slow]), "{ends:?}");
             let text = "w::a: no case calls it or a function that its observer watches.";
             let has_it = checked.warnings.iter().any(|w| w.starts_with(text));
             assert_eq!(has_it, warnings == 0 && grade == "declared", "{ends:?}");

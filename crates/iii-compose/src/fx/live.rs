@@ -1398,7 +1398,8 @@ impl Driver for Live {
     }
 
     fn after_last(&mut self) -> Step {
-        let calls = std::mem::take(&mut self.pending);
+        let mut calls = std::mem::take(&mut self.pending);
+        calls.extend(self.calls.unread());
         let parts = calls_of(
             &self.target,
             &calls,
@@ -1464,17 +1465,25 @@ fn code_of(error: &iii_sdk::Error) -> String {
     }
 }
 
-/// Asks `is_gone` until it says no, for [`BACK`] at most, and once when it says no at first: a
-/// worker can connect again.
+/// Asks `is_gone` until it says no: a worker can connect again. The first time has no limit here,
+/// and the other ones end [`BACK`] after the start. `is_gone` can stop at each `await`.
 async fn wait_back<T: Send>(
     of: &mut T,
     is_gone: impl for<'a> Fn(&'a mut T) -> BoxFuture<'a, Result<bool, FxError>>,
 ) -> Result<(), FxError> {
     let end = tokio::time::Instant::now() + BACK;
-    while is_gone(of).await? && tokio::time::Instant::now() < end {
-        tokio::time::sleep(Duration::from_millis(250)).await;
+    if !is_gone(of).await? {
+        return Ok(());
     }
-    Ok(())
+    let polls = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if !is_gone(of).await? {
+                return Ok(());
+            }
+        }
+    };
+    tokio::time::timeout_at(end, polls).await.unwrap_or(Ok(()))
 }
 
 /// `message` of a worker that is not up, with each reason of [`unfilled`].
@@ -1530,6 +1539,22 @@ mod tests {
             done.await.expect("a wait");
             assert_eq!(start.elapsed(), Duration::from_millis(waits));
             assert_eq!(asked, waits / 250 + 1);
+        }
+        // Each poll takes 3 s: the second one ends with the time. The first one has no limit.
+        for (first, ends) in [(3, 5), (9, 9)] {
+            let start = tokio::time::Instant::now();
+            let mut asked = 0_u64;
+            let done = wait_back(&mut asked, |asked| {
+                *asked += 1;
+                let takes = if *asked == 1 { first } else { 3 };
+                async move {
+                    tokio::time::sleep(Duration::from_secs(takes)).await;
+                    Ok(true)
+                }
+                .boxed()
+            });
+            done.await.expect("a wait");
+            assert_eq!(start.elapsed(), Duration::from_secs(ends));
         }
     }
 
