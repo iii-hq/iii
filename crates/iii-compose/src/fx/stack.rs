@@ -872,6 +872,7 @@ pub enum CallEvent {
     Observe(Observed),
     Call(RecordedCall),
     Deliver(Delivery),
+    Unrouted(Unrouted),
     Rejected(Rejected),
     Refused(Refused),
     /// A kind that this check does not know: [`Refusals::unread`].
@@ -1005,6 +1006,16 @@ pub struct Caller {
     pub function_id: Option<String>,
 }
 
+/// The engine refused a call of a private function: no function got it. Only the engine writes
+/// it, and a worker that answers `FORBIDDEN` makes none.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Unrouted {
+    pub function_id: String,
+    /// Of the caller.
+    #[serde(default)]
+    pub proof: Option<Proof>,
+}
+
 /// The engine refused a registration of a worker.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Rejected {
@@ -1032,6 +1043,8 @@ pub struct CallsReader {
     refusals: Refusals,
     /// The function that the check calls now ([`Refused::during`]).
     during: Option<String>,
+    /// The engine refused that call.
+    unrouted: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1114,6 +1127,12 @@ impl CallsReader {
                     observing: Some(delivery.observing),
                     mock: None,
                 }),
+                // The check calls one function at a time. A refused call of a worker is a
+                // `call` too.
+                CallEvent::Unrouted(row) => {
+                    self.unrouted |= row.proof == Some(Proof::CheckToken)
+                        && self.during.as_ref() == Some(&row.function_id);
+                }
                 CallEvent::Rejected(rejected) => self.reject(rejected),
                 CallEvent::Refused(refused) => self.refusals.add(Refused {
                     during: self.during.clone(),
@@ -1129,6 +1148,13 @@ impl CallsReader {
     pub fn during(&mut self, function: Option<&str>) {
         self.started |= function.is_some();
         self.during = function.map(str::to_string);
+        self.unrouted = false;
+    }
+
+    /// The engine refused the call of the check since [`Self::during`], as the events read
+    /// until now say: no function got it.
+    pub fn unrouted(&self) -> bool {
+        self.unrouted
     }
 
     /// `worker` has the function now.
@@ -2018,6 +2044,40 @@ mod tests {
             id: id.map(String::from),
             ..EngineCall::default()
         }
+    }
+
+    /// Only the event of the engine about the call of the check, in its case.
+    #[test]
+    fn a_refused_call_of_the_check_is_unrouted() {
+        let event = |kind: &str, function_id: &str, proof: Value| -> CallEvent {
+            let caller = json!({ "worker": "iii-fx-check", "proof": proof });
+            let event = json!({
+                "kind": kind, "function_id": function_id, "caller": caller,
+                "worker": "iii-fx-check", "proof": proof,
+            });
+            serde_json::from_value(event).expect("an event")
+        };
+        let check = json!("check-token");
+        let ours = event("unrouted", "w::f", check.clone());
+        for (event, unrouted) in [
+            (ours.clone(), true),
+            (event("call", "w::f", check.clone()), false),
+            (event("unrouted", "w::g", check), false),
+            (event("unrouted", "w::f", json!("run-token")), false),
+            (event("unrouted", "w::f", Value::Null), false),
+        ] {
+            let mut reader = CallsReader::new();
+            reader.during(Some("w::f"));
+            reader.take(vec![event.clone()]);
+            assert_eq!(reader.unrouted(), unrouted, "{event:?}");
+            assert!(!reader.refusals().unread);
+        }
+        // An earlier case does not say it of this one.
+        let mut reader = CallsReader::new();
+        reader.during(Some("w::f"));
+        reader.take(vec![ours]);
+        reader.during(Some("w::f"));
+        assert!(!reader.unrouted());
     }
 
     fn registration(namespace: &str, worker: &str, connection: &str) -> CallEvent {

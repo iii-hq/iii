@@ -19,7 +19,7 @@ use super::*;
 use crate::engine::Outbound;
 use crate::protocol::{FORBIDDEN, Message};
 use crate::worker_connections::WorkerConnection;
-use crate::workers::calls_record::{CallEvent, Host, Proof, Refused, RefusedAction};
+use crate::workers::calls_record::{CallEvent, Host, Proof, Refused, RefusedAction, Unrouted};
 use crate::workers::observability::metrics::ensure_default_meter;
 
 type Frames = mpsc::Receiver<Outbound>;
@@ -40,7 +40,12 @@ fn host(engine: &Engine, id: &str) {
 
 /// A connection of the check itself, such as its adapter.
 async fn check_client(engine: &Engine) -> WorkerConnection {
-    let (tx, _rx) = mpsc::channel(32);
+    check_client_frames(engine).await.0
+}
+
+/// The same, with what the engine sends to it.
+async fn check_client_frames(engine: &Engine) -> (WorkerConnection, Frames) {
+    let (tx, rx) = mpsc::channel(32);
     let mut worker = WorkerConnection::new(tx);
     worker.fx_check_client = true;
     engine.worker_registry.register_worker(worker.clone());
@@ -48,7 +53,7 @@ async fn check_client(engine: &Engine) -> WorkerConnection {
     engine
         .resolve_connection_namespace(&worker, "default")
         .await;
-    worker
+    (worker, rx)
 }
 
 async fn register(engine: &Engine, worker: &WorkerConnection, id: &str) {
@@ -737,4 +742,153 @@ async fn a_sealed_run_records_no_refusal() {
     let code = call(&engine, &mut orders, "sandbox::exec", json!({}), None).await;
     assert_eq!(code.as_deref(), Some(FORBIDDEN));
     assert!(refusals(&engine).is_empty());
+}
+
+/// The calls that the engine gave to no function: the function is private.
+fn unrouted(engine: &Engine) -> Vec<Unrouted> {
+    let unrouted = |event| match event {
+        CallEvent::Unrouted(row) => Some(row),
+        _ => None,
+    };
+    events(engine).into_iter().filter_map(unrouted).collect()
+}
+
+async fn connect(engine: &Engine, worker: &str) -> (WorkerConnection, Frames) {
+    let seal = testing::arm_check(engine, worker);
+    testing::connect(engine, &seal).await
+}
+
+async fn register_as(engine: &Engine, worker: &WorkerConnection, id: &str, more: Value) {
+    let mut message = json!({"type": "registerfunction", "id": id});
+    let fields = message.as_object_mut().unwrap();
+    fields.extend(more.as_object().unwrap().clone());
+    let message: Message = serde_json::from_value(message).unwrap();
+    engine.router_msg(worker, &message).await.unwrap();
+}
+
+/// The next call that `rx` gets, answered with `FORBIDDEN` by its worker.
+async fn answer_forbidden(engine: &Engine, (worker, rx): &mut (WorkerConnection, Frames)) {
+    let (invocation_id, function_id) = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(Message::InvokeFunction {
+                invocation_id,
+                function_id,
+                ..
+            }) = rx.recv().await.expect("open").into_message()
+            {
+                break (invocation_id, function_id);
+            }
+        }
+    })
+    .await
+    .expect("the worker gets the call");
+    let answer = json!({"type": "invocationresult", "invocation_id": invocation_id,
+        "function_id": function_id, "error": {"code": FORBIDDEN, "message": "private"}});
+    let answer: Message = serde_json::from_value(answer).unwrap();
+    engine.router_msg(worker, &answer).await.unwrap();
+}
+
+/// The record says which call the engine itself refused, before the caller has the answer. Also
+/// with a policy, whose path has a check of its own.
+#[tokio::test]
+async fn a_call_that_the_engine_refuses_is_unrouted() {
+    for policy in [false, true] {
+        let engine = engine();
+        let (orders, _orders_rx) = connect(&engine, "orders").await;
+        register_as(&engine, &orders, "orders::on-run", json!({"private": true})).await;
+        if policy {
+            register_as(
+                &engine,
+                &orders,
+                "orders::bound",
+                json!({"bound": "read-only"}),
+            )
+            .await;
+        }
+        assert_eq!(
+            engine.function_has_policy("default", "orders::bound"),
+            policy
+        );
+        let mut driver = check_client_frames(&engine).await;
+        let code = call(&engine, &mut driver, "orders::on-run", json!({}), None).await;
+        assert_eq!(code.as_deref(), Some(FORBIDDEN));
+
+        let all = events(&engine);
+        let [CallEvent::Call(call), CallEvent::Unrouted(row)] = &all[all.len() - 2..] else {
+            panic!("the call, then the refusal: {all:?}");
+        };
+        assert_eq!(row.invocation_id, call.invocation_id);
+        assert_eq!(row.function_id, "orders::on-run");
+        assert_eq!(row.namespace, call.namespace);
+        assert_eq!(row.worker, call.caller.worker);
+        assert_eq!(row.proof, Some(Proof::CheckToken));
+    }
+}
+
+/// A worker cannot make the event: not with its own `FORBIDDEN`, not with a function that was
+/// private when the call came to be known, and a call of its own is not one of the check.
+#[tokio::test]
+async fn a_worker_that_answers_forbidden_makes_no_unrouted_call() {
+    let engine = engine();
+    let mut orders = connect(&engine, "orders").await;
+    let mut driver = check_client_frames(&engine).await;
+    register_as(&engine, &orders.0, "orders::flip", json!({"private": true})).await;
+    register_as(
+        &engine,
+        &orders.0,
+        "orders::flip",
+        json!({"private": false}),
+    )
+    .await;
+    let (code, ()) = tokio::join!(
+        call(&engine, &mut driver, "orders::flip", json!({}), None),
+        answer_forbidden(&engine, &mut orders),
+    );
+    assert_eq!(code.as_deref(), Some(FORBIDDEN));
+    assert!(unrouted(&engine).is_empty());
+
+    // A mock answers it too.
+    let mocks = json!([{"function_id": "orders::flip",
+        "response": {"error": {"code": FORBIDDEN, "message": "private"}}}]);
+    engine
+        .calls
+        .set_mocks(serde_json::from_value(mocks).unwrap());
+    let code = call(&engine, &mut driver, "orders::flip", json!({}), None).await;
+    assert_eq!(code.as_deref(), Some(FORBIDDEN));
+    assert!(unrouted(&engine).is_empty());
+
+    // Its own refused call has its own name and proof.
+    let (stock, _stock_rx) = connect(&engine, "stock").await;
+    register_as(&engine, &stock, "stock::on-run", json!({"private": true})).await;
+    let code = call(&engine, &mut orders, "stock::on-run", json!({}), None).await;
+    assert_eq!(code.as_deref(), Some(FORBIDDEN));
+    let [row] = &unrouted(&engine)[..] else {
+        panic!("one event")
+    };
+    assert_eq!((&*row.worker, row.proof), ("orders", Some(Proof::RunToken)));
+}
+
+/// The call of the check gets its answer, and the engine refuses only what an observer of it
+/// starts: the target is private now.
+#[tokio::test]
+async fn a_refused_delivery_of_an_observer_is_no_unrouted_call() {
+    let engine = engine();
+    let mut orders = connect(&engine, "orders").await;
+    register(&engine, &orders.0, "orders::create").await;
+    register(&engine, &orders.0, "orders::sink").await;
+    let observe = json!({"type": "observe", "id": "one",
+        "source": {"function_id": "orders::create"},
+        "target": {"function_id": "orders::sink"}});
+    let observe: Message = serde_json::from_value(observe).unwrap();
+    engine.router_msg(&orders.0, &observe).await.unwrap();
+    register_as(&engine, &orders.0, "orders::sink", json!({"private": true})).await;
+
+    let mut driver = check_client_frames(&engine).await;
+    let (code, ()) = tokio::join!(
+        call(&engine, &mut driver, "orders::create", json!({}), None),
+        answer_forbidden(&engine, &mut orders),
+    );
+    assert_eq!(code.as_deref(), Some(FORBIDDEN));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(unrouted(&engine).is_empty(), "{:?}", events(&engine));
 }

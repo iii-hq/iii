@@ -1399,6 +1399,29 @@ impl Engine {
         true
     }
 
+    /// Records that the engine refused a call that `worker` sent, of a private function, while
+    /// `iii-calls-record` runs. Before the caller has its answer.
+    fn record_unrouted(
+        &self,
+        worker: &WorkerConnection,
+        invocation_id: Option<Uuid>,
+        namespace: &str,
+        function_id: &str,
+    ) {
+        if !self.calls.is_on() || self.never_recorded(namespace, function_id) {
+            return;
+        }
+        self.calls
+            .record(calls_record::CallEvent::Unrouted(calls_record::Unrouted {
+                at_ms: calls_record::now_ms(),
+                namespace: namespace.to_string(),
+                function_id: function_id.to_string(),
+                invocation_id: invocation_id.map(|id| id.to_string()),
+                worker: self.worker_label(worker),
+                proof: calls_record::proof_of(worker),
+            }));
+    }
+
     /// The largest JSON message `worker` receives.
     fn receive_limit(worker: &WorkerConnection) -> usize {
         worker
@@ -1829,18 +1852,25 @@ impl Engine {
             // observer hook keys on it.
             Ok((resolved_namespace, function)) => {
                 let fx_path = if fx_path.is_some() || self.fx_graphs.has_policy() {
-                    let checked = self
-                        .observers
-                        .route(resolved_namespace, function_id, Some(worker.id))
-                        .and_then(|_| {
-                            self.fx_graphs.check_route(
-                                resolved_namespace,
-                                function_id,
-                                &function,
-                                fx_path.as_ref(),
-                                fx_graph::RouteInput::Payload(&body),
-                            )
-                        });
+                    if let Err(error) =
+                        self.observers
+                            .route(resolved_namespace, function_id, Some(worker.id))
+                    {
+                        self.record_unrouted(
+                            worker,
+                            invocation_id,
+                            resolved_namespace,
+                            function_id,
+                        );
+                        return Ok(Err(error));
+                    }
+                    let checked = self.fx_graphs.check_route(
+                        resolved_namespace,
+                        function_id,
+                        &function,
+                        fx_path.as_ref(),
+                        fx_graph::RouteInput::Payload(&body),
+                    );
                     match checked {
                         Ok(path) => path,
                         Err(error) => return Ok(Err(error)),
@@ -1881,7 +1911,9 @@ impl Engine {
                     pause.admitted.notify_one();
                     pause.release.notified().await;
                 }
-                self.invocations
+                let mut unrouted = false;
+                let result = self
+                    .invocations
                     .handle_invocation_with_handler(
                         invocation_id,
                         Some(worker),
@@ -1894,8 +1926,13 @@ impl Engine {
                         session,
                         metadata,
                         ctx,
+                        Some(&mut unrouted),
                     )
-                    .await
+                    .await;
+                if unrouted {
+                    self.record_unrouted(worker, invocation_id, resolved_namespace, function_id);
+                }
+                result
             }
             Err(err) => {
                 tracing::error!(
@@ -4374,6 +4411,7 @@ impl Engine {
             None,
             metadata,
             invocation_ctx,
+            None,
         );
         // Adapt the existing future without an extra async frame for its arguments.
         invocation
@@ -12105,6 +12143,7 @@ mod tests {
                         None,
                         None,
                         crate::observer::InvocationCtx::engine_internal_at(0),
+                        None,
                     )
                     .await
             })

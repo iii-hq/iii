@@ -13,7 +13,8 @@
 //!
 //! - `engine::calls::set` replaces the list of mocks.
 //! - `engine::calls::events` reads the record: each function a worker
-//!   registers or releases, each observer it makes, each call a worker makes,
+//!   registers or releases, each observer it makes, each call a worker makes
+//!   and whether the engine refused it as a call of a private function,
 //!   each call the engine makes for an observer, and each registration the
 //!   engine refuses. On the engine of an `fx::check`, also each call that is closed to
 //!   its workers.
@@ -72,6 +73,8 @@ pub enum CallEvent {
     Call(Call),
     /// The engine called the target of an observer.
     Deliver(Delivered),
+    /// The engine refused a call of a private function: no function got it.
+    Unrouted(Unrouted),
     /// The engine refused a registration of a worker.
     Rejected(Rejected),
     /// The engine of an `fx::check` refused something that a worker may not do.
@@ -216,6 +219,23 @@ pub struct Caller {
     /// The invocation whose handler made the call, as the worker's SDK says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invocation_id: Option<String>,
+}
+
+/// A call that a worker sent, of a private function that it does not host. The `call` event of it
+/// comes first, and the answer after this. A `FORBIDDEN` that a function answers has no such event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Unrouted {
+    /// Milliseconds since the Unix epoch.
+    pub at_ms: u64,
+    pub namespace: String,
+    pub function_id: String,
+    /// As the `call` event has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation_id: Option<String>,
+    /// The caller, as `caller` of the `call` event.
+    pub worker: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<Proof>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

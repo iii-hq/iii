@@ -353,12 +353,16 @@ impl InvocationHandler {
             metadata,
             InvocationCtx::engine_internal(),
             None,
+            None,
         )
         .await
     }
 
     /// `namespace` is where `function_handler` was resolved; `ctx` carries
     /// the caller, observe depth and activation the call arrived with.
+    /// `unrouted` becomes `true` when the call is refused here, as one of a
+    /// private function from another connection: the same `FORBIDDEN` can
+    /// also be the answer of a handler.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn handle_invocation_with_handler(
         &self,
@@ -373,6 +377,7 @@ impl InvocationHandler {
         session: Option<Arc<Session>>,
         metadata: Option<Arc<Value>>,
         ctx: InvocationCtx,
+        unrouted: Option<&mut bool>,
     ) -> Result<Result<Option<Value>, ErrorBody>, RecvError> {
         let worker_id = caller.map(|worker| worker.id);
         self.handle_invocation_inner(
@@ -392,6 +397,7 @@ impl InvocationHandler {
             metadata,
             ctx,
             None,
+            unrouted,
         )
         .await
     }
@@ -426,6 +432,7 @@ impl InvocationHandler {
             metadata,
             ctx,
             Some(delivery),
+            None,
         )
         .await
     }
@@ -469,6 +476,7 @@ impl InvocationHandler {
             metadata,
             ctx,
             Some(delivery),
+            None,
         )
         .await
     }
@@ -492,6 +500,7 @@ impl InvocationHandler {
         metadata: Option<Arc<Value>>,
         ctx: InvocationCtx,
         observer_delivery: Option<&mut ObserverDelivery>,
+        unrouted: Option<&mut bool>,
     ) -> Result<Result<Option<Value>, ErrorBody>, RecvError> {
         // The routed observer hook (protocol.md §3.2). Unobserved — the usual
         // case — it costs one atomic load and copies nothing; observed, it
@@ -503,7 +512,12 @@ impl InvocationHandler {
                 .route(namespace, &function_id, routed_as)
                 .map(|set| (registry, set))
         }) {
-            Some(Err(refused)) => return Ok(Err(refused)),
+            Some(Err(refused)) => {
+                if let Some(unrouted) = unrouted {
+                    *unrouted = true;
+                }
+                return Ok(Err(refused));
+            }
             Some(Ok((registry, Some(set)))) => {
                 // An encoded input is decoded only for observers that keep it.
                 let decoded;
@@ -1039,6 +1053,7 @@ mod tests {
                     None,
                     None,
                     InvocationCtx::engine_internal_at(depth),
+                    None,
                 )
                 .await;
             assert!(matches!(result, Ok(Ok(_))));

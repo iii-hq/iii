@@ -122,8 +122,8 @@ pub struct Step {
     /// Of `calls`, the ones with a known caller function.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub called_by: Vec<Delivered>,
-    /// The call of the case ended with `FORBIDDEN`: for a private function, the engine
-    /// refused it and the handler did not run.
+    /// The engine refused the call of the case, of a private function: no worker got it. Not a
+    /// `FORBIDDEN` that the worker answers ([`super::stack::Unrouted`]).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub refused: bool,
     /// The function ids whose call a function mock answered.
@@ -670,9 +670,6 @@ pub struct RunResult {
     pub refused_warnings: Vec<String>,
     /// The functions with such a step: their cases ran no function.
     pub not_run: BTreeSet<String>,
-    /// Of `not_run`, the ones whose step had something. The worker can answer `FORBIDDEN` in the
-    /// place of the engine, so it can be of the function: at most `declared`.
-    pub doubted: BTreeSet<String>,
     pub functions: IndexMap<String, Function>,
     pub coverage: Option<Coverage>,
     pub mine: BTreeSet<String>,
@@ -749,7 +746,7 @@ fn absent_of(
 /// The warning for what the step of a refused case had.
 fn of_the_start(function_id: &str, case: &str, thing: &Thing) -> String {
     format!(
-        "{function_id}, case `{case}`: the call ended with FORBIDDEN, and the step had a {}: it counts for the start of the worker, which interface.json does not list. At most declared: {function_id}.",
+        "{function_id}, case `{case}`: the engine refused the call, and the step had a {}: it counts for the start of the worker, which interface.json does not list",
         thing.text()
     )
 }
@@ -877,7 +874,6 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
     let mut engine = started.step.engine.clone();
     let mut refused_warnings: Vec<String> = Vec::new();
     let mut not_run: BTreeSet<String> = BTreeSet::new();
-    let mut doubted: BTreeSet<String> = BTreeSet::new();
 
     let mut functions: IndexMap<String, Function> = IndexMap::new();
     let mut lines_of: BTreeMap<String, BTreeMap<String, BTreeSet<u32>>> = BTreeMap::new();
@@ -923,9 +919,9 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                         observed,
                     })
                     .await?;
-                // The engine refused the call: what the step saw is not of the function.
+                // The engine refused the call: what the step saw is not of the function. It
+                // stays on one that the list has as public.
                 let refused = step.refused
-                    && !step.ok
                     && catalog
                         .get(function_id)
                         .and_then(Json::as_obj)
@@ -980,9 +976,6 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                 }
                 if refused {
                     not_run.insert(function_id.to_string());
-                    if !seen.is_empty() || step.engine.iter().any(|call| call.nobody) {
-                        doubted.insert(function_id.to_string());
-                    }
                     // Also the types of the function: it can run in the background
                     // while the engine refuses its call.
                     let both: Vec<usize> = start_types.iter().chain(&own).copied().collect();
@@ -1165,7 +1158,6 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
         made,
         refused_warnings,
         not_run,
-        doubted,
     })
 }
 
@@ -1355,7 +1347,6 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
             }
         }
     }
-    refusals::lower(&mut list, &run.doubted);
     if !background.is_empty() {
         let ids: Vec<&str> = background.iter().map(String::as_str).collect();
         warnings.push(format!(
@@ -1829,13 +1820,14 @@ mod tests {
 
     #[test]
     fn a_failed_call_that_is_not_a_refusal_keeps_its_step() {
-        // An error of the worker or a timeout, also of a private function.
+        // An error of the worker, also its own `FORBIDDEN`, or a timeout, also of a private
+        // function.
         let run = replayed(
             &["w::a"],
             vec![failed(&[CLAIM], false), step(&[]), step(&[])],
         );
         assert_eq!(claimers(&run), ["w::a"]);
-        // The same code from the handler of a public function.
+        // The list has the function as public.
         let run = replayed(&[], vec![failed(&[CLAIM], true), step(&[]), step(&[])]);
         assert_eq!(claimers(&run), ["w::a"]);
     }

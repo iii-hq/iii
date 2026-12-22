@@ -890,57 +890,88 @@ async fn a_call_of_the_background_to_nobody_is_of_no_function() {
     assert!(of_ghost[0].contains("counts for the start"), "{of_ghost:?}");
 }
 
-/// `FORBIDDEN` can be the answer of the worker: a call in such a step can be of the function, so
-/// it is not `confirmed`. With no call, the step changes no grade.
-#[tokio::test]
-async fn a_call_in_a_refused_step_keeps_its_function_from_confirmed() {
-    fn refused(run: &mut Observed) {
-        let detail = serde_json::json!({ "private": true });
-        let detail = serde_json::from_value(detail).expect("a detail");
-        run.catalog.insert("stock::refill".into(), detail);
-        for run in &mut run.runs {
-            if run.function == "stock::refill" {
-                run.step = Step {
-                    refused: true,
-                    snapshot: run.step.snapshot.take(),
-                    ..Step::default()
-                };
-            }
+/// Changes the steps of `stock::refill`, a private function here, whose call ends with
+/// `FORBIDDEN`: `refused` by the engine, or the answer of the worker.
+fn forbidden(run: &mut Observed, refused: bool, last: fn(&mut Step)) {
+    let detail = serde_json::json!({ "private": true });
+    let detail = serde_json::from_value(detail).expect("a detail");
+    run.catalog.insert("stock::refill".into(), detail);
+    for run in &mut run.runs {
+        if run.function == "stock::refill" {
+            run.step = Step {
+                refused,
+                snapshot: run.step.snapshot.take(),
+                ..Step::default()
+            };
         }
     }
-    fn last(run: &mut Observed) -> &mut Step {
-        refused(run);
-        &mut run.runs.last_mut().expect("a case").step
-    }
-    let grade_of = |grades: Vec<(String, String)>, id: &str| {
-        let found = grades.into_iter().find(|(function, _)| function == id);
-        found.expect("the function").1
-    };
-    let (quiet, _) = graded(refused).await;
-    assert_eq!(grade_of(quiet, "stock::refill"), "confirmed");
+    last(&mut run.runs.last_mut().expect("a case").step);
+}
 
-    let to_worker = |run: &mut Observed| last(run).calls = vec!["audit::record".into()];
-    let to_nobody = |run: &mut Observed| {
-        let mut call = to_nobody("audit::record", "");
-        call.caller_function = None;
-        last(run).engine = vec![call];
-    };
-    for change in [to_worker, to_nobody] {
-        let (grades, result) = graded(change).await;
-        assert_eq!(grade_of(grades, "stock::refill"), "declared");
-        let warnings = result["warnings"].as_array().expect("warnings");
-        let about: Vec<&str> = warnings
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|text| text.contains("a call audit::record"))
-            .collect();
-        let [warning] = about[..] else {
-            panic!("one warning: {warnings:?}")
+fn call_of_audit(step: &mut Step) {
+    step.calls = vec!["audit::record".into()];
+}
+
+fn call_of_nobody(step: &mut Step) {
+    let mut call = to_nobody("audit::record", "");
+    call.caller_function = None;
+    step.engine = vec![call];
+}
+
+async fn grade_of_refill(change: fn(&mut Observed)) -> (String, Value) {
+    let (grades, result) = graded(change).await;
+    let found = grades.into_iter().find(|(id, _)| id == "stock::refill");
+    (found.expect("the function").1, result)
+}
+
+fn texts<'a>(result: &'a Value, part: &str) -> Vec<&'a str> {
+    let warnings = result["warnings"].as_array().expect("warnings");
+    let texts = warnings.iter().filter_map(Value::as_str);
+    texts.filter(|text| text.contains(part)).collect()
+}
+
+/// The engine refused the call: no function ran, so what the step has is of the start, in a
+/// warning. The grade is the same with and without it: a loop of the worker makes it by chance.
+#[tokio::test]
+async fn a_call_in_a_step_that_the_engine_refused_changes_no_grade() {
+    let (quiet, _) = grade_of_refill(|run| forbidden(run, true, |_| {})).await;
+    assert_eq!(quiet, "confirmed");
+    let changes: [fn(&mut Observed); 2] = [
+        |run| forbidden(run, true, call_of_audit),
+        |run| forbidden(run, true, call_of_nobody),
+    ];
+    for change in changes {
+        let (grade, result) = grade_of_refill(change).await;
+        assert_eq!(grade, quiet);
+        assert_eq!(result["errors"], serde_json::json!([]));
+        let [warning] = texts(&result, "a call audit::record")[..] else {
+            panic!("one warning: {result}")
         };
-        assert!(warning.starts_with("stock::refill, case"), "{warning}");
         assert!(
-            warning.ends_with("At most declared: stock::refill."),
+            warning.starts_with("stock::refill, case") && warning.contains("the engine refused"),
             "{warning}"
+        );
+        assert_eq!(added_calls(change, "stock::refill").await, [""; 0]);
+    }
+}
+
+/// The worker got the call and answered `FORBIDDEN`: the case ran, so what it did is an item of
+/// the function, as in each other case.
+#[tokio::test]
+async fn a_forbidden_that_the_worker_answers_is_a_case_as_each_other() {
+    let changes: [fn(&mut Observed); 2] = [
+        |run| forbidden(run, false, call_of_audit),
+        |run| forbidden(run, false, call_of_nobody),
+    ];
+    for change in changes {
+        assert_eq!(
+            added_calls(change, "stock::refill").await,
+            ["audit::record"]
+        );
+        let (_, result) = grade_of_refill(change).await;
+        assert!(
+            texts(&result, "counts for the start").is_empty(),
+            "{result}"
         );
     }
 }

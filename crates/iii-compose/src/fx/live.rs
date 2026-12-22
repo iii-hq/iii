@@ -1132,13 +1132,10 @@ impl Live {
         // What an earlier function still did is not of this case.
         self.pending.extend(self.calls.read(stack.client()).await?);
         self.calls.during(Some(run.function));
-        let reply = stack.call(run.function, payload, CALL).await;
-        let ok = reply.is_ok();
-        let refused = matches!(
-            reply,
-            Err(iii_sdk::Error::Remote { code, .. }) if code == "FORBIDDEN"
-        );
+        let ok = stack.call(run.function, payload, CALL).await.is_ok();
         self.pending.extend(self.calls.read(stack.client()).await?);
+        // Not from the answer: a worker can answer `FORBIDDEN` too.
+        let refused = self.calls.unrouted();
         if run.observed || self.calls.sends(&self.target) {
             tokio::time::sleep(OBSERVER).await;
             self.pending.extend(self.calls.read(stack.client()).await?);
