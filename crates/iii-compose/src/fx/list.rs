@@ -247,7 +247,7 @@ fn call_target(item: &Obj) -> Option<&str> {
 /// The items of a function of the worker in its `interface.json`: what its
 /// types and its calls say. No item of another function (`by`), no observer,
 /// and no thing with no type: an ERROR names that one.
-fn own_items(data: &Obj) -> Vec<Obj> {
+pub(super) fn own_items(data: &Obj) -> Vec<Obj> {
     let items = effects_of(data)
         .iter()
         .filter_map(Json::as_obj)

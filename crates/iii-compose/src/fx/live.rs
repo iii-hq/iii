@@ -27,6 +27,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use iii_fx_coverage::Tool;
 use iii_sandbox_contract::{
     ConfigReference, NetworkMode, config_references, referenced_names, shown_config_names,
@@ -50,7 +52,7 @@ use super::postgres::server::{self, Databases};
 use super::refusals::Refusals;
 use super::report::Progress;
 use super::run::{
-    self, DbSeen, Driver, Run as CaseRun, RunError, Started, Step, publication_detail,
+    self, DbSeen, Driver, NO_ANSWER, Run as CaseRun, RunError, Started, Step, publication_detail,
     recorded_identity,
 };
 use super::source::{links_not_uploaded, not_uploaded, unlisted};
@@ -71,6 +73,8 @@ pub const SANDBOX_HOME_ENV: &str = "III_FX_SANDBOX_HOME";
 const CALL: Duration = Duration::from_secs(20);
 /// After the start of a worker, as the demo.
 const SETTLE: Duration = Duration::from_millis(600);
+/// The most time that a worker with no connection has to come back, at the end of the run.
+const BACK: Duration = Duration::from_secs(5);
 /// An observer runs after the call, and nobody waits for it.
 const OBSERVER: Duration = Duration::from_millis(500);
 /// How long the work of a function after its answer has, when no case comes any more.
@@ -1161,7 +1165,11 @@ impl Live {
         // What an earlier function still did is not of this case.
         self.pending.extend(self.calls.read(stack.client()).await?);
         self.calls.during(Some(run.function));
-        let ok = stack.call(run.function, payload, CALL).await.is_ok();
+        let answer = stack.call(run.function, payload, CALL).await;
+        let (ok, error) = (
+            answer.is_ok(),
+            answer.err().map(|e| stack.hide(code_of(&e))),
+        );
         self.pending.extend(self.calls.read(stack.client()).await?);
         // Not from the answer: a worker can answer `FORBIDDEN` too.
         let refused = self.calls.unrouted();
@@ -1198,6 +1206,7 @@ impl Live {
         let used: BTreeSet<usize> = taken.used.into_iter().chain(parts.used).collect();
         Ok(Step {
             ok,
+            error,
             found: flows.found,
             dns_only: flows.dns_only,
             files,
@@ -1324,6 +1333,15 @@ fn noted(error: FxError, logs: &Path) -> FxError {
     }
 }
 
+impl Live {
+    /// Reads the record, and says if the target has no function now.
+    async fn reads_gone(&mut self) -> Result<bool, FxError> {
+        let calls = self.calls.read(self.stack.client()).await?;
+        self.pending.extend(calls);
+        Ok(self.calls.is_gone(&self.target))
+    }
+}
+
 impl Driver for Live {
     async fn start(&mut self) -> Result<Started, RunError> {
         Ok(self.start_all().await?)
@@ -1373,14 +1391,15 @@ impl Driver for Live {
     }
 
     async fn refused(&mut self) -> Result<bool, RunError> {
-        let calls = self.calls.read(self.stack.client()).await?;
-        self.pending.extend(calls);
+        wait_back(self, |live| live.reads_gone().boxed()).await?;
+        self.calls.read_events(self.stack.client()).await?;
         self.progress.done(&self.target, "checked").await;
         Ok(self.calls.refused(&self.target))
     }
 
     fn after_last(&mut self) -> Step {
-        let calls = std::mem::take(&mut self.pending);
+        let mut calls = std::mem::take(&mut self.pending);
+        calls.extend(self.calls.unread());
         let parts = calls_of(
             &self.target,
             &calls,
@@ -1423,8 +1442,48 @@ impl Driver for Live {
 
     fn refusals(&mut self) -> Refusals {
         self.calls.undecided();
-        self.calls.refusals().clone()
+        Refusals {
+            gone: self.calls.is_gone(&self.target),
+            ..self.calls.refusals().clone()
+        }
     }
+}
+
+/// How a case failed: the code of the error only.
+fn code_of(error: &iii_sdk::Error) -> String {
+    let is_code = |code: &&str| {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "_-.:".contains(c);
+        (1..=40).contains(&code.len()) && code.chars().all(plain)
+    };
+    match error {
+        // Not by its code: a worker can answer `TIMEOUT` too.
+        iii_sdk::Error::Timeout => NO_ANSWER.into(),
+        _ => match error.code().filter(is_code) {
+            Some(code) => format!("the error `{code}`"),
+            None => "an error".into(),
+        },
+    }
+}
+
+/// Asks `is_gone` until it says no: a worker can connect again. The first time has no limit here,
+/// and the other ones end [`BACK`] after the start. `is_gone` can stop at each `await`.
+async fn wait_back<T: Send>(
+    of: &mut T,
+    is_gone: impl for<'a> Fn(&'a mut T) -> BoxFuture<'a, Result<bool, FxError>>,
+) -> Result<(), FxError> {
+    let end = tokio::time::Instant::now() + BACK;
+    if !is_gone(of).await? {
+        return Ok(());
+    }
+    let polls = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if !is_gone(of).await? {
+                return Ok(());
+            }
+        }
+    };
+    tokio::time::timeout_at(end, polls).await.unwrap_or(Ok(()))
 }
 
 /// `message` of a worker that is not up, with each reason of [`unfilled`].
@@ -1464,6 +1523,57 @@ mod tests {
         let done = finished(checked, vec!["left out".into()], Some(boundary.clone()));
         assert_eq!(done.warnings, ["of the run", "left out"]);
         assert_eq!(done.boundary, Some(boundary));
+    }
+
+    /// A worker that connects again at the end of the run has time for it. One that is there
+    /// costs no time, and one that stopped is waited for once.
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_that_is_gone_has_a_few_seconds_to_come_back() {
+        for (gone_for, waits) in [(0, 0), (1500, 1500), (60_000, 5000)] {
+            let start = tokio::time::Instant::now();
+            let mut asked = 0_u64;
+            let done = wait_back(&mut asked, |asked| {
+                *asked += 1;
+                async move { Ok(start.elapsed() < Duration::from_millis(gone_for)) }.boxed()
+            });
+            done.await.expect("a wait");
+            assert_eq!(start.elapsed(), Duration::from_millis(waits));
+            assert_eq!(asked, waits / 250 + 1);
+        }
+        // Each poll takes 3 s: the second one ends with the time. The first one has no limit.
+        for (first, ends) in [(3, 5), (9, 9)] {
+            let start = tokio::time::Instant::now();
+            let mut asked = 0_u64;
+            let done = wait_back(&mut asked, |asked| {
+                *asked += 1;
+                let takes = if *asked == 1 { first } else { 3 };
+                async move {
+                    tokio::time::sleep(Duration::from_secs(takes)).await;
+                    Ok(true)
+                }
+                .boxed()
+            });
+            done.await.expect("a wait");
+            assert_eq!(start.elapsed(), Duration::from_secs(ends));
+        }
+    }
+
+    /// The text of an error can have a secret, and a worker can put any text in its code.
+    #[test]
+    fn a_failed_case_shows_only_the_code_of_its_error() {
+        let remote = |code: &str| iii_sdk::Error::Remote {
+            code: code.into(),
+            message: "TOP-SECRET".into(),
+            stacktrace: None,
+            details: None,
+        };
+        assert_eq!(code_of(&remote("NOT_FOUND")), "the error `NOT_FOUND`");
+        for code in ["TOP SECRET", "", &"a".repeat(41)] {
+            assert_eq!(code_of(&remote(code)), "an error");
+        }
+        assert_eq!(code_of(&remote("TIMEOUT")), "the error `TIMEOUT`");
+        assert_eq!(code_of(&iii_sdk::Error::Timeout), NO_ANSWER);
+        assert_eq!(NO_ANSWER, format!("no answer in {} s", CALL.as_secs()));
     }
 
     #[test]
