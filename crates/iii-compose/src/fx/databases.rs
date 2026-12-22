@@ -39,6 +39,8 @@ pub struct Databases {
     unsure: BTreeMap<Address, BTreeSet<String>>,
     /// The types whose access a database saw.
     shown: BTreeSet<usize>,
+    /// The ones with a statement that ran and found no row.
+    no_row: BTreeSet<usize>,
 }
 
 /// The most statements in one text for the author.
@@ -65,13 +67,18 @@ impl Databases {
                 let mut tables = db.tables.iter();
                 tables.any(|t| t.no_row && (&t.access, &t.table) == (access, table))
             });
-            if no_row || (access == "read" && unsure.contains(&at)) {
+            if !no_row && access == "read" && unsure.contains(&at) {
                 continue;
             }
             // A write explains the read of its own `WHERE`, and that read is not the write.
             let same =
                 |t: &usize| types[*t].effect.as_ref().and_then(kind_of) == Some(access.as_str());
-            self.shown.extend(by.iter().copied().filter(same));
+            let into = if no_row {
+                &mut self.no_row
+            } else {
+                &mut self.shown
+            };
+            into.extend(by.iter().copied().filter(same));
         }
         self.at.extend(seen.iter().map(address));
         for db in seen.iter().filter(|db| !db.complete) {
@@ -87,6 +94,7 @@ impl Databases {
             into.extend(statements.iter().cloned());
         }
         self.shown.extend(&other.shown);
+        self.no_row.extend(&other.no_row);
     }
 
     /// Whether a step showed the effect of the type `t`. None: it is no table, or one of its
@@ -117,9 +125,10 @@ impl Databases {
         })
     }
 
-    /// Why a table effect that no case showed keeps its function `declared`, for the author.
-    /// None: [`Databases::not_told`] says it.
-    pub fn not_shown(&self, effect: &Obj) -> Option<String> {
+    /// Why the table effect of the type `t`, which no case showed, keeps its function `declared`,
+    /// for the author. None: [`Databases::not_told`] says it.
+    pub fn not_shown(&self, types: &[Found], t: usize) -> Option<String> {
+        let effect = types[t].effect.as_ref()?;
         let at = addresses(effect).unwrap_or_default();
         let kind = kind_of(effect).unwrap_or_default();
         if kind == "read" && at.iter().any(|at| self.unsure.contains_key(at)) {
@@ -131,6 +140,17 @@ impl Databases {
             (None, None) => return None,
         };
         let table = effect.get("table").map(py_str).unwrap_or_default();
+        if self.no_row.contains(&t) {
+            let row = if kind == "delete" {
+                "deletes"
+            } else {
+                "changes"
+            };
+            return Some(format!(
+                "the {kind} of its table {table} on {on} ran and found no row: `setup`, or a case \
+                 before this one, must make a row that it {row}"
+            ));
+        }
         let add = match kind {
             "read" => "reads it",
             "write" => "writes a row",

@@ -92,7 +92,7 @@ SET restrict_nonsystem_relation_kind = 'view, foreign-table'";
 /// What the setup file made that the check cannot watch: it can open a connection, or
 /// read a file of the server. The server refuses these to a role that is no superuser: this
 /// looks again. A trusted extension is one that Postgres lets each owner of a database make. The
-/// functions of a range type are internal, and a part of the type.
+/// functions of a range type are internal, and a part of the type. An aggregate runs other functions.
 const UNSAFE: &str = r"
 SELECT 'the extension ' || e.extname FROM pg_catalog.pg_extension e
 WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_available_extension_versions v
@@ -102,7 +102,32 @@ SELECT 'the function ' || p.proname || ' in the language ' || l.lanname
 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_language l ON l.oid = p.prolang
 WHERE p.oid >= 16384 AND NOT l.lanpltrusted
   AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend d
-    WHERE d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid = p.oid AND d.deptype IN ('e', 'i'))";
+    WHERE d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid = p.oid AND d.deptype IN ('e', 'i'))
+  AND p.prokind <> 'a'";
+
+/// The functions and the rules of the setup file or the worker whose statements the check cannot
+/// follow. The body of a function in standard SQL and the statement of a rule are not texts: the
+/// server gives them no id in the ledger. An `EXCEPTION` block catches an error, and the ledger has
+/// nothing of a statement that ended with one. A function of the superuser is one of the server or
+/// of a trusted extension. An aggregate runs other functions.
+///
+/// The text of a function has the word `EXCEPTION` in a block, in `RAISE EXCEPTION`, or in a text or
+/// a comment. The ones after `RAISE` in the same line are no block; each other one can be.
+const BLIND: &str = r"
+SELECT pg_catalog.concat('the function ', nullif(pg_catalog.regexp_replace(n.nspname, '^pg_temp_.*', 'pg_temp'), 'public') || '.', p.proname, CASE
+    WHEN p.prosqlbody IS NOT NULL THEN ' has a BEGIN ATOMIC or RETURN body'
+    WHEN l.lanname = 'plpgsql' THEN ' can catch an error with EXCEPTION'
+    ELSE ' is in the language ' || l.lanname END)
+FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+  JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+WHERE p.proowner <> 10 AND p.prokind <> 'a' AND (p.prosqlbody IS NOT NULL OR CASE l.lanname
+    WHEN 'sql' THEN false
+    WHEN 'plpgsql' THEN pg_catalog.regexp_replace(p.prosrc, '\mraise[ \t]+exception\M', ' ', 'gi') ~* '\mexception\M'
+    ELSE true END)
+UNION SELECT pg_catalog.concat('the rule ', r.rulename, ' runs a statement')
+FROM pg_catalog.pg_rewrite r JOIN pg_catalog.pg_class c ON c.oid = r.ev_class
+WHERE c.relowner <> 10 AND r.ev_type <> '1' AND pg_catalog.pg_get_ruledef(r.oid) !~ 'INSTEAD NOTHING;$'
+LIMIT 100";
 
 /// The login roles with a password.
 const LOGINS: &str =
@@ -636,6 +661,7 @@ impl Database {
             Err(NoSnapshot::Failed(error)) => return Err(error),
         };
         let catalog = names(self.ask(CATALOG).await?);
+        let blind = names(self.ask(BLIND).await?);
         // The log first: a statement that still runs can end between the two, and then the
         // ledger has the one that has no plan yet.
         let mut plans = self.plans().await?;
@@ -658,6 +684,7 @@ impl Database {
             counts: &counts,
             catalog: catalog != self.catalog,
             watched: &self.watched,
+            blind: &blind,
         };
         let mut unexplained = ledger::explain(&self.ledger, &page, &step, &mut tables);
         if !settled || after.is_none() {

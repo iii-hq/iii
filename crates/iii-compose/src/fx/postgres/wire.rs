@@ -234,9 +234,16 @@ enum Turn {
     CopyEnd,
 }
 
+/// The code of the error of a `RAISE` with no other one.
+pub const RAISED: &str = "P0001";
+/// The function of the server that gives the error of a `RAISE`.
+const RAISE: &str = "exec_stmt_raise";
+
 /// An error that a statement ended with.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Refused {
+    /// [`RAISED`] for the error of a `RAISE`: a function of the worker can give each code and
+    /// each table, also the ones of a constraint.
     pub code: String,
     /// The schema and the table that the server names, for the error of a constraint.
     pub table: Option<(String, String)>,
@@ -432,6 +439,12 @@ fn is_fatal(body: &[u8]) -> bool {
 }
 
 fn refused(body: &[u8]) -> Refused {
+    if error_field(body, b'R').as_deref() == Some(RAISE) {
+        return Refused {
+            code: RAISED.into(),
+            table: None,
+        };
+    }
     let table = error_field(body, b's').zip(error_field(body, b't'));
     Refused {
         code: error_field(body, b'C').unwrap_or_default(),
@@ -793,6 +806,16 @@ mod tests {
             code: "23502".into(),
             table: Some(("shop".into(), "orders".into())),
         };
+        assert_eq!(super::refused(&body), expected);
         assert_eq!(session.take().refused, [expected]);
+
+        // A trigger can give the same fields: the last one has the function of the server.
+        body.pop();
+        body.extend(b"Rexec_stmt_raise\0\0");
+        let raised = Refused {
+            code: RAISED.into(),
+            table: None,
+        };
+        assert_eq!(super::refused(&body), raised);
     }
 }

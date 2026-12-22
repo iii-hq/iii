@@ -1239,7 +1239,7 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                     let effect = types[t].effect.as_ref()?;
                     match databases.shows(&tested, types, t) {
                         Some(true) => None,
-                        Some(false) => databases.not_shown(effect),
+                        Some(false) => databases.not_shown(types, t),
                         None => not_seen(effect),
                     }
                 })

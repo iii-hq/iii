@@ -608,7 +608,7 @@ fn a_change_that_is_rolled_back_or_hidden_by_ddl_is_in_the_list() {
             "write prices 0, delete prices 0 ? ALTER TABLE",
         ),
         (
-            "TRUNCATE notes; GRANT SELECT ON notes TO member",
+            "TRUNCATE notes; GRANT SELECT ON notes TO postgres",
             "write notes 0, delete notes 0 ? GRANT",
         ),
         (
@@ -1151,6 +1151,11 @@ fn a_bad_setup_file_is_an_error_with_its_line() {
             "CREATE ROLE app LOGIN PASSWORD 'x'; GRANT EXECUTE ON FUNCTION pg_stat_reset() TO app;",
             "permission denied for function pg_stat_reset",
         ),
+        // The check looks at no table in a schema of the server.
+        (
+            "CREATE TABLE information_schema.hidden (id int);",
+            "cases/setup.sql:1: ERROR:  permission denied for schema information_schema",
+        ),
         // Ways to the server that have no plan.
         (
             "CREATE EXTENSION citext; CREATE EXTENSION dblink;",
@@ -1180,6 +1185,126 @@ fn a_bad_setup_file_is_an_error_with_its_line() {
             None
         });
     }
+}
+
+/// A function that catches an error, one with no text, and a rule: nothing in the ledger says what
+/// they did. A step with a statement can have run one, by its name or by a trigger.
+#[test]
+#[ignore = "boots a microVM: needs /dev/kvm or HVF, and III_FX_SANDBOX_ADAPTER"]
+fn a_function_that_the_check_cannot_follow_makes_the_step_not_complete() {
+    let caught = format!(
+        "{SHOP}
+         CREATE FUNCTION first_no(t tid) RETURNS int LANGUAGE sql STABLE
+           BEGIN ATOMIC SELECT name::int FROM customers WHERE ctid = t; END;
+         CREATE FUNCTION shop.probe() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x int; BEGIN
+           x := first_no('(0,1)'); RETURN 'n'; EXCEPTION WHEN others THEN RETURN SQLERRM; END $$;"
+    );
+    let ruled = format!(
+        "{SHOP}
+         CREATE RULE also AS ON INSERT TO notes DO ALSO INSERT INTO audit VALUES (1, 'x');"
+    );
+    // What a usual database has: it sets a column, and refuses a row.
+    let usual = format!(
+        "{SHOP}
+         ALTER TABLE orders ADD updated_at timestamptz;
+         CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+           IF NEW.status = '' THEN RAISE EXCEPTION 'no status'; END IF;
+           NEW.updated_at = now(); RETURN NEW; END $$;
+         CREATE TRIGGER touch BEFORE UPDATE ON orders FOR EACH ROW EXECUTE FUNCTION touch();
+         CREATE FUNCTION forge() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+           IF NEW.id = 0 THEN RAISE foreign_key_violation; END IF;
+           RAISE unique_violation USING SCHEMA = 'public', TABLE = 'customers'; END $$;
+         CREATE TRIGGER forge BEFORE INSERT ON notes FOR EACH ROW EXECUTE FUNCTION forge();
+         CREATE FUNCTION who(i int) RETURNS text LANGUAGE sql STABLE PARALLEL SAFE
+           AS 'SELECT name FROM customers WHERE id = i';"
+    );
+    let fixtures = [
+        fixture("caught", "shop", &caught),
+        fixture("ruled", "shop", &ruled),
+        fixture("usual", "shop", &usual),
+    ];
+    with_databases(&fixtures, |databases, _| async move {
+        let mut databases = databases.unwrap_or_else(|error| panic!("{error}"));
+        // With no statement there is nothing to follow.
+        let seen = databases.step().await.expect("a step");
+        databases.open();
+        assert!(seen.iter().all(|seen| seen.complete), "{seen:?}");
+
+        let blind = [
+            "the function first_no has a BEGIN ATOMIC or RETURN body",
+            "the function shop.probe can catch an error with EXCEPTION",
+        ];
+        for (host, sql, expected) in [
+            ("caught", "SELECT shop.probe()", &blind[..]),
+            ("ruled", "SELECT 1", &["the rule also runs a statement"]),
+        ] {
+            let port = port_of(&databases, host);
+            let client = login(port, "shop", "app", "app").await.expect("a login");
+            client
+                .batch_execute("GRANT USAGE ON SCHEMA shop TO app")
+                .await
+                .ok();
+            client
+                .batch_execute(sql)
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {}", message(error)));
+            let seen = databases.step().await.expect("a step");
+            databases.open();
+            let seen = seen
+                .iter()
+                .find(|seen| seen.host == host)
+                .expect("a database");
+            assert!(!seen.complete);
+            for text in expected {
+                assert!(seen.unexplained.iter().any(|kind| kind == text), "{seen:?}");
+            }
+        }
+
+        let client = login(port_of(&databases, "usual"), "shop", "app", "app")
+            .await
+            .expect("a login");
+        let handler =
+            "CREATE FUNCTION late() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; -- raise
+            EXCEPTION WHEN others THEN RETURN 2; END $$";
+        for (sql, expected) in [
+            (
+                "UPDATE orders SET status = 'paid' WHERE id = 1",
+                "write orders 1",
+            ),
+            (
+                "SET debug_parallel_query = on; SELECT who(1); RESET debug_parallel_query",
+                "read customers 1",
+            ),
+            // The error of a trigger is not the one of a constraint, whatever it says.
+            (
+                "INSERT INTO notes VALUES (0, 'x')",
+                " ? a statement that failed",
+            ),
+            (
+                "INSERT INTO notes VALUES (1, 'x')",
+                " ? a statement that failed",
+            ),
+            // The worker makes one, and a later call can use it.
+            (
+                handler,
+                " ? CREATE FUNCTION, the function late can catch an error with EXCEPTION",
+            ),
+            (
+                "SELECT 1",
+                " ? the function late can catch an error with EXCEPTION",
+            ),
+        ] {
+            let _ = client.batch_execute(sql).await;
+            let seen = databases.step().await.expect("a step");
+            databases.open();
+            let seen = seen
+                .into_iter()
+                .find(|seen| seen.host == "usual")
+                .expect("a database");
+            assert_eq!(told(&seen).trim(), expected.trim(), "{sql}");
+        }
+        Some(databases)
+    });
 }
 
 /// A dump of `pg_dump` names the role `postgres`, and has the rows in it. The settings that the file
@@ -1215,7 +1340,7 @@ ALTER DATABASE shop SET role = 'app';
             .expect("a login");
         step(&mut databases).await;
         let rows =
-            "RESET ROLE; SET default_transaction_read_only = off; SELECT * FROM public.orders";
+            "SET ROLE none; SET default_transaction_read_only = off; SELECT * FROM public.orders";
         client.batch_execute(rows).await.expect("a query");
         assert_eq!(told(&step(&mut databases).await), "read orders 2");
         for refused in ["CREATE ROLE other", "COPY (SELECT 1) TO PROGRAM 'id'"] {
@@ -1223,14 +1348,12 @@ ALTER DATABASE shop SET role = 'app';
             let error = message(error);
             assert!(error.contains("permission denied"), "{refused}: {error}");
         }
+        step(&mut databases).await;
         client
             .batch_execute("DELETE FROM public.orders WHERE id = 1")
             .await
             .expect("a delete");
-        assert_eq!(
-            shown(&step(&mut databases).await),
-            ["read orders 1", "delete orders 1"]
-        );
+        assert_eq!(told(&step(&mut databases).await), "delete orders 1");
         Some(databases)
     });
 }
@@ -1344,10 +1467,13 @@ fn a_call_that_changes_the_roles_or_the_extensions_stops_the_check() {
          CREATE FUNCTION quiet() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$
            BEGIN PERFORM set_config('auto_explain.log_min_duration', '-1', false); END $$;"
     );
+    let roles = "a call changed the roles, or their settings on the test database pg:5432";
     let changes = [
+        ("ALTER ROLE app SET work_mem = '1MB'", roles),
+        // It gives the old value back.
         (
-            "ALTER ROLE app SET work_mem = '1MB'; ALTER ROLE app RESET work_mem",
-            "a call changed the roles, or their settings on the test database pg:5432",
+            "ALTER ROLE app PASSWORD 'other'; ALTER ROLE app PASSWORD 'app'",
+            roles,
         ),
         (
             "CREATE EXTENSION hstore",
@@ -1473,8 +1599,8 @@ fn the_check_of_orders_pg_gives_each_grade() {
     let checked = check_worker("orders-pg");
     let no_read =
         "no case showed the read of its table orders on pg:5432: add a case that reads it";
-    let nothing =
-        "no case showed the delete of its table orders on pg:5432: add a case that deletes a row";
+    let nothing = "the delete of its table orders on pg:5432 ran and found no row: `setup`, or a \
+                   case before this one, must make a row that it deletes";
     let expected = [
         ("get-that-deletes", "unknown", no_read),
         ("get-injectable", "confirmed", ""),
@@ -1516,8 +1642,8 @@ fn the_check_of_usual_pg_confirms_the_usual_work_only() {
              a table with no type can be missing"
         )
     };
-    let nothing =
-        "no case showed the delete of its table sessions on pg:5432: add a case that deletes a row";
+    let nothing = "the delete of its table sessions on pg:5432 ran and found no row: `setup`, or a \
+                   case before this one, must make a row that it deletes";
     let hidden = [
         ("purge", "unknown", String::new()),
         ("purge-typed", "declared", nothing.into()),

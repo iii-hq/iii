@@ -154,6 +154,8 @@ pub struct Step<'a> {
     pub catalog: bool,
     /// The functions of the server that can do more than give a value.
     pub watched: &'a BTreeSet<String>,
+    /// What the database has that the check cannot follow (see `server::BLIND`).
+    pub blind: &'a BTreeSet<String>,
 }
 
 /// Adds to `tables` what the statements of a step did, and gives the ones that nothing explains.
@@ -237,6 +239,10 @@ pub fn explain(
     let functions = step.plans.functions.iter();
     out.not
         .extend(functions.map(|name| format!("the function {name}")));
+    // Each statement can run one of these: by its name, a trigger, an operator, a default.
+    if step.counts.statements > 0 || !page.times.is_empty() {
+        out.not.extend(step.blind.iter().cloned());
+    }
     // For what has no name above.
     let scanned = scanned_unseen(step.before, step.after, step.plans, out.tables);
     for (is, text) in [
@@ -348,12 +354,8 @@ impl Explained<'_> {
             .refused
             .iter()
             .partition(|refused| refused.code.starts_with("23"));
-        // The counters have the rows of one that a foreign key refused: its check comes after them.
-        let named = |code: &str| code != "23503";
         let known = constraint.len() as u64 == broken_off
-            && constraint
-                .iter()
-                .all(|refused| !named(&refused.code) || refused.table.is_some());
+            && constraint.iter().all(|refused| refused.table.is_some());
         if known {
             for refused in constraint {
                 let Some((schema, name)) = &refused.table else {
@@ -363,7 +365,9 @@ impl Explained<'_> {
                     schema: Some(schema.clone()),
                     name: name.clone(),
                 };
-                if named(&refused.code)
+                // The counters have the rows of one that a foreign key refused: its check comes
+                // after them, and the table of the error can be the other one of the key.
+                if refused.code != "23503"
                     && let Some(Some(table)) = self.table(&name)
                 {
                     self.tables.tried(Access::Write, table);
@@ -474,6 +478,7 @@ mod tests {
                 counts: &counts,
                 catalog: self.catalog,
                 watched: &BTreeSet::from(["setval".to_string()]),
+                blind: &BTreeSet::new(),
             };
             let mut tables = Tables::changed(&before(), &self.after);
             let not = explain(&ledger, &page, &step, &mut tables);
@@ -656,6 +661,9 @@ mod tests {
         for errors in [
             &[][..],
             &[("23505", None)],
+            // What a trigger raises: the server gives the table of a key.
+            &[("23503", None)],
+            &[("P0001", None)],
             &[("40001", None)],
             &[("23505", Some("orders")), ("23505", Some("orders"))],
         ] {
@@ -724,9 +732,31 @@ mod tests {
             counts: &counts,
             catalog: false,
             watched: &BTreeSet::new(),
+            blind: &BTreeSet::new(),
         };
-        let not = explain(&ledger, &Page::default(), &step, &mut Tables::default());
-        let not: Vec<String> = not.into_iter().collect();
-        assert_eq!(not, ["a statement that the server did not record"]);
+        let not = |step: &Step<'_>| -> Vec<String> {
+            let not = explain(&ledger, &Page::default(), step, &mut Tables::default());
+            not.into_iter().collect()
+        };
+        assert_eq!(not(&step), ["a statement that the server did not record"]);
+
+        // A function that the check cannot follow: each step with a statement can have run it.
+        let blind =
+            BTreeSet::from(["the function f can catch an error with EXCEPTION".to_string()]);
+        let counts = |statements| Counts {
+            statements,
+            ..Counts::default()
+        };
+        for (statements, expected) in [
+            (1, vec!["the function f can catch an error with EXCEPTION"]),
+            (0, vec![]),
+        ] {
+            let step = Step {
+                counts: &counts(statements),
+                blind: &blind,
+                ..step
+            };
+            assert_eq!(not(&step), expected);
+        }
     }
 }

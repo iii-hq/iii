@@ -26,7 +26,8 @@ HBA
 printf 'here postgres %s\n' "$admin" postgres > data/pg_ident.conf
 # auto_explain and pg_stat_statements are loaded for the server and not for a session: a
 # login can give a setting of a library that comes later, and it stays. The ledger counts
-# each plan: so a statement with parameters has a new one each time.
+# each plan: so a statement with parameters has a new one each time. A parallel worker does not
+# write what the functions in it run: there is none.
 cat >> data/postgresql.conf <<CONF
 listen_addresses = '127.0.0.1'
 port = $port
@@ -42,6 +43,8 @@ synchronous_commit = off
 full_page_writes = off
 autovacuum = off
 jit = off
+max_worker_processes = 0
+max_logical_replication_workers = 0
 client_connection_check_interval = 2s
 logging_collector = on
 log_destination = 'jsonlog'

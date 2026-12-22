@@ -276,6 +276,10 @@ const NO_WRITE: &str =
     "no case showed the write of its table orders on pg:5432: add a case that writes a row";
 const NO_DELETE: &str =
     "no case showed the delete of its table orders on pg:5432: add a case that deletes a row";
+const EMPTY_DELETE: &str = "the delete of its table orders on pg:5432 ran and found no row: `setup`, \
+    or a case before this one, must make a row that it deletes";
+const EMPTY_WRITE: &str = "the write of its table orders on pg:5432 ran and found no row: `setup`, \
+    or a case before this one, must make a row that it changes";
 const CANNOT_SEE: &str = "its table stock is on db2:5432: the check cannot see if the function \
     reads or writes there. For Postgres, add a `postgres` entry to `fixtures` in cases.json";
 const NOT_TOLD: &str = "the check cannot say what each statement did on the test database pg:5432 \
@@ -392,12 +396,23 @@ fn a_delete_that_a_case_shows_is_confirmed() {
 #[test]
 fn a_delete_that_no_case_shows_is_declared() {
     let id = "orders-pg::delete-nothing";
-    for tables in [&["read orders"][..], &["read orders", "delete orders none"]] {
+    for (tables, reason) in [
+        (&["read orders"][..], NO_DELETE),
+        (&["read orders", "delete orders none"], EMPTY_DELETE),
+    ] {
         let checked = orders_pg(id, tables);
         assert_eq!(items(&checked, id), ["Delete<Orders> ran"]);
-        assert_eq!(grade(&checked, id), declared(NO_DELETE));
+        assert_eq!(grade(&checked, id), declared(reason));
         assert_eq!(errors_of(&checked, id), [""; 0]);
     }
+    // An `UPDATE` too; another case that finds one shows it.
+    let empty = || step(vec![saw(PG, &["write orders none"])]);
+    assert_eq!(
+        grade(&function(WRITE, vec![empty()]).check(), "w::f"),
+        declared(EMPTY_WRITE)
+    );
+    let found = vec![empty(), step(vec![saw(PG, &["write orders"])])];
+    assert_eq!(grade(&function(WRITE, found).check(), "w::f"), confirmed());
     let id = "orders-pg::purge";
     let checked = orders_pg(id, &["delete orders none"]);
     let error = no_type(id, "delete of the table orders on pg:5432");

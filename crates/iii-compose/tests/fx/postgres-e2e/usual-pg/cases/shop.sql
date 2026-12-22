@@ -1,7 +1,13 @@
 -- The tables, the rows and the login of the cases. Each driver has its own rows.
-CREATE TABLE orders (id text PRIMARY KEY, item text NOT NULL, qty integer NOT NULL);
+CREATE TABLE orders (id text PRIMARY KEY, item text NOT NULL, qty integer NOT NULL, updated_at timestamptz);
 INSERT INTO orders SELECT driver || '-' || n, 'tea', n
   FROM unnest(ARRAY['pg', 'js']) driver, generate_series(1, 4) n;
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+  IF NEW.qty < 1 THEN RAISE EXCEPTION 'an order of nothing'; END IF;
+  NEW.updated_at = now();
+  RETURN NEW;
+END $$;
+CREATE TRIGGER touch BEFORE INSERT OR UPDATE ON orders FOR EACH ROW EXECUTE FUNCTION touch();
 CREATE TABLE stock (item text PRIMARY KEY, qty integer NOT NULL CHECK (qty >= 0));
 INSERT INTO stock VALUES ('tea', 100);
 CREATE TABLE prices (sku text PRIMARY KEY, n integer);

@@ -87,13 +87,16 @@ ran. The report and `list` have the same text; `interface.json` has only the gra
   cases do not change the grade.
 - The database has a fixture, and no case showed the effect: `no case showed the delete of its table
   orders on pg:5432: add a case that deletes a row`.
+- The statement ran and found no row: `the delete of its table orders on pg:5432 ran and found no row:
+  setup, or a case before this one, must make a row that it deletes`.
 - The type has a configuration key with `*`, and one of its entries is not the address of a fixture. The
   text has the key, and no entry.
 
 One more text is not of a table of the function: `the check cannot say what each statement did on the
 test database pg:5432 (DROP INDEX): a table with no type can be missing`. A case, the start, or the work
 after the last case ran a statement that the check cannot explain (see [Fixtures](#fixtures)); the text
-names its kind, and never its SQL. No other case lifts it.
+names its kind, or the function or the rule that the check cannot follow, and never its SQL. No other
+case lifts it.
 
 When `relinked`, no case ran: with a fixture in `cases.json`, `not_seen` is `[]`.
 
@@ -899,8 +902,9 @@ A file has at most 4 fixtures. Each key is required.
   (`citext`, `pgcrypto`, `hstore`, and so on).
 - A statement of `setup` that needs more is an ERROR with its line: an event trigger, `ALTER SYSTEM`,
   `COPY` with a file or a program, `SET session_replication_role`, a function in C, `dblink`,
-  `postgres_fdw`, `file_fdw`, or a role with `SUPERUSER`, `BYPASSRLS`, `REPLICATION`, or `CREATEDB`. An
-  extension in the schema `pg_catalog` is an ERROR too.
+  `postgres_fdw`, `file_fdw`, a table in `pg_catalog` or `information_schema`, or a role with
+  `SUPERUSER`, `BYPASSRLS`, `REPLICATION`, or `CREATEDB`. An extension in the schema `pg_catalog` is an
+  ERROR too.
 - `ALTER TABLE ... OWNER TO app` needs `GRANT CREATE ON SCHEMA public TO app` before it.
 - `setup` can be a dump in SQL of `pg_dump`, after the roles that it names. Another command of psql
   (`\connect`, `\i`) is an ERROR.
@@ -958,14 +962,28 @@ Nothing explains these, and the function is at most `declared`:
 - All other statements: `ALTER`, `DROP INDEX`, `CREATE FUNCTION`, `CREATE VIEW`, `GRANT`, `DO`, `EXPLAIN`,
   `NOTIFY`, `VACUUM`, `REFRESH`, and so on. A worker that changes its tables when it starts gets this for
   each function: `setup` is the place for its migrations.
-- A statement that ended with another error, or that still runs or has an open transaction when the case
-  ends: its plan is not there.
+- A statement that ended with another error, also with one that a trigger raises, or that still runs or
+  has an open transaction when the case ends: its plan is not there.
 - A cursor that a `ROLLBACK` ends before a `CLOSE`: the server writes no plan.
 - `DROP TABLE ... CASCADE`, and a `TRUNCATE`, `COPY`, `CREATE INDEX`, or `DROP TABLE` that names a table
   with no schema when two schemas have one with that name.
 - A function of the server that changes more than a table, or reads one by itself: `setval`, `pg_notify`,
   the `lo_` functions. `nextval`, `random`, `set_config`, `pg_sleep`, and the advisory locks are explained.
 - A read of `pg_stats`: it has values of the rows.
+- Each statement, when the database has a function or a rule that the check cannot follow. A trigger, an
+  operator, or a default value can run it, so the kind of the statement does not matter. `not_seen` names it:
+
+| In `setup`, or made by a call                         | Why                                                        |
+| ----------------------------------------------------- | ---------------------------------------------------------- |
+| A function with a `BEGIN ATOMIC` or a `RETURN` body   | The server lists no statement of it                        |
+| A PL/pgSQL function with an `EXCEPTION` block         | It hides the error of a statement, which then has no plan  |
+| A function in a language other than SQL and PL/pgSQL  | The check knows no way in which it runs a statement        |
+| A rule that runs a statement (`DO ALSO`)              | The server lists no statement of it                        |
+
+These are fine: a trigger that sets `updated_at`, `RAISE EXCEPTION` with the two words on one line, a
+function in SQL with its body as a text (`AS '...'`), the functions of a trusted extension, and a rule
+`DO INSTEAD NOTHING`. The check reads the text of a PL/pgSQL function: the word `EXCEPTION` at
+another place, also in a comment, counts as a block.
 
 `confirmed` means what the cases showed: a function that puts a parameter in the text of its SQL can
 still delete with a parameter that no case uses, and in production only the database prevents it (see
