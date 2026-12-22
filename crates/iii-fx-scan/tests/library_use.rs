@@ -12,6 +12,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use iii_fx_scan::{Bindings, scan};
 
@@ -31,12 +32,15 @@ const OWN: &str = "db::write";
 /// The mark of a function that the scan cannot read in full.
 const UNREAD: &str = "unread";
 
+/// The tests run at the same time: each scan has its own folder.
+static SCANS: AtomicUsize = AtomicUsize::new(0);
+
 /// The ids that `w::run` calls, and [`UNREAD`]. `main`: `src/main.rs` with no
 /// `fn main`.
 fn run(name: &str, main: &str, more: &[(&str, &str)]) -> Vec<String> {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("iii-fx-scan-library-use")
-        .join(name);
+        .join(format!("{}-{name}", SCANS.fetch_add(1, Relaxed)));
     if folder.exists() {
         fs::remove_dir_all(&folder).expect("remove the old folder");
     }

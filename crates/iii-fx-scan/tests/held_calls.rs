@@ -13,6 +13,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use iii_fx_scan::{Scan, scan};
 
@@ -30,10 +31,13 @@ enum Says {
 }
 use Says::{Found, Unread};
 
+/// The tests run at the same time: each scan has its own folder.
+static SCANS: AtomicUsize = AtomicUsize::new(0);
+
 fn scan_of(name: &str, main: &str, more: &[(&str, &str)]) -> Scan {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("iii-fx-scan-held-calls")
-        .join(name);
+        .join(format!("{}-{name}", SCANS.fetch_add(1, Relaxed)));
     if folder.exists() {
         fs::remove_dir_all(&folder).expect("remove the old folder");
     }
