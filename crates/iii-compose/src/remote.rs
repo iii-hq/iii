@@ -2158,7 +2158,8 @@ fn op_description(function_id: &str) -> &'static str {
              in a jail, 'vm_unavailable' says why it is not in a VM. Its \
              'seal_left_out' lists each place of interface.json that the seal does not open, \
              because the operator did not choose it and it gives no grant: its effect, \
-             functions, key, reason, and what opens it. \
+             functions, key, reason, and what opens it. It has at most 100 places; \
+             'seal_left_out_more' counts the others. \
              A worker that had a sealed run reports its last one that became \
              ready as 'sealed_run' (vm_id, instance, seal_id), also after it ended. \
              Waits up to 2 seconds for a current snapshot, never persisted fallback \
@@ -3051,6 +3052,8 @@ mod tests {
             // iii fx: the places that a live seal leaves out; absent for every other worker.
             assert!(container.contains_key("seal_left_out"));
             assert!(!container_required.contains(&json!("seal_left_out")));
+            assert!(container.contains_key("seal_left_out_more"));
+            assert!(!container_required.contains(&json!("seal_left_out_more")));
             // iii fx: the run of the last sealed start; absent for every other worker.
             assert!(container.contains_key("sealed_run"));
             assert!(!container_required.contains(&json!("sealed_run")));

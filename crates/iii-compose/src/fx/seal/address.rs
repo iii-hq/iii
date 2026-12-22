@@ -59,7 +59,8 @@ impl<'a> Values<'a> {
     /// The keys that `key` stands for: one for each entry of the map at a `*` of a configuration
     /// key ([`places::entry_keys`]), else `key` itself; with the problem of an entry, if any.
     /// Each is read as it is written: a `*` in it is the name of an entry. An entry that only
-    /// the stored value adds or takes away is a [`DiagnosticCode::StoredValue`], as a value is.
+    /// the stored value adds is a [`DiagnosticCode::StoredEntry`], with the key of the entry; one
+    /// that it takes away is a [`DiagnosticCode::StoredValue`], as a value is.
     pub fn entries(
         &self,
         key: &KeyRef,
@@ -73,20 +74,38 @@ impl<'a> Values<'a> {
                 .map_err(|places::TooManyEntries| DiagnosticCode::TooManyEntries)
         };
         let (read, granted) = (keys(&self.config)?, keys(&self.grant_config)?);
+        let added = if read.is_subset(&granted) {
+            Vec::new()
+        } else {
+            self.added_entries(dotted)
+        };
         let entry = |entry: &EntryKey| {
             let (name, problem) = match entry {
                 EntryKey::Key(name) => (name, None),
                 EntryKey::NotMap(name) => (name, Some(DiagnosticCode::ValueNotMap)),
             };
-            let same = read.contains(entry) && granted.contains(entry);
-            let problem = if same {
-                problem
-            } else {
-                Some(DiagnosticCode::StoredValue)
+            let (name, problem) = match (read.contains(entry), granted.contains(entry)) {
+                (true, true) => (name.as_str(), problem),
+                (true, false) => match entry_of(&added, name) {
+                    Some(entry) => (entry, Some(DiagnosticCode::StoredEntry)),
+                    None => (name.as_str(), Some(DiagnosticCode::StoredValue)),
+                },
+                _ => (name.as_str(), Some(DiagnosticCode::StoredValue)),
             };
-            (KeyRef::Config(name.clone()), problem)
+            (KeyRef::Config(name.to_string()), problem)
         };
         Ok(read.union(&granted).map(entry).collect())
+    }
+
+    /// At each `*` of `dotted`, the first one first: the entries that only the stored value has.
+    fn added_entries(&self, dotted: &str) -> Vec<BTreeSet<EntryKey>> {
+        places::up_to_each(dotted)
+            .map(|each| {
+                let keys =
+                    |config: &Config| places::entry_keys(&config.value, each).unwrap_or_default();
+                &keys(&self.config) - &keys(&self.grant_config)
+            })
+            .collect()
     }
 
     /// The value of `source`, and who chose it.
@@ -145,15 +164,12 @@ impl<'a> Values<'a> {
     }
 
     /// Whether the operator gives `key` a value of any type, in the container env or in the
-    /// override of the compose file. A null is no value. A key that points in a list of the
-    /// override counts: the seal does not read lists, and the worker can.
+    /// override of the compose file. A null is no value. A key in a list of the override counts:
+    /// a seal does not read lists, and the worker can.
     pub fn set_by_operator(&self, key: &KeyRef) -> bool {
         match key {
             KeyRef::Env(name) => self.env.contains_key(name),
-            KeyRef::Config(dotted) => {
-                self.operator_config.is_in_list(dotted)
-                    || !matches!(self.operator_config.text_at(dotted), Ok(None))
-            }
+            KeyRef::Config(dotted) => !matches!(self.operator_config.text_at(dotted), Ok(None)),
         }
     }
 
@@ -191,6 +207,16 @@ impl<'a> Values<'a> {
         };
         Ok((sealable(host, port)?, defaulted))
     }
+}
+
+/// The entry of `added` that has the key `name`, or is it.
+fn entry_of<'a>(added: &[BTreeSet<EntryKey>], name: &'a str) -> Option<&'a str> {
+    let dots = name.match_indices('.').map(|(dot, _)| dot);
+    let heads: Vec<&str> = dots.chain([name.len()]).map(|end| &name[..end]).collect();
+    added.iter().find_map(|entries| {
+        let is_entry = |head: &&&str| entries.contains(&EntryKey::Key((**head).to_string()));
+        heads.iter().rev().find(is_entry).copied()
+    })
 }
 
 /// What a configuration key reads, the type's default applied: an absent key reads the default.
@@ -235,13 +261,14 @@ impl Config {
     }
 
     /// The text at a dotted key (its last leaf; a null is no value). A key that holds an
-    /// object, a number or a list is not a text.
+    /// object, a number or a list is not a text, and one in a list is not read.
     fn text_at(&self, dotted: &str) -> Result<Option<String>, DiagnosticCode> {
         match self.leaves.get(dotted) {
             Some(Json::String(value)) => Ok(Some(value.clone())),
             Some(Json::Null) | None if self.objects.contains(dotted) => {
                 Err(DiagnosticCode::ValueNotText)
             }
+            Some(Json::Null) | None if self.is_in_list(dotted) => Err(DiagnosticCode::KeyInList),
             Some(Json::Null) | None => Ok(None),
             Some(_) => Err(DiagnosticCode::ValueNotText),
         }

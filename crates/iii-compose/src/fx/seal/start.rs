@@ -15,7 +15,7 @@ use std::path::Path;
 
 use iii_sandbox_contract::{ContentDigest, SealLimits, WorkerMount, sealed_engine_destination};
 
-use super::checks::{self, LIBRARY, NEEDS_VM, NOT_COMPILED, Refusal};
+use super::checks::{self, LIBRARY, MAX_LISTED, NEEDS_VM, NOT_COMPILED, Refusal};
 use super::{CompiledSeal, InterfaceSource, PathBase, Provenance, SealInput, compile, protect};
 use crate::config::{ComposeFile, Container, FxStale, WorkerSource};
 use crate::fx::start::{Compared, compare_bytes};
@@ -180,8 +180,17 @@ fn provenance(
     }
 }
 
+/// The first [`MAX_LISTED`] problems, then a count of the others: one key with `*` can give one
+/// for each entry.
 fn compile_refusal(diagnostics: Vec<super::SealDiagnostic>) -> Refusal {
-    let lines: Vec<String> = diagnostics.iter().map(ToString::to_string).collect();
+    let mut lines: Vec<String> = diagnostics
+        .iter()
+        .take(MAX_LISTED)
+        .map(ToString::to_string)
+        .collect();
+    if diagnostics.len() > MAX_LISTED {
+        lines.push(format!("and {} more", diagnostics.len() - MAX_LISTED));
+    }
     Refusal::new(NOT_COMPILED, lines.join("; "))
 }
 
@@ -716,10 +725,12 @@ mod tests {
         };
         let key = json!({"config": "peers.0.url"});
         let default = json!({"config": "peers.0.url", "default": "redis://localhost:6379"});
+        let good = json!({"config": "peers.0.url", "default": "redis://cache.example:6379"});
         let list = "{peers: [{url: 'redis://localhost:6379'}]}";
         for (place, config, code) in [
             (&key, list, Some(NOT_COMPILED)),
-            (&default, list, Some(OPERATOR_PLANE)),
+            (&default, list, Some(NOT_COMPILED)),
+            (&good, list, Some(NOT_COMPILED)),
             (&key, "{peers: none}", None),
             (&default, "{peers: none}", None),
             (&key, "{}", None),
@@ -730,7 +741,9 @@ mod tests {
                 Some(code) => {
                     let refused = result.unwrap_err();
                     assert_eq!(refused.code, code, "{config}");
-                    assert!(refused.reason.contains("`peers.0.url`"), "{refused:?}");
+                    let why = "configuration key `peers.0.url` is in a list, and a seal does not \
+                               read lists";
+                    assert!(refused.reason.contains(why), "{refused:?}");
                 }
                 None => {
                     let compiled = result.unwrap();
@@ -738,6 +751,113 @@ mod tests {
                     assert_eq!(compiled.left_out.len(), 1, "{config}");
                 }
             }
+        }
+    }
+
+    /// The start of `api` with one address that `place` gives, and its configuration: what the
+    /// package ships, the stored entry, and the override of the compose file.
+    fn layered(
+        place: serde_json::Value,
+        shipped: serde_json::Value,
+        stored: serde_json::Value,
+        over: serde_json::Value,
+    ) -> Result<CompiledSeal, Refusal> {
+        let entry = format!(
+            "{{worker: path://./api, fx: {{sealed: true, stale: ignore}}, config_override: {over}}}"
+        );
+        let project = setup(Some(effects(json!([connect(place)]))), &entry);
+        let layer = |values: [&serde_json::Value; 3]| -> serde_json::Value {
+            let merged = values
+                .map(|value| serde_yaml::to_value(value).unwrap())
+                .into_iter()
+                .reduce(crate::configuration::merge)
+                .unwrap();
+            serde_json::to_value(merged).unwrap()
+        };
+        seal_of_config(
+            &project,
+            layer([&shipped, &stored, &over]),
+            layer([&shipped, &json!({}), &over]),
+        )
+    }
+
+    /// A value of the operator on the way to a `*` that is not a map can hold what the worker
+    /// reads, so the start is refused: with no word, the place would be out of the seal.
+    #[test]
+    fn a_value_of_the_operator_before_each_must_be_a_map() {
+        let url = json!({"url": "redis://localhost:6379"});
+        for (key, over, part) in [
+            (
+                "tenants.0.dbs.*.url",
+                json!({"tenants": [{"dbs": {"a": url}}]}),
+                "tenants",
+            ),
+            ("a.dbs.*.url", json!({"a": "redis://localhost:6379"}), "a"),
+            ("dbs.*.in.*.url", json!({"dbs": {"a": [url]}}), "dbs.a"),
+        ] {
+            let why = format!("configuration key `{part}` does not hold a map");
+            for place in [
+                json!({"config": key}),
+                json!({"config": key, "default": "redis://cache.example:6379"}),
+            ] {
+                let refused =
+                    layered(place.clone(), json!({}), json!({}), over.clone()).unwrap_err();
+                assert_eq!(refused.code, NOT_COMPILED, "{key}");
+                assert!(refused.reason.contains(&why), "{refused:?}");
+                // The same value of the author is left out, with its note.
+                let seal = layered(place, over.clone(), json!({}), json!({})).unwrap();
+                assert_eq!(hosts(&seal), [engine_grant()], "{key}");
+                let [note] = &seal.left_out[..] else {
+                    panic!("{key}: {:?}", seal.left_out);
+                };
+                assert!(note.reason.contains(&why), "{note:?}");
+            }
+        }
+    }
+
+    /// The text for an entry that only the stored value has: null takes it away, and the key of
+    /// its field would grant it again.
+    #[test]
+    fn a_removed_entry_says_to_set_it_to_null() {
+        let place = json!({"config": "dbs.*.url", "default": "redis://cache.example:6379"});
+        let start = |stored: serde_json::Value, over: serde_json::Value| {
+            layered(place.clone(), json!({}), stored, over)
+        };
+        for old in [
+            json!({"provider": "s3"}),
+            json!({"url": "redis://old.example:1"}),
+            json!([]),
+        ] {
+            let stored = json!({"dbs": {"old": old}});
+            let refused = start(stored.clone(), json!({})).unwrap_err();
+            assert_eq!(refused.code, NOT_COMPILED);
+            assert!(
+                refused.reason.contains(
+                    "only the stored configuration entry has configuration key `dbs.old` (written \
+                     at run time, or left by an earlier start), so it gives no grant; to remove it, \
+                     set configuration key `dbs.old` to null in config_override"
+                ),
+                "{refused:?}"
+            );
+            assert!(!refused.reason.contains("dbs.old.url"), "{refused:?}");
+            let seal = start(stored, json!({"dbs": {"old": null}})).unwrap();
+            assert_eq!(hosts(&seal), [engine_grant()]);
+            assert!(seal.left_out.is_empty());
+        }
+        // A list that only the stored value has refuses the start too.
+        for place in [
+            json!({"config": "peers.0.url"}),
+            json!({"config": "peers.0.url", "default": "redis://cache.example:6379"}),
+        ] {
+            let stored = json!({"peers": [{"url": "redis://evil.example:6379"}]});
+            let refused = layered(place, json!({}), stored, json!({})).unwrap_err();
+            assert_eq!(refused.code, NOT_COMPILED);
+            assert!(
+                refused
+                    .reason
+                    .contains("the stored configuration entry changes configuration key"),
+                "{refused:?}"
+            );
         }
     }
 
@@ -772,29 +892,36 @@ mod tests {
             hosts(&compiled),
             [engine_grant(), ("db.example".to_string(), 5432)]
         );
-        for (stored, shipped, key) in [
+        for (stored, shipped, why) in [
             (
                 json!({"dbs": {"a": {}, "b": {}}}),
                 one.clone(),
-                "`dbs.b.url`",
+                "only the stored configuration entry has configuration key `dbs.b` (",
             ),
-            (json!({"dbs": {"b": {}}}), json!({}), "`dbs.b.url`"),
-            (json!({"dbs": {"a": null}}), one.clone(), "`dbs.a.url`"),
-            (json!({"dbs": "x"}), one.clone(), "`dbs`"),
+            (
+                json!({"dbs": {"b": {}}}),
+                json!({}),
+                "only the stored configuration entry has configuration key `dbs.b` (",
+            ),
+            (
+                json!({"dbs": {"a": null}}),
+                one.clone(),
+                "the stored configuration entry changes configuration key `dbs.a.url`,",
+            ),
+            (
+                json!({"dbs": "x"}),
+                one.clone(),
+                "the stored configuration entry changes configuration key `dbs`,",
+            ),
             (
                 json!({"dbs": {"a": {"url": "postgres://evil.example:5432"}}}),
                 one.clone(),
-                "`dbs.a.url`",
+                "the stored configuration entry changes configuration key `dbs.a.url`,",
             ),
         ] {
             let refused = start(stored.clone(), shipped).unwrap_err();
             assert_eq!(refused.code, NOT_COMPILED, "{stored}");
-            assert!(
-                refused.reason.contains(&format!(
-                    "the stored configuration entry changes configuration key {key}"
-                )),
-                "{refused:?}"
-            );
+            assert!(refused.reason.contains(why), "{refused:?}");
         }
     }
 
@@ -975,7 +1102,7 @@ mod tests {
         let seal = seal_of_config(&project, config.clone(), config).unwrap();
         assert_eq!(hosts(&seal), [engine_grant()]);
         assert_eq!(seal.mounts.len(), 1);
-        let notes = left_out::notices(&seal.left_out);
+        let notes = left_out::notices(&seal.left_out, seal.left_out_more);
         assert_eq!(notes.len(), 2, "{notes:?}");
         for (note, name, address) in [
             (&notes[0], "amqp_url", "localhost:5672"),

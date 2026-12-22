@@ -67,10 +67,10 @@
       {
         "function": "storage::getObject",
         "item": 0,
-        "code": "stored_value",
+        "code": "stored_entry",
         "effect": "storage:buckets.*.endpoint_url",
         "key": {
-          "config": "buckets.extra.endpoint_url"
+          "config": "buckets.extra"
         }
       }
     ]

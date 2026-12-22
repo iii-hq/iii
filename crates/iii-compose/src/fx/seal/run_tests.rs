@@ -710,23 +710,28 @@ pub(crate) async fn started_with_a_place_left_out(fake: &Arc<Fake>) -> SealedRun
 #[tokio::test]
 async fn the_start_names_each_place_that_the_seal_leaves_out() {
     let fake = Fake::new();
-    let start = start_with_a_place_left_out();
+    let mut start = start_with_a_place_left_out();
+    start.seal.left_out_more = 3;
     let left_out = start.seal.left_out.clone();
     let (run, lines) =
         crate::report::capture_daemon_lines(SealedRun::start(fake.clone(), start, same_package))
             .await;
     let run = run.unwrap();
-    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines.len(), 3, "{lines:?}");
     assert!(lines[0].starts_with("api: sealed run ready: "), "{lines:?}");
     assert_eq!(
         lines[1],
         "api: left out of the seal: api:Cache (api::f): why. To open it, set it"
     );
-    assert_eq!(run.left_out(), left_out);
+    assert_eq!(
+        lines[2],
+        "api: left out of the seal: 3 more; compose::status lists 1 and counts the others"
+    );
+    assert_eq!((run.left_out(), run.left_out_more()), (left_out, 3));
     let sent = fake.payloads(WORKER_START_SEALED)[0].to_string();
     assert!(!sent.contains("6379"), "{sent}");
     run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
-    assert_eq!(run.left_out(), []);
+    assert_eq!((run.left_out(), run.left_out_more()), (vec![], 0));
 
     let (run, lines) = crate::report::capture_daemon_lines(started(&Fake::new())).await;
     assert_eq!(lines.len(), 1, "{lines:?}");

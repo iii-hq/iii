@@ -1600,8 +1600,9 @@ orders::export item 0 (orders:Data): the stored configuration entry changes conf
 A value that only the entry holds can also come from an earlier start: a key removed from
 `config_override` keeps its value in the entry, and a worker that writes its whole value back saves
 the values of that start. To grant the value, write the key in `config_override`. To drop it, set
-the entry without the key. A key that places no grant, such as a bucket record that the worker
-writes, does not change the seal.
+the entry without the key. A key that places no grant does not change the seal. An entry that the
+worker adds to the map of a key with `*`, such as a bucket record, refuses the next start (see
+[Places left out of the seal](#places-left-out-of-the-seal)).
 
 The sealed listener has its own loopback port. Compose selects a free port when it starts the
 engine. When another process takes that port before the engine binds it, the engine stops, and
@@ -1610,7 +1611,7 @@ Compose starts it again on a different port, at most two more times. Then the st
 
 | Start refused before the worker runs                                                    | Code                                      |
 | --------------------------------------------------------------------------------------- | ----------------------------------------- |
-| `interface.json` does not give a seal, except a place left out of it (below)            | `FX_SEAL_NOT_COMPILED`, with each reason  |
+| `interface.json` does not give a seal, except a place left out of it (below)            | `FX_SEAL_NOT_COMPILED`, first 8 reasons   |
 | The stored entry changes a value that places a grant                                    | `FX_SEAL_NOT_COMPILED`, with the key      |
 | An effect writes in a folder, and the adapter grants no writable folder                 | `FX_SEAL_WRITABLE_FOLDER`                 |
 | More files or folders than the adapter takes                                            | `FX_SEAL_MOUNT_SET`                       |
@@ -1786,11 +1787,14 @@ FX_SEAL_PROTECTED: queue:Jobs: the folder "data/queue", the default of configura
 ```
 
 The operator chooses a place with a value in `environment`, `env_file`, or `config_override`, also
-when the value is equal to the default. The seal does not read lists: a key that points in a list of
-`config_override` counts as chosen, with no value. A value of the operator that gives no grant
-refuses the start with `FX_SEAL_NOT_COMPILED` or `FX_SEAL_OPERATOR_PLANE`. When the operator and a
-default give the same address, the start is refused too. A value that only the stored configuration
-entry holds always refuses the start.
+when the value is equal to the default. A value of the operator that gives no grant refuses the start
+with `FX_SEAL_NOT_COMPILED` or `FX_SEAL_OPERATOR_PLANE`. When the operator and a default give the
+same address, the start is refused too. A value that only the stored configuration entry holds
+always refuses the start.
+
+A seal does not read lists. A key such as `peers.0.url` gives no grant when `peers` is a list, also
+when the type has a default: a list of the operator, or one that only the stored entry has, refuses
+the start with `FX_SEAL_NOT_COMPILED`. The place is left out when the package ships the list.
 
 A configuration key of an effect can have `*` as one of its parts, for each entry of a map:
 `buckets.*.endpoint_url`. The seal has one place for each entry of `buckets`: the value of the entry,
@@ -1798,12 +1802,27 @@ else the default of the type. Each rule here is for one entry, so one bucket can
 the place of another is left out. A message has the key of the entry, such as
 `buckets.photos.endpoint_url`.
 
-| Entries                                                              | Result                               |
-| -------------------------------------------------------------------- | ------------------------------------ |
-| No map, a map with no entry, or an entry that is null                | No place, and no line                |
-| A value of the operator that is not a map                            | `FX_SEAL_NOT_COMPILED`               |
-| An entry that only the stored configuration entry adds or takes away | `FX_SEAL_NOT_COMPILED`, with its key |
-| More than 256 keys for one key with `*`                              | `FX_SEAL_NOT_COMPILED`               |
+| Entries                                                                        | Result                               |
+| ------------------------------------------------------------------------------ | ------------------------------------ |
+| No map, a map with no entry, or an entry that is null                          | No place, and no line                |
+| A value of the operator that is not a map, at the `*` or on the way to it      | `FX_SEAL_NOT_COMPILED`               |
+| An entry that only the stored configuration entry adds or takes away           | `FX_SEAL_NOT_COMPILED`, with its key |
+| More than 256 keys for one key with `*`                                        | `FX_SEAL_NOT_COMPILED`               |
+| Too many places for all the keys with `*` of a worker (32 MiB, with defaults)  | `FX_SEAL_NOT_COMPILED`               |
+
+When you remove an entry from the compose file, the stored configuration entry can still have it, and
+the start is refused. Set the entry to null in `config_override`:
+
+```yaml
+config_override:
+  buckets:
+    old: null
+```
+
+The name of an entry is not a secret. Compose shows it in its output, in `compose::status`, and in
+the reason of a refusal, as the name of a key. Do not put a token in it. A text shows at most 200
+characters of a name, and quotes and escapes a name that has other characters than letters, digits,
+`_`, `-`, `.`, `:`, and `*`.
 
 After the ready line, Compose prints one line for each place, at most 8, then a count:
 
@@ -1811,7 +1830,8 @@ After the ready line, Compose prints one line for each place, at most 8, then a 
 queue: left out of the seal: queue:adapter.config.redis_url (queue::define, queue::on-config-change): the compose file does not set configuration key `adapter.config.redis_url`, and its default localhost:6379 is closed to a sealed worker (the host's loopback); a connection there is refused, and is a breach. To open it, set it in config_override to one address (a URL or host:port) off this host, whose port is not a listener port of the engine
 ```
 
-While the run has its seal, `compose::status` gives every place in `seal_left_out`:
+While the run has its seal, `compose::status` gives the places in `seal_left_out`. It has at most 100
+places and 128 KiB. When there are more, `seal_left_out_more` is the number of the others:
 
 ```json
 "seal_left_out": [
@@ -1829,8 +1849,8 @@ While the run has its seal, `compose::status` gives every place in `seal_left_ou
 
 `key` is absent when the author wrote the place in the type. Then `host` and `port`, or `path`, have
 the place. For a place with a key, only a default on the host's loopback or on the engine has `host`
-and `port`: the value of another key is not shown. `to_open` is absent when no value of the operator
-can open the place.
+and `port`: the value of another key is not shown. `to_open` is absent when no value in the compose
+file can open the place.
 
 What the worker sees at a place left out:
 

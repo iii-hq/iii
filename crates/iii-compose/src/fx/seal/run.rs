@@ -669,8 +669,9 @@ struct Inner {
     failure: StdMutex<Option<Refusal>>,
     /// A run in a jail: why not in a VM ([`why_not_vm`]), once the adapter answered.
     vm_unavailable: std::sync::OnceLock<String>,
-    /// The places that the seal leaves out.
+    /// The places that the seal leaves out, and how many more it does not name.
     left_out: Vec<LeftOut>,
+    left_out_more: usize,
 }
 
 struct Live {
@@ -714,6 +715,7 @@ impl SealedRun {
         shutdown: Option<ShutdownSignal>,
     ) -> Result<SealedRun, StartError> {
         let left_out = std::mem::take(&mut start.seal.left_out);
+        let left_out_more = start.seal.left_out_more;
         let seal_id = SealId::try_from(random_hex::<16>()?)
             .map_err(|error| Refusal::new(START_REFUSED, error))?;
         let arm = SealArmRequest {
@@ -923,7 +925,7 @@ impl SealedRun {
             ),
             false,
         );
-        for notice in notices(&left_out) {
+        for notice in notices(&left_out, left_out_more) {
             crate::report::daemon_line(&format!("{}: {notice}", start.worker), false);
         }
 
@@ -952,6 +954,7 @@ impl SealedRun {
             failure: StdMutex::new(None),
             vm_unavailable: std::sync::OnceLock::new(),
             left_out,
+            left_out_more,
         });
         let supervisor = tokio::spawn(supervise(inner.clone()));
         let logs = tokio::spawn({
@@ -1004,6 +1007,12 @@ impl SealedRun {
         self.sealed_boundary()
             .map(|_| self.inner.left_out.clone())
             .unwrap_or_default()
+    }
+
+    /// How many more places it leaves out: [`Self::left_out`] has the first ones only.
+    pub fn left_out_more(&self) -> usize {
+        self.sealed_boundary()
+            .map_or(0, |_| self.inner.left_out_more)
     }
 
     /// `Exited` once the run ended: stopped, lost, or the guest's own end.

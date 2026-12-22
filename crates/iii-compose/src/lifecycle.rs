@@ -342,6 +342,14 @@ impl Child {
         }
     }
 
+    /// How many more places it leaves out than [`Self::seal_left_out`] has.
+    pub fn seal_left_out_more(&self) -> usize {
+        match self {
+            Self::Process(_) => 0,
+            Self::Sealed(run) => run.left_out_more(),
+        }
+    }
+
     /// The local process; `None` for a sealed run.
     pub fn pid(&self) -> Option<u32> {
         match self {

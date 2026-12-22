@@ -18,7 +18,7 @@ use iii_sandbox_contract::{SealMount, SealMountKind};
 
 use super::checks::{MAX_LISTED, PROTECTED, Refusal};
 use super::path::in_home;
-use super::{KeyRef, PathFrom, PathSources, shown};
+use super::{KeyRef, PathFrom, PathSources, short, shown};
 use crate::config::ComposeFile;
 
 /// Compose's own state, also where `III_COMPOSE_STATE_DIR` moves it out of the compose folder.
@@ -111,7 +111,7 @@ fn missing(kind: SealMountKind, from: &PathFrom) -> String {
             );
             let relative = !(path.starts_with('/') || in_home(path));
             (
-                format!("the {kind} {path:?}, {who},"),
+                format!("the {kind} {:?}, {who},", short(path)),
                 if relative {
                     "create it in the compose folder"
                 } else {

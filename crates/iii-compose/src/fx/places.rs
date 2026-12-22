@@ -160,9 +160,19 @@ pub fn has_entries(key: &str) -> bool {
     split_each(key).is_some()
 }
 
+/// `key` up to each of its `*`: `a.*` and `a.*.in.*` for `a.*.in.*.url`.
+pub fn up_to_each(key: &str) -> impl Iterator<Item = &str> {
+    let mut end = 0_usize;
+    key.split('.').filter_map(move |part| {
+        end += part.len() + 1;
+        (part == EACH).then(|| &key[..end - 1])
+    })
+}
+
 /// The keys that `key` stands for in `config`, sorted: one for each entry of the map at each
 /// `*`. A key with no `*` is itself. No map, a null in its place, or a map with no entry gives
-/// no key, and an entry that is null is none. The seal and the check read a key with `*` here,
+/// no key, and an entry that is null is none. A value that is not a map, at a `*` or on the way
+/// to it, is an [`EntryKey::NotMap`]. The seal and the check read a key with `*` here,
 /// so both find the same places.
 pub fn entry_keys(config: &Json, key: &str) -> Result<BTreeSet<EntryKey>, TooManyEntries> {
     let mut out = BTreeSet::new();
@@ -185,7 +195,7 @@ fn collect_entries(
     let mut maps = Vec::new();
     let path = match before {
         Some(before) => {
-            values_under(node, before, &mut maps);
+            values_under(node, path, before, &mut maps, out);
             format!("{path}{before}.")
         }
         None => {
@@ -218,16 +228,32 @@ fn collect_entries(
     Ok(())
 }
 
-/// Each value at a dotted key under `node`. A name can hold a dot, as in [`leaves`].
-fn values_under<'a>(node: &'a Json, key: &str, out: &mut Vec<&'a Json>) {
-    for (name, value) in node.as_obj().into_iter().flatten() {
+/// Each value at a dotted key under `node`. A name can hold a dot, as in [`leaves`]. `path` is as
+/// in [`collect_entries`], and a value on the way that is not a map goes to `not_maps`.
+fn values_under<'a>(
+    node: &'a Json,
+    path: &str,
+    key: &str,
+    out: &mut Vec<&'a Json>,
+    not_maps: &mut BTreeSet<EntryKey>,
+) {
+    let entries = match node {
+        Json::Object(entries) => entries,
+        Json::Null => return,
+        _ => {
+            let at = path.strip_suffix('.').unwrap_or(path);
+            not_maps.insert(EntryKey::NotMap(at.to_string()));
+            return;
+        }
+    };
+    for (name, value) in entries {
         if name == key {
             out.push(value);
         } else if let Some(rest) = key
             .strip_prefix(name.as_str())
             .and_then(|rest| rest.strip_prefix('.'))
         {
-            values_under(value, rest, out);
+            values_under(value, &format!("{path}{name}."), rest, out, not_maps);
         }
     }
 }
@@ -728,8 +754,17 @@ mod tests {
             ("list.*.url", vec!["no map: list"]),
             (
                 "deep.*.in.*",
-                vec!["deep.x.in.p", "deep.x.in.q", "no map: deep.y.in"],
+                vec![
+                    "deep.x.in.p",
+                    "deep.x.in.q",
+                    "no map: deep.y.in",
+                    "no map: deep.z",
+                ],
             ),
+            // Also a value that is not a map on the way to the `*`.
+            ("list.0.in.*.url", vec!["no map: list"]),
+            ("buckets.text.in.*", vec!["no map: buckets.text"]),
+            ("none.in.*", vec![]),
             (
                 "deep.*.*.p",
                 vec!["deep.x.in.p", "deep.y.in.p", "no map: deep.z"],

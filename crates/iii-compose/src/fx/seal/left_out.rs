@@ -29,7 +29,7 @@ use serde::Serialize;
 use super::checks::{MAX_LISTED, is_loopback, is_unspecified, listed, place};
 use super::diagnostic::{DiagnosticCode, KeyRef, Worded};
 use super::interface::{At, Source, Want};
-use super::shown;
+use super::{short, shown};
 
 /// A place of `interface.json` that the seal leaves out, once for all the functions with it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
@@ -54,7 +54,7 @@ pub struct LeftOut {
     pub path: Option<String>,
     /// Why the seal does not open the place.
     pub reason: String,
-    /// What opens it. Absent when no value of the operator can.
+    /// What opens it. Absent when no value of the compose file can.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to_open: Option<String>,
 }
@@ -77,7 +77,7 @@ impl Asks {
 
 /// Whether a problem with a place that the operator did not choose leaves the place out. The
 /// other problems refuse the start whoever chose it: a value that the worker can write
-/// (`StoredValue`), a map with too many entries, a name that compose sets, a grant that the author may not ask for or that
+/// (`StoredValue`, `StoredEntry`), a map with too many entries, a name that compose sets, a grant that the author may not ask for or that
 /// reaches a protected path, a conflict between grants, and an `interface.json` that cannot be
 /// read. No `_` arm: a new code must choose.
 pub(super) fn leaves_out(code: &DiagnosticCode) -> bool {
@@ -87,6 +87,7 @@ pub(super) fn leaves_out(code: &DiagnosticCode) -> bool {
         | ValueEmpty
         | ValueNotText
         | ValueNotMap
+        | KeyInList
         | NotAnAddress
         | NoPort
         | HostNotSealable
@@ -95,7 +96,9 @@ pub(super) fn leaves_out(code: &DiagnosticCode) -> bool {
         | PathRelativeHome
         | PathReserved { .. } => true,
         StoredValue
+        | StoredEntry
         | TooManyEntries
+        | TooManyPlaces
         | KeyReserved
         | UntrustedPath
         | PathProtected
@@ -161,6 +164,11 @@ pub(super) struct Problem<'a> {
 /// Effect, what gives the place, reason, what opens it.
 type Item = (String, GivenBy, String, Option<String>);
 
+/// Most places left out that a seal names; it counts the others.
+pub const MAX_PLACES: usize = 100;
+/// Most bytes of these places, as JSON: the author chooses the names in them.
+const MAX_BYTES: usize = 128 * 1024;
+
 /// The places left out so far, with the functions that have each one.
 #[derive(Default)]
 pub(super) struct Places(BTreeMap<Item, BTreeSet<String>>);
@@ -183,8 +191,8 @@ impl Places {
             GivenBy::Key(key) | GivenBy::Default(key, _) => key.to_string(),
             GivenBy::Address((host, port)) => shown(&place(host, *port)),
             GivenBy::Path(path) => match asks {
-                Asks::Mount(SealMountKind::File) => format!("the file {path:?}"),
-                _ => format!("the folder {path:?}"),
+                Asks::Mount(SealMountKind::File) => format!("the file {:?}", short(path)),
+                _ => format!("the folder {:?}", short(path)),
             },
         };
         let reason = if wildcard {
@@ -198,6 +206,7 @@ impl Places {
             DiagnosticCode::PathRelativeHome if trusted => {
                 Some("set HOME in environment to an absolute path".to_string())
             }
+            DiagnosticCode::KeyInList => None,
             DiagnosticCode::ValueNotMap => {
                 Some("set it in config_override to a map of entries".to_string())
             }
@@ -223,8 +232,33 @@ impl Places {
         );
     }
 
-    /// Sorted by effect, then key.
-    pub fn into_list(self) -> Vec<LeftOut> {
+    /// By effect, then place: at most [`MAX_PLACES`] places in [`MAX_BYTES`] of JSON, and the
+    /// count of the others. The defaults on the operator plane come first in this choice: they
+    /// are the ones that explain a breach.
+    pub fn into_list(self) -> (Vec<LeftOut>, usize) {
+        let total = self.0.len();
+        let (planes, others): (Vec<_>, Vec<_>) = self
+            .into_places()
+            .enumerate()
+            .partition(|(_, place)| place.key.is_some() && place.host.is_some());
+        let mut bytes = 0;
+        let mut list: Vec<_> = planes
+            .into_iter()
+            .chain(others)
+            .filter(|(_, place)| {
+                let size = serde_json::to_vec(place).map_or(usize::MAX, |json| json.len());
+                let fits = size <= MAX_BYTES - bytes;
+                bytes += if fits { size } else { 0 };
+                fits
+            })
+            .take(MAX_PLACES)
+            .collect();
+        list.sort_by_key(|(index, _)| *index);
+        let more = total - list.len();
+        (list.into_iter().map(|(_, place)| place).collect(), more)
+    }
+
+    fn into_places(self) -> impl Iterator<Item = LeftOut> {
         self.0
             .into_iter()
             .map(|((effect, from, reason, to_open), functions)| {
@@ -246,7 +280,6 @@ impl Places {
                     to_open,
                 }
             })
-            .collect()
     }
 }
 
@@ -293,6 +326,7 @@ impl fmt::Display for LeftOut {
         )?;
         match &self.to_open {
             Some(to_open) => write!(f, "To open it, {to_open}"),
+            None if self.key.is_some() => f.write_str("No value in the compose file opens it"),
             None => f.write_str("The author wrote it in the type, so no key opens it"),
         }
     }
@@ -314,17 +348,21 @@ impl LeftOut {
 }
 
 /// What the operator reads at the start of a run, one line a place: the first [`MAX_LISTED`],
-/// then a count of the others.
-pub fn notices(left_out: &[LeftOut]) -> Vec<String> {
+/// then a count of the others. `more`: the places that are not in `left_out`.
+pub fn notices(left_out: &[LeftOut], more: usize) -> Vec<String> {
     let mut lines: Vec<String> = left_out
         .iter()
         .take(MAX_LISTED)
         .map(|place| format!("left out of the seal: {place}"))
         .collect();
-    if left_out.len() > MAX_LISTED {
+    let others = left_out.len() - lines.len() + more;
+    if others > 0 {
+        let lists = match more {
+            0 => "them all".to_string(),
+            _ => format!("{} and counts the others", left_out.len()),
+        };
         lines.push(format!(
-            "left out of the seal: {} more; compose::status lists them all",
-            left_out.len() - MAX_LISTED
+            "left out of the seal: {others} more; compose::status lists {lists}"
         ));
     }
     lines
@@ -346,7 +384,7 @@ mod tests {
         let mut places = Places::default();
         let key = KeyRef::Env("A".into());
         places.plane(&at("w::f", "w:A"), &key, (host.into(), port), "why");
-        places.into_list().remove(0)
+        places.into_list().0.remove(0)
     }
 
     #[test]
@@ -372,7 +410,7 @@ mod tests {
                 trusted: true,
             },
         );
-        assert!(!places.into_list()[0].covers("localhost", 443));
+        assert!(!places.into_list().0[0].covers("localhost", 443));
     }
 
     /// Only an IPv4 address and `localhost` are sure to reach the sandbox: another name does not
@@ -401,7 +439,7 @@ mod tests {
 
     #[test]
     fn the_lines_are_bounded_and_quote_a_name_that_is_not_plain() {
-        assert!(notices(&[]).is_empty());
+        assert!(notices(&[], 0).is_empty());
         let mut places = Places::default();
         for n in 0..10 {
             places.problem(
@@ -427,7 +465,13 @@ mod tests {
                 },
             );
         }
-        let lines = notices(&places.into_list());
+        let (list, more) = places.into_list();
+        assert_eq!(more, 0);
+        let lines = notices(&list, 0);
+        assert_eq!(
+            notices(&list, 5)[MAX_LISTED],
+            "left out of the seal: 7 more; compose::status lists 10 and counts the others"
+        );
         assert_eq!(lines.len(), MAX_LISTED + 1);
         assert_eq!(
             lines[0],

@@ -85,6 +85,18 @@ impl Want {
         }
     }
 
+    /// The bytes of the type's default of a key.
+    pub fn default_len(&self) -> usize {
+        match self {
+            Want::Address(Source::Keyed { default, .. })
+            | Want::Mount {
+                path: Source::Keyed { default, .. },
+                ..
+            } => default.as_ref().map_or(0, String::len),
+            _ => 0,
+        }
+    }
+
     /// The same place at another key.
     pub fn at_key(&self, entry: &KeyRef) -> Self {
         let mut want = self.clone();

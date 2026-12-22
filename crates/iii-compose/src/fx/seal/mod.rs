@@ -53,6 +53,7 @@ pub mod start;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -209,13 +210,24 @@ fn plain(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '*'))
 }
 
-/// A name of the env, the configuration or `interface.json` in a refusal: as it is when it is
-/// plain, else quoted and escaped, so that it cannot read as more of the refusal.
+/// Most characters of one name in a text.
+const MAX_NAME: usize = 200;
+
+/// `name`, cut after [`MAX_NAME`] characters.
+fn short(name: &str) -> Cow<'_, str> {
+    match name.char_indices().nth(MAX_NAME) {
+        Some((end, _)) => format!("{}…", &name[..end]).into(),
+        None => name.into(),
+    }
+}
+
+/// A name of the env, the configuration or `interface.json` in a refusal: cut when it is long,
+/// quoted and escaped when it is not plain, so that it cannot read as more of the refusal.
 fn shown(name: &str) -> String {
     if plain(name) {
-        name.to_string()
+        short(name).into_owned()
     } else {
-        format!("{name:?}")
+        format!("{:?}", short(name))
     }
 }
 
@@ -237,6 +249,10 @@ pub struct PathFrom {
 /// Where each file or folder of a seal comes from, by host path. A library mount has no source.
 pub type PathSources = BTreeMap<String, BTreeSet<PathFrom>>;
 
+pub(crate) fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
 /// A seal with no `seal_id`: one is made for each start. Its JSON holds hosts and paths that can
 /// come from secret values: do not log it.
 #[derive(Clone, Serialize)]
@@ -253,6 +269,9 @@ pub struct CompiledSeal {
     /// The places left out of the seal, by effect. Not part of the seal or its digest.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<LeftOut>,
+    /// How many more places are left out: `left_out` names the first ones only.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub left_out_more: usize,
     /// By guest path.
     pub mounts: Vec<SealMount>,
     /// `sha256:<hex>` of the network and the mounts: one configuration, one digest.
@@ -338,7 +357,8 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
     let mut left_out = Places::default();
     let by_operator = |key: Option<&KeyRef>| key.is_some_and(|key| values.set_by_operator(key));
     let trusted = input.ceiling == Ceiling::Confirmed;
-    let claims = at_each_entry(claims, &values, &mut left_out, &mut problems);
+    let claims = at_each_entry(claims, &values, &mut left_out, &mut problems)
+        .map_err(|problem| vec![problem])?;
     for Claim { at, want } in claims {
         match want {
             Want::Address(source) => match values.destination(&source) {
@@ -459,20 +479,36 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
     ))
 }
 
+/// Most bytes that the places of the keys with `*` of one worker take: the names and the default
+/// of each one, and [`ENTRY_BYTES`].
+const MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
+const ENTRY_BYTES: usize = 64;
+
 /// `claims` with one claim for each entry of the map that a key with `*` names
 /// ([`Values::entries`]): each has the key of its entry, so every rule holds for one entry alone.
+/// Over [`MAX_ENTRY_BYTES`] the worker gets no seal: a small package can ask for any number.
 fn at_each_entry(
     claims: Vec<Claim>,
     values: &Values<'_>,
     left_out: &mut Places,
     problems: &mut Vec<SealDiagnostic>,
-) -> Vec<Claim> {
+) -> Result<Vec<Claim>, SealDiagnostic> {
+    let too_many = || SealDiagnostic::new(DiagnosticCode::TooManyPlaces);
+    let mut left = MAX_ENTRY_BYTES;
     let mut out = Vec::with_capacity(claims.len());
     for claim in claims {
         let Some(key) = claim.want.key() else {
             out.push(claim);
             continue;
         };
+        let effect = claim.at.effect.as_deref().unwrap_or_default();
+        let names = claim.at.function.len() + effect.len() + claim.want.default_len() + ENTRY_BYTES;
+        if let KeyRef::Config(dotted) = key
+            && places::has_entries(dotted)
+            && dotted.len() > MAX_ENTRY_BYTES / places::MAX_ENTRIES
+        {
+            return Err(too_many());
+        }
         let entries = match values.entries(key) {
             Ok(entries) => entries,
             Err(code) => {
@@ -481,6 +517,10 @@ fn at_each_entry(
             }
         };
         for (entry, problem) in entries {
+            if let (KeyRef::Config(name), true) = (&entry, entry != *key) {
+                let size = names + name.len();
+                left = left.checked_sub(size).ok_or_else(too_many)?;
+            }
             match problem {
                 None => out.push(Claim {
                     at: claim.at.clone(),
@@ -502,7 +542,7 @@ fn at_each_entry(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Whether the author of a worker may place a file or folder grant, by the trust of the
@@ -567,7 +607,7 @@ fn no_interface(input: &SealInput<'_>, base: &Base) -> CompiledSeal {
         network,
         sources,
         PathSources::new(),
-        Vec::new(),
+        (Vec::new(), 0),
         mounts,
         SealSource::NoInterface,
         notes,
@@ -591,7 +631,7 @@ fn sealed(
     network: Network,
     sources: AddressSources,
     paths: PathSources,
-    left_out: Vec<LeftOut>,
+    (left_out, left_out_more): (Vec<LeftOut>, usize),
     mounts: Vec<SealMount>,
     source: SealSource,
     notes: Vec<SealNote>,
@@ -603,6 +643,7 @@ fn sealed(
         sources,
         paths,
         left_out,
+        left_out_more,
         mounts,
         source,
         notes,

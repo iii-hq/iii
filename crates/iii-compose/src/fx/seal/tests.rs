@@ -245,6 +245,64 @@ fn the_digest_names_the_configuration() {
     assert_ne!(a.digest, c.digest);
 }
 
+/// A `*` gives a place for each entry of a map that the author ships, so a small package can
+/// ask for many: the seal, its notes and a refusal stay small.
+#[test]
+fn many_places_give_a_small_seal() {
+    let compile = |types: usize, name: &str, shipped: &serde_json::Value| {
+        let items: Vec<_> = (0..types)
+            .map(|n| {
+                let place = json!({"config": format!("dbs.*.k{n}")});
+                json!({"kind": "connect", "name": format!("w:{name}{n}"), "place": place})
+            })
+            .collect();
+        let interface = json!({"worker": "w", "functions": [{"id": "w::f", "effects": items}]});
+        let (bytes, env, engine) = (interface.to_string(), BTreeMap::new(), engine());
+        compile(&SealInput {
+            interface: InterfaceSource::Bytes(bytes.as_bytes()),
+            provenance: Provenance::PathCurrent,
+            ceiling: Ceiling::SelfDeclared,
+            env: &env,
+            config: shipped,
+            grant_config: shipped,
+            operator_config: &json!({}),
+            paths: PathBase {
+                compose_dir: "/home/op/shop",
+                home: None,
+            },
+            engine: &engine,
+            listener_ports: &[],
+            library: &[],
+            protected: &[],
+        })
+    };
+    let entries: serde_json::Map<_, _> = (0..256).map(|n| (format!("e{n}"), json!({}))).collect();
+    let shipped = json!({"dbs": entries});
+    for (types, name) in [(20, String::new()), (2, "x".repeat(20_000))] {
+        let seal = compile(types, &name, &shipped).unwrap();
+        let size = serde_json::to_vec(&seal).unwrap().len();
+        assert!(size < 200 * 1024, "{size}");
+        let named = seal.left_out.len();
+        assert!(named <= left_out::MAX_PLACES, "{named}");
+        assert_eq!(named + seal.left_out_more, types * 256);
+        let last = left_out::notices(&seal.left_out, seal.left_out_more)
+            .pop()
+            .unwrap();
+        let shown = named.min(checks::MAX_LISTED);
+        let others = types * 256 - shown;
+        assert_eq!(
+            last,
+            format!(
+                "left out of the seal: {others} more; compose::status lists {named} and counts the others"
+            )
+        );
+    }
+    // 2,000 types with 256 entries each: over the limit of one worker.
+    let refused = compile(2_000, "", &shipped).unwrap_err();
+    let text = refused[0].to_string();
+    assert!(text.contains("too many places"), "{text}");
+}
+
 /// The operator can set `HOME` for a trusted author only: with a `HOME`, the path of an author
 /// that is not trusted refuses the start. The note says to set the key instead.
 #[test]

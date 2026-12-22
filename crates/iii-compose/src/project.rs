@@ -2891,6 +2891,7 @@ impl Project {
                     boundary: live.and_then(|child| child.boundary()),
                     vm_unavailable: live.and_then(|child| child.vm_unavailable()),
                     seal_left_out: live.map(|child| child.seal_left_out()).unwrap_or_default(),
+                    seal_left_out_more: live.map_or(0, |child| child.seal_left_out_more()),
                     sealed_run: record.and_then(|record| record.last_sealed_run.clone()),
                 }
             })
@@ -3046,6 +3047,10 @@ pub struct ContainerStatus {
     /// with its reason and what opens it. Absent when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seal_left_out: Vec<crate::fx::seal::LeftOut>,
+    /// iii fx: how many more places that seal leaves out: `seal_left_out` has at most 100. Absent
+    /// when it has them all.
+    #[serde(default, skip_serializing_if = "crate::fx::seal::is_zero")]
+    pub seal_left_out_more: usize,
     /// iii fx: the run of the worker's last sealed start that became ready (its `sealed run ready`
     /// line), `{vm_id, instance, seal_id}` as the adapter's receipt names it: the `run` of
     /// `worker::seal-events`. Present while the run is live, and after it ended or failed to
