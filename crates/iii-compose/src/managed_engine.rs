@@ -416,6 +416,11 @@ impl ManagedEngine {
         let mut command =
             engine_command(executable, config_path, namespace, seal_control.is_some());
         if let Some(isolated) = isolated {
+            for name in &isolated.left_out {
+                if name != ENGINE_LIFELINE_STDIN_ENV {
+                    command.env_remove(name);
+                }
+            }
             command
                 .current_dir(&isolated.cwd)
                 .envs(isolated.env.iter().map(|(name, value)| (name, value)));
@@ -545,6 +550,8 @@ pub(crate) struct Isolated {
     pub cwd: PathBuf,
     /// Holds the engine's config and its log.
     pub state_dir: PathBuf,
+    /// The names of compose's environment that it starts without.
+    pub left_out: Vec<std::ffi::OsString>,
     /// Set in its environment, over compose's.
     pub env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }

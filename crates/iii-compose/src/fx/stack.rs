@@ -41,6 +41,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::boundary::Boundary;
+use super::env::not_for_engine;
 use super::error::FxError;
 use super::mocks::FunctionMocks;
 use super::run::{Delivered, Flow, refused_text};
@@ -91,6 +92,10 @@ pub struct Options {
     pub iii: PathBuf,
     /// The folder of the temp dir `iii-fx-<uuid>`.
     pub temp_root: PathBuf,
+    /// The names that the `config_override` of the compose file references (`${NAME}`): the
+    /// engine fills them from its environment, which has no other of the daemon's settings
+    /// ([`super::env`]).
+    pub engine_references: BTreeSet<String>,
     /// Set in the engine's environment, over the check's.
     pub engine_env: Vec<(OsString, OsString)>,
 }
@@ -109,6 +114,7 @@ impl Options {
         Options {
             iii: iii.into(),
             temp_root: std::env::temp_dir(),
+            engine_references: BTreeSet::new(),
             engine_env: Vec::new(),
         }
     }
@@ -259,6 +265,7 @@ impl Stack {
             executable: options.iii.clone(),
             cwd: dir.clone(),
             state_dir: state_dir.clone(),
+            left_out: not_for_engine(std::env::vars_os(), &options.engine_references),
             env,
         };
         let log = state_dir.join("engine.log");
@@ -1788,6 +1795,41 @@ mod tests {
         };
         assert!(log.starts_with(root.path()) && log.is_file(), "{error}");
         assert!(error.to_string().contains("Its log"), "{error}");
+    }
+
+    /// The engine fills a reference of a configuration from its environment, and each worker of
+    /// the run can write a configuration. Cargo gives the two names to this test.
+    #[cfg(unix)]
+    #[test]
+    fn the_engine_gets_only_what_the_compose_file_references() {
+        use std::os::unix::fs::PermissionsExt;
+        for name in ["CARGO_PKG_NAME", "CARGO_PKG_VERSION"] {
+            assert!(std::env::var_os(name).is_some(), "{name}");
+        }
+        let root = tempfile::tempdir().expect("dir");
+        let program = root.path().join("engine.sh");
+        let out = root.path().join("env.txt");
+        std::fs::write(&program, format!("#!/bin/sh\nenv > '{}'\n", out.display())).expect("write");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let mut options = Options::with_binary(&program);
+        options.temp_root = root.path().to_path_buf();
+        options.engine_references = BTreeSet::from(["CARGO_PKG_VERSION".to_string()]);
+        options.engine_env = vec![("SET_BY_THE_CHECK".into(), "1".into())];
+        let started = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(Stack::start(&options));
+        assert!(started.is_err(), "the script is no engine");
+        let env = std::fs::read_to_string(&out).expect("the env of the engine");
+        let names: Vec<&str> = env
+            .lines()
+            .filter_map(|line| Some(line.split_once('=')?.0))
+            .collect();
+        for name in ["PATH", "CARGO_PKG_VERSION", "SET_BY_THE_CHECK", "NO_COLOR"] {
+            assert!(names.contains(&name), "{name}: {names:?}");
+        }
+        assert!(!names.contains(&"CARGO_PKG_NAME"), "{names:?}");
     }
 
     #[test]

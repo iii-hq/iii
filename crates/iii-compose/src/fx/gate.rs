@@ -54,6 +54,7 @@ use iii_fx_scan::LANGUAGES;
 
 use super::build::{NOT_SOURCE, Plan, source_entries};
 use super::builder::build_script;
+use super::env::BuildEnv;
 use super::includes::{Refused, git_ignores, output, project_rule, repository};
 use super::mocks::FileMock;
 use super::source::{FILES, lexical, relative};
@@ -404,9 +405,11 @@ impl Payload {
         Payload(Body::Text(token.0.clone()))
     }
 
-    /// The [`build_script`].
-    pub fn build(plan: &Plan, env: &[(String, String)]) -> Payload {
-        Payload(Body::Text(build_script(plan, env)))
+    /// The [`build_script`] as a stream. The engine of the check records the payload of each
+    /// call, and each worker of the run can read the record: a text there would show it the env
+    /// of the build.
+    pub fn build(plan: &Plan, env: &BuildEnv) -> Payload {
+        Payload(Body::Bytes(build_script(plan, &env.vars).into_bytes()))
     }
 
     /// The content that `cases.json` gives.

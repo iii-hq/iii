@@ -43,6 +43,7 @@ use std::process::Stdio;
 use iii_fx_coverage::{BuildAdditions, BuildFile, Tool, build_additions};
 
 use super::builder::{GUEST_BUILD, GUEST_TARGET, guest_join, guest_path, slash_path};
+use super::env::{BuildEnv, go_env};
 use super::gate::{Gate, read_config, read_text};
 use super::includes::{Refused, repository};
 use super::source::{lexical, links_not_uploaded, relative};
@@ -607,9 +608,11 @@ pub async fn build(host: Host, request: &Request, temp: &Path) -> Result<Built, 
     let mut refused = prepare(&plan, &request.folder)
         .await
         .map_err(|m| log.error(BuildErrorKind::Failed, m))?;
+    let env = go_env(std::env::vars_os());
     for step in &plan.steps {
-        if let Err(message) = log.run(step).await {
+        if let Err(message) = log.run(step, &env).await {
             let mut message = lock_message(step, &tail(&log.path)).unwrap_or(message);
+            message = env.said(message, &log.path);
             if let Some(links) = links_not_uploaded(&request.folder, &refused) {
                 message = format!("{message} {links}");
             }
@@ -1034,8 +1037,8 @@ impl Log {
         }
     }
 
-    /// Runs `step`, its output into the log.
-    async fn run(&self, step: &Command) -> Result<(), String> {
+    /// Runs `step` with `env` and the env of the step, its output into the log.
+    async fn run(&self, step: &Command, env: &BuildEnv) -> Result<(), String> {
         let Some((program, args)) = step.args.split_first() else {
             return Ok(());
         };
@@ -1055,9 +1058,11 @@ impl Log {
             None => output(&file)?,
         };
         let mut command = tokio::process::Command::new(program);
+        command.args(args).current_dir(&step.cwd);
+        for name in &env.left_out {
+            command.env_remove(name);
+        }
         command
-            .args(args)
-            .current_dir(&step.cwd)
             .envs(step.env.iter().map(|(k, v)| (k, v)))
             .stdout(stdout)
             .stderr(output(&file)?);
@@ -1183,7 +1188,7 @@ mod tests {
 
     /// Go reads its workspace at `work`, and no option of the host.
     #[cfg(unix)]
-    fn go_env(work: &str, arch: &str) -> Vec<(String, String)> {
+    fn step_env(work: &str, arch: &str) -> Vec<(String, String)> {
         env(&[
             ("CGO_ENABLED", "0"),
             ("GOOS", "linux"),
@@ -1435,7 +1440,7 @@ mod tests {
                         "."
                     ]),
                     cwd: PathBuf::from("/t/build/stock/root/w/stock"),
-                    env: go_env("off", goarch),
+                    env: step_env("off", goarch),
                     stdout: None,
                 }]
             );
@@ -1531,7 +1536,7 @@ mod tests {
                     "."
                 ]),
                 cwd: copy,
-                env: go_env("off", "arm64"),
+                env: step_env("off", "arm64"),
                 stdout: None,
             }]
         );
@@ -2011,7 +2016,7 @@ not json: a line of a tool
             );
             assert!(!root.join("repo/used/.git").exists());
             let work = path_text(&root.join("repo/go.work"));
-            assert_eq!(plan.steps[0].env, go_env(&work, "amd64"));
+            assert_eq!(plan.steps[0].env, step_env(&work, "amd64"));
             let manifest = fs::read_to_string(root.join("repo/w/go.mod")).unwrap();
             let copy = root.join("far");
             assert!(
@@ -2277,7 +2282,7 @@ not json: a line of a tool
             env: env(&[("X", "err")]),
             stdout: None,
         };
-        let message = log.run(&step).await.unwrap_err();
+        let message = log.run(&step, &BuildEnv::default()).await.unwrap_err();
         assert!(message.starts_with("`/bin/sh -c` failed"), "{message}");
         let error = log.error(BuildErrorKind::Failed, message);
         let text = fs::read_to_string(&log.path).unwrap();
@@ -2292,6 +2297,28 @@ not json: a line of a tool
         );
     }
 
+    /// Cargo gives `CARGO_PKG_NAME` to this test: a variable of the daemon that no list names.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_step_on_the_host_gets_the_named_variables_only() {
+        assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
+        let dir = tempfile::tempdir().unwrap();
+        let log = Log::create(dir.path(), "w").unwrap();
+        let step = Command {
+            args: strings(&[
+                "/bin/sh",
+                "-c",
+                "echo \"[$CARGO_PKG_NAME] [$GOOS] [${PATH:+path}]\"",
+            ]),
+            cwd: dir.path().to_path_buf(),
+            env: env(&[("GOOS", "linux")]),
+            stdout: None,
+        };
+        log.run(&step, &go_env(std::env::vars_os())).await.unwrap();
+        let text = fs::read_to_string(&log.path).unwrap();
+        assert!(text.ends_with("\n[] [linux] [path]\n"), "{text}");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_step_with_its_own_stdout_keeps_its_errors_in_the_log() {
@@ -2304,7 +2331,7 @@ not json: a line of a tool
             env: Vec::new(),
             stdout: Some(messages.clone()),
         };
-        log.run(&step).await.unwrap();
+        log.run(&step, &BuildEnv::default()).await.unwrap();
         assert_eq!(fs::read_to_string(&messages).unwrap(), "{\"a\":1}\n");
         let text = fs::read_to_string(&log.path).unwrap();
         assert!(
@@ -2333,7 +2360,8 @@ not json: a line of a tool
             env: Vec::new(),
             stdout: None,
         };
-        let run = log.run(&step);
+        let env = BuildEnv::default();
+        let run = log.run(&step, &env);
         let wait_pid = async {
             loop {
                 if let Some(pid) = fs::read_to_string(&pid_file)
