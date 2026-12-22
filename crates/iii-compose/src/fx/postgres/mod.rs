@@ -37,6 +37,8 @@ pub mod server;
 mod sql;
 mod wire;
 
+pub(super) use admin::identifier;
+
 use std::io::Read as _;
 use std::path::{Component, Path};
 

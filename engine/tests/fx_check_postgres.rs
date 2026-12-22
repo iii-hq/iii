@@ -215,6 +215,9 @@ fn shown(seen: &DbSeen) -> Vec<String> {
     seen.tables.iter().map(table).collect()
 }
 
+/// In the step after one that ended in a transaction.
+const LATE: &str = "the end of what an earlier call left open";
+
 /// A step as one text: `read orders 2, write items 1`. After `?` are the statements that nothing
 /// explains.
 fn told(seen: &DbSeen) -> String {
@@ -364,9 +367,14 @@ fn a_step_says_what_each_statement_did() {
         // The name of a schema of the server, in a name of the worker.
         (
             "CREATE TABLE \"pg_toast.x\" (id int); INSERT INTO \"pg_toast.x\" VALUES (1)",
-            "write public.pg_toast.x 1",
+            "write \"pg_toast.x\" 1",
         ),
-        ("DELETE FROM \"pg_toast.x\"", "delete public.pg_toast.x 1"),
+        ("DELETE FROM \"pg_toast.x\"", "delete \"pg_toast.x\" 1"),
+        // A table that no snapshot has.
+        (
+            "CREATE TABLE gone (id int); INSERT INTO gone VALUES (1); SELECT * FROM gone; DROP TABLE gone",
+            "read gone 1, write gone 0, delete gone 0",
+        ),
         // Deletes.
         ("DELETE FROM items WHERE name = 'none'", "delete items none"),
         ("DELETE FROM items WHERE id = 4", "delete items 1"),
@@ -473,7 +481,8 @@ fn a_step_says_what_each_statement_did() {
         late.await.expect("an insert");
         assert_eq!(shown(&step(&mut databases).await), ["write items 1"]);
 
-        // An open transaction shows its change when it ends; a step says that it is open.
+        // An open transaction shows its change when it ends. The step says that it is open, and the
+        // next one that the change can be of an earlier call.
         client
             .batch_execute("BEGIN; DELETE FROM secrets")
             .await
@@ -481,7 +490,11 @@ fn a_step_says_what_each_statement_did() {
         let seen = step(&mut databases).await;
         assert!(!seen.complete, "{seen:?}");
         client.batch_execute("COMMIT").await.expect("commit");
-        assert_eq!(told(&step(&mut databases).await), "delete secrets 1");
+        assert_eq!(
+            told(&step(&mut databases).await),
+            format!("delete secrets 1 ? {LATE}")
+        );
+        assert_eq!(told(&step(&mut databases).await), "");
 
         // A statement that fails after it read: no plan, so the reads are not complete.
         client
@@ -1385,7 +1398,7 @@ fn nothing_covers_a_statement_with_no_plan() {
             ),
             (
                 format!("COMMIT; BEGIN; {hidden}"),
-                format!("read notes 1 ? {CURSOR}"),
+                format!("read notes 1 ? {LATE}, {CURSOR}"),
             ),
             ("SELECT 1".into(), String::new()),
             (handler.into(), format!(" ? CREATE FUNCTION, {catches}")),

@@ -23,9 +23,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::admin::Row;
-use super::evidence::{Access, Plans, Snapshot, Tables, scanned_unseen};
+use super::evidence::{Access, Plans, Rows, Snapshot, Table, Tables, scanned_unseen};
 use super::sql::{Name, Rule, Statement};
 use super::wire::Counts;
+use crate::fx::databases::shown_table;
 
 /// How many times the server planned and ended a statement.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -173,7 +174,8 @@ pub fn explain(
         temporary: BTreeSet::new(),
         not: BTreeSet::new(),
     };
-    out.tables
+    let missing = out
+        .tables
         .planned(step.before, step.after, step.plans, |id| ledger.merges(id));
 
     let mut ruled = Vec::new();
@@ -215,6 +217,7 @@ pub fn explain(
     for statement in ruled {
         out.rule(statement);
     }
+    let missing = out.dropped(missing);
     if without_id > step.plans.without_id {
         out.not.insert("the query of a cursor with no end".into());
     }
@@ -252,6 +255,7 @@ pub fn explain(
         ),
         (step.catalog && !changes_catalog, "a change of the catalog"),
         (scanned, "a read with no plan"),
+        (missing, "a statement on a table that is gone"),
     ] {
         if is && out.not.is_empty() {
             out.not.insert(text.into());
@@ -282,14 +286,32 @@ impl Explained<'_> {
             .is_none_or(|schema| schema == "pg_temp");
         let temporary = own && self.temporary.contains(&name.name);
         match found.len() {
-            0 if self.made.contains(name) => Some(Some(match &name.schema {
-                Some(schema) if schema != "public" => format!("{schema}.{}", name.name),
-                _ => name.name.clone(),
-            })),
+            0 if self.made.contains(name) => {
+                let schema = name.schema.as_deref().unwrap_or("public");
+                Some(Some(shown_table(schema, &name.name)))
+            }
             0 if temporary => Some(None),
             1 if !temporary => Some(found.pop_first()),
             _ => None,
         }
+    }
+
+    /// Adds the tables of the plans that the step made and dropped. True: one has another reason
+    /// to be in no snapshot.
+    fn dropped(&mut self, missing: Vec<(Access, Table, Rows)>) -> bool {
+        let mut others = false;
+        for (access, (schema, name), rows) in missing {
+            let made = self.made.iter().any(|made| {
+                made.name == name && made.schema.as_ref().is_none_or(|made| *made == schema)
+            });
+            if made {
+                self.tables
+                    .planned_one(access, shown_table(&schema, &name), rows);
+            } else {
+                others = true;
+            }
+        }
+        others
     }
 
     /// Adds the tables that the rule of a statement gives.
@@ -420,6 +442,8 @@ mod tests {
     struct Case<'a> {
         ran: Vec<Ran<'a>>,
         after: Snapshot,
+        /// The tables of `public` that the plans read.
+        reads: &'a [&'a str],
         /// Plans with no id.
         without_id: u64,
         refused: Vec<(&'a str, Option<&'a str>)>,
@@ -434,6 +458,7 @@ mod tests {
         Case {
             ran: ran.to_vec(),
             after: before(),
+            reads: &[],
             without_id: 0,
             refused: Vec::new(),
             catalog: false,
@@ -457,6 +482,9 @@ mod tests {
                 recorded += if *top { *ended } else { 0 };
             }
             plans.without_id = self.without_id;
+            let reads = self.reads.iter();
+            let reads = reads.map(|name| (("public".to_string(), name.to_string()), 1));
+            plans.reads = reads.collect();
             times.push(vec![None, None, Some("0".into()), None]);
             let page = ledger.turn(&times).expect("rows");
             assert_eq!(page.unknown(&ledger).len(), self.ran.len());
@@ -615,7 +643,24 @@ mod tests {
             ..ran(&[drop, create])
         };
         let both = vec!["write extra".into(), "delete extra".into()];
-        assert_eq!(gone.check(), (both, vec![]));
+        assert_eq!(gone.check(), (both.clone(), vec![]));
+        // With a read of it.
+        let read = Case {
+            reads: &["extra"],
+            ..gone
+        };
+        let all = [vec!["read extra".to_string()], both].concat();
+        assert_eq!(read.check(), (all, vec![]));
+        // The plan has a name that no statement made: the table had it for a moment.
+        let read = |one| Case {
+            reads: &["moment"],
+            ..ran(&[one])
+        };
+        let nobody = "a statement on a table that is gone".to_string();
+        let quiet = ("SELECT 1", true, 1, 1, 1);
+        assert_eq!(read(quiet).check(), (vec![], vec![nobody]));
+        let rename = ("ALTER TABLE sales RENAME TO moment", true, 1, 0, 0);
+        assert_eq!(read(rename).check(), (vec![], vec!["ALTER TABLE".into()]));
         // A temporary one is not in the list, and its name can hide another table.
         let temporary = ("CREATE TEMP TABLE extra (id int)", true, 1, 0, 0);
         assert_eq!(ran(&[drop, temporary]).check(), (vec![], vec![]));

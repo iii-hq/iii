@@ -45,7 +45,7 @@ use super::clients::generated_package;
 use super::error::FxError;
 use super::includes::in_project;
 use super::json::{Json, Obj};
-use super::postgres;
+use super::postgres::{self, Fixture};
 
 /// The files at the top of a worker folder that its interface depends on:
 /// the manifest of iii, the cases, and the manifest and the lockfile of each
@@ -232,17 +232,21 @@ pub(super) fn setup_files(folder: &Path) -> Vec<(String, String)> {
     let list = file.as_obj().and_then(|file| file.get("fixtures"));
     let mut fixtures = postgres::fixtures(list, &[]).unwrap_or_default();
     fixtures
-        .iter_mut()
-        .filter_map(|fixture| {
-            postgres::read_setups(folder, std::slice::from_mut(fixture)).ok()?;
-            let parts = Path::new(&fixture.setup).components();
-            let name: Vec<_> = parts
-                .filter(|part| matches!(part, Component::Normal(_)))
-                .map(|part| part.as_os_str().to_string_lossy())
-                .collect();
-            Some((name.join("/"), digest(fixture.sql.as_bytes())))
-        })
-        .collect()
+        .retain_mut(|fixture| postgres::read_setups(folder, std::slice::from_mut(fixture)).is_ok());
+    setups_of(&fixtures)
+}
+
+/// The names of the `setup` files in `source`, and the hashes of the texts that the check runs.
+pub(super) fn setups_of(fixtures: &[Fixture]) -> Vec<(String, String)> {
+    let of = |fixture: &Fixture| {
+        let parts = Path::new(&fixture.setup).components();
+        let name: Vec<_> = parts
+            .filter(|part| matches!(part, Component::Normal(_)))
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect();
+        (name.join("/"), digest(fixture.sql.as_bytes()))
+    };
+    fixtures.iter().map(of).collect()
 }
 
 /// `to` from `from`, two canonical folders: `../crates/x`. With no common

@@ -25,6 +25,7 @@ use indexmap::IndexMap;
 
 use super::json::{Json, Obj, py_str};
 use super::judge::{Found, Thing, entries_key, kind_of};
+use super::postgres::identifier;
 use super::run::DbSeen;
 
 /// The host and the port of a database.
@@ -184,23 +185,36 @@ fn addresses(effect: &Obj) -> Option<BTreeSet<Address>> {
     Some(BTreeSet::from([one]))
 }
 
-/// True when `stated`, the name in a type, is the table `seen`, the name in the catalog
-/// (`orders`, or `shop.orders` outside `public`; `public.a.b` for the table `a.b`). SQL reads a name with no quotes in lower case,
-/// and a type can also have it as the catalog does: `Orders` is `orders` or `Orders`, and
-/// `"Orders"` is only `Orders`. A name with no schema is in `public`.
+/// The name of a table of the catalog in the list: `orders`, or `shop.orders` outside `public`.
+/// A part with a dot or a quote is in quotes, so that two tables never have one name.
+pub fn shown_table(schema: &str, name: &str) -> String {
+    let part = |part: &str| {
+        if part.contains(['.', '"']) {
+            identifier(part)
+        } else {
+            part.to_string()
+        }
+    };
+    if schema == "public" {
+        part(name)
+    } else {
+        format!("{}.{}", part(schema), part(name))
+    }
+}
+
+/// True when `stated`, the name in a type, is the table `seen`, a name of [`shown_table`]. SQL
+/// reads a name with no quotes in lower case, and a type can also have it as the catalog does:
+/// `Orders` is `orders` or `Orders`, and `"Orders"` is only `Orders`. A name with no schema is in
+/// `public`.
 pub fn same_table(stated: &str, seen: &str) -> bool {
     let Some(parts) = name_parts(stated) else {
         return false;
     };
     match parts.as_slice() {
-        [name] => name
+        [names] => names.iter().any(|name| shown_table("public", name) == seen),
+        [schemas, names] => schemas
             .iter()
-            .any(|name| name == seen || format!("public.{name}") == seen),
-        [schemas, names] => schemas.iter().any(|schema| {
-            names.iter().any(|name| {
-                (schema == "public" && name == seen) || format!("{schema}.{name}") == seen
-            })
-        }),
+            .any(|schema| names.iter().any(|name| shown_table(schema, name) == seen)),
         _ => false,
     }
 }
@@ -279,7 +293,7 @@ mod tests {
             (r#""orders""#, "orders", true),
             (r#""PUBLIC".orders"#, "orders", false),
             (r#""Shop"."Order Lines""#, "Shop.Order Lines", true),
-            (r#""a""b""#, r#"a"b"#, true),
+            (r#""a""b""#, r#""a""b""#, true),
             // Not a name.
             ("", "", false),
             ("orders.", "orders", false),
@@ -288,11 +302,28 @@ mod tests {
             (r#""orders"x"#, "orders", false),
             ("shop.public.orders", "orders", false),
             // A dot in the name.
-            (r#""pg_toast.x""#, "public.pg_toast.x", true),
-            (r#"public."pg_toast.x""#, "public.pg_toast.x", true),
-            ("pg_toast.x", "public.pg_toast.x", false),
+            (r#""pg_toast.x""#, r#""pg_toast.x""#, true),
+            (r#"public."pg_toast.x""#, r#""pg_toast.x""#, true),
+            ("pg_toast.x", r#""pg_toast.x""#, false),
+            (r#""a.b".c"#, r#""a.b".c"#, true),
+            (r#""a.b".c"#, r#"a."b.c""#, false),
+            (r#"a."b.c""#, r#""a.b".c"#, false),
         ] {
             assert_eq!(same_table(stated, seen), same, "{stated:?} {seen:?}");
+        }
+    }
+
+    #[test]
+    fn two_tables_never_have_one_name() {
+        for (schema, name, shown) in [
+            ("public", "orders", "orders"),
+            ("shop", "Order Lines", "shop.Order Lines"),
+            ("public", "shop.orders", r#""shop.orders""#),
+            ("a.b", "c", r#""a.b".c"#),
+            ("a", "b.c", r#"a."b.c""#),
+            (r#""a"#, r#"b".c"#, r#""""a"."b"".c""#),
+        ] {
+            assert_eq!(shown_table(schema, name), shown);
         }
     }
 
@@ -303,8 +334,9 @@ mod tests {
             ("write", "pg_catalog.pg_largeobject", false),
             ("delete", "pg_toast.pg_toast_1", true),
             ("delete", "orders", false),
-            // The table "pg_toast.x" of `public`.
-            ("delete", "public.pg_toast.x", false),
+            // The table "pg_toast.x" of `public`, and a table of the schema "information_schema.x".
+            ("delete", r#""pg_toast.x""#, false),
+            ("read", r#""information_schema.x".t"#, false),
         ] {
             assert_eq!(not_listed_table(access, table), own, "{access} {table}");
         }

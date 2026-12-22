@@ -29,6 +29,7 @@ use serde_json::Value;
 
 use super::admin::{Copied, Row, identifier};
 use super::sql::{Name, called};
+use crate::fx::databases::shown_table;
 use crate::fx::run::DbTable;
 
 /// Each relation that is not of the server itself and not temporary, and the
@@ -116,13 +117,8 @@ impl Relation {
         ))
     }
 
-    /// `orders`, or `schema.table` outside `public`, and in it when the name has a dot.
     fn shown(&self) -> String {
-        if self.schema == "public" && !self.name.contains('.') {
-            self.name.clone()
-        } else {
-            format!("{}.{}", self.schema, self.name)
-        }
+        shown_table(&self.schema, &self.name)
     }
 
     /// Its name in SQL.
@@ -228,7 +224,7 @@ impl Snapshot {
 pub struct Tables(BTreeMap<(Access, String), Rows>);
 
 /// None: a statement that can change the table ran, and it found no row.
-type Rows = Option<u64>;
+pub type Rows = Option<u64>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Access {
@@ -344,36 +340,47 @@ impl Tables {
     }
 
     /// Adds the tables of `plans`. `merges` says if a `MERGE` can write, and if it can delete.
+    /// Gives the ones that no snapshot has.
     pub fn planned(
         &mut self,
         before: &Snapshot,
         after: &Snapshot,
         plans: &Plans,
         merges: impl Fn(i64) -> [bool; 2],
-    ) {
-        // None: a table of the server, or a temporary one.
-        let shown = |(schema, name): &Table| {
-            before
-                .named(schema, name)
-                .or_else(|| after.named(schema, name))
-        };
-        for (table, rows) in &plans.reads {
-            if let Some(shown) = shown(table) {
-                self.add(Access::Read, shown, *rows);
-            }
-        }
-        for (access, table) in &plans.changes {
-            if let Some(shown) = shown(table) {
-                self.tried(*access, shown);
-            }
-        }
+    ) -> Vec<(Access, Table, Rows)> {
+        let reads = plans.reads.iter();
+        let mut all: Vec<(Access, Table, Rows)> = reads
+            .map(|(table, rows)| (Access::Read, table.clone(), Some(*rows)))
+            .collect();
+        let changes = plans.changes.iter();
+        all.extend(changes.map(|(access, table)| (*access, table.clone(), None)));
         for (id, table) in &plans.merges {
             let [writes, deletes] = merges(*id);
             for (access, does) in [(Access::Write, writes), (Access::Delete, deletes)] {
-                if does && let Some(shown) = shown(table) {
-                    self.tried(access, shown);
+                if does {
+                    all.push((access, table.clone(), None));
                 }
             }
+        }
+        all.retain(|(access, (schema, name), rows)| {
+            let known = before
+                .named(schema, name)
+                .or_else(|| after.named(schema, name));
+            // The tables of the server, and the temporary ones. No other schema starts with `pg_`.
+            let own = schema.starts_with("pg_") || schema == "information_schema";
+            let missing = known.is_none() && !own;
+            if let Some(table) = known {
+                self.planned_one(*access, table, *rows);
+            }
+            missing
+        });
+        all
+    }
+
+    pub fn planned_one(&mut self, access: Access, table: String, rows: Rows) {
+        match rows {
+            Some(rows) => self.add(access, table, rows),
+            None => self.tried(access, table),
         }
     }
 
@@ -439,13 +446,13 @@ pub fn scanned_unseen(before: &Snapshot, after: &Snapshot, plans: &Plans, tables
 }
 
 /// A table of a plan: its schema and its name.
-type Table = (String, String);
+pub type Table = (String, String);
 
 /// The plans of the statements of a step.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Plans {
     /// The rows that the statements read of each table.
-    reads: BTreeMap<Table, u64>,
+    pub reads: BTreeMap<Table, u64>,
     /// The tables that they change, also with no row.
     changes: BTreeSet<(Access, Table)>,
     /// The tables of each `MERGE`, with the id of its statement.
@@ -891,7 +898,7 @@ mod tests {
     #[test]
     fn a_name_with_a_dot_is_no_schema() {
         let mut x = table(1, "pg_toast.x");
-        assert_eq!(x.shown(), "public.pg_toast.x");
+        assert_eq!(x.shown(), r#""pg_toast.x""#);
         x.name = "orders".into();
         assert_eq!(x.shown(), "orders");
         x.schema = "shop".into();
@@ -1036,6 +1043,26 @@ mod tests {
         plan["Target Tables"] =
             json!([{ "Schema": "public", "Relation Name": "days_low", "Alias": "days_1" }]);
         assert_eq!(reads(&top(plan)), []);
+    }
+
+    /// The step made it and dropped it, and its plans name it.
+    #[test]
+    fn a_table_that_no_snapshot_has_is_missing() {
+        let read = |schema: &str| {
+            let mut plan = scan("gone", "gone", 2, 1);
+            plan["Schema"] = json!(schema);
+            let (none, mut tables) = (snapshot(&[]), Tables::default());
+            let missing = tables.planned(&none, &none, &top(plan), |_| [false, false]);
+            assert_eq!(shown(tables), [""; 0]);
+            missing
+        };
+        for schema in ["public", "shop"] {
+            let table = (schema.to_string(), "gone".to_string());
+            assert_eq!(read(schema), [(Access::Read, table, Some(2))]);
+        }
+        for own in ["pg_temp", "pg_catalog", "information_schema"] {
+            assert!(read(own).is_empty(), "{own}");
+        }
     }
 
     /// Also when it finds no row: the counters say nothing then.

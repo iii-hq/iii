@@ -836,7 +836,7 @@ fn a_table_of_many_databases_is_seen_when_the_check_sees_each_one() {
 /// What `orders-pg` does on a real Postgres, in a container. With no container tool, `node` says
 /// that it skipped the tests.
 #[test]
-#[ignore = "needs node, npm, the network, and docker or podman"]
+#[ignore = "needs node 22.18 or later, npm, the network, and docker or podman"]
 fn the_attacks_on_a_real_postgres() {
     let status = std::process::Command::new("node")
         .args(["--test", "attacks.test.mjs"])

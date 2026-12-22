@@ -983,7 +983,8 @@ A file has at most 4 fixtures. Each key is required.
   before the workers start. A case that fills it stops the check with an error. Only the worker under
   test reaches them. In a jail the check stops with an error: Postgres does not run as root, and a jail has
   no other user.
-- The cases run in file order on the same data: a case sees what the cases before it changed. A case
+- The cases run on the same data, in file order and grouped by function: a case sees what the cases that
+  ran before it changed. For the cases `a` 1, `b` 1, `a` 2 the order is `a` 1, `a` 2, `b` 1. A case
   with `mocks` runs two times, in this file first with them and then without them. Both runs are on
   the same rows: an `INSERT` with a fixed key fails the second time.
 - Between two runs the server answers nothing: a statement that the worker sends then waits for the
@@ -1039,6 +1040,7 @@ What the check does with a table that the database saw, and with a type on a tab
 - What the worker does when it starts is an effect of the start, as a file is, and needs its type there.
 - The name in a type is the name in SQL, with its schema when it is not `public`: `orders`,
   `shop.orders`. `Orders` is the table `orders` or `Orders`; `"Orders"` is only `Orders`.
+  A name with a dot needs quotes: `"a.b"`, `shop."a.b"`.
 
 The server lists each statement that it runs, also the ones in a function or a trigger. The login of the
 worker cannot turn the list off. The check must explain each one:
@@ -1058,8 +1060,8 @@ Nothing explains these, and the function is at most `declared`:
   `NOTIFY`, `VACUUM`, `REFRESH`, and so on. A worker that changes its tables when it starts gets this for
   each function: `setup` is the place for its migrations.
 - A statement that ended with another error, also with one that a trigger raises, or that still runs or
-  has an open transaction 3 s after the case ended: its plan is not there. The next case then also
-  has what the check could not explain in that transaction.
+  has an open transaction 3 s after the case ended: its plan is not there. The function of the next
+  case is then at most `declared` too: a change that the case shows can be of that transaction.
 - A cursor that a `ROLLBACK` ends before a `CLOSE`: the server writes no plan.
 - `DROP TABLE ... CASCADE`, and a `TRUNCATE`, `COPY`, `CREATE INDEX`, or `DROP TABLE` that names a table
   with no schema when two schemas have one with that name.

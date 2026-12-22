@@ -275,8 +275,8 @@ struct Database {
     /// counters come later.
     named: BTreeSet<(String, String)>,
     /// What nothing explained in the last step, when it ended in a transaction: this one can have
-    /// the rest of it, as the plan of a cursor.
-    open: BTreeSet<String>,
+    /// the rest of it, as the plan of a cursor or the rows that it deleted. None: it ended in none.
+    open: Option<BTreeSet<String>>,
     /// [`BLIND`] at the end of the last step.
     blind: BTreeSet<String>,
 }
@@ -461,7 +461,9 @@ fn head(dir: &str, port: u16, fixture: &Fixture) -> String {
 }
 
 /// The setup file with no `\\restrict` of a dump. `pg_dump` writes these two lines so that psql
-/// takes no command from the text between them, and the check does the same for each file.
+/// takes no command from the text between them, and the check does the same for each file. The
+/// first one is after the comment at the top of the dump: at any other place, a line like it can be
+/// in a string.
 fn plain_sql(sql: &str) -> String {
     let word = |line: &'_ str, command: &str| -> Option<String> {
         let word = line.trim_end().strip_prefix(command)?.trim_start();
@@ -469,13 +471,20 @@ fn plain_sql(sql: &str) -> String {
         is_word.then(|| word.to_string())
     };
     let mut key: Option<String> = None;
+    let mut top = true;
     let lines = sql.split('\n').map(|line| match &key {
         None => {
-            key = word(line, "\\restrict ");
+            if top {
+                key = word(line, "\\restrict ");
+            }
+            if !line.trim().is_empty() {
+                top = line.starts_with("--");
+            }
             if key.is_some() { "" } else { line }
         }
         Some(open) if word(line, "\\unrestrict ").as_ref() == Some(open) => {
             key = None;
+            top = true;
             ""
         }
         Some(_) => line,
@@ -606,7 +615,7 @@ impl Database {
             log: format!("{}/log/server.json", folder(number)),
             log_at: 0,
             named: BTreeSet::new(),
-            open: BTreeSet::new(),
+            open: None,
             blind: BTreeSet::new(),
         };
         database.last = database.snapshot().await.map_err(|none| match none {
@@ -701,9 +710,12 @@ impl Database {
             blind: &all_blind,
         };
         let mut unexplained = ledger::explain(&self.ledger, &page, &step, &mut tables);
-        unexplained.append(&mut self.open);
+        if let Some(mut open) = self.open.take() {
+            unexplained.append(&mut open);
+            unexplained.insert("the end of what an earlier call left open".into());
+        }
         if !settled || after.is_none() {
-            self.open = unexplained.clone();
+            self.open = Some(unexplained.clone());
             unexplained.insert("a statement or a transaction that did not end".into());
         }
         let seen = DbSeen {
@@ -947,8 +959,17 @@ mod tests {
             plain_sql(dump),
             "-- a dump\n\nCOPY t FROM stdin;\n\\restrict x\n\\unrestrict x\n\\.\n\nEND"
         );
+        // Two dumps in one file.
+        assert_eq!(
+            plain_sql(
+                "\n\\restrict a\nA;\n\\unrestrict a\n\n--\n\n\\restrict b\nB;\n\\unrestrict b"
+            ),
+            "\n\nA;\n\n\n--\n\n\nB;\n"
+        );
         for kept in [
             "\\unrestrict a\n\\! id",
+            // In a string.
+            "SELECT $$\n\\restrict a\nb\n\\unrestrict a\n$$;",
             "\\restrict `id`",
             "\\restrict",
             "SELECT 1;\r\n",

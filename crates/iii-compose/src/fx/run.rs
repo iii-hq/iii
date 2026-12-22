@@ -929,12 +929,13 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                         judge(types, &own, &seen_of(&itself, &is_mine), ran.as_ref());
                     add_seen(&mut data.seen, &judged, types);
                     data.ran.extend(active);
-                    used = step.used.clone();
                     // The two runs of a case with mocks are compared also when refused.
-                    if !with_mocks {
-                        before = ran.clone();
+                    if with_mocks {
+                        used = step.used.clone();
+                        after = ran;
+                    } else {
+                        before = ran;
                     }
-                    after = ran;
                     continue;
                 }
                 let (judged, active) = judge(types, &own, &seen, ran.as_ref());
@@ -1872,26 +1873,34 @@ mod tests {
 
     #[test]
     fn a_refused_case_with_mocks_compares_its_two_runs() {
-        let steps = |second: &[u32]| {
-            let run = |lines: &[u32]| Step {
-                snapshot: ran(lines),
-                used: vec![0],
-                ..failed(&[], true)
-            };
-            vec![run(&[24]), run(second), step(&[]), step(&[])]
+        let run = |lines: &[u32], used: &[usize]| Step {
+            snapshot: ran(lines),
+            used: used.to_vec(),
+            ..failed(&[], true)
         };
-        for (second, lines, warnings) in [(&[24, 25][..], 1, 0), (&[24], 0, 1)] {
+        for (second, lines, warnings, databases) in [
+            (&[24, 25][..], 1, 0, false),
+            (&[24], 0, 1, false),
+            (&[24, 25], 1, 0, true),
+            (&[24], 0, 1, true),
+        ] {
             let (mut plan, mut observed) = recorded(&["w::a"], Step::default(), vec![]);
+            // With a test database, the run with the mocks is the first one.
+            plan.databases = databases;
+            let mut steps = vec![run(&[24], &[]), run(second, &[0]), step(&[]), step(&[])];
+            if databases {
+                steps.swap(0, 1);
+            }
             plan.cases[0].mocks = vec![obj(r#"{"type": "tcp", "host": "db", "port": 1}"#)];
             observed.cases = plan.cases.clone();
             observed.runs = [
-                ("w::a", false),
-                ("w::a", true),
+                ("w::a", databases),
+                ("w::a", !databases),
                 ("w::b", false),
                 ("w::c", false),
             ]
             .into_iter()
-            .zip(steps(second))
+            .zip(steps)
             .map(|((id, with_mocks), step)| Recorded {
                 function: id.into(),
                 case: id.into(),
@@ -1903,7 +1912,8 @@ mod tests {
                 .expect("run");
             let function = &run.functions["w::a"];
             let mocks = function.mocks.as_ref().expect("mocks");
-            assert_eq!(mocks.new_lines.len(), lines);
+            assert_eq!(mocks.new_lines.len(), lines, "{second:?} {databases}");
+            assert_eq!(mocks.used, 1);
             assert_eq!(function.warnings.len(), warnings, "{:?}", function.warnings);
         }
     }

@@ -1225,6 +1225,14 @@ impl Target {
             interfaces,
         );
         let (source, warnings) = super::source::source_of(&self.folder)?;
+        // The grades are of the text that `setup` runs: it was read before.
+        for (name, hash) in super::source::setups_of(&self.cases.fixtures) {
+            if source.get(&name).and_then(Json::as_str) != Some(&hash) {
+                return Err(bad(format!(
+                    "the setup file {name} changed while the check read the worker. Run the check again."
+                )));
+            }
+        }
         plan.source = Some(source);
         plan.warnings = warnings;
         plan.warnings.extend(self.stale_library(reads));
@@ -2274,6 +2282,18 @@ mod tests {
         let read = read_cases(&tree.path("w"), "w").expect("cases");
         assert_eq!(read.fixtures[0].sql, "create table t ();");
         assert!(read.destinations.is_empty());
+
+        // The hash in `source` is of the text that the check runs.
+        tree.write("w/iii.worker.yaml", NODE);
+        let target = read_target("w", &tree.path(""), None).expect("a target");
+        let plan = |target: &Target| target.plan(&[], &IndexMap::new());
+        let source = plan(&target).expect("a plan").source.expect("a source");
+        assert!(source.contains_key("cases/a.sql"));
+        tree.write("w/cases/a.sql", "create table u ();");
+        assert_eq!(
+            refused(plan(&target)),
+            "the setup file cases/a.sql changed while the check read the worker. Run the check again."
+        );
     }
 
     #[test]

@@ -31,11 +31,14 @@ export async function pgPrepared({ id }: Id) {
 
 export async function pgCursor() {
   const client = await db.connect()
-  const rows = client.query(new Cursor('SELECT * FROM orders'))
-  const some = await rows.read(3) satisfies Fx<Read<Orders>>
-  await rows.close()
-  client.release()
-  return { some: some.length }
+  try {
+    const rows = client.query(new Cursor('SELECT * FROM orders'))
+    const some = await rows.read(3) satisfies Fx<Read<Orders>>
+    await rows.close()
+    return { some: some.length }
+  } finally {
+    client.release()
+  }
 }
 
 export async function pgPut({ id }: Id) {
@@ -51,14 +54,19 @@ export async function pgUpsert({ id }: Id) {
   return { id }
 }
 
-/** Two tables in a transaction. */
+/** Two tables in a transaction. After an error the pool closes the connection: the server rolls back. */
 export async function pgBuy({ id }: Id) {
   const client = await db.connect()
-  await client.query('BEGIN')
-  await client.query('UPDATE orders SET qty = qty + 1 WHERE id = $1', [id]) satisfies Fx<Write<Orders>>
-  await client.query('UPDATE stock SET qty = qty - 1 WHERE item = $1', ['tea']) satisfies Fx<Write<Stock>>
-  await client.query('COMMIT')
-  client.release()
+  let done = false
+  try {
+    await client.query('BEGIN')
+    await client.query('UPDATE orders SET qty = qty + 1 WHERE id = $1', [id]) satisfies Fx<Write<Orders>>
+    await client.query('UPDATE stock SET qty = qty - 1 WHERE item = $1', ['tea']) satisfies Fx<Write<Stock>>
+    await client.query('COMMIT')
+    done = true
+  } finally {
+    client.release(!done)
+  }
   return { id }
 }
 

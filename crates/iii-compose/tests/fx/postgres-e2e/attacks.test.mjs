@@ -4,6 +4,7 @@
 //
 //   node --test attacks.test.mjs
 //
+// It needs Node 22.18 or later: the worker is TypeScript, and `node` runs it with no build.
 // It starts the server in a container of `docker` or `podman`, and installs `pg` in a copy of
 // the worker. With PG_ADDRESS=<host:port> and PGPASSWORD it uses that empty server.
 import assert from 'node:assert/strict'
@@ -15,6 +16,10 @@ import { join } from 'node:path'
 import { after, before, beforeEach, test } from 'node:test'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
+
+if (!process.features.typescript) {
+  throw new Error(`Node ${process.versions.node} does not run TypeScript: use Node 22.18 or later`)
+}
 
 // 17.12, for amd64 and arm64.
 const IMAGE = 'postgres@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0'
