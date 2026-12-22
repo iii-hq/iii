@@ -36,7 +36,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::lang::Lang;
-use crate::source::SKIP;
+use crate::source::{skipped_for_rust, skipped_name, third_party};
 
 /// The most path dependencies that the scan reads for one worker.
 pub const MOST_DEPENDENCIES: usize = 64;
@@ -194,7 +194,11 @@ pub(crate) fn file_in(dir: &Path, name: &str, repository: &Path) -> Option<PathB
 pub(crate) fn skipped(prefix: &str) -> bool {
     prefix
         .split('/')
-        .any(|part| SKIP.contains(&part) || (part.starts_with('.') && part != ".."))
+        .any(|part| skipped_name(part) || hidden(part))
+}
+
+fn hidden(part: &str) -> bool {
+    part.starts_with('.') && part != ".."
 }
 
 fn read_toml(path: &Path) -> Result<toml::Table> {
@@ -394,7 +398,11 @@ fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Found> {
             uses.entry(dir.clone()).or_default().push(real.clone());
             let prefix = relative(&worker, &real);
             // Vendored code (`vendor/`, ...) is third-party code, as a registry crate: not read.
-            if skipped(&prefix) {
+            // A crate in `tests/` is read: `[dependencies]` says that it is in the worker.
+            if prefix
+                .split('/')
+                .any(|part| third_party(part) || hidden(part))
+            {
                 continue;
             }
             // A package of `fx::generate` is known wherever it is: its manifest only is read.
@@ -451,7 +459,7 @@ fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Found> {
             if package.is_some_and(|name| SDK_PACKAGES.contains(&name)) {
                 continue;
             }
-            if real.starts_with(&worker) {
+            if real.starts_with(&worker) && !skipped_for_rust(prefix.split('/')) {
                 // In the worker folder: the scan reads its code with the worker's.
                 inner.push(real.clone());
                 todo.push_back(real);

@@ -86,6 +86,8 @@ struct Rename {
     scope: (usize, usize),
     /// In a module: another file can import it.
     shared: bool,
+    /// `extern crate path as name`: a name of each module.
+    everywhere: bool,
     path: Vec<String>,
     /// The names of the code of the worker that it can be, and whether each one
     /// is sure. None for a crate that the scan does not read.
@@ -120,7 +122,7 @@ impl Renames {
         for &(file, root) in roots {
             for node in root.walk() {
                 if !node.is(&["use_declaration", "extern_crate_declaration"])
-                    || crate::scan::in_tests(node)
+                    || crate::source::in_test_code(node)
                 {
                     continue;
                 }
@@ -136,6 +138,7 @@ impl Renames {
                         file,
                         scope: (scope.start(), scope.end()),
                         shared: scope.kind() != "block",
+                        everywhere: node.kind() == "extern_crate_declaration",
                         path,
                         names: HashMap::new(),
                     });
@@ -244,18 +247,25 @@ impl Renames {
         }
         match self.named(node, name) {
             Name::Import(path, scope) => {
-                let own = (all.iter()).find(|r| r.file == file && r.scope == scope);
-                match own {
-                    Some(own) if own.names.is_empty() => Some(Renamed::Foreign),
-                    Some(own) => {
-                        let names = own.names.iter().map(|(n, sure)| (n.clone(), *sure));
-                        Some(Renamed::To(names.collect()))
-                    }
-                    None if self.is_local(&path) => shared(),
-                    None => Some(Renamed::Foreign),
+                // More than one of them: each has its `#[cfg]`.
+                let own = all.iter().filter(|r| r.file == file && r.scope == scope);
+                let own: Vec<&Rename> = own.collect();
+                if own.is_empty() {
+                    return match self.is_local(&path) {
+                        true => shared(),
+                        false => Some(Renamed::Foreign),
+                    };
+                }
+                let one = own.len() == 1;
+                let names = own.iter().flat_map(|r| r.names.iter());
+                let names: Vec<_> = names.map(|(n, sure)| (n.clone(), *sure && one)).collect();
+                match names.is_empty() {
+                    true => Some(Renamed::Foreign),
+                    false => Some(Renamed::To(names)),
                 }
             }
             Name::Globs(globs) if globs.iter().any(|glob| self.is_local(glob)) => shared(),
+            Name::Globs(_) if all.iter().any(|rename| rename.everywhere) => shared(),
             Name::Item | Name::Globs(_) => None,
         }
     }

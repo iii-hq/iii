@@ -1313,12 +1313,12 @@ impl Reload {{
         ),
         (
             "a file with the name of a test",
-            Says::Unread,
+            Says::Found,
             with(case("mod load_test;", &format!("{first} let reload = load_test::build();"), ""), "w/src/load_test.rs", build),
         ),
         (
-            "a folder that the scan skips",
-            Says::Unread,
+            "a folder with the name of the examples",
+            Says::Found,
             with(case("mod examples;", &format!("{first} let reload = examples::build();"), ""), "w/src/examples/mod.rs", build),
         ),
         (

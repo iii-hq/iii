@@ -11,8 +11,8 @@
 //! no name that the handler has. The scan reads the value of `h`, and the
 //! arguments of each caller. Where it cannot, the handler is unread.
 //!
-//! A value that can hold a function, as `ctx` with `ctx.save`, is not read: a
-//! call through a field has its own answer (see [`Scanner::held_code`]).
+//! A value of a struct of the worker, as `ctx` with `ctx.save`, is not read: the
+//! code that reads the field has its own answer (see [`super::kept`]).
 
 use super::*;
 
@@ -68,6 +68,11 @@ impl<'a> Search<'_, 'a> {
         if is_called(node) {
             return self.variable(file, node, binding);
         }
+        // A struct of the worker: the code that reads its fields has the answer.
+        let of_struct = |owner: String| !self.types.structs_named(&owner).is_empty();
+        if !given && self.owner(file, node, 8).is_some_and(of_struct) {
+            return Some(());
+        }
         let at = binding.at();
         let source = match binding {
             Binding::Value(source) | Binding::Part(source) => source,
@@ -91,15 +96,17 @@ impl<'a> Search<'_, 'a> {
                     for (from, argument) in self.arguments(file, parameter)? {
                         self.taken(from, argument, true)?;
                     }
+                } else if of_type == Function::Maybe {
+                    // `h: other_crate::Callback`, made of a function of the worker
+                    self.evidence(file, node, 5);
                 }
                 return Some(());
             }
         };
-        let before = self.code.len();
         self.taken(file, source, given)?;
-        let Some(later) = later_values(enclosing_item(node)?, &node.text()) else {
+        let Some(later) = self.later_values(node, at) else {
             // Something can put another function in it.
-            return (!given && self.code.len() == before).then_some(());
+            return None;
         };
         for value in later {
             // The walk of the handler reads the ones in it, and `d` of another
@@ -138,6 +145,9 @@ impl<'a> Search<'_, 'a> {
     /// `save`, `SAVE` and `make(x)`. The names in the handler itself are in the
     /// reach of the function already.
     fn taken_item(&mut self, file: usize, node: N<'a>, value: N<'a>, given: bool) -> Option<()> {
+        if self.unsure(file, node) {
+            return None;
+        }
         for (_, item) in self.constants(file, node) {
             let written = item.field("type")?;
             let of_type = self.types.function(written, item, &mut HashSet::new());
@@ -259,7 +269,7 @@ fn changed(value: N) -> Option<N> {
 }
 
 /// `node` is a closure of `value`, or is in one.
-fn in_closure(node: Option<N>, value: N) -> bool {
+pub(super) fn in_closure(node: Option<N>, value: N) -> bool {
     let mut up = node.filter(|n| within(*n, value));
     while let Some(n) = up {
         if n.kind() == "closure_expression" {
@@ -271,7 +281,7 @@ fn in_closure(node: Option<N>, value: N) -> bool {
 }
 
 /// `node`, or its clone, is the value of a field of a struct expression.
-fn in_struct(node: N) -> bool {
+pub(super) fn in_struct(node: N) -> bool {
     let mut node = node;
     while let Some(parent) = node.parent() {
         node = match parent.kind() {

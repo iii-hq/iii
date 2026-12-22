@@ -15,6 +15,7 @@ use anyhow::{Context, Result, anyhow};
 use sha2::{Digest, Sha256};
 use tree_sitter::{Language, Node, Parser, Tree};
 
+use crate::access::{Named, ends_with_path, is_root};
 use crate::deps::Dependency;
 use crate::lang::Lang;
 use crate::tree::{N, text};
@@ -45,8 +46,8 @@ pub fn language_of(suffix: &str) -> Option<(&'static str, Language)> {
     Some((language, Language::new(grammar)))
 }
 
-/// A folder or a file of one of these names is not the worker's source.
-pub(crate) const SKIP: [&str; 13] = [
+/// Folders with no code of the worker: packages, build output, files of a tool.
+const OTHERS: [&str; 7] = [
     "node_modules",
     "target",
     ".git",
@@ -54,23 +55,42 @@ pub(crate) const SKIP: [&str; 13] = [
     "__pycache__",
     "dist",
     "vendor",
-    "tests",
-    "test",
-    "__tests__",
-    "e2e",
-    "benches",
-    "examples",
 ];
-const TEST_FILE: [&str; 8] = [
-    ".test.ts",
-    ".test.js",
-    ".spec.ts",
-    ".spec.js",
-    "_test.go",
-    "_test.py",
-    "_tests.rs",
-    "_test.rs",
-];
+/// Folders of tests. In `src` of a Rust package, only the code says what is a test.
+const TESTS: [&str; 6] = ["tests", "test", "__tests__", "e2e", "benches", "examples"];
+
+/// A folder of this name has third-party code or no code.
+pub(crate) fn third_party(name: &str) -> bool {
+    OTHERS.contains(&name)
+}
+
+/// A folder of this name is not the worker's source, in a language that is not Rust.
+pub(crate) fn skipped_name(name: &str) -> bool {
+    third_party(name) || TESTS.contains(&name)
+}
+
+/// The folder with these parts, from the root of the worker, has no Rust code
+/// of the worker that the walk finds: a folder of tests counts out of `src`.
+pub(crate) fn skipped_for_rust<'a>(parts: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut in_src = false;
+    parts.into_iter().any(|part| {
+        in_src |= part == "src";
+        third_party(part) || !in_src && TESTS.contains(&part)
+    })
+}
+
+/// A file of tests by its name: the names that the test tools of the language
+/// read. Rust has none: `src/handlers/test_connection.rs` is a handler.
+fn test_file(language: &str, name: &str) -> bool {
+    match language {
+        "javascript" => [".test.ts", ".test.js", ".spec.ts", ".spec.js"]
+            .iter()
+            .any(|end| name.ends_with(end)),
+        "python" => name.starts_with("test_") || name.ends_with("_test.py"),
+        "go" => name.ends_with("_test.go"),
+        _ => false,
+    }
+}
 
 /// A file of the worker that the scan reads, parsed.
 pub struct Source {
@@ -147,10 +167,16 @@ pub(crate) fn generated(code: &[u8]) -> bool {
 }
 
 /// Every path under `folder`, as Python's `folder.rglob("*")` lists them: it does
-/// not go into a link to a folder. The folders that the scan skips are not read.
-/// A folder or an entry that it cannot read is an error, as a file is. A
-/// folder below `folder` with a file of `packages` (another package) is not read.
-fn files_under(folder: &Path, packages: &[&str], out: &mut Vec<PathBuf>) -> Result<()> {
+/// not go into a link to a folder. The folders that the scan skips are not read;
+/// a folder of tests in `src` is read, for its Rust files. A folder or an entry
+/// that it cannot read is an error, as a file is. A folder below `folder` with
+/// a file of `packages` (another package) is not read.
+fn files_under(
+    folder: &Path,
+    in_src: bool,
+    packages: &[&str],
+    out: &mut Vec<PathBuf>,
+) -> Result<()> {
     let entries =
         fs::read_dir(folder).with_context(|| format!("read the folder {}", folder.display()))?;
     for entry in entries {
@@ -161,11 +187,12 @@ fn files_under(folder: &Path, packages: &[&str], out: &mut Vec<PathBuf>) -> Resu
             .file_type()
             .with_context(|| format!("read {}", path.display()))?;
         if kind.is_dir() {
-            if !SKIP.contains(&name.as_str())
+            if !third_party(&name)
+                && (in_src || !TESTS.contains(&name.as_str()))
                 && !name.starts_with('.')
                 && !packages.iter().any(|file| path.join(file).exists())
             {
-                files_under(&path, packages, out)?;
+                files_under(&path, in_src || name == "src", packages, out)?;
             }
         } else {
             out.push(path);
@@ -177,6 +204,7 @@ fn files_under(folder: &Path, packages: &[&str], out: &mut Vec<PathBuf>) -> Resu
 /// The source files of a worker folder that the scan reads, in the order of their
 /// paths: each file with a suffix of [`LANGUAGES`], without the tests, the hidden
 /// files and folders, the dependencies, and the modules that the generator wrote.
+/// What is a test in Rust: see [`follow_modules`].
 pub fn sources(folder: &Path) -> Result<Vec<Source>> {
     read_sources(folder, &[], &|_, _| true)
 }
@@ -228,55 +256,200 @@ fn read_sources(
         _ => return Ok(Vec::new()),
     }
     let mut paths = Vec::new();
-    files_under(folder, packages, &mut paths)?;
-    // Python sorts the paths by their parts, as `Path` does.
-    paths.sort();
+    files_under(folder, false, packages, &mut paths)?;
     let mut out = Vec::new();
     for path in paths {
         let relative = path.strip_prefix(folder).unwrap_or(&path);
-        let parts: Vec<String> = relative
-            .components()
-            .map(|part| part.as_os_str().to_string_lossy().into_owned())
-            .collect();
-        let file_name = parts.last().cloned().unwrap_or_default();
-        if !path.is_file() || parts.iter().any(|part| SKIP.contains(&part.as_str())) {
-            continue;
-        }
-        let Some((language, grammar)) = language_of(suffix(&file_name)) else {
+        let parts = parts_of(relative);
+        let Some((name, folders)) = parts.split_last() else {
             continue;
         };
-        if file_name.starts_with("zz_iii_fx_")
-            || TEST_FILE.iter().any(|end| file_name.ends_with(end))
-            || file_name.starts_with("test_")
-        {
+        let Some((language, _)) = language_of(suffix(name)) else {
+            continue;
+        };
+        let folders = || folders.iter().map(String::as_str);
+        let skipped = match language {
+            "rust" => skipped_for_rust(folders()),
+            _ => folders().any(skipped_name) || name.starts_with("zz_iii_fx_"),
+        };
+        if skipped || test_file(language, name) || !path.is_file() {
             continue;
         }
         if parts.iter().any(|part| part.starts_with('.')) {
             continue; // a hidden file or folder: a temp copy of an editor, or the files of a tool
         }
-        if !keep(&parts, &path) {
+        if keep(&parts, &path) {
+            out.extend(parsed(path, parts.join("/"))?);
+        }
+    }
+    follow_modules(folder, keep, &mut out)?;
+    // Python sorts the paths by their parts, as `Path` does.
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(out)
+}
+
+fn parts_of(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// The file `path`, parsed; None for one that the generator wrote.
+fn parsed(path: PathBuf, name: String) -> Result<Option<Source>> {
+    let Some((language, grammar)) = language_of(suffix(&name)) else {
+        return Ok(None);
+    };
+    let code = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+    if generated(&code) {
+        return Ok(None); // a module of bindings, which the generator wrote
+    }
+    let mut parser = Parser::new();
+    parser
+        .set_language(&grammar)
+        .with_context(|| format!("the grammar of {}", path.display()))?;
+    let tree = parser
+        .parse(&code, None)
+        .ok_or_else(|| anyhow!("tree-sitter did not parse {}", path.display()))?;
+    Ok(Some(Source {
+        path,
+        name,
+        language,
+        code,
+        tree,
+    }))
+}
+
+/// The `mod` items of the Rust files of `out` say what is code of the worker:
+///
+/// - a file that a `mod x;` names is read, also in a folder that the walk
+///   skips: `examples/mod.rs` beside a `main.rs` that is not in `src`;
+/// - a file is a test, and goes out, when each `mod` that names it is
+///   `#[cfg(test)]`, is in a `#[cfg(test)]` module, or is in such a file.
+///
+/// A `mod x;` names each file that it can be (see [`Module::files`]). A file
+/// that no `mod` names stays, and so does one that a macro can name.
+fn follow_modules(
+    folder: &Path,
+    keep: &dyn Fn(&[String], &Path) -> bool,
+    out: &mut Vec<Source>,
+) -> Result<()> {
+    if !out.iter().any(|src| src.language == "rust") {
+        return Ok(());
+    }
+    let real =
+        |path: &Path| fs::canonicalize(path).with_context(|| format!("read {}", path.display()));
+    let root = real(folder)?;
+    let mut read = BTreeSet::new();
+    let mut files: BTreeMap<PathBuf, RustFile> = BTreeMap::new();
+    for src in out.iter().filter(|src| src.language == "rust") {
+        read.insert(real(&src.path)?);
+    }
+    let mut at = 0;
+    while at < out.len() {
+        let src = &out[at];
+        at += 1;
+        if src.language != "rust" {
             continue;
         }
-        let code = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-        if generated(&code) {
-            continue; // a module of bindings, which the generator wrote
+        let top = N::new(src.root(), &src.code);
+        let mut named = Named::default();
+        named.read(top);
+        let mut file = RustFile {
+            of_tests: top
+                .children()
+                .iter()
+                .any(|item| item.kind() == "inner_attribute_item" && test_item(&item.named())),
+            root: is_root(&src.name)
+                || (top.named().iter()).any(|item| {
+                    item.kind() == "function_item" && text(item.field("name")) == "main"
+                }),
+            names: Vec::new(),
+            in_macros: named.in_macros,
+        };
+        let here = src.path.clone();
+        for module in &named.modules {
+            for path in module.on_disk(&here) {
+                let to = real(&path)?;
+                if module.paths.is_empty() && !read.contains(&to) {
+                    let Ok(relative) = to.strip_prefix(&root) else {
+                        continue; // behind a link
+                    };
+                    let parts = parts_of(relative);
+                    let folders = parts.iter().rev().skip(1).rev().map(String::as_str);
+                    if !skipped_for_rust(folders)
+                        || parts.iter().any(|part| part.starts_with('.'))
+                        || !keep(&parts, &to)
+                    {
+                        continue;
+                    }
+                    let Some(src) = parsed(folder.join(relative), parts.join("/"))? else {
+                        continue;
+                    };
+                    out.push(src);
+                    read.insert(to.clone());
+                }
+                file.names.push((to, module.of_tests));
+            }
         }
-        let mut parser = Parser::new();
-        parser
-            .set_language(&grammar)
-            .with_context(|| format!("the grammar of {}", path.display()))?;
-        let tree = parser
-            .parse(&code, None)
-            .ok_or_else(|| anyhow!("tree-sitter did not parse {}", path.display()))?;
-        out.push(Source {
-            name: parts.join("/"),
-            path,
-            language,
-            code,
-            tree,
-        });
+        files.insert(real(&here)?, file);
     }
-    Ok(out)
+    let tests = files_of_tests(&files);
+    if !tests.is_empty() {
+        let mut kept = Vec::new();
+        for src in out.drain(..) {
+            if src.language != "rust" || !tests.contains(&real(&src.path)?) {
+                kept.push(src);
+            }
+        }
+        *out = kept;
+    }
+    Ok(())
+}
+
+/// What a Rust file says of itself and of the files of its modules.
+struct RustFile {
+    /// `#![cfg(test)]`.
+    of_tests: bool,
+    /// Cargo can build it with no `mod`: a crate root, or a file with a `main`.
+    root: bool,
+    /// The files that its `mod` items can be, and if the item is of tests.
+    names: Vec<(PathBuf, bool)>,
+    /// The files that its macros can name, as they are written.
+    in_macros: Vec<String>,
+}
+
+/// The files that only a build of the tests has.
+fn files_of_tests(files: &BTreeMap<PathBuf, RustFile>) -> BTreeSet<&PathBuf> {
+    let mut tests: BTreeSet<&PathBuf> = files
+        .iter()
+        .filter(|(_, file)| file.of_tests)
+        .map(|(path, _)| path)
+        .collect();
+    let mut named_by: BTreeMap<&PathBuf, Vec<(&PathBuf, bool)>> = BTreeMap::new();
+    for (from, file) in files {
+        for (to, of_tests) in file.names.iter().filter(|(to, _)| to != from) {
+            named_by.entry(to).or_default().push((from, *of_tests));
+        }
+    }
+    named_by.retain(|path, _| {
+        files.get(*path).is_some_and(|file| !file.root)
+            && !(files.values().flat_map(|file| &file.in_macros))
+                .any(|name| ends_with_path(&path.to_string_lossy(), name))
+    });
+    loop {
+        let more: Vec<&PathBuf> = named_by
+            .iter()
+            .filter(|(path, by)| {
+                !tests.contains(*path)
+                    && (by.iter()).all(|(from, of_tests)| *of_tests || tests.contains(from))
+            })
+            .map(|(path, _)| *path)
+            .collect();
+        if more.is_empty() {
+            return tests;
+        }
+        tests.extend(more);
+    }
 }
 
 /// The files of a worker folder that the scan reads, each with its SHA-256:
@@ -383,22 +556,41 @@ fn test_item(attributes: &[N]) -> bool {
         let path = a.named().first().map(|p| p.text()).unwrap_or_default();
         path == "test"
             || path.ends_with("::test")
-            || a.text().split_whitespace().collect::<String>() == "cfg(test)"
+            || path == "cfg" && a.field("arguments").is_some_and(|cfg| any_needs_test(cfg))
     })
 }
 
-/// A module of tests: `mod tests`, `mod test`, or `#[cfg(test)]`.
-fn test_module(item: N, attributes: &[N]) -> bool {
-    ["tests", "test"].contains(&text(item.field("name")).as_str()) || test_item(attributes)
+/// One of the predicates of a `cfg`, in `( .. )`, is true only in a build of
+/// the tests: `test`, `all(test, unix)`, `any(test, all(test, unix))`.
+fn any_needs_test(list: N) -> bool {
+    predicates(list).iter().any(|p| needs_test(p))
 }
 
-/// [`test_module`] of a `mod` item, with its attributes.
-pub(crate) fn is_test_module(item: N) -> bool {
-    test_module(item, &attributes(item))
+fn needs_test(predicate: &[N]) -> bool {
+    match predicate {
+        [name] => name.text() == "test",
+        [name, list] if name.text() == "all" => any_needs_test(*list),
+        [name, list] if name.text() == "any" => {
+            let all = predicates(*list);
+            !all.is_empty() && all.iter().all(|p| needs_test(p))
+        }
+        _ => false,
+    }
+}
+
+/// The predicates of `(a, b(c), d = "e")`, each with its tokens.
+fn predicates(list: N) -> Vec<Vec<N>> {
+    let tokens = list.children();
+    let inside = tokens.get(1..tokens.len().saturating_sub(1));
+    (inside.unwrap_or_default())
+        .split(|token| token.kind() == ",")
+        .filter(|tokens| !tokens.is_empty())
+        .map(<[N]>::to_vec)
+        .collect()
 }
 
 /// In a `#[cfg(test)]` module, or in a test function: code that is surely not
-/// in the worker. A `mod tests` with no attribute can be.
+/// in the worker. A `mod tests` with no attribute is in it.
 pub(crate) fn in_test_code(node: N) -> bool {
     let mut up = Some(node);
     while let Some(item) = up {
@@ -500,7 +692,7 @@ fn modules(list: N, dir: &Path, relative: Option<&str>, plain: bool, out: &mut V
             }
             continue;
         }
-        if test_module(item, &attributes) {
+        if test_item(&attributes) {
             continue;
         }
         let name = text(item.field("name"));
@@ -526,7 +718,7 @@ fn in_bodies(item: N, dir: &Path, out: &mut Vec<Next>) {
     for child in item.named() {
         if child.kind() == "mod_item" {
             let attributes = attributes(child);
-            if !test_module(child, &attributes) {
+            if !test_item(&attributes) {
                 let name = text(child.field("name"));
                 let name = name.strip_prefix("r#").unwrap_or(&name);
                 match (child.field("body"), path_attribute(&attributes)) {

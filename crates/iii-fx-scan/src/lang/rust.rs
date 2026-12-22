@@ -13,13 +13,11 @@ use std::sync::LazyLock;
 use anyhow::{Result, anyhow};
 use regex::Regex;
 
-use super::{BindingsCache, Id, Key, Lang, Renamed, Renames, Site, TypeDefinition, bound};
-use crate::Bindings;
+use super::{BindingsCache, Id, Key, Lang, Renamed, Renames, Site, TypeDefinition};
 use crate::tree::{N, last_part, starts_upper, strip, text, unquote, within};
 use crate::value::{dict_set, effect_field, value_of};
 
 /// The crate of the library of `fx::generate`.
-const LIBRARY: &str = "worker_clients";
 /// The crate of the SDK, and its attribute macro of an `fn` definition.
 const SDK: [&str; 2] = ["iii_sdk", "function"];
 
@@ -521,107 +519,6 @@ pub(super) fn uses(
     }
 }
 
-pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>, String)> {
-    // A call through a binding, with each form of `use`, of the library crate
-    // `worker_clients` or of the demo module `workers`:
-    //   worker_clients::state::get(input)
-    //   use worker_clients::{audit, state};      state::get(input)
-    //   use worker_clients::audit::record;       record(event)
-    //   use worker_clients::state as st;         st::get(input)
-    //   use worker_clients::*;                   state::get(input)
-    // And with one client: worker_clients::with_client(&other).state().get(input)
-    let mut names = HashMap::new(); // {a name of the file: its path}
-    let mut globs = Vec::new(); // the paths of each `use path::*`
-    for node in root.walk() {
-        if node.kind() == "use_declaration"
-            && let Some(argument) = node.field("argument")
-        {
-            uses(argument, &[], &mut names, &mut globs);
-        }
-    }
-    // A function of the file comes before a name of a `use path::*`.
-    let local: HashSet<String> = root
-        .named()
-        .into_iter()
-        .filter(|n| n.kind() == "function_item")
-        .map(|n| text(n.field("name")))
-        .collect();
-
-    // The path under the root of the bindings: the crate `worker_clients`, or the demo module `workers`.
-    let under_workers = |path: Vec<String>| -> Option<Vec<String>> {
-        let path: Vec<String> = path
-            .into_iter()
-            .filter(|part| !["", "crate", "self", "super"].contains(&part.as_str()))
-            .collect();
-        matches!(path.first().map(String::as_str), Some(LIBRARY | "workers"))
-            .then(|| path[1..].to_vec())
-    };
-    // The paths that the name of a called function can have, with the `use` of the file.
-    let paths_of = |function: N| -> Vec<Option<Vec<String>>> {
-        let called = parts(Some(function));
-        let mut paths = vec![called.clone()];
-        if let Some(path) = names.get(&called[0]) {
-            paths.push(joined(path, called[1..].iter().cloned()));
-        }
-        if !(called.len() == 1 && local.contains(&called[0])) {
-            paths.extend(
-                globs
-                    .iter()
-                    .map(|glob| joined(glob, called.iter().cloned())),
-            );
-        }
-        paths.into_iter().map(under_workers).collect()
-    };
-
-    let mut out = Vec::new();
-    for node in root.walk() {
-        if node.kind() != "call_expression" {
-            continue;
-        }
-        let Some(function) = node.field("function") else {
-            continue;
-        };
-        if function.kind() == "field_expression" {
-            // A chain of methods on `with_client(&other)`: the bindings with one client.
-            let mut methods = Vec::new();
-            let mut value = Some(function);
-            while let Some(v) = value.filter(|v| v.kind() == "field_expression") {
-                methods.insert(0, text(v.field("field")));
-                value = v
-                    .field("value")
-                    .filter(|inner| inner.kind() == "call_expression")
-                    .and_then(|inner| inner.field("function"));
-            }
-            let with_client = vec!["with_client".to_string()];
-            let starts = value.filter(|v| {
-                v.is(&["identifier", "scoped_identifier"])
-                    && paths_of(*v).contains(&Some(with_client.clone()))
-            });
-            // The scopes are read for a call of the library only.
-            if let Some(v) = starts
-                && let Some(id) = bound(bindings, &methods)
-                && !shadowed(v)
-            {
-                out.push((node, id));
-            }
-            continue;
-        }
-        if !function.is(&["identifier", "scoped_identifier"]) {
-            continue;
-        }
-        let id = paths_of(function)
-            .into_iter()
-            .flatten()
-            .find_map(|path| bound(bindings, &path));
-        if let Some(id) = id
-            && !shadowed(function)
-        {
-            out.push((node, id));
-        }
-    }
-    out
-}
-
 /// Each `fn` definition: a function item with the attribute macro `function` of the SDK:
 ///
 /// ```text
@@ -686,10 +583,10 @@ pub(super) fn fn_sites<'a>(root: N<'a>) -> Vec<Site<'a>> {
 
 /// A local name hides a function of a `use`: `set(x)` is not the library's
 /// in `|set| set(x)`, or after `let set = ..;`. A path (`state::set`) is not a
-/// local value, so a local name does not hide it.
-fn shadowed(function: N) -> bool {
+/// local value, so a local name does not hide it. The node that has the name.
+pub(super) fn shadowed(function: N) -> Option<N> {
     if function.kind() != "identifier" {
-        return false;
+        return None;
     }
     let name = function.text();
     let at = function.start();
@@ -749,12 +646,12 @@ fn shadowed(function: N) -> bool {
             _ => {}
         }
         if local.contains(&name) {
-            return true;
+            return Some(scope);
         }
         items_only |= scope.kind() == "function_item";
         part = scope.parent();
     }
-    false
+    None
 }
 
 /// The names that a pattern binds: `a`, `(a, b)`, `Some(a)`, `S { a, b: c }`,
@@ -990,7 +887,12 @@ fn parameter_type<'a>(function: N<'a>, name: &str) -> Option<N<'a>> {
     if bound != 1 {
         return None;
     }
-    let mut written = parameter.field("type")?;
+    named_type(parameter.field("type")?)
+}
+
+/// The type that `written` names, through references and `Arc`, `Rc` and `Box`.
+pub(crate) fn named_type(written: N) -> Option<N> {
+    let mut written = written;
     loop {
         written = match written.kind() {
             "reference_type" => written.field("type")?,

@@ -25,15 +25,15 @@
 //!
 //! `(x.f)(..)` after `let x = self.clone();` is a call `(self.f)(..)`.
 
+mod kept;
 mod taken;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use super::structs::{Named, change};
-use super::{
-    At, Scanner, enclosing_function, field_in_parentheses, in_tests, span_of, starts_upper,
-};
-use crate::access::{arguments, inert, is_inert, of_trait, parameters};
+use super::{At, Scanner, enclosing_function, span_of, starts_upper};
+use crate::access::{Access, arguments, field_access, inert, is_inert, of_trait, parameters};
 use crate::lang::{Key, Lang, Name, Renamed, Span, field_of_type, impl_of, type_name, typed_field};
 use crate::source::{attributes, in_test_code};
 use crate::tree::{N, text, within};
@@ -62,8 +62,10 @@ const DATA: &str = "
     Self Send Sender Serialize Sized String Sync SystemTime ToOwned ToString TryFrom
     TryInto Unpin Uuid Value Vec VecDeque";
 
-/// The code that a field holds, by its type and its name (see [`Scanner::held_code`]).
-pub(super) type Fields<'a> = HashMap<(String, String), Option<Vec<At<'a>>>>;
+pub(super) use kept::Kept;
+
+/// The code that a field holds, by its type and its name (see [`Scanner::field_code`]).
+pub(super) type Fields<'a> = HashMap<(String, String), Kept<'a>>;
 
 /// Whether a value of a type can be a function.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -73,6 +75,16 @@ enum Function {
     /// of the worker that a function can have.
     Maybe,
     Yes,
+}
+
+/// A field of a struct or of an enum variant; the ones of a tuple are one place.
+struct Place<'a> {
+    owner: String,
+    /// Of an enum variant: only a pattern reads it.
+    of_variant: bool,
+    file: usize,
+    access: Access,
+    types: Vec<N<'a>>,
 }
 
 /// What the Rust code of the worker defines, by its name.
@@ -87,10 +99,17 @@ pub(super) struct Types<'a> {
     structs: HashMap<String, Vec<At<'a>>>,
     /// The types of each field, by its name; `0` has the ones of each tuple struct.
     fields: HashMap<String, Vec<N<'a>>>,
+    /// Each place, by the name of the field.
+    owners: HashMap<String, Vec<Place<'a>>>,
     /// The constants and the statics.
     globals: HashMap<String, Vec<At<'a>>>,
     /// Each place that has a name, by the name.
     places: HashMap<String, Vec<At<'a>>>,
+    /// The nodes that can give a field a value (see [`field_value`]), by each
+    /// field that they name; the tokens of a macro by each name.
+    setters: HashMap<String, Vec<At<'a>>>,
+    /// Whether a place with this field name can hold a function.
+    holds: RefCell<HashMap<String, Function>>,
     /// The names in code that the grammar does not read.
     broken: HashSet<String>,
     /// The code has an `include!`: a file can be missing here.
@@ -103,6 +122,9 @@ impl<'a> Types<'a> {
         for (file, root) in scanner.rust_files() {
             for node in root.walk() {
                 let name = || text(node.field("name"));
+                for field in fields_named(node) {
+                    out.setters.entry(field).or_default().push((file, node));
+                }
                 match node.kind() {
                     "type_item" => {
                         out.aliases
@@ -110,8 +132,10 @@ impl<'a> Types<'a> {
                             .or_default()
                             .extend(node.field("type"));
                     }
-                    "struct_item" | "enum_item" | "union_item" | "trait_item" => {
-                        out.named.insert(name());
+                    "struct_item" | "enum_item" | "enum_variant" | "union_item" | "trait_item" => {
+                        if node.kind() != "enum_variant" {
+                            out.named.insert(name());
+                        }
                         let bounds = node.field("bounds");
                         if let Some(bounds) = bounds.filter(|_| node.kind() == "trait_item") {
                             out.aliases.entry(name()).or_default().push(bounds);
@@ -128,7 +152,17 @@ impl<'a> Types<'a> {
                                 Some(one) => vec![one],
                                 None => field.fields("type"),
                             };
-                            out.fields.entry(name).or_default().extend(types);
+                            out.fields
+                                .entry(name.clone())
+                                .or_default()
+                                .extend(types.iter());
+                            out.owners.entry(name).or_default().push(Place {
+                                owner: text(node.field("name")),
+                                of_variant: node.kind() == "enum_variant",
+                                file,
+                                access: field_access(node, field),
+                                types,
+                            });
                         }
                     }
                     "impl_item" => {
@@ -156,7 +190,7 @@ impl<'a> Types<'a> {
                             .push((file, node));
                     }
                     "ERROR" => out.broken.extend(node.walk().map(N::text)),
-                    "macro_invocation" if !in_tests(node) => {
+                    "macro_invocation" if !in_test_code(node) => {
                         let called = text(node.field("macro"));
                         out.includes |= called.rsplit("::").next() == Some("include");
                     }
@@ -165,6 +199,18 @@ impl<'a> Types<'a> {
             }
         }
         out
+    }
+
+    /// Whether a field with this name can hold a function.
+    fn holds(&self, name: &str) -> Function {
+        if let Some(&known) = self.holds.borrow().get(name) {
+            return known;
+        }
+        let types = self.fields.get(name).into_iter().flatten();
+        let each = types.map(|&written| self.function(written, written, &mut HashSet::new()));
+        let holds = each.max().unwrap_or(Function::No);
+        self.holds.borrow_mut().insert(name.to_string(), holds);
+        holds
     }
 
     pub(super) fn structs_named(&self, name: &str) -> &[At<'a>] {
@@ -196,7 +242,7 @@ impl<'a> Types<'a> {
                 let each = bounds.into_iter().map(|b| self.function(b, scope, seen));
                 each.max().unwrap_or(Function::No)
             } else if self.of_functions.contains(&name) {
-                Function::Maybe
+                Function::Yes
             } else if let Some(aliases) = self.aliases.get(&name) {
                 let each = aliases.iter().map(|&a| self.function(a, a, seen));
                 each.max().unwrap_or(Function::No)
@@ -211,8 +257,8 @@ impl<'a> Types<'a> {
         out
     }
 
-    /// The type is a function itself, through references, `Arc`, `Rc` and
-    /// `Box`: code gives it another function only by its place.
+    /// The type is a function itself, through references, `Arc`, `Rc`, `Box`
+    /// and `Option`: code gives it another function only by its place.
     fn is_function(&self, written: N<'a>, scope: N<'a>, depth: usize) -> bool {
         if depth == 0 {
             return false;
@@ -229,7 +275,7 @@ impl<'a> Types<'a> {
             }
             "generic_type" => {
                 let name = type_name(Some(written)).unwrap_or_default();
-                ["Arc", "Rc", "Box"].contains(&name.as_str())
+                ["Arc", "Rc", "Box", "Option"].contains(&name.as_str())
                     && inner(
                         written
                             .field("type_arguments")
@@ -353,6 +399,8 @@ struct Search<'s, 'a> {
     functions: HashSet<Span>,
     values: HashMap<Span, bool>,
     fields: HashSet<(String, String)>,
+    /// A value is `None`.
+    has_none: bool,
     /// The search is for this handler (see [`taken`]), with the values that it read.
     handler: Option<At<'a>>,
     taken: HashSet<(Span, bool)>,
@@ -371,6 +419,7 @@ impl<'a> Scanner<'a> {
             functions: HashSet::new(),
             values: HashMap::new(),
             fields: HashSet::new(),
+            has_none: false,
             handler: None,
             taken: HashSet::new(),
         }
@@ -392,41 +441,20 @@ impl<'a> Scanner<'a> {
             .map(|file| (file, self.roots[file]))
     }
 
-    /// The code that `call`, a call `(self.f)(..)`, can run. None when the scan
-    /// is not sure that it has all of it (see the module text).
-    pub(super) fn held_code(&self, call: N<'a>) -> Option<Vec<At<'a>>> {
-        let field = field_in_parentheses(call.field("function")?)?;
-        let value = field.field("value")?;
-        let (owner, name) = match value.kind() {
-            "self" => typed_field(field)?,
-            // `let queue = self.clone();`: a name keeps its type.
-            "identifier" => {
-                let Some(Binding::Value(source)) = self.search().binding(value) else {
-                    return None;
-                };
-                if source.text() != "self.clone()" {
-                    return None;
-                }
-                (impl_of(source)?, text(field.field("field")))
-            }
-            _ => return None,
-        };
-        let known = self
-            .held_fields
-            .borrow()
-            .get(&(owner.clone(), name.clone()))
-            .cloned();
-        if let Some(known) = known {
-            return known;
+    /// The functions that the field `name` of the type `owner` holds. None when
+    /// the scan is not sure that it has each one (see the module text).
+    fn field_code(&self, owner: &str, name: &str) -> Kept<'a> {
+        let key = (owner.to_string(), name.to_string());
+        if let Some(known) = self.held_fields.borrow().get(&key) {
+            return known.clone();
         }
         let mut search = self.search();
+        // With `None` in each value, the field has no function.
         let found = search
-            .field(&owner, &name)
-            .map(|()| search.code)
-            .filter(|code| !code.is_empty());
-        self.held_fields
-            .borrow_mut()
-            .insert((owner, name), found.clone());
+            .field(owner, name)
+            .filter(|()| search.has_none || !search.code.is_empty())
+            .map(|()| search.code);
+        self.held_fields.borrow_mut().insert(key, found.clone());
         found
     }
 }
@@ -471,20 +499,33 @@ impl<'a> Search<'_, 'a> {
         (self.scanner.places.as_ref()).is_none_or(|places| places.hides(name))
     }
 
-    /// Each value that the code gives the field `field` of `owner`.
+    /// Each value that the code gives the field `field` of `owner`; None when
+    /// the scan does not know one of them.
     fn values_of(&self, owner: &str, field: &str) -> Option<Vec<At<'a>>> {
+        let values = self.each_value(owner, field).into_iter();
+        values.map(|(file, value)| Some((file, value?))).collect()
+    }
+
+    /// The same, with None for a value that the scan does not know.
+    fn each_value(&self, owner: &str, field: &str) -> Vec<(usize, Option<N<'a>>)> {
         let names = self.names_of(owner);
+        let mut nodes: Vec<At> = (names.iter().map(String::as_str))
+            .chain([field, "Self"])
+            .filter_map(|name| self.types.setters.get(name))
+            .flatten()
+            .copied()
+            .collect();
+        nodes.sort_by_key(|&(file, node)| span_of(file, node));
+        nodes.dedup_by_key(|&mut (file, node)| span_of(file, node));
         let mut values = Vec::new();
-        for (file, root) in self.scanner.rust_files() {
-            for node in root.walk() {
-                if let Some(value) = field_value(node, &names, field, self.types)
-                    && !in_test_code(node)
-                {
-                    values.push((file, value?));
-                }
+        for (file, node) in nodes {
+            if let Some(value) = field_value(node, &names, field, self.types)
+                && !in_test_code(node)
+            {
+                values.push((file, value));
             }
         }
-        Some(values)
+        values
     }
 
     /// The names of the type `owner`: its own, and the ones of a `use .. as ..`
@@ -541,7 +582,10 @@ impl<'a> Search<'_, 'a> {
             // `'x: { break 'x f; }` has other values.
             "block" if first()?.kind() != "label" => self.function(file, last_expression(value)?),
             "return_expression" | "break_expression" | "continue_expression" => Some(()),
-            "identifier" if value.text() == "None" => Some(()),
+            "identifier" if value.text() == "None" => {
+                self.has_none = true;
+                Some(())
+            }
             "identifier" => match self.binding(value) {
                 Some(binding) => self.variable(file, value, binding),
                 None => self.item(file, value),
@@ -558,6 +602,7 @@ impl<'a> Search<'_, 'a> {
 
     /// The functions of a local variable: its value, and what the code gives it later.
     fn variable(&mut self, file: usize, name: N<'a>, binding: Binding<'a>) -> Option<()> {
+        let at = binding.at();
         match binding {
             Binding::Value(source) => self.function(file, source)?,
             Binding::Parameter(parameter) => {
@@ -567,10 +612,16 @@ impl<'a> Search<'_, 'a> {
             }
             Binding::Part(_) | Binding::Unknown(_) => return None,
         }
-        for later in later_values(enclosing_item(name)?, &name.text())? {
+        for later in self.later_values(name, at)? {
             self.function(file, later)?;
         }
         Some(())
+    }
+
+    /// The values that the variable `name`, bound at `at`, gets after its first one.
+    fn later_values(&self, name: N<'a>, at: N<'a>) -> Option<Vec<N<'a>>> {
+        let same = |node: N<'a>| self.binding(node).is_none_or(|b| b.at().same(at));
+        later_values(enclosing_item(name)?, &name.text(), &same)
     }
 
     /// The function or the constant with the name or the path `node`.
@@ -614,25 +665,51 @@ impl<'a> Search<'_, 'a> {
         Some(())
     }
 
-    /// Whether the name or the path `node` of `file` can be an item of the file
+    /// Whether the name or the path `node` of `file` is an item of the file
     /// `to`, by the `use` and the items around it: `sync` of `use other_crate::sync`
-    /// is not the local `pub fn sync`.
-    fn can_be(&self, file: usize, node: N<'a>, to: usize) -> bool {
+    /// is not the local `pub fn sync`. None when it can be the one or the other.
+    fn is_of(&self, file: usize, node: N<'a>, to: usize) -> Option<bool> {
         let renames = &self.scanner.shapes.renames;
         let path = node.text();
         let first = path.split("::").next().unwrap_or_default().trim();
         if ["crate", "self", "super", "Self"].contains(&first) {
-            return true;
+            return Some(true);
         }
         match renames.named(node, first) {
-            Name::Import(path, _) => renames.is_local(&path),
-            Name::Item => true,
+            Name::Import(path, _) => Some(renames.is_local(&path)),
+            Name::Item => Some(true),
             Name::Globs(globs) => {
-                to == file
-                    || self.scanner.modules.contains(first) && first != path
-                    || !globs.is_empty() && globs.iter().all(|glob| renames.is_local(glob))
+                if to == file || self.scanner.modules.contains(first) && first != path {
+                    return Some(true);
+                }
+                let local = globs.iter().filter(|glob| renames.is_local(glob)).count();
+                match local {
+                    0 => Some(false),
+                    // `use other_crate::*; use crate::local::*;`
+                    _ => (local == globs.len()).then_some(true),
+                }
             }
         }
+    }
+
+    fn can_be(&self, file: usize, node: N<'a>, to: usize) -> bool {
+        self.is_of(file, node, to) == Some(true)
+    }
+
+    /// The scan cannot say if the name or the path `node` is a function or a
+    /// constant of the worker (see [`Self::is_of`]).
+    fn unsure(&self, file: usize, node: N<'a>) -> bool {
+        if node.kind() == "field_identifier" {
+            return false;
+        }
+        let name = match node.kind() {
+            "scoped_identifier" => text(node.field("name")),
+            _ => node.text(),
+        };
+        let functions = self.scanner.definitions.get(&Key::Fn(name.clone()));
+        let globals = self.types.globals.get(&name);
+        (functions.into_iter().chain(globals).flatten())
+            .any(|&(to, _)| self.is_of(file, node, to).is_none())
     }
 
     /// The type and the name of the field `x.f`, for a type of the worker.
@@ -796,7 +873,7 @@ impl<'a> Search<'_, 'a> {
             Some(binding) if within(binding.at(), value) => return Some(false),
             Some(binding) => binding,
             // A macro in `value` can bind it.
-            None if in_tokens_of(node, value) => {
+            None if in_tokens_of(node, value) && !self.unsure(file, node) => {
                 let known = !self.definitions(file, node).is_empty();
                 let function = called && !starts_upper(&node.text());
                 return match known {
@@ -806,6 +883,7 @@ impl<'a> Search<'_, 'a> {
             }
             None => return self.named_item(file, node),
         };
+        let at = binding.at();
         let mut sources = Vec::new();
         match binding {
             Binding::Value(source) | Binding::Part(source) => sources.push((file, source)),
@@ -822,7 +900,7 @@ impl<'a> Search<'_, 'a> {
             }
             Binding::Unknown(_) => return None,
         }
-        let later = later_values(enclosing_item(node)?, &node.text())?;
+        let later = self.later_values(node, at)?;
         let later = later.into_iter().map(|value| (file, value));
         sources.extend(later.filter(|&(from, value)| !self.is_handler(from, value)));
         self.sources(sources)
@@ -842,6 +920,9 @@ impl<'a> Search<'_, 'a> {
 
     /// `save`, `SAVE` and `make(x)` in an expression: whether it is, or gives, a function.
     fn named_item(&mut self, file: usize, node: N<'a>) -> Option<bool> {
+        if self.unsure(file, node) {
+            return None;
+        }
         let mut found = false;
         for (_, item) in self.constants(file, node) {
             let written = item.field("type")?;
@@ -873,12 +954,7 @@ impl<'a> Search<'_, 'a> {
 
     /// Whether a field with this name can hold a function.
     fn holds_function(&self, name: &str) -> Function {
-        let types = self.types.fields.get(name);
-        let each = types
-            .into_iter()
-            .flatten()
-            .map(|&written| self.types.function(written, written, &mut HashSet::new()));
-        each.max().unwrap_or(Function::No)
+        self.types.holds(name)
     }
 
     /// `x.g` and `x.g()` in an expression.
@@ -1296,7 +1372,11 @@ fn binds(pattern: N, name: &str) -> Option<Bound> {
 /// The values that the code gives the variable `name` after its `let`:
 /// `name = value`, `name.push(value)`. None for `&mut name`, `(name, b) = value`
 /// and what the tokens of a macro can do.
-fn later_values<'a>(function: N<'a>, name: &str) -> Option<Vec<N<'a>>> {
+fn later_values<'a>(
+    function: N<'a>,
+    name: &str,
+    same: &dyn Fn(N<'a>) -> bool,
+) -> Option<Vec<N<'a>>> {
     let mut out = Vec::new();
     for node in function.walk() {
         match node.kind() {
@@ -1312,9 +1392,14 @@ fn later_values<'a>(function: N<'a>, name: &str) -> Option<Vec<N<'a>>> {
                     let before = at.checked_sub(1).map(|at| tokens[at].kind());
                     let after = tokens.get(at + 1).map(|n| n.kind());
                     // `info!(name = 1)` names an argument.
+                    // `pick!(h)`: the macro can set it.
+                    let whole = matches!(before, Some("(" | "," | "[" | "{"))
+                        && matches!(after, Some(")" | "," | "]" | "}"));
                     is_name(*token, name)
                         && (before == Some("mutable_specifier")
-                            || after == Some("=") && !matches!(before, Some("(" | ",")))
+                            || after == Some("=") && !matches!(before, Some("(" | ","))
+                            || whole && !read_by_macro(node))
+                        && same(*token)
                 });
                 if sets {
                     return None;
@@ -1329,7 +1414,7 @@ fn later_values<'a>(function: N<'a>, name: &str) -> Option<Vec<N<'a>>> {
                 }
             }
             "reference_expression"
-                if first_name(node).as_deref() == Some(name)
+                if first(node).is_some_and(|n| n.text() == name && same(n))
                     && (node.children().iter()).any(|c| c.kind() == "mutable_specifier") =>
             {
                 return None;
@@ -1360,7 +1445,8 @@ fn makes_no_value(item: N) -> bool {
 /// The methods that do not change the function that they are called on.
 fn reads(method: &str) -> bool {
     [
-        "as_ref", "borrow", "call", "clone", "deref", "into", "to_owned",
+        "as_deref", "as_ref", "borrow", "call", "clone", "deref", "into", "is_none", "is_some",
+        "to_owned",
     ]
     .contains(&method)
 }
@@ -1411,6 +1497,34 @@ fn parts_of(assignment: N) -> impl Iterator<Item = N> {
 fn tokens_of(node: N) -> impl Iterator<Item = N> {
     node.walk()
         .filter(|n| n.parent().is_some_and(|p| p.kind() == "token_tree"))
+}
+
+/// The fields that `node` can give a value (see [`field_value`]); for the
+/// tokens of a macro, each name in them.
+fn fields_named(node: N) -> HashSet<String> {
+    match node.kind() {
+        "field_expression" => HashSet::from([text(node.field("field"))]),
+        "struct_expression" => {
+            let items = node.field("body").map(N::named).unwrap_or_default();
+            (items.into_iter())
+                .filter_map(|item| match item.kind() {
+                    "field_initializer" => Some(text(item.field("field"))),
+                    "shorthand_field_initializer" => Some(item.text()),
+                    _ => None,
+                })
+                .collect()
+        }
+        "struct_pattern" => (node.named().into_iter())
+            .filter(|p| p.kind() == "field_pattern")
+            .map(|p| text(p.field("name")))
+            .collect(),
+        "token_tree" => (node.walk())
+            .filter(|n| n.children().is_empty())
+            .map(N::text)
+            .filter(|t| t.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+            .collect(),
+        _ => HashSet::new(),
+    }
 }
 
 /// What `node` gives the field `field` of a type with one of `names`: None

@@ -8,6 +8,7 @@
 
 mod go;
 mod javascript;
+mod library;
 mod names;
 mod python;
 
@@ -15,10 +16,11 @@ pub(crate) use javascript::string_value;
 pub(crate) use python::imports as python_imports;
 pub(crate) use python::nfkc as python_name;
 mod rust;
+pub(crate) use library::Library;
 pub(crate) use names::{Name, Renamed, Renames};
 pub(crate) use rust::{
-    Piece, field_of_type, format_pieces, impl_of, impl_trait_path, impl_type, type_name,
-    typed_field,
+    Piece, field_of_type, format_pieces, impl_of, impl_trait_path, impl_type, named_type,
+    type_name, typed_field,
 };
 
 use std::cell::RefCell;
@@ -721,7 +723,8 @@ impl Lang {
             Lang::JavaScript => javascript::binding_calls(root, bindings),
             Lang::Python => python::binding_calls(root, bindings),
             Lang::Go => go::binding_calls(root, bindings),
-            Lang::Rust => rust::binding_calls(root, bindings),
+            // Of all the files together: see [`Library`].
+            Lang::Rust => vec![],
         }
     }
 }

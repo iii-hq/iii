@@ -139,6 +139,24 @@ pub(crate) fn access(definition: N) -> Access {
     }
 }
 
+/// Who can name a field of the struct `item`; the fields of a tuple struct
+/// (`field`, their list) together. A variant of an `enum` has the scope of it.
+pub(crate) fn field_access(item: N, field: N) -> Access {
+    if item.kind() == "enum_variant" || !inert(field) {
+        return Access::Any;
+    }
+    let written: Vec<String> = (field.named().into_iter())
+        .filter(|n| n.kind() == "visibility_modifier")
+        .map(|n| n.text().split_whitespace().collect())
+        .collect();
+    let private = |v: &String| ["pub(self)", "pub(inself)"].contains(&v.as_str());
+    match written.iter().any(|v| v == "pub") {
+        true => Access::Any,
+        false if written.iter().all(private) => Access::Module,
+        false => Access::Crate,
+    }
+}
+
 /// The number of parameters of a function, `self` counted; None when the scan
 /// is not sure: a closure, an attribute on a parameter (`#[cfg]`), `...`.
 pub(crate) fn parameters(definition: N) -> Option<usize> {
@@ -177,6 +195,8 @@ pub(crate) fn arguments(name: N) -> Option<usize> {
 
 /// The files that a file can be a module of (see the module text).
 pub(crate) struct Places {
+    /// For each file, the files that name it.
+    parents: Vec<HashSet<usize>>,
     /// For each file, itself and the files whose modules hold it; None when
     /// the scan is not sure of them.
     around: Vec<Option<HashSet<usize>>>,
@@ -214,7 +234,10 @@ impl Places {
                         found = true;
                     }
                 }
-                if module.of_tests || found && module.paths.is_empty() {
+                if module.of_tests
+                    || found && module.paths.is_empty()
+                    || is_build_script(&files[file].name)
+                {
                     continue;
                 }
                 let words = module.words(&files[file].path, &read);
@@ -251,10 +274,17 @@ impl Places {
             .map(|files| files.iter().flatten().map(|&f| crate_of[f]).collect())
             .collect();
         Places {
+            parents,
             around,
             crates,
             hidden,
         }
+    }
+
+    /// The files with the `mod` of the file `file`; none for a crate root, and
+    /// for a file that the scan finds no `mod` for.
+    pub(crate) fn parents(&self, file: usize) -> &HashSet<usize> {
+        &self.parents[file]
     }
 
     /// Whether a module that the scan does not read can have the name `name`.
@@ -279,7 +309,7 @@ impl Places {
 }
 
 /// A crate root that Cargo finds by itself, in the worker or in a crate of it.
-fn is_root(name: &str) -> bool {
+pub(crate) fn is_root(name: &str) -> bool {
     let name = format!("/{name}");
     ["/src/main.rs", "/src/lib.rs", "/build.rs"]
         .iter()
@@ -287,9 +317,15 @@ fn is_root(name: &str) -> bool {
         || name.contains("/src/bin/")
 }
 
+/// The `build.rs` of a package: its modules are not in the worker.
+fn is_build_script(name: &str) -> bool {
+    let mut parts = name.rsplit('/');
+    parts.next() == Some("build.rs") && !parts.any(|folder| folder == "src")
+}
+
 /// `name` is the file of `path`, as it is written: by its last part, and for a
 /// `mod.rs` its folder too, as `..` and `concat!` change the parts before.
-fn ends_with_path(name: &str, path: &str) -> bool {
+pub(crate) fn ends_with_path(name: &str, path: &str) -> bool {
     let last = |path: &str| {
         let parts: Vec<String> = path.split(['/', '\\']).map(str::to_string).collect();
         let keep = if path.ends_with("mod.rs") { 2 } else { 1 };
@@ -299,12 +335,12 @@ fn ends_with_path(name: &str, path: &str) -> bool {
 }
 
 /// A `mod x;`.
-struct Module {
+pub(crate) struct Module {
     /// With the inline modules around it: `["a", "x"]`.
     parts: Vec<String>,
-    of_tests: bool,
+    pub(crate) of_tests: bool,
     /// The files that its `#[path]` can name; `""` for one that the scan cannot read.
-    paths: Vec<String>,
+    pub(crate) paths: Vec<String>,
 }
 
 impl Module {
@@ -325,32 +361,38 @@ impl Module {
         out
     }
 
-    /// The names in its files that are not in `read`; None when there is no
-    /// file, or when one has a module of its own.
-    fn words(&self, file: &Path, read: &HashSet<PathBuf>) -> Option<Vec<String>> {
-        let mut named = self.files(&file.to_string_lossy());
+    /// The files that are there and that the module can be, for a `mod` in
+    /// the file at `file`, also by its `#[path]`.
+    pub(crate) fn on_disk(&self, file: &Path) -> Vec<PathBuf> {
+        let named = self.files(&file.to_string_lossy());
+        let mut out: Vec<PathBuf> = named.iter().map(PathBuf::from).collect();
         if !self.paths.is_empty() {
             // The path is from the folder of the file, or of the inline modules.
             let below = named.iter().map(|name| Path::new(name).parent());
             let folders: Vec<&Path> = below.chain([file.parent()]).flatten().collect();
-            let moved: Vec<String> = (self.paths.iter())
-                .flat_map(|path| folders.iter().map(move |f| f.join(path)))
-                .map(|path| path.to_string_lossy().into_owned())
-                .collect();
-            named.extend(moved);
+            for path in &self.paths {
+                out.extend(folders.iter().map(|folder| folder.join(path)));
+            }
         }
+        out.retain(|path| path.is_file());
+        out
+    }
+
+    /// The names in its files that are not in `read`; None when there is no
+    /// file, or when one has a module of its own.
+    fn words(&self, file: &Path, read: &HashSet<PathBuf>) -> Option<Vec<String>> {
         if self.paths.iter().any(String::is_empty) {
             return None;
         }
         let mut out = Vec::new();
         let mut found = false;
-        for path in named.iter().filter(|path| Path::new(path).is_file()) {
+        for path in self.on_disk(file) {
             found = true;
-            if read.contains(&fs::canonicalize(path).ok()?) {
+            if read.contains(&fs::canonicalize(&path).ok()?) {
                 continue;
             }
-            let code = fs::read(path).ok()?;
-            let tree = parse_rust(Path::new(path), &code).ok()?;
+            let code = fs::read(&path).ok()?;
+            let tree = parse_rust(&path, &code).ok()?;
             for node in N::new(tree.root_node(), &code).walk() {
                 let more = match node.kind() {
                     "mod_item" => node.field("body").is_none(),
@@ -380,14 +422,16 @@ impl Module {
 
 /// The modules and the files that a file names.
 #[derive(Default)]
-struct Named {
-    modules: Vec<Module>,
+pub(crate) struct Named {
+    pub(crate) modules: Vec<Module>,
     /// A path that a `#[path]` or an `include!` writes: (the path, an `include!`).
     paths: Vec<(String, bool)>,
+    /// The paths of `paths` that are in a macro.
+    pub(crate) in_macros: Vec<String>,
 }
 
 impl Named {
-    fn read(&mut self, root: N) {
+    pub(crate) fn read(&mut self, root: N) {
         for node in root.walk() {
             match node.kind() {
                 "mod_item" if node.field("body").is_none() => self.module(node),
@@ -399,6 +443,7 @@ impl Named {
                     if !include && !tokens.iter().any(|t| t.kind() == "mod") {
                         continue;
                     }
+                    let before = self.paths.len();
                     for (at, token) in tokens.iter().enumerate() {
                         if let Some(path) = rust_path(*token) {
                             self.paths.push((path, include));
@@ -411,6 +456,8 @@ impl Named {
                             self.paths.push((format!("{name}/mod.rs"), false));
                         }
                     }
+                    let found = self.paths[before..].iter().map(|(path, _)| path.clone());
+                    self.in_macros.extend(found);
                 }
                 _ => {}
             }

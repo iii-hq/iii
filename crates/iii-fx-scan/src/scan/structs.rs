@@ -13,8 +13,9 @@
 
 use std::collections::HashSet;
 
-use super::{At, Ids, Scanner, in_tests, span_of};
+use super::{At, Ids, Scanner, span_of};
 use crate::lang::{Name, Span, field_of_type, impl_type, type_name};
+use crate::source::in_test_code;
 use crate::tree::{N, text};
 
 /// What a type names.
@@ -246,7 +247,7 @@ impl<'a> Scanner<'a> {
                     || last == "Self"
                     || self.types().has_alias(&last)
                     || self.shapes.renames.names_of(&name).any(|new| *new == last);
-                if !can_be || in_tests(node) {
+                if !can_be || in_test_code(node) {
                     continue;
                 }
                 let named = self.struct_of(file, written);
@@ -270,7 +271,7 @@ impl<'a> Scanner<'a> {
                 }
             }
             for node in root.walk().filter(|n| n.kind() == "field_expression") {
-                if text(node.field("field")) != field || in_tests(node) {
+                if text(node.field("field")) != field || in_test_code(node) {
                     continue;
                 }
                 let Some(changed) = change(node, &|method| {
