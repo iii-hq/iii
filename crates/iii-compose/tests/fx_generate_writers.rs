@@ -189,8 +189,8 @@ fn files(folder: &Path) -> Vec<(String, String)> {
 /// The files of a library, with the iii-sdk of the Python library of this
 /// tree, or none, as [`SDK`].
 fn versionless(folder: &Path) -> Vec<(String, String)> {
-    let sdk =
-        sdk_requirement(&tree_version()).map_or_else(String::new, |sdk| format!("\"{sdk}\", "));
+    let sdk = sdk_requirement(&tree_version(), published(&tree_version()))
+        .map_or_else(String::new, |sdk| format!("\"{sdk}\", "));
     let from = format!("\ndependencies = [{sdk}\"typing");
     let to = format!("\ndependencies = [\"{SDK}\", \"typing");
     files(folder)
@@ -240,9 +240,11 @@ fn the_library_of_the_six_fixtures_is_the_golden_library_in_each_target() {
             .iter()
             .filter(|w| w.contains("is older than the source"))
             .count();
+        // The Python library names no iii-sdk for an iii built from source.
+        let source = target == "python" && published(&tree_version()) == Published::Nowhere;
         assert_eq!(
             (stale, result.warnings.len()),
-            (5, 5),
+            (5, 5 + usize::from(source)),
             "{:?}",
             result.warnings
         );
@@ -537,6 +539,41 @@ fn two_workers_with_calls_in_one_module_share_its_file() {
             "{error}"
         );
         verify(&["cron"]).expect("the interface of `cron` is the same");
+        // A kept worker of the module with a new interface is a warning: its
+        // other files are the old ones, and a call can leave the module.
+        let warned = |workers: &[&str]| {
+            let mut out = run(&project, target, workers).warnings;
+            out.retain(|warning| warning.contains("is made again with the new"));
+            out
+        };
+        let new = serde_json::json!({ "functions": [{ "id": "state::get" }] }).to_string();
+        fs::write(&interface, new).expect("write");
+        assert_eq!(
+            warned(&["cron"]),
+            [format!(
+                "worker-clients/{target}/{} is made again with the new workers/state/interface.json \
+                 of `state`: a call of `state` there can change or leave. Name `state` in the call \
+                 too, to make its other files again.",
+                module(target, "cron")
+            )]
+        );
+        assert_eq!(of(&made(), "cron"), of(&cron, "cron"), "{target}");
+        assert_eq!(
+            warned(&["cron"]),
+            [""; 0],
+            "{target}: `state` left the module"
+        );
+        fs::write(&interface, &old).expect("write");
+        // The module is there, with no calls of `state`.
+        let error = verify(&["state"]).expect_err("stale").to_string();
+        let line = format!(
+            "{}: its header does not name `state`: it has no calls of it.",
+            module(target, "cron")
+        );
+        assert!(error.contains(&line), "{error}");
+        run(&project, target, &["state"]);
+        assert_eq!(warned(&["cron"]), [""; 0], "{target}: the same interface");
+        assert_eq!(made(), both, "{target}");
 
         // The call needs the interface of the kept worker of the module.
         fs::remove_file(&interface).expect("remove");
@@ -562,6 +599,50 @@ fn two_workers_with_calls_in_one_module_share_its_file() {
         let state = format!("worker-clients/{target}/{}", module(target, "state"));
         assert_eq!(result.removed, [state], "{target}");
         assert_eq!(made(), cron, "{target}");
+    }
+}
+
+#[test]
+fn workers_one_by_one_give_the_library_of_all_at_once() {
+    // As the workers of iii: calls below the first name of another worker.
+    let ids: [(&str, &[&str]); 10] = [
+        ("cron", &["cron::runs::list", "cron::state::size"]),
+        ("database", &["database::query"]),
+        ("http", &["http::fetch"]),
+        ("iii-directory", &["directory::list", "provider::show"]),
+        ("kanban", &["kanban::list"]),
+        (
+            "queue",
+            &["queue::list", "engine::queue::a", "iii::queue::b"],
+        ),
+        ("session-manager", &["session::list"]),
+        ("state", &["state::get", "cron::state::get"]),
+        ("storage", &["storage::get", "iii::storage::c", "cron::d"]),
+        ("web", &["web::fetch"]),
+    ];
+    let names = ids.map(|(name, _)| name);
+    for target in ["javascript", "rust", "python", "go"] {
+        let root = tempfile::tempdir().expect("a temp folder");
+        let project = small_project(root.path(), target, &ids);
+        run(&project, target, &names);
+        let all = files(&library(&project, target));
+        for (step, start) in [(1, 0), (1, 7), (3, 0), (3, 8), (7, 2), (9, 9), (9, 1)] {
+            fs::remove_dir_all(library(&project, target)).expect("remove");
+            for at in 0..names.len() {
+                run(
+                    &project,
+                    target,
+                    &[names[(start + at * step) % names.len()]],
+                );
+            }
+            let made = files(&library(&project, target));
+            assert_eq!(made, all, "{target}, step {step} from {start}");
+        }
+        // Each worker again, with the nine others kept, writes nothing.
+        for name in names {
+            let result = run(&project, target, &[name]);
+            assert!(result.written.is_empty(), "{target} {name}: {result:?}");
+        }
     }
 }
 
@@ -926,13 +1007,11 @@ fn the_rust_and_go_library_take_the_sdk_of_their_workers() {
         )
     );
     assert_eq!(sdk(), "iii-sdk = { path = \"../../sdk\" }");
-    // An alpha is that alpha only: Cargo reads it as 0.28.1 too.
-    for worker in ["a", "b"] {
-        fs::write(
-            manifest(worker),
-            cargo_toml("iii-sdk = \"0.28.0-alpha.4\"\n"),
-        )
-        .expect("write");
+    // An alpha is that alpha only: Cargo reads it as 0.28.1 too. So the two
+    // forms of it are one requirement.
+    for (worker, alpha) in [("a", "0.28.0-alpha.4"), ("b", "=0.28.0-alpha.4")] {
+        let sdk = format!("iii-sdk = \"{alpha}\"\n");
+        fs::write(manifest(worker), cargo_toml(&sdk)).expect("write");
     }
     let warnings = |target: &str| -> Vec<String> {
         let mut out = run(&project, target, &[]).warnings;
@@ -948,7 +1027,7 @@ fn the_rust_and_go_library_take_the_sdk_of_their_workers() {
     let warned = warnings("rust");
     assert_eq!(warned.len(), 1, "{warned:?}");
     assert!(
-        warned[0].starts_with("`a` takes iii-sdk `0.28`, a version with no current client: the Rust library does not build with it. "),
+        warned[0].starts_with("`a` takes iii-sdk `0.28`, which can be a version with no current client: the Rust library does not build with one. "),
         "{warned:?}"
     );
     assert_eq!(sdk(), "iii-sdk = \"0.28\"");
@@ -997,7 +1076,7 @@ fn the_rust_and_go_library_take_the_sdk_of_their_workers() {
     let warnings = warned();
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(
-        warnings[0].starts_with("`a` takes github.com/iii-hq/iii/sdk/packages/go/iii `v0.28.1`, a version with no current client: "),
+        warnings[0].starts_with("`a` takes github.com/iii-hq/iii/sdk/packages/go/iii `v0.28.1`, which can be a version with no current client: "),
         "{warnings:?}"
     );
     // The SDK of a `replace` is not the one of the version.

@@ -1077,7 +1077,12 @@ fn calls_with_the_names_of_module_bindings_type_check_and_run_in_node() {
             // Two names of two workers; `calls0` is a binding of the index.
             (
                 "cron",
-                &["cron::runs::list", "cron::state::size", "calls0::a"],
+                &[
+                    "cron::runs::list",
+                    "cron::state::size",
+                    "calls0::a",
+                    "cron::new",
+                ],
             ),
             ("state", &["state::get", "cron::state::get", "calls0::b"]),
         ],
@@ -1093,7 +1098,7 @@ fn calls_with_the_names_of_module_bindings_type_check_and_run_in_node() {
          declare const other: Client\n\
          const input: CronStateGetInput = {}\n\
          export const all: Promise<unknown>[] = [calls.save({}), currentClient.save({}), withClient(other).calls.save({}),\n\
-         cron.runs.list({}), cron.state.size({}), cron.state.get(input), state.get({}), calls0.a({}), calls0.b({}), withClient(other).cron.state.get(input)]\n\
+         cron.runs.list({}), cron.state.size({}), cron.state.get(input), state.get({}), calls0.a({}), calls0.b({}), cron.new({}), withClient(other).cron.state.get(input)]\n\
          // @ts-expect-error no worker has this call\n\
          export const none = cron.state.set\n",
     )

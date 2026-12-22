@@ -354,11 +354,12 @@ fn verify_headers(
             .iter()
             .filter(|name| !names.iter().any(|n| n == *name))
         {
-            lines.push(format!(
-                "{}: the file of `{}` is not there.",
-                shown_file(name),
-                interface.worker
-            ));
+            let (file, worker) = (shown_file(name), &interface.worker);
+            lines.push(if found.workers.values().flatten().any(|n| n == *name) {
+                format!("{file}: its header does not name `{worker}`: it has no calls of it.")
+            } else {
+                format!("{file}: the file of `{worker}` is not there.")
+            });
         }
         for name in names.iter().filter(|name| !wanted.contains(&name.as_str())) {
             lines.push(format!(
@@ -371,10 +372,9 @@ fn verify_headers(
         for name in names.iter().filter(|name| wanted.contains(&name.as_str())) {
             let text = fs::read_to_string(library.folder.join(name))
                 .map_err(|error| bad(format!("cannot read {}: {error}", shown_file(name))))?;
-            let sources = super::clients::sources_of(&text);
-            match sources.iter().find(|(path, _)| *path == from) {
-                Some((_, sha256)) if sha256.eq_ignore_ascii_case(&interface.sha256) => {}
-                Some((_, sha256)) => lines.push(format!(
+            match source_in(&text, interface) {
+                Some(sha256) if sha256 == interface.sha256 => {}
+                Some(sha256) => lines.push(format!(
                     "{}: from {from} sha256:{sha256}, and the file has sha256:{} now.",
                     shown_file(name),
                     interface.sha256
@@ -423,7 +423,8 @@ fn compose_of(request: &GenerateRequest, place: &Place) -> Result<ComposeFile, F
 /// A module of more than one worker has the calls of each one, in one file:
 /// `cron::state::get` of `state` is in the module `cron` of `cron`. The call
 /// makes it again when one of its workers is written or leaves it, from the
-/// interface of each worker: of a kept one too.
+/// interface of each worker: of a kept one too, with a warning when that
+/// interface is not the one of the file.
 fn files_of(
     writer: &dyn Writer,
     compose: &ComposeFile,
@@ -459,6 +460,7 @@ fn files_of(
     }
     // The kept workers of a module that the call makes again.
     let mut kept: BTreeMap<&str, Interface> = BTreeMap::new();
+    let mut warnings = Vec::new();
     for (name, workers) in on_disk {
         let Some(module) = writer.module_of(name) else {
             continue;
@@ -466,8 +468,16 @@ fn files_of(
         let stays = |worker: &&&str| selection.keep.iter().any(|keep| keep == **worker);
         let staying: Vec<&str> = workers.iter().filter(stays).copied().collect();
         if staying.len() == workers.len() && !givers.contains_key(name) {
-            continue; // no worker of the module changes
+            // No worker of the module changes. Its file is one name of the
+            // library: the first worker has it for the check of the names.
+            for worker in staying.iter().skip(1) {
+                let names = exports.entry(worker).or_default();
+                names.calls.retain(|names| names[0] != module);
+            }
+            continue;
         }
+        let text = fs::read_to_string(folder.join(name))
+            .map_err(|error| bad(format!("cannot read {}: {error}", shown_file(name))))?;
         for worker in staying {
             if !kept.contains_key(worker) {
                 let interface = select::required(compose, worker).map_err(|error| {
@@ -478,7 +488,16 @@ fn files_of(
                 })?;
                 kept.insert(worker, interface);
             }
-            let (_, mut now) = writer.worker_files(&kept[worker])?;
+            let interface = &kept[worker];
+            if source_in(&text, interface).as_deref() != Some(interface.sha256.as_str()) {
+                warnings.push(format!(
+                    "{} is made again with the new {} of `{worker}`: a call of `{worker}` there \
+                     can change or leave. Name `{worker}` in the call too, to make its other files again.",
+                    shown_file(name),
+                    interface.shown
+                ));
+            }
+            let (_, mut now) = writer.worker_files(interface)?;
             now.calls.retain(|names| names[0] == module);
             if !now.calls.is_empty() {
                 givers.entry(name.to_string()).or_default().insert(worker);
@@ -508,9 +527,18 @@ fn files_of(
         files.retain(|file| file.name != *name);
         files.push(writer.module_file(&module, &interfaces)?);
     }
-    let (common, warnings) = writer.common_files(compose, folder, &exports)?;
+    let (common, more) = writer.common_files(compose, folder, &exports)?;
     files.extend(common);
+    warnings.extend(more);
     Ok((files, warnings))
+}
+
+/// The SHA-256 (lower case) that the header of a file has for an interface.
+fn source_in(text: &str, interface: &Interface) -> Option<String> {
+    let from = text::one_line(&interface.shown);
+    let sources = super::clients::sources_of(text);
+    let source = sources.into_iter().find(|(path, _)| *path == from);
+    source.map(|(_, sha256)| sha256.to_ascii_lowercase())
 }
 
 /// Two workers of one library cannot give one name: a call or a type of both,

@@ -161,18 +161,28 @@ impl Writer for Python {
             .iter()
             .flat_map(|(_, exports)| exports.calls.iter().map(|names| names[0].as_str()))
             .collect();
+        let version = tree_version();
+        let sdk = sdk_requirement(&version, published(&version));
+        let mut warnings = Vec::new();
+        if sdk.is_none() {
+            warnings.push(format!(
+                "the Python library names no iii-sdk: the published {} can be one with no current client. \
+                 Give the Python workers the iii-sdk of the source of this iii.",
+                pep440(&version)
+            ));
+        }
         let file = |name: &str, text: String| File {
             name: name.into(),
             text,
         };
         Ok((
             vec![
-                file("pyproject.toml", manifest(&tree_version())),
+                file("pyproject.toml", manifest(sdk.as_deref())),
                 file(&format!("{PACKAGE}/__init__.py"), init(&modules)),
                 file(&format!("{PACKAGE}/client.py"), CLIENT.into()),
                 file(&format!("{PACKAGE}/py.typed"), format!("# {GENERATED}\n")),
             ],
-            Vec::new(),
+            warnings,
         ))
     }
 
@@ -719,8 +729,8 @@ impl Lang for PythonLang {
 /// The iii-sdk of the library for a version of iii, or None when no published
 /// one has `iii.current_client`: the worker then gives its own, and
 /// `client.py` tells it when that one has none.
-pub fn sdk_requirement(version: &str) -> Option<String> {
-    let equal = match published(version) {
+pub fn sdk_requirement(version: &str, published: Published) -> Option<String> {
+    let equal = match published {
         Published::Only => "==",
         Published::From => ">=",
         Published::Nowhere => return None,
@@ -728,9 +738,9 @@ pub fn sdk_requirement(version: &str) -> Option<String> {
     Some(format!("iii-sdk{equal}{}", pep440(version)))
 }
 
-/// `pyproject.toml`: the package, for a version of iii.
-fn manifest(version: &str) -> String {
-    let sdk = sdk_requirement(version).map_or_else(String::new, |sdk| format!("\"{sdk}\", "));
+/// `pyproject.toml`: the package, with its iii-sdk.
+fn manifest(sdk: Option<&str>) -> String {
+    let sdk = sdk.map_or_else(String::new, |sdk| format!("\"{sdk}\", "));
     format!(
         "# {GENERATED}\n\n[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \
          \"hatchling.build\"\n\n[project]\nname = \"worker-clients\"\nversion = \"0.0.0\"\n\
@@ -867,8 +877,10 @@ mod tests {
 
     #[test]
     fn the_package_takes_no_iii_sdk_without_the_current_client() {
+        use super::super::sdk::published_since;
         let dependencies = |version: &str| {
-            let text = manifest(version);
+            let published = published_since(version, Some("0.29.0-rc.1"));
+            let text = manifest(sdk_requirement(version, published).as_deref());
             let table: toml::Table = text.parse().expect("toml");
             table["project"]["dependencies"].to_string()
         };
@@ -877,7 +889,7 @@ mod tests {
             dependencies("0.28.0-alpha.4"),
             r#"["iii-sdk==0.28.0a4", "typing-extensions>=4.7"]"#
         );
-        for (version, sdk) in [("0.29.0", "0.29.0"), ("0.28.2-rc.1", "0.28.2rc1")] {
+        for (version, sdk) in [("0.29.0", "0.29.0"), ("0.29.0-rc.1", "0.29.0rc1")] {
             assert_eq!(
                 dependencies(version),
                 format!(r#"["iii-sdk>={sdk}", "typing-extensions>=4.7"]"#)

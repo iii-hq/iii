@@ -11,10 +11,12 @@
 //!
 //! ```text
 //! one requirement     the library takes it: the worker and the library share one SDK
-//! two requirements    FX_BAD_REQUEST: give the workers one requirement
+//! two requirements    FX_BAD_REQUEST: give the workers one requirement (for Cargo,
+//!                     `0.28.0-alpha.4` and `=0.28.0-alpha.4` are one: see the next line)
 //! none                the SDK version of this iii: 0.29.0 (Rust), v0.29.0 (Go)
 //! an alpha in Rust    exactly it: `=0.28.0-alpha.4`, where Cargo reads `0.28.0-alpha.4` as 0.28.1 too
-//! no current client   a warning
+//! can take a version  a warning
+//! with no such client
 //! ```
 //!
 //! Cargo makes two copies of an SDK for two requirements that do not match
@@ -85,39 +87,48 @@ pub enum Published {
     Nowhere,
 }
 
-/// The last release of `main` before the current client came to it: raise it
-/// when `main` releases again without it. Its alphas have the client since
-/// `0.27.1-alpha.2`.
-const LAST_WITHOUT: semver::Version = semver::Version::new(0, 28, 1);
+/// The first release, or release candidate, that has the current client. THE
+/// RELEASE THAT HAS IT SETS THIS. With None, each version that is not an alpha
+/// counts as one without the client: a release that does not set it gives
+/// warnings, and no library with a wrong SDK.
+const FIRST_RELEASE: Option<&str> = None;
+
+/// The first alpha that has it.
 const FIRST_ALPHA: &str = "0.27.1-alpha.2";
 
 /// Which published SDKs have the current client, for the SDK of `version`.
 pub fn published(version: &str) -> Published {
-    let Ok(version) = semver::Version::parse(version) else {
+    published_since(version, FIRST_RELEASE)
+}
+
+/// [`published`], with the first release that has the current client.
+pub(super) fn published_since(version: &str, release: Option<&str>) -> Published {
+    let parse = |version: &str| semver::Version::parse(version).ok();
+    let Some(version) = parse(version) else {
         return Published::Nowhere;
     };
-    let first = semver::Version::parse(FIRST_ALPHA).expect("a valid version");
-    if version.pre.starts_with("alpha") && version >= first {
+    if version.pre.starts_with("alpha") && Some(&version) >= parse(FIRST_ALPHA).as_ref() {
         Published::Only
-    } else if version > LAST_WITHOUT {
+    } else if release
+        .and_then(parse)
+        .is_some_and(|first| version >= first)
+    {
         Published::From
     } else {
         Published::Nowhere
     }
 }
 
-/// The warning for a library whose SDK has no current client. `taken`: who
-/// takes which version.
+/// The warning for a library whose SDK can have no current client. `taken`:
+/// who takes which version.
 fn no_client(taken: &str, language: &str, requirement: &str) -> String {
     let take = match published(&tree_version()) {
-        Published::Nowhere => format!(
-            "This iii is built from source: give the {language} workers the SDK of that source, by its path"
-        ),
-        _ => format!("Give the {language} workers the SDK of this iii, `{requirement}`"),
+        Published::Nowhere => "the SDK of the source of this iii, by its path".into(),
+        _ => format!("the SDK of this iii, `{requirement}`"),
     };
     format!(
-        "{taken}, a version with no current client: the {language} library does not build with it. \
-         {take}, and call again."
+        "{taken}, which can be a version with no current client: the {language} library does not \
+         build with one. Give the {language} workers {take}, and call again."
     )
 }
 
@@ -145,8 +156,10 @@ fn workers_of(compose: &ComposeFile, language: &str) -> (Vec<(String, PathBuf)>,
 
 /// The one requirement of the workers, or an error for two. Each is found at
 /// a place: the worker, as `stock` or `stock` (in `[target.'cfg(unix)'.dependencies]`).
-fn one<T: PartialEq + Clone>(
+/// Two requirements with one `key` are one.
+fn one<T: Clone>(
     found: &[(String, T)],
+    key: impl Fn(&T) -> String,
     text: impl Fn(&T) -> String,
     language: &str,
     sdk: &str,
@@ -154,7 +167,7 @@ fn one<T: PartialEq + Clone>(
     let Some((first, requirement)) = found.first() else {
         return Ok(None);
     };
-    if let Some((other, different)) = found.iter().find(|(_, r)| r != requirement) {
+    if let Some((other, different)) = found.iter().find(|(_, r)| key(r) != key(requirement)) {
         return Err(bad(format!(
             "{first} takes {sdk} {} and {other} takes {}: the {language} library takes the \
              SDK of the {language} workers, and they must take one. Give them the same requirement.",
@@ -197,19 +210,27 @@ pub fn rust_requirement(
         Published::From => tree,
         _ => format!("={tree}"),
     };
-    let worker = one(&found, text, "Rust", "iii-sdk")?;
+    let key = |table: &toml::Table| text(&exact_table(table.clone()));
+    let worker = one(&found, key, text, "Rust", "iii-sdk")?;
     let taken = match (&worker, found.first()) {
         (Some(_), Some((place, _))) => format!("{place} takes iii-sdk"),
         _ => "no Rust worker takes iii-sdk, and the library takes".into(),
     };
-    let mut requirement = worker.unwrap_or_else(|| version_table(&ours));
-    if let Some(version) = registry_version(&requirement) {
-        if published(&lowest(&version)) == Published::Nowhere {
-            warnings.push(no_client(&format!("{taken} `{version}`"), "Rust", &ours));
-        }
-        requirement.insert("version".into(), exact_alpha(&version).into());
+    let requirement = exact_table(worker.unwrap_or_else(|| version_table(&ours)));
+    if let Some(version) = registry_version(&requirement)
+        && !has_client(&version, FIRST_RELEASE)
+    {
+        warnings.push(no_client(&format!("{taken} `{version}`"), "Rust", &ours));
     }
     Ok((library_value(requirement, library), warnings))
+}
+
+/// A dependency on a registry with [`exact_alpha`].
+fn exact_table(mut requirement: toml::Table) -> toml::Table {
+    if let Some(version) = registry_version(&requirement) {
+        requirement.insert("version".into(), exact_alpha(&version).into());
+    }
+    requirement
 }
 
 /// The version of a dependency on a registry, not on a folder or a repository.
@@ -221,19 +242,21 @@ fn registry_version(requirement: &toml::Table) -> Option<String> {
     Some(version.trim().to_string())
 }
 
-/// The lowest version of a requirement of Cargo with one bound: `0.28` is 0.28.0.
-fn lowest(requirement: &str) -> String {
+/// Whether each version that a requirement of Cargo takes has the current
+/// client: it is one alpha (`=0.28.0-alpha.4`), or it has a lower bound that is
+/// `release` or higher.
+fn has_client(requirement: &str, release: Option<&str>) -> bool {
     let parsed = semver::VersionReq::parse(requirement).unwrap_or_default();
-    let Some(first) = parsed.comparators.first() else {
-        return "0.0.0".into();
-    };
-    let mut version = semver::Version::new(
-        first.major,
-        first.minor.unwrap_or(0),
-        first.patch.unwrap_or(0),
-    );
-    version.pre = first.pre.clone();
-    version.to_string()
+    parsed.comparators.iter().any(|bound| {
+        let (minor, patch) = (bound.minor.unwrap_or(0), bound.patch.unwrap_or(0));
+        let mut lowest = semver::Version::new(bound.major, minor, patch);
+        lowest.pre = bound.pre.clone();
+        match published_since(&lowest.to_string(), release) {
+            Published::Only => bound.op == semver::Op::Exact,
+            Published::From => !matches!(bound.op, semver::Op::Less | semver::Op::LessEq),
+            Published::Nowhere => false,
+        }
+    })
 }
 
 /// A requirement of Cargo that is one alpha as that alpha only. The worker and
@@ -394,7 +417,8 @@ pub fn go_requirement(compose: &ComposeFile) -> Result<(String, Vec<String>), Fx
         Some((worker, _)) => format!("{worker} takes {GO_MODULE}"),
         None => format!("no Go worker takes {GO_MODULE}, and the library takes"),
     };
-    let version = one(&found, |v: &String| v.clone(), "Go", GO_MODULE)?.unwrap_or(ours.clone());
+    let version = one(&found, String::clone, String::clone, "Go", GO_MODULE)?;
+    let version = version.unwrap_or(ours.clone());
     if !GO_VERSION.is_match(&version) {
         return Err(bad(format!("`{version}` is not a version of a Go module.")));
     }
@@ -458,19 +482,21 @@ mod tests {
     fn a_published_sdk_has_the_current_client_or_not() {
         // An alpha has it, and says nothing of the versions after it.
         for alpha in ["0.28.0-alpha.4", "0.27.1-alpha.2", "0.28.1-alpha.1"] {
-            assert_eq!(published(alpha), Published::Only, "{alpha}");
+            for release in [None, Some("0.29.0-rc.1")] {
+                assert_eq!(published_since(alpha, release), Published::Only, "{alpha}");
+            }
         }
-        for without in [
-            "0.28.1",
-            "0.28.1-rc.2",
-            "0.28.0",
-            "0.27.1-alpha.1",
-            "0.27.0",
+        // Each other version is one without it, until a release says that it has it.
+        for (version, after) in [
+            ("0.27.1-alpha.1", Published::Nowhere),
+            ("0.28.1", Published::Nowhere),
+            ("0.28.2", Published::Nowhere),
+            ("0.29.0-rc.1", Published::From),
+            ("0.29.0", Published::From),
+            ("1.0.0", Published::From),
         ] {
-            assert_eq!(published(without), Published::Nowhere, "{without}");
-        }
-        for release in ["0.28.2-rc.1", "0.28.2", "0.29.0", "1.0.0"] {
-            assert_eq!(published(release), Published::From, "{release}");
+            assert_eq!(published_since(version, None), Published::Nowhere);
+            assert_eq!(published_since(version, Some("0.29.0-rc.1")), after);
         }
     }
 
@@ -482,10 +508,25 @@ mod tests {
         for same in ["=0.28.0-alpha.4", "0.29", "0.29.0-rc.1", "=0.28.1"] {
             assert_eq!(exact_alpha(same), same);
         }
-        assert_eq!(lowest("0.28"), "0.28.0");
-        assert_eq!(lowest("=0.28.0-alpha.4"), "0.28.0-alpha.4");
-        assert_eq!(lowest(">=0.29.1, <0.31"), "0.29.1");
-        assert_eq!(lowest("*"), "0.0.0");
+        assert!(has_client("=0.28.0-alpha.4", None));
+        // Each of these takes 0.28.1, or can.
+        for range in [
+            "~0.28.0-alpha.4",
+            ">=0.28.0-alpha.4",
+            ">=0.28.0-alpha.4, <0.29",
+            "<0.29",
+            "<=0.29.0",
+            "0.28",
+            "*",
+            "not one",
+        ] {
+            assert!(!has_client(range, None), "{range}");
+            assert!(!has_client(range, Some("0.29.0")), "{range}");
+        }
+        for range in ["0.29", "=0.29.0", ">=0.29.1, <0.31", "~0.30", "1"] {
+            assert!(!has_client(range, None), "{range}");
+            assert!(has_client(range, Some("0.29.0")), "{range}");
+        }
     }
 
     #[test]

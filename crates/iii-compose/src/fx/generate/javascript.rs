@@ -419,10 +419,14 @@ fn ts_members(node: &IndexMap<String, Node>, pad: &str, out: &mut Vec<String>) {
         match item {
             Node::Function { entry, names } => {
                 let base = type_base(names);
+                // `new(..)` in a type is a constructor, and `'new'(..)` a method.
+                let name = match key.as_str() {
+                    "new" => js_string(key),
+                    _ => property(key),
+                };
                 out.extend(doc_block(&function_doc(entry), pad));
                 out.push(format!(
-                    "{pad}{}(input: {base}Input): Promise<{base}Output>;",
-                    property(key)
+                    "{pad}{name}(input: {base}Input): Promise<{base}Output>;"
                 ));
             }
             Node::Group(children) => {
@@ -1135,6 +1139,19 @@ mod tests {
             let at = iii_fx_scan::syntax_error(suffix, file.text.as_bytes()).expect("a parser");
             assert_eq!(at, None, "{}:\n{}", file.name, file.text);
         }
+    }
+
+    #[test]
+    fn a_call_named_new_is_a_method_and_not_a_constructor() {
+        let functions = serde_json::json!([{ "id": "w::new" }, { "id": "w::a::new" }]);
+        let (files, _) = worker_files(&interface("w", functions)).expect("the files");
+        let types = &files[1].text;
+        assert!(
+            types.contains("\n    'new'(input: WNewInput): Promise<WNewOutput>;\n"),
+            "{types}"
+        );
+        assert!(types.contains("\n      'new'(input: WANewInput): Promise<WANewOutput>;\n"));
+        assert_eq!(files[0].text.matches(" new: async (input) =>").count(), 2);
     }
 
     #[test]
