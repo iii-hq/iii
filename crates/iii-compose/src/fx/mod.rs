@@ -63,6 +63,7 @@ pub mod live;
 pub mod mocks;
 pub mod places;
 pub mod postgres;
+pub mod refusals;
 pub mod report;
 pub mod run;
 pub mod seal;

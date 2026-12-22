@@ -40,6 +40,7 @@ async fn all_functions_on_bare_engine_are_iii_builtins() {
 
     let result = engine
         .call(
+            iii::engine::Cause::unknown(),
             "engine::functions::list",
             json!({ "include_internal": true }),
         )
@@ -114,6 +115,7 @@ async fn the_trigger_builtins_are_not_registered() {
 
     let listed = engine
         .call(
+            iii::engine::Cause::unknown(),
             "engine::functions::list",
             json!({ "include_internal": true }),
         )
@@ -133,7 +135,7 @@ async fn the_trigger_builtins_are_not_registered() {
     for id in REMOVED {
         assert!(!ids.contains(&id), "{id} is listed");
         let error = engine
-            .call(id, json!({}))
+            .call(iii::engine::Cause::unknown(), id, json!({}))
             .await
             .expect_err("no such function");
         assert_eq!(error.code, "function_not_found", "{id}: {error:?}");
@@ -156,6 +158,7 @@ async fn functions_info_returns_schemas_for_engine_builtin() {
 
     let result = engine
         .call(
+            iii::engine::Cause::unknown(),
             "engine::functions::info",
             json!({ "function_id": "engine::functions::list" }),
         )
@@ -201,6 +204,7 @@ async fn functions_info_batch_returns_details_and_markers() {
 
     let result = engine
         .call(
+            iii::engine::Cause::unknown(),
             "engine::functions::info",
             json!({ "function_ids": [
                 "engine::functions::list",
@@ -254,7 +258,11 @@ async fn workers_info_returns_full_surface_for_runtime_worker() {
     tokio::time::sleep(Duration::from_secs(2)).await;
 
     let result = engine
-        .call("engine::workers::info", json!({ "name": "iii-stream" }))
+        .call(
+            iii::engine::Cause::unknown(),
+            "engine::workers::info",
+            json!({ "name": "iii-stream" }),
+        )
         .await
         .expect("engine::workers::info should succeed")
         .expect("response should not be None");
@@ -290,7 +298,11 @@ async fn workers_info_lists_functions_and_observers() {
     tokio::time::sleep(Duration::from_secs(2)).await;
 
     let result = engine
-        .call("engine::workers::info", json!({ "name": "iii-stream" }))
+        .call(
+            iii::engine::Cause::unknown(),
+            "engine::workers::info",
+            json!({ "name": "iii-stream" }),
+        )
         .await
         .expect("engine::workers::info should succeed")
         .expect("response should not be None");
@@ -313,7 +325,11 @@ async fn engine_hosted_sources_belong_to_their_builtin_worker() {
     tokio::time::sleep(Duration::from_secs(2)).await;
 
     let workers = engine
-        .call("engine::workers::list", json!({ "include_internal": true }))
+        .call(
+            iii::engine::Cause::unknown(),
+            "engine::workers::list",
+            json!({ "include_internal": true }),
+        )
         .await
         .expect("engine::workers::list should succeed")
         .expect("response should not be None");
@@ -325,6 +341,7 @@ async fn engine_hosted_sources_belong_to_their_builtin_worker() {
         .collect();
     let listed = engine
         .call(
+            iii::engine::Cause::unknown(),
             "engine::functions::list",
             json!({ "include_internal": true }),
         )
@@ -357,7 +374,11 @@ async fn engine_hosted_sources_belong_to_their_builtin_worker() {
             "{source}: worker_name {host:?} is not a worker ({names:?})"
         );
         let info = engine
-            .call("engine::workers::info", json!({ "name": host }))
+            .call(
+                iii::engine::Cause::unknown(),
+                "engine::workers::info",
+                json!({ "name": host }),
+            )
             .await
             .expect("engine::workers::info should succeed")
             .expect("response should not be None");

@@ -1105,12 +1105,12 @@ impl EngineFunctionsWorker {
 
         let envelope: WorkerDetailEnvelope;
         let function_ids: Vec<String>;
-        // The connection id of the resolved worker, when it is a WebSocket
-        // worker. `None` for in-process runtime workers (which have no
+        // The connection ids of the resolved worker, when it is a WebSocket
+        // worker. Empty for in-process runtime workers (which have no
         // connection Uuid, and create no observers). This is what
         // disambiguates same-named workers in different namespaces when
         // listing the observers they created below.
-        let resolved_worker_id: Option<uuid::Uuid>;
+        let resolved_worker_ids: Vec<uuid::Uuid>;
         // The namespace this worker's functions live in. Its own namespace is
         // the only correct place to look them up: a `default` lookup finds
         // nothing for a namespaced worker and silently reports it as owning no
@@ -1127,23 +1127,38 @@ impl EngineFunctionsWorker {
         {
             envelope = self.worker_detail_envelope_from_runtime(&runtime, worker_namespace.clone());
             function_ids = runtime.function_ids;
-            resolved_worker_id = None;
+            resolved_worker_ids = Vec::new();
         } else {
-            let worker = self
+            let mut found = self
                 .engine
                 .worker_registry
                 .list_workers()
                 .into_iter()
-                .find(|w| {
+                .filter(|w| {
                     w.name.as_deref() == Some(name)
                         && self.engine.worker_registry.get_namespace(&w.id) == worker_namespace
-                })?;
-            let function_count_async = worker.get_function_ids().await;
-            let function_count = function_count_async.len();
-            let active_invocations = worker.invocation_count().await;
+                })
+                .collect::<Vec<_>>();
+            // One worker of an `fx::check` can have more than one connection, all with the name
+            // of its token: what it has is the union, and the oldest one is the worker.
+            let of_check = |w: &WorkerConnection| w.fx_seal.as_ref().is_some_and(|bond| bond.check);
+            if found.iter().any(of_check) {
+                found.retain(of_check);
+                found.sort_by_key(|w| (w.connected_at, w.id));
+            } else {
+                found.truncate(1);
+            }
+            let mut functions = std::collections::BTreeSet::new();
+            let mut active_invocations = 0;
+            for connection in &found {
+                functions.extend(connection.get_function_ids().await);
+                active_invocations += connection.invocation_count().await;
+            }
+            resolved_worker_ids = found.iter().map(|w| w.id).collect();
+            let worker = found.into_iter().next()?;
+            let function_count = functions.len();
             let ip_address = worker.session.as_ref().map(|s| s.ip_address.clone());
             let latest_metrics = get_worker_metrics_from_storage(&worker.id.to_string());
-            resolved_worker_id = Some(worker.id);
             envelope = self.worker_detail_envelope_from_connection(
                 &worker,
                 worker_namespace.clone(),
@@ -1152,7 +1167,7 @@ impl EngineFunctionsWorker {
                 ip_address,
                 latest_metrics,
             );
-            function_ids = function_count_async;
+            function_ids = functions.into_iter().collect();
         }
 
         let index = self.function_owner_index().await;
@@ -1184,9 +1199,10 @@ impl EngineFunctionsWorker {
             .collect();
         functions.sort_by(|a, b| a.function_id.cmp(&b.function_id));
 
-        let observers = resolved_worker_id
-            .map(|connection| self.engine.observers.created_by(connection))
-            .unwrap_or_default();
+        let observers = resolved_worker_ids
+            .into_iter()
+            .flat_map(|connection| self.engine.observers.created_by(connection))
+            .collect();
 
         Some(WorkerInfoOutput {
             worker: envelope,
@@ -1866,10 +1882,34 @@ impl EngineFunctionsWorker {
                 ),
             ));
         }
-        // A connection bound to a sealed run registers only as the run's worker.
+        // A connection bound to a sealed run registers only as the run's worker. A worker of a
+        // check can open more connections under names of its own, never of another worker of
+        // the check: its token says which worker they are.
+        let mut check_worker = None;
         if let Some(worker) = uuid.and_then(|id| self.engine.worker_registry.get_worker(&id))
             && let Some(bond) = &worker.fx_seal
             && worker_name.as_deref() != Some(bond.worker.as_str())
+            && if !bond.check {
+                true
+            } else if let Some(name) = worker_name
+                .as_deref()
+                .filter(|name| self.engine.fx_seal.names_another_worker(bond, name))
+            {
+                self.engine.record_refusal(
+                    bond,
+                    crate::fx::seal::check::Refusal {
+                        action: crate::workers::calls_record::RefusedAction::Name,
+                        namespace: Some(&declared),
+                        function_id: name,
+                        by: None,
+                        id: None,
+                    },
+                );
+                true
+            } else {
+                check_worker = Some(bond.worker.clone());
+                false
+            }
         {
             tracing::warn!(%worker_id, expected = %bond.worker, "sealed worker name mismatch; closing connection");
             self.engine.abort_namespace_resolution(&worker);
@@ -1931,6 +1971,9 @@ impl EngineFunctionsWorker {
             && let Some(uuid) = uuid
         {
             self.engine.set_worker_fx(&uuid, fx, scope);
+        }
+        if check_worker.is_some() {
+            input.name = check_worker;
         }
         let features_fixed = self.register_worker_metadata(input).await;
 

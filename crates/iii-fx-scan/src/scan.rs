@@ -20,9 +20,13 @@ use regex::Regex;
 
 use crate::access::{Access, Places, access, parameters};
 use crate::deps::{Found, path_dependencies};
-use crate::lang::{Held, Id, Key, Lang, Library, Piece, Renames, Shapes, Site, Span};
+use crate::lang::{
+    Held, Id, Key, Lang, Library, Piece, Renames, Shapes, Site, Span, varied_constants,
+};
 use crate::schema::Modules;
-use crate::source::{Source, dependency_sources, in_test_code, sources};
+use crate::source::{
+    Source, built, conditions, dependency_sources, in_test_code, sources, unsure_parts,
+};
 use crate::tree::{N, keyed, last_part, squeeze, starts_upper, text, unquote, within};
 use crate::value::{Defined, Definition, read_laws, read_type, statement};
 use crate::{Bindings, Call, HELPER_STEPS, Inferred, Observer, START, Scan, Type, Unread};
@@ -171,6 +175,9 @@ struct Scanner<'a> {
     roots: Vec<N<'a>>,
     /// The constants of each crate: the worker first, then each path dependency.
     constants: Vec<HashMap<String, String>>,
+    /// The Rust constants with another value in another build, with their crate:
+    /// the value is not known.
+    varied: HashSet<(usize, String)>,
     /// The crate of each file: an index in `constants`.
     crate_of: Vec<usize>,
     /// For each crate, the crates whose code its code can name: itself and
@@ -217,6 +224,7 @@ impl<'a> Scanner<'a> {
                 .map(|src| N::new(src.root(), &src.code))
                 .collect(),
             constants: vec![HashMap::new()],
+            varied: HashSet::new(),
             crate_of: vec![0; files.len()],
             sees: vec![HashSet::from([0])],
             places: None,
@@ -342,8 +350,14 @@ impl<'a> Scanner<'a> {
     /// other crates give it. A dependency's constant does not replace the worker's.
     fn constant(&self, file: usize, name: &str) -> Option<String> {
         let own = self.crate_of.get(file).copied().unwrap_or(0);
+        if self.varied.contains(&(own, name.to_string())) {
+            return None;
+        }
         if let Some(value) = self.constants.get(own).and_then(|c| c.get(name)) {
             return Some(value.clone());
+        }
+        if self.varied.iter().any(|(_, varied)| varied == name) {
+            return None;
         }
         let mut values = self.constants.iter().filter_map(|c| c.get(name));
         let first = values.next()?;
@@ -411,6 +425,25 @@ impl<'a> Scanner<'a> {
                 if lang.has_self(helper) && by_path && args.len() == params.len() + 1 {
                     shift = 1;
                 } else if args.len() != params.len() {
+                    // `ask(#[cfg(unix)] "a::b", #[cfg(windows)] "a::c", x)`: the argument
+                    // is not known. It is no weak caller: a weak one goes away in silence.
+                    let lists = [helper.field("parameters"), caller.field("arguments")];
+                    if lists.into_iter().flatten().any(unsure_parts) {
+                        out.push((caller_file, caller, None, false));
+                    }
+                    continue;
+                }
+                // `f(#[cfg(unix)] a: A, b: B)` and `f(b, #[cfg(windows)] c)`: the place
+                // of an argument is not the same in each build.
+                let of = |list: Option<N>| list.map(conditions).unwrap_or_default();
+                let (of_params, of_args) = (
+                    of(helper.field("parameters")),
+                    of(caller.field("arguments")),
+                );
+                // The parameters count `self`, and `args` can too.
+                let own_self = of_params.len().saturating_sub(params.len());
+                if of_params.get(own_self..) != of_args.get(shift..) {
+                    out.push((caller_file, caller, None, false));
                     continue;
                 }
             }
@@ -683,7 +716,7 @@ impl<'a> Scanner<'a> {
             if lang == Lang::Rust {
                 held.extend(self.kept(file, current).flatten().into_iter().flatten());
             }
-            todo.extend(current.children());
+            todo.extend(built(current));
         }
         (out, held)
     }
@@ -963,6 +996,10 @@ pub(crate) fn scan(
                 }
             }
         }
+        if lang == Lang::Rust {
+            let names = varied_constants(root).into_iter();
+            s.varied.extend(names.map(|name| (s.crate_of[file], name)));
+        }
         for (name, value) in lang.constants(root) {
             if s.constants[s.crate_of[file]]
                 .insert(name.clone(), value.clone())
@@ -1229,7 +1266,8 @@ pub(crate) fn scan(
     for (id, handlers) in &s.handlers {
         let code = s.function_reach[id].iter().any(|&(file, node)| {
             let kinds = s.langs[file].function_types();
-            node.is(kinds) || node.walk().any(|inner| inner.is(kinds))
+            let is_code = |inner: N| inner.is(kinds) && !in_test_code(inner);
+            node.is(kinds) || node.walk().any(is_code)
         });
         if code {
             continue;
@@ -1267,8 +1305,9 @@ pub(crate) fn scan(
             let places = places.entry(span_of(file, node)).or_insert_with(|| {
                 node.walk()
                     .filter(|&n| {
-                        not_followed.contains(&span_of(file, n))
-                            || matches!(s.kept(file, n), Some(None))
+                        let unread = not_followed.contains(&span_of(file, n))
+                            || matches!(s.kept(file, n), Some(None));
+                        unread && !in_test_code(n)
                     })
                     .collect()
             });

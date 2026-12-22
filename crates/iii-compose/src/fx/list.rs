@@ -1081,6 +1081,17 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
         for called in &seen_calls {
             known.entry(Some((*called).clone())).or_insert((None, None)); // the engine saw it, the scan did not
         }
+        // Nobody had these: the scan says of the others where the call is.
+        let absent: BTreeSet<&String> = run
+            .absent
+            .iter()
+            .filter(|absent| absent.function == *function_id)
+            .map(|absent| &absent.call.function_id)
+            .filter(|called| !known.contains_key(&Some((*called).clone())))
+            .collect();
+        for called in &absent {
+            known.insert(Some((*called).clone()), (None, None));
+        }
         for (called, (at, typed)) in &known {
             let Some(called) = called else {
                 effects.push(Json::Object(fx_obj! {
@@ -1109,7 +1120,7 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                     .and_then(|lines| lines.get(file))
                     .is_some_and(|lines| lines.contains(&line))
             };
-            let grade = if seen_calls.contains(&called) {
+            let grade = if seen_calls.contains(&called) || absent.contains(called) {
                 "seen"
             } else if typed_ran || at_start {
                 "ran"
@@ -1739,6 +1750,18 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["a::f", "a::h"]
         );
+    }
+
+    /// Another worker has `a::f` now. The ERROR of the run says it; the file is the same after a
+    /// check with no run, which does not know the owners.
+    #[test]
+    fn an_own_function_that_another_worker_has_now_reads_the_same_with_no_run() {
+        let (plan, list, catalog) = plan_and_list();
+        let owners = IndexMap::from([("a::f".to_string(), "b".to_string())]);
+        let hosted = BTreeSet::from(["engine::x".to_string()]);
+        let (interface, _) = interface_of(&plan, &list, &catalog, &[], &hosted, &owners);
+        let (relinked, _) = relink(&interface, &plan.files, false).expect("relinked");
+        assert_eq!(relinked, interface);
     }
 
     #[test]

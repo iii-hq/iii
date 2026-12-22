@@ -31,6 +31,7 @@ use crate::{
         ObserverState, is_blank_namespace, observe_codes,
     },
     worker_connections::WorkerConnection,
+    workers::calls_record::Why,
 };
 
 /// Longest observer id accepted. Ids are client-generated UUIDs; the
@@ -251,24 +252,30 @@ fn requested_registration_hook_input(observer: &Observer, context: &Value) -> Va
     )
 }
 
-/// Calls the registration hook `hook` for observer `id` of connection
-/// `worker`: its object answer, which may rewrite the registration, or
+/// Calls the registration hook `hook` for observer `id` of `worker`: its
+/// object answer, which may rewrite the registration, or
 /// `None` when it denies it (any other answer, or a failed call).
 async fn registration_hook(
     engine: &Engine,
     hook: &str,
-    worker: Uuid,
+    worker: &WorkerConnection,
     id: &str,
     input: Value,
 ) -> Option<Map<String, Value>> {
     match engine
-        .call_value_with_metadata_ns(DEFAULT_NAMESPACE, hook, input, None)
+        .call_value_with_metadata_ns(
+            engine.cause_of_message(Why::ObserveHook, worker, None),
+            DEFAULT_NAMESPACE,
+            hook,
+            input,
+            None,
+        )
         .await
     {
         Ok(Some(Value::Object(answer))) => Some(answer),
         other => {
             tracing::warn!(
-                worker_id = %worker,
+                worker_id = %worker.id,
                 observer_id = %id,
                 result = ?other,
                 "observer registration denied by hook"
@@ -494,7 +501,7 @@ impl ObserverRegistry {
                     activation_metadata.as_ref(),
                     &session.context,
                 );
-                match registration_hook(engine, hook, worker.id, &id, hook_input).await {
+                match registration_hook(engine, hook, worker, &id, hook_input).await {
                     Some(answer) => {
                         if let Some(s) = answer.get("function_id").and_then(Value::as_str) {
                             function_id = s.to_string();
@@ -545,6 +552,16 @@ impl ObserverRegistry {
                             Some(namespace),
                             function,
                             "observer",
+                        );
+                        engine.record_refusal(
+                            bond,
+                            crate::fx::seal::check::Refusal {
+                                action: crate::workers::calls_record::RefusedAction::Observe,
+                                namespace: Some(namespace),
+                                function_id: function,
+                                by: None,
+                                id: None,
+                            },
                         );
                     }
                     return Err(reject(
@@ -696,6 +713,7 @@ impl ObserverRegistry {
             });
         }
 
+        engine.record_observer(worker, &observer);
         // The registry may have changed between the checks above and the
         // insert; the listener only sees observers it can find.
         let function_available = self.is_registered(&observer.function);
@@ -1324,7 +1342,7 @@ impl ObserverRegistry {
         for observer in admitted {
             if let Some((hook, context)) = hook {
                 let input = requested_registration_hook_input(&observer, context);
-                if registration_hook(engine, hook, connection, &observer.id, input)
+                if registration_hook(engine, hook, new_connection, &observer.id, input)
                     .await
                     .is_none()
                 {

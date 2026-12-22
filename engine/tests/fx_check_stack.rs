@@ -19,7 +19,7 @@
 #![cfg(unix)]
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::{Path, PathBuf},
     process::Command,
     sync::OnceLock,
@@ -29,6 +29,7 @@ use std::{
 use iii_compose::fx::{
     json::Obj,
     mocks::FunctionMocks,
+    refusals,
     run::Delivered,
     sealed_calls::{self, EngineCall, Own},
     stack::{
@@ -77,10 +78,20 @@ fn options(root: &Path) -> Options {
     options
 }
 
-fn worker(url: &str, name: &str) -> IIIClient {
+/// A worker of the run, as its VM starts it: armed, on the listener of the VMs.
+async fn worker(stack: &Stack, name: &str) -> IIIClient {
+    let token = stack.arm(name, name, Vec::new()).await.expect("armed");
+    connect(stack, name, token.text())
+}
+
+fn connect(stack: &Stack, name: &str, token: &str) -> IIIClient {
     register_worker(
-        url,
+        &format!("ws://127.0.0.1:{}", stack.guest_port()),
         InitOptions {
+            headers: Some(HashMap::from([(
+                "Authorization".to_string(),
+                format!("Bearer {token}"),
+            )])),
             metadata: Some(iii_sdk::iii::WorkerMetadata {
                 name: name.to_string(),
                 ..Default::default()
@@ -138,14 +149,13 @@ fn the_stack_records_calls_mocks_and_deliveries() {
         let stack = Stack::start(&options(root.path()))
             .await
             .expect("the stack");
-        let url = stack.url();
         let client = stack.client().clone();
         let dir = stack.dir().to_path_buf();
         assert!(dir.starts_with(root.path()) && dir.join("engine/engine.log").is_file());
         // The engine's cwd: its configuration lands in the temp dir.
         assert!(dir.join("data").is_dir(), "no ./data in {}", dir.display());
 
-        let store = worker(&url, "store");
+        let store = worker(&stack, "store").await;
         store.register_function(
             "store::put",
             RegisterFunction::new_async(|input: Value| async move {
@@ -154,7 +164,17 @@ fn the_stack_records_calls_mocks_and_deliveries() {
         );
         // The target: it calls a worker, a function only a mock answers, and
         // two functions the engine hosts: one the seal opens, one it never opens.
-        let probe = worker(&url, "probe");
+        // The names of the check itself are no worker's, nor is the entry of the adapter.
+        for (name, entry) in [("sandbox-libkrun", "x"), ("x", "sandbox-libkrun")] {
+            let armed = stack.arm(name, entry, Vec::new()).await.map(drop);
+            let refused = armed.expect_err("refused");
+            assert_eq!(refused.code(), "FX_BAD_REQUEST");
+        }
+        let token = stack
+            .arm("probe", "probe", Vec::new())
+            .await
+            .expect("armed");
+        let probe = connect(&stack, "probe", token.text());
         let inner = probe.clone();
         probe.register_function(
             "probe::save",
@@ -174,14 +194,24 @@ fn the_stack_records_calls_mocks_and_deliveries() {
                             json!({ "id": "probe", "name": "probe" }),
                         ))
                         .await;
-                    // About its own function, then about another worker's.
-                    for function_id in ["probe::on-event", "store::put"] {
-                        iii.call(CallRequest::new(
-                            "engine::observers::list",
-                            json!({ "function_id": function_id, "namespace": "default" }),
-                        ))
-                        .await?;
+                    // About its own function, then about another worker's: refused.
+                    for (function_id, open) in [("probe::on-event", true), ("store::put", false)] {
+                        let listed = iii
+                            .call(CallRequest::new(
+                                "engine::observers::list",
+                                json!({ "function_id": function_id, "namespace": "default" }),
+                            ))
+                            .await;
+                        assert_eq!(listed.is_ok(), open, "{function_id}: {listed:?}");
                     }
+                    // The mocks of the check are not its own to set.
+                    let set = iii
+                        .call(CallRequest::new(
+                            "engine::calls::set",
+                            json!({ "mocks": [] }),
+                        ))
+                        .await;
+                    assert!(set.is_err(), "{set:?}");
                     Ok::<_, iii_sdk::Error>(json!({ "stored": stored, "reserved": reserved }))
                 }
             }),
@@ -193,7 +223,7 @@ fn the_stack_records_calls_mocks_and_deliveries() {
             )
             .private(),
         );
-        let watcher = worker(&url, "watcher");
+        let watcher = worker(&stack, "watcher").await;
         watcher.register_function(
             "watcher::seen",
             RegisterFunction::new_async(
@@ -219,6 +249,7 @@ fn the_stack_records_calls_mocks_and_deliveries() {
             reader.functions_of("probe"),
             BTreeSet::from(["probe::on-event".to_string(), "probe::save".to_string()])
         );
+        reader.during(Some("probe::save"));
 
         // R13: the engine gives the check the detail of a private function.
         let info = stack
@@ -336,7 +367,13 @@ fn the_stack_records_calls_mocks_and_deliveries() {
         let probe_interface: Obj =
             serde_json::from_value(json!({ "worker": "probe", "functions": [] }))
                 .expect("an interface");
-        let warnings = sealed_calls::warnings(&probe_interface, &hosted, &parts.engine, own);
+        let warnings = sealed_calls::warnings(
+            &probe_interface,
+            &hosted,
+            &parts.engine,
+            own,
+            &BTreeSet::new(),
+        );
         for expected in [
             "probe::save calls configuration::register: a sealed worker cannot call it \
              (FORBIDDEN at run time).",
@@ -348,6 +385,67 @@ fn the_stack_records_calls_mocks_and_deliveries() {
                 warnings.iter().any(|warning| warning == expected),
                 "{expected}: {warnings:?}"
             );
+        }
+
+        // The record has each refusal, and the check reads it as an ERROR or as a warning.
+        let refused: Vec<(&str, Option<&str>)> = reader
+            .refusals()
+            .refused
+            .iter()
+            .map(|refused| {
+                (
+                    refused.function_id.as_deref().expect("a function"),
+                    refused.caller_function_id.as_deref(),
+                )
+            })
+            .collect();
+        let by = Some("probe::save");
+        assert_eq!(
+            refused,
+            [("engine::observers::list", by), ("engine::calls::set", by)]
+        );
+        let verdict = refusals::judge(
+            reader.refusals(),
+            "probe",
+            own,
+            refusals::Cases {
+                order: &["probe::save".to_string()],
+                touched: &BTreeMap::new(),
+                observers: &[],
+                made: None,
+                observing: &BTreeSet::new(),
+                not_run: &BTreeSet::new(),
+            },
+        );
+        assert_eq!(verdict.errors.len(), 1, "{verdict:?}");
+        assert!(verdict.errors[0].text.contains("engine::calls::set"));
+        assert_eq!(verdict.lowered, BTreeSet::from(["probe::save".to_string()]));
+
+        // A second client of the target, with a name of its own: its calls are the target's.
+        let second = connect(&stack, "probe-cache", token.text());
+        second
+            .call(CallRequest::new("store::put", json!({ "from": "second" })))
+            .await
+            .expect("a call of the second client");
+        let calls = reader.read(&client).await.expect("the record");
+        let parts = calls_of("probe", &calls, |id| reader.is_worker_function(id), &mocks);
+        assert_eq!(parts.calls, ["store::put"]);
+        second.shutdown_async().await;
+
+        // No token, and the token of a worker on the listener of the check: no connection.
+        for (port, token) in [
+            (stack.port(), None),
+            (stack.port(), Some(token.text())),
+            (stack.guest_port(), None),
+        ] {
+            let url = format!("ws://127.0.0.1:{port}");
+            let refused = Command::new(env!("CARGO_BIN_EXE_iii"))
+                .args(["call", "engine::workers::list", "--engine", &url])
+                .stdin(std::process::Stdio::null())
+                .envs(token.map(|token| ("III_TOKEN", token)))
+                .output()
+                .expect("iii call");
+            assert!(!refused.status.success(), "{refused:?}");
         }
 
         // No mock: nobody answers `stock::reserve`.
@@ -393,7 +491,7 @@ fn the_stack_records_calls_mocks_and_deliveries() {
         assert!(flushed.is_err(), "{flushed:?}");
 
         // A second client named `probe`: the engine refuses it.
-        let twin = worker(&url, "probe");
+        let twin = connect(&stack, "probe", token.text());
         reader
             .wait_up(&client, "probe", WAIT, |record| record.refused("probe"))
             .await
@@ -521,6 +619,74 @@ fn live_sandbox(user_home: Option<PathBuf>) -> Sandbox {
     sandbox
 }
 
+/// The policy of `id` opens the port of the workers, and not the one of the check.
+async fn assert_only_the_guest_port(stack: &Stack, id: &str) {
+    let script = "const gateway = require('fs').readFileSync('/etc/resolv.conf', 'utf8') \
+                    .match(/nameserver\\s+(\\S+)/)[1]; \
+                  for (const port of process.argv.slice(1)) { \
+                    const s = require('net').connect(Number(port), gateway); \
+                    const end = what => { console.log(port, what); s.destroy(); }; \
+                    s.on('error', () => end('refused')); s.on('connect', () => end('open')); \
+                    s.setTimeout(3000, () => end('refused')); }";
+    let ports = [stack.guest_port(), stack.port()].map(|port| port.to_string());
+    let reached = stack
+        .call(
+            "sandbox::exec",
+            json!({
+                "sandbox_id": id,
+                "cmd": "node",
+                "args": ["-e", script, ports[0], ports[1]],
+                "timeout_ms": 20000,
+            }),
+            Duration::from_secs(40),
+        )
+        .await
+        .expect("node in the sandbox");
+    let reached = reached["stdout"].as_str().expect("its output");
+    assert!(reached.contains(&format!("{} open", ports[0])), "{reached}");
+    assert!(
+        reached.contains(&format!("{} refused", ports[1])),
+        "{reached}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "starts a jail: needs III_FX_SANDBOX_ADAPTER with iii-jail and iii-door"]
+#[serial_test::serial(fx_check_stack)]
+fn a_jail_on_the_stack_reaches_only_the_port_of_the_workers() {
+    let sandbox = live_sandbox(private_home());
+    let root = tempfile::tempdir().expect("a temp root");
+    runtime().block_on(async {
+        let mut stack = Stack::start(&options(root.path()))
+            .await
+            .expect("the stack");
+        stack.start_sandbox(&sandbox).await.expect("the adapter");
+        let created = stack
+            .call(
+                "sandbox::create",
+                json!({ "image": "node", "network": true, "boundary": "jail" }),
+                CREATE,
+            )
+            .await
+            .expect("a jail");
+        assert_eq!(created["boundary"], "jail", "{created}");
+        let id = created["sandbox_id"].as_str().expect("a sandbox id");
+        stack.vms().add(id);
+        stack
+            .call(
+                "sandbox::network::set",
+                json!({ "sandbox_id": id,
+                        "policy": { "mode": "observe", "open_ports": [stack.guest_port()] } }),
+                WAIT,
+            )
+            .await
+            .expect("the observe policy");
+        assert_only_the_guest_port(&stack, id).await;
+        stack.close().await;
+    });
+}
+
 #[test]
 #[ignore = "boots a microVM: needs /dev/kvm or HVF, and III_FX_SANDBOX_ADAPTER"]
 #[serial_test::serial(fx_check_stack)]
@@ -559,7 +725,7 @@ fn a_vm_on_the_stack_records_its_network() {
             .call(
                 "sandbox::network::set",
                 json!({ "sandbox_id": id,
-                        "policy": { "mode": "observe", "open_ports": [stack.port()] } }),
+                        "policy": { "mode": "observe", "open_ports": [stack.guest_port()] } }),
                 WAIT,
             )
             .await
@@ -581,9 +747,11 @@ fn a_vm_on_the_stack_records_its_network() {
             .await
             .expect("node in the VM");
 
+        assert_only_the_guest_port(&stack, &id).await;
+
         let mut network = NetworkReader::new(&id);
         let events = network.read(stack.client()).await.expect("a page");
-        let flows = flows_of(&events, stack.port());
+        let flows = flows_of(&events, stack.guest_port());
         eprintln!("{} events: {:?}", events.len(), flows);
         let flow = flows
             .found

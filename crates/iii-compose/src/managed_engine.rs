@@ -64,6 +64,15 @@ pub struct SealControl {
     /// The port of each `iii-worker-manager` listener of the engine's config; `Err` names one
     /// that does not resolve.
     listener_ports: std::result::Result<Vec<u16>, String>,
+    /// The engine of `fx::check` only: the token of the check's own connections.
+    check_token: Option<iii_sandbox_contract::ControlSecret>,
+}
+
+/// 32 random bytes. The Debug of the type does not show them.
+fn random_secret() -> std::result::Result<iii_sandbox_contract::ControlSecret, getrandom::Error> {
+    let mut bytes = [0_u8; 32];
+    getrandom::getrandom(&mut bytes)?;
+    Ok(iii_sandbox_contract::ControlSecret::from_bytes(bytes))
 }
 
 #[allow(dead_code)] // the sealed start reads it
@@ -89,8 +98,7 @@ impl SealControl {
         bind: impl FnMut() -> std::io::Result<std::net::TcpListener>,
     ) -> Result<Self> {
         let failed = |message: String| ComposeError::EngineSpawnFailed { message };
-        let mut bytes = [0_u8; 32];
-        getrandom::getrandom(&mut bytes)
+        let secret = random_secret()
             .map_err(|err| failed(format!("could not make the engine control secret: {err}")))?;
         let probe = pick_sealed_port(reserved, bind).map_err(|err| {
             failed(format!(
@@ -104,11 +112,26 @@ impl SealControl {
             }
         })?;
         Ok(Self {
-            secret: iii_sandbox_contract::ControlSecret::from_bytes(bytes),
+            secret,
             sealed_listener: probe,
             breaches,
             listener_ports,
+            check_token: None,
         })
+    }
+
+    /// The seal control of the engine of a check: its other listeners ask for a new token too.
+    fn for_check(mut self) -> Result<Self> {
+        let token = random_secret().map_err(|err| ComposeError::EngineSpawnFailed {
+            message: format!("could not make the token of the check: {err}"),
+        })?;
+        self.check_token = Some(token);
+        Ok(self)
+    }
+
+    /// The token of the check's own connections, on the engine of `fx::check`.
+    pub fn check_token(&self) -> Option<&iii_sandbox_contract::ControlSecret> {
+        self.check_token.as_ref()
     }
 
     /// A seal control with no `iii-worker-manager` listener, for a fake engine.
@@ -155,6 +178,10 @@ impl SealControl {
                 control: self.secret.clone(),
                 sealed_listener: self.sealed_listener,
                 breaches: self.breaches.clone(),
+                check_token: self
+                    .check_token
+                    .as_ref()
+                    .map(|token| iii_sandbox_contract::TokenHash::of(token.as_str())),
             },
         };
         let mut line = serde_json::to_string(&bootstrap)
@@ -204,6 +231,7 @@ impl ManagedEngine {
             &config_path,
             &log_path,
             daemon_namespace,
+            None,
             |taken| {
                 let reserved = [reserved.as_slice(), taken].concat();
                 SealControl::mint(namespace_dir, worker_manager_ports(spec), &reserved)
@@ -222,6 +250,7 @@ impl ManagedEngine {
         config_path: &Path,
         log_path: &Path,
         namespace: &str,
+        isolated: Option<&Isolated>,
         mut mint: impl FnMut(&[u16]) -> Result<SealControl>,
     ) -> Result<Self> {
         // A start cancelled while it waits for the sealed listener drops the engine, which
@@ -239,11 +268,12 @@ impl ManagedEngine {
         loop {
             let seal_control = mint(&taken)?;
             let port = seal_control.sealed_listener.port();
-            let engine = Self::spawn_with_materialized_config(
+            let engine = Self::spawn_placed(
                 executable,
                 config_path,
                 log_path,
                 namespace,
+                isolated,
                 Some(seal_control),
             )
             .await?;
@@ -287,9 +317,10 @@ impl ManagedEngine {
         }
     }
 
-    /// An engine that no compose project owns (`fx::check`'s): its config and
+    /// The engine of `fx::check`, which no compose project owns: its config and
     /// log in `isolated.state_dir`, with no namespace lock, since that
-    /// directory is the caller's own.
+    /// directory is the caller's own. Each of its listeners asks for a token:
+    /// [`SealControl::check_token`], or on the sealed one the token of a worker.
     pub(crate) async fn start_isolated(
         spec: &EngineSpec,
         namespace: &str,
@@ -298,17 +329,23 @@ impl ManagedEngine {
         ensure_listener_available(spec)?;
         let config_path = materialize_engine_config(spec, &isolated.state_dir, namespace)?;
         let log_path = engine_log_path(&isolated.state_dir);
-        Self::spawn_placed(
+        let reserved: Vec<u16> = listener_ports_of(spec).into_iter().flatten().collect();
+        Self::spawn_sealing(
             &isolated.executable,
             &config_path,
             &log_path,
             namespace,
             Some(isolated),
-            None,
+            |taken| {
+                let reserved = [reserved.as_slice(), taken].concat();
+                SealControl::mint(&isolated.state_dir, worker_manager_ports(spec), &reserved)?
+                    .for_check()
+            },
         )
         .await
     }
 
+    #[cfg(test)]
     async fn spawn_with_materialized_config(
         executable: &Path,
         config_path: &Path,
@@ -457,7 +494,7 @@ impl ManagedEngine {
         })
     }
 
-    /// The seal control of this engine: `None` for an engine no Compose project owns.
+    /// The seal control of this engine.
     #[allow(dead_code)] // the sealed start reads it
     pub fn seal_control(&self) -> Option<&SealControl> {
         self.seal_control.as_ref()
@@ -2270,7 +2307,8 @@ port: 60123
     ) -> Result<ManagedEngine> {
         let config = dir.join("config.yaml");
         std::fs::write(&config, "workers: []\n").unwrap();
-        ManagedEngine::spawn_sealing(script, &config, &dir.join("engine.log"), "test", |taken| {
+        let log = dir.join("engine.log");
+        ManagedEngine::spawn_sealing(script, &config, &log, "test", None, |taken| {
             SealControl::mint_with(dir, Ok(Vec::new()), taken, || {
                 let probe = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
                 held.lock().unwrap().push(probe.try_clone()?);

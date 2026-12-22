@@ -677,6 +677,22 @@ fn a_refused_step_is_of_each_function() {
     assert_eq!(grade(&checked, "w::f"), declared(NOT_TOLD));
 }
 
+/// A case of `w::f` can prove `w::private`, which it calls, but not a table effect of it: the check
+/// does not know which of the two used the table.
+#[test]
+fn a_table_effect_of_a_private_function_stays_declared() {
+    let body = format!(
+        "iii.registerFunction('w::f', async ({{ id }}) => {{\n{READ}\n  \
+         await iii.trigger({{ function_id: 'w::private', payload: {{ id }} }})\n}})\n\
+         iii.registerFunction('w::private', async ({{ id }}) => {{\n{READ}\n}})\n"
+    );
+    let steps = vec![step(vec![saw(PG, &["read orders"])])];
+    let checked = worker(&body, vec![("w::f", steps)]).check();
+    assert_eq!(checked.error_texts(), [""; 0]);
+    assert_eq!(grade(&checked, "w::f"), confirmed());
+    assert_eq!(grade(&checked, "w::private"), declared(NO_READ));
+}
+
 /// The file has the database, and no case calls the function: a case is what it needs.
 #[test]
 fn a_function_with_no_case_is_told_to_add_one() {

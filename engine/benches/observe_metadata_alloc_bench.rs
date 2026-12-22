@@ -115,7 +115,12 @@ async fn measure(observers: usize, label: &str) -> (f64, f64, Duration) {
             for (i, meta) in (0..calls).zip(metas) {
                 let out = t
                     .engine
-                    .call_with_metadata(OBSERVED, json!({ "k": i }), meta)
+                    .call_with_metadata(
+                        iii::engine::Cause::unknown(),
+                        OBSERVED,
+                        json!({ "k": i }),
+                        meta,
+                    )
                     .await;
                 assert!(out.is_ok(), "call failed");
                 if (i + 1) % BATCH == 0 {

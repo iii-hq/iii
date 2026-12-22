@@ -33,7 +33,7 @@
 //! the script of a build               builder                  Payload::build
 //! a `file` mock of `cases.json`       vm                       Payload::mock
 //! the `setup` of a fixture            postgres::read_setups    pass_setup, then Checked::sql
-//! a secret of the check               (a fixture)              Payload::token
+//! the token of a worker               vm                       Payload::token
 //! ```
 //!
 //! The folder of each worker is the one of the request, which has an `iii.worker.yaml`, or
@@ -450,8 +450,7 @@ impl Payload {
     }
 
     /// The [`build_script`] as a stream. The engine of the check records the payload of each
-    /// call, and each worker of the run can read the record: a text there would show it the env
-    /// of the build.
+    /// call, and a text there would have the env of the build.
     pub fn build(plan: &Plan, env: &BuildEnv) -> Payload {
         Payload(Body::Bytes(build_script(plan, &env.vars).into_bytes()))
     }

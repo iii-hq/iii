@@ -133,7 +133,11 @@ mod tests {
         register_function(&engine);
 
         let page = engine
-            .call(CONTENT_FUNCTION_ID, json!({ "path": PAGE_PATH }))
+            .call(
+                crate::engine::Cause::unknown(),
+                CONTENT_FUNCTION_ID,
+                json!({ "path": PAGE_PATH }),
+            )
             .await
             .expect("page asset should be served")
             .expect("page result should have a body");
@@ -141,7 +145,11 @@ mod tests {
         assert_eq!(page["content"], PAGE_JS);
 
         let unknown = engine
-            .call(CONTENT_FUNCTION_ID, json!({ "path": "other/page.js" }))
+            .call(
+                crate::engine::Cause::unknown(),
+                CONTENT_FUNCTION_ID,
+                json!({ "path": "other/page.js" }),
+            )
             .await
             .expect_err("unknown asset must be rejected");
         assert_eq!(unknown.code, "UNKNOWN_UI_ASSET");

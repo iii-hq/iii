@@ -217,9 +217,9 @@ pub fn things(found: &[Flow], requests: &[Request]) -> Vec<Thing> {
     out
 }
 
-/// What the target did in a step: its flows, its tables on the test databases, its
-/// writes (not the SDK's), and its calls to functions that it did not register
-/// (`mine`). In the order seen.
+/// What the target did in a step: its flows, its tables on the test databases, its writes (not
+/// the SDK's), and its calls to functions that it did not have then: not in `mine`, or in
+/// `not_own`. In the order seen.
 pub fn seen_of(step: &Step, mine: &impl Fn(&str) -> bool) -> Vec<Thing> {
     let mut out = things(&step.found, &step.requests);
     for db in &step.databases {
@@ -247,7 +247,7 @@ pub fn seen_of(step: &Step, mine: &impl Fn(&str) -> bool) -> Vec<Thing> {
     out.extend(
         step.calls
             .iter()
-            .filter(|called| !mine(called))
+            .filter(|called| !mine(called) || step.not_own.contains(called))
             .map(|called| Thing::Call(called.clone())),
     );
     let mut unique = Vec::with_capacity(out.len());

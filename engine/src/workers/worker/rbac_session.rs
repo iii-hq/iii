@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::engine::{Engine, EngineTrait};
+use crate::engine::{Cause, Engine, EngineTrait};
 use crate::protocol::ErrorBody;
 use crate::workers::stream::utils::{headers_to_map, query_to_multi_map};
 use crate::workers::worker::WorkerManagerConfig;
@@ -129,7 +129,7 @@ impl Session {
         });
 
         let result = engine
-            .call(&auth_fn_id, auth_input)
+            .call(Cause::unknown(), &auth_fn_id, auth_input)
             .await
             .map_err(|e| ErrorBody::new("AUTH_ERROR", e.message))?;
 

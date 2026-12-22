@@ -3004,7 +3004,10 @@ async fn the_depth_survives_an_engine_hosted_hop() {
         Handler::new(move |input: Value| {
             let engine = engine.clone();
             async move {
-                match engine.call("orders::create", input).await {
+                match engine
+                    .call(iii::engine::Cause::unknown(), "orders::create", input)
+                    .await
+                {
                     Ok(result) => FunctionResult::Success(result),
                     Err(error) => FunctionResult::Failure(error),
                 }

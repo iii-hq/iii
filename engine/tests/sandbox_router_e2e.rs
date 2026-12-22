@@ -208,7 +208,13 @@ async fn call(
     metadata: Option<Value>,
 ) -> Result<Option<Value>, ErrorBody> {
     engine
-        .call_with_metadata_ns("default", id, input, metadata)
+        .call_with_metadata_ns(
+            iii::engine::Cause::unknown(),
+            "default",
+            id,
+            input,
+            metadata,
+        )
         .await
 }
 

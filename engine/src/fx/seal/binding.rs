@@ -55,6 +55,7 @@ impl Arming {
             && self.bond.fx == other.bond.fx
             && self.bond.config_name == other.bond.config_name
             && self.bond.config_references == other.bond.config_references
+            && self.bond.check == other.bond.check
             && self.bond.config_override == other.bond.config_override
     }
 }
@@ -381,6 +382,12 @@ impl Binding {
         request: &SealReadyRequest,
         now: Instant,
     ) -> Result<Outcome, ErrorBody> {
+        if self.bond.check {
+            return Err(error(
+                FX_SEAL_INVALID,
+                "a worker of an fx::check is not a sealed run",
+            ));
+        }
         let receipt = &request.receipt;
         if receipt.run.seal_id != self.bond.seal_id || receipt.run.vm_id.trim().is_empty() {
             return Err(error(

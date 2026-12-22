@@ -302,7 +302,10 @@ impl Run {
                         .emit(DEFAULT_NAMESPACE, EVENT_SOURCE, || Some(json!({ "n": i })))
                 }
                 _ => {
-                    let answer = self.engine.call(SOURCE, json!({ "n": i })).await;
+                    let answer = self
+                        .engine
+                        .call(iii::engine::Cause::unknown(), SOURCE, json!({ "n": i }))
+                        .await;
                     assert!(answer.is_ok(), "{answer:?}");
                 }
             }

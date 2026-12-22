@@ -51,6 +51,7 @@ pub(crate) async fn require_run_token(
     let bound = bearer(request.headers())
         .is_some_and(|token| engine.fx_seal.bond_for(token, Instant::now()).is_some());
     if !bound {
+        engine.record_refused_connection();
         return unbound().into_response();
     }
     next.run(request).await

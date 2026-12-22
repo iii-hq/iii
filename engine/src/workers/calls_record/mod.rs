@@ -13,8 +13,11 @@
 //!
 //! - `engine::calls::set` replaces the list of mocks.
 //! - `engine::calls::events` reads the record: each function a worker
-//!   registers, each call a worker makes, and each registration the engine
-//!   refuses.
+//!   registers or releases, each observer it makes, each call a worker makes
+//!   and whether the engine refused it as a call of a private function or
+//!   through an observer, each call the engine makes for an observer or by
+//!   itself, and each registration the engine refuses. On the engine of an
+//!   `fx::check`, also each call that is closed to its workers.
 
 use std::{
     collections::VecDeque,
@@ -24,15 +27,19 @@ use std::{
     },
 };
 
+use dashmap::DashMap;
 use function_macros::{function, service};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use uuid::Uuid;
 
 use crate::{
-    engine::{Engine, EngineTrait, Handler, RegisterFunctionRequest},
-    function::FunctionResult,
+    engine::{Engine, EngineTrait, Handler, InvocationKind, RegisterFunctionRequest},
+    function::{FunctionResult, FunctionsRegistry},
+    observer::lifecycle::Observing,
     protocol::ErrorBody,
+    worker_connections::{WorkerConnection, WorkerConnectionRegistry},
     workers::traits::Worker,
 };
 
@@ -58,10 +65,38 @@ pub const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
 pub enum CallEvent {
     /// A worker registered a function.
     Register(Registered),
-    /// A worker called a function, or called through an observer.
+    /// A worker has a function no more: it took it away, or its connection ended.
+    Release(Released),
+    /// A worker made an observer.
+    Observe(Observed),
+    /// A worker called a function, or a call through an observer goes to its target.
     Call(Call),
+    /// A worker sent a call through an observer, or something for which the engine calls a
+    /// function. The `call`, `made` or `denied` event with the same `attempt` says what came of it.
+    Attempt(Attempt),
+    /// The engine refused a call through an observer, or did not make the call.
+    Denied(Denied),
+    /// The engine itself called a function of a worker, or one that nobody has.
+    Made(Made),
+    /// The engine called the target of an observer.
+    Deliver(Delivered),
+    /// The engine refused a call of a private function: no function got it.
+    Unrouted(Unrouted),
     /// The engine refused a registration of a worker.
     Rejected(Rejected),
+    /// The engine of an `fx::check` refused something that a worker may not do.
+    Refused(Refused),
+}
+
+/// How the engine of an `fx::check` knows who a connection is. Without it, the connection only
+/// says so: on another engine, or a path into the check that nobody closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Proof {
+    /// The token of one worker of the check. The name is the token's.
+    RunToken,
+    /// The token of the check's own client and adapter.
+    CheckToken,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -75,6 +110,75 @@ pub struct Registered {
     /// The registering connection, independent of its reusable name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<Proof>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Released {
+    /// Milliseconds since the Unix epoch.
+    pub at_ms: u64,
+    pub namespace: String,
+    pub function_id: String,
+    /// The worker that had it, as in [`Registered::worker`].
+    pub worker: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<Proof>,
+}
+
+/// Who has a function at the time of an event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Host {
+    Engine,
+    /// The name of the worker, as in [`Registered::worker`].
+    Worker(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Observed {
+    /// Milliseconds since the Unix epoch.
+    pub at_ms: u64,
+    /// The id of the observer.
+    pub observer: String,
+    pub worker: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<Proof>,
+    /// The namespace of the observed function.
+    pub namespace: String,
+    /// The observed function.
+    pub function_id: String,
+    pub target_namespace: String,
+    pub target_function_id: String,
+    /// Who has the target. Absent: nobody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_host: Option<Host>,
+}
+
+/// The worker that made an observer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ObservingWorker {
+    pub worker: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<Proof>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Delivered {
+    /// Milliseconds since the Unix epoch.
+    pub at_ms: u64,
+    /// The namespace of the observer's target.
+    pub namespace: String,
+    /// The observer's target.
+    pub function_id: String,
+    /// Who has the target. Absent: nobody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<Host>,
+    /// The id of the observer.
+    pub observer: String,
+    pub observing: ObservingWorker,
+    /// The observed function.
+    pub source_function_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -85,6 +189,9 @@ pub struct Call {
     pub namespace: String,
     /// The function called. Through an observer: the observer's target.
     pub function_id: String,
+    /// Who has the function called. Absent: nobody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<Host>,
     pub payload: Value,
     /// The id the caller gave the call. Absent on a call nobody waits for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,6 +200,12 @@ pub struct Call {
     /// The id of the observer, for a call through an observer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observer: Option<String>,
+    /// For a call through an observer: the worker that made it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observing: Option<ObservingWorker>,
+    /// For a call through an observer: the `attempt` event of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u64>,
     /// The place in the list of `engine::calls::set` of the mock that
     /// answered the call. Absent: no mock answered it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -103,8 +216,11 @@ pub struct Call {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Caller {
     /// The name of the worker, from its connection, or the id of the
-    /// connection before the worker has a name.
+    /// connection before the worker has a name. With `proof: run-token`, the
+    /// name that the token has.
     pub worker: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<Proof>,
     /// The function whose handler made the call, as the worker's SDK says.
     /// Through an observer: the observed function. Absent on a call made
     /// outside a handler.
@@ -113,6 +229,124 @@ pub struct Caller {
     /// The invocation whose handler made the call, as the worker's SDK says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invocation_id: Option<String>,
+}
+
+/// The engine writes it when it reads the message, before it looks for the observer or the
+/// function. So a worker cannot send one that the record does not have, whatever it sends next.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Attempt {
+    /// Milliseconds since the Unix epoch.
+    pub at_ms: u64,
+    /// The number of the attempt, which the engine gives.
+    pub attempt: u64,
+    /// The id of the observer, as the message has it. Maybe no observer has it. Absent: the
+    /// engine makes the call, and `why` says for what.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<Why>,
+    /// `function_id` is the word of the worker's SDK here.
+    pub caller: Caller,
+}
+
+/// Written at the place that refuses. An attempt with no `call`, `made` or `denied` event is one
+/// that the engine did not decide.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Denied {
+    /// Milliseconds since the Unix epoch.
+    pub at_ms: u64,
+    pub attempt: u64,
+    /// The code of the refusal, such as `OBSERVER_NOT_ACTIVE`.
+    pub code: String,
+}
+
+/// Why the engine itself calls a function.
+///
+/// In a check only [`Why::Enqueue`] reaches a function of a worker. Its engine has no other
+/// worker than `iii-worker-manager` with no `rbac` and no middleware, `iii-calls-record` and the
+/// sandbox router (`engine_spec` of `iii-compose`), its sealed listener has no hook and no
+/// middleware (`sealed_config`), and it refuses `sandbox::*` to the workers. The rest is for the
+/// day when that changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Why {
+    /// A call with the action `enqueue`: the engine calls the queue provider.
+    Enqueue,
+    /// A call that goes to the middleware of its listener.
+    Middleware,
+    /// The hook of a listener for the registration of a function.
+    RegisterHook,
+    /// The hook of a listener for the registration of an observer.
+    ObserveHook,
+    /// A `sandbox::*` function goes to its adapter.
+    Sandbox,
+    /// A `stream::*` function goes to the one of a worker for that stream.
+    Stream,
+    /// A worker of the engine calls it for no known worker, such as an alert.
+    Unknown,
+}
+
+/// Why the engine itself calls a function, and for whom. Each such call must have one: a call
+/// with no row in the record is one that a check cannot see. It is not `Default` and not an
+/// `Option`, so the compiler asks a new call for it.
+///
+/// - A worker's message is the cause: [`Engine::cause_of_message`].
+/// - The call of an engine function that runs now is: [`Engine::cause_of_invocation`].
+/// - Nobody is known: [`Cause::unknown`]. In a check it lowers each function.
+#[derive(Debug)]
+#[must_use]
+pub struct Cause {
+    pub(crate) why: Why,
+    pub(crate) caller: Option<Caller>,
+    pub(crate) attempt: Option<u64>,
+}
+
+impl Cause {
+    pub fn unknown() -> Self {
+        Self {
+            why: Why::Unknown,
+            caller: None,
+            attempt: None,
+        }
+    }
+}
+
+/// Written where the engine routes the call, before the function gets it, also when nobody has
+/// the function or the engine refuses the call there. A call of a function that the engine hosts
+/// has the event only when it has an `attempt`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Made {
+    /// Milliseconds since the Unix epoch.
+    pub at_ms: u64,
+    pub namespace: String,
+    pub function_id: String,
+    /// Who has the function. Absent: nobody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<Host>,
+    pub why: Why,
+    /// For whom the engine calls it. Absent: the engine does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<Caller>,
+    /// The `attempt` event of it. Absent: no message is the cause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u64>,
+}
+
+/// A call that a worker sent, of a private function that it does not host. The `call` event of it
+/// comes first, and the answer after this. A `FORBIDDEN` that a function answers has no such event.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Unrouted {
+    /// Milliseconds since the Unix epoch.
+    pub at_ms: u64,
+    pub namespace: String,
+    pub function_id: String,
+    /// As the `call` event has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation_id: Option<String>,
+    /// The caller, as `caller` of the `call` event.
+    pub worker: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<Proof>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -128,6 +362,123 @@ pub struct Rejected {
     pub function_id: Option<String>,
     /// The code of `RegistrationRejected`, such as `WORKER_NAMESPACE_CONFLICT`.
     pub code: String,
+}
+
+/// What the engine of an `fx::check` refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum RefusedAction {
+    /// A call of a function that is closed to the workers of a check.
+    Call,
+    /// An observer of such a function, or with one as its target.
+    Observe,
+    /// The registration of an id of the operator, the engine or the adapter.
+    Register,
+    /// The registration of an HTTP function.
+    RegisterHttp,
+    /// The name of another worker of the check.
+    Name,
+    /// A namespace that is not the one of the check.
+    Namespace,
+    /// A connection with no token of the check.
+    Connect,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Refused {
+    /// Milliseconds since the Unix epoch.
+    pub at_ms: u64,
+    pub action: RefusedAction,
+    /// The worker, by its token. Absent for `connect`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    pub namespace: String,
+    /// The function; for `name`, the name. Absent for `connect` and `namespace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function_id: Option<String>,
+    /// The function whose handler made the call, as the worker's SDK says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_function_id: Option<String>,
+    /// The `id` in the payload of a call: the entry of a configuration call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+/// The payload of a call of it can have the secret of the seal control.
+pub(crate) fn has_secrets(function_id: &str) -> bool {
+    iii_sandbox_contract::SEAL_CONTROL_FUNCTIONS.contains(&function_id)
+}
+
+/// How the engine knows whose connection `worker` is. `None`: by its own word only.
+pub(crate) fn proof_of(worker: &WorkerConnection) -> Option<Proof> {
+    if worker.fx_seal.is_some() {
+        Some(Proof::RunToken)
+    } else {
+        worker.fx_check_client.then_some(Proof::CheckToken)
+    }
+}
+
+/// The name of a connection's worker, or the connection's id before the worker has a name. A
+/// run token names its worker, whatever the connection says.
+pub(crate) fn worker_label(
+    workers: &WorkerConnectionRegistry,
+    worker: &WorkerConnection,
+) -> String {
+    if let Some(bond) = &worker.fx_seal {
+        return bond.worker.clone();
+    }
+    workers
+        .get_worker_name(&worker.id)
+        .unwrap_or_else(|| worker.id.to_string())
+}
+
+/// Who has a function now.
+pub(crate) fn host_of(
+    functions: &FunctionsRegistry,
+    owners: &DashMap<(String, String), (Uuid, InvocationKind)>,
+    workers: &WorkerConnectionRegistry,
+    namespace: &str,
+    function_id: &str,
+) -> Option<Host> {
+    let owner = owners
+        .get(&(namespace.to_owned(), function_id.to_owned()))
+        .map(|owner| owner.0);
+    match owner {
+        Some(owner) => Some(Host::Worker(workers.get_worker(&owner).map_or_else(
+            || owner.to_string(),
+            |worker| worker_label(workers, &worker),
+        ))),
+        None => functions
+            .get_handler(namespace, function_id)
+            .map(|_| Host::Engine),
+    }
+}
+
+/// The worker that made an observer. Its session outlives its connection.
+pub(crate) fn observing_worker(
+    workers: &WorkerConnectionRegistry,
+    observing: &Observing,
+) -> ObservingWorker {
+    if let Some(bond) = observing
+        .session
+        .as_ref()
+        .and_then(|session| session.fx_seal.as_ref())
+    {
+        return ObservingWorker {
+            worker: bond.worker.clone(),
+            proof: Some(Proof::RunToken),
+        };
+    }
+    ObservingWorker {
+        worker: observing
+            .worker_name
+            .as_deref()
+            .map_or_else(|| observing.connection.to_string(), str::to_string),
+        proof: workers
+            .get_worker(&observing.connection)
+            .as_ref()
+            .and_then(proof_of),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -216,6 +567,8 @@ pub struct CallRecord {
     /// The run: it goes up when the last worker stops, so an event of one
     /// run is not kept in the next.
     run: AtomicU64,
+    /// The number of the last [`Attempt`].
+    attempts: AtomicU64,
     inner: Mutex<Inner>,
 }
 
@@ -251,6 +604,12 @@ impl CallRecord {
         self.running.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// The record is on, with no worker of it.
+    #[cfg(test)]
+    pub(crate) fn turn_on(&self) {
+        self.start();
+    }
+
     /// The last worker to stop drops the record and the mocks.
     fn stop(&self) {
         let mut was = self.running.load(Ordering::Acquire);
@@ -273,6 +632,39 @@ impl CallRecord {
             inner.events.clear();
             inner.mocks.clear();
             self.run.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Records a call through `observer` that a worker sent, or one that the engine makes for it
+    /// (`why`), and gives its number. `None` when the record is off.
+    pub fn attempt(
+        &self,
+        observer: Option<&str>,
+        why: Option<Why>,
+        caller: impl FnOnce() -> Caller,
+    ) -> Option<u64> {
+        if !self.is_on() {
+            return None;
+        }
+        let attempt = self.attempts.fetch_add(1, Ordering::Relaxed) + 1;
+        self.record(CallEvent::Attempt(Attempt {
+            at_ms: now_ms(),
+            attempt,
+            observer: observer.map(str::to_string),
+            why,
+            caller: caller(),
+        }));
+        Some(attempt)
+    }
+
+    /// Records that the engine refused the call of `attempt`.
+    pub fn denied(&self, attempt: Option<u64>, code: &str) {
+        if let Some(attempt) = attempt {
+            self.record(CallEvent::Denied(Denied {
+                at_ms: now_ms(),
+                attempt,
+                code: code.to_string(),
+            }));
         }
     }
 
