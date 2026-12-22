@@ -24,35 +24,39 @@ pub(crate) fn repository(folder: &Path) -> Option<&Path> {
 }
 
 /// Whether `real` (a canonical path), which the code of `package` (a canonical folder) names,
-/// is of the project. It must be in the repository of the package, with no hidden name and no
-/// name of [`NOT_SOURCE`] on its path there, not ignored by git, and not larger than
-/// [`ARCHIVE_BUDGET`]. With no repository, the root is the folder that has the two.
+/// is of the project. It must be in the repository of the package, not ignored by git, with no
+/// hidden name and no name of [`NOT_SOURCE`] on its path there, and not larger than
+/// [`ARCHIVE_BUDGET`]. The folders that have the two do not count: what git or a name says of
+/// them, it says of the package too (a project in `target/tmp/` of another repository).
 pub(crate) fn in_project(package: &Path, real: &Path) -> bool {
-    let above = || package.ancestors().find(|dir| real.starts_with(dir));
-    let root = repository(package).or_else(above);
-    let Some((root, names)) = root.and_then(|root| Some((root, real.strip_prefix(root).ok()?)))
-    else {
+    let Some(both) = package.ancestors().find(|dir| real.starts_with(dir)) else {
         return false;
     };
-    let left_out = names.iter().any(|name| {
+    let root = repository(package).unwrap_or(both);
+    let left_out = real.strip_prefix(both).unwrap_or(real).iter().any(|name| {
         let name = name.to_string_lossy();
         name.starts_with('.') || NOT_SOURCE.contains(&&*name)
     });
     let small = |meta: fs::Metadata| meta.is_file() && meta.len() <= ARCHIVE_BUDGET;
-    !left_out
+    real.starts_with(root)
+        && !left_out
         && fs::metadata(real).is_ok_and(small)
-        && (!ignored(root, real) || tracked(root, real))
+        && (!ignored(root, both, real) || tracked(root, real))
 }
 
 /// Whether git ignores `path`, by the `.gitignore` files from `root` down to it. As in
-/// git, the deepest file with a pattern decides, and a file of an ignored folder is ignored.
-fn ignored(root: &Path, path: &Path) -> bool {
+/// git, the deepest file with a pattern decides, and a file of an ignored folder is ignored:
+/// not of `both`, or of a folder above it.
+fn ignored(root: &Path, both: &Path, path: &Path) -> bool {
     let inner = path.strip_prefix(root).unwrap_or(path);
     let mut rules = Vec::new();
     let mut place = root.to_path_buf();
     for name in inner {
         rules.extend(ignore_rules(&place, place == root));
         place.push(name);
+        if both.starts_with(&place) {
+            continue;
+        }
         let mut found = rules
             .iter()
             .rev()
@@ -174,8 +178,42 @@ fn git_dir(root: &Path) -> std::io::Result<PathBuf> {
 mod tests {
     use super::*;
 
+    /// A copy of a project in `target/` of another repository, as the tests make it:
+    /// git ignores the worker too, so that says nothing about its neighbours.
+    #[test]
+    fn a_worker_in_an_ignored_folder_keeps_its_neighbours() {
+        let temp = tempfile::tempdir().expect("a temp folder");
+        let repo = fs::canonicalize(temp.path()).expect("canonical");
+        fs::create_dir(repo.join(".git")).expect("mkdir");
+        fs::write(repo.join(".gitignore"), "/target/\nprivate/\n*.local.rs\n").expect("write");
+        let cases = [
+            ("target/tmp/w", "target/tmp/shared/x.rs", true),
+            ("target/tmp/w", "target/tmp/shared/x.local.rs", false),
+            ("target/tmp/w", "target/tmp/private/x.rs", false),
+            ("target/tmp/w", "target/tmp/.keys/x.rs", false),
+            ("target/tmp/w", "target/tmp/target/x.rs", false),
+            ("private/w", "private/shared/x.rs", true),
+            ("private/w", "shared/x.rs", true),
+            ("w", "target/tmp/shared/x.rs", false),
+            ("w", "private/shared/x.rs", false),
+            ("w", "w/vendor/x.rs", true),
+            ("w", "w/private/x.rs", false),
+        ];
+        for (package, file, expected) in cases {
+            let (package, file) = (repo.join(package), repo.join(file));
+            fs::create_dir_all(&package).expect("mkdir");
+            fs::create_dir_all(file.parent().expect("a parent")).expect("mkdir");
+            fs::write(&file, "").expect("write");
+            assert_eq!(
+                in_project(&package, &file),
+                expected,
+                "{file:?} of {package:?}"
+            );
+        }
+    }
+
     fn git_ignores(root: &Path, path: &Path) -> bool {
-        ignored(root, path) && !tracked(root, path)
+        ignored(root, root, path) && !tracked(root, path)
     }
 
     #[cfg(unix)]

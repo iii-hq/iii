@@ -412,7 +412,8 @@ git merge can make such a file.
   `#[cfg(test)]`, a test function, and a generated file are not in `source`. The real file must be
   of the project: a regular file of at most 64 MiB in the git repository of the worker (a link does
   not take it out), that git does not ignore, with no hidden name, `node_modules`, `target`,
-  `.venv` or `__pycache__` on its path. With no repository, the place does not count.
+  `.venv` or `__pycache__` on its path. A folder that has the worker too does not count: git can
+  ignore the two together. With no repository, each place is of the project.
 - A key is the path from the worker folder, with `/`: `../crates/worker-paths/src/lib.rs`. The keys
   are in the order of their path parts.
 - Each local dependency of a Go, JavaScript, or Python worker that the scan reads (see
