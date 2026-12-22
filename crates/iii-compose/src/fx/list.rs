@@ -2463,8 +2463,8 @@ mod tests {
                 host: host.into(),
                 port,
             };
-            for n in 0..effects.len() {
-                let effect = plan.types[n].effect.as_ref();
+            for (n, found) in plan.types.iter().enumerate() {
+                let effect = found.effect.as_ref();
                 assert_eq!(
                     super::super::judge::covers(effect, &seen),
                     by.contains(&n),

@@ -377,13 +377,17 @@ pub fn address_in(
     value: &str,
     default: Option<&str>,
 ) -> Result<Option<(String, u16)>, AddressProblem> {
-    let problem = match address_parts(value) {
+    let address = address_parts(value);
+    // `sqlite:7000` is a host and a port; `sqlite://data:7000/x.db` is a file.
+    if (address.is_err() || value.contains("//"))
+        && split_url(value).is_some_and(|(scheme, ..)| FILE_SCHEMES.contains(&scheme.as_str()))
+    {
+        return Ok(None);
+    }
+    let problem = match address {
         Ok(address) => return Ok(Some(address)),
         Err(problem) => problem,
     };
-    if split_url(value).is_some_and(|(scheme, ..)| FILE_SCHEMES.contains(&scheme.as_str())) {
-        return Ok(None);
-    }
     match (host_alone(value), default.and_then(written_port)) {
         (Some(host), Some(port)) => Ok(Some((host, port))),
         _ => Err(problem),
@@ -430,11 +434,13 @@ fn split_address(text: &str) -> Option<(String, Option<String>, Option<u16>)> {
 pub fn address_parts(text: &str) -> Result<(String, u16), AddressProblem> {
     let (scheme, host, port) = split_address(text).ok_or(AddressProblem::NotAnAddress)?;
     let host = host
-        .filter(|host| !host.is_empty())
+        // `postgres://%2Frun%2Fpostgresql/db` is a local socket. An IPv6 zone has a `%` too.
+        .filter(|host| !host.is_empty() && (!host.contains('%') || host.contains(':')))
         .ok_or(AddressProblem::NotAnAddress)?;
     let port = match port {
-        Some(port) if port != 0 => port,
-        _ => SCHEME_PORTS
+        Some(0) => return Err(AddressProblem::NotAnAddress),
+        Some(port) => port,
+        None => SCHEME_PORTS
             .iter()
             .find(|(name, _)| *name == scheme)
             .map(|(_, port)| *port)
@@ -700,12 +706,12 @@ pub fn resolve_addresses(types: &mut [Found], real: &Given, test: &Given) {
             let text = value.as_str().ok_or(AddressProblem::NotAnAddress)?;
             address_in(text, default.as_str())
         };
-        let entries =
-            entry_places(effect, real, test, |key, value| {
-                let address = address(value).map_err(|_| no_address("config", key))?;
-                Ok(address
-                    .map(|(host, port)| Json::Object(fx_obj! { "host" => host, "port" => port })))
-            });
+        let place =
+            |host: String, port: u16| Json::Object(fx_obj! { "host" => host, "port" => port });
+        let entries = entry_places(effect, real, test, |key, value| {
+            let address = address(value).map_err(|_| no_address("config", key))?;
+            Ok(address.map(|(host, port)| place(host, port)))
+        });
         match entries {
             Ok(None) => {}
             Ok(Some(entries)) => {
@@ -732,26 +738,28 @@ pub fn resolve_addresses(types: &mut [Found], real: &Given, test: &Given) {
         let value = in_real.map_or_else(|| default.clone(), Json::from);
         let in_test = in_test.map_or(Json::Null, Json::from);
         let (at_real, at_test) = (address(&value), address(&in_test));
-        let is_bad =
-            (!value.is_null() && at_real.is_err()) || (!in_test.is_null() && at_test.is_err());
         // The worker under test reads the value of the test, else the one of the compose file.
-        let is_file = if in_test.is_null() {
-            &at_real
-        } else {
-            &at_test
-        } == &Ok(None);
-        let at_test = at_test.ok().flatten();
-        let listed = at_real.ok().flatten().or_else(|| at_test.clone());
-        if listed.is_none() && is_bad {
+        let (used, at_used) = match in_test.is_null() {
+            true => (&value, &at_real),
+            false => (&in_test, &at_test),
+        };
+        if !used.is_null() && at_used.is_err() {
             found.effect = None;
             found.why = no_address(what, &key);
             continue;
         }
+        // The URL of a file in one of the two: the check has only the place that the test gives.
+        let is_file = at_real == Ok(None) || at_test == Ok(None);
+        let at_test = at_test.ok().flatten();
+        let listed = at_real.unwrap_or_else(|_| at_test.clone());
         insert_address(effect, listed.clone());
         if is_file {
-            effect.insert("test_places".into(), Json::Array(Vec::new()));
-        }
-        if at_test != listed
+            let places = at_test.map(|(host, port)| place(host, port));
+            effect.insert(
+                "test_places".into(),
+                Json::Array(places.into_iter().collect()),
+            );
+        } else if at_test != listed
             && let Some((test_host, test_port)) = at_test
         {
             effect.insert("test_host".into(), Json::from(test_host));
@@ -875,7 +883,8 @@ mod tests {
             (r#""cache.internal""#, None),
             (r#""host:abc""#, None),
             (r#""host:70000""#, None),
-            (r#""https://host:0""#, Some(("host", 443))),
+            (r#""https://host:0""#, None),
+            (r#""postgres://%2Frun%2Fpostgresql:5432/db""#, None),
             (r#""https://user@host:8443""#, Some(("host", 8443))),
             (r#""http://[::1]:8080""#, Some(("::1", 8080))),
             (r#""http://[::1:8080""#, None),
@@ -1384,12 +1393,15 @@ mod tests {
             ("SQLite::memory:", pg, NoAddress),
             ("sqlite:///tmp/x.db", pg, NoAddress),
             ("sqlite://data/x.db", pg, NoAddress),
+            ("sqlite://data:5/x.db", pg, NoAddress),
             ("file:/tmp/x", pg, NoAddress),
             ("file:///tmp/x", "", NoAddress),
             ("sqlite:/tmp/x.db", "", NoAddress),
             // No host in a scheme that needs one: a local socket is a connection too.
             ("postgres:///db", pg, Error),
             ("postgres:db", pg, Error),
+            ("postgres://%2Frun%2Fpostgresql/db", pg, Error),
+            ("postgres://pg.example:0/db", pg, Error),
             ("https://", pg, Error),
             ("sqlite://x:abc/y.db", pg, Error),
         ] {
@@ -1453,7 +1465,7 @@ mod tests {
                         assert!(resolved(effect), "{case}");
                     }
                     NoAddress => {
-                        for (host, port) in [("localhost", 5432), ("sqlite", 0), ("data", 5432)] {
+                        for (host, port) in [("localhost", 5432), ("sqlite", 0), ("data", 5)] {
                             assert!(!sees(found, host, port), "{case} {host}:{port}");
                         }
                         // Alone, no run proves the type; beside an address, the run can.
@@ -1478,11 +1490,12 @@ mod tests {
     fn a_file_url_in_the_test_is_no_proof_of_the_address_of_compose() {
         let address = r#"{"db": {"url": "postgres://pg.example:5432"}}"#;
         let file = r#"{"db": {"url": "sqlite:/tmp/x.db"}}"#;
-        for (real, test, proof) in [
-            (address, file, false),
-            (file, address, true),
-            (file, "{}", false),
-            ("{}", file, false),
+        // The list has the address of the compose file or the default, never the one of the test.
+        for (real, test, proof, listed) in [
+            (address, file, false, Json::from("pg.example")),
+            (file, address, true, Json::Null),
+            (file, "{}", false, Json::Null),
+            ("{}", file, false, Json::from("my.example")),
         ] {
             let mut types = vec![found(
                 r#"{"kind": "connect", "config": "db.url", "default": "mysql://my.example:3306"}"#,
@@ -1492,6 +1505,27 @@ mod tests {
             assert_eq!(resolved(effect), proof, "{real} {test}");
             assert_eq!(sees(&types[0], "pg.example", 5432), proof, "{real} {test}");
             assert!(!sees(&types[0], "my.example", 3306), "{real} {test}");
+            assert_eq!(public(effect)["host"], listed, "{real} {test}");
+        }
+    }
+
+    /// The worker under test reads the value of the test: when it is no address, the address of
+    /// the compose file does not cover what the worker does.
+    #[test]
+    fn a_value_of_the_test_that_is_no_address_is_an_error() {
+        let real = given("{}", r#"{"db": {"url": "postgres://pg.example:5432"}}"#);
+        for value in ["postgres:///db", "pg.example:abc", ""] {
+            let mut test = given("{}", r#"{"db": {"url": ""}}"#);
+            let text = super::super::json::dumps(&Json::from(value));
+            test.config = json(&format!(r#"{{"db": {{"url": {text}}}}}"#));
+            for key in ["db.url", "*.url"] {
+                let mut types = vec![found(&format!(
+                    r#"{{"kind": "connect", "config": "{key}"}}"#
+                ))];
+                resolve_addresses(&mut types, &real, &test);
+                assert!(types[0].effect.is_none(), "{key} {value:?}");
+                assert!(types[0].why.contains("has no address"), "{}", types[0].why);
+            }
         }
     }
 

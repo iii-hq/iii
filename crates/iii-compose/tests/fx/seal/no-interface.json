@@ -5,9 +5,10 @@
     "API": "https://api.example",
     "CACHE": "redis://cache.internal",
     "DB": "postgres://u:CANARY-SECRET@db.internal:5432/x",
-    "III_URL": "ws://127.0.0.1:9",
     "III_HOST_USER_ID": "CANARY:1",
+    "III_URL": "ws://127.0.0.1:9",
     "LANG": "C.UTF-8",
+    "MQ": "amqp://mq.internal",
     "PATH": "/usr/bin:/bin",
     "TOKEN": "CANARY-not-an-address"
   },
