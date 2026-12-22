@@ -590,7 +590,7 @@ fn a_bad_setup_file_is_an_error_with_its_line() {
 fn a_worker_that_fills_the_vm_does_not_stop_the_check() {
     for sql in [
         "INSERT INTO notes SELECT i, repeat('x', 2000) FROM generate_series(1, 1000000) i",
-        "SELECT count(*) FROM (SELECT array_agg(repeat('x', 1000) || i) FROM generate_series(1, 5000000) i) a",
+        "SELECT length(array_to_string(array_agg(repeat('x', 1000) || i), '')) FROM generate_series(1, 900000) i",
     ] {
         with_databases(&[fixture("pg", "shop", SHOP)], |databases, _| async move {
             let mut databases = databases.unwrap_or_else(|error| panic!("{error}"));

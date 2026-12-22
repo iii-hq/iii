@@ -367,7 +367,12 @@ fn lost(fixture: &Fixture, error: Failure) -> FxError {
              Make fewer rows in {}.",
             fixture.setup
         )),
-        error => failed(format!("the test database {at}: {error}")),
+        Failure::Refused { text, .. } => failed(format!("the test database {at}: {text}")),
+        Failure::Gone(why) => failed(format!(
+            "the test database {at}: {why}. Its VM has {} MiB for the server and the rows: a case that \
+             needs more stops it.",
+            SIZE.memory_mb
+        )),
     }
 }
 
