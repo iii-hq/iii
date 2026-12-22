@@ -1,0 +1,28 @@
+{
+  "fixtures": [
+    { "type": "postgres", "host": "pg", "port": 5432, "database": "shop", "setup": "cases/shop.sql" }
+  ],
+  "cases": [
+    { "function": "usual-pg::pg-get", "name": "an order", "payload": { "id": "pg-1" } },
+    { "function": "usual-pg::pg-prepared", "name": "an order", "payload": { "id": "pg-1" } },
+    { "function": "usual-pg::pg-cursor", "name": "the first orders" },
+    { "function": "usual-pg::pg-put", "name": "a new order", "payload": { "id": "pg-5" } },
+    { "function": "usual-pg::pg-upsert", "name": "an order that is there", "payload": { "id": "pg-2" } },
+    { "function": "usual-pg::pg-buy", "name": "an order", "payload": { "id": "pg-3" } },
+    { "function": "usual-pg::pg-delete", "name": "an order", "payload": { "id": "pg-4" } },
+    { "function": "usual-pg::pg-reset", "name": "no prices" },
+    { "function": "usual-pg::js-get", "name": "an order", "payload": { "id": "js-1" } },
+    { "function": "usual-pg::js-prepared", "name": "an order", "payload": { "id": "js-1" } },
+    { "function": "usual-pg::js-cursor", "name": "the first orders" },
+    { "function": "usual-pg::js-put", "name": "a new order", "payload": { "id": "js-5" } },
+    { "function": "usual-pg::js-upsert", "name": "an order that is there", "payload": { "id": "js-2" } },
+    { "function": "usual-pg::js-buy", "name": "an order", "payload": { "id": "js-3" } },
+    { "function": "usual-pg::js-delete", "name": "an order", "payload": { "id": "js-4" } },
+    { "function": "usual-pg::js-reset", "name": "no prices" },
+    { "function": "usual-pg::purge", "name": "no expired session" },
+    { "function": "usual-pg::purge-typed", "name": "no expired session" },
+    { "function": "usual-pg::reload", "name": "new prices" },
+    { "function": "usual-pg::preview", "name": "a sale" },
+    { "function": "usual-pg::replace", "name": "a stored function" }
+  ]
+}

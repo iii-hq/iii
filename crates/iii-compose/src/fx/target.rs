@@ -34,6 +34,7 @@ use super::json::{Json, Obj, py_str};
 use super::list::repeated_id;
 use super::mocks::{Destination, Kind, check_mock, destinations};
 use super::places::{Given, yaml_to_json};
+use super::postgres::{self, Fixture};
 use super::run::{Case, Plan, Read};
 use super::source::{admitted, unquoted};
 use super::verify::Stale;
@@ -778,6 +779,8 @@ pub struct Cases {
     pub cases: Vec<Case>,
     /// The destination of each http and tcp mock: one listener each.
     pub destinations: Vec<(Destination, Kind)>,
+    /// The test databases, up from the start of the workers to the last case.
+    pub fixtures: Vec<Fixture>,
 }
 
 /// The `cases.json` in the worker folder.
@@ -795,11 +798,14 @@ pub fn read_cases(folder: &Path, name: &str) -> Result<Cases, FxError> {
     };
     let file: Json = serde_json::from_str(&text)
         .map_err(|error| bad(format!("the {CASES_FILE} of `{name}` is not JSON: {error}")))?;
-    cases_of(&file, name)
+    let mut cases = cases_of(&file, name)?;
+    postgres::read_setups(folder, &mut cases.fixtures)?;
+    Ok(cases)
 }
 
-/// The cases of a `cases.json`: `{"env": {...}, "config": {...}, "cases": [case]}`,
-/// a case `{"function", "name", "payload", "mocks"}`.
+/// The cases of a `cases.json`: `{"env": {...}, "config": {...}, "fixtures": [...],
+/// "cases": [case]}`, a case `{"function", "name", "payload", "mocks"}`. The `setup`
+/// files of the fixtures are not read yet.
 pub fn cases_of(file: &Json, name: &str) -> Result<Cases, FxError> {
     let shape = || {
         bad(format!(
@@ -877,6 +883,7 @@ pub fn cases_of(file: &Json, name: &str) -> Result<Cases, FxError> {
         _ => Obj::new(),
     };
     let destinations = destinations(&cases)?;
+    let fixtures = postgres::fixtures(map.get("fixtures"), &destinations)?;
     Ok(Cases {
         test: Given {
             env: Json::Object(env),
@@ -884,6 +891,7 @@ pub fn cases_of(file: &Json, name: &str) -> Result<Cases, FxError> {
         },
         cases,
         destinations,
+        fixtures,
     })
 }
 
@@ -1235,11 +1243,20 @@ impl Target {
             interfaces,
         );
         let (source, warnings) = super::source::source_of(&self.folder)?;
+        // The grades are of the text that `setup` runs: it was read before.
+        for (name, hash) in super::source::setups_of(&self.cases.fixtures) {
+            if source.get(&name).and_then(Json::as_str) != Some(&hash) {
+                return Err(bad(format!(
+                    "the setup file {name} changed while the check read the worker. Run the check again."
+                )));
+            }
+        }
         plan.source = Some(source);
         plan.warnings = warnings;
         plan.warnings.extend(self.stale_library(reads));
         let manifest = read_manifest(&self.folder)?.unwrap_or_default();
         plan.build = Some(manifest.build.written);
+        plan.databases = !self.cases.fixtures.is_empty();
         Ok(plan)
     }
 
@@ -2211,6 +2228,7 @@ mod tests {
                 Kind::Http
             )]
         );
+        assert!(read.fixtures.is_empty());
         let empty = cases(r#"{"cases": [], "env": null, "config": []}"#).expect("empty");
         assert_eq!(
             empty.test,
@@ -2264,6 +2282,15 @@ mod tests {
                 "h:1 has an http mock and a tcp mock. A destination has one type.",
             ),
             (
+                r#"{"cases": [{"function": "a", "mocks": [{"type": "tcp", "host": "h", "port": 1}]}],
+                    "fixtures": [{"type": "postgres", "host": "H", "port": 1, "database": "d", "setup": "a.sql"}]}"#,
+                "h:1 has a tcp mock and a postgres fixture. A destination has one type.",
+            ),
+            (
+                r#"{"cases": [], "fixtures": [{"type": "postgres", "host": "h", "port": 1, "database": "d"}]}"#,
+                "fixture 1: a `postgres` fixture has no `setup`.",
+            ),
+            (
                 r#"{"cases": [], "config": "x"}"#,
                 "the `config` of the cases.json of `w` must be an object.",
             ),
@@ -2291,6 +2318,36 @@ mod tests {
         assert!(
             refused(read_cases(&tree.path("w"), "w"))
                 .starts_with("the cases.json of `w` is not JSON: "),
+        );
+    }
+
+    #[test]
+    fn the_setup_of_a_fixture_is_read_with_the_cases() {
+        let tree = Tree::new();
+        tree.write(
+            "w/cases.json",
+            r#"{"cases": [], "fixtures": [
+                {"type": "postgres", "host": "pg", "port": 5432, "database": "shop", "setup": "cases/a.sql"}]}"#,
+        );
+        assert_eq!(
+            refused(read_cases(&tree.path("w"), "w")),
+            "the setup file cases/a.sql: the worker folder has no such file."
+        );
+        tree.write("w/cases/a.sql", "create table t ();");
+        let read = read_cases(&tree.path("w"), "w").expect("cases");
+        assert_eq!(read.fixtures[0].sql.text(), "create table t ();");
+        assert!(read.destinations.is_empty());
+
+        // The hash in `source` is of the text that the check runs.
+        tree.write("w/iii.worker.yaml", NODE);
+        let target = read_target("w", &tree.path(""), None).expect("a target");
+        let plan = |target: &Target| target.plan(&[], &IndexMap::new());
+        let source = plan(&target).expect("a plan").source.expect("a source");
+        assert!(source.contains_key("cases/a.sql"));
+        tree.write("w/cases/a.sql", "create table u ();");
+        assert_eq!(
+            refused(plan(&target)),
+            "the setup file cases/a.sql changed while the check read the worker. Run the check again."
         );
     }
 

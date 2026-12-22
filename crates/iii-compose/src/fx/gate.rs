@@ -32,6 +32,7 @@
 //! scripts, coverage files             vm, builder              Payload::made: a constant
 //! the script of a build               builder                  Payload::build
 //! a `file` mock of `cases.json`       vm                       Payload::mock
+//! the `setup` of a fixture            postgres::read_setups    pass_setup, then Checked::sql
 //! the token of a worker               vm                       Payload::token
 //! ```
 //!
@@ -39,7 +40,8 @@
 //! passed [`worker_folder`].
 //!
 //! No constructor takes a `String` or a `Vec<u8>`, which can be the text of a host file. One host
-//! file, and not an archive, is [`Checked::payload`].
+//! file, and not an archive, is [`Checked::payload`]. The [`Sql`] of a fixture is read before its
+//! VM starts, and only [`Checked::sql`] makes one.
 //!
 //! Known limits: a path dependency of Rust and a local module of Go can be out of the
 //! repository, because the manifest names them as code. A hard link is a file as any other.
@@ -57,11 +59,15 @@ use super::builder::build_script;
 use super::env::BuildEnv;
 use super::includes::{Refused, git_ignores, output, project_rule, repository};
 use super::mocks::FileMock;
+use super::postgres::server::plain_sql;
 use super::source::{FILES, lexical, relative};
 use super::target::MANIFEST_FILE;
 
 /// The most bytes of a file in a folder of the worker.
 const FILE_BUDGET: u64 = 1 << 30;
+
+/// The most bytes of the `setup` file of a fixture.
+pub(super) const SETUP_BUDGET: u64 = 4 << 20;
 
 /// The files of one worker, or of the library, that may go to a VM.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -88,6 +94,8 @@ enum Passed {
     Config(PathBuf),
     /// Made by the check, or by compose, in this folder.
     Own(PathBuf),
+    /// The `setup` of a fixture.
+    Setup,
 }
 
 impl Gate {
@@ -165,6 +173,13 @@ impl Gate {
         self.add(path, Passed::Own(dir))
     }
 
+    /// The `setup` file `path` of a fixture. An error of its server can quote a line of it, and the
+    /// worker can read its rows, so the rule for a file out of the folder of the worker is also for
+    /// one in it (a `.env`, a file that git ignores), and a link does not leave the folder.
+    pub fn pass_setup(&mut self, path: &Path) -> Result<(), String> {
+        self.add(path, Passed::Setup)
+    }
+
     fn add(&mut self, path: &Path, passed: Passed) -> Result<(), String> {
         let (real, most) = self.rule(path, &passed)?;
         let meta = fs::metadata(real).map_err(|error| error.to_string())?;
@@ -212,6 +227,13 @@ impl Gate {
             }
             Passed::Own(dir) if real == place && real.starts_with(dir) => u64::MAX,
             Passed::Own(_) => return Err("it is not a file that the check made".into()),
+            Passed::Setup => match project_rule(&self.folder, path, &real, true) {
+                Some(why) => return Err(why),
+                None if !real.starts_with(&self.folder) => {
+                    return Err("it is not in the worker folder".into());
+                }
+                None => SETUP_BUDGET,
+            },
         };
         Ok((real, most))
     }
@@ -303,6 +325,18 @@ impl Checked {
         Ok(Payload(Body::Bytes(bytes)))
     }
 
+    /// The file as the SQL of a fixture: UTF-8, with no NUL byte.
+    pub fn sql(self) -> Result<Sql, String> {
+        let mut bytes = Vec::new();
+        let read = self.exact().read_to_end(&mut bytes);
+        read.map_err(|error| error.to_string())?;
+        let text = String::from_utf8(bytes).map_err(|_| "it is not UTF-8")?;
+        if text.contains('\0') {
+            return Err("it has a NUL byte".into());
+        }
+        Ok(Sql(text))
+    }
+
     /// Copies it to `to`, with its mode.
     pub fn copy_to(self, to: &Path) -> io::Result<()> {
         let mode = self.meta.permissions();
@@ -316,6 +350,16 @@ impl Checked {
             file: self.file,
             left,
         }
+    }
+}
+
+/// The text of the `setup` file of a fixture. Only [`Checked::sql`] makes one with a text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sql(String);
+
+impl Sql {
+    pub fn text(&self) -> &str {
+        &self.0
     }
 }
 
@@ -416,6 +460,11 @@ impl Payload {
         Payload(Body::Text(
             String::from_utf8_lossy(&mock.content).into_owned(),
         ))
+    }
+
+    /// The `setup` of a fixture, as [`plain_sql`].
+    pub fn setup(sql: &Sql) -> Payload {
+        Payload(Body::Bytes(plain_sql(sql.text()).into_bytes()))
     }
 
     pub(super) fn body(self) -> Body {
