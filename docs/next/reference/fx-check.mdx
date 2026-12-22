@@ -963,7 +963,7 @@ Nothing explains these, and the function is at most `declared`:
   `NOTIFY`, `VACUUM`, `REFRESH`, and so on. A worker that changes its tables when it starts gets this for
   each function: `setup` is the place for its migrations.
 - A statement that ended with another error, also with one that a trigger raises, or that still runs or
-  has an open transaction when the case ends: its plan is not there.
+  has an open transaction 3 s after the case ended: its plan is not there.
 - A cursor that a `ROLLBACK` ends before a `CLOSE`: the server writes no plan.
 - `DROP TABLE ... CASCADE`, and a `TRUNCATE`, `COPY`, `CREATE INDEX`, or `DROP TABLE` that names a table
   with no schema when two schemas have one with that name.

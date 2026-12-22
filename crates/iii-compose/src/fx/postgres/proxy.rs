@@ -46,7 +46,7 @@ const NAME_MAX: usize = 63;
 /// The first byte of a TLS handshake.
 const TLS_HANDSHAKE: u8 = 0x16;
 const GREETING: Duration = Duration::from_secs(30);
-/// How long a step waits for the statements that still run.
+/// How long a step waits for the statements that still run, and for an open transaction.
 const SETTLE: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(5);
 /// The answer to the statement of the check.
@@ -144,9 +144,9 @@ impl Proxy {
         Ok(Proxy { port, shared, task })
     }
 
-    /// Waits until the server answered each session, makes its processes give
-    /// their counters, and takes what each session did since the last time. From
-    /// here the worker waits for [`Proxy::open`].
+    /// Waits until the server answered each session and ended its transaction,
+    /// makes its processes give their counters, and takes what each session did
+    /// since the last time. From here the worker waits for [`Proxy::open`].
     pub async fn settle(&self) -> Vec<Seen> {
         let links = {
             let links = lock(&self.shared.links);
@@ -179,9 +179,12 @@ impl Link {
                 self.taken.store(true, Ordering::Release);
                 break true;
             }
-            if !self.closing.load(Ordering::Acquire) && lock(&self.state).session.quiet() {
-                flushed = self.flush().await;
-                break flushed;
+            // A driver can have more to do after the call: it ends a transaction that the function
+            // dropped, or asks if the connection is alive.
+            let idle = !self.closing.load(Ordering::Acquire) && lock(&self.state).session.idle();
+            if idle && let Some(answered) = self.flush().await {
+                flushed = answered;
+                break answered;
             }
             if Instant::now() >= until {
                 // One that did not log in did nothing.
@@ -197,19 +200,20 @@ impl Link {
         Seen { counts, settled }
     }
 
-    /// Runs [`FLUSH_SQL`] in the session. False: it is in a transaction, or it did not answer.
-    async fn flush(&self) -> bool {
+    /// Runs [`FLUSH_SQL`] in the session. False: it did not answer. None: the worker was faster,
+    /// and the session is not idle any more.
+    async fn flush(&self) -> Option<bool> {
         // The worker can hold the way to the server: it sends and does not read.
         let Ok(mut server) = tokio::time::timeout(FLUSH, self.to_server.lock()).await else {
-            return false;
+            return Some(false);
         };
-        // Before the way is free again.
-        self.held.send_replace(true);
         let done = {
             let mut state = lock(&self.state);
             if !state.session.idle() {
-                return false;
+                return None;
             }
+            // Before the way is free again.
+            self.held.send_replace(true);
             let (send, done) = oneshot::channel();
             state.flush = Some(Flush {
                 held: Vec::new(),
@@ -223,11 +227,11 @@ impl Link {
             done.await.ok()
         };
         match tokio::time::timeout(FLUSH, answer).await {
-            Ok(answer) => answer.unwrap_or(false),
+            Ok(answer) => Some(answer.unwrap_or(false)),
             Err(_) => {
                 // The session is not in step any more: it ends.
                 let _ = server.shutdown().await;
-                false
+                Some(false)
             }
         }
     }
@@ -724,6 +728,45 @@ mod tests {
         assert_eq!(backend.read(&mut [0; 8]).await.expect("the end"), 0);
         drop(backend);
         assert!(proxy.settle().await.iter().all(|seen| seen.settled));
+    }
+
+    /// `sqlx` ends a dropped transaction in the background, after the call.
+    #[tokio::test]
+    async fn a_step_waits_for_the_end_of_a_transaction() {
+        let (server, proxy, _guest) = bench().await;
+        let mut client = login(proxy.port, "app", "shop").await;
+        let mut backend = accepted(&server).await;
+        for tag in *b"RKZ" {
+            assert_eq!(next(&mut client).await.0, tag);
+        }
+        let begin = wire::message(b'Q', b"BEGIN\0");
+        client.write_all(&begin).await.expect("a query");
+        assert_eq!(next(&mut backend).await.0, b'Q');
+        let answer = [wire::message(b'C', b"BEGIN\0"), wire::message(b'Z', b"T")].concat();
+        backend.write_all(&answer).await.expect("an answer");
+        for tag in *b"CZ" {
+            assert_eq!(next(&mut client).await.0, tag);
+        }
+        let late = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let end = wire::message(b'Q', b"ROLLBACK\0");
+            client.write_all(&end).await.expect("a query");
+            assert_eq!(next(&mut backend).await, (b'Q', b"ROLLBACK\0".to_vec()));
+            let answer = [
+                wire::message(b'C', b"ROLLBACK\0"),
+                wire::message(b'Z', b"I"),
+            ]
+            .concat();
+            backend.write_all(&answer).await.expect("an answer");
+            for tag in *b"PBECCS" {
+                assert_eq!(next(&mut backend).await.0, tag);
+            }
+            let answer = wire::message(b'Z', b"I");
+            backend.write_all(&answer).await.expect("an answer");
+        };
+        let (seen, ()) = tokio::join!(proxy.settle(), late);
+        assert!(seen[0].settled);
+        assert_eq!(seen[0].counts.statements, 2);
     }
 
     #[tokio::test]
