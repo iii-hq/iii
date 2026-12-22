@@ -539,14 +539,20 @@ fn a_step_with_no_statement_shows_nothing() {
     assert_eq!(grade(&checked, "w::f"), confirmed());
 }
 
-/// What the database saw counts, also when the call ends with an error.
+/// What the database saw counts, also when the call ends with an error. Such a case is no proof:
+/// the function needs one that passes.
 #[test]
-fn a_case_that_fails_counts_as_the_others() {
+fn a_case_that_fails_shows_what_the_database_saw_and_is_no_proof() {
     let failed = |tables: &[&str]| Step {
         ok: false,
         ..step(vec![saw(PG, tables)])
     };
     let checked = function(READ, vec![failed(&["read orders"])]).check();
+    assert_eq!(grade(&checked, "w::f"), ("declared".to_string(), vec![]));
+    assert_eq!(items(&checked, "w::f"), ["Read<Orders> seen"]);
+
+    let steps = vec![failed(&["read orders"]), step(vec![saw(PG, &[])])];
+    let checked = function(READ, steps).check();
     assert_eq!(grade(&checked, "w::f"), confirmed());
 
     let checked = function(READ, vec![failed(&["delete orders"])]).check();

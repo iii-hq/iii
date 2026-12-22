@@ -1197,7 +1197,7 @@ What the check does with a table that the database saw, and with a type on a tab
 - What a trigger or a rule reads and changes, and what `ON DELETE CASCADE` changes, counts as the
   statement that started it. The read of a foreign key check needs no type.
 - A write or a delete that the function rolls back counts as done: the function ran it.
-- A case that ends with an error counts as the others.
+- What the database saw in a case that ends with an error counts as in the others. The case is no proof: a function with no case that passes is at most `declared`.
 - The case of another function does not show a type on a table of a private function: the check does not
   know which of the two used the table. That private function is at most `declared`.
 - A read of `pg_catalog` or `information_schema` needs no type: a driver reads them when it connects.
