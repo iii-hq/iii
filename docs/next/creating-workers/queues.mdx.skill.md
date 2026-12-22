@@ -52,7 +52,7 @@ the caller gets a receipt before the function starts:
 
     const url = process.env.III_URL;
     if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, { workerName: "email-worker", namespace: "email" });
+    const worker = registerWorker(url, { workerName: "email", namespace: "email" });
 
     const { messageReceiptId } = await worker.call<unknown, EnqueueResult>({
       function_id: "email::send",
@@ -71,7 +71,7 @@ the caller gets a receipt before the function starts:
 
     worker = register_worker(
         os.environ["III_URL"],
-        InitOptions(worker_name="email-worker", namespace="email"),
+        InitOptions(worker_name="email", namespace="email"),
     )
 
     receipt = worker.call(
@@ -157,24 +157,31 @@ message published to that topic, with the message `data` as the input. A normal 
 the message. An error retries it, and the last failed delivery moves the message to the dead-letter
 queue.
 
-In a worker, register the consumer function and observe `queue::on-message` with the topic. If you
-do not have a worker yet, follow [Create a new worker](./workers#create-a-new-worker), then edit its
-source:
+In a worker, define the consumer function and observe `queue::on-message` with the topic. If you do
+not have a worker yet, follow [Create a new worker](./workers#create-a-new-worker), then edit its
+source. The examples are the worker `email`, so the handler `send` is the function `email::send`:
+
+```yaml iii.worker.yaml
+iii: v1
+name: email
+```
 
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
-    import { registerWorker } from "iii-sdk";
+    import { fn, registerWorker } from "iii-sdk";
+
+    // receives the `data` from each published message
+    async function send(msg: { to: string; subject: string }) {
+      // do the work here; throw to nack and let the message retry
+      return { sent: true };
+    }
+
+    fn(send);
 
     const url = process.env.III_URL;
     if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, { workerName: "email-worker", namespace: "email" });
-
-    // receives the `data` from each published message
-    worker.registerFunction("email::send", async (msg: { to: string; subject: string }) => {
-      // do the work here; throw to nack and let the message retry
-      return { sent: true };
-    });
+    const worker = registerWorker(url, { workerName: "email", namespace: "email" });
 
     worker.observe({ function_id: "queue::on-message", args: { topic: "emails" } }, "email::send");
     ```
@@ -184,19 +191,18 @@ source:
     ```python
     import os
 
-    from iii import InitOptions, register_worker
-
-    worker = register_worker(
-        os.environ["III_URL"],
-        InitOptions(worker_name="email-worker", namespace="email"),
-    )
+    from iii import InitOptions, fn, register_worker
 
     # receives the `data` from each published message
+    @fn
     def send(msg: dict) -> dict:
         # do the work here; raise to nack and let the message retry
         return {"sent": True}
 
-    worker.register_function("email::send", send)
+    worker = register_worker(
+        os.environ["III_URL"],
+        InitOptions(worker_name="email", namespace="email"),
+    )
 
     worker.observe({"function_id": "queue::on-message", "args": {"topic": "emails"}}, "email::send")
     ```
@@ -204,15 +210,21 @@ source:
   </Tab>
   <Tab title="Rust">
     ```rust
-    use iii_sdk::{register_worker, InitOptions, RegisterFunction, Source};
+    use iii_sdk::{register_worker, InitOptions, Source};
     use schemars::JsonSchema;
     use serde::Deserialize;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     #[derive(Deserialize, JsonSchema)]
     struct Email {
         to: String,
         subject: String,
+    }
+
+    // receives the `data` from each published message
+    #[iii_sdk::function]
+    fn send(_msg: Email) -> Result<Value, iii_sdk::Error> {
+        Ok(json!({ "sent": true }))
     }
 
     let worker = register_worker(
@@ -223,11 +235,7 @@ source:
         },
     );
 
-    // receives the `data` from each published message
-    worker.register_function(
-        "email::send",
-        RegisterFunction::new(|_msg: Email| Ok::<_, iii_sdk::Error>(json!({ "sent": true }))),
-    );
+
 
     worker.observe(
         Source::function("queue::on-message").args(json!({ "topic": "emails" })),
@@ -240,31 +248,30 @@ source:
     ```go
     import (
     	"context"
-    	"encoding/json"
     	"log"
     	"os"
 
     	iii "github.com/iii-hq/iii/sdk/packages/go/iii"
     )
 
+    type Email struct {
+        To      string `json:"to"`
+        Subject string `json:"subject"`
+    }
+
+    // receives the `data` from each published message
+    func send(ctx context.Context, msg Email) (map[string]bool, error) {
+        // do the work here; return an error to nack and let the message retry
+        return map[string]bool{"sent": true}, nil
+    }
+
+    var _ = iii.Fn(send)
+
     client := iii.RegisterWorker(os.Getenv("III_URL"),
-        iii.WithName("email-worker"),
+        iii.WithName("email"),
         iii.WithNamespace("email"),
     )
     defer client.Close()
-
-    // receives the `data` from each published message
-    client.RegisterFunction("email::send", func(ctx context.Context, data json.RawMessage) (any, error) {
-        var msg struct {
-            To      string `json:"to"`
-            Subject string `json:"subject"`
-        }
-        if err := json.Unmarshal(data, &msg); err != nil {
-            return nil, err
-        }
-        // do the work here; return an error to nack and let the message retry
-        return map[string]bool{"sent": true}, nil
-    })
 
     if _, err := client.Observe(iii.Source{
         FunctionID: "queue::on-message",
@@ -280,7 +287,7 @@ source:
 Add the worker to start it:
 
 ```bash
-iii call -n dev compose::add worker=./email-worker
+iii call -n dev compose::add worker=./email
 ```
 
 Observer `filters` select messages by their `data` as `input`. A message that the filters reject is
@@ -316,7 +323,7 @@ classes.
 
     const url = process.env.III_URL;
     if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, { workerName: "email-worker", namespace: "email" });
+    const worker = registerWorker(url, { workerName: "email", namespace: "email" });
 
     worker.observe({ function_id: "queue::on-message", args: { topic: "emails" } }, "email::send");
     ```
@@ -330,7 +337,7 @@ classes.
 
     worker = register_worker(
         os.environ["III_URL"],
-        InitOptions(worker_name="email-worker", namespace="email"),
+        InitOptions(worker_name="email", namespace="email"),
     )
 
     worker.observe({"function_id": "queue::on-message", "args": {"topic": "emails"}}, "email::send")
@@ -367,7 +374,7 @@ classes.
     )
 
     client := iii.RegisterWorker(os.Getenv("III_URL"),
-        iii.WithName("email-worker"),
+        iii.WithName("email"),
         iii.WithNamespace("email"),
     )
     defer client.Close()
@@ -397,7 +404,7 @@ it is published.
 
     const url = process.env.III_URL;
     if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, { workerName: "email-worker", namespace: "email" });
+    const worker = registerWorker(url, { workerName: "email", namespace: "email" });
 
     worker.observe(
       {
@@ -417,7 +424,7 @@ it is published.
 
     worker = register_worker(
         os.environ["III_URL"],
-        InitOptions(worker_name="email-worker", namespace="email"),
+        InitOptions(worker_name="email", namespace="email"),
     )
 
     worker.observe(
@@ -461,7 +468,7 @@ it is published.
     )
 
     client := iii.RegisterWorker(os.Getenv("III_URL"),
-        iii.WithName("email-worker"),
+        iii.WithName("email"),
         iii.WithNamespace("email"),
     )
     defer client.Close()
@@ -495,7 +502,7 @@ group share one consumer, which handles each message once.
 
     const url = process.env.III_URL;
     if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, { workerName: "email-worker", namespace: "email" });
+    const worker = registerWorker(url, { workerName: "email", namespace: "email" });
 
     worker.observe(
       {
@@ -515,7 +522,7 @@ group share one consumer, which handles each message once.
 
     worker = register_worker(
         os.environ["III_URL"],
-        InitOptions(worker_name="email-worker", namespace="email"),
+        InitOptions(worker_name="email", namespace="email"),
     )
 
     worker.observe(
@@ -566,7 +573,7 @@ group share one consumer, which handles each message once.
     )
 
     client := iii.RegisterWorker(os.Getenv("III_URL"),
-        iii.WithName("email-worker"),
+        iii.WithName("email"),
         iii.WithNamespace("email"),
     )
     defer client.Close()
@@ -643,15 +650,17 @@ then fails all of its deliveries and dead-letters.
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
-    import { registerWorker } from "iii-sdk";
+    import { fn, registerWorker } from "iii-sdk";
+
+    async function send() {
+      throw new Error("forced failure");
+    }
+
+    fn(send);
 
     const url = process.env.III_URL;
     if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, { workerName: "email-worker", namespace: "email" });
-
-    worker.registerFunction("email::send", async () => {
-      throw new Error("forced failure");
-    });
+    const worker = registerWorker(url, { workerName: "email", namespace: "email" });
 
     worker.observe({ function_id: "queue::on-message", args: { topic: "emails" } }, "email::send");
     ```
@@ -661,18 +670,17 @@ then fails all of its deliveries and dead-letters.
     ```python
     import os
 
-    from iii import InitOptions, register_worker
-
-    worker = register_worker(
-        os.environ["III_URL"],
-        InitOptions(worker_name="email-worker", namespace="email"),
-    )
+    from iii import InitOptions, fn, register_worker
 
     # the message is the input; the error below nacks every delivery
+    @fn
     def send(_msg: dict) -> dict:
         raise Exception("forced failure")
 
-    worker.register_function("email::send", send)
+    worker = register_worker(
+        os.environ["III_URL"],
+        InitOptions(worker_name="email", namespace="email"),
+    )
 
     worker.observe({"function_id": "queue::on-message", "args": {"topic": "emails"}}, "email::send")
     ```
@@ -680,8 +688,13 @@ then fails all of its deliveries and dead-letters.
   </Tab>
   <Tab title="Rust">
     ```rust
-    use iii_sdk::{register_worker, InitOptions, RegisterFunction, Source};
-    use serde_json::json;
+    use iii_sdk::{register_worker, InitOptions, Source};
+    use serde_json::{json, Value};
+
+    #[iii_sdk::function]
+    fn send(_msg: Value) -> Result<Value, iii_sdk::Error> {
+        Err(iii_sdk::Error::Handler("forced failure".into()))
+    }
 
     let worker = register_worker(
         &std::env::var("III_URL").expect("III_URL must be set"),
@@ -691,12 +704,7 @@ then fails all of its deliveries and dead-letters.
         },
     );
 
-    worker.register_function(
-        "email::send",
-        RegisterFunction::new(|_msg: serde_json::Value| {
-            Err::<serde_json::Value, _>(iii_sdk::Error::Handler("forced failure".into()))
-        }),
-    );
+
 
     worker.observe(
         Source::function("queue::on-message").args(json!({ "topic": "emails" })),
@@ -717,15 +725,17 @@ then fails all of its deliveries and dead-letters.
     	iii "github.com/iii-hq/iii/sdk/packages/go/iii"
     )
 
+    func send(ctx context.Context, data json.RawMessage) (any, error) {
+        return nil, errors.New("forced failure")
+    }
+
+    var _ = iii.Fn(send)
+
     client := iii.RegisterWorker(os.Getenv("III_URL"),
-        iii.WithName("email-worker"),
+        iii.WithName("email"),
         iii.WithNamespace("email"),
     )
     defer client.Close()
-
-    client.RegisterFunction("email::send", func(ctx context.Context, data json.RawMessage) (any, error) {
-        return nil, errors.New("forced failure")
-    })
 
     if _, err := client.Observe(iii.Source{
         FunctionID: "queue::on-message",
