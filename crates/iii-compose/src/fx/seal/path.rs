@@ -36,7 +36,7 @@ impl Base {
         }
         let joined = if value.starts_with('/') {
             value.to_string()
-        } else if value == "~" || value.starts_with("~/") {
+        } else if in_home(value) {
             // `worker-paths` reads `~/x` with no HOME as `<compose>/~/x`: refuse that instead.
             let home = self
                 .home
@@ -48,6 +48,11 @@ impl Base {
         };
         normalize(&joined)
     }
+}
+
+/// Whether a path starts at `HOME`: `~` or `~/…`.
+pub(super) fn in_home(path: &str) -> bool {
+    path == "~" || path.starts_with("~/")
 }
 
 /// `path` with no empty or `.` part: `/a//b/./c/` is `/a/b/c`. A path that is not absolute, or

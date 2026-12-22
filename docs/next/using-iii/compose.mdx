@@ -937,7 +937,10 @@ Each worker has its `state`, `version` (the locked version, or `local` for a `pa
 with a run also has `boundary`: `vm` or `jail`, as the adapter's receipt states, until Compose
 revokes the seal of the run. With `boundary: jail`, it also has `vm_unavailable`: why the run is
 not in a VM, as the adapter said after the run became ready (see
-[In a jail and not in a VM](#in-a-jail-and-not-in-a-vm)). A worker that had a sealed run also has
+[In a jail and not in a VM](#in-a-jail-and-not-in-a-vm)). When the seal leaves out a place of
+`interface.json`, it also has `seal_left_out` (see
+[Places left out of the seal](#places-left-out-of-the-seal)). A worker that had a sealed run
+also has
 `sealed_run`: the `{vm_id, instance, seal_id}` of its last run that became ready (the
 `sealed run ready` line). It stays after that run ends or fails to register, until another run of
 the worker becomes ready, or until Compose forgets the worker (`compose::remove`, or a stop of the
@@ -1455,7 +1458,9 @@ At each start, after the build, `pre_run`, and the compare, Compose makes the se
   `FX_SEAL_OPERATOR_PLANE`, which names each one (at most 8, then a count) by its host and port, the
   variable or configuration key that gives it (or the place in `interface.json`), and why, for
   example `127.0.0.1:18104 from env RW_LOOP_URL (the host's loopback)`. A listener with `port: 0`
-  binds a port Compose cannot know, so a sealed start fails with `FX_SEAL_OPERATOR_PLANE`.
+  binds a port Compose cannot know, so a sealed start fails with `FX_SEAL_OPERATOR_PLANE`. An
+  address that only a default of the worker's author gives does not fail the start: see
+  [Places left out of the seal](#places-left-out-of-the-seal).
 - **Files and folders.** The paths of the effects. A file or a folder is read-only, or writable when
   an effect writes or deletes in it. Compose merges the grants by path: a path that is read and
   written is one writable grant, and a grant inside a granted folder is not sent, as the folder
@@ -1610,8 +1615,9 @@ orders::export item 0 (orders:Data): the stored configuration entry changes conf
 A value that only the entry holds can also come from an earlier start: a key removed from
 `config_override` keeps its value in the entry, and a worker that writes its whole value back saves
 the values of that start. To grant the value, write the key in `config_override`. To drop it, set
-the entry without the key. A key that places no grant, such as a bucket record that the worker
-writes, does not change the seal.
+the entry without the key. A key that places no grant does not change the seal. An entry that the
+worker adds to the map of a key with `*`, such as a bucket record, refuses the next start (see
+[Places left out of the seal](#places-left-out-of-the-seal)).
 
 The sealed listener has its own loopback port. Compose selects a free port when it starts the
 engine. When another process takes that port before the engine binds it, the engine stops, and
@@ -1620,14 +1626,15 @@ Compose starts it again on a different port, at most two more times. Then the st
 
 | Start refused before the worker runs                                                    | Code                                      |
 | --------------------------------------------------------------------------------------- | ----------------------------------------- |
-| `interface.json` does not give a seal                                                   | `FX_SEAL_NOT_COMPILED`, with each reason  |
+| `interface.json` does not give a seal, except a place left out of it (below)            | `FX_SEAL_NOT_COMPILED`, first 8 reasons   |
 | The stored entry changes a value that places a grant                                    | `FX_SEAL_NOT_COMPILED`, with the key      |
 | An effect writes in a folder, and the adapter grants no writable folder                 | `FX_SEAL_WRITABLE_FOLDER`                 |
 | More files or folders than the adapter takes                                            | `FX_SEAL_MOUNT_SET`                       |
 | A path or bundle worker reads the `worker-clients` folder                               | `FX_SEAL_LIBRARY`                         |
 | An IPv6 address, or more than 4096 addresses                                            | `FX_SEAL_NETWORK_LIMIT`                   |
-| An address of the engine or of the host's loopback                                      | `FX_SEAL_OPERATOR_PLANE`                  |
+| An address of the engine or of the host's loopback, except an unset key's default       | `FX_SEAL_OPERATOR_PLANE`                  |
 | A protected file, or on macOS a grant in a folder that privacy (TCC) keeps from Compose | `FX_SEAL_PROTECTED`                       |
+| A file or a folder that does not exist: the reason says to create it or to set its key  | `FX_SEAL_PROTECTED`                       |
 | A `${VAR}` in the configuration that `config_override` does not write                   | `FX_SEAL_CONFIG_REFERENCE`, with its path |
 | Another container has the configuration name                                            | `FX_SEAL_CONFIG_SHARED`                   |
 | No package identity                                                                     | `FX_SEAL_NO_PACKAGE`                      |
@@ -1668,14 +1675,17 @@ the call. An unconfirmed stop (below) fails the call whatever `required` says.
 A diagnostic never shows a value of a variable or of the configuration. The one exception is
 `FX_SEAL_OPERATOR_PLANE`: it shows the host and port of each address that it refuses, never the rest
 of the value (the scheme, the user, the password, the path, the query, or the fragment). The
-worker's `last_error` and `compose::status` keep that text.
+worker's `last_error` and `compose::status` keep that text. The texts about a
+default [left out of the seal](#places-left-out-of-the-seal) show the same two parts.
 
 When the run is ready, Compose prints one line, such as
 `orders: sealed run ready: boundary jail, seal sha256:<hex>`. The boundary is `vm` or `jail`, as the
 adapter's receipt states. The digest is the sha256 of the seal: the same seal gives the same digest.
 The line shows no value of the seal: no address and no path. `compose::status` shows the same
 `boundary` until Compose revokes the seal of the run. A run in a jail on a host with KVM also gets
-a warning: see [In a jail and not in a VM](#in-a-jail-and-not-in-a-vm).
+a warning: see [In a jail and not in a VM](#in-a-jail-and-not-in-a-vm). One more line names each
+place that the seal leaves out: see
+[Places left out of the seal](#places-left-out-of-the-seal).
 
 While the worker runs, Compose sends the seal's evidence to the engine every 2 seconds. A call that
 does not answer in time is sent again at the next poll. The run ends, and `restart` applies, when:
@@ -1762,6 +1772,130 @@ fails this way, and no stop or destroy of the worker changes that. A start that 
 the adapter, or an answer that names no run of its seal, keeps its code but runs no `post_run`, as
 the boot may still run. A restart of the adapter, or an edit, stops a worker that starts after such
 a worker, and does not start it again.
+
+##### Places left out of the seal
+
+`interface.json` declares every place that a worker can use, also the places of options that the
+operator does not use: a TLS key with no value, or a second backend on `localhost`. Such a place
+does not stop the worker. When the operator did not choose the place, and the place gives no grant,
+Compose leaves it out of the seal and the start goes on. The seal is the same as for an
+`interface.json` without that item, so a place left out never opens anything.
+
+| Place that the operator did not choose                                                                | Result                                              |
+| ----------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| A key that is not set, with no default                                                                | Left out                                            |
+| A default on the host's loopback or on the engine                                                     | Left out                                            |
+| A fixed address on the host's loopback or on the engine                                               | `FX_SEAL_OPERATOR_PLANE`                            |
+| A wildcard host such as `*.example.com`, or a host that is not a DNS name or an IP address            | Left out. A sealed run never opens a wildcard host. |
+| A default that is empty, is not a text, is not an address, or names no port                           | Left out                                            |
+| An absolute path at or under a folder that the guest keeps for itself, such as `/tmp`, `/etc`, or `/` | Left out                                            |
+| A path with a `..` part, or a `~` path when the container has no `HOME`                               | Left out                                            |
+| A relative path, when the compose folder itself is under such a folder                                | `FX_SEAL_NOT_COMPILED`                              |
+| A path at, under, or above a protected file, or a path of an author that the operator does not trust  | `FX_SEAL_NOT_COMPILED`                              |
+| A file or a folder that does not exist: Compose does not create it                                    | `FX_SEAL_PROTECTED`                                 |
+
+The path of a file or a folder in the seal must exist before the start: Compose does not create it.
+When it does not exist, the start is refused, and the reason says what to do:
+
+```text
+FX_SEAL_PROTECTED: queue:Jobs: the folder "data/queue", the default of configuration key `adapter.config.file_path`, does not exist: create it in the compose folder, or set the key in config_override to a folder that exists
+```
+
+The operator chooses a place with a value in `environment`, `env_file`, or `config_override`, also
+when the value is equal to the default. A value of the operator that gives no grant refuses the start
+with `FX_SEAL_NOT_COMPILED` or `FX_SEAL_OPERATOR_PLANE`. When the operator and a default give the
+same address, the start is refused too. A value that only the stored configuration entry holds
+always refuses the start.
+
+A seal does not read lists. A key such as `peers.0.url` gives no grant when `peers` is a list, also
+when the type has a default: a list of the operator, or one that only the stored entry has, refuses
+the start with `FX_SEAL_NOT_COMPILED`. The place is left out when the package ships the list. For a
+list that only the stored entry has, set the key that holds it to null in `config_override`:
+`peers: null`.
+
+A map, a list, a number, or a boolean where the text of a key must be is not a key with no value: a
+value of the operator like this refuses the start, also when the type has a default. A key under a
+text, a number, or a boolean is not set: with `tls: false`, the key `tls.ca` has no value.
+
+A configuration key of an effect can have `*` as one of its parts, for each entry of a map:
+`buckets.*.endpoint_url`. The seal has one place for each entry of `buckets`: the value of the entry,
+else the default of the type. Each rule here is for one entry, so one bucket can have a grant while
+the place of another is left out. A message has the key of the entry, such as
+`buckets.photos.endpoint_url`.
+
+| Entries                                                                        | Result                               |
+| ------------------------------------------------------------------------------ | ------------------------------------ |
+| No map, a map with no entry, or an entry that is null                          | No place, and no line                |
+| A value of the operator that is not a map, at the `*` or on the way to it      | `FX_SEAL_NOT_COMPILED`               |
+| An entry of the operator that is not a map, such as `a: "redis://..."`         | `FX_SEAL_NOT_COMPILED`, with its key |
+| An entry that only the stored configuration entry adds or takes away           | `FX_SEAL_NOT_COMPILED`, with its key |
+| More than 256 keys for one key with `*`                                        | `FX_SEAL_NOT_COMPILED`               |
+| Too many places for all the keys with `*` of a worker (32 MiB, with defaults)  | `FX_SEAL_NOT_COMPILED`               |
+
+When you remove an entry from the compose file, the stored configuration entry can still have it, and
+the start is refused. Set the entry to null in `config_override`:
+
+```yaml
+config_override:
+  buckets:
+    old: null
+```
+
+The name of an entry is not a secret. Compose shows it in its output, in `compose::status`, and in
+the reason of a refusal, as the name of a key. Do not put a token in it. A text shows at most 200
+characters of a name, and quotes and escapes a name that has other characters than letters, digits,
+`_`, `-`, `.`, `:`, and `*`.
+
+After the ready line, Compose prints one line for each place, at most 8, then a count:
+
+```text
+queue: left out of the seal: queue:adapter.config.redis_url (queue::define, queue::on-config-change): the compose file does not set configuration key `adapter.config.redis_url`, and its default localhost:6379 is closed to a sealed worker (the host's loopback); a connection there is refused, and is a breach. To open it, set it in config_override to one address (a URL or host:port) off this host, whose port is not a listener port of the engine
+```
+
+While the run has its seal, `compose::status` gives the places in `seal_left_out`. It has at most 100
+places and 128 KiB. When there are more, `seal_left_out_more` is the number of the others:
+
+```json
+"seal_left_out": [
+  {
+    "effect": "queue:adapter.config.redis_url",
+    "functions": ["queue::define", "queue::on-config-change"],
+    "key": { "config": "adapter.config.redis_url" },
+    "host": "localhost",
+    "port": 6379,
+    "reason": "the compose file does not set configuration key `adapter.config.redis_url`, and its default localhost:6379 is closed to a sealed worker (the host's loopback); a connection there is refused, and is a breach",
+    "to_open": "set it in config_override to one address (a URL or host:port) off this host, whose port is not a listener port of the engine"
+  }
+]
+```
+
+`key` is absent when the author wrote the place in the type. Then `host` and `port`, or `path`, have
+the place. For a place with a key, only a default on the host's loopback or on the engine has `host`
+and `port`: the value of another key is not shown. `to_open` is absent when no value in the compose
+file can open the place.
+
+What the worker sees at a place left out:
+
+- **An IPv4 address or `localhost`.** The sandbox refuses a connection, and the engine records a
+  [breach](../reference/engine-protocol#breaches). In the guest, `localhost` is the gateway, so the
+  breach shows `100.96.0.1` and the port. For a default on the host's loopback, Compose then prints a
+  warning that names the key. When the worker ends with a code that is not 0 after that, the reason
+  of `FX_SEAL_WORKLOAD_EXITED` names the key too.
+- **Another name.** A name that the seal does not have, such as one under a wildcard, does not
+  resolve in the guest. The worker makes no connection, so there is no breach. A name that the seal
+  has with another port does resolve: the sandbox refuses the connection, and there is a breach.
+- **A file or a folder.** The guest does not have the host's file or folder, and a write fails, as
+  the guest's root is read-only. Only `/tmp`, `/var/tmp`, `/dev/shm`, and `/workspace` are writable:
+  they are the guest's own, so what the worker writes there does not reach the host.
+
+To use a place that was left out and that caused a breach:
+
+1. Set the key as the line says.
+2. Restart the worker.
+3. Clear the breach with `engine::fx::clear-breach`. A configuration change does not end it.
+
+Compose does not resolve names. A default name that resolves to a loopback address stays in the seal,
+and the adapter refuses the start with `FX_SEAL_START_REFUSED`.
 
 ##### In a jail and not in a VM
 

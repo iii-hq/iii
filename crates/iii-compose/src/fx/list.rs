@@ -16,14 +16,17 @@ use super::json::{Json, Obj, dumps_sorted};
 use super::judge::{
     Found, Thing, calls_of, does, flat, kind_of, named, not_seen, reads_of, visible,
 };
+use super::places::{resolved, unset_key};
 use super::run::{Coverage, Plan, RunResult, spans};
 use crate::fx_obj;
 
 /// The note at the top of the list.
 pub const NOTE: &str = "Written by the boundary test. Each effect comes from a type in the source, or from a call \
     to another worker (`by`: what that function does). name: the worker and the type. \
-    grade of an effect: seen (the test saw it), ran (its line ran), in code (its line did not run). \
-    grade of a function: confirmed (the cases ran each line of it), declared (a line did not run). \
+    grade of an effect: seen (the test saw it), ran (its line ran), in code (its line did not run, \
+    or its key has no value in the test). \
+    grade of a function: confirmed (the cases ran each line of it, and the test knows the place of \
+    each effect), declared (else). \
     laws: what the author states on the registration; no test proves a law. \
     not_reached: the lines of the function that no case ran.";
 
@@ -972,11 +975,14 @@ fn some_of(texts: &[String]) -> String {
 ///
 /// An effect is `seen` (the test saw it), `ran` (its line ran, and the test
 /// cannot see it or did not) or `in code` (its line did not run: it counts).
+/// An effect whose key has no value has no place to compare with (see
+/// [`resolved`]): it is `in code`, also when its line ran, with a warning.
 /// A connection or a write that the test saw with no type is an error. A call
 /// needs no type: the function gets what the called function does (`by`). An
 /// observer reads the event of its source (see [`reads_of`]). A function is
-/// `confirmed` when the cases ran each line of it and the check can see what
-/// each of its own types says (see [`not_seen`]), else `declared`; `laws` are
+/// `confirmed` when the cases ran each line of it, each of its own effects has a
+/// place, and the check can see what each of its own types says (see
+/// [`not_seen`]), else `declared`; `laws` are
 /// stated by the author, and no test proves them. A function whose code the
 /// check could not read has an error (see [`unread_faults`]).
 pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>) {
@@ -1021,11 +1027,12 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             .collect();
         let seen_by: HashSet<usize> = seen.values().flatten().copied().collect();
         let mut effects: Vec<Json> = Vec::new();
+        let has_place = |t: usize| types[t].effect.as_ref().is_some_and(resolved);
         for &t in &own {
             let found = &types[t];
             let grade = if seen_by.contains(&t) {
                 "seen"
-            } else if ran.contains(&t) {
+            } else if ran.contains(&t) && has_place(t) {
                 "ran"
             } else {
                 "in code"
@@ -1203,13 +1210,15 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                 .filter_map(|&t| types[t].effect.as_ref().and_then(not_seen))
                 .collect();
             // Confirmed: the test called the function, it knows its lines, each one ran, and
-            // it can see what the function does. What a called function does not show lowers
-            // the chain in the engine, not the grade here.
+            // it can see what the function does. An effect with no place is not one that the
+            // run can confirm. What a called function does not show lowers the chain in the
+            // engine, not the grade here.
             let lines = handlers
                 .get(function_id)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let whole = tried.is_some()
+            let whole = own.iter().all(|&t| has_place(t))
+                && tried.is_some()
                 && run.coverage.is_some()
                 && !lines.is_empty()
                 && not_reached(lines, run.coverage.as_ref()).is_empty()
@@ -1276,6 +1285,21 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
         out.insert(function_id.clone(), Json::Object(entry));
     }
 
+    for found in types {
+        if let Some((what, key)) = found.effect.as_ref().and_then(unset_key) {
+            let what = if what == "env" {
+                "env"
+            } else {
+                "configuration key"
+            };
+            warnings.push(format!(
+                "{}: {}: the {what} {key} has no value in the compose file or in the test, and the type has \
+                 no default: the test does not know its place",
+                found.place(),
+                found.text,
+            ));
+        }
+    }
     for found in types.iter().filter(|t| t.effect.is_none()) {
         let text = format!(
             "{}: {}: the test cannot read it: {}",
@@ -2209,6 +2233,208 @@ mod tests {
             [
                 "w::tail: src/t.rs:3 did not run, and the worker states no effect type: the check cannot read what its code does"
             ]
+        );
+    }
+
+    /// Functions that each run their one line, which has the effect: `(function, effect)`. The
+    /// compose file has `config`.
+    fn each_line_ran(effects: &[(&str, &str)], config: &str) -> (Plan, RunResult) {
+        use iii_fx_coverage::{FileTotal, Tool};
+        let file = || "src/a.rs".to_string();
+        let lines = u32::try_from(effects.len()).expect("few lines");
+        let mut plan = Plan {
+            name: "w".into(),
+            handlers: Some(
+                effects
+                    .iter()
+                    .enumerate()
+                    .map(|(n, (id, _))| (id.to_string(), vec![(file(), n + 1, n + 1)]))
+                    .collect(),
+            ),
+            types: effects
+                .iter()
+                .enumerate()
+                .map(|(n, (id, effect))| Found {
+                    file: file(),
+                    line: n + 1,
+                    lines: (n + 1, n + 1),
+                    text: "Post<Api>".into(),
+                    effect: Some(obj(effect)),
+                    why: String::new(),
+                    functions: vec![id.to_string()],
+                })
+                .collect(),
+            ..Plan::default()
+        };
+        let real = super::super::places::Given {
+            config: Json::Object(obj(config)),
+            ..Default::default()
+        };
+        super::super::places::resolve_addresses(&mut plan.types, &real, &Default::default());
+        super::super::places::resolve_paths(&mut plan.types, &real, &Default::default());
+        let run = RunResult {
+            functions: effects
+                .iter()
+                .enumerate()
+                .map(|(n, (id, _))| {
+                    let function = super::super::run::Function {
+                        cases: 1,
+                        ran: [n].into_iter().collect(),
+                        lines: [(file(), (n + 1).to_string())].into(),
+                        ..Default::default()
+                    };
+                    (id.to_string(), function)
+                })
+                .collect(),
+            coverage: Some(Coverage {
+                tool: Tool::Llvm,
+                files: [(
+                    file(),
+                    FileTotal {
+                        lines,
+                        ran: lines,
+                        partly: vec![],
+                        not_run: vec![],
+                    },
+                )]
+                .into(),
+            }),
+            catalog: effects
+                .iter()
+                .map(|(id, _)| (id.to_string(), Json::Object(Obj::new())))
+                .collect(),
+            ..RunResult::default()
+        };
+        (plan, run)
+    }
+
+    /// The grade of a function and the one of its first effect.
+    fn grades(list: &Obj, id: &str) -> [String; 2] {
+        let entry = list["functions"].as_obj().expect("functions")[id]
+            .as_obj()
+            .expect("an entry");
+        let effect = effects_of(entry)[0].as_obj().expect("an effect");
+        [&entry["grade"], &effect["grade"]].map(super::super::json::py_str)
+    }
+
+    /// The warnings of a list for the places that the test does not know.
+    fn places_not_known(warnings: &[String]) -> Vec<&str> {
+        let not_known = |warning: &&str| warning.contains("does not know its place");
+        warnings
+            .iter()
+            .map(String::as_str)
+            .filter(not_known)
+            .collect()
+    }
+
+    /// A key with `*`: an entry with no value and no default has the same grade and the same
+    /// warning as a key with none, also beside an entry that has a value.
+    #[test]
+    fn an_entry_with_no_place_is_never_confirmed() {
+        let url = r#"{"kind": "post", "config": "dbs.*.url"}"#;
+        let ca = r#"{"kind": "read", "file": null, "config": "dbs.*.ca"}"#;
+        let plain = r#"{"kind": "post", "config": "api.url"}"#;
+        let effects = [("w::url", url), ("w::ca", ca), ("w::plain", plain)];
+        let one = r#"{"dbs": {"a": {"url": "https://a.example", "ca": "/a"}, "b": {}}}"#;
+        let (plan, run) = each_line_ran(&effects, one);
+        let (list, errors, warnings) = build_list(&plan, &run);
+        assert_eq!(errors, []);
+        for (id, _) in effects {
+            assert_eq!(grades(&list, id), ["declared", "in code"], "{id}");
+        }
+        let text = |line: usize, key: &str| {
+            format!(
+                "src/a.rs:{line}: Post<Api>: the configuration key {key} has no value in the compose \
+                 file or in the test, and the type has no default: the test does not know its place"
+            )
+        };
+        assert_eq!(
+            places_not_known(&warnings),
+            [
+                text(1, "dbs.b.url"),
+                text(2, "dbs.b.ca"),
+                text(3, "api.url")
+            ]
+        );
+        // Each entry has a value: the test knows each place.
+        let all = r#"{"dbs": {"a": {"url": "https://a.example", "ca": "/a"}}, "api": {"url": "http://b"}}"#;
+        let (plan, run) = each_line_ran(&effects, all);
+        let (list, errors, warnings) = build_list(&plan, &run);
+        assert_eq!((errors, places_not_known(&warnings)), (vec![], vec![]));
+        for (id, _) in effects {
+            assert_eq!(grades(&list, id), ["confirmed", "ran"], "{id}");
+        }
+    }
+
+    /// An effect whose key has no value is no ERROR, and no run confirms it: its line ran, and
+    /// it is `in code`, in a `declared` function. What the test sees there has no type.
+    #[test]
+    fn an_effect_with_no_place_is_never_confirmed() {
+        let (plan, mut run) = each_line_ran(
+            &[
+                ("w::unset", r#"{"kind": "post", "env": "API_URL"}"#),
+                (
+                    "w::set",
+                    r#"{"kind": "post", "env": "B_URL", "default": "https://b.example"}"#,
+                ),
+                (
+                    "w::file",
+                    r#"{"kind": "read", "file": null, "config": "dbs.*.tls.ca"}"#,
+                ),
+            ],
+            r#"{"dbs": {"a": {}}}"#,
+        );
+        let (list, errors, warnings) = build_list(&plan, &run);
+        assert_eq!(errors, []);
+        assert_eq!(grades(&list, "w::unset"), ["declared", "in code"]);
+        assert_eq!(grades(&list, "w::file"), ["declared", "in code"]);
+        assert_eq!(grades(&list, "w::set"), ["confirmed", "ran"]);
+        assert_eq!(
+            places_not_known(&warnings),
+            [
+                "src/a.rs:1: Post<Api>: the env API_URL has no value in the compose file or in the test, and \
+                 the type has no default: the test does not know its place",
+                "src/a.rs:3: Post<Api>: the configuration key dbs.a.tls.ca has no value in the compose file or \
+                 in the test, and the type has no default: the test does not know its place",
+            ]
+        );
+        // The interface keeps the key, and says that there is a place with no value.
+        let (interface, _) = interface_of(
+            &plan,
+            &list,
+            &run.catalog,
+            &errors,
+            &BTreeSet::new(),
+            &IndexMap::new(),
+        );
+        assert_eq!(
+            effects_of_entry(&interface, "w::unset"),
+            [
+                r#"{"kind": "post", "name": "w:API_URL", "place": {"env": "API_URL", "host": null, "port": null}, "grade": "in code"}"#
+            ]
+        );
+        assert_eq!(
+            effects_of_entry(&interface, "w::file"),
+            [
+                r#"{"kind": "read", "name": "w:Api", "place": {"file": null, "config": "dbs.*.tls.ca"}, "grade": "in code"}"#
+            ]
+        );
+
+        // A connection on that line: no type explains it, so the function is unknown.
+        let seen = Thing::External {
+            protocol: "tcp".into(),
+            host: "api.example".into(),
+            port: 443,
+        };
+        let (judged, _) = super::super::judge::judge(&plan.types, &[0], &[seen], None);
+        assert_eq!(judged.values().collect::<Vec<_>>(), [&Vec::<usize>::new()]);
+        run.functions["w::unset"].seen = judged;
+        let (_, errors, _) = build_list(&plan, &run);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].names("w::unset") && !errors[0].names("w::set"));
+        assert!(
+            errors[0].text.ends_with("seen, no type on a line that ran"),
+            "{errors:?}"
         );
     }
 
