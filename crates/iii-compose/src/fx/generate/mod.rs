@@ -296,9 +296,9 @@ pub fn generate(request: &GenerateRequest, place: &Place) -> Result<GenerateResu
         });
     }
 
-    let (files, workers, more) =
-        files_of(writer, &compose, &folder, &selection, &found, &shown_file)?;
-    warnings.extend(more);
+    let update = files_of(writer, &compose, &folder, &selection, &found, &shown_file)?;
+    let files = update.files;
+    warnings.extend(update.warnings);
     let removed = removed_files(&found, &selection, &files);
     check_files(&folder, &files, &removed, &shown_file)?;
     let (written, removed) = change_files(&folder, &files, &removed, &shown_file, &same_file)
@@ -309,7 +309,7 @@ pub fn generate(request: &GenerateRequest, place: &Place) -> Result<GenerateResu
     Ok(GenerateResult {
         target: target_name.to_string(),
         library: folder,
-        workers,
+        workers: update.workers,
         written,
         removed,
         warnings,
@@ -431,10 +431,17 @@ fn with_warnings(error: FxError, warnings: &[String]) -> FxError {
     }
 }
 
+/// What a call makes of the library.
+struct Update {
+    files: Vec<File>,
+    /// The workers with a file in the library after the call, by name.
+    workers: Vec<String>,
+    warnings: Vec<String>,
+}
+
 /// The files that the call writes: each file of a written worker, then the
-/// common files; the workers with a file in the library after the call, by
-/// name; and warnings. The names that the workers give must
-/// differ, the names of the kept files included.
+/// common files. The names that the workers give must differ, the names of the
+/// kept files included.
 ///
 /// A module of more than one worker has the calls of each one, in one file:
 /// `cron::state::get` of `state` is in the module `cron` of `cron`. The call
@@ -448,7 +455,7 @@ fn files_of(
     selection: &Selection,
     found: &Found,
     shown_file: &dyn Fn(&str) -> String,
-) -> Result<(Vec<File>, Vec<String>, Vec<String>), FxError> {
+) -> Result<Update, FxError> {
     let mut files = Vec::new();
     let mut exports: BTreeMap<&str, Exports> = BTreeMap::new();
     // {a file: the workers whose calls the call writes in it}
@@ -551,8 +558,11 @@ fn files_of(
     files.extend(common);
     warnings.extend(more);
     in_library.extend(givers.values().flatten());
-    let workers = in_library.into_iter().map(str::to_string).collect();
-    Ok((files, workers, warnings))
+    Ok(Update {
+        files,
+        workers: in_library.into_iter().map(str::to_string).collect(),
+        warnings,
+    })
 }
 
 /// The SHA-256 (lower case) that the header of a file has for an interface.
