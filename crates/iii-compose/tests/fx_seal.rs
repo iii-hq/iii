@@ -10,7 +10,7 @@
 //! `III_SEAL_BLESS=1` writes the digest of a case whose expected digest is `sha256:pin`, and
 //! only when everything else in the case matches.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use iii_compose::fx::seal::{self, InterfaceSource, PathBase, Provenance, SealInput};
@@ -125,6 +125,16 @@ impl Case {
         document: Option<&Value>,
         library: &[WorkerMount],
     ) -> (Value, Option<iii_sandbox_contract::WorkerSeal>) {
+        self.compile_without(document, library, &BTreeSet::new())
+    }
+
+    /// The same, where the files `absent` do not exist.
+    fn compile_without(
+        &self,
+        document: Option<&Value>,
+        library: &[WorkerMount],
+        absent: &BTreeSet<String>,
+    ) -> (Value, Option<iii_sandbox_contract::WorkerSeal>) {
         let interface = self.interface(document);
         let env = self.env();
         let config = self.field("config").cloned().unwrap_or(json!({}));
@@ -167,7 +177,7 @@ impl Case {
             library,
             protected: &protected,
         };
-        match seal::compile(&input) {
+        match seal::compile_without(&input, absent) {
             Ok(compiled) => {
                 let value = json!({ "seal": serde_json::to_value(&compiled).expect("seal") });
                 let id = SealId::try_from("00000000000040008000000000000001".to_string())
@@ -427,6 +437,72 @@ fn a_key_with_each_is_the_seal_of_its_entries() {
         checked += 1;
     }
     assert!(checked >= 1, "no fixture has a key with `*`");
+}
+
+/// With every file absent, a seal is the same one without some of its files: no other grant
+/// changes, no new one opens, and each file that is gone is named.
+#[test]
+fn a_seal_without_its_absent_files_only_loses_files() {
+    let list = |value: &Value, field: &str| -> Vec<Value> {
+        let items = value["seal"][field].as_array();
+        items.cloned().unwrap_or_default()
+    };
+    let is_file = |mount: &Value| mount["kind"] == "file";
+    let mut checked = 0;
+    for case in cases() {
+        let document = case.document();
+        let (all, _) = case.compile(document.as_ref(), &case.library());
+        let mounts = list(&all, "mounts");
+        let absent: BTreeSet<String> = mounts
+            .iter()
+            .filter(|mount| is_file(mount))
+            .map(|mount| mount["host_path"].as_str().expect("path").to_string())
+            .collect();
+        if absent.is_empty() {
+            continue;
+        }
+        let (some, _) = case.compile_without(document.as_ref(), &case.library(), &absent);
+        let left = list(&some, "mounts");
+        assert_eq!(
+            some["seal"]["network"], all["seal"]["network"],
+            "{}",
+            case.name
+        );
+        let (kept, gone): (Vec<_>, Vec<_>) =
+            mounts.into_iter().partition(|mount| left.contains(mount));
+        assert_eq!(kept, left, "{}", case.name);
+        assert!(gone.iter().all(is_file), "{}: {gone:?}", case.name);
+        let named = |value: &Value| list(value, "left_out").len();
+        assert!(named(&some) >= named(&all) + gone.len(), "{}", case.name);
+        let dir = case.field("compose_dir").and_then(Value::as_str);
+        let dir = dir.unwrap_or("/home/op/shop");
+        let paths: BTreeSet<String> = list(&some, "left_out")
+            .iter()
+            .filter_map(|place| place["path"].as_str())
+            .map(|path| path.strip_prefix("./").unwrap_or(path))
+            .map(|path| match path.starts_with('/') {
+                true => path.to_string(),
+                false => format!("{dir}/{path}"),
+            })
+            .collect();
+        for mount in &gone {
+            let path = mount["host_path"].as_str().expect("path");
+            assert!(paths.contains(path), "{}: {path} in {paths:?}", case.name);
+        }
+        if gone.is_empty() {
+            assert_eq!(some, all, "{}", case.name);
+        }
+        if case.name == "default-files" {
+            let path = |mount: &Value| mount["host_path"].clone();
+            let kept: Vec<_> = kept.iter().map(path).collect();
+            assert_eq!(
+                kept,
+                ["/home/op/shop/data/lite.db", "/home/op/shop/logs/audit.log"]
+            );
+        }
+        checked += gone.len();
+    }
+    assert!(checked >= 2, "only {checked} files are left out");
 }
 
 /// A place left out opens nothing and changes no other grant: the seal is the one of the same
