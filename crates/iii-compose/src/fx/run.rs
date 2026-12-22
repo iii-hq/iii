@@ -589,6 +589,8 @@ pub struct Plan {
     pub config_name: String,
     /// The registrations of the target whose code the scan cannot read.
     pub unread: Vec<Unread>,
+    /// The files of the target that the scan does not read (see [`iii_fx_scan::MOST_STEPS`]).
+    pub left_out: Vec<String>,
     /// The lines of the functions of the target that are no code.
     pub no_code: NoCode,
 }
@@ -660,6 +662,7 @@ impl Plan {
             plan.inferred = scan.inferred.clone();
             plan.schemas = scan.schemas.clone();
             plan.unread = scan.unread.clone();
+            plan.left_out = scan.left_out.clone();
             plan.no_code = read[at].no_code.clone();
         }
         plan

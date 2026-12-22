@@ -785,6 +785,19 @@ fn python_client_can_be_a_module() {
             "from subprocess import call\ndef run(p):\n    return call(p.command)",
             "",
         ),
+        ("import mock\ndef run(p):\n    return mock.call(p.name)", ""),
+        // The class around has its own `call`.
+        (
+            "class Tool:\n    def call(self, name):\n        return name\n\
+             \u{20}   def go(self, p):\n        return self.call(p.name)\n\
+             tool = Tool()\ndef run(p):\n    return tool.go(p)",
+            "",
+        ),
+        (
+            "class Tool(Client):\n    def go(self, p):\n        return self.call(p.name)\n\
+             tool = Tool()\ndef run(p):\n    return tool.go(p)",
+            "?",
+        ),
         (
             "from unittest import mock\ndef run(p):\n    return mock.call(p.name)",
             "",
@@ -867,11 +880,19 @@ fn an_imported_id_is_the_one_of_its_file() {
         "app/run.py | from ..ids import SAVE | ids/__init__.py | SAVE = 'db::a' | app/ids.py | db::a",
         "app/run.py | from app.ids import A as SAVE | app/ids.py | A = 'db::a' | z.py | db::a",
         "app/run.py | try:\n    from .ids import SAVE\nexcept ImportError:\n    from ids import SAVE | app/ids.py | SAVE = 'db::a' | z.py | db::a",
+        // The file gives the name of another file, or another name.
+        "run.ts | import { SAVE } from './all' | all.ts | export * from './z' | z.ts | db::other",
+        "run.js | import { SAVE } from './all' | all.js | export { SAVE } from './z' | z.js | db::other",
+        "run.js | import { B as SAVE } from './all' | all.js | export { SAVE as B } from './z' | z.js | db::other",
+        "run.js | import { SAVE } from './all' | all.js | const A = 'db::a'; export { A as SAVE } | z.js | db::a",
+        "run.js | import SAVE from './all' | all.js | const A = 'db::a'; export default A | z.js | db::a",
+        "run.py | from ids import SAVE | ids.py | from z import SAVE | z.py | db::other",
         // The scan does not know the value.
         "run.ts | import { SAVE } from './ids' | ids.ts | export const SAVE = make('a') | z.ts | ?",
         "run.ts | import { SAVE } from './ids' | ids.ts | export let SAVE = 'db::a'; SAVE = make('a') | z.ts | ?",
         "run.ts | import SAVE from './ids' | ids.ts | export default 'db::a' | z.ts | ?",
-        "run.ts | import { SAVE } from './all' | all.ts | export * from './z' | z.ts | ?",
+        "run.ts | import { SAVE } from './all' | all.ts | export * from './all' | z.ts | ?",
+        "run.ts | import { SAVE } from './all' | all.ts | export * from 'acme' | z.ts | ?",
         "run.py | from ids import SAVE | ids.py | SAVE = make('a') | z.py | ?",
         // It does not know the file.
         "run.ts | import { SAVE } from 'ids' | ids.ts | export const SAVE = 'db::a' | z.ts | ?",
@@ -908,7 +929,420 @@ fn an_imported_id_is_the_one_of_its_file() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The scan reads each file a fixed number of times. One time for each call takes minutes here.
+/// The id of a registration that a file takes through `export *` is not lost.
+#[test]
+fn an_exported_id_registers_its_function() {
+    let run = "import { RUN } from './all.js'\n\
+               iii.registerFunction(RUN, async (p) => iii.call({ function_id: 'db::a' }))\n";
+    let files = [
+        ("index.js", run),
+        ("all.js", "export * from './ids.js'\n"),
+        ("ids.js", "export const RUN = 'w::run'\n"),
+    ];
+    assert_eq!(called(&files), "db::a");
+}
+
+/// The function of `store.save = ..` is in another file, or in the same one under each name
+/// that the code gives it. Each row: the file `store` | the file with `w::run`.
+#[test]
+fn javascript_follows_the_function_of_a_member() {
+    const CALL: &str = "(x) => iii.call({ function_id: 'db::a' })";
+    let files = [
+        // CommonJS
+        "exports.save = CALL | const { save } = require('./store'); RUN save(x)",
+        "exports.save = CALL | const { save: s } = require('./store'); RUN s(x)",
+        "exports.save = CALL | const save = require('./store').save; RUN save(x)",
+        "exports.save = CALL | const store = require('./store'); RUN store.save(x)",
+        "module.exports.save = CALL | const { save } = require('./store'); RUN save(x)",
+        "module.exports = CALL | const s = require('./store'); RUN s(x)",
+        "const save = CALL; module.exports = { put: save } | const { put } = require('./store'); RUN put(x)",
+        "const save = CALL; exports.put = save | const store = require('./store'); RUN store.put(x)",
+        "exports.save = CALL | const { save } = require('./store'); RUN x.all.map(save)",
+        "exports.save = CALL | const { save } = require('./store'); iii.registerFunction('w::run', save)",
+        // ESM
+        "exports.save = CALL | import { save } from './store.js'; RUN save(x)",
+        "exports.save = CALL | import store from './store.js'; RUN store.save(x)",
+        "exports.save = CALL | const { save } = await import('./store.js'); RUN save(x)",
+        "exports.save = CALL | const s = await import('./store.js').then((m) => m.save); RUN s(x)",
+        "export const save = CALL | import { save as s } from './store.js'; RUN s(x)",
+        "const save = CALL; export { save as put } | import { put } from './store.js'; RUN put(x)",
+        "const save = CALL; export default save | import s from './store.js'; RUN s(x)",
+        "export default CALL | import s from './store.js'; RUN s(x)",
+        "const client = {}; client.save = CALL; export const save = client.save | import { save } from './store.js'; RUN save(x)",
+        "const client = {}; client.save = CALL; export const { save } = client | import { save } from './store.js'; RUN save(x)",
+    ];
+    // The function is `client.save` in the file.
+    let texts = [
+        "let save; RUN (save = client.save, save(x))",
+        "let save; save = client.save; RUN save(x)",
+        "let s; ({ save: s } = client); RUN s(x)",
+        "const save = client.save || noop; RUN save(x)",
+        "const s = client.save ?? noop; RUN s(x)",
+        "const s = x ? client.save : noop; RUN s(x)",
+        "let s; s ??= client.save; RUN s(x)",
+        "const { save } = client; RUN x.all.map(save)",
+        "const s = client.save; RUN x.all.map(s)",
+        "const { save } = client; RUN save.call(client, x)",
+        "const { save } = client; RUN save['call'](client, x)",
+        "const s = client.save.bind(client); RUN s(x)",
+        "const s = debounce(client.save); RUN s(x)",
+        "const { [key]: save } = client; RUN save(x)",
+        "const { s = client.save } = options; RUN s(x)",
+        "const save = client.save; const s = save; RUN s(x)",
+        "const make = () => CALL; const s = make(); RUN s(x)",
+        "function set(s) { iii.registerFunction('w::run', (x) => s(x)) } set(client.save); RUN client.save(x)",
+        "function set(s = client.save) { iii.registerFunction('w::run', (x) => s(x)) }",
+        "const store = { put: client.save }; RUN store.put(x)",
+        "const store = {}; store.put = client.save; RUN store.put(x)",
+        "class Store { put = client.save }; const store = new Store(); RUN store.put(x)",
+        "const s = (() => client.save)(); RUN s(x)",
+        "const a = b(client.save); const b = a(b); RUN a(x)",
+        // It is only data.
+        "client.current = CALL; RUN locks.get(x).then((current) => current.result)",
+    ];
+    let run = |code: &str| {
+        let code = code
+            .replace("CALL", CALL)
+            .replace("RUN ", "iii.registerFunction('w::run', async (x) => ");
+        let open = code.matches('(').count() - code.matches(')').count();
+        format!("{code}{}\n", ")".repeat(open))
+    };
+    let mut wrong = Vec::new();
+    let mut check = |files: &[(&str, &str)], case: &str| {
+        let found = called(files);
+        let expected = if case.contains("current") {
+            ""
+        } else {
+            "db::a"
+        };
+        if found != expected {
+            wrong.push(format!("`{found}`: {case}"));
+        }
+    };
+    for case in files {
+        let (store, code) = case.split_once(" | ").expect("two files");
+        let (store, code) = (run(store), run(code));
+        check(&[("store.js", &store), ("index.js", &code)], case);
+    }
+    for case in texts {
+        let code = run(&format!("const client = {{}}; client.save = CALL; {case}"));
+        check(&[("index.js", &code)], case);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn typescript_follows_the_function_of_a_member() {
+    let cases = [
+        "async function run(x) { return save!(x) }",
+        "async function run(x) { return (save as any)(x) }",
+        "async function run(x) { return (save satisfies Save)(x) }",
+        "async function run(x) { return save<Row>(x) }",
+        "async function run(x) { return x.all.map(save!) }",
+        "async function run(x) { return each(x) }\n\
+         const each = (x: Row, f: Save = save) => f(x)",
+    ];
+    let cases = cases.map(|run| {
+        format!(
+            "const client: any = {{}}\n\
+             client.save = (x: Row) => iii.call({{ function_id: 'db::a' }})\n\
+             const {{ save }} = client\n{run}"
+        )
+    });
+    typescript(&cases.each_ref().map(|case| (case.as_str(), "db::a")));
+}
+
+#[test]
+fn python_follows_the_function_of_a_member() {
+    let cases = [
+        "save = client.save\ndef run(x):\n    return save(x)",
+        "s = client.save\ndef run(x):\n    return s(x)",
+        "s = client.save or noop\ndef run(x):\n    return s(x)",
+        "s = client.save if DB else noop\ndef run(x):\n    return s(x)",
+        "s = getattr(client, 'save')\ndef run(x):\n    return s(x)",
+        "s = partial(client.save, 1)\ndef run(x):\n    return s(x)",
+        "s = client.save\ndef run(x):\n    return list(map(s, x))",
+        "s = None\ndef start():\n    global s\n    s = client.save\ndef run(x):\n    return s(x)",
+        "class Store:\n    def __init__(self):\n        self.put = client.save\n\
+         store = Store()\ndef run(x):\n    return store.put(x)",
+        "store = Store(put=client.save)\ndef run(x):\n    return store.put(x)",
+        "store = {'put': client.save}\ndef run(x):\n    return store['put'](x)",
+        "def run(x, s=client.save):\n    return each(lambda: s(x))",
+    ];
+    let cases = cases.map(|run| {
+        format!(
+            "class Client: pass\nclient = Client()\n\
+             client.save = lambda x: iii.call({{'function_id': 'db::a'}})\n{run}"
+        )
+    });
+    python(&cases.each_ref().map(|case| (case.as_str(), "db::a")));
+
+    let store = "client.save = lambda x: iii.call({'function_id': 'db::a'})\nput = client.save\n";
+    let run = "from store import put as s\ndef run(x):\n    return s(x)\n\
+               iii.register_function('w::run', run)\n";
+    assert_eq!(called(&[("store.py", store), ("main.py", run)]), "db::a");
+}
+
+/// A wrapper whose callers give the request, and that the code also keeps as a value.
+#[test]
+fn a_wrapper_kept_as_a_value_is_an_unknown_call() {
+    let wrappers = [
+        "const send = (request) => iii.call(request)\n\
+         iii.registerFunction('w::b', () => send({ function_id: 'db::b' }))\n",
+        "const send = (id) => iii.call({ function_id: id })\n\
+         iii.registerFunction('w::b', () => send('db::b'))\n",
+        "const client = {}\nclient.send = (request) => iii.call(request)\n\
+         const { send } = client\n\
+         iii.registerFunction('w::b', () => client.send({ function_id: 'db::b' }))\n",
+    ];
+    let cases = [
+        ("async function run(x) { return x.all.map(send) }", "?"),
+        ("async function run(x) { return load(x).then(send) }", "?"),
+        ("async function run(x) { return send }", "?"),
+        ("async function run(x) { return serve({ send }) }", "?"),
+        (
+            "const s = send\nasync function run(x) { return s.bind(null, x) }",
+            "?",
+        ),
+        ("const run = send", "?"),
+        // The scan follows these, or they are no call.
+        ("async function run(x) { return x === send }", ""),
+        ("async function run(x) { const s = send; return x }", ""),
+    ];
+    for wrapper in wrappers {
+        let cases = cases.map(|(run, expected)| (format!("{wrapper}{run}"), expected));
+        javascript(
+            &cases
+                .each_ref()
+                .map(|(code, expected)| (code.as_str(), *expected)),
+        );
+    }
+
+    let wrapper = "def send(request):\n    return iii.call(request)\n\
+                   def other(x):\n    return send({'function_id': 'db::b'})\n";
+    let cases = [
+        ("def run(x):\n    return list(map(send, x))", "?"),
+        ("def run(x):\n    return serve(send=send)", "?"),
+        ("run = send", "?"),
+        ("def run(x):\n    return x == send", ""),
+    ]
+    .map(|(run, expected)| (format!("{wrapper}{run}"), expected));
+    python(
+        &cases
+            .each_ref()
+            .map(|(code, expected)| (code.as_str(), *expected)),
+    );
+}
+
+/// A class or an object with its own method `call`: the call is one of the client, unless the
+/// method only reads its request, and gives it to the client or to other code.
+#[test]
+fn an_own_method_of_the_file_hides_no_call() {
+    let run = "async function run(x) { const r = { function_id: 'db::a' }; return client.call(r) }";
+    let own = |body: &str| format!("const client = {{ call(r) {{ {body} }} }}\n");
+    let class = "class Client { constructor() { this.send = iii.call } call(r) { return this.send(r) } }\n\
+                 const client = new Client()\n";
+    let cases = [
+        // The value of the member is a name: the scan does not follow the function.
+        (
+            "function other(q) { return iii.call(q) }\nconst client = { call: other }\n"
+                .to_string(),
+            run,
+            "db::a",
+        ),
+        (
+            "function call(q) { return iii.call(q) }\nconst client = { call }\n".to_string(),
+            run,
+            "db::a",
+        ),
+        // All the arguments go on.
+        (
+            "const client = { call(...all) { return iii.call(...all) } }\n".to_string(),
+            run,
+            "?",
+        ),
+        (own("return iii.call.apply(iii, arguments)"), run, "?"),
+        // A method that calls with a field of the class.
+        (class.to_string(), run, "db::a"),
+        (
+            class.replace("iii.call }", "iii.call.bind(iii) }"),
+            run,
+            "db::a",
+        ),
+        // The request is an expression with some objects.
+        (
+            own("socket.send(r)"),
+            "async function run(x) { return client.call(x ? { function_id: 'db::a' } : { function_id: 'db::b' }) }",
+            "db::a db::b",
+        ),
+        (
+            own("socket.send(r)"),
+            "async function run(x) { return client.call(Object.freeze({ function_id: 'db::a' })) }",
+            "db::a",
+        ),
+        // Two calls with one request.
+        (
+            own("return iii.call(r)"),
+            "async function run(x) { const r = { function_id: 'db::a' }; try { return await client.call(r) } catch { return client.call(r) } }",
+            "db::a",
+        ),
+        // The method changes the request.
+        (own("r.function_id = 'db::b'; return iii.call(r)"), run, "?"),
+        // It calls itself.
+        (
+            own("try { return iii.call(r) } catch { return client.call(r) }"),
+            run,
+            "?",
+        ),
+    ];
+    let cases = cases.map(|(client, run, expected)| (client + run, expected));
+    let cases: Vec<_> = cases
+        .iter()
+        .map(|(code, expected)| (code.as_str(), *expected))
+        .collect();
+    javascript(&cases);
+
+    // Another file gives the method its value.
+    let client = "export const client = { call(r) { return r } }\nexport const go = (x) => client.call(x.r)\n";
+    let index = "import { go } from './client.js'\niii.registerFunction('w::run', (x) => go(x))\n";
+    for write in ["client.call = iii.call", "Object.assign(client, iii)"] {
+        let start = format!("import {{ client }} from './client.js'\n{write}\n");
+        let files = [
+            ("client.js", client),
+            ("index.js", index),
+            ("start.js", start.as_str()),
+        ];
+        assert_eq!(called(&files), "?", "{write}");
+    }
+}
+
+#[test]
+fn python_own_method_of_the_file_hides_no_call() {
+    let run = "def run(x):\n    r = {'function_id': 'db::a'}\n    return client.call(r)";
+    let own = |method: &str| format!("class Client:\n    {method}\nclient = Client()\n");
+    let twice = "def run(x):\n    r = {'function_id': 'db::a'}\n    try:\n        return client.call(r)\n    \
+                 except Exception:\n        return client.call(r)";
+    let cases = [
+        // All the arguments go on.
+        (
+            own("def call(self, *args, **kwargs): return iii.call(*args, **kwargs)"),
+            run,
+            "?",
+        ),
+        (
+            "def send(*args): return iii.call(*args)\n".to_string(),
+            "def run(x):\n    return send({'function_id': 'db::a'})",
+            "?",
+        ),
+        // A method that calls with a field of the class.
+        (
+            own(
+                "def __init__(self): self.send = iii.call\n    def call(self, r): return self.send(r)",
+            ),
+            run,
+            "db::a",
+        ),
+        // The request is an expression with some objects.
+        (
+            own("def call(self, r): return socket.send(r)"),
+            "def run(x):\n    return client.call({'function_id': 'db::a'} if x else {'function_id': 'db::b'})",
+            "db::a db::b",
+        ),
+        // Two calls with one request.
+        (own("def call(self, r): return iii.call(r)"), twice, "db::a"),
+        // The method changes the request.
+        (
+            own("def call(self, r): return iii.call(r.update(x))"),
+            run,
+            "?",
+        ),
+    ];
+    let cases = cases.map(|(client, run, expected)| (client + run, expected));
+    let cases: Vec<_> = cases
+        .iter()
+        .map(|(code, expected)| (code.as_str(), *expected))
+        .collect();
+    python(&cases);
+
+    // Another file gives the method its value.
+    let client = "class Client:\n    def call(self, r): return r\nclient = Client()\n\
+                  def go(x): return client.call(x.r)\n";
+    let main =
+        "from client import go\ndef run(x): return go(x)\niii.register_function('w::run', run)\n";
+    let start = "from client import client\nclient.call = iii.call\n";
+    assert_eq!(
+        called(&[
+            ("client.py", client),
+            ("main.py", main),
+            ("start.py", start)
+        ]),
+        "?"
+    );
+}
+
+/// Each form of the method of the client that the scan can read.
+#[test]
+fn the_method_of_the_client_has_many_forms() {
+    javascript(&[
+        (
+            "async function run(x) { return (iii.call)({ function_id: 'db::a' }) }",
+            "db::a",
+        ),
+        (
+            "async function run(x) { return (iii.call || f)({ function_id: 'db::a' }) }",
+            "db::a",
+        ),
+        (
+            "async function run(x) { return iii.call.call(iii, { function_id: 'db::a' }) }",
+            "db::a",
+        ),
+        (
+            "async function run(x) { return iii.call.call(iii, x) }",
+            "?",
+        ),
+        (
+            "async function run(x) { return iii.call.apply(iii, [{ function_id: 'db::a' }]) }",
+            "db::a",
+        ),
+        (
+            "async function run(x) { return iii.call.apply(iii, x) }",
+            "?",
+        ),
+        (
+            "const send = iii.call || f\nasync function run(x) { return send({ function_id: 'db::a' }) }",
+            "db::a",
+        ),
+        (
+            "let send\nsend = iii.call\nasync function run(x) { return send({ function_id: 'db::a' }) }",
+            "db::a",
+        ),
+        (
+            "let send\n({ call: send } = iii)\nasync function run(x) { return send({ function_id: 'db::a' }) }",
+            "db::a",
+        ),
+    ]);
+    typescript(&[
+        (
+            "async function run(x) { return iii.call!({ function_id: 'db::a' }) }",
+            "db::a",
+        ),
+        (
+            "async function run(x) { return (iii.call as any)({ function_id: 'db::a' }) }",
+            "db::a",
+        ),
+    ]);
+    python(&[
+        (
+            "def run(x):\n    return getattr(iii, 'call')({'function_id': 'db::a'})",
+            "db::a",
+        ),
+        (
+            "send = getattr(iii, 'call')\ndef run(x):\n    return send({'function_id': 'db::a'})",
+            "db::a",
+        ),
+    ]);
+}
+
 /// Two calls on one line are two calls, and one that the scan finds in two ways is one.
 #[test]
 fn each_call_of_a_line_is_one_entry() {
@@ -926,6 +1360,7 @@ fn each_call_of_a_line_is_one_entry() {
     assert_eq!(calls("index.js", wrapper), 1);
 }
 
+/// The scan reads each file a fixed number of times. One time for each call takes minutes here.
 #[test]
 fn many_calls_in_a_file_take_a_short_time() {
     let lines = |line: &dyn Fn(usize) -> String| (0..2_000).map(line).collect::<String>();
@@ -958,11 +1393,81 @@ fn many_calls_in_a_file_take_a_short_time() {
             })),
         ),
     ];
-    for (file, text) in files {
+    let parts = format!("  iii.call({})\n", vec!["p"; 1_500].join(" || "));
+    let writes = lines(&|_| "  x = x || y; y = y || x; iii.call(x)\n".into());
+    let files = files.map(|(file, text)| (file, text, "db::a")).into_iter();
+    let unread = [
+        ("a.js", script(parts), "?"),
+        ("a.js", script(format!("  let x, y\n{writes}")), "?"),
+    ];
+    for (file, text, expected) in files.chain(unread) {
         let start = Instant::now();
-        assert_eq!(called(&[(file, &text)]), "db::a");
+        assert_eq!(called(&[(file, &text)]), expected);
         let time = start.elapsed();
         assert!(time < Duration::from_secs(30), "{file}: {time:?}");
+    }
+}
+
+/// Large and deep code, as the one of a built file: the time grows with the size, and not
+/// with its square. The first scan that followed all the names needed minutes here.
+#[test]
+fn large_and_deep_code_takes_a_short_time() {
+    let script = |code: &str| format!("{code}\niii.registerFunction('w::run', run)\n");
+    let deep = |of: &dyn Fn(usize) -> (String, &'static str), inner: &str, count: usize| {
+        let (start, end): (Vec<_>, Vec<_>) = (0..count).map(of).unzip();
+        format!("{}{inner}{}", start.concat(), end.concat())
+    };
+    let arrows = deep(
+        &|i| (format!("((a{i}) => "), ")(p)"),
+        "iii.call({ function_id: 'db::a' })",
+        400,
+    );
+    let either = deep(&|i| (format!("(p.a{i} || "), ")"), "p", 1_000);
+    let py_either = deep(&|i| (format!("(p.a{i} or "), ")"), "p", 180);
+    // The names of a built file: each one is short, and many functions share it.
+    let names = |i: usize| {
+        let (a, b, c) = (i % 60, (i * 7 + 1) % 60, (i * 13 + 5) % 60);
+        format!(
+            "var m{i} = (() => {{ var n{a} = (e, t) => {{ let r = n{b}(e); return t.k{c}(r, n{c}), {{ k{a}: n{b}, k{b}: r }} }}; \
+             n{b} = n{a} || n{c}; return class {{ k{a}(e) {{ return this.k{b}(n{a}(e, this)) }} }} }})();\n"
+        )
+    };
+    let built = (0..2_000).map(names).collect::<String>();
+    let files = [
+        (
+            "a.js",
+            script(&format!("const run = (p) => {arrows}")),
+            "db::a",
+        ),
+        (
+            "a.js",
+            script(&format!("function run(p) {{ return iii.call({either}) }}")),
+            "?",
+        ),
+        (
+            "a.py",
+            format!(
+                "def run(p):\n    return iii.call({py_either})\niii.register_function('w::run', run)\n"
+            ),
+            "?",
+        ),
+        (
+            "a.js",
+            script(&format!(
+                "{built}const run = () => iii.call({{ function_id: 'db::a' }})"
+            )),
+            "db::a",
+        ),
+    ];
+    for (file, text, expected) in files {
+        let start = Instant::now();
+        assert_eq!(called(&[(file, &text)]), expected);
+        let time = start.elapsed();
+        let size = text.len();
+        assert!(
+            time < Duration::from_secs(60),
+            "{file} of {size} bytes: {time:?}"
+        );
     }
 }
 

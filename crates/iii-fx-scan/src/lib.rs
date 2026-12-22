@@ -158,6 +158,17 @@ pub const HELPER_STEPS: usize = 8;
 /// id: `rest` of `{ function_id: 'a::b', ...rest }` can change `a::b`.
 pub const OTHER_ID: &str = "another id";
 
+/// The most work of the scan on the JavaScript and Python files of a worker, in steps: the
+/// nodes of the files, and each node that it visits again to find what a name can be. It is a
+/// count and not a time, so a worker has the same result on each computer. When it is not
+/// enough, the scan leaves out the files with the most work, and starts again.
+///
+/// The largest worker of iii needs 7 million, and one built file of 5 MB about 40 million.
+pub const MOST_STEPS: usize = 100_000_000;
+
+/// The steps of a node that the scan visits the first time, in each of its stages.
+const NODE_STEPS: usize = 8;
+
 /// A name as Python reads it: in NFKC. `ｓｔａｔｅ` is `state`.
 pub fn python_name(name: &str) -> String {
     lang::python_name(name)
@@ -290,6 +301,10 @@ pub struct Scan {
     /// The registrations whose code the scan cannot read, in the order of the source.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unread: Vec<Unread>,
+    /// The files that need too much work (see [`MOST_STEPS`]): the scan does not read their
+    /// code. A function that reaches one has a call with no target.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
 }
 
 /// The engine calls and the effect types in the source of a worker folder.
@@ -324,5 +339,5 @@ pub fn scan_with_modules(
     worker: Option<&str>,
     modules: &BTreeSet<PathBuf>,
 ) -> anyhow::Result<Scan> {
-    scan::scan(folder, bindings, worker, modules)
+    scan::scan(folder, bindings, worker, modules, MOST_STEPS)
 }

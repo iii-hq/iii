@@ -129,6 +129,17 @@ impl Source {
     pub(crate) fn lang(&self) -> Lang {
         Lang::of(self.language)
     }
+
+    /// Takes the code out of the file.
+    pub(crate) fn empty(&mut self) -> Result<()> {
+        self.code.clear();
+        let mut parser = Parser::new();
+        parser.set_language(&self.tree.language())?;
+        self.tree = parser
+            .parse(&self.code, None)
+            .ok_or_else(|| anyhow!("tree-sitter did not parse an empty file"))?;
+        Ok(())
+    }
 }
 
 /// The first syntax error of `code` in the grammar of `suffix` (`.js`, `.ts`):

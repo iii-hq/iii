@@ -12,6 +12,7 @@ mod library;
 mod names;
 mod python;
 mod scopes;
+mod values;
 
 pub(crate) use javascript::string_value;
 pub(crate) use python::imports as python_imports;
@@ -23,7 +24,8 @@ pub(crate) use rust::{
     Piece, field_of_type, format_pieces, impl_of, impl_trait_path, impl_type, in_use,
     is_value_name, named_type, shorthand, type_name, typed_field, varied_constants,
 };
-pub(crate) use scopes::{Scopes, module_name, module_path};
+pub(crate) use scopes::{Members, Scopes, Work, module_name, module_path};
+pub(crate) use values::{Given, Loads};
 
 use std::collections::{HashMap, HashSet};
 
@@ -67,6 +69,8 @@ pub(crate) enum Key {
     Fn(String),
     Method(String),
     Path(Option<String>, String),
+    /// A file that the scan leaves out.
+    File(usize),
 }
 
 /// What the code of a worker does that lets an object hold one of its free
@@ -100,9 +104,9 @@ pub(crate) struct Shapes {
     pub(crate) members: HashSet<Span>,
     /// Python: each name in a class body, and in no function of it.
     pub(crate) class_body: HashSet<Span>,
-    /// JavaScript: each call by a name that the code takes from an object, and the member:
-    /// `send(x)` after `const { send } = client` or `const send = client.send`.
-    pub(crate) taken: HashMap<Span, String>,
+    /// JavaScript, Python: the functions that a member of another name holds: `put` is `save`
+    /// after `export { save as put }`, `store.put = save` and `{ put: client.save }`.
+    pub(crate) others: HashMap<(Lang, String), Vec<Key>>,
     /// Rust: what each `use .. as ..` gives a new name to.
     pub(crate) renames: Renames,
 }
@@ -182,6 +186,40 @@ pub(crate) enum Bound<'a> {
     Other,
     /// An import, or no declaration in the file.
     Outside,
+}
+
+/// A part of an expression that can be its value: the two of `client.save || noop`.
+#[derive(Clone)]
+pub(super) enum Part<'a> {
+    /// A member, and its object (None: of a pattern or an import).
+    Member(String, Option<N<'a>>),
+    /// Another name.
+    Name(N<'a>),
+    /// The function of a call, whose result is the value: its code can be in the result.
+    Maker(N<'a>),
+    /// A parameter, whose value a caller gives.
+    Passed(N<'a>),
+    /// A value that the scan does not know, as the result of a call, and the name that has it.
+    Unknown(Option<N<'a>>),
+}
+
+/// The last name of the function of a call: `serve` of `http.serve`.
+fn last_name(function: N) -> String {
+    let name = text(Some(function));
+    let last = |c: char| !(c.is_alphanumeric() || c == '_' || c == '$');
+    name.rsplit(last).next().unwrap_or_default().to_string()
+}
+
+/// What the code does with a name whose functions [`Lang::held_keys`] finds.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Use {
+    /// The code of a function has the name: the functions that make its value can run too.
+    /// The code of `wrap` runs in the function `s` of `const s = wrap(save)`.
+    Reach,
+    /// The code calls it.
+    Call,
+    /// The code keeps it as a value. A parameter is no new value: its caller kept it.
+    Keep,
 }
 
 /// The names and the values that a request can go through, from the call to its literal.
@@ -276,6 +314,15 @@ impl Lang {
             Lang::JavaScript => javascript::imported(scopes, name),
             Lang::Python => python::imported(scopes, name),
             Lang::Go | Lang::Rust => None,
+        }
+    }
+
+    /// The modules that a file takes the name `name` of its exports from, each one with the
+    /// name there: `export { SAVE } from './ids'`. None as the module: the file itself.
+    pub(crate) fn exports(self, scopes: &Scopes, name: &str) -> Vec<(Option<String>, String)> {
+        match self {
+            Lang::JavaScript => javascript::exports(scopes, name),
+            _ => vec![],
         }
     }
 
@@ -419,8 +466,11 @@ impl Lang {
         if self == Lang::Rust {
             return rust::definition_keys(node);
         }
+        let default = self == Lang::JavaScript && javascript::is_default(node);
         let name = match self.function_name(node) {
             Some(name) if !name.is_empty() => name,
+            // `export default (x) => ..`
+            _ if default => return vec![Key::Member(self, "default".to_string())],
             _ => return vec![],
         };
         let (method, in_module) = match self {
@@ -443,7 +493,8 @@ impl Lang {
         };
         if method {
             // A method of JavaScript can be a bare name: `const { save } = store`. The function
-            // of `ref.current = () => ..` is only a member: `current` is a common name.
+            // of `ref.current = () => ..` is only a member: `current` is a common name, and a
+            // name that can hold it has the key of the member (see [`Lang::held_keys`]).
             return match self {
                 Lang::JavaScript if !javascript::of_member(node) => {
                     vec![Key::Name(name.clone()), Key::Member(self, name)]
@@ -451,10 +502,158 @@ impl Lang {
                 _ => vec![Key::Member(self, name)],
             };
         }
+        let mut keys = vec![Key::Name(name.clone())];
         if in_module || held.values.contains(&(self, name.clone())) {
-            return vec![Key::Name(name.clone()), Key::Member(self, name)];
+            keys.push(Key::Member(self, name));
         }
-        vec![Key::Name(name)]
+        if default {
+            keys.push(Key::Member(self, "default".to_string()));
+        }
+        keys
+    }
+
+    /// The keys of the other functions that a name can hold in JavaScript and Python: the
+    /// member that the code takes from an object (`const { save: s } = client`,
+    /// `s = client.save || noop`, `import { save as s }`), and the function of another name
+    /// (`const s = save`). A name whose value the scan does not know can hold a member of
+    /// that name. A name that the code only reads as data holds no function. A member can hold
+    /// a function of another name too: see [`Shapes::others`].
+    pub(crate) fn held_keys<'a>(self, scopes: &Scopes<'a>, node: N<'a>, by: Use) -> Vec<Key> {
+        let todo = match (self, node.kind()) {
+            (
+                Lang::JavaScript,
+                "property_identifier" | "subscript_expression" | "member_expression",
+            ) => {
+                let name = javascript::member_name(node);
+                name.map(|name| Part::Member(name, None))
+                    .into_iter()
+                    .collect()
+            }
+            (Lang::Python, "attribute" | "subscript") => {
+                let name = python::member(node);
+                name.map(|name| Part::Member(name, None))
+                    .into_iter()
+                    .collect()
+            }
+            (Lang::JavaScript, "identifier" | "shorthand_property_identifier")
+                if !javascript::is_data(scopes, node) =>
+            {
+                javascript::origins(scopes, node).to_vec()
+            }
+            (Lang::Python, "identifier") if !python::is_data(scopes, node) => {
+                python::origins(scopes, node).to_vec()
+            }
+            _ => return vec![],
+        };
+        self.keys_of(scopes, todo, by)
+    }
+
+    /// The keys of the functions that the parts of a value can be, without the ones of the
+    /// names in them.
+    fn keys_of<'a>(self, scopes: &Scopes<'a>, mut todo: Vec<Part<'a>>, by: Use) -> Vec<Key> {
+        let mut keys = Vec::new();
+        let mut known = HashSet::new();
+        let mut makers = HashSet::new();
+        while let Some(part) = todo.pop() {
+            let key = match part {
+                Part::Member(name, _) => Key::Member(self, name),
+                Part::Name(name) if !self.names_function(scopes, name) => continue,
+                Part::Name(name) => Key::Name(name.text()),
+                Part::Passed(_) if by == Use::Keep => continue,
+                Part::Passed(name) | Part::Unknown(Some(name)) => Key::Member(self, name.text()),
+                Part::Unknown(None) => continue,
+                Part::Maker(function) => {
+                    if by == Use::Reach && makers.insert(function.node.id()) {
+                        todo.extend(self.origins_of(scopes, function));
+                    }
+                    continue;
+                }
+            };
+            if known.insert(key.clone()) {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
+    /// The parts of the value `value`, and of the names in it.
+    fn origins_of<'a>(self, scopes: &Scopes<'a>, value: N<'a>) -> Vec<Part<'a>> {
+        let mut out = match self {
+            Lang::JavaScript => javascript::parts(value),
+            _ => python::parts(value),
+        };
+        for at in 0..out.len() {
+            if let Part::Name(name) = out[at] {
+                let origins = match self {
+                    Lang::JavaScript => javascript::origins(scopes, name),
+                    _ => python::origins(scopes, name),
+                };
+                out.extend(origins.iter().cloned());
+            }
+        }
+        scopes.step(out.len());
+        out
+    }
+
+    /// The name can be the one of a function of the worker: not a parameter, or a variable
+    /// whose value has no function in it (`const said = failed ? text : ''`).
+    fn names_function<'a>(self, scopes: &Scopes<'a>, name: N<'a>) -> bool {
+        scopes.functions(name, || self.can_name_function(scopes, name))
+    }
+
+    fn can_name_function<'a>(self, scopes: &Scopes<'a>, name: N<'a>) -> bool {
+        let origins = match self.bound(scopes, name) {
+            Some(Bound::Value(value, _)) => {
+                return value.walk().any(|node| {
+                    scopes.step(1);
+                    node.is(self.function_types()) || scopes.over()
+                });
+            }
+            Some(Bound::Parameter(_) | Bound::Field(_)) => return false,
+            _ if self == Lang::JavaScript => javascript::origins(scopes, name),
+            _ => python::origins(scopes, name),
+        };
+        let name = name.text();
+        let passed = |part: &Part| matches!(part, Part::Passed(passed) if passed.text() == name);
+        !origins.iter().any(passed)
+    }
+
+    /// The keys of the functions that the code keeps as a value at `node`: `send` of
+    /// `requests.map(send)`, `client.send` of `client.send.bind(client)`. The scan follows
+    /// another name (`const s = send`) and a member (`store.send = send`): they keep nothing
+    /// here. But not the field of an object that code outside the worker gets:
+    /// `serve({ send })`, where `own` does not know the function `serve`.
+    pub(crate) fn kept_keys<'a>(
+        self,
+        scopes: &Scopes<'a>,
+        node: N<'a>,
+        own: impl Fn(&str) -> bool,
+    ) -> Vec<Key> {
+        let (data, gets) = match (self, node.kind()) {
+            (
+                Lang::JavaScript,
+                "identifier"
+                | "shorthand_property_identifier"
+                | "member_expression"
+                | "subscript_expression",
+            ) => (
+                javascript::is_data(scopes, node),
+                javascript::gets(scopes, node),
+            ),
+            (Lang::Python, "identifier" | "attribute" | "subscript") => {
+                (python::is_data(scopes, node), python::gets(scopes, node))
+            }
+            _ => return vec![],
+        };
+        if data || gets.is_some_and(|gets| gets.is_none_or(|code| own(&last_name(code)))) {
+            return vec![];
+        }
+        let mut keys = self.held_keys(scopes, node, Use::Keep);
+        let name = node.is(&["identifier", "shorthand_property_identifier"]);
+        if name && self.names_function(scopes, node) {
+            keys.push(Key::Name(node.text()));
+        }
+        keys
     }
 
     /// The keys of the functions that a node can name. JavaScript, Python and
@@ -480,8 +679,6 @@ impl Lang {
                 } else if shapes.class_body.contains(&at) {
                     // A class body reads the functions of the class by their bare names.
                     vec![Key::Name(name.clone()), Key::Member(self, name)]
-                } else if let Some(member) = shapes.taken.get(&at) {
-                    vec![Key::Name(name), Key::Member(self, member.clone())]
                 } else {
                     vec![Key::Name(name)]
                 }
@@ -504,17 +701,90 @@ impl Lang {
             {
                 out.members.insert((file, member.start(), member.end()));
             }
-            if self == Lang::JavaScript
-                && node.kind() == "call_expression"
-                && let Some(name) = called(node).filter(|name| name.kind() == "identifier")
-                && let Some(member) = javascript::taken_member(scopes, name)
-            {
-                out.taken.insert((file, name.start(), name.end()), member);
+        }
+        let mut hold = |name: String, keys: Vec<Key>| {
+            let own = Key::Member(self, name.clone());
+            for key in keys.into_iter().filter(|key| *key != own) {
+                let others = out.others.entry((self, name.clone())).or_default();
+                if !others.contains(&key) {
+                    others.push(key);
+                }
+            }
+        };
+        let fields = match self {
+            Lang::JavaScript => javascript::fields(scopes.root),
+            Lang::Python => python::fields(scopes.root),
+            _ => vec![],
+        };
+        for (name, value) in fields {
+            let mut parts = self.origins_of(scopes, value);
+            parts.retain(|part| matches!(part, Part::Member(..) | Part::Name(_)));
+            hold(name, self.keys_of(scopes, parts, Use::Keep));
+        }
+        if self == Lang::JavaScript {
+            for (name, local) in javascript::local_exports(scopes) {
+                hold(
+                    name,
+                    vec![Key::Name(local.clone()), Key::Member(self, local)],
+                );
             }
         }
         if self == Lang::Python {
             python::class_body_names(scopes.root, file, &mut out.class_body);
         }
+    }
+
+    /// The members that the files write.
+    pub(crate) fn written(files: &[(Lang, &Scopes)]) -> Members {
+        let mut out = Members::default();
+        for (lang, scopes) in files {
+            let uses = match lang {
+                Lang::JavaScript => javascript::all_uses(scopes),
+                Lang::Python => python::all_uses(scopes),
+                Lang::Go | Lang::Rust => continue,
+            };
+            out.written.extend(uses.members.iter().cloned());
+            if uses
+                .objects
+                .iter()
+                .any(|name| uses.imports.contains_key(name))
+            {
+                out.written.insert("*".to_string());
+            }
+        }
+        out
+    }
+
+    /// What the files of a worker say of its members. `more`: what the files that the scan
+    /// leaves out write.
+    pub(crate) fn members(
+        files: &[(Lang, &Scopes)],
+        shapes: &Shapes,
+        more: &[&Members],
+    ) -> Members {
+        let mut out = Lang::written(files);
+        for more in more {
+            out.written.extend(more.written.iter().cloned());
+        }
+
+        let mut names: HashMap<&Key, Vec<&str>> = HashMap::new();
+        for ((_, name), keys) in &shapes.others {
+            for key in keys {
+                names.entry(key).or_default().push(name);
+            }
+        }
+        let js = javascript::CALLS.map(|name| Key::Member(Lang::JavaScript, name.to_string()));
+        let py = python::CALLS.map(|name| Key::Member(Lang::Python, name.to_string()));
+        let mut todo: Vec<Key> = js.into_iter().chain(py).collect();
+        while let Some(key) = todo.pop() {
+            for name in names.get(&key).into_iter().flatten() {
+                if out.clients.insert(name.to_string()) {
+                    let langs = [Lang::JavaScript, Lang::Python];
+                    todo.extend(langs.map(|lang| Key::Member(lang, name.to_string())));
+                }
+            }
+        }
+        out
     }
 
     /// The names that the imports of a file bind to a module that is not the

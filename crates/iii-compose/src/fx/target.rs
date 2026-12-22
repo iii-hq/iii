@@ -1254,6 +1254,13 @@ impl Target {
         plan.source = Some(source);
         plan.warnings = warnings;
         plan.warnings.extend(self.stale_library(reads));
+        plan.warnings.extend(plan.left_out.iter().map(|file| {
+            format!(
+                "{file}: the scan does not read this file, because it needs too much work. Each \
+                 function whose code uses it is `unknown`. Divide the file, or keep it out of \
+                 the code of the worker."
+            )
+        }));
         let manifest = read_manifest(&self.folder)?.unwrap_or_default();
         plan.build = Some(manifest.build.written);
         plan.databases = !self.cases.fixtures.is_empty();
@@ -2569,6 +2576,50 @@ mod tests {
         assert!(!plan.warnings.is_empty());
         let text = format!("{why:?} {:?}", plan.warnings);
         assert!(!text.contains("TOP-SECRET"), "{text}");
+    }
+
+    /// Its function is `unknown`, and one warning names the file.
+    #[test]
+    fn a_file_that_needs_too_much_work_is_in_a_warning() {
+        let tree = demo_project(STATE_PACKAGE);
+        tree.write(
+            "orders/worker.ts",
+            "iii.registerFunction('orders::get', async () => 1)\n",
+        );
+        let compose = ComposeFile::load(tree.path("worker-compose.yaml")).expect("compose");
+        let target = read_target("orders", &compose.base_dir, Some(&compose)).expect("orders");
+        let interfaces = target.interfaces(&HashMap::new()).expect("interfaces");
+        let mut reads = target.reads(&interfaces).expect("reads");
+        let scan = &mut reads.last_mut().expect("the target").scan;
+        scan.left_out = vec!["built.js".into()];
+        scan.calls.push(iii_fx_scan::Call {
+            file: "built.js".into(),
+            line: 1,
+            target: None,
+            how: "not known".into(),
+            text: String::new(),
+            functions: vec!["orders::get".into()],
+        });
+        let plan = target.plan(&reads, &interfaces).expect("plan");
+        let run = super::super::run::RunResult::default();
+        let (list, errors, mut warnings) = super::super::list::build_list(&plan, &run);
+        assert_eq!(errors, []);
+        let entry = &list["functions"].as_obj().expect("functions")["orders::get"];
+        let entry = super::super::json::dumps(entry);
+        assert!(
+            entry.contains("an id not known") && entry.contains("built.js:1"),
+            "{entry}"
+        );
+        warnings.extend(plan.warnings);
+        warnings.retain(|warning| warning.contains("built.js"));
+        assert_eq!(
+            warnings,
+            [
+                "built.js: the scan does not read this file, because it needs too much work. Each \
+                 function whose code uses it is `unknown`. Divide the file, or keep it out of the \
+                 code of the worker."
+            ]
+        );
     }
 
     // ---- the library worker-clients
