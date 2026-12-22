@@ -1694,10 +1694,10 @@ fn failed_cases(
             note(id, false, &why);
         }
     }
-    for (id, function) in &run.functions {
+    for id in run.functions.keys() {
         // The other ones have their reason: see `no_case_ran`.
         let is_judged = [&run.passed, &run.not_run].iter().any(|of| of.contains(id));
-        if function.cases > 0 && !is_judged {
+        if !is_judged {
             let why = "no case calls it or a function that its observer watches.";
             note(id, false, why);
         }
@@ -2513,7 +2513,7 @@ mod tests {
     fn a_line_that_only_a_failed_run_ran_is_no_proof() {
         const ERROR: Option<&str> = Some("the error `E`");
         type Change = fn(&mut Plan, &mut Observed);
-        let table: [(&str, &str, Option<&str>, Change); 6] = [
+        let table: [(&str, &str, Option<&str>, Change); 7] = [
             // It calls `w::c`: the list says something of its code.
             (
                 "nothing else runs it",
@@ -2536,6 +2536,17 @@ mod tests {
                 let snapshot = run.runs[2].step.snapshot.as_mut().expect("lines");
                 snapshot.last.get_mut("w.ts").expect("w.ts").push(13);
             }),
+            (
+                "another case runs it and fails",
+                "confirmed",
+                None,
+                |_, run| {
+                    let step = &mut run.runs[2].step;
+                    step.ok = false;
+                    let last = &mut step.snapshot.as_mut().expect("lines").last;
+                    last.get_mut("w.ts").expect("w.ts").push(13);
+                },
+            ),
             ("the start ran it", "confirmed", None, |_, run| {
                 let snapshot = run.start.step.snapshot.as_mut().expect("lines");
                 snapshot.last.get_mut("w.ts").expect("w.ts").push(13);
