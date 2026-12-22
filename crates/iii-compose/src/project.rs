@@ -220,9 +220,8 @@ struct Inner {
     children: Children,
     state: DaemonState,
     restarts: RestartBookkeeping,
-    /// Workers that run an older declaration than the one held: a `compose::up` was cancelled
-    /// before it restarted them, or a restart of another worker adopted a new
-    /// `fx.trust.authors`. The next `compose::up` restarts them.
+    /// Workers that a `compose::up` gave a new declaration and did not restart, as it was
+    /// cancelled first: the next `compose::up` restarts them.
     unapplied: std::collections::BTreeSet<String>,
 }
 
@@ -457,28 +456,19 @@ impl Project {
         }
     }
 
-    /// Takes `fx.trust.authors` of `declared`, the compose file read again: each later start gives
-    /// the ceiling of this trust. A running worker that the change gives another ceiling keeps its
-    /// own, and the next `compose::up` restarts it.
-    pub(crate) async fn adopt_trusted_authors(&self, declared: &ComposeFile) {
-        use crate::fx::trust::ceiling;
-        let mut inner = self.inner.lock().await;
+    /// Takes `fx.trust.authors` of `declared`, the compose file read again, for a restart of `key`:
+    /// each later start gives the ceiling of this trust. Nothing when `key` is not held, as the
+    /// restart then fails.
+    pub(crate) async fn adopt_trusted_authors(&self, declared: &ComposeFile, key: &str) {
         let mut file = self.file.write().await;
-        if file.fx.trusted_authors == declared.fx.trusted_authors {
-            return;
+        if file.containers.contains_key(key) {
+            file.fx.trusted_authors = declared.fx.trusted_authors.clone();
         }
-        let changed: Vec<String> = file
-            .containers
-            .iter()
-            .filter(|(key, container)| {
-                runs(&inner, key)
-                    && ceiling(container, &file.fx.trusted_authors)
-                        != ceiling(container, &declared.fx.trusted_authors)
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
-        inner.unapplied.extend(changed);
-        file.fx.trusted_authors = declared.fx.trusted_authors.clone();
+    }
+
+    /// iii fx: the running workers that keep an older trust than the held file gives.
+    pub(crate) async fn with_outdated_trust(&self) -> Vec<String> {
+        outdated_trust(&*self.inner.lock().await, &*self.file.read().await)
     }
 
     /// Re-checks every ready container against the engine after the connection
@@ -1712,12 +1702,10 @@ impl Project {
             .filter(|key| runs(inner, key))
             .cloned()
             .collect();
-        let mut edit = edit::Edit::of(
-            &*self.file.read().await,
-            declared,
-            &inner.unapplied,
-            &running,
-        );
+        let mut unapplied = inner.unapplied.clone();
+        // iii fx: whichever call read the file first, a trust that is gone ends here.
+        unapplied.extend(outdated_trust(inner, declared));
+        let mut edit = edit::Edit::of(&*self.file.read().await, declared, &unapplied, &running);
         let deferred = edit.within(declared, target);
         (edit, deferred)
     }
@@ -2266,6 +2254,17 @@ impl Project {
         let _ = self.store.save(&snapshot);
         result
     }
+}
+
+/// iii fx: the workers of `inner` that run with another ceiling than `file` gives them.
+fn outdated_trust(inner: &Inner, file: &ComposeFile) -> Vec<String> {
+    let records = inner.state.containers.iter();
+    records
+        .filter(|(key, record)| {
+            runs(inner, key) && crate::fx::trust::is_outdated(file, key, record)
+        })
+        .map(|(key, _)| key.clone())
+        .collect()
 }
 
 /// Whether container `key` has a process that has not exited.
@@ -3466,6 +3465,7 @@ mod sealed_tests {
                 last_error: None,
                 sealed_run: Some(boot.clone()),
                 last_sealed_run: None,
+                ceiling: None,
             },
         );
         StateStore::for_project(&namespace, &file.path)
@@ -3916,6 +3916,7 @@ mod sealed_tests {
                 last_error: Some("did not stay up after 1 restart attempts".into()),
                 sealed_run: None,
                 last_sealed_run: None,
+                ceiling: None,
             },
         );
         until_ended(&project).await;
@@ -5980,6 +5981,7 @@ mod adapter_restart_tests {
                 last_error: None,
                 sealed_run: None,
                 last_sealed_run: None,
+                ceiling: None,
             },
         );
         store.save(&state).unwrap();
@@ -6218,6 +6220,7 @@ mod adapter_restart_tests {
                     last_error: None,
                     sealed_run: None,
                     last_sealed_run: None,
+                    ceiling: None,
                 },
             );
             assert_eq!(
@@ -6243,6 +6246,7 @@ mod adapter_restart_tests {
                 last_error: None,
                 sealed_run: None,
                 last_sealed_run: None,
+                ceiling: None,
             },
         );
         let down = project.down(Some("own"), "down".into()).await;

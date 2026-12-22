@@ -2620,8 +2620,12 @@ impl Daemon {
                 .prepare_declared_project(path, false, false, &self.cancellation(&operation_id))
                 .await?;
             // iii fx: an author that left `fx.trust.authors` counts no more from this start on.
-            project.adopt_trusted_authors(&declared).await;
+            project.adopt_trusted_authors(&declared, key).await;
+            let operation = crate::operation::active(&operation_id);
             let result = project.restart_one(key, operation_id).await;
+            for worker in project.with_outdated_trust().await {
+                crate::fx::trust::warn_outdated(&worker, operation.as_deref()).await;
+            }
             return Ok(MutationOutcome::from_operations(
                 result.status,
                 result.changed,
@@ -6881,60 +6885,138 @@ containers:
             .unwrap_or_default()
     }
 
+    #[cfg(target_os = "linux")]
+    const TRUSTED: &str = r#"{"ceiling":"confirmed"}"#;
+    #[cfg(target_os = "linux")]
+    const UNTRUSTED: &str = r#"{"ceiling":"self-declared"}"#;
+
+    /// `web` and `job` of the author `acme`, both running with the trust of `fx.trust.authors`.
+    /// Returns the text of the file without that trust too.
+    #[cfg(target_os = "linux")]
+    async fn running_trusted_project(
+        root: &Path,
+    ) -> (
+        wiremock::MockServer,
+        PathBuf,
+        Arc<Daemon>,
+        Arc<Project>,
+        String,
+    ) {
+        let (server, path, daemon, _) = running_package_project(root, &["web", "job"]).await;
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lock = crate::lockfile::lock_path(&path);
+        let locked = std::fs::read_to_string(&lock).unwrap();
+        let author = "      type: bundle\n      author: acme\n";
+        std::fs::write(&lock, locked.replace("      type: bundle\n", author)).unwrap();
+        std::fs::write(&path, format!("{text}fx: {{trust: {{authors: [acme]}}}}\n")).unwrap();
+        let done = daemon.restart(Some(&path), None, "restart".into());
+        let done = crate::registry::TEST_REGISTRY
+            .scope(server.uri(), done)
+            .await;
+        assert_eq!(done.as_ref().unwrap().status, OpStatus::Ok, "{done:?}");
+        assert_eq!(fx_env_of(root, "web"), TRUSTED);
+        assert_eq!(fx_env_of(root, "job"), TRUSTED);
+        let project = daemon.project(&path).await.unwrap();
+        (server, path, daemon, project, text)
+    }
+
     /// iii fx: a restart of one worker applies an author that left `fx.trust.authors`. Another
-    /// running worker of that author keeps its ceiling until its own restart or `compose::up`.
+    /// running worker of that author keeps its ceiling until its own restart or `compose::up`,
+    /// and the restart names it.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_restart_applies_a_trust_that_left_the_file() {
-        const TRUSTED: &str = r#"{"ceiling":"confirmed"}"#;
-        const UNTRUSTED: &str = r#"{"ceiling":"self-declared"}"#;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let cache = tempfile::tempdir().unwrap();
         crate::state::TEST_PACKAGE_CACHE
             .scope(cache.path().to_path_buf(), async {
-                let (server, path, daemon, _project) =
-                    running_package_project(&root, &["web", "job"]).await;
-                let text = std::fs::read_to_string(&path).unwrap();
-                let lock = crate::lockfile::lock_path(&path);
-                let locked = std::fs::read_to_string(&lock).unwrap();
-                std::fs::write(
-                    &lock,
-                    locked.replace(
-                        "      type: bundle\n",
-                        "      type: bundle\n      author: acme\n",
-                    ),
-                )
-                .unwrap();
-                std::fs::write(&path, format!("{text}fx: {{trust: {{authors: [acme]}}}}\n"))
-                    .unwrap();
-                let restart = |key: Option<&'static str>| {
-                    let (daemon, path) = (Arc::clone(&daemon), path.clone());
-                    crate::registry::TEST_REGISTRY.scope(server.uri(), async move {
-                        let done = daemon.restart(Some(&path), key, "restart".into()).await;
-                        assert_eq!(done.as_ref().unwrap().status, OpStatus::Ok, "{done:?}");
-                    })
-                };
-                restart(None).await;
-                assert_eq!(fx_env_of(&root, "web"), TRUSTED);
-                assert_eq!(fx_env_of(&root, "job"), TRUSTED);
-
+                let (server, path, daemon, project, text) = running_trusted_project(&root).await;
                 std::fs::write(&path, &text).unwrap();
-                restart(Some("web")).await;
+                let registry = &crate::registry::TEST_REGISTRY;
+
+                // A call that restarts nothing takes nothing of the file.
+                let typo = daemon.restart(Some(&path), Some("typo"), "typo".into());
+                let typo = registry.scope(server.uri(), typo).await;
+                assert!(typo.is_err() || typo.as_ref().unwrap().status == OpStatus::Failed);
+                assert!(project.held_file().await.fx.trusted_authors.contains("acme"));
+
+                let web = daemon.restart(Some(&path), Some("web"), "restart".into());
+                let web = registry.scope(server.uri(), web);
+                let (done, lines) = crate::report::capture_daemon_lines(web).await;
+                assert_eq!(done.as_ref().unwrap().status, OpStatus::Ok, "{done:?}");
                 assert_eq!(fx_env_of(&root, "web"), UNTRUSTED);
                 assert_eq!(fx_env_of(&root, "job"), TRUSTED, "job restarted");
+                let waits = |key: &str| {
+                    let text = format!("container '{key}' still runs with the trust");
+                    lines.iter().any(|line| line.contains(&text))
+                };
+                assert!(waits("job") && !waits("web"), "{lines:?}");
 
                 let web = pid_of(&root, "web");
-                let up = crate::registry::TEST_REGISTRY
-                    .scope(server.uri(), daemon.up(Some(&path), None, "up".to_string()))
-                    .await
-                    .unwrap();
-                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                let up = daemon.up(Some(&path), None, "up".to_string());
+                let up = registry.scope(server.uri(), up).await;
+                assert_eq!(up.as_ref().unwrap().status, OpStatus::Ok, "{up:?}");
                 assert_eq!(fx_env_of(&root, "job"), UNTRUSTED);
                 assert_eq!(pid_of(&root, "web"), web, "the up restarted web again");
                 daemon.shutdown().await;
             })
             .await;
+    }
+
+    /// iii fx: whichever call read the file or the lock first, the next `compose::up` restarts a
+    /// worker that still runs with a trust that is gone.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_up_restarts_each_worker_with_a_trust_that_is_gone() {
+        for read_by in ["compose::remove", "an edit", "the lock"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            let cache = tempfile::tempdir().unwrap();
+            crate::state::TEST_PACKAGE_CACHE
+                .scope(cache.path().to_path_buf(), async {
+                    let (server, path, daemon, _, text) = running_trusted_project(&root).await;
+                    let registry = &crate::registry::TEST_REGISTRY;
+                    match read_by {
+                        "compose::remove" => {
+                            std::fs::write(&path, &text).unwrap();
+                            let job = ["job".to_string()];
+                            let remove = daemon.remove(Some(&path), &job, "rm".into(), false);
+                            let done = registry.scope(server.uri(), remove).await;
+                            assert_eq!(done.as_ref().unwrap().status, OpStatus::Ok, "{done:?}");
+                        }
+                        "an edit" => {
+                            std::fs::write(&path, &text).unwrap();
+                            let signal = daemon.cancellation("edit");
+                            let declared =
+                                daemon.prepare_declared_project(&path, false, false, &signal);
+                            let (project, declared) =
+                                registry.scope(server.uri(), declared).await.unwrap();
+                            let edit = project.reconcile_file(declared, &[], "edit".into());
+                            let (_, up, _) = registry.scope(server.uri(), edit).await;
+                            assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+                        }
+                        _ => {
+                            let lock = crate::lockfile::lock_path(&path);
+                            let locked = std::fs::read_to_string(&lock).unwrap();
+                            std::fs::write(&lock, locked.replace("author: acme", "author: other"))
+                                .unwrap();
+                        }
+                    }
+                    assert_eq!(fx_env_of(&root, "web"), TRUSTED, "{read_by}");
+
+                    let up = daemon.up(Some(&path), None, "up".to_string());
+                    let up = registry.scope(server.uri(), up).await;
+                    assert_eq!(up.as_ref().unwrap().status, OpStatus::Ok, "{up:?}");
+                    assert_eq!(fx_env_of(&root, "web"), UNTRUSTED, "{read_by}");
+                    let web = pid_of(&root, "web");
+                    let up = daemon.up(Some(&path), None, "again".to_string());
+                    registry.scope(server.uri(), up).await.unwrap();
+                    assert_eq!(pid_of(&root, "web"), web, "{read_by}: restarted twice");
+                    daemon.shutdown().await;
+                })
+                .await;
+        }
     }
 
     /// Spec 3.3: `compose::remove` takes the container's `.iii/build/` and `.iii/workers/` along.

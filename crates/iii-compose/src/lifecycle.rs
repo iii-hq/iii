@@ -809,6 +809,7 @@ fn record_unconfirmed(
             last_error: None,
             sealed_run: None,
             last_sealed_run: None,
+            ceiling: None,
         });
     record.status = ChildStatus::Failed;
     record.last_error = Some(error.to_string());
@@ -864,6 +865,7 @@ fn record_start_failure(
             last_error: None,
             sealed_run: None,
             last_sealed_run: None,
+            ceiling: None,
         });
     record.status = ChildStatus::Failed;
     record.last_error = Some(error.to_string());
@@ -2075,7 +2077,9 @@ async fn start_one_until_shutdown(
     )
     .await?;
 
-    let record = record_of(ctx, &child, ChildStatus::Ready);
+    let mut record = record_of(ctx, &child, ChildStatus::Ready);
+    let ceiling = crate::fx::trust::ceiling(container, &ctx.file.fx.trusted_authors);
+    record.ceiling = Some(ceiling.as_str().to_string());
     Ok((record, child))
 }
 
@@ -3989,6 +3993,7 @@ containers:
                     last_error: Some(format!("{STOP_UNCONFIRMED}: the stop was not confirmed")),
                     sealed_run: Some(exact_boot()),
                     last_sealed_run: None,
+                    ceiling: None,
                 },
             )])
         };
@@ -4110,6 +4115,7 @@ containers:
             last_error: None,
             sealed_run: None,
             last_sealed_run: None,
+            ceiling: None,
         };
         let failed = |code| sealed_refusal("api", Refusal::new(code, "the attempt failed"));
 
@@ -4146,6 +4152,7 @@ containers:
             last_error: Some(error),
             sealed_run: None,
             last_sealed_run: None,
+            ceiling: None,
         };
         let refusal =
             |code, reason: String| sealed_refusal("api", Refusal::new(code, reason)).to_string();
@@ -4188,6 +4195,7 @@ containers:
             last_error: Some(error),
             sealed_run: None,
             last_sealed_run: None,
+            ceiling: None,
         };
         let refusal =
             |code, reason: String| sealed_refusal("api", Refusal::new(code, reason)).to_string();
@@ -4675,6 +4683,7 @@ containers:
                 )),
                 sealed_run: boot,
                 last_sealed_run: None,
+                ceiling: None,
             },
         )])
     }
