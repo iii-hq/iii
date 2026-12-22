@@ -498,12 +498,20 @@ fn go(plan: &mut Plan, host: Host, request: &Request, bin: &str) {
     plan.kind = Kind::Go;
     plan.needs.push(Need::Program("go"));
     plan.dirs.push(build.clone());
-    let env = vec![
-        ("CGO_ENABLED".to_string(), "0".to_string()),
-        ("GOOS".to_string(), "linux".to_string()),
-        ("GOARCH".to_string(), host.guest.goarch().to_string()),
-    ];
     let folder = fs::canonicalize(&request.folder).unwrap_or_else(|_| request.folder.clone());
+    let work = go_work(&folder).map(|work| path_text(&go_place(&build, &work)));
+    let env = [
+        ("CGO_ENABLED", "0"),
+        ("GOOS", "linux"),
+        ("GOARCH", host.guest.goarch()),
+        // Go reads the copy, whatever the environment and the `go env -w` of the host name:
+        // another workspace, or `-modfile` and `-overlay` in `GOFLAGS`. An empty value is no value.
+        ("GOWORK", work.as_deref().unwrap_or("off")),
+        ("GO111MODULE", "on"),
+        ("GOFLAGS", "-buildvcs=false"),
+    ]
+    .map(|(name, value)| (name.to_string(), value.to_string()))
+    .to_vec();
     let source = go_place(&build, &folder);
     if let Some(library) = &request.library {
         let place = go_place(&build, &library.project.join(LIBRARY).join("go"));
@@ -535,6 +543,13 @@ fn go(plan: &mut Plan, host: Host, request: &Request, bin: &str) {
     });
     plan.copy = Some(source);
     plan.binary = Some(binary);
+}
+
+/// The nearest `go.work` of the worker in `folder`, a canonical path, in its repository.
+fn go_work(folder: &Path) -> Option<PathBuf> {
+    let bound = repository(folder).unwrap_or(folder);
+    let mut above = folder.ancestors().take_while(|dir| dir.starts_with(bound));
+    above.find_map(|dir| Some(dir.join("go.work")).filter(|work| work.is_file()))
 }
 
 /// Where the Go build in `build` has the copy of the host path `path`: under one root, so a
@@ -791,10 +806,8 @@ fn copy_go(plan: &Plan, folder: &Path) -> std::io::Result<Vec<Refused>> {
     let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
     // The modules of the build: go reads the `replace` of each one, and of no other.
     let mut manifests = vec![folder.join("go.mod")];
-    let bound = repository(&folder).unwrap_or(&folder).to_path_buf();
-    let mut above = folder.ancestors().take_while(|dir| dir.starts_with(&bound));
-    if let Some(dir) = above.find(|dir| dir.join("go.work").is_file()) {
-        for file in ["go.work", "go.work.sum"].map(|name| dir.join(name)) {
+    if let Some(work) = go_work(&folder) {
+        for file in [work.clone(), work.with_extension("work.sum")] {
             if !file.is_file() {
                 continue;
             }
@@ -803,7 +816,7 @@ fn copy_go(plan: &Plan, folder: &Path) -> std::io::Result<Vec<Refused>> {
                 Err(why) => refused.push(named(&folder, &file, why)),
             }
         }
-        manifests.push(dir.join("go.work"));
+        manifests.push(work);
     }
     // The copy of each manifest has the text that is read here.
     let mut texts = Vec::new();
@@ -1168,6 +1181,19 @@ mod tests {
             .collect()
     }
 
+    /// Go reads its workspace at `work`, and no option of the host.
+    #[cfg(unix)]
+    fn go_env(work: &str, arch: &str) -> Vec<(String, String)> {
+        env(&[
+            ("CGO_ENABLED", "0"),
+            ("GOOS", "linux"),
+            ("GOARCH", arch),
+            ("GOWORK", work),
+            ("GO111MODULE", "on"),
+            ("GOFLAGS", "-buildvcs=false"),
+        ])
+    }
+
     fn file_names(plan: &Plan) -> Vec<(PathBuf, &'static str)> {
         plan.files
             .iter()
@@ -1409,7 +1435,7 @@ mod tests {
                         "."
                     ]),
                     cwd: PathBuf::from("/t/build/stock/root/w/stock"),
-                    env: env(&[("CGO_ENABLED", "0"), ("GOOS", "linux"), ("GOARCH", goarch)]),
+                    env: go_env("off", goarch),
                     stdout: None,
                 }]
             );
@@ -1505,7 +1531,7 @@ mod tests {
                     "."
                 ]),
                 cwd: copy,
-                env: env(&[("CGO_ENABLED", "0"), ("GOOS", "linux"), ("GOARCH", "arm64")]),
+                env: go_env("off", "arm64"),
                 stdout: None,
             }]
         );
@@ -1984,6 +2010,8 @@ not json: a line of a tool
                 ]
             );
             assert!(!root.join("repo/used/.git").exists());
+            let work = path_text(&root.join("repo/go.work"));
+            assert_eq!(plan.steps[0].env, go_env(&work, "amd64"));
             let manifest = fs::read_to_string(root.join("repo/w/go.mod")).unwrap();
             let copy = root.join("far");
             assert!(
@@ -2006,6 +2034,50 @@ not json: a line of a tool
                     ),
                 ]
             );
+        }
+    }
+
+    /// `go mod vendor` made it, and the project does not commit it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_go_copy_has_an_ignored_vendor_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = fs::canonicalize(dir.path()).unwrap();
+        let vendored = [
+            "vendor/modules.txt",
+            "vendor/x.dev/m/asm.h",
+            "vendor/x.dev/m/asm.s",
+            "vendor/x.dev/m/m.go",
+        ];
+        let others = [
+            "vendor/.env",
+            "vendor/x.dev/m/LICENSE",
+            "vendor/x.dev/m/modules.txt",
+            "asm.s",
+            "modules.txt",
+        ];
+        for file in [".git/HEAD", "go.mod", "main.go"]
+            .iter()
+            .chain(&vendored)
+            .chain(&others)
+        {
+            let path = top.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let rules = "vendor/\n/asm.s\n/modules.txt\n";
+        fs::write(top.join(".gitignore"), rules).unwrap();
+        let mut req = request("w", "go", Some("binary"), false);
+        req.folder = top.clone();
+        let check = tempfile::tempdir().unwrap();
+        let plan = plan(LINUX_X86, &req, check.path()).unwrap();
+        prepare(&plan, &req.folder).await.unwrap();
+        let root = go_place(&plan.build, &top);
+        for file in vendored {
+            assert!(root.join(file).is_file(), "{file}");
+        }
+        for file in others {
+            assert!(!root.join(file).exists(), "{file}");
         }
     }
 

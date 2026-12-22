@@ -1470,7 +1470,8 @@ mod tests {
         assert_eq!(
             resolve_path("./state", Path::new("/p/."))
                 .display()
-                .to_string(),
+                .to_string()
+                .replace('\\', "/"),
             "/p/state"
         );
         assert_eq!(

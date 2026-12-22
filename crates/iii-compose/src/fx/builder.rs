@@ -1398,6 +1398,45 @@ mod tests {
         assert_eq!(errors, [("shared/a.rs".to_string(), why.to_string())]);
     }
 
+    /// Cargo makes each path dependency of a member in the workspace a member. With no `.git`,
+    /// the workspace is the project of its members, and of no other crate in its folder.
+    #[cfg(unix)]
+    #[test]
+    fn an_implicit_member_of_a_workspace_with_no_repository_builds() {
+        let dir = tree();
+        let top = std::fs::canonicalize(dir.path()).expect("canonical");
+        write(
+            &top,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"app\"]\nexclude = [\"out\"]\n\
+             [workspace.package]\nversion = \"1.0.0\"\n",
+        );
+        let package = |name: &str, more: &str| {
+            let text = format!("[package]\nname = \"{name}\"\n{more}");
+            write(&top, &format!("{name}/Cargo.toml"), &text);
+            write(&top, &format!("{name}/src/lib.rs"), "");
+        };
+        package("app", "[dependencies]\nmid = { path = \"../mid\" }\n");
+        package(
+            "mid",
+            "version.workspace = true\n[dev-dependencies]\nw = { path = \"../w\" }\n\
+             out = { path = \"../out\" }\n",
+        );
+        package("w", "version.workspace = true\n");
+        for name in ["out", "alone"] {
+            package(name, "workspace = \"..\"\n");
+        }
+        for (name, member) in [("mid", true), ("w", true), ("out", false), ("alone", false)] {
+            let closure = super::super::source::build_closure(&top.join(name), None);
+            let closure = closure.expect("closure");
+            assert_eq!(closure.refused.is_empty(), member, "{name}");
+            for file in ["Cargo.toml", "app/src/lib.rs"] {
+                let has = closure.files.contains(&top.join(file));
+                assert_eq!(has, member, "{name}: {file}");
+            }
+        }
+    }
+
     #[test]
     fn the_glibc_step_names_each_symbol_that_a_release_does_not_have() {
         let symbols = "\

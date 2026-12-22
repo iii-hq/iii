@@ -452,8 +452,8 @@ pub struct BuildClosure {
 /// The most links on the way to one place, as in Linux.
 const MOST_LINKS: usize = 40;
 
-/// The canonical path of the folder `path`, and each link on the way to it
-/// in `links`: a link is followed from the folder that has it, a `..` from
+/// The canonical path of the folder `path`, in the form of [`fs::canonicalize`], and each link
+/// on the way to it in `links`: a link is followed from the folder that has it, a `..` from
 /// the real folder, as the kernel does.
 fn follow(path: &Path, links: &mut BTreeSet<Symlink>) -> std::io::Result<PathBuf> {
     fn walk(
@@ -490,7 +490,7 @@ fn follow(path: &Path, links: &mut BTreeSet<Symlink>) -> std::io::Result<PathBuf
         }
         Ok(real)
     }
-    walk(PathBuf::new(), path, links, &mut 0)
+    fs::canonicalize(walk(PathBuf::new(), path, links, &mut 0)?)
 }
 
 /// The workspace of a build: its root, and the folders that its `exclude` names.
@@ -685,18 +685,22 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
     let mut seen = BTreeSet::from([folder.to_path_buf()]);
     let mut workspace = None;
     if let Some((root, root_table)) = workspace_root(folder, &manifest)? {
-        workspace = Some(Workspace {
+        let own = Workspace {
             root: root.clone(),
             exclude: excluded(&root, &root_table),
-        });
+        };
         let all = workspace_members(&root, &root_table);
-        let known: Vec<PathBuf> = all.iter().map(|(_, member)| member.clone()).collect();
         if root != folder {
+            let mut known: Vec<PathBuf> = all.iter().map(|(_, member)| member.clone()).collect();
+            if !known.iter().any(|member| member == folder) {
+                known.extend(implicit_members(&own, &all)?);
+            }
             match gate.workspace(&root, &known) {
                 Ok(()) => folders.push(root.clone()),
                 Err(why) => refused.push(refusal(folder, &root, why)),
             }
         }
+        workspace = Some(own);
         for (place, member) in all {
             // Also a refused one: a path dependency does not bring it back.
             if !seen.insert(member.clone()) {
@@ -1162,6 +1166,29 @@ fn workspace_members(root: &Path, table: &toml::Table) -> Vec<(PathBuf, PathBuf)
         }
     }
     members
+}
+
+/// The members of the workspace that its manifest does not list: cargo makes each path
+/// dependency of one of its `members` a member too, when it is in the workspace.
+fn implicit_members(
+    workspace: &Workspace,
+    members: &[(PathBuf, PathBuf)],
+) -> Result<Vec<PathBuf>, FxError> {
+    let mut seen = members.iter().map(|(_, member)| member.clone()).collect();
+    let mut found = Vec::new();
+    for (place, member) in members {
+        found.extend(path_crates(
+            member,
+            place,
+            &mut seen,
+            &mut BTreeSet::new(),
+            &mut BTreeSet::new(),
+            &BUILD_TABLES,
+            Some(workspace),
+        )?);
+    }
+    found.retain(|(place, _)| workspace.has(place));
+    Ok(found.into_iter().map(|(_, member)| member).collect())
 }
 
 /// The folders under `root` that the path `pattern` names: a name with `*`

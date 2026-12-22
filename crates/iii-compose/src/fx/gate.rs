@@ -105,7 +105,8 @@ impl Gate {
         &self.folder
     }
 
-    /// The workspace in `root`, whose members are `members`: all of its files go to the VM.
+    /// The workspace in `root`: all of its files go to the VM. `members`: its members, also the
+    /// ones that its manifest does not list.
     pub fn workspace(&mut self, root: &Path, members: &[PathBuf]) -> Result<(), String> {
         let root = fs::canonicalize(root).map_err(|error| error.to_string())?;
         let above = self.folder.starts_with(&root) && members.contains(&self.folder);
@@ -461,13 +462,21 @@ fn inside(dir: &Path, real: &Path, names: &[&str]) -> bool {
 }
 
 /// Whether `file` in the folder `package` is only of this host, as `.env`: git ignores it. Not
-/// the code and the manifests, which `source` has, and not the output of a build in `dist`,
-/// which the build of a worker with a UI reads.
+/// the code and the manifests, which `source` has, not the output of a build in `dist`, which
+/// the build of a worker with a UI reads, and not the files of [`vendored`].
 fn of_this_host(package: &Path, file: &Path) -> bool {
     let name = file.file_name().unwrap_or_default().to_string_lossy();
     let code = LANGUAGES.iter().any(|(suffix, _)| name.ends_with(suffix));
     let source = code || FILES.contains(&&*name) || output(package, file);
-    !source && git_ignores(package, file)
+    !source && !vendored(package, file) && git_ignores(package, file)
+}
+
+/// Whether `file` is one that `go mod vendor` makes and that go reads with the `.go` files: the
+/// list of the modules, and assembly with its headers.
+fn vendored(package: &Path, file: &Path) -> bool {
+    let inner = file.strip_prefix(package).unwrap_or(file);
+    let assembly = file.extension().is_some_and(|end| end == "s" || end == "h");
+    inner.ends_with("vendor/modules.txt") || assembly && inner.iter().any(|name| name == "vendor")
 }
 
 fn good(meta: &fs::Metadata, most: u64) -> Result<(), String> {
