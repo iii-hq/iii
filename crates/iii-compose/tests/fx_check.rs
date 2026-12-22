@@ -943,12 +943,41 @@ fn texts<'a>(result: &'a Value, part: &str) -> Vec<&'a str> {
     texts.filter(|text| text.contains(part)).collect()
 }
 
-/// The engine refused the call: no function ran, so what the step has is of the start, in a
-/// warning. The grade is the same with and without it: a loop of the worker makes it by chance.
+/// The engine refused each case of the function: no case ran it, so it is not `confirmed`. What
+/// the step has is of the start, in a warning, and the grade is the same with and without it: a
+/// loop of the worker makes it by chance.
 #[tokio::test]
 async fn a_call_in_a_step_that_the_engine_refused_changes_no_grade() {
-    let (quiet, _) = grade_of_refill(|run| forbidden(run, true, |_| {})).await;
-    assert_eq!(quiet, "confirmed");
+    let (quiet, result) = grade_of_refill(|run| forbidden(run, true, |_| {})).await;
+    assert_eq!(quiet, "declared");
+    let [warning] = texts(&result, "refused each case of")[..] else {
+        panic!("one warning: {result}")
+    };
+    assert!(
+        warning.contains("refused each case of stock::refill:"),
+        "{warning}"
+    );
+    // The catalog has it as public by then.
+    let (public, _) = grade_of_refill(|run| {
+        forbidden(run, true, |_| {});
+        let detail = serde_json::from_value(serde_json::json!({})).expect("a detail");
+        run.catalog.insert("stock::refill".into(), detail);
+    })
+    .await;
+    assert_eq!(public, quiet);
+    // One case that a worker got is enough, whatever the others are.
+    let (one, result) = grade_of_refill(|run| {
+        forbidden(run, true, |_| {});
+        let mut runs = run.runs.iter_mut();
+        let run = runs.find(|run| run.function == "stock::refill");
+        run.expect("a case").step.refused = false;
+    })
+    .await;
+    assert_eq!(one, "confirmed");
+    assert!(
+        texts(&result, "refused each case of").is_empty(),
+        "{result}"
+    );
     let changes: [fn(&mut Observed); 2] = [
         |run| forbidden(run, true, call_of_audit),
         |run| forbidden(run, true, call_of_nobody),

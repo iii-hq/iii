@@ -62,7 +62,7 @@ check ended.
 | Field         | Type    | Description                                                                                                                                                                            |
 | ------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `id`          | string  | The function id.                                                                                                                                                                       |
-| `grade`       | string  | `confirmed` when each line ran in the run of the worker, the check knows the place of each of its effects, and `not_seen` is empty, else `declared`. `unknown` when an ERROR names it. |
+| `grade`       | string  | `confirmed` when a case ran the function, each line ran in the run of the worker, the check knows the place of each of its effects, and `not_seen` is empty, else `declared`. `unknown` when an ERROR names it. |
 | `cases`       | integer | The cases of the function. `0` when `relinked`.                                                                                                                                        |
 | `stopped`     | boolean | A call of a case failed after a refused connection, or after a request that no mock answered.                                                                                          |
 | `not_reached` | object  | The lines of the function that did not run in the run of the worker: `{ "<file>": "<line ranges>" }`.                                                                                  |
@@ -498,7 +498,7 @@ What a step sees belongs to the function of its case, with these rules:
 
 | Step                                                                                                    | Where it goes                                                                                      |
 | ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| The engine refused the call of the case: `FORBIDDEN` for a private function, so its handler did not run | The start of the worker, not the function. `interface.json` does not list the start. A type of the start or of the function can explain what it saw, each step by itself. A warning names each thing. The check reads the refusal in the record of the engine, not in the answer: when the worker gets the call and answers `FORBIDDEN`, the step belongs to the function, as in each other case. |
+| The engine refused the call of the case: `FORBIDDEN` for a private function, so its handler did not run | The start of the worker, not the function. `interface.json` does not list the start. A type of the start or of the function can explain what it saw, each step by itself. A warning names each thing. The check reads the refusal in the record of the engine, not in the answer: when the worker gets the call and answers `FORBIDDEN`, the step belongs to the function, as in each other case. When the engine refused each case of a function, the function is at most `declared`, whatever the steps saw: no case ran it. |
 | A call that has another function of the worker as its `caller.function_id`                              | Also that function. The function of the case keeps the call. The copy does not stop the ERROR of a line that did not run. |
 | A call with no `caller.function_id`                                                                     | The function of the case, or the start.                                                            |
 
@@ -725,7 +725,7 @@ The check reports each refusal, and each function keeps at most the grade in thi
 | A function id that another worker of the run has | When one of the two is the worker under test, an ERROR of each function, with the name of the worker that has the id. Else a warning. |
 | A function id that one worker of the run released and another one then registered | An ERROR of each function, with the names of the two workers, whichever they are: `interface.json` cannot say what a call of it does. |
 | An HTTP function, or an id `<name>::adapter::*` or `<name>::worker::*` | An ERROR of that function. |
-| Any other call or observer, such as `compose::status` | A warning. The function of the case that ran, each function that ran before it, and the one that the SDK names as the caller, are at most `declared`: a handler can go on after its answer. Outside a case, each function is. A case of a private function, whose call the engine refuses, is outside a case here. |
+| Any other call or observer, such as `compose::status` | A warning. The function of the case that ran, each function that ran before it, and the one that the SDK names as the caller, are at most `declared`: a handler can go on after its answer. When the SDK names no caller, the background of the worker made the call, and each function is, also while a case runs. Outside a case, each function is. A case of a private function, whose call the engine refuses, is outside a case here. |
 | More than 1000 different refusals of one worker | An ERROR of each function. |
 | The same by another worker of the run | A warning that names the worker. |
 | A connection with no token | A warning. |
@@ -741,8 +741,10 @@ one of these explanations, or it lowers a grade:
 | A call | A function that the worker had at that time, an open function of the engine, or a mock. | A `call` item of the function of the case, and of the caller that the SDK names. Also when nobody has the function. |
 | A call to a function that nobody has, in no function of the worker, at its start and while the cases run | None: a loop of the worker makes it, and the case that runs then tells nothing. | A warning, and each function is at most `declared`. With the worker that has the function in the run, the call is as any other. |
 | A call of an observer that the worker made, also when the engine or another worker sends it | The same. | The same: the item is also of the observed function when the worker has it. |
-| A call of an observer that another worker made, or one that the engine refused because the sender does not host the observed function | That worker made it, or nobody got it. | |
-| An observer that the worker makes while the cases run | The scan finds it in the code, on a line that ran until then: at the start, or in the cases until that one. The report shows it, and `interface.json` does not list it. | A warning, and the functions that ran until then are at most `declared`. |
+| A call of an observer that another worker made | That worker made it. | |
+| A call that the worker sends through an observer, and the engine refuses | None. | A warning, and the same functions as for any other refused call are at most `declared`. |
+| A call that a worker of the run sends through an observer, and the record does not say what it called | None: the observer can be of the worker under test. | The same. |
+| An observer that the worker makes while the cases run | The scan finds it in the code, on a line that ran until then: at the start, or in the cases until that one. The report shows it, and `interface.json` does not list it. | A warning, and each function is at most `declared`: the engine does not know which one made it. |
 | A function that the worker registers, or has no more, while the cases run | None. | The same. |
 | An event of a kind that this version does not know | None. | An ERROR of each function. |
 

@@ -670,6 +670,8 @@ pub struct RunResult {
     pub refused_warnings: Vec<String>,
     /// The functions with such a step: their cases ran no function.
     pub not_run: BTreeSet<String>,
+    /// The functions of the target with cases, when the engine refused each of these.
+    pub no_case_ran: BTreeSet<String>,
     pub functions: IndexMap<String, Function>,
     pub coverage: Option<Coverage>,
     pub mine: BTreeSet<String>,
@@ -874,6 +876,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
     let mut engine = started.step.engine.clone();
     let mut refused_warnings: Vec<String> = Vec::new();
     let mut not_run: BTreeSet<String> = BTreeSet::new();
+    let [mut with_case, mut case_ran] = [BTreeSet::new(), BTreeSet::new()];
 
     let mut functions: IndexMap<String, Function> = IndexMap::new();
     let mut lines_of: BTreeMap<String, BTreeMap<String, BTreeSet<u32>>> = BTreeMap::new();
@@ -895,6 +898,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
         let own: Vec<usize> = (0..types.len())
             .filter(|&t| keys.iter().any(|key| types[t].functions.contains(key)))
             .collect();
+        with_case.extend(keys.iter().cloned());
         let mut data = Function {
             cases: cases.len(),
             ..Function::default()
@@ -919,6 +923,9 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                         observed,
                     })
                     .await?;
+                if !step.refused {
+                    case_ran.extend(keys.iter().cloned());
+                }
                 // The engine refused the call: what the step saw is not of the function. It
                 // stays on one that the list has as public.
                 let refused = step.refused
@@ -1150,6 +1157,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
         start,
         functions,
         coverage,
+        no_case_ran: &(&with_case - &case_ran) & &mine,
         mine,
         catalog,
         engine,
@@ -1355,6 +1363,16 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
             ids.join(", ")
         ));
         refusals::lower(&mut list, &run.mine);
+    }
+    // Whatever the steps have: `confirmed` says that a case ran the function.
+    if !run.no_case_ran.is_empty() {
+        let ids: Vec<&str> = run.no_case_ran.iter().map(String::as_str).collect();
+        warnings.push(format!(
+            "`{}`: the engine refused each case of {}: a private function runs only in its own worker, so no case ran it. At most declared.",
+            plan.name,
+            ids.join(", ")
+        ));
+        refusals::lower(&mut list, &run.no_case_ran);
     }
     let own = Own {
         entry: &plan.config_name,
