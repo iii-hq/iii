@@ -12,6 +12,7 @@
 //! ```text
 //! place ─ the operator set its key ────────────────────► a problem refuses the start
 //!       ├ a rule on who may grant what ([`leaves_out`]) ► a problem refuses the start
+//!       ├ its data has no other place ([`Absent`]) ─────► a file that is not there refuses it
 //!       └ else ────────────────────────────────────────► left out, and named
 //! ```
 //!
@@ -28,8 +29,11 @@ use serde::Serialize;
 
 use super::checks::{MAX_LISTED, is_loopback, is_unspecified, listed, place};
 use super::diagnostic::{DiagnosticCode, KeyRef, Worded};
-use super::interface::{At, Source, Want};
-use super::{short, shown};
+use super::interface::{At, Entry, Source, Want};
+use super::merge::MountWant;
+use super::path::in_home;
+use super::protect::to_exist;
+use super::{PathSources, short, shown};
 
 /// A place of `interface.json` that the seal leaves out, once for all the functions with it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
@@ -49,7 +53,8 @@ pub struct LeftOut {
     /// The port of that host.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
-    /// The path that the author wrote in the type.
+    /// The path that the author wrote in the type, also as the default of a key when that file
+    /// does not exist. The value of another key is never shown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// Why the seal does not open the place.
@@ -124,6 +129,8 @@ pub(super) enum GivenBy {
     Key(KeyRef),
     /// The default of a key, on the operator plane.
     Default(KeyRef, (String, u16)),
+    /// The default of a key, a file that does not exist.
+    DefaultFile(KeyRef, String),
     Address((String, u16)),
     Path(String),
 }
@@ -145,7 +152,9 @@ impl GivenBy {
 
     fn key(&self) -> Option<&KeyRef> {
         match self {
-            GivenBy::Key(key) | GivenBy::Default(key, _) => Some(key),
+            GivenBy::Key(key) | GivenBy::Default(key, _) | GivenBy::DefaultFile(key, _) => {
+                Some(key)
+            }
             GivenBy::Address(_) | GivenBy::Path(_) => None,
         }
     }
@@ -160,6 +169,70 @@ pub(super) struct Problem<'a> {
     pub wildcard: bool,
     /// The operator trusts the author, so a path of the author can be a grant.
     pub trusted: bool,
+}
+
+/// The files that a seal must not name, as they do not exist, and what the operator chose.
+pub(super) struct Absent<'a> {
+    /// Host paths.
+    pub files: &'a BTreeSet<String>,
+    /// The entries of the maps for which the operator set the key of a place that takes data
+    /// ([`super::interface::Claim::takes_data`]), each with a function that uses this place.
+    pub chosen: BTreeSet<(String, Entry)>,
+}
+
+impl Absent<'_> {
+    /// The key and the default of `want`, when its file does not exist and the start can go on
+    /// without it: only a default gives the path, and the worker only reads the file, or the
+    /// operator gave the entry another place for the data of the same function. Else the default
+    /// is where the data goes, and the operator must make the file.
+    ///
+    /// A worker that writes the file anyway loses nothing in silence: the root of the guest is
+    /// read-only, and a path that the guest can write without a grant is reserved
+    /// ([`DiagnosticCode::PathReserved`]). This is for a worker that reads a relative path from
+    /// `III_COMPOSE_DIR`, as the seal does, and for a plain path ([`is_plain`]).
+    fn spare<'w>(&self, want: &'w MountWant) -> Option<(&'w KeyRef, &'w str)> {
+        if want.kind != SealMountKind::File || !self.files.contains(&want.path) {
+            return None;
+        }
+        let (key, path) = want.from.default()?;
+        let elsewhere = |entry: &Entry| {
+            let place = (want.at.function.clone(), entry.clone());
+            self.chosen.contains(&place)
+        };
+        let can_go = !want.writable || is_plain(path) && want.entry.as_ref().is_some_and(elsewhere);
+        can_go.then_some((key, path))
+    }
+
+    /// `wants` without these files, each one named in `left_out`, and who gives each path that
+    /// stays. A file that one of its places needs stays with them all, and only the places that
+    /// need it give its path: [`super::protect::check_exist`] refuses the start and names one.
+    pub fn leave_out(
+        &self,
+        wants: Vec<MountWant>,
+        left_out: &mut Places,
+    ) -> (Vec<MountWant>, PathSources) {
+        let mut paths = PathSources::new();
+        for want in wants.iter().filter(|want| self.spare(want).is_none()) {
+            let from = paths.entry(want.path.clone()).or_default();
+            from.insert(want.from.clone());
+        }
+        let stays = |want: &MountWant| match self.spare(want) {
+            Some((key, path)) if !paths.contains_key(&want.path) => {
+                left_out.absent(&want.at, key, path);
+                false
+            }
+            _ => true,
+        };
+        let kept = wants.into_iter().filter(stays).collect();
+        (kept, paths)
+    }
+}
+
+/// Whether the worker reads `path` as the seal does. `~` and `$HOME` are another folder in the
+/// guest, and the path of a URL whose scheme a seal does not know (`duckdb:/tmp/x.db`) is not the
+/// one that the seal reads: the guest can write both.
+fn is_plain(path: &str) -> bool {
+    !in_home(path) && !path.contains([':', '$'])
 }
 
 /// Effect, what gives the place, reason, what opens it.
@@ -189,7 +262,9 @@ impl Places {
             trusted,
         } = problem;
         let named = match &from {
-            GivenBy::Key(key) | GivenBy::Default(key, _) => key.to_string(),
+            GivenBy::Key(key) | GivenBy::Default(key, _) | GivenBy::DefaultFile(key, _) => {
+                key.to_string()
+            }
             GivenBy::Address((host, port)) => shown(&place(host, *port)),
             GivenBy::Path(path) => match asks {
                 Asks::Mount(SealMountKind::File) => format!("the file {:?}", short(path)),
@@ -231,19 +306,43 @@ impl Places {
         );
     }
 
+    /// The default `path` of `key`, a file that does not exist. In the guest `~` is a folder that
+    /// the worker can write.
+    fn absent(&mut self, at: &At, key: &KeyRef, path: &str) {
+        let a_write = if in_home(path) {
+            ""
+        } else if path.starts_with('/') {
+            ", and a write there fails"
+        } else {
+            ". A write to it in III_COMPOSE_DIR fails. A write to it from the current folder of the \
+             worker can succeed, and it stays in the guest"
+        };
+        let reason = format!(
+            "the compose file does not set {key}, and its default, the file {:?}, does not \
+             exist; the worker finds no file there{a_write}",
+            short(path),
+        );
+        let to_open = to_exist("file", Some(key), Some(path));
+        let effect = at.effect.clone().unwrap_or_default();
+        let from = GivenBy::DefaultFile(key.clone(), path.to_string());
+        self.add(at, (effect, from, reason, Some(to_open)));
+    }
+
     /// By effect, then place: at most [`MAX_PLACES`] places in [`MAX_BYTES`] of JSON, and the
     /// count of the others. The defaults on the operator plane come first in this choice: they
-    /// are the ones that explain a breach.
+    /// are the ones that explain a breach. Then the default files, which [`notices`] shows first.
     pub fn into_list(self) -> (Vec<LeftOut>, usize) {
         let total = self.0.len();
-        let (planes, others): (Vec<_>, Vec<_>) = self
-            .into_places()
-            .enumerate()
-            .partition(|(_, place)| place.key.is_some() && place.host.is_some());
+        let rank = |place: &LeftOut| match place.key {
+            Some(_) if place.host.is_some() => 0,
+            _ if place.is_default_file() => 1,
+            _ => 2,
+        };
+        let mut places: Vec<_> = self.into_places().enumerate().collect();
+        places.sort_by_key(|(_, place)| rank(place));
         let mut bytes = 0;
-        let mut list: Vec<_> = planes
+        let mut list: Vec<_> = places
             .into_iter()
-            .chain(others)
             .filter(|(_, place)| {
                 let size = serde_json::to_vec(place).map_or(usize::MAX, |json| json.len());
                 let fits = size <= MAX_BYTES - bytes;
@@ -264,6 +363,7 @@ impl Places {
                 let (key, address, path) = match from {
                     GivenBy::Key(key) => (Some(key), None, None),
                     GivenBy::Default(key, address) => (Some(key), Some(address), None),
+                    GivenBy::DefaultFile(key, path) => (Some(key), None, Some(path)),
                     GivenBy::Address(address) => (None, Some(address), None),
                     GivenBy::Path(path) => (None, None, Some(path)),
                 };
@@ -332,6 +432,11 @@ impl fmt::Display for LeftOut {
 }
 
 impl LeftOut {
+    /// Whether it is the default of a key, a file that does not exist.
+    fn is_default_file(&self) -> bool {
+        self.key.is_some() && self.path.is_some()
+    }
+
     /// Whether a refused connection to `host`:`port` is one to this place. In a sealed guest
     /// `localhost` is the gateway, so the sandbox sees that address, not the default's own host.
     pub fn covers(&self, host: &str, port: u16) -> bool {
@@ -347,10 +452,13 @@ impl LeftOut {
 }
 
 /// What the operator reads at the start of a run, one line a place: the first [`MAX_LISTED`],
-/// then a count of the others. `more`: the places that are not in `left_out`.
+/// then a count of the others. The default files come first: a write there can fail with no breach
+/// and with no other line. `more`: the places that are not in `left_out`.
 pub fn notices(left_out: &[LeftOut], more: usize) -> Vec<String> {
-    let mut lines: Vec<String> = left_out
-        .iter()
+    let files = left_out.iter().filter(|place| place.is_default_file());
+    let others = left_out.iter().filter(|place| !place.is_default_file());
+    let mut lines: Vec<String> = files
+        .chain(others)
         .take(MAX_LISTED)
         .map(|place| format!("left out of the seal: {place}"))
         .collect();
@@ -434,6 +542,41 @@ mod tests {
                 .reason
                 .ends_with("(why); a connection there fails")
         );
+    }
+
+    /// The start names first a default file that is left out. The list keeps first a default on
+    /// the operator plane, which explains a breach, whatever the number of the files.
+    #[test]
+    fn a_default_file_is_shown_first_and_takes_no_place_of_a_closed_address() {
+        let key = |n: usize| KeyRef::Config(format!("dbs.e{n:03}.url"));
+        let list = |unset: usize, files: usize| {
+            let mut places = Places::default();
+            for n in 0..unset {
+                let problem = Problem {
+                    from: GivenBy::Key(key(n)),
+                    asks: Asks::Address,
+                    code: &DiagnosticCode::KeyUnset,
+                    wildcard: false,
+                    trusted: true,
+                };
+                places.problem(&at("w::f", "w:A"), problem);
+            }
+            let address = ("localhost".into(), 5432);
+            places.plane(&at("w::f", "w:Z"), &key(0), address, "why");
+            for n in 0..files {
+                places.absent(&at("w::f", "w:File"), &key(n), "/srv/shop/data/shop.db");
+            }
+            places.into_list()
+        };
+        for (unset, files) in [(0, 2 * MAX_PLACES), (2 * MAX_PLACES, 1), (3, 2)] {
+            let (list, more) = list(unset, files);
+            assert_eq!(list.len() + more, unset + files + 1);
+            assert!(list.iter().any(|place| place.covers("localhost", 5432)));
+            let shown = notices(&list, more);
+            assert!(shown[0].contains("/srv/shop/data/shop.db"), "{shown:?}");
+            // The list is by effect and place.
+            assert!(list.is_sorted_by_key(|place| (place.effect.clone(), place.key.clone())));
+        }
     }
 
     #[test]

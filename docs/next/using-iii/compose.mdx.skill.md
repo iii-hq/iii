@@ -1634,7 +1634,7 @@ Compose starts it again on a different port, at most two more times. Then the st
 | An IPv6 address, or more than 4096 addresses                                            | `FX_SEAL_NETWORK_LIMIT`                   |
 | An address of the engine or of the host's loopback, except an unset key's default       | `FX_SEAL_OPERATOR_PLANE`                  |
 | A protected file, or on macOS a grant in a folder that privacy (TCC) keeps from Compose | `FX_SEAL_PROTECTED`                       |
-| A file or a folder that does not exist: the reason says to create it or to set its key  | `FX_SEAL_PROTECTED`                       |
+| A missing file or folder, if it is not left out (below): the reason says what to do     | `FX_SEAL_PROTECTED`                       |
 | A `${VAR}` in the configuration that `config_override` does not write                   | `FX_SEAL_CONFIG_REFERENCE`, with its path |
 | Another container has the configuration name                                            | `FX_SEAL_CONFIG_SHARED`                   |
 | No package identity                                                                     | `FX_SEAL_NO_PACKAGE`                      |
@@ -1791,13 +1791,27 @@ Compose leaves it out of the seal and the start goes on. The seal is the same as
 | A wildcard host such as `*.example.com`, or a host that is not a DNS name or an IP address            | Left out. A sealed run never opens a wildcard host. |
 | A default that is empty, is not a text, is not an address, or names no port                           | Left out                                            |
 | An absolute path at or under a folder that the guest keeps for itself, such as `/tmp`, `/etc`, or `/` | Left out                                            |
-| A path with a `..` part, or a `~` path when the container has no `HOME`                               | Left out                                            |
+| A path with a `..` part, or a `~` path when neither the container nor the user of Compose has a home  | Left out                                            |
 | A relative path, when the compose folder itself is under such a folder                                | `FX_SEAL_NOT_COMPILED`                              |
 | A path at, under, or above a protected file, or a path of an author that the operator does not trust  | `FX_SEAL_NOT_COMPILED`                              |
-| A file or a folder that does not exist: Compose does not create it                                    | `FX_SEAL_PROTECTED`                                 |
+| The default file of a key, when it does not exist and no data of the worker needs it (below)          | Left out                                            |
+| Another file that does not exist, and a folder that does not exist: Compose does not create them      | `FX_SEAL_PROTECTED`                                 |
 
 The path of a file or a folder in the seal must exist before the start: Compose does not create it.
-When it does not exist, the start is refused, and the reason says what to do:
+There is one exception. When only the default of a key gives the path of a file, and the file does
+not exist, Compose leaves it out in these two cases:
+
+- The worker only reads it. An example is the file of the Google credentials, for `storage` with
+  local buckets only.
+- The worker writes it, its key has a `*`, and `config_override` gives the same entry another place
+  for the data of the same function: an address of a `post` or a `connect`, or a file (also a
+  database in memory) or a folder of a `write`. An example is the SQLite file of `databases.primary.database`, when
+  `databases.primary.url` is a PostgreSQL server. This is not for a default that starts with `~`, or
+  that has a `$` or a `:` after its `sqlite:` or `file:` scheme: the worker can read it as a folder
+  of the guest that it can write, and the host does not get the data.
+
+In each other case the start is refused, also for a folder that the worker only reads, and for a
+path that the author wrote in the type. The reason says what to do:
 
 ```text
 FX_SEAL_PROTECTED: queue:Jobs: the folder "data/queue", the default of configuration key `adapter.config.file_path`, does not exist: create it in the compose folder, or set the key in config_override to a folder that exists
@@ -1860,14 +1874,16 @@ the reason of a refusal, as the name of a key. Do not put a token in it. A text 
 characters of a name, and quotes and escapes a name that has other characters than letters, digits,
 `_`, `-`, `.`, `:`, and `*`.
 
-After the ready line, Compose prints one line for each place, at most 8, then a count:
+After the ready line, Compose prints one line for each place, at most 8, then a count. The default
+files that do not exist come first:
 
 ```text
 queue: left out of the seal: queue:adapter.config.redis_url (queue::define, queue::on-config-change): the compose file does not set configuration key `adapter.config.redis_url`, and its default localhost:6379 is closed to a sealed worker (the host's loopback); a connection there is refused, and is a breach. To open it, set it in config_override to one address (a URL or host:port) off this host, whose port is not a listener port of the engine
 ```
 
 While the run has its seal, `compose::status` gives the places in `seal_left_out`. It has at most 100
-places and 128 KiB. When there are more, `seal_left_out_more` is the number of the others:
+places and 128 KiB. When there are more, `seal_left_out_more` is the number of the others. The list
+keeps first the defaults on the host's loopback or on the engine, then the default files:
 
 ```json
 "seal_left_out": [
@@ -1885,8 +1901,8 @@ places and 128 KiB. When there are more, `seal_left_out_more` is the number of t
 
 `key` is absent when the author wrote the place in the type. Then `host` and `port`, or `path`, have
 the place. For a place with a key, only a default on the host's loopback or on the engine has `host`
-and `port`: the value of another key is not shown. `to_open` is absent when no value in the compose
-file can open the place.
+and `port`, and only a default file that does not exist has `path`: the value of another key is not
+shown. `to_open` is absent when no value in the compose file can open the place.
 
 What the worker sees at a place left out:
 
@@ -1898,7 +1914,8 @@ What the worker sees at a place left out:
 - **Another name.** A name that the seal does not have, such as one under a wildcard, does not
   resolve in the guest. The worker makes no connection, so there is no breach. A name that the seal
   has with another port does resolve: the sandbox refuses the connection, and there is a breach.
-- **A file or a folder.** The guest does not have the host's file or folder, and a write fails, as
+- **A file or a folder.** The guest does not have the host's file or folder. This stays so when the
+  host makes a missing file during the run: restart the worker to give it the file. A write fails, as
   the guest's root is read-only. Only `/tmp`, `/var/tmp`, `/dev/shm`, and `/workspace` are writable:
   they are the guest's own, so what the worker writes there does not reach the host.
 
