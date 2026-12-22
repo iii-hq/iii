@@ -631,18 +631,42 @@ struct Walk<'a> {
     watched: &'a BTreeSet<String>,
 }
 
-/// The statement of the server for a foreign key. A worker can send the same text: then a
-/// function called it, or it has no parameter.
+/// The statement of the server for a foreign key: each condition compares a column with a
+/// parameter. A worker that sends the same text needs a caller that can give a parameter, and that
+/// one is a function.
 fn is_key_check(text: &str, context: &str) -> bool {
     let caller = context
         .strip_prefix("SQL statement \"")
         .and_then(|rest| rest.strip_prefix(text))
         .and_then(|rest| rest.strip_prefix('"'));
-    text.starts_with("SELECT 1 FROM ")
-        && text.ends_with(" FOR KEY SHARE OF x")
-        && text.contains(" OPERATOR(")
-        && text.contains("$1")
-        && !text.contains('\'')
+    let conditions = text
+        .strip_prefix("SELECT 1 FROM ")
+        .and_then(|rest| rest.strip_suffix(" FOR KEY SHARE OF x"))
+        .and_then(|rest| rest.split_once(" x WHERE "));
+    // `"id" OPERATOR(pg_catalog.=) $1`, also with a cast, and the other way around.
+    let compares = |condition: &str| {
+        let sides = condition
+            .split_once(" OPERATOR(")
+            .and_then(|(left, rest)| Some((left, rest.split_once(") ")?.1)));
+        let cast =
+            |rest: &str| rest.is_empty() || (rest.starts_with("::") && !rest.contains([' ', '\'']));
+        let value = |side: &str| {
+            side.strip_prefix('$').is_some_and(|number| {
+                let rest = number.trim_start_matches(|c: char| c.is_ascii_digit());
+                rest.len() < number.len() && cast(rest)
+            })
+        };
+        let column = |side: &str| {
+            let quoted = side
+                .strip_prefix('"')
+                .and_then(|name| name.rsplit_once('"'));
+            quoted.is_some_and(|(name, rest)| cast(rest) && !name.replace("\"\"", "").contains('"'))
+        };
+        sides.is_some_and(|(left, right)| {
+            (column(left) && value(right)) || (value(left) && column(right))
+        })
+    };
+    conditions.is_some_and(|(_, conditions)| conditions.split(" AND ").all(compares))
         && caller.is_some_and(|rest| {
             rest.is_empty()
                 || rest.starts_with("\nSQL statement \"")
@@ -1062,8 +1086,28 @@ mod tests {
         assert!(read("", key));
         let execute = "\nPL/pgSQL function inline_code_block line 1 at EXECUTE";
         assert!(read(&format!("{own}{execute}"), key));
-        let other = "SELECT 1 FROM ONLY orders x WHERE name = 'a' FOR KEY SHARE OF x";
-        assert!(read(&format!("SQL statement \"{other}\""), other));
+        // `query_to_xml` has no caller line, and gives no parameter.
+        for condition in [
+            "name = 'a'",
+            r#""name" OPERATOR(pg_catalog.=) $$a$$"#,
+            r#""name" OPERATOR(pg_catalog.=) "$1""#,
+            r#""name" OPERATOR(pg_catalog.~) current_setting($$a.b$$) AND "id" OPERATOR(pg_catalog.=) $1"#,
+            r#""name" OPERATOR(pg_catalog.=) $1 OR true"#,
+            r#""a" IS NULL OR "b" OPERATOR(pg_catalog.=) $1"#,
+        ] {
+            let other = format!("SELECT 1 FROM ONLY orders x WHERE {condition} FOR KEY SHARE OF x");
+            assert!(
+                read(&format!("SQL statement \"{other}\""), &other),
+                "{other}"
+            );
+        }
+        for condition in [
+            r#"$1 OPERATOR(pg_catalog.=) "order_id""#,
+            r#""An ""a""" OPERATOR(pg_catalog.=) $1 AND "b"::pg_catalog.int8 OPERATOR(pg_catalog.=) $2::pg_catalog.int8"#,
+        ] {
+            let own = format!("SELECT 1 FROM ONLY orders x WHERE {condition} FOR KEY SHARE OF x");
+            assert!(!read(&format!("SQL statement \"{own}\""), &own), "{own}");
+        }
         // The statement of a trigger reads as the others.
         let trigger =
             "SQL statement \"SELECT ...\"\nPL/pgSQL function log() line 2 at SQL statement";

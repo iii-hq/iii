@@ -727,6 +727,7 @@ fn a_read_with_no_plan_makes_the_step_not_complete() {
             .await
             .expect("a delete");
         drop(other);
+        tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(told(&step(&mut databases).await), "delete notes 2");
 
         // The error text has the value.
