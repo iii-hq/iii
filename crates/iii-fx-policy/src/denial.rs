@@ -184,10 +184,13 @@ fn remediation(denial: &Denial, origin: &str) -> String {
             found,
             source,
         } => {
+            // The engine does not know what limits the grade: only the report of the check says it.
             let mut text = format!(
-                "Raise the grade of the chain of {function_id} from {} to {} for {}: declare its \
-                 effects in code so the check can read them, and for confirmed add a test that \
-                 runs every line of the function.",
+                "The chain of {function_id} earns {}, and needs {} for {}. Run fx::check on the \
+                 worker of each function on the chain: its report says what keeps a function below \
+                 confirmed. When it names an effect with no type or a line that no case ran, \
+                 declare the effect or add a case. When it says that the check cannot see an \
+                 operation, such as a read or a write of a database table, more cases do not help.",
                 earned_label(*found),
                 policy_label(*required),
                 source_label(source)
@@ -252,7 +255,7 @@ fn earned_label(grade: EarnedGrade) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Connection, FunctionId, Name};
+    use crate::{Connection, EffectName, FunctionId, Name};
     use serde_json::json;
 
     #[test]
@@ -344,11 +347,40 @@ mod tests {
         let change = details["change"].as_str().unwrap();
         assert!(!message.contains("live seal"), "{message}");
         assert!(
-            change.contains("add a test") && change.contains("fx.sealed: true"),
+            change.contains("Run fx::check") && change.contains("fx.sealed: true"),
             "{change}"
         );
         names_no_backend(message);
         names_no_backend(change);
+    }
+
+    /// The engine does not know why the grade is low: a line that no case ran, or an operation
+    /// that the check cannot see. The text is true for both, and names the check, which knows.
+    #[test]
+    fn a_grade_refusal_points_to_the_report_of_the_check() {
+        let denial = Denial {
+            reason: Reason::Grade {
+                required: PolicyGrade::Confirmed,
+                found: EarnedGrade::Declared,
+                source: GradeSource::Effect {
+                    level: Level::Read,
+                    name: EffectName::new("orders:Orders").unwrap(),
+                },
+            },
+            ..grade_denial(EarnedGrade::Declared)
+        };
+        let path = ["orders::create".to_owned()];
+        let details = denial_details(&denial, EarnedGrade::Declared, &path, None);
+        assert_eq!(
+            details["change"],
+            "The chain of orders::create earns declared, and needs confirmed for the read of \
+             orders:Orders. Run fx::check on the worker of each function on the chain: its report \
+             says what keeps a function below confirmed. When it names an effect with no type or \
+             a line that no case ran, declare the effect or add a case. When it says that the \
+             check cannot see an operation, such as a read or a write of a database table, more \
+             cases do not help. The tier's requirement stays as written."
+        );
+        names_no_backend(details["change"].as_str().unwrap());
     }
 
     #[test]
@@ -393,7 +425,7 @@ mod tests {
                 "{change}"
             );
             assert!(
-                !change.contains("add a test") && !change.contains("fx.sealed"),
+                !change.contains("fx::check") && !change.contains("fx.sealed"),
                 "{change}"
             );
             names_no_backend(change);

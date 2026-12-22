@@ -237,7 +237,7 @@ The door runs only a payload that a trusted key signed for its role (`jail`: `ii
 | `unknown` | The check could not read the function: no source, or an ERROR of the check names it. | Nothing. |
 | `self-declared` | The author of the worker says so. | Nothing that a tool checked. |
 | `declared` | The check read every effect of the function in its code. | Mistakes on the paths that the scan can read. |
-| `confirmed` | `declared`, and a case of `cases.json` ran every line of the function. | Mistakes on the paths that the cases ran. |
+| `confirmed` | `declared`, a case of `cases.json` ran every line of the function, and no type of the function names a table of a database. | Mistakes on the paths that the cases ran. |
 | `enforced` | `confirmed`, from a trusted package, and its worker runs under a live seal now. | A worker that does more than it declares: the boundary refuses it. |
 | `proven` | Reserved. No function reaches it. | A tier that requires `proven` admits no function. |
 
@@ -255,6 +255,9 @@ The door runs only a payload that a trusted key signed for its role (`jail`: `ii
 | A function that the scan did not find, or whose handler it cannot read; or a function with a line that did not run, in a worker with no effect type or with no item for it | `unknown`, with an ERROR of the function. The check gives no `declared` to code that it did not read. See [The functions of the source](./fx-check#the-functions-of-the-source). |
 | A connection that a worker opens only at its start, and that its functions use later | It is not in `interface.json`, which lists the effects of functions. A tier with a restricted `connects` list does not see it: the tier only requires that the function is `confirmed`. A sealed worker cannot open it, because the seal reads only the effects of the functions: `state` with the `redis` adapter does not work sealed. |
 | A Rust call through a local name that got its function from a field: `let f = self.f.clone(); f()` | The scan does not follow the call, and gives no ERROR for it. The effects of that function are not in `interface.json`, unless a case runs them. Write `(self.f)()`: the scan follows it, or makes the function `unknown`. |
+| A table of a database (`Read<Orders>`, where `Orders` is a table on a host) | `fx::check` sees the connection to the host and the port, and not the SQL in it: a function that runs `DELETE` and has the type `Read<Orders>` looks like one that reads. The function is at most `declared`, and more cases do not change it. The check says so for the function. A tier that requires `confirmed` or `enforced`, or that lists its connections, refuses it and each function that calls it. |
+| The HTTP method of a request with no `http` mock, or over `https` | `fx::check` sees the connection to the host and the port, and not the method: a function that sends `DELETE` and has the type `Get<Api>` is `confirmed`. A function that uses a database and has the type `Get` or `Post` of its host is `confirmed` too. Tiers still count each of them as `io`: `read-only` refuses it. |
+| Data in memory | `fx::check` sees no read, write, or delete of data in memory, and gives no warning: a function that deletes the data and has the type `Read<...>` of it is `confirmed`. |
 | Reads of a file | `fx::check` sees no read of a file, in the scan or in the run. A sealed run refuses a read outside its grants. |
 | Listeners | `fx::check` records no listening socket: a worker that binds a port has no effect for it. |
 
@@ -279,6 +282,8 @@ The door runs only a payload that a trusted key signed for its role (`jail`: `ii
 | A tier requires a grade, never a kind of boundary. | No tier requires `vm` or `jail`. |
 | The grade `proven` | Reserved. A tier that requires it admits no function. |
 | The engine does not verify that a declaration is true. | An unsealed worker's effects are its own assertion. |
+| The built-in tier `read-only` protects from mistakes of the author, not from a crafted parameter. | It admits a function with the type `Read<Orders>` at `declared`, whatever its SQL does. When the function puts a parameter in the text of its SQL, a caller under `read-only` can make it write. A seal does not stop it: the connection to the database is declared. |
+| No tier and no seal reads the SQL that a function sends to a database. | The protection comes from the database: a login that can only read, or a read-only transaction. `database::query` of the `database` worker asks the database to run each statement as read-only. For a hard guarantee, give the connection a login that can only read. |
 
 ### Engine-hosted functions
 
