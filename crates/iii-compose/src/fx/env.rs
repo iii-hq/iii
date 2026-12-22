@@ -164,7 +164,7 @@ const HINT_NAMES: usize = 5;
 pub struct BuildEnv {
     /// The variables that it gets, by name.
     pub vars: Vec<(String, String)>,
-    /// Every other name of the daemon's environment.
+    /// Every other name of the daemon's environment, also one whose value is not text.
     pub left_out: Vec<OsString>,
     /// The names of [`BUILD_ENV`] that give the build nothing, and why.
     pub warnings: Vec<String>,
@@ -203,14 +203,19 @@ pub fn not_for_engine(
     vars.into_iter()
         .map(|(name, _)| name)
         .filter(|name| {
-            !name.to_str().is_some_and(|name| {
-                PLACES.contains(&name)
-                    || matches!(name, "LANG" | "TZ")
-                    || name.starts_with("LC_")
-                    || references.contains(name)
-            })
+            !name
+                .to_str()
+                .is_some_and(|name| is_for_engine(name, references))
         })
         .collect()
+}
+
+/// Whether the engine of the check gets the variable `name`, when the daemon has it.
+pub fn is_for_engine(name: &str, references: &BTreeSet<String>) -> bool {
+    PLACES.contains(&name)
+        || matches!(name, "LANG" | "TZ")
+        || name.starts_with("LC_")
+        || references.contains(name)
 }
 
 /// The variables that `permits` takes and those that [`BUILD_ENV`] names, but no name that
@@ -270,6 +275,8 @@ fn pass(
             env.left_out.push(name);
         } else if let Some(value) = value.to_str() {
             env.vars.push((text.to_string(), value.to_string()));
+        } else {
+            env.left_out.push(name);
         }
     }
     env.vars.sort();
@@ -433,9 +440,14 @@ mod tests {
             use std::os::unix::ffi::OsStringExt;
             all.push(("LC_TIME".into(), OsString::from_vec(vec![0xff])));
         }
+        // A value that is not text goes to no build: the Go build takes its name away.
+        let mut left_out = OTHERS.map(OsString::from).to_vec();
+        if cfg!(unix) {
+            left_out.push("LC_TIME".into());
+        }
         for env in [build_env(all.clone()), go_env(all)] {
             assert_eq!(names(&env), permitted);
-            assert_eq!(env.left_out, OTHERS.map(OsString::from));
+            assert_eq!(env.left_out, left_out);
             assert!(env.warnings.is_empty(), "{:?}", env.warnings);
         }
     }
