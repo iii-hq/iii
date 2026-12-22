@@ -126,6 +126,8 @@ pub(super) struct Types<'a> {
 impl<'a> Types<'a> {
     pub(super) fn new(scanner: &Scanner<'a>) -> Self {
         let mut out = Types::default();
+        // The trait and the type of `impl<F> Job for F`, `impl<T> Job for Page<T>`.
+        let mut of_parameters: Vec<(String, Option<String>)> = Vec::new();
         for (file, root) in scanner.rust_files() {
             for node in root.walk() {
                 let name = || text(node.field("name"));
@@ -178,13 +180,16 @@ impl<'a> Types<'a> {
                             .flat_map(N::named)
                             .map(|p| text(p.field("name")))
                             .collect();
-                        // Not `impl<T> Job for Page<T>`: `Page` is no function.
-                        let of_functions = node.field("type").is_some_and(|written| {
-                            named_type(written).is_some_and(|t| own.contains(&t.text()))
-                                || written.walk().any(|n| n.kind() == "function_type")
-                        });
-                        if of_functions {
-                            out.of_functions.extend(type_name(node.field("trait")));
+                        let of_trait = || type_name(node.field("trait"));
+                        for part in node.field("type").into_iter().flat_map(N::walk) {
+                            if part.kind() == "function_type" {
+                                out.of_functions.extend(of_trait());
+                            } else if part.kind() == "type_identifier" && own.contains(&part.text())
+                            {
+                                let written = node.field("type").and_then(named_type);
+                                let of = type_name(written).filter(|of| !own.contains(of));
+                                of_parameters.extend(of_trait().map(|name| (name, of)));
+                            }
                         }
                     }
                     "const_item" | "static_item" => {
@@ -205,6 +210,11 @@ impl<'a> Types<'a> {
                 }
             }
         }
+        // A `Page` of the worker is no function: the function is in its fields.
+        let named = &out.named;
+        let of_functions = (of_parameters.into_iter())
+            .filter(|(_, of)| !of.as_ref().is_some_and(|of| named.contains(of)));
+        out.of_functions.extend(of_functions.map(|(name, _)| name));
         out
     }
 

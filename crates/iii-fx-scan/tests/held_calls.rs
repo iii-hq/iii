@@ -270,6 +270,22 @@ fn a_field_with_the_type_of_a_parameter() {
         let says = says(&found);
         assert!(says == want || says == Unread, "{name}: {says:?}");
     }
+    // A trait of a function in a type that is not of the worker.
+    for (written, body, value) in [
+        ("Option<F>", "if let Some(f) = self { f(x) }", "Some(save)"),
+        ("(F, u8)", "let (f, _) = self; f(x)", "(save, 1)"),
+    ] {
+        let text = format!(
+            "trait Job {{ fn go(&self, x: In) -> Out; }}\n\
+             impl<F: Fn(In) -> Out> Job for {written} {{ fn go(&self, x: In) -> Out {{ {body} }} }}\n\
+             struct R {{ job: Box<dyn Job> }}\n\
+             impl R {{ fn run(&self, x: In) -> Out {{ self.job.go(x) }} }}\n\
+             fn main() {{ let r = R {{ job: Box::new({value}) }};\n\
+             \x20   iii.register_function(\"w::run\", RegisterFunction::new(move |x: In| r.run(x))); }}\n"
+        );
+        let found = scan_of("parameter-of-another-type", &text, &[]);
+        assert_ne!(says(&found), Says::Lost, "{written}");
+    }
     // Data in the same struct is not a function.
     let data = "struct Page<T> { items: Vec<T> }\n\
          impl<T: Clone> Page<T> { fn run(&self, x: In) -> Out { first(&self.items) } }\n\
