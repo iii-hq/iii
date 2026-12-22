@@ -135,10 +135,13 @@ pub async fn relinked(
         }
     }
     let (files, unread) = target.files(&packages);
+    // A file that is not read can be a dependency or a second owner: the full run says it.
+    if !unread.is_empty() {
+        return Ok(None);
+    }
     let Some((interface, more)) = list::relink(&file, &files) else {
         return Ok(None);
     };
-    warnings.extend(unread);
     warnings.extend(more);
     Ok(Some(Checked {
         errors: faults_of(&interface),
