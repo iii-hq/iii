@@ -156,6 +156,10 @@ func parseInterface(text []byte) (map[string]fxEntry, error) {
 		if !ok || id == "" {
 			return nil, fmt.Errorf("functions[%d] has no `id`", index)
 		}
+		// A bad git merge can leave two entries of one function.
+		if _, ok := functions[id]; ok {
+			return nil, fmt.Errorf("functions[%d] repeats the id `%s`", index, id)
+		}
 		effects, err := json.Marshal(map[string]json.RawMessage{
 			"list":  orNull(entry.Effects),
 			"grade": orNull(entry.Grade),

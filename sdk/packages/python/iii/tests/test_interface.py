@@ -41,6 +41,7 @@ def test_shared_case(case: dict[str, Any], tmp_path: Path) -> None:
 
     interface, warning = Interface.load(locate(env, program))
     assert (warning is not None) == case["expect"]["start_warning"], warning
+    assert case["expect"].get("reason", "") in (warning or "")
     if "after_start" in case:
         _write(root, case["after_start"])
 
@@ -49,6 +50,8 @@ def test_shared_case(case: dict[str, Any], tmp_path: Path) -> None:
     for function_id in case["register"]:
         sent, function_warning = interface.effects(function_id)
         effects[function_id] = sent
+        if warning is not None:
+            assert interface.schemas(function_id) == (None, None)
         if function_warning:
             warned.append(function_id)
     assert effects == case["expect"]["effects"]

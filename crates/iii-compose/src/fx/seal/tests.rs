@@ -361,3 +361,21 @@ fn a_non_text_configuration_value_is_a_diagnostic() {
     assert_eq!(problems[0].code, DiagnosticCode::ValueNotText);
     assert_eq!(problems[0].key, Some(KeyRef::Config("a.port".into())));
 }
+
+#[test]
+fn an_id_twice_is_not_the_shape_of_an_interface() {
+    let item = json!({"kind": "call", "function": "w::g"});
+    let document = json!({"worker": "w", "functions": [
+        {"id": "w::f", "effects": [item]},
+        {"id": "w::f", "effects": []},
+    ]});
+    let mut problems = Vec::new();
+    interface::parse(document.to_string().as_bytes(), &mut problems).unwrap();
+    assert_eq!(
+        problems,
+        [SealDiagnostic {
+            function: Some("w::f".into()),
+            ..SealDiagnostic::new(DiagnosticCode::InterfaceShape)
+        }]
+    );
+}
