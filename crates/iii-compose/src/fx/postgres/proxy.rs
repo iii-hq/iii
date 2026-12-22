@@ -13,6 +13,10 @@
 //! for the worker in no transaction, [`Proxy::settle`] asks its server process
 //! to give its counters. The worker sees nothing of it: the statement has a name
 //! of its own, and its answer stays here.
+//!
+//! From the end of a step to the start of the next one ([`Proxy::open`]) nothing
+//! of the worker reaches the server: it waits, and the next step has it. So each
+//! statement with an answer is in the evidence of a step, also after the last one.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +26,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
@@ -45,6 +49,8 @@ const FLUSH: Duration = Duration::from_secs(5);
 const FLUSH_MAX: usize = 1 << 16;
 const FLUSH_SQL: &str = "SELECT pg_catalog.pg_stat_force_next_flush()";
 const FLUSH_NAME: &str = "iii-fx-flush";
+/// The message that ends a session.
+const TERMINATE: [u8; 5] = [b'X', 0, 0, 0, 4];
 
 /// What one session did in a step.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -79,6 +85,8 @@ struct Shared {
     /// The roles that can hide what they do (see `server::POWERFUL`).
     powerful: BTreeSet<String>,
     links: Mutex<Vec<Arc<Link>>>,
+    /// No step is open: a new session waits. It changes under the lock of `links`.
+    held: watch::Sender<bool>,
 }
 
 /// A session with its server side.
@@ -86,6 +94,8 @@ struct Link {
     state: Mutex<State>,
     /// Who holds it can write to the server: the worker's bytes, or the check's statement.
     to_server: tokio::sync::Mutex<OwnedWriteHalf>,
+    /// Its step ended: what the worker sends waits for the next one.
+    held: watch::Sender<bool>,
     /// The worker is gone; the server still ends its part.
     closing: AtomicBool,
     closed: AtomicBool,
@@ -129,20 +139,35 @@ impl Proxy {
             database,
             powerful,
             links: Mutex::default(),
+            held: watch::Sender::new(false),
         });
         let task = tokio::spawn(accept(listener, shared.clone()));
         Ok(Proxy { port, shared, task })
     }
 
     /// Waits until the server answered each session, makes its processes give
-    /// their counters, and takes what each session did since the last time.
+    /// their counters, and takes what each session did since the last time. From
+    /// here the worker waits for [`Proxy::open`].
     pub async fn settle(&self) -> Vec<Seen> {
-        let links = lock(&self.shared.links).clone();
+        let links = {
+            let links = lock(&self.shared.links);
+            self.shared.held.send_replace(true);
+            links.clone()
+        };
         let until = Instant::now() + SETTLE;
         let seen = futures::future::join_all(links.iter().map(|link| link.settle(until))).await;
         // One that closed after its turn stays for the next step.
         lock(&self.shared.links).retain(|link| !link.taken.load(Ordering::Acquire));
         seen
+    }
+
+    /// Starts a step: what the worker sent since the last one goes on.
+    pub fn open(&self) {
+        let links = lock(&self.shared.links);
+        self.shared.held.send_replace(false);
+        for link in links.iter() {
+            link.held.send_replace(false);
+        }
     }
 }
 
@@ -165,6 +190,7 @@ impl Link {
             }
             tokio::time::sleep(POLL).await;
         };
+        self.held.send_replace(true);
         let mut state = lock(&self.state);
         let mut counts = state.session.take();
         // The statement of the check has a plan too.
@@ -182,6 +208,8 @@ impl Link {
         let Ok(mut server) = tokio::time::timeout(FLUSH, self.to_server.lock()).await else {
             return false;
         };
+        // Before the way is free again.
+        self.held.send_replace(true);
         let done = {
             let mut state = lock(&self.state);
             if !state.session.idle() {
@@ -206,6 +234,22 @@ impl Link {
                 let _ = server.shutdown().await;
                 false
             }
+        }
+    }
+
+    /// The way to the server for `bytes` of the worker, in a step. The end of a
+    /// session does not wait: a client that stops waits for its answer.
+    async fn way(&self, bytes: &[u8]) -> tokio::sync::MutexGuard<'_, OwnedWriteHalf> {
+        let mut held = self.held.subscribe();
+        loop {
+            let server = self.to_server.lock().await;
+            if !*held.borrow_and_update()
+                || (bytes == TERMINATE && lock(&self.state).session.quiet())
+            {
+                return server;
+            }
+            drop(server);
+            let _ = held.changed().await;
         }
     }
 }
@@ -285,6 +329,9 @@ async fn serve(mut worker: TcpStream, shared: Arc<Shared>, full: bool) {
         let _ = worker.write_all(&wire::fatal(code, &text)).await;
         return;
     }
+    if start != Start::Cancel {
+        let _ = shared.held.subscribe().wait_for(|held| !held).await;
+    }
     let mut server = match shared.relay.dial(shared.server_port, WORKER_FROM).await {
         Ok(server) => server,
         Err(why) => {
@@ -303,14 +350,20 @@ async fn serve(mut worker: TcpStream, shared: Arc<Shared>, full: bool) {
     }
     let (from_worker, to_worker) = worker.into_split();
     let (from_server, to_server) = server.into_split();
-    let link = Arc::new(Link {
-        state: Mutex::default(),
-        to_server: tokio::sync::Mutex::new(to_server),
-        closing: false.into(),
-        closed: false.into(),
-        taken: false.into(),
-    });
-    lock(&shared.links).push(link.clone());
+    let link = {
+        let mut links = lock(&shared.links);
+        let link = Arc::new(Link {
+            state: Mutex::default(),
+            to_server: tokio::sync::Mutex::new(to_server),
+            // The step can end while the relay dials.
+            held: watch::Sender::new(*shared.held.borrow()),
+            closing: false.into(),
+            closed: false.into(),
+            taken: false.into(),
+        });
+        links.push(link.clone());
+        link
+    };
     let _closed = Closed(link.clone());
     tokio::select! {
         () = async {
@@ -362,7 +415,7 @@ async fn asks(mut worker: OwnedReadHalf, link: &Link) {
         if n == 0 {
             return;
         }
-        let mut server = link.to_server.lock().await;
+        let mut server = link.way(&buffer[..n]).await;
         if lock(&link.state).session.sent(&buffer[..n]).is_err()
             || server.write_all(&buffer[..n]).await.is_err()
         {
@@ -587,12 +640,28 @@ mod tests {
             assert_eq!(next(&mut client).await.0, tag);
         }
 
-        // In a transaction the check asks nothing, and says so.
+        // Between two steps the server gets nothing: no statement, and no new session.
         client
             .write_all(&wire::message(b'Q', b"BEGIN\0"))
             .await
             .expect("a query");
-        next(&mut backend).await;
+        let mut late = login(proxy.port, "app", "shop").await;
+        let nothing = Duration::from_millis(100);
+        let mut byte = [0; 1];
+        let early = tokio::time::timeout(nothing, async {
+            tokio::select! {
+                _ = backend.peek(&mut byte) => "a statement",
+                _ = server.accept() => "a session",
+            }
+        });
+        assert_eq!(early.await.ok(), None);
+        proxy.open();
+        assert_eq!(next(&mut backend).await, (b'Q', b"BEGIN\0".to_vec()));
+        let mut late_backend = accepted(&server).await;
+        for tag in *b"RKZ" {
+            assert_eq!(next(&mut late).await.0, tag);
+        }
+        // In a transaction the check asks nothing, and says so.
         let answer = [wire::message(b'C', b"BEGIN\0"), wire::message(b'Z', b"T")];
         backend
             .write_all(&answer.concat())
@@ -602,15 +671,29 @@ mod tests {
             (next(&mut client).await.0, next(&mut client).await.0),
             (b'C', b'Z')
         );
-        let seen = proxy.settle().await;
-        assert_eq!((seen.len(), seen[0].settled), (1, false));
+        let late_flush = async {
+            for tag in *b"PBECCS" {
+                assert_eq!(next(&mut late_backend).await.0, tag);
+            }
+            let answer = wire::message(b'Z', b"I");
+            late_backend.write_all(&answer).await.expect("an answer");
+        };
+        let (seen, ()) = tokio::join!(proxy.settle(), late_flush);
+        let settled: Vec<bool> = seen.iter().map(|seen| seen.settled).collect();
+        assert_eq!(settled, [false, true]);
+
+        // The end of a session does not wait for a step.
+        late.write_all(&TERMINATE).await.expect("the end");
+        assert_eq!(next(&mut late_backend).await.0, b'X');
+        drop((late, late_backend));
 
         // The worker goes: the server ends its part, and the link is gone after the step.
         drop(client);
         assert_eq!(backend.read(&mut [0; 8]).await.expect("the end"), 0);
         drop(backend);
         let seen = proxy.settle().await;
-        assert_eq!((seen.len(), seen[0].settled), (1, true));
+        assert_eq!(seen.len(), 2);
+        assert!(seen.iter().all(|seen| seen.settled));
         assert_eq!(proxy.settle().await, []);
     }
 

@@ -843,6 +843,8 @@ A file has at most 4 fixtures. Each key is required.
 - The cases run in file order on the same data: a case sees what the cases before it changed. A case
   with `mocks` runs two times, in this file first with them and then without them. Both runs are on
   the same rows: an `INSERT` with a fixed key fails the second time.
+- Between two runs the server answers nothing: a statement that the worker sends then waits for the
+  next run, and that run shows it. After the last run it gets no answer. A connection stays open.
 - There is no TLS: a client that requires it (`sslmode=require`) fails.
 - The login of the worker is one that `setup` makes, and no superuser.
 

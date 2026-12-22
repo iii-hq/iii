@@ -184,6 +184,7 @@ async fn step(databases: &mut Databases) -> DbSeen {
     if took > Duration::from_millis(500) {
         eprintln!("a step took {} ms", took.as_millis());
     }
+    databases.open();
     seen.remove(0)
 }
 
@@ -369,6 +370,16 @@ fn a_step_says_what_each_statement_did() {
                 "{copy}"
             );
         }
+
+        // Between two steps a statement waits, and the next step has it.
+        databases.step().await.expect("a step");
+        let late = client.batch_execute("INSERT INTO items VALUES (30, 1, 'late')");
+        let mut late = std::pin::pin!(late);
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut late).await;
+        assert!(early.is_err(), "an answer between two steps");
+        databases.open();
+        late.await.expect("an insert");
+        assert_eq!(shown(&step(&mut databases).await), ["write items 1"]);
 
         // An open transaction shows its change when it ends; a step says that it is open.
         client

@@ -162,7 +162,15 @@ impl Databases {
             .collect()
     }
 
+    /// Starts a step: what the worker sent since the last one goes on.
+    pub fn open(&self) {
+        for database in &self.list {
+            database.proxy.open();
+        }
+    }
+
     /// Ends a step: what each database saw since the last one, in the order of the file.
+    /// Then each database answers nothing until [`Databases::open`].
     pub async fn step(&mut self) -> Result<Vec<DbSeen>, FxError> {
         let steps = self.list.iter_mut().map(Database::step);
         futures::future::try_join_all(steps).await

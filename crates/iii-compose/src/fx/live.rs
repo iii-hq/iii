@@ -814,6 +814,8 @@ impl Live {
                 None => None,
             };
             let databases = self.databases.step().await?;
+            // The target can go on with its start: the first case has it.
+            self.databases.open();
             started = Some(Started {
                 mine: self.calls.functions_of(&self.target),
                 step: Step {
@@ -883,6 +885,7 @@ impl Live {
             .await;
         let given: &[_] = if run.with_mocks { &run.case.mocks } else { &[] };
         self.mocks.give(given);
+        self.databases.open();
         // A test database is not a mock: it is there in both runs of a case.
         let mut forwards = self.mocks.forwards();
         forwards.extend(self.databases.forwards());
