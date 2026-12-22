@@ -2591,7 +2591,10 @@ impl Engine {
                 // (D13).
                 if let Some(activation) = activation {
                     // The record: a call through an observer goes to the
-                    // observer's target, from the function it observes.
+                    // observer's target, from the function it observes. It
+                    // is of the worker that made the observer only when the
+                    // sender may call through it; a limit of the observer
+                    // can still refuse the call.
                     if self.calls.is_on()
                         && let Some(observer) = self.observers.get(&activation.observer_id)
                         && !self.never_recorded(&observer.target.0, &observer.target.1)
@@ -2613,10 +2616,14 @@ impl Engine {
                                         .and_then(|caller| caller.invocation_id.clone()),
                                 },
                                 observer: Some(observer.id.clone()),
-                                observing: Some(calls_record::observing_worker(
-                                    &self.worker_registry,
-                                    &observer.observing(),
-                                )),
+                                observing: self.observers.takes_call_of(worker.id, &observer).then(
+                                    || {
+                                        calls_record::observing_worker(
+                                            &self.worker_registry,
+                                            &observer.observing(),
+                                        )
+                                    },
+                                ),
                                 mock: None,
                             }));
                     }

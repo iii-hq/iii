@@ -26,14 +26,30 @@ use iii_sandbox_contract::{
     CHECK_ENGINE_EVENTS, CHECK_ENGINE_FUNCTIONS, FX_SEAL_FORBIDDEN, TokenHash,
 };
 
+use sha2::{Digest, Sha256};
+
 use super::listener::bearer;
 use super::{COMPOSE_PREFIX, SealBond, SealRegistry};
 use crate::engine::{Engine, InvocationKind};
 use crate::protocol::DEFAULT_NAMESPACE;
 use crate::workers::calls_record::{self, CallEvent, Refused, RefusedAction};
 
+/// The longest id, in bytes, that the record of a refusal has whole.
+const MAX_ID: usize = 4096;
+
 /// The refused connections that the record names. A port scan must not fill it.
 const MAX_REFUSED_CONNECTIONS: usize = 8;
+
+/// `id` as the record of a refusal has it: two different ids are never one. One past [`MAX_ID`]
+/// is its start, its length and its hash.
+fn kept(id: &str) -> String {
+    if id.len() <= MAX_ID {
+        return id.to_owned();
+    }
+    let hash = hex::encode(Sha256::digest(id));
+    let start = super::denials::shown(id);
+    format!("{start}… ({} bytes, sha256 {hash})", id.len())
+}
 
 impl SealRegistry {
     /// Makes this the engine of a check: `token` opens every listener but the sealed one.
@@ -177,11 +193,11 @@ impl Engine {
             at_ms: calls_record::now_ms(),
             action: refusal.action,
             worker: Some(bond.worker.clone()),
-            namespace: refusal.namespace.unwrap_or(DEFAULT_NAMESPACE).to_owned(),
+            namespace: kept(refusal.namespace.unwrap_or(DEFAULT_NAMESPACE)),
             function_id: (refusal.action != RefusedAction::Namespace)
-                .then(|| super::denials::shown(refusal.function_id).to_owned()),
-            caller_function_id: refusal.by.map(|by| super::denials::shown(by).to_owned()),
-            id: refusal.id.map(|id| super::denials::shown(id).to_owned()),
+                .then(|| kept(refusal.function_id)),
+            caller_function_id: refusal.by.map(kept),
+            id: refusal.id.map(kept),
         }));
     }
 

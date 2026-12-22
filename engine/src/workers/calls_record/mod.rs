@@ -193,7 +193,8 @@ pub struct Call {
     /// The id of the observer, for a call through an observer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observer: Option<String>,
-    /// For a call through an observer: the worker that made it.
+    /// For a call through an observer: the worker that made it. Absent: the caller may not call
+    /// through the observer, so the engine refused the call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observing: Option<ObservingWorker>,
     /// The place in the list of `engine::calls::set` of the mock that

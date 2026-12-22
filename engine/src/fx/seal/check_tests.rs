@@ -324,6 +324,38 @@ async fn a_second_connection_with_another_name_is_the_same_worker() {
     assert_eq!(name(&orders, None).await, (true, own));
     assert!(refusals(&engine).is_empty());
 
+    // The worker has what all its connections have, whichever the caller asks about.
+    let (first, _rx) = testing::connect(&engine, &orders).await;
+    let (second, _rx) = testing::connect(&engine, &orders).await;
+    for (worker, id) in [(&first, "orders::create"), (&second, "orders::list")] {
+        register(&engine, worker, id).await;
+        let named = json!({"_caller_worker_id": worker.id.to_string(), "name": id});
+        module
+            .register_worker(serde_json::from_value(named).unwrap())
+            .await;
+        let observe = json!({"type": "observe", "id": format!("of-{id}"),
+            "source": {"function_id": id}, "target": {"function_id": "stock::sink"}});
+        let observe: Message = serde_json::from_value(observe).unwrap();
+        engine.router_msg(worker, &observe).await.unwrap();
+    }
+    let info = module
+        .workers_info(serde_json::from_value(json!({"name": "orders"})).unwrap())
+        .await;
+    let crate::function::FunctionResult::Success(info) = info else {
+        panic!("the worker")
+    };
+    let info = serde_json::to_value(info).unwrap();
+    let ids: Vec<&str> = info["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|function| function["function_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["orders::create", "orders::list"]);
+    assert_eq!(info["worker"]["function_count"], 2);
+    let observers = json!(["of-orders::create", "of-orders::list"]);
+    assert_eq!(info["observers"], observers, "{info}");
+
     assert!(!name(&orders, Some("stock")).await.0, "another worker");
     let [refused] = &refusals(&engine)[..] else {
         panic!("one refusal")
@@ -868,10 +900,16 @@ async fn a_worker_that_answers_forbidden_makes_no_unrouted_call() {
     assert_eq!((&*row.worker, row.proof), ("orders", Some(Proof::RunToken)));
 }
 
-/// The call of the check gets its answer, and the engine refuses only what an observer of it
-/// starts: the target is private now.
+/// The call of the check gets its answer, and what an observer of it starts reaches nobody: its
+/// target is private now, or gone. It is no refused call of the check, and no delivery.
 #[tokio::test]
-async fn a_refused_delivery_of_an_observer_is_no_unrouted_call() {
+async fn a_delivery_that_reaches_nobody_is_not_in_the_record() {
+    for gone in [false, true] {
+        a_delivery_that_reaches_nobody(gone).await;
+    }
+}
+
+async fn a_delivery_that_reaches_nobody(gone: bool) {
     let engine = engine();
     let mut orders = connect(&engine, "orders").await;
     register(&engine, &orders.0, "orders::create").await;
@@ -881,7 +919,13 @@ async fn a_refused_delivery_of_an_observer_is_no_unrouted_call() {
         "target": {"function_id": "orders::sink"}});
     let observe: Message = serde_json::from_value(observe).unwrap();
     engine.router_msg(&orders.0, &observe).await.unwrap();
-    register_as(&engine, &orders.0, "orders::sink", json!({"private": true})).await;
+    if gone {
+        let message = json!({"type": "unregisterfunction", "id": "orders::sink"});
+        let message: Message = serde_json::from_value(message).unwrap();
+        engine.router_msg(&orders.0, &message).await.unwrap();
+    } else {
+        register_as(&engine, &orders.0, "orders::sink", json!({"private": true})).await;
+    }
 
     let mut driver = check_client_frames(&engine).await;
     let (code, ()) = tokio::join!(
@@ -890,5 +934,70 @@ async fn a_refused_delivery_of_an_observer_is_no_unrouted_call() {
     );
     assert_eq!(code.as_deref(), Some(FORBIDDEN));
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(unrouted(&engine).is_empty(), "{:?}", events(&engine));
+    let events = events(&engine);
+    assert!(unrouted(&engine).is_empty(), "{events:?}");
+    let delivered = |event: &CallEvent| matches!(event, CallEvent::Deliver(_));
+    assert!(!events.iter().any(delivered), "{events:?}");
+}
+
+/// A worker knows the id of an observer of another one, and sends a call through it. The engine
+/// refuses it, so the call is not one of the worker that made the observer.
+#[tokio::test]
+async fn a_refused_call_through_an_observer_is_not_of_its_creator() {
+    let engine = engine();
+    let (orders, _orders_rx) = connect(&engine, "orders").await;
+    let (stock, _stock_rx) = connect(&engine, "stock").await;
+    register(&engine, &orders, "orders::create").await;
+    register(&engine, &stock, "stock::sink").await;
+    let observe = json!({"type": "observe", "id": "one",
+        "source": {"function_id": "orders::create"},
+        "target": {"function_id": "stock::sink"}});
+    let observe: Message = serde_json::from_value(observe).unwrap();
+    engine.router_msg(&orders, &observe).await.unwrap();
+    for (sender, by) in [(&stock, None), (&orders, Some("orders"))] {
+        let call = json!({"type": "invokefunction", "function_id": "ignored", "data": {},
+            "activation": {"observer_id": "one"}});
+        let call: Message = serde_json::from_value(call).unwrap();
+        engine.router_msg(sender, &call).await.unwrap();
+        let Some(CallEvent::Call(row)) = events(&engine)
+            .into_iter()
+            .rfind(|event| matches!(event, CallEvent::Call(_)))
+        else {
+            panic!("the call is in the record")
+        };
+        assert_eq!(row.observer.as_deref(), Some("one"));
+        assert_eq!(row.function_id, "stock::sink");
+        assert_eq!(row.observing.map(|by| by.worker), by.map(String::from));
+    }
+}
+
+/// Two long ids that start the same are two refusals, also past the limit of the record.
+#[tokio::test]
+async fn a_long_id_is_whole_in_the_record_of_a_refusal() {
+    let engine = engine();
+    let mut orders = connect(&engine, "orders").await;
+    let id = |length: usize, last: &str| format!("compose::{}{last}", "a".repeat(length));
+    let (short, long) = (id(300, ""), id(9000, ""));
+    let ids = [&short, "x"].concat();
+    for id in [
+        &ids,
+        &[&short, "y"].concat(),
+        &[&long, "x"].concat(),
+        &[&long, "y"].concat(),
+    ] {
+        call(&engine, &mut orders, id, json!({"id": id}), Some(id)).await;
+    }
+    let refused = refusals(&engine);
+    let kept: Vec<&str> = refused
+        .iter()
+        .map(|row| row.function_id.as_deref().unwrap())
+        .collect();
+    assert_eq!(kept[..2], [[&short, "x"].concat(), [&short, "y"].concat()]);
+    assert_ne!(kept[2], kept[3]);
+    for row in &refused[2..] {
+        let id = row.function_id.as_deref().unwrap();
+        assert!(id.len() < 400 && id.contains("9010 bytes"), "{id}");
+        assert_eq!(row.id.as_deref(), Some(id));
+        assert_eq!(row.caller_function_id.as_deref(), Some(id));
+    }
 }

@@ -1912,24 +1912,6 @@ impl ObserverRegistry {
             return;
         };
         let (target_namespace, target_function) = &*observer.target;
-        if deps.calls.is_on() && !observer.is_engine_owned() {
-            deps.calls
-                .record(CallEvent::Deliver(calls_record::Delivered {
-                    at_ms: calls_record::now_ms(),
-                    namespace: target_namespace.clone(),
-                    function_id: target_function.clone(),
-                    host: calls_record::host_of(
-                        &deps.functions,
-                        &deps.function_owners,
-                        &deps.workers,
-                        target_namespace,
-                        target_function,
-                    ),
-                    observer: observer.id.clone(),
-                    observing: calls_record::observing_worker(&deps.workers, &observer.observing()),
-                    source_function_id: observer.function.1.clone(),
-                }));
-        }
         let Some((handler, encoded_handler)) = deps
             .functions
             .get_handlers(target_namespace, target_function)
@@ -1963,6 +1945,28 @@ impl ObserverRegistry {
                 return;
             }
         };
+        // Nothing gets the activation of a target that is private by now.
+        if deps.calls.is_on()
+            && !observer.is_engine_owned()
+            && self.route(target_namespace, target_function, None).is_ok()
+        {
+            deps.calls
+                .record(CallEvent::Deliver(calls_record::Delivered {
+                    at_ms: calls_record::now_ms(),
+                    namespace: target_namespace.clone(),
+                    function_id: target_function.clone(),
+                    host: calls_record::host_of(
+                        &deps.functions,
+                        &deps.function_owners,
+                        &deps.workers,
+                        target_namespace,
+                        target_function,
+                    ),
+                    observer: observer.id.clone(),
+                    observing: calls_record::observing_worker(&deps.workers, &observer.observing()),
+                    source_function_id: observer.function.1.clone(),
+                }));
+        }
         // One atomic add: `iii.observer.activations.total` follows from the
         // counters (see [`export_drops`]).
         observer
@@ -2441,6 +2445,18 @@ impl ObserverRegistry {
             .await
     }
 
+    /// Whether `connection` hosts the function that `observer` observes.
+    fn hosts_source(&self, connection: Uuid, observer: &Observer) -> bool {
+        self.owner_of(&observer.function)
+            .is_some_and(|owner| owner.connection == connection)
+    }
+
+    /// Whether `connection` may call through `observer` now, before the
+    /// limits of the observer.
+    pub(crate) fn takes_call_of(&self, connection: Uuid, observer: &Observer) -> bool {
+        self.hosts_source(connection, observer) && observer.is_active()
+    }
+
     /// The checks before policy: the observer exists, `worker` hosts its
     /// function and it is active. A refused fire-and-forget call counts a
     /// drop under the refusal's code: in the observer's counters, or, for
@@ -2467,11 +2483,7 @@ impl ObserverRegistry {
                 format!("no observer `{observer_id}`"),
             );
         };
-        if self
-            .owner_of(&observer.function)
-            .map(|owner| owner.connection)
-            != Some(worker)
-        {
+        if !self.hosts_source(worker, &observer) {
             return refuse(
                 Some(&observer),
                 observe_codes::NOT_FUNCTION_OWNER,
