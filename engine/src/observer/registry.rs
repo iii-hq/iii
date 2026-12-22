@@ -1159,10 +1159,19 @@ impl ObserverRegistry {
             .unwrap_or_default();
         let mut admitted = Vec::new();
         for Held(observer) in held {
-            let observing = observer.observing();
+            let mut observing = observer.observing();
             if observing.connection != previous {
                 continue;
             }
+            // The connection must receive the disposal and own its replay,
+            // even if expiry has already started. Strip a refused name before
+            // publishing the new connection to concurrent listings.
+            let refused_name = observing.worker_name.take_if(|name| {
+                new_connection
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| !session.may_hold_worker_name(name))
+            });
             observer.set_observing(Observing {
                 connection,
                 worker_name: observing.worker_name,
@@ -1189,23 +1198,16 @@ impl ObserverRegistry {
                     });
                 continue;
             }
-            let observing = observer.observing();
-            if let Some(session) = &observing.session {
-                // A session whose `worker_names` leaves out the observing
-                // worker's name may never register under it, so its observers
-                // do not come back to this connection. Decided from the grant
-                // alone, whether or not the worker has registered yet.
-                if let Some(name) = &observing.worker_name
-                    && !session.may_hold_worker_name(name)
-                {
-                    self.dispose(
-                        &observer,
-                        observe_codes::FORBIDDEN,
-                        format!("worker name '{name}' not allowed for the reconnected worker"),
-                    );
-                    self.note_tombstone_of(connection, &observer.id);
-                    continue;
-                }
+            if let Some(name) = refused_name {
+                self.dispose(
+                    &observer,
+                    observe_codes::FORBIDDEN,
+                    format!("worker name '{name}' not allowed for the reconnected worker"),
+                );
+                self.note_tombstone_of(connection, &observer.id);
+                continue;
+            }
+            if let Some(session) = &new_connection.session {
                 let denied = [&*observer.function, &*observer.target].into_iter().find(
                     |(namespace, function)| {
                         !engine.is_function_allowed(session, Some(namespace), function)
@@ -1516,6 +1518,105 @@ mod tests {
             }
         }
         received
+    }
+
+    /// A listing can take a reference before reattach and read its worker
+    /// after disposal. Only the disposal should reach the new connection.
+    #[tokio::test]
+    async fn a_refused_name_never_moves_to_the_reconnecting_worker() {
+        use crate::{protocol::Message, workers::worker::rbac_session::handle_session};
+
+        let engine = engine_with_functions();
+        let registry = &engine.observers;
+        let (first, _socket) = test_support::worker(&engine);
+        engine.worker_registry.update_worker_metadata(
+            &first.id,
+            "node".to_string(),
+            None,
+            Some("billing".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let request = test_support::request("watch", "test::src", "test::dst", None);
+        let expiring = test_support::request("expiring", "test::src", "test::dst", None);
+        for observer in [&request, &expiring] {
+            test_support::observe_request(&engine, &first, observer.clone()).await;
+        }
+        registry.connection_closed(first.id, first.reattach_token);
+        let listed = registry.get("watch").unwrap();
+        assert_eq!(listed.state(), ObserverState::Suspended);
+        assert_eq!(listed.observing().worker_name.as_deref(), Some("billing"));
+
+        // Stop expiry between the state transition and the index cleanup.
+        // Reattach must preserve this earlier reason for the replay.
+        let expired = registry.get("expiring").unwrap();
+        let expiry = registry
+            .transition_telling(
+                &expired,
+                |flags| {
+                    flags.disposed =
+                        Some(Arc::new(super::reject(observe_codes::EXPIRED, "expired")));
+                },
+                false,
+            )
+            .unwrap();
+
+        let (mut second, mut socket) = test_support::worker(&engine);
+        let mut session = handle_session(
+            "127.0.0.1:0".parse().unwrap(),
+            engine.clone(),
+            Arc::default(),
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        session.worker_names = Some(vec!["ops".to_string()]);
+        second.session = Some(Arc::new(session));
+        let token = first.reattach_token.to_string();
+        assert!(
+            registry
+                .reattach(&engine, first.id, Some(&token), &second)
+                .await
+        );
+
+        let identity = listed.observing();
+        assert_eq!(identity.connection, second.id);
+        assert!(identity.worker_name.is_none());
+        registry.settle(&expired, expiry);
+        assert!(expired.observing().worker_name.is_none());
+        assert!(registry.get("watch").is_none());
+        assert!(registry.observing_for(second.id).is_empty());
+        registry.observe(&engine, &second, request).await;
+        registry.observe(&engine, &second, expiring).await;
+        match received(&mut socket).as_slice() {
+            [
+                Message::ObserverStateChanged {
+                    state: ObserverState::Disposed,
+                    reason: Some(reason),
+                    ..
+                },
+                Message::ObserveResult {
+                    state: ObserverState::Disposed,
+                    error: Some(error),
+                    ..
+                },
+                Message::ObserveResult {
+                    state: ObserverState::Disposed,
+                    error: Some(expiry),
+                    ..
+                },
+            ] => {
+                assert_eq!(reason.code, observe_codes::FORBIDDEN);
+                assert_eq!(error.code, reason.code);
+                assert_eq!(expiry.code, observe_codes::EXPIRED);
+            }
+            other => panic!("expected the disposal and both replays, got {other:?}"),
+        }
     }
 
     /// A reattached worker replaying an observer the engine holds in `error`
