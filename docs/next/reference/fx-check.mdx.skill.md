@@ -169,17 +169,23 @@ function: its types, its calls, and its grade.
   package in a folder below it, and a package of the library
   [`worker-clients`](#the-library-worker-clients). It does not read a dev- or build-dependency, a
   registry or git dependency, a package of the SDK (`iii-sdk`, `iii-helpers`, `iii-observability`),
-  a folder that the scan skips on the way from the worker (`vendor`, `examples`, `tests`, a hidden
-  folder), or a folder or a file whose real path (links followed) is out of the repository of the
-  worker: the first folder at or above the worker with a `.git`. A worker in no repository reads no
-  path dependency. A Cargo.toml that links out of the repository is not read. A dependency in the
-  worker folder is code of the worker; its path dependencies are read. At most 64 dependency
-  folders. A constant has the value of its own crate first. Code of a dependency reaches the code of
-  its own crate and of its path dependencies, and a method of an `impl` of a trait that it can see;
-  not the worker's other code. A dependency that uses a crate that the scan does not read reaches
-  all code. A file of a dependency has the path of its real file from the
-  real worker folder: `../crates/console-ui/src/lib.rs`. A module named `tests` or `test`, or under
-  `#[cfg(test)]`, is test code.
+  a folder that the scan skips on the way from the worker (`vendor`, a hidden folder), or a folder
+  or a file whose real path (links followed) is out of the repository of the worker: the first
+  folder at or above the worker with a `.git`. A worker in no repository reads no path dependency. A
+  Cargo.toml that links out of the repository is not read. A dependency in the worker folder is code
+  of the worker; its path dependencies are read. At most 64 dependency folders. A constant has the
+  value of its own crate first. Code of a dependency reaches the code of its own crate and of its
+  path dependencies, and a method of an `impl` of a trait that it can see; not the worker's other
+  code. A dependency that uses a crate that the scan does not read reaches all code. A file of a
+  dependency has the path of its real file from the real worker folder:
+  `../crates/console-ui/src/lib.rs`.
+- Rust code is test code only when the code says so: a function with `#[test]`; an item, a `mod` or
+  a file under `#[cfg(test)]`, also through the `mod` items that lead to the file; and the folders
+  `tests/`, `benches/` and `examples/` beside `src/`. The name of a file or of a module says
+  nothing: `src/handlers/test_connection.rs`, `src/foo_test.rs`, `mod tests;` with no
+  `#[cfg(test)]`, and `src/examples/` are code of the worker. In the other languages, the names are
+  the ones that the test tools read: `*.test.ts`, `*.spec.ts` (and `.js`), `test_*.py`, `*_test.py`,
+  `*_test.go`, and each folder named `tests`, `test`, `__tests__`, `e2e`, `benches` or `examples`.
 - The code of a Go, JavaScript, or Python worker is the code of its folder and of its local
   dependencies, in the same bounds. Go: a `replace` to a local folder in `go.mod`, and each `use`
   other than `.` and each local `replace` of the nearest `go.work` at or above the worker (its paths
@@ -247,16 +253,25 @@ function: its types, its calls, and its grade.
   of `h`: a closure, a function, a local variable, a parameter (the arguments of each caller), a
   field, or a call of a function that returns one of these. When it cannot, the function is
   `unknown`.
-- A Rust call through a field of `self` that holds a function, `(self.f)(..)`, reaches each function
-  that the code gives the field, in `Type { f: value }` and in `x.f = value`. A value is a closure,
-  the name of a function or a constant, a local variable, another such field, a parameter (the
-  arguments of each caller), or a call of a function that returns one of these, also in `Arc::new`,
-  `Rc::new`, `Box::new`, and `.clone()`. `(x.f)(..)` is the same after `let x = self.clone();`. The
-  scan does not follow the call when a value has another form, or when it finds code that can set the
-  field in another way: `&mut x.f`, `addr_of_mut!(x.f)`, `x.f.method(..)` with a method that is not
-  a known read (`clone`, `as_ref`), a macro that gets the field or the type (not one that only reads,
-  as `info!`), a derive that writes a constructor, or a module with a file that the scan does not
-  read (`#[path]` out of the worker, `examples/`, `*_test.rs`) that names the type or the field.
+- Rust code can keep a function in a place: a field, a part of an enum, a `const` or a `static`. A
+  function of the worker whose code calls or reads such a place reaches each function that the code
+  puts in it, or it is `unknown`. The form of the call is not important: `(self.f)(..)`,
+  `let f = self.f.clone(); f(..)`, `if let Some(f) = &self.f { f(..) }`, `retry(&self.f)`,
+  `(spec.f.clone())(..)`. These reads run nothing: `self.f.is_some()`, `self.f = value`, and
+  `Reload { f: self.f.clone() }`, which moves the function to another field.
+- The values of a field are the ones in `Type { f: value }` and in `x.f = value`. A value is a
+  closure, the name of a function or a constant, a local variable, another such field, a parameter
+  (the arguments of each caller), or a call of a function that returns one of these, also in
+  `Arc::new`, `Rc::new`, `Box::new`, `Some`, and `.clone()`. A field with only `None` holds no
+  function. The scan does not follow the place when a value has another form, when it does not know
+  the type of `x` in `(x.f)(..)`, for a part of an enum and a `static` that the code can change, or
+  when it finds code that can set the field in another way: `&mut x.f`, `addr_of_mut!(x.f)`,
+  `x.f.method(..)` with a method that is not a known read (`clone`, `as_ref`), a macro that gets the
+  field or the type (not one that only reads, as `info!`), a derive that writes a constructor, or a
+  module with a file that the scan does not read (`#[path]` out of the worker) that names the type
+  or the field.
+- A field of a type of another crate, as `client: Client`, holds a function when the scan sees one
+  go in it: `Client::new(|x| save(x))`. A function that reads the field reaches that one.
 - A comment between the arguments of a call, or between the parameters of a function, is not an
   argument or a parameter.
 - Rust has no default parameter: a call with another number of arguments than the helper has
@@ -269,7 +284,7 @@ function: its types, its calls, and its grade.
 | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | The scan found no registration and no `fn` definition of its id: code that the scan does not read or the SDK registers it (`createStream`), its id is made at run time, or a build tool renamed it | `<id>: the check found no registration of it in the code that the scan reads`, then `(the scan cannot read the id at src/questions.rs:686, ...)`, or ``: a build tool renamed the function of `fn` at worker.ts:81`` |
 | Its handler is no function that the scan finds: a name of another crate or package, or a default export under another name                                                          | ``<id>: <file>:<line>: the check cannot read its code: its handler `other_crate::handle` is no function that the scan finds in the worker``                                                                          |
-| A Rust call through a field that holds a function, when the scan does not follow it: `(ctx.save)(x)` with a `ctx` that is not `self` or its clone, or a field with a value that it cannot read   | ``<id>: <file>:<line>: the check cannot read its code: it calls the function that `ctx.save` holds, which the scan does not follow``                                                                                 |
+| Rust code that calls or reads a place that holds a function, when the scan does not follow it: `(ctx.save)(x)` with a `ctx` whose type it does not know, or a field with a value that it cannot read | ``<id>: <file>:<line>: the check cannot read its code: it calls the function that `ctx.save` holds, which the scan does not follow``                                                                                 |
 | A Rust handler that takes a function from the code around it, when the scan does not follow it: a parameter whose callers it does not know, or a value that it cannot read | ``<id>: <file>:<line>: the check cannot read its code: its handler can call a function of the code around it that the scan does not follow`` |
 | The worker has a local dependency that the scan cannot read (see [The functions of the source](#the-functions-of-the-source))                                                       | ``<id>: <manifest>:<line>: the check cannot read its code: the worker has the local dependency `lib` (`file:../../lib`) that the scan does not read: <why>``                                                         |
 | A line of the function did not run, no case calls it, or the run measured no coverage of it; and the worker states no effect type                                                   | `<id>: <why>, and the worker states no effect type: the check cannot read what its code does`                                                                                                                        |
@@ -359,8 +374,9 @@ tables below.
 
 ### `source`
 
-- The files that the scan reads: the code of the worker, without tests and without a generated file:
-  a file that starts with `// iii:generated` or `# iii:generated`.
+- The files that the scan reads: the code of the worker, without test code (see
+  [The functions of the source](#the-functions-of-the-source)) and without a generated file: a file
+  that starts with `// iii:generated` or `# iii:generated`.
 - `iii.worker.yaml`, `cases.json`, and each of these files at the top of the worker folder:
   `Cargo.toml`, `Cargo.lock`, `go.mod`, `go.sum`, `go.work`, `package.json`, `package-lock.json`,
   `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, `bun.lockb`, `pyproject.toml`,
@@ -378,8 +394,8 @@ tables below.
   `mod.rs` or a crate root. In a function body, it is relative to the folder of the module of the
   body. The crate roots are the ones that Cargo finds by itself and the ones that `Cargo.toml`
   names: `package.build`, `lib.path`, and the `path` of each `[[bin]]`. The `#[path]` attributes and
-  the `mod` items of such a file are read in turn. A file that is not there, a module named `tests`
-  or `test` or under `#[cfg(test)]`, a test function, and a generated file are not in `source`.
+  the `mod` items of such a file are read in turn. A file that is not there, a module under
+  `#[cfg(test)]`, a test function, and a generated file are not in `source`.
 - A key is the path from the worker folder, with `/`: `../crates/worker-paths/src/lib.rs`. The keys
   are in the order of their path parts.
 - Each local dependency of a Go, JavaScript, or Python worker that the scan reads (see
@@ -678,6 +694,10 @@ file. The check uses it when the worker under test has a compose entry and the f
   function, a call before the first binding of the name is not read.
 - A call through the library is a call with a known id, as `iii.call` with a fixed text. A name that
   is not a call of the library gives no call.
+- Rust: a `use` is a name of its own function, block or module only. An item of that scope, or a
+  `use` that writes the name, is before a glob (`use worker_clients::*`). The scan follows
+  `self::`, `super::`, `crate::`, `as`, a nested list, and a `pub use` in the crate. When a name can
+  be the library or code of the worker, the function has the call and the effects of that code.
 - A local name hides the library in its scope: the call is not read there. A call outside that scope
   is read. See the table below.
 
