@@ -15,7 +15,7 @@ use iii_sandbox_contract::{SealDestination, SealHost};
 use super::diagnostic::{DiagnosticCode, KeyRef};
 use super::interface::Source;
 use crate::fx::json::Json;
-use crate::fx::places::{self, AddressProblem, EntryKey, Keys, WrongShape};
+use crate::fx::places::{self, AddressProblem, EntryKey, Keys, PathProblem, WrongShape};
 
 /// Who chose a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +152,23 @@ impl<'a> Values<'a> {
                 .value(key, default.as_deref())
                 .map(|(value, origin, _)| (value, origin)),
         }
+    }
+
+    /// The path of a file or a folder, and who chose it. A key's value is read as the check reads
+    /// it ([`places::path_in`]). None when that value is a URL with no file: it grants nothing.
+    pub fn path(
+        &self,
+        source: &Source<String>,
+    ) -> Result<Option<(String, Origin)>, DiagnosticCode> {
+        let (value, origin) = self.get(source)?;
+        let path = match source {
+            Source::Fixed(_) => Some(value),
+            Source::Keyed { .. } => places::path_in(&value).map_err(|problem| match problem {
+                PathProblem::Empty => DiagnosticCode::ValueEmpty,
+                PathProblem::NotAPath => DiagnosticCode::PathInvalid,
+            })?,
+        };
+        Ok(path.map(|path| (path, origin)))
     }
 
     /// The value of `key`, else `default`, and whether it is the default. An env name that
