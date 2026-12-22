@@ -82,9 +82,14 @@ impl Default for Budget {
 
 impl Budget {
     pub fn new() -> Self {
+        Self::of(1)
+    }
+
+    /// The budget of `workers` workers.
+    pub fn of(workers: usize) -> Self {
         Budget {
-            nodes: MAX_NODES,
-            text: MAX_TEXT,
+            nodes: MAX_NODES * workers,
+            text: MAX_TEXT * workers,
             over: false,
         }
     }
@@ -374,9 +379,15 @@ pub struct Root<'a> {
 }
 
 impl<'a> Schemas<'a> {
+    /// The schemas of one worker.
     pub fn new(lang: &'a dyn Lang) -> Self {
+        Self::of(1, lang)
+    }
+
+    /// The schemas of `workers` workers in one file: each has its budget.
+    pub fn of(workers: usize, lang: &'a dyn Lang) -> Self {
         Schemas {
-            budget: Budget::new(),
+            budget: Budget::of(workers),
             lang,
         }
     }

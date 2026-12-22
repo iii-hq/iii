@@ -61,12 +61,12 @@ For `go`, the whole `-replace=` argument is one word, in quotes when the path ne
 
 ## The add rules
 
-| Call                                        | Worker files                                                                                                                                                                      | Common files                               |
-| ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
-| `workers` names containers                  | Each named container gets its files from its `interface.json`. The other worker files stay as they are.                                                                           | Made again for the workers of the library. |
-| No `workers`                                | Each worker file of the library is made again from the `interface.json` of its container. No file is added. A container with no `interface.json` keeps its files, with a warning. | Made again.                                |
-| No `workers`, no worker file in the library | None.                                                                                                                                                                             | None. The call answers with a warning.     |
-| Each call                                   | The files of a container that left the compose file are removed, with a warning.                                                                                                  |                                            |
+| Call                                        | Worker files                                                                                                                                                                                                                                                                          | Common files                               |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| `workers` names containers                  | Each named container gets its files from its `interface.json`. The other worker files stay as they are, but a Rust or Python module with calls of a named container and of others is made again.                                                                                      | Made again for the workers of the library. |
+| No `workers`                                | Each worker file of the library is made again from the `interface.json` of its container. No file is added. A container with no `interface.json` keeps its files, with a warning; when one is a Rust or Python module with calls of others too, the call fails with `FX_BAD_REQUEST`. | Made again.                                |
+| No `workers`, no worker file in the library | None.                                                                                                                                                                                                                                                                                 | None. The call answers with a warning.     |
+| Each call                                   | The files of a container that left the compose file are removed, with a warning.                                                                                                                                                                                                      |                                            |
 
 - A worker file is a file of the library folder at a place of the table below whose text starts with
   the header mark: `// iii:generated`, or `# iii:generated` in a `.py` or `.toml` file (white space
@@ -90,11 +90,19 @@ For `go`, the whole `-replace=` argument is one word, in quotes when the path ne
 - The call checks each file before it writes one: a file that does not parse, a file of a person at
   a library name, or a file at a library name that does not read stops the call before the first
   write, and nothing changes. An error of a write or a removal after the first write can leave a
-  part of the update; a new call makes the rest.
-- The export names of the workers of the index must differ. The names of a worker file that the call
-  keeps are the names in that file on the disk. In Rust and Python, the modules of the workers must
-  differ as the compiler and a case-insensitive volume compare them (NFC in Rust, NFKC in Python,
-  then lower case); a kept module is the name of its file.
+  part of the update; a new call makes the rest. That error has the warnings of the call too: the
+  new call may not give them again.
+- More than one worker can give a first name, in JavaScript, Rust, and Python: `state` has
+  `cron::state::get`, and `cron` has `cron::runs::list`. The export or the module `cron` then has
+  the calls of each of these workers. In Rust and Python that module is one file: a call that writes
+  one of its workers, or removes one, makes the file again from the `interface.json` of each worker
+  in it, a kept worker too. A kept worker with no `interface.json` then fails with `FX_BAD_REQUEST`.
+  One with a new `interface.json` gives a warning: its calls in the module can change or leave, and
+  its other files stay as they were.
+- Two workers cannot give one call or one type name, and a call of one worker cannot be a group of
+  calls of another (`orders::item` and `orders::item::save`). The names of a kept worker are the
+  names in its files on the disk. Two first names that are one name only as the compiler or a
+  case-insensitive volume compares them (NFC in Rust, then lower case) also fail.
 - The JavaScript index imports both files of each worker. A worker that the call keeps must have its
   `<key>.js` and its `<key>.d.ts`, each with `// iii:generated`; else the call fails with
   `FX_BAD_REQUEST` before the first write. A call that names the worker makes both files again.
@@ -121,14 +129,14 @@ file.
 
 `worker-clients/javascript/`:
 
-| File           | What it has                                                                                                                                                                  |
-| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `package.json` | The package `worker-clients`, version `0.0.0`, `private`, `type: module`; `main`, `types`, and `exports["."]` with `types` and `default`.                                    |
-| `client.js`    | `currentClient()`: the function at `globalThis[Symbol.for('iii-sdk.current-client')]`, called. `iii-sdk` puts its `currentClient` there when it loads. With none, it throws. |
-| `index.js`     | `export *` of each worker file, and `withClient(client)`.                                                                                                                    |
-| `index.d.ts`   | The types of `index.js`, and the `Client` type.                                                                                                                              |
-| `<key>.js`     | The calls of one worker: one per public function.                                                                                                                            |
-| `<key>.d.ts`   | The types of `<key>.js`: an `Input` and an `Output` type per public function.                                                                                                |
+| File           | What it has                                                                                                                                                                                                                    |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `package.json` | The package `worker-clients`, version `0.0.0`, `private`, `type: module`; `main`, `types`, and `exports["."]` with `types` and `default`.                                                                                      |
+| `client.js`    | `currentClient()`: the function at `globalThis[Symbol.for('iii-sdk.current-client')]`, called. `iii-sdk` puts its `currentClient` there when it loads. With none, or with an `iii-sdk` that has no `currentClient`, it throws. |
+| `index.js`     | `export *` of each worker file, `withClient(client)`, and one object for a first name of more than one worker.                                                                                                                 |
+| `index.d.ts`   | The types of `index.js`, and the `Client` type.                                                                                                                                                                                |
+| `<key>.js`     | The calls of one worker: one per public function.                                                                                                                                                                              |
+| `<key>.d.ts`   | The types of `<key>.js`: an `Input` and an `Output` type per public function.                                                                                                                                                  |
 
 The library imports no package. A private function of an interface gets no call.
 
@@ -136,7 +144,7 @@ The library imports no package. A private function of an interface gets no call.
 
 | Export                                                      | Kind     | Description                                                                                                       |
 | ----------------------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------- |
-| The first name of each function id, as a call name: `state` | object   | The calls of the worker, with the client of the SDK at each call.                                                 |
+| The first name of each function id, as a call name: `state` | object   | The calls of each worker with that first name, with the client of the SDK at each call.                           |
 | `withClient(client)`                                        | function | The calls of each worker of the library with `client`, and no other: `withClient(client).state.set(input)`.       |
 | `Client`                                                    | type     | `{ call(request: { function_id: string; payload: unknown }): Promise<unknown> }`. The client of `iii-sdk` has it. |
 | `<Name>Input`, `<Name>Output`                               | type     | The request and the response of a function: `StateSetInput`, `StateSetOutput`.                                    |
@@ -230,7 +238,7 @@ Rust, Python, and Go. A string of a worker (a function id, a key, a literal) is 
 | `Cargo.toml`    | The crate, version `0.0.0`, edition 2021, `publish = false`, `doctest = false`. Dependencies: `iii-sdk` (see [SDK version](#sdk-version)), `serde` with `derive`, `serde_json`. |
 | `src/lib.rs`    | A `pub mod` per module, `Result<T>`, `with_client(&client)`, and `Clients`.                                                                                                     |
 | `src/client.rs` | The client of a call: `iii_sdk::current_client()`, or the given client.                                                                                                         |
-| `src/<name>.rs` | The calls of one module, and their types. The header names the worker.                                                                                                          |
+| `src/<name>.rs` | The calls of one module, and their types. The header names each worker of the module.                                                                                           |
 
 | Item                                          | Kind     | Description                                                                                         |
 | --------------------------------------------- | -------- | --------------------------------------------------------------------------------------------------- |
@@ -260,13 +268,13 @@ Rust, Python, and Go. A string of a worker (a function id, a key, a literal) is 
 
 `worker-clients/python/`, the package `worker_clients`:
 
-| File                         | What it has                                                                                                                                                       |
-| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pyproject.toml`             | The package `worker-clients`, version `0.0.0`, built by hatchling; `requires-python >=3.10`; `iii-sdk` and `typing-extensions` (see [SDK version](#sdk-version)). |
-| `worker_clients/__init__.py` | `from . import` each module, `with_client(client)`, `Clients`, and `Client`.                                                                                      |
-| `worker_clients/client.py`   | `Client`, and the client of a call: `iii.current_client()`, or the given client.                                                                                  |
-| `worker_clients/py.typed`    | The mark of a package with types (PEP 561).                                                                                                                       |
-| `worker_clients/<name>.py`   | The calls of one module, and their `TypedDict` types. The header names the worker.                                                                                |
+| File                         | What it has                                                                                                                                                                                       |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pyproject.toml`             | The package `worker-clients`, version `0.0.0`, built by hatchling; `requires-python >=3.10`; `iii-sdk` and `typing-extensions` (see [SDK version](#sdk-version)).                                 |
+| `worker_clients/__init__.py` | `from . import` each module, `with_client(client)`, `Clients`, and `Client`.                                                                                                                      |
+| `worker_clients/client.py`   | `Client`, and the client of a call: `iii.current_client()`, or the given client. The import of an `iii-sdk` with no `current_client` is an `ImportError` that asks for the `iii-sdk` of this iii. |
+| `worker_clients/py.typed`    | The mark of a package with types (PEP 561).                                                                                                                                                       |
+| `worker_clients/<name>.py`   | The calls of one module, and their `TypedDict` types. The header names each worker of the module.                                                                                                 |
 
 | Item                                        | Kind     | Description                                                                                                                     |
 | ------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------- |
@@ -356,15 +364,34 @@ Rust, Python, and Go. A string of a worker (a function id, a key, a literal) is 
   of one name get a number (`a_2`, `A2`). Python keeps the key.
 - Go: an object with a key that a `json` tag cannot name (a `,`, a `"`, an empty key) is
   `map[string]any`.
-- The budget of 100000 types and 4 MiB of text per worker is the same as in JavaScript.
+- The budget of 100000 types and 4 MiB of text per worker is the same as in JavaScript. A module of
+  two workers has two budgets.
 
 ## SDK version
 
-| Target   | The SDK of the library                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `rust`   | The `iii-sdk` dependency of the Rust `path://` workers, in `[dependencies]` and in each `[target.<cfg>.dependencies]` (by key or by `package = "iii-sdk"`; a `workspace = true` entry is read from `[workspace.dependencies]` first, so `iii = { workspace = true }` can be the SDK): its `version`, `path`, `git`, `branch`, `tag`, `rev`, `registry`. A `path` is from the library folder. Two requirements, of two workers or of two tables of one worker, fail with `FX_BAD_REQUEST`: Cargo would build two copies of the SDK, and the library would find no client. No Rust worker with `iii-sdk`: the version of this iii. |
-| `go`     | The version of `github.com/iii-hq/iii/sdk/packages/go/iii` in the `require` of the `go.mod` of the Go `path://` workers. Two versions fail with `FX_BAD_REQUEST`. None: `v` and the version of this iii.                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `python` | `iii-sdk>=` the version of this iii, in PEP 440 (`0.28.0rc2`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+A call of the library needs the current client of the SDK: `iii_sdk::current_client()`,
+`iii.CurrentClient(ctx)`, `iii.current_client()`, or `currentClient()`. The published SDKs:
+
+| Version of the SDK                  | `fx::generate` counts it as one with the current client |
+| ----------------------------------- | ------------------------------------------------------- |
+| An alpha: `0.27.1-alpha.2` or later | Yes                                                     |
+| Another version                     | No: no release has it yet                               |
+
+| Target       | The SDK of the library                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rust`       | The `iii-sdk` dependency of the Rust `path://` workers, in `[dependencies]` and in each `[target.<cfg>.dependencies]` (by key or by `package = "iii-sdk"`; a `workspace = true` entry is read from `[workspace.dependencies]` first, so `iii = { workspace = true }` can be the SDK): its `version`, `path`, `git`, `branch`, `tag`, `rev`, `registry`. A `path` is from the library folder. Two requirements, of two workers or of two tables of one worker, fail with `FX_BAD_REQUEST`: Cargo would build two copies of the SDK, and the library would find no client. No Rust worker with `iii-sdk`: the version of this iii. A requirement that names an alpha (`0.28.0-alpha.4`, `~0.28.0-alpha.4`, `>=0.28.0-alpha.4`) is written as that alpha only (`=0.28.0-alpha.4`): Cargo reads the other forms as `0.28.1` too. These forms are one requirement. |
+| `go`         | The version of `github.com/iii-hq/iii/sdk/packages/go/iii` in the `require` of the `go.mod` of the Go `path://` workers. Two versions fail with `FX_BAD_REQUEST`. None: `v` and the version of this iii.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `python`     | By the version of this iii, in PEP 440. An alpha: that alpha only (`iii-sdk==0.28.0a4`), because pip takes the highest version that fits. A release with the current client: `iii-sdk>=` that version. Another version (an iii built from source): no `iii-sdk`, with a warning, and the worker gives the one of that source.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `javascript` | None: the library imports no package, and npm does not check what the package of a linked folder asks for. The worker gives its own `iii-sdk`. npm saves an alpha as `^0.28.0-alpha.4`, which installs `0.28.1`: use `npm install --save-exact`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+
+With an SDK that has no current client, a Rust or Go library does not build, and each call of a
+JavaScript library that needs the current client rejects. A call through `withClient(client)` does
+not need it. The result has a warning when a Rust, Go, or JavaScript worker can take such an SDK:
+`0.28` in `Cargo.toml`, `v0.28.1` in `go.mod`, `^0.28.0-alpha.4` in the `dependencies` of
+`package.json`. These forms give no warning, because `fx::generate` does not read which version they
+give: a folder, a repository, a `replace` in `go.mod` that applies to the required version, a
+pseudo-version of Go, the npm tag `alpha`, an npm alias (`npm:iii-sdk@^0.28.0`), and `catalog:` of
+pnpm.
 
 ## The header
 
@@ -375,10 +402,11 @@ Each file of the library starts with a header (`#` lines in `.py` and `.toml` fi
 // from .iii/workers/http/interface.json sha256:74e58d88b2c6d513d2ae4f9bfa5eef168da7250a9a3d0ab4ea642173d94914a9
 ```
 
-A worker file has one `from` line: the path of its `interface.json` from the folder of the compose
-file, and the SHA-256 of its bytes. A control character or a JavaScript line separator (U+2028,
-U+2029) of the path is a space. In Rust, Python, and Go, a worker file has a `worker: <key>` line
-after it, and a Go file has `// Code generated by fx::generate. DO NOT EDIT.` last. The common files
+A worker file has one `from` line for each of its workers: the path of the `interface.json` from the
+folder of the compose file, and the SHA-256 of its bytes. Only a Rust or Python module can have more
+than one worker. A control character or a JavaScript line separator (U+2028, U+2029) of the path is
+a space. In Rust, Python, and Go, a worker file has a `worker: <key>` line for each worker after
+them, and a Go file has `// Code generated by fx::generate. DO NOT EDIT.` last. The common files
 have no `from` line. `package.json` has `"//": "iii:generated by fx::generate. Do not edit."` as its
 first key. The scan of `fx::check` skips a file that starts with `// iii:generated`.
 
@@ -387,66 +415,71 @@ first key. The scan of `fx::check` skips a file that starts with `// iii:generat
 With `verify=true` the call selects the workers by [the add rules](#the-add-rules), and writes and
 removes nothing. Each of these is `FX_STALE`, one line each in the message:
 
-| Line                                                                   | When                                                                              |
-| ---------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| `<file>: from <path> sha256:<hex>, and the file has sha256:<hex> now.` | The `from` line of a worker file names other bytes than the `interface.json` now. |
-| `<file>: its header has no from <path> line.`                          | A worker file with no `from` line for the `interface.json` of its worker.         |
-| `<file>: the file of <key> is not there.`                              | A file that the call would write for the worker is not in the library.            |
-| `<file>: <key> does not give this file now.`                           | A file of the worker that the call would remove.                                  |
-| `<file>: <key> left the compose file.`                                 | A worker file whose container is not in the compose file.                         |
+| Line                                                                   | When                                                                                              |
+| ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `<file>: from <path> sha256:<hex>, and the file has sha256:<hex> now.` | The `from` line of a worker file names other bytes than the `interface.json` now.                 |
+| `<file>: its header has no from <path> line.`                          | A worker file with no `from` line for the `interface.json` of its worker.                         |
+| `<file>: the file of <key> is not there.`                              | A file that the call would write for the worker is not in the library.                            |
+| `<file>: its header does not name <key>: it has no calls of it.`       | A module that the call would write for the worker is there, with the calls of other workers only. |
+| `<file>: <key> does not give this file now.`                           | A file of the worker that the call would remove.                                                  |
+| `<file>: <key> left the compose file.`                                 | A worker file whose container is not in the compose file.                                         |
 
 The common files and the text of the worker files are not compared: only the names of the worker
 files and the hashes of their headers.
 
 ## Warnings
 
-| Warning                                                                      | When                                                                                  |
-| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `<file> is older than the source of <key>`                                   | The `source` of a `path://` interface is not the files of its folder now.             |
-| `<key> has no interface.json now, in <folder>: its files stay as they were.` | A call with no `workers`, and a container with a worker file and no `interface.json`. |
-| `<key> left the compose file: its files leave the library.`                  | A worker file whose container is not in the compose file.                             |
-| `<file> has no iii:generated header`                                         | A file at a place of a worker file that is not a worker file.                         |
-| `<file> names no worker in its header`                                       | A Rust, Python, or Go worker file with no `worker:` line: the call leaves it.         |
-| `<key>: <error> The Rust library does not read its iii-sdk.`                 | The `Cargo.toml` of a Rust `path://` worker does not read.                            |
-| `<key>: ... The Go library does not read its SDK.`                           | The `go.mod` of a Go `path://` worker does not read, or its version is not a version. |
-| `cannot compare <file> with the source of <key>`                             | The files of a `path://` worker folder do not read.                                   |
-| `<key>: <error>`                                                             | The `iii.worker.yaml` of a `path://` container does not read: no item in `installs`.  |
-| `<folder> has no worker file.`                                               | A call with no `workers` on a library with no worker file.                            |
+| Warning                                                                        | When                                                                                                             |
+| ------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| `<file> is older than the source of <key>`                                     | The `source` of a `path://` interface is not the files of its folder now.                                        |
+| `<key> has no interface.json now, in <folder>: its files stay as they were.`   | A call with no `workers`, and a container with a worker file and no `interface.json`.                            |
+| `<key> left the compose file: its files leave the library.`                    | A worker file whose container is not in the compose file.                                                        |
+| `<file> has no iii:generated header`                                           | A file at a place of a worker file that is not a worker file.                                                    |
+| `<file> names no worker in its header`                                         | A Rust, Python, or Go worker file with no `worker:` line: the call leaves it.                                    |
+| `<key>: <error> The Rust library does not read its iii-sdk.`                   | The `Cargo.toml` of a Rust `path://` worker does not read.                                                       |
+| `<key>: ... The Go library does not read its SDK.`                             | The `go.mod` of a Go `path://` worker does not read, or its version is not a version.                            |
+| `<key> takes iii-sdk <version>, which can be a version with no current client` | The Rust, Go, or JavaScript library can get an SDK that it does not work with (see [SDK version](#sdk-version)). |
+| `the Python library names no iii-sdk`                                          | No published `iii-sdk` of the version of this iii counts as one with the current client.                         |
+| `<file> is made again with the new <interface.json> of <key>`                  | A Rust or Python module of a kept worker and a written one, and the kept one has a new `interface.json`.         |
+| `cannot compare <file> with the source of <key>`                               | The files of a `path://` worker folder do not read.                                                              |
+| `<key>: <error>`                                                               | The `iii.worker.yaml` of a `path://` container does not read: no item in `installs`.                             |
+| `<folder> has no worker file.`                                                 | A call with no `workers` on a library with no worker file.                                                       |
 
 ## Error codes
 
 `iii call` exits with `1` and prints the code and the message.
 
-| Code                 | When                                                                                                                           |
-| -------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `FX_BAD_REQUEST`     | A request that does not decode, such as a value that its field does not take.                                                  |
-| `FX_BAD_REQUEST`     | `target` is empty, or it is not `javascript`, `rust`, `python`, or `go`.                                                       |
-| `FX_BAD_REQUEST`     | No `file` and no compose file of the daemon; the `file` is not there or does not load.                                         |
-| `FX_BAD_REQUEST`     | A name of `workers` is empty or is not a container.                                                                            |
-| `FX_BAD_REQUEST`     | A container key cannot name a file: `index`, `client`, or a key out of `[A-Za-z0-9][A-Za-z0-9._-]*`.                           |
-| `FX_BAD_REQUEST`     | A named container has no `interface.json`; a `package://` container has no folder.                                             |
-| `FX_BAD_REQUEST`     | An `interface.json` is not a JSON object with a `functions` list.                                                              |
-| `FX_BAD_REQUEST`     | The first name of a function id is not a JavaScript name, or it is reserved.                                                   |
-| `FX_BAD_REQUEST`     | A name is not a name of the language, or it is reserved; a Rust or Python function id has one part; a Go call is not exported. |
-| `FX_BAD_REQUEST`     | A container has no Go package name, or two containers have one (see [The Go library](#the-go-library)).                        |
-| `FX_BAD_REQUEST`     | Two Rust or Go workers, or two tables of one Rust worker, take two SDK requirements.                                           |
-| `FX_BAD_REQUEST`     | A function id has more than 32 `::` parts.                                                                                     |
-| `FX_BAD_REQUEST`     | Two functions give one call name or one type name; two workers give one export name or module, a kept worker file included.    |
-| `FX_BAD_REQUEST`     | A worker that the call keeps has a missing file, or a file without `// iii:generated`.                                         |
-| `FX_BAD_REQUEST`     | The schemas of a worker expand to more than 100000 types or 4 MiB of text.                                                     |
-| `FX_BAD_REQUEST`     | A file at a library name does not start with the header mark.                                                                  |
-| `FX_BAD_REQUEST`     | A file or a folder cannot be read, written, or removed.                                                                        |
-| `FX_GENERATE_FAILED` | A file that the call made does not parse (tree-sitter for `.js`, `.d.ts`, `.rs`, `.py`, `.go`; JSON; TOML). It wrote nothing.  |
-| `FX_STALE`           | `verify`: a header hash differs, or a worker file is missing, extra, or left. See [`verify`](#verify). It wrote nothing.       |
+| Code                 | When                                                                                                                                                   |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `FX_BAD_REQUEST`     | A request that does not decode, such as a value that its field does not take.                                                                          |
+| `FX_BAD_REQUEST`     | `target` is empty, or it is not `javascript`, `rust`, `python`, or `go`.                                                                               |
+| `FX_BAD_REQUEST`     | No `file` and no compose file of the daemon; the `file` is not there or does not load.                                                                 |
+| `FX_BAD_REQUEST`     | A name of `workers` is empty or is not a container.                                                                                                    |
+| `FX_BAD_REQUEST`     | A container key cannot name a file: `index`, `client`, or a key out of `[A-Za-z0-9][A-Za-z0-9._-]*`.                                                   |
+| `FX_BAD_REQUEST`     | A named container has no `interface.json`; a `package://` container has no folder.                                                                     |
+| `FX_BAD_REQUEST`     | An `interface.json` is not a JSON object with a `functions` list.                                                                                      |
+| `FX_BAD_REQUEST`     | The first name of a function id is not a JavaScript name, or it is reserved.                                                                           |
+| `FX_BAD_REQUEST`     | A name is not a name of the language, or it is reserved; a Rust or Python function id has one part; a Go call is not exported.                         |
+| `FX_BAD_REQUEST`     | A container has no Go package name, or two containers have one (see [The Go library](#the-go-library)).                                                |
+| `FX_BAD_REQUEST`     | Two Rust or Go workers, or two tables of one Rust worker, take two SDK requirements.                                                                   |
+| `FX_BAD_REQUEST`     | A function id has more than 32 `::` parts.                                                                                                             |
+| `FX_BAD_REQUEST`     | Two functions give one call name or one type name, of one worker or of two, a kept worker file included. A call is a group of calls of another worker. |
+| `FX_BAD_REQUEST`     | A module of the call has a kept worker with no `interface.json`.                                                                                       |
+| `FX_BAD_REQUEST`     | A worker that the call keeps has a missing file, or a file without `// iii:generated`.                                                                 |
+| `FX_BAD_REQUEST`     | The schemas of a worker expand to more than 100000 types or 4 MiB of text.                                                                             |
+| `FX_BAD_REQUEST`     | A file at a library name does not start with the header mark.                                                                                          |
+| `FX_BAD_REQUEST`     | A file or a folder cannot be read, written, or removed.                                                                                                |
+| `FX_GENERATE_FAILED` | A file that the call made does not parse (tree-sitter for `.js`, `.d.ts`, `.rs`, `.py`, `.go`; JSON; TOML). It wrote nothing.                          |
+| `FX_STALE`           | `verify`: a header hash differs, or a worker file is missing, extra, or left. See [`verify`](#verify). It wrote nothing.                               |
 
 ## Limits
 
-| Limit                                        | Effect                                                                                                            |
-| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| A `package://` container needs its folder    | Run `iii compose build` first. Nothing is downloaded.                                                             |
-| No helpers for triggers or observers         | A library has calls only.                                                                                         |
-| Two workers with one first name of their ids | `FX_BAD_REQUEST` in JavaScript, Rust, and Python: one export or module of a name. Go has a package per container. |
-| Unions in Rust and Go                        | A union of two types that are not `null` is `serde_json::Value` or `any`.                                         |
-| `go.mod` and `py.typed` have no parse check  | The generator writes their parts from checked values.                                                             |
-| 32 `::` parts per function id                | More fails with `FX_BAD_REQUEST`.                                                                                 |
-| 100000 types and 4 MiB of text per worker    | A larger expansion of the schemas fails with `FX_BAD_REQUEST`.                                                    |
+| Limit                                                   | Effect                                                                                                                                                   |
+| ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| A `package://` container needs its folder               | Run `iii compose build` first. Nothing is downloaded.                                                                                                    |
+| No helpers for triggers or observers                    | A library has calls only.                                                                                                                                |
+| Unions in Rust and Go                                   | A union of two types that are not `null` is `serde_json::Value` or `any`.                                                                                |
+| `go.mod` and `py.typed` have no parse check             | The generator writes their parts from checked values.                                                                                                    |
+| The type of an object in a shared Rust or Python module | Its name can go to a type of the worker that joins the module: `ListOutputInput`, the object at key `input` of `ListOutput`, is then `ListOutputInput2`. |
+| 32 `::` parts per function id                           | More fails with `FX_BAD_REQUEST`.                                                                                                                        |
+| 100000 types and 4 MiB of text per worker               | A larger expansion of the schemas fails with `FX_BAD_REQUEST`.                                                                                           |

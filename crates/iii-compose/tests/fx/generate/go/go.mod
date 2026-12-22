@@ -4,4 +4,4 @@ module worker-clients
 
 go 1.21
 
-require github.com/iii-hq/iii/sdk/packages/go/iii v0.28.0-rc.4
+require github.com/iii-hq/iii/sdk/packages/go/iii v0.28.0-alpha.4
