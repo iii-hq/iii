@@ -163,13 +163,9 @@ the message. An error retries it, and the last failed delivery moves the message
 queue.
 
 In a worker, define the consumer function and observe `queue::on-message` with the topic. If you do
-not have a worker yet, follow [Create a new worker](./workers#create-a-new-worker), then edit its
-source. The examples are the worker `email`, so the handler `send` is the function `email::send`:
-
-```yaml iii.worker.yaml
-iii: v1
-name: email
-```
+not have a worker yet, follow [Create a new worker](./workers#create-a-new-worker) and use the folder
+name `email`. In `iii.worker.yaml`, set `name: email` and keep the other keys, such as `scripts`. The
+handler `send` is then the function `email::send`:
 
 <Tabs>
   <Tab title="Node / TypeScript">
@@ -240,8 +236,6 @@ name: email
         },
     );
 
-
-
     worker.observe(
         Source::function("queue::on-message").args(json!({ "topic": "emails" })),
         "email::send",
@@ -292,7 +286,7 @@ name: email
 Add the worker to start it:
 
 ```bash
-iii call -n dev compose::add worker=./email
+iii call -n dev compose::add worker=./workers/email
 ```
 
 Observer `filters` select messages by their `data` as `input`. A message that the filters reject is
@@ -708,8 +702,6 @@ then fails all of its deliveries and dead-letters.
             ..Default::default()
         },
     );
-
-
 
     worker.observe(
         Source::function("queue::on-message").args(json!({ "topic": "emails" })),

@@ -263,19 +263,16 @@ To observe this function from another worker, see [Observers](../using-iii/obser
         ],
     )
 
-    def on_row_changed(change):
-        return change
-
-
-    # a definition that is made after the client registers on it at once
-    fn(
-        on_row_changed,
+    # defined after the hooks, so no observer is active before them; the client registers it at once
+    @fn(
         function_id="database::on-row-changed",
         request_format=ROW_CHANGE,
         response_format=ROW_CHANGE,
         args_format=ROW_CHANGED_ARGS,
         private=True,
     )
+    def on_row_changed(change):
+        return change
 
     # each notification of the database becomes a call, when an observer wants it
     listener = psycopg.connect(os.environ["PRIMARY_DATABASE_URL"], autocommit=True)
@@ -463,13 +460,12 @@ To observe this function from another worker, see [Observers](../using-iii/obser
         },
     );
 
-    // set by id, right after the client is made, so the hooks run for every observer
+    // set by id after `fn` registered the function: for an observer that is already active, the
+    // SDK runs the added hook late and logs a warning
     worker.on_observer_added_for("database::on-row-changed", capture.clone());
     worker.on_observer_removed_for("database::on-row-changed", capture.clone());
     // an observer gets the changes of its database, table and operation
     worker.on_observation_match_for("database::on-row-changed", Match::keys(observer_keys, call_keys));
-
-
 
     // each notification of the database becomes a call, when an observer wants it
     let mut listener = PgListener::connect(&std::env::var("PRIMARY_DATABASE_URL")?).await?;
@@ -545,11 +541,7 @@ To observe this function from another worker, see [Observers](../using-iii/obser
         return pgx.CollectRows(rows, pgx.RowTo[string])
     }
 
-    func onRowChanged(_ context.Context, change rowChange) (rowChange, error) {
-        return change, nil
-    }
-
-    var _ = iii.Fn(onRowChanged, iii.RegisterFunctionOptions{
+    var _ = iii.Fn(iii.Identity, iii.RegisterFunctionOptions{
         FunctionID: "database::on-row-changed",
         ArgsFormat: rowChangedArgsSchema,
         Private:    true,
@@ -574,7 +566,8 @@ To observe this function from another worker, see [Observers](../using-iii/obser
             iii.WithNamespace("orders"),
         )
 
-        // set by id, right after the client is made, so the hooks run for every observer
+        // set by id after `fn` registered the function: for an observer that is already active, the
+        // SDK runs the added hook late and logs a warning
         worker.OnObserverAddedFor("database::on-row-changed", func(ctx context.Context, obs *iii.Observer) error {
             var args rowChangedArgs
             if err := obs.DecodeArgs(&args); err != nil {
@@ -665,8 +658,6 @@ To observe this function from another worker, see [Observers](../using-iii/obser
                 return keys
             },
         ))
-
-
 
         // each notification of the database becomes a call, when an observer wants it
         if _, err := primary.Exec(ctx, "LISTEN iii_row_changed"); err != nil {

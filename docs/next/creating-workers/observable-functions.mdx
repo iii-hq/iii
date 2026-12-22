@@ -460,7 +460,8 @@ For one function, pass its id to the same pair: The hook names in each SDK:
 | Match, one function     | `onObservationMatch(id, hook)`   | `on_observation_match(id, hook)`   | `on_observation_match_for(id, rule)`   | `OnObservationMatchFor(id, rule)`   |
 | Deliver, one function   | `onObservationDeliver(id, hook)` | `on_observation_deliver(id, hook)` | `on_observation_deliver_for(id, hook)` | `OnObservationDeliverFor(id, hook)` |
 
-The `FunctionRef` has the same methods with the id filled in: `onObserverAdded(hook)` and its
+A `FunctionRef` (what `registerFunction` returns, and what `fn` returns in Node; in Python, Rust
+and Go, `fn` returns none, so set the hook by id) has the same methods with the id filled in: `onObserverAdded(hook)` and its
 siblings in Node, Python and Rust (`on_observer_added(hook)`), and `OnObserverAdded(hook)` in Go. In
 Node, Rust and Go each method returns its receiver, so calls chain. In Python each returns the hook,
 so it also works as a decorator, and `on_observer_added("id")` without a hook is a decorator
@@ -636,8 +637,9 @@ a mistyped id.
 </Tabs>
 
 A hook for one function is set by id (see [Hooks](#hooks)) or chained on the `FunctionRef` that
-`registerFunction` returns. Each method returns its receiver, so calls chain. Added, removed and
-deliver hooks can be sync or async. A match predicate is sync, since it runs on every call. In Rust
+`registerFunction` returns, and that `fn` returns in Node. In Python, Rust and Go, `fn` returns no
+`FunctionRef`: set the hook by id. Each method of a `FunctionRef` returns its receiver, so calls
+chain. Added, removed and deliver hooks can be sync or async. A match predicate is sync, since it runs on every call. In Rust
 a hook is an async closure or a type that implements `AddedHook`, `RemovedHook` or `DeliverHook`.
 Implement these traits with native `async fn`, without `#[async_trait]`: their futures must be
 `Send` and may borrow `self` across `.await`. See
@@ -649,6 +651,9 @@ Hooks are stored by function id. They stay in place across `unregister()` and a 
 of the same id, and they can be set before the function is registered. Once the worker's connection
 is registered, the SDK logs a warning for each hook id the worker has not registered, which catches
 a mistyped id.
+
+With `fn`, the client registers the function when it is made. If an observer is already active when
+you set an added hook, the SDK runs the hook for that observer and logs a warning.
 
 #### Reject an observer
 
@@ -786,10 +791,9 @@ after it reconnects.
     }
 
 
+    @fn(function_id="database::on-row-changed", private=True, args_format=ROW_ARGS)
     def on_row_changed(change):
         return change
-
-    fn(on_row_changed, function_id="database::on-row-changed", private=True, args_format=ROW_ARGS)
 
     def reject_dropped_databases():
         for obs in worker.observers("database::on-row-changed"):
@@ -856,7 +860,6 @@ after it reconnects.
   <Tab title="Go">
     ```go
     import (
-        "context"
         "database/sql"
         "encoding/json"
         "os"
@@ -874,11 +877,7 @@ after it reconnects.
     primary, _ := sql.Open("pgx", os.Getenv("PRIMARY_DATABASE_URL"))
     pools := map[string]*sql.DB{"primary": primary}
 
-    func onRowChanged(_ context.Context, change rowChange) (rowChange, error) {
-        return change, nil
-    }
-
-    var _ = iii.Fn(onRowChanged, iii.RegisterFunctionOptions{
+    var _ = iii.Fn(iii.Identity, iii.RegisterFunctionOptions{
         FunctionID: "database::on-row-changed",
         Private:    true,
         // the args an observer of this function passes
@@ -899,7 +898,7 @@ after it reconnects.
 </Tabs>
 
 `observers(id)` on the client (`Observers` in Go) returns the active observers of a function that
-the worker hosts.
+the worker hosts. `FunctionRef.observers()` does the same for its function.
 
 ### Observation lifecycle
 
@@ -1157,7 +1156,7 @@ with the event as the payload. That second function works as the event source:
 
 `isObserved(id)` on the client (`is_observed` in Python and Rust, `IsObserved` in Go) returns true
 when the event source has at least 1 active observer. It has minimal overhead, so it can be used to
-skip events that are not being observed.
+skip events that are not being observed. `FunctionRef.isObserved()` does the same for its function.
 
 The examples are the worker `database`. The id `database::on-row-changed` has a `-`, so the
 definition gives it as `function_id`.
@@ -1211,10 +1210,9 @@ definition gives it as `function_id`.
         "required": ["db", "table", "op"],
     }
 
+    @fn(function_id="database::on-row-changed", private=True, args_format=ROW_ARGS)
     def on_row_changed(change):
         return change
-
-    fn(on_row_changed, function_id="database::on-row-changed", private=True, args_format=ROW_ARGS)
 
     # called for each NOTIFY on the worker's LISTEN connection
     def publish_row_change(db, table, op, row):
@@ -1300,11 +1298,7 @@ definition gives it as `function_id`.
         Row   json.RawMessage `json:"row"`
     }
 
-    func onRowChanged(_ context.Context, change rowChange) (rowChange, error) {
-        return change, nil
-    }
-
-    var _ = iii.Fn(onRowChanged, iii.RegisterFunctionOptions{
+    var _ = iii.Fn(iii.Identity, iii.RegisterFunctionOptions{
         FunctionID: "database::on-row-changed",
         Private:    true,
         // the args an observer of this function passes
@@ -1713,7 +1707,8 @@ the worker `http`, where `function_id` gives the id because it has a `-`:
         }
     }
 
-    // start-up: the hooks are set right after the client is made, so they run for every observer
+    // start-up: `fn` registered the function when the client was made. For an observer that is
+    // already active, the SDK runs the added hook late and logs a warning
     let iii = worker.clone();
     let hooks = Hooks {
         routes: Arc::new(RwLock::new(HashMap::new())),
@@ -1750,11 +1745,7 @@ the worker `http`, where `function_id` gives the id because it has a `-`:
     }
 
     // one call is one request: the handler returns its input
-    func onRequest(_ context.Context, request json.RawMessage) (json.RawMessage, error) {
-        return request, nil
-    }
-
-    var _ = iii.Fn(onRequest, iii.RegisterFunctionOptions{
+    var _ = iii.Fn(iii.Identity, iii.RegisterFunctionOptions{
         FunctionID: "http::on-request",
         ArgsFormat: json.RawMessage(`{"type":"object","properties":{"method":{"type":"string"},"path":{"type":"string"}},"required":["method","path"]}`),
         Private:    true,
@@ -1802,7 +1793,8 @@ the worker `http`, where `function_id` gives the id because it has a `-`:
             return map[string]any{"status_code": 404, "body": "NOT_FOUND"}, nil
         })
 
-        // the server: one call per request, and its result is the HTTP response
+        // the server: one call per request, and its result is the HTTP response. A real server calls
+        // only after the worker is connected: a call right after start-up can give function_not_found
         response, err := worker.Call(context.Background(), iii.CallRequest{
             FunctionID: "http::on-request",
             Payload:    json.RawMessage(`{"method":"GET","path":"/orders/:id"}`),

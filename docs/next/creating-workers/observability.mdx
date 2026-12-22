@@ -23,12 +23,8 @@ carries the trace and span of the call that logged it. Each level takes a messag
 structured data.
 
 The examples on this page use a link store: `links::process` appends one link to a store file, and
-retries the write. It is a function of the worker `links`:
-
-```yaml iii.worker.yaml
-iii: v1
-name: links
-```
+retries the write. It is a function of the worker `links`. In the
+worker's `iii.worker.yaml`, set `name: links` and keep the other keys, such as `scripts`.
 
 <Tabs>
   <Tab title="Node / TypeScript">

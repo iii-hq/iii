@@ -43,13 +43,9 @@ route when the observer is added, and the target's return value is the response.
 
 1. In a worker, define the function you want to expose, then observe `http::on-request` with its
    route. If you do not have a worker yet, follow
-   [Create a new worker](./workers#create-a-new-worker), then edit its source. The examples are the
-   worker `orders`, so the handler `get` is the function `orders::get`:
-
-```yaml iii.worker.yaml
-iii: v1
-name: orders
-```
+   [Create a new worker](./workers#create-a-new-worker) and use the folder name `orders`. In
+   `iii.worker.yaml`, set `name: orders` and keep the other keys, such as `scripts`. The handler
+   `get` is then the function `orders::get`:
 
 <Tabs>
   <Tab title="Node / TypeScript">
@@ -164,8 +160,6 @@ name: orders
             },
         );
 
-
-
         // a request without the tenant header gets 422, and orders::get does not run
         let observer = worker.observe(
             Source::function("http::on-request")
@@ -245,7 +239,7 @@ name: orders
 2. Add the worker to Compose, pointing at its directory:
 
 ```bash
-iii call -n dev compose::add worker=./orders
+iii call -n dev compose::add worker=./workers/orders
 ```
 
 The route is set by the observer's `args`:
