@@ -42,6 +42,10 @@
 //! call gets the registered function that reaches it: the handler, and the
 //! local functions that the handler calls.
 //!
+//! In JavaScript and Python, the request can also be a name with one value that
+//! no code changes, or a parameter of a helper whose callers pass a request. A
+//! call whose request the scan does not know is a call with no target.
+//!
 //! A local function is found by how the code calls it. In JavaScript, Python
 //! and Go, a bare name (`save(x)`) finds a free function; a member call
 //! (`x.save()`) finds a method, or a free function that an object can hold:

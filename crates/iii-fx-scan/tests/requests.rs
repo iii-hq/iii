@@ -1,0 +1,664 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! The request of a call of the client in JavaScript, TypeScript and Python,
+//! when it is not a literal in the call: a constant, a parameter of a wrapper,
+//! or a value that the scan does not know. Such a call never gives nothing.
+
+use std::collections::BTreeSet;
+use std::fs;
+
+use iii_fx_scan::scan;
+
+/// The functions that `w::run` calls, in a worker with these files, separated
+/// by a space: `?` is a call whose id the scan does not know.
+fn called(files: &[(&str, &str)]) -> String {
+    let folder = tempfile::tempdir().expect("a temp folder");
+    for (file, text) in files {
+        fs::write(folder.path().join(file), text).expect("write the file");
+    }
+    let found = scan(folder.path(), None).expect("the scan reads the worker");
+    assert!(
+        found.functions.contains_key("w::run"),
+        "no function in {files:?}"
+    );
+    let targets: BTreeSet<&str> = found
+        .calls
+        .iter()
+        .filter(|call| call.functions.iter().any(|id| id == "w::run"))
+        .map(|call| call.target.as_deref().unwrap_or("?"))
+        .collect();
+    targets.into_iter().collect::<Vec<_>>().join(" ")
+}
+
+/// Each case as JavaScript and as TypeScript: (the code, what `w::run` calls).
+fn javascript(cases: &[(&str, &str)]) {
+    let mut wrong = Vec::new();
+    for (code, expected) in cases {
+        for file in ["index.js", "index.ts"] {
+            let text = format!(
+                "import {{ registerWorker }} from 'iii-sdk'\n\
+                 const iii = registerWorker('ws://localhost')\n\
+                 iii.registerFunction('w::run', run)\n{code}\n"
+            );
+            let found = called(&[(file, &text)]);
+            if found != *expected {
+                wrong.push(format!(
+                    "{file}: `{found}`, expected `{expected}`:\n{code}\n"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Each case as TypeScript only.
+fn typescript(cases: &[(&str, &str)]) {
+    for (code, expected) in cases {
+        let text = format!("iii.registerFunction('w::run', run)\n{code}\n");
+        assert_eq!(called(&[("index.ts", &text)]), *expected, "{code}");
+    }
+}
+
+fn python(cases: &[(&str, &str)]) {
+    let mut wrong = Vec::new();
+    for (code, expected) in cases {
+        let text = format!(
+            "from iii import CallRequest, register_worker\n\
+             iii = register_worker('ws://localhost')\n\
+             {code}\n\
+             iii.register_function('w::run', run)\n"
+        );
+        let found = called(&[("main.py", &text)]);
+        if found != *expected {
+            wrong.push(format!("`{found}`, expected `{expected}`:\n{code}\n"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// ------------------------------------------------------------- JavaScript, TypeScript
+
+#[test]
+fn javascript_reads_a_request_with_one_value() {
+    javascript(&[
+        // In the function.
+        (
+            "async function run(p) { const r = { function_id: 'db::write', payload: p }; return iii.call(r) }",
+            "db::write",
+        ),
+        (
+            "async function run(p) { let r = { payload: p, 'function_id': 'db::write' }; return iii.trigger((r)) }",
+            "db::write",
+        ),
+        (
+            "async function run(p) { if (p) { var r = { function_id: SAVE } } return iii.call(r) }\nconst SAVE = 'db::write'",
+            "db::write",
+        ),
+        // In the file, before and after the function.
+        (
+            "const SAVE = { function_id: 'db::write' }\nasync function run() { return iii.call(SAVE) }",
+            "db::write",
+        ),
+        (
+            "const run = async () => iii.call(SAVE)\nconst SAVE = Object.freeze({ function_id: 'db::write' })",
+            "db::write",
+        ),
+        // Through a second name.
+        (
+            "async function run() { const a = { function_id: 'db::write' }; const b = a; return iii.call(b) }",
+            "db::write",
+        ),
+        // A spread before the id does not change it, and a spread can give it.
+        (
+            "import { base } from './base.js'\nasync function run() { const r = { ...base, function_id: 'db::write' }; return iii.call(r) }",
+            "db::write",
+        ),
+        (
+            "const base = { function_id: 'db::write' }\nasync function run(p) { return iii.call({ ...base, payload: p }) }",
+            "db::write",
+        ),
+        (
+            "async function run(p) { return iii.call({ function_id: 'db::write', ...(p ? { payload: p } : {}), ...(p && { timeoutMs: 1 }) }) }",
+            "db::write",
+        ),
+        // Each value of a condition.
+        (
+            "async function run(p) { return iii.call(p ? { function_id: 'db::a' } : { function_id: 'db::b' }) }",
+            "db::a db::b",
+        ),
+        // The code reads the request, or writes another field.
+        (
+            "async function run(p) { const r = { function_id: 'db::write' }; r.payload = p; r['timeoutMs'] = 1\n\
+             console.log(r.function_id, JSON.stringify(r)); const { payload } = r; if (!r) return payload; return iii.call(r) }",
+            "db::write",
+        ),
+        // The nearest `r`.
+        (
+            "const r = { function_id: 'db::other' }\nasync function run() { const r = { function_id: 'db::write' }; return iii.call(r) }\nfunction f(r) { r.function_id = 1 }",
+            "db::write",
+        ),
+        // Two arguments, when the scan reads the request.
+        (
+            "async function run() { const r = { function_id: 'db::write' }; return iii.call(r, 1) }",
+            "db::write",
+        ),
+    ]);
+}
+
+#[test]
+fn javascript_does_not_guess_a_request() {
+    javascript(&[
+        // The caller of the function gives it, or another file.
+        ("async function run(r) { return iii.call(r) }", "?"),
+        ("async function run({ r }) { return iii.trigger(r) }", "?"),
+        (
+            "import { r } from './requests.js'\nasync function run() { return iii.call(r) }",
+            "?",
+        ),
+        (
+            "async function run() { return iii.call(globalThis.r) }",
+            "?",
+        ),
+        // A second value.
+        (
+            "async function run(p) { let r = { function_id: 'db::a' }; if (p) r = { function_id: 'db::b' }; return iii.call(r) }",
+            "?",
+        ),
+        (
+            "async function run(p) { let r; if (p) { r = { function_id: 'db::a' } } return iii.call(r) }",
+            "?",
+        ),
+        (
+            "async function run(p) { for (const r of p) await iii.call(r) }",
+            "?",
+        ),
+        // A change of the field.
+        (
+            "async function run() { const r = { function_id: 'db::a' }; r.function_id = 'db::b'; return iii.call(r) }",
+            "?",
+        ),
+        (
+            "async function run() { const r = { function_id: 'db::a' }; r['function_id'] = 'db::b'; return iii.call(r) }",
+            "?",
+        ),
+        (
+            "async function run(p) { const r = { function_id: 'db::a' }; r[p.key] = 'db::b'; return iii.call(r) }",
+            "?",
+        ),
+        (
+            "async function run(p) { const r = { function_id: 'db::a' }; Object.assign(r, p); return iii.call(r) }",
+            "?",
+        ),
+        (
+            "async function run(p) { const r = { function_id: 'db::a' }; [r.function_id] = p; return iii.call(r) }",
+            "?",
+        ),
+        (
+            "async function run(p) { switch (p) { case 1: const r = { function_id: 'db::a' }; case 2: r.function_id = 'db::b'; default: return iii.call(r) } }",
+            "?",
+        ),
+        (
+            "async function run() { const r = { function_id: 'db::a' }; r.function\\u005fid = 'db::b'; return iii.call(r) }",
+            "?",
+        ),
+        // Code that gets the request can change it.
+        (
+            "import { route } from './route.js'\nasync function run() { const r = { function_id: 'db::a' }; route(r); return iii.call(r) }",
+            "?",
+        ),
+        (
+            "async function run() { const a = { function_id: 'db::a' }; const b = a; b.function_id = 'db::b'; return iii.call(a) }",
+            "?",
+        ),
+        (
+            "async function run() { const a = { function_id: 'db::a' }; const b = a; b.function_id = 'db::b'; return iii.call(b) }",
+            "?",
+        ),
+        (
+            "async function run() { const r = { function_id: 'db::a' }; const q = { r }; q.r.function_id = 'db::b'; return iii.call(r) }",
+            "?",
+        ),
+        (
+            "export const r = { function_id: 'db::a' }\nasync function run() { return iii.call(r) }",
+            "?",
+        ),
+        // A spread, a computed key, a getter.
+        (
+            "async function run(p) { return iii.call({ ...p.request }) }",
+            "?",
+        ),
+        (
+            "async function run(p) { return iii.call({ [p.key]: 'db::a' }) }",
+            "?",
+        ),
+        (
+            "async function run(p) { return iii.call({ get function_id() { return p.id } }) }",
+            "?",
+        ),
+        // The id that the scan reads stays, with the one that the spread can give.
+        (
+            "async function run(p) { return iii.call({ function_id: 'db::write', ...p.more }) }",
+            "? db::write",
+        ),
+        // The result of a call, a field, the rest of the arguments.
+        (
+            "async function run(p) { return iii.call(request(p)) }\nfunction request(p) { return { function_id: 'db::a' } }",
+            "?",
+        ),
+        ("async function run(p) { return iii.call(p.request) }", "?"),
+        (
+            "async function run(...all) { return iii.call(...all) }",
+            "?",
+        ),
+        // Two arguments, on a client that the scan knows.
+        ("async function run(r) { return iii.call(r, 1) }", "?"),
+    ]);
+}
+
+#[test]
+fn javascript_follows_a_wrapper_to_the_ids_of_its_callers() {
+    let calls = "async function run(p) { return client.call('db::write', p) }";
+    for client in [
+        "const client = { call: (id, input) => iii.call({ function_id: id, payload: input ?? {} }) }",
+        "const client = { call: async (id, input) => { const r = { function_id: id, payload: input }; return iii.call(r) } }",
+        "const client = { call: function (id, input) { return iii.call({ function_id: id, payload: input }) } }",
+        "const client = { 'call': (id, input) => iii.call({ function_id: id, payload: input }) }",
+        "const client = { call(id, input) { return iii.call({ function_id: id, payload: input }) } }",
+        "const client = {}\nclient.call = (id, input) => iii.call({ function_id: id, payload: input })",
+        "class Client { call = (id, input) => iii.call({ function_id: id, payload: input }) }\nconst client = new Client()",
+        "class Client { call(id, input) { return iii.call({ function_id: id, payload: input }) } }\nconst client = new Client()",
+        // Another `id` in the worker, with a text.
+        "const client = { call: (id, input) => iii.call({ function_id: id, payload: input }) }\nfunction other() { const id = 'db::other'; return id }",
+    ] {
+        javascript(&[(&format!("{client}\n{calls}"), "db::write")]);
+    }
+    javascript(&[
+        // A wrapper of a wrapper.
+        (
+            "const client = { call: (id, input) => iii.call({ function_id: id, payload: input }) }\n\
+             const save = (id, input) => client.call(id, input)\n\
+             async function run(p) { return save('db::write', p) }",
+            "db::write",
+        ),
+        // The wrapper gets the request.
+        (
+            "const client = { call: (request) => iii.call(request) }\n\
+             async function run(p) { return client.call({ function_id: 'db::write', payload: p }) }",
+            "db::write",
+        ),
+        (
+            "const client = { call: (request) => iii.call({ ...request, timeoutMs: 5 }) }\n\
+             async function run(p) { const { call } = client; const r = { function_id: 'db::write' }; return call(r) }",
+            "db::write",
+        ),
+        (
+            "function send(request) { return iii.call(request) }\n\
+             const later = (request) => send(request)\n\
+             async function run(p) { await later({ function_id: 'db::a' }); return send(p ? { function_id: 'db::b' } : B) }\n\
+             const B = { function_id: 'db::c' }",
+            "db::a db::b db::c",
+        ),
+        // The name of the method, without the client.
+        (
+            "const { call } = iii\nasync function run(p) { return call({ function_id: 'db::write', payload: p }) }",
+            "db::write",
+        ),
+        (
+            "const send = iii.call.bind(iii)\nasync function run(p) { return send({ function_id: 'db::write', payload: p }) }",
+            "db::write",
+        ),
+        (
+            "async function run(p) { return iii['call']({ function_id: 'db::write', payload: p }) }",
+            "db::write",
+        ),
+    ]);
+}
+
+#[test]
+fn javascript_does_not_guess_the_ids_of_a_wrapper() {
+    javascript(&[
+        // The caller gives an id that is not known.
+        (
+            "const client = { call: (id, input) => iii.call({ function_id: id, payload: input }) }\n\
+             async function run(p) { return client.call(p.id, p) }",
+            "?",
+        ),
+        (
+            "const client = { call: (request) => iii.call(request) }\n\
+             async function run(p) { return client.call(p.request) }",
+            "?",
+        ),
+        (
+            "function send(request) { return iii.call(request) }\n\
+             async function run(p) { return send(p.request) }",
+            "?",
+        ),
+        // The wrapper changes it.
+        (
+            "function send(id) { id = `db::${id}`; return iii.call({ function_id: id }) }\n\
+             async function run() { return send('write') }",
+            "?",
+        ),
+        (
+            "function send(request) { request.function_id = 'db::b'; return iii.call(request) }\n\
+             async function run() { return send({ function_id: 'db::a' }) }",
+            "?",
+        ),
+        // A function in the wrapper runs the call.
+        (
+            "function send(request) { return retry(() => iii.call(request)) }\n\
+             async function run() { return send({ function_id: 'db::a' }) }\nfunction retry(f) { return f() }",
+            "?",
+        ),
+        (
+            "function send(request) { const r = { ...request }; const go = (request) => iii.call(r); return go({ function_id: 'db::b' }) }\n\
+             async function run() { return send({ function_id: 'db::a' }) }",
+            "?",
+        ),
+        // Nobody calls the wrapper with a request that the scan can read.
+        (
+            "class Client { send(request) { return iii.call(request) } }\n\
+             async function run(p) { p.response.send('text'); p.response.send({ ok: true }) }",
+            "?",
+        ),
+        (
+            "function send(request) { return iii.call(request) }\n\
+             async function run(p) { return p.map(send) }",
+            "?",
+        ),
+        // A name with another value near the call, and a text of that name in the worker.
+        (
+            "async function run({ id }) { return iii.call({ function_id: id }) }\nfunction f() { const id = 'db::a'; return id }",
+            "?",
+        ),
+        (
+            "async function run(p) { let id = 'db::a'; if (p) id = p.id; return iii.call({ function_id: id }) }",
+            "?",
+        ),
+        (
+            "const { call } = iii\nasync function run(p) { return call(p) }",
+            "?",
+        ),
+    ]);
+}
+
+#[test]
+fn javascript_call_of_a_function_is_no_call_of_the_client() {
+    javascript(&[
+        (
+            "function save() {}\nasync function run(p) { save.call(p); (function () {}).call(this); return [].slice.call(p) }",
+            "",
+        ),
+        (
+            "async function run(p) { Object.prototype.toString.call(p); p.done.call(this); return p.own.call(p, 'a') }",
+            "",
+        ),
+        // The observer has the function: a call by it has no id.
+        (
+            "async function run(p) { const r = { observer: p.observer }; return iii.call(r) }",
+            "",
+        ),
+        // The page API of a client takes the id first.
+        (
+            "async function run(p) { return p.host.call(SAVE) }\nconst SAVE = 'db::write'",
+            "",
+        ),
+    ]);
+}
+
+#[test]
+fn typescript_reads_through_its_types() {
+    typescript(&[
+        (
+            "async function run(p: P) { const r = { function_id: 'db::write' } as const; return iii.call<P, void>(r satisfies CallRequest) }",
+            "db::write",
+        ),
+        (
+            "async function run(p: P) { const r: CallRequest<P> = <CallRequest<P>>{ function_id: 'db::write', payload: p }; return iii!.call(r!) }",
+            "db::write",
+        ),
+        (
+            "const client: Client = {\n  call: <T>(id: string, input?: unknown) =>\n    iii.call<unknown, T>({ function_id: id, payload: input ?? {} }),\n}\n\
+             export async function run(p: P) { const { rows } = await client.call<Rows>('db::write', p); return rows }",
+            "db::write",
+        ),
+        // The grammar reads `await iii.call<T>(..)` as `(await iii.call)<T>(..)`.
+        (
+            "async function run(p: P) { const r = { function_id: 'db::b' }\n\
+             void iii.call<P, void>({ function_id: 'db::a' }); await iii.call<P, void>(r)\n\
+             return (await iii.trigger<P, number>({ function_id: 'db::c' })) + 1 }",
+            "db::a db::b db::c",
+        ),
+        (
+            "async function run(p: P) { await iii.call<P, void>(p) }",
+            "?",
+        ),
+        (
+            "async function save(p: P) { await iii.call({ function_id: 'db::write' }) }\n\
+             async function run(p: P) { await save<P>(p) }",
+            "db::write",
+        ),
+        (
+            "class Client { private send = async (request: CallRequest) => { return this.iii.call(request) }\n\
+             save(p: P) { return this.send({ function_id: 'db::write', payload: p }) } }\n\
+             async function run(p: P) { return new Client().save(p) }",
+            "db::write",
+        ),
+        // The type of the parameter says that it is an id: this is a call of a wrapper.
+        (
+            "async function run(p: P) { return save('db::write') }\nfunction save(id: string) { return client.call(id) }\n\
+             const client = { call: (id: string) => iii.call({ function_id: id }) }",
+            "db::write",
+        ),
+        (
+            "async function run(r: CallRequest) { return iii.call(r) }",
+            "?",
+        ),
+    ]);
+}
+
+// ------------------------------------------------------------- Python
+
+#[test]
+fn python_reads_a_request_with_one_value() {
+    python(&[
+        (
+            "def run(p):\n    r = {\"function_id\": \"db::write\", \"payload\": p}\n    return iii.call(r)",
+            "db::write",
+        ),
+        (
+            "async def run(p):\n    r: CallRequest = CallRequest(function_id=SAVE, payload=p)\n    return await iii.call_async(request=r)\nSAVE = \"db::write\"",
+            "db::write",
+        ),
+        (
+            "SAVE = dict(function_id=\"db::write\")\ndef run(p):\n    return iii.trigger((SAVE))",
+            "db::write",
+        ),
+        (
+            "def run(p):\n    return iii.call({**p.base, \"function_id\": \"db::write\"})",
+            "db::write",
+        ),
+        (
+            "BASE = {\"function_id\": \"db::write\"}\ndef run(p):\n    return iii.call({**BASE, \"payload\": p})",
+            "db::write",
+        ),
+        (
+            "def run(p):\n    return iii.call({\"function_id\": \"db::a\"} if p else CallRequest(function_id=\"db::b\"))",
+            "db::a db::b",
+        ),
+        (
+            "def run(p):\n    r = {\"function_id\": \"db::write\"}\n    r[\"payload\"] = p\n    print(r[\"function_id\"], r.get(\"payload\"))\n    if r:\n        return iii.call(r)",
+            "db::write",
+        ),
+        (
+            "def run(p):\n    r = CallRequest(function_id=\"db::write\")\n    r.payload = p\n    return iii.call(r)",
+            "db::write",
+        ),
+        (
+            "r = {\"function_id\": \"db::other\"}\ndef run(p):\n    r = {\"function_id\": \"db::write\"}\n    return iii.call(r)",
+            "db::write",
+        ),
+    ]);
+}
+
+#[test]
+fn python_does_not_guess_a_request() {
+    python(&[
+        ("def run(r):\n    return iii.call(r)", "?"),
+        (
+            "from requests_of_app import r\ndef run(p):\n    return iii.call(r)",
+            "?",
+        ),
+        (
+            "def run(p):\n    r = {\"function_id\": \"db::a\"}\n    if p:\n        r = {\"function_id\": \"db::b\"}\n    return iii.call(r)",
+            "?",
+        ),
+        (
+            "r = {\"function_id\": \"db::a\"}\ndef change():\n    global r\n    r = {\"function_id\": \"db::b\"}\ndef run(p):\n    return iii.call(r)",
+            "?",
+        ),
+        ("def run(p):\n    for r in p:\n        iii.call(r)", "?"),
+        ("def run(p):\n    return [iii.call(r) for r in p]", "?"),
+        (
+            "def run(p):\n    r = {\"function_id\": \"db::a\"}\n    r[\"function_id\"] = \"db::b\"\n    return iii.call(r)",
+            "?",
+        ),
+        (
+            "def run(p):\n    r = CallRequest(function_id=\"db::a\")\n    r.function_id = \"db::b\"\n    return iii.call(r)",
+            "?",
+        ),
+        (
+            "def run(p):\n    r = {\"function_id\": \"db::a\"}\n    r[p.key] = \"db::b\"\n    return iii.call(r)",
+            "?",
+        ),
+        (
+            "def run(p):\n    r = {\"function_id\": \"db::a\"}\n    r.update(p)\n    return iii.call(r)",
+            "?",
+        ),
+        (
+            "def run(p):\n    r = {\"function_id\": \"db::a\"}\n    r |= p\n    return iii.call(r)",
+            "?",
+        ),
+        (
+            "from route import route\ndef run(p):\n    r = {\"function_id\": \"db::a\"}\n    route(r)\n    return iii.call(r)",
+            "?",
+        ),
+        (
+            "def run(p):\n    match p:\n        case {\"r\": r}:\n            return iii.call(r)\nr = {\"function_id\": \"db::a\"}",
+            "?",
+        ),
+        ("def run(p):\n    return iii.call({**p})", "?"),
+        ("def run(p):\n    return iii.call(CallRequest(**p))", "?"),
+        ("def run(p):\n    return iii.call({p.key: \"db::a\"})", "?"),
+        (
+            "def run(p):\n    return iii.call({\"function\\x5fid\": \"db::a\"})",
+            "?",
+        ),
+        (
+            "def run(p):\n    return iii.call({\"function_id\": \"db::write\", **p})",
+            "? db::write",
+        ),
+        ("def run(p):\n    return iii.call(p.request)", "?"),
+        ("def run(p):\n    return iii.call(request(p))", "?"),
+        ("def run(*p):\n    return iii.call(*p)", "?"),
+        ("def run(p):\n    return iii.call(**p)", "?"),
+    ]);
+}
+
+#[test]
+fn python_follows_a_wrapper_to_the_ids_of_its_callers() {
+    python(&[
+        (
+            "class Client:\n    def call(self, id, payload):\n        return iii.call({\"function_id\": id, \"payload\": payload})\nclient = Client()\ndef run(p):\n    return client.call(\"db::write\", p)",
+            "db::write",
+        ),
+        (
+            "class Client:\n    def __init__(self):\n        self.send = lambda id, payload: iii.call({\"function_id\": id, \"payload\": payload})\nclient = Client()\ndef run(p):\n    return client.send(\"db::write\", p)",
+            "db::write",
+        ),
+        (
+            "class Client:\n    async def send(self, request):\n        return await self.iii.call_async(request)\nclient = Client()\nasync def run(p):\n    r = {\"function_id\": \"db::write\"}\n    return await client.send(r)",
+            "db::write",
+        ),
+        (
+            "def send(request):\n    return iii.call({**request, \"timeout_ms\": 5})\ndef run(p):\n    return send(request={\"function_id\": \"db::write\"})",
+            "db::write",
+        ),
+        (
+            "def send(id):\n    return iii.call({\"function_id\": id})\ndef other():\n    id = \"db::other\"\n    return id\ndef run(p):\n    return send(\"db::write\")",
+            "db::write",
+        ),
+        // With types.
+        (
+            "async def send(id: str, payload: dict | None = None) -> dict:\n    return await iii.call_async({\"function_id\": id, \"payload\": payload})\nasync def run(p: dict) -> dict:\n    return await send(\"db::write\", p)",
+            "db::write",
+        ),
+        (
+            "call = iii.call\ndef run(p):\n    return call({\"function_id\": \"db::write\"})",
+            "db::write",
+        ),
+    ]);
+}
+
+#[test]
+fn python_does_not_guess_the_ids_of_a_wrapper() {
+    python(&[
+        (
+            "def send(request):\n    return iii.call(request)\ndef run(p):\n    return send(p.request)",
+            "?",
+        ),
+        (
+            "def send(id):\n    return iii.call({\"function_id\": id})\ndef run(p):\n    return send(p.id)",
+            "?",
+        ),
+        (
+            "def send(id):\n    id = \"db::\" + id\n    return iii.call({\"function_id\": id})\ndef run(p):\n    return send(\"write\")",
+            "?",
+        ),
+        (
+            "def send(request):\n    request[\"function_id\"] = \"db::b\"\n    return iii.call(request)\ndef run(p):\n    return send({\"function_id\": \"db::a\"})",
+            "?",
+        ),
+        (
+            "def send(request):\n    return iii.call(request)\ndef run(p):\n    return list(map(send, p))",
+            "?",
+        ),
+        (
+            "def run(p):\n    id = p.id\n    return iii.call({\"function_id\": id})\ndef other():\n    id = \"db::other\"\n    return id",
+            "?",
+        ),
+        ("call = iii.call\ndef run(p):\n    return call(p)", "?"),
+    ]);
+}
+
+#[test]
+fn python_call_of_a_module_is_no_call_of_the_client() {
+    python(&[
+        (
+            "import subprocess\ndef run(p):\n    subprocess.call(p)\n    return subprocess.call([\"ls\"])",
+            "",
+        ),
+        (
+            "def run(p):\n    return iii.call(CallRequest(observer=p.observer))",
+            "",
+        ),
+        (
+            "def save(id: str):\n    return client.call(id)\ndef run(p):\n    return save(\"db::write\")",
+            "",
+        ),
+    ]);
+}
+
+/// A Go function and a function of a page can have one name: a call in Go is
+/// no caller of the page's wrapper, and does not run it.
+#[test]
+fn a_name_of_another_language_is_another_function() {
+    let go = "package main\n\nfunc run(p any) any { return call(p) }\n\nfunc call(p any) any { return p }\n\n\
+              func main() { client.RegisterFunction(\"w::run\", run) }\n";
+    let page = "const page = { call: (request) => iii.call(request) }\npage.call({ function_id: 'db::page' })\n";
+    assert_eq!(called(&[("main.go", go), ("page.js", page)]), "");
+}
