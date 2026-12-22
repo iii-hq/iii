@@ -255,6 +255,19 @@ pub(crate) fn dependency_sources(dependency: &Dependency) -> Result<Vec<Source>>
     Ok(out)
 }
 
+/// Each `Cargo.toml` of the worker `folder`, by its name.
+pub(crate) fn manifests(folder: &Path) -> Result<Vec<String>> {
+    let mut paths = Vec::new();
+    files_under(folder, false, &[], &mut paths)?;
+    Ok(manifests_of(folder, &paths))
+}
+
+fn manifests_of(folder: &Path, paths: &[PathBuf]) -> Vec<String> {
+    let manifests = paths.iter().filter(|path| path.ends_with("Cargo.toml"));
+    let names = manifests.filter_map(|path| path.strip_prefix(folder).ok());
+    names.map(|name| parts_of(name).join("/")).collect()
+}
+
 /// [`sources`] of the files that `keep` keeps: (their path parts in `folder`,
 /// their path). With `packages`, no file of another package in a folder below.
 fn read_sources(
@@ -272,9 +285,7 @@ fn read_sources(
     }
     let mut paths = Vec::new();
     files_under(folder, false, packages, &mut paths)?;
-    let manifests = paths.iter().filter(|path| path.ends_with("Cargo.toml"));
-    let manifests = manifests.filter_map(|path| path.strip_prefix(folder).ok());
-    let roots = Roots::new(folder, manifests.map(|path| parts_of(path).join("/")));
+    let roots = Roots::new(folder, &manifests_of(folder, &paths));
     let mut out = Vec::new();
     for path in paths {
         let relative = path.strip_prefix(folder).unwrap_or(&path);

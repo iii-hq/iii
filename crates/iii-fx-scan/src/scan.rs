@@ -808,6 +808,7 @@ pub(crate) fn scan(
     folder: &Path,
     bindings: Option<&Bindings>,
     worker: Option<&str>,
+    modules: &BTreeSet<PathBuf>,
 ) -> Result<Scan> {
     let mut files = sources(folder)?;
     if files.is_empty() {
@@ -890,9 +891,7 @@ pub(crate) fn scan(
     }
     let rust: Vec<At> = s.rust_files().collect();
     s.shapes.renames = Renames::new(&rust, &s.modules);
-    let mut folders: Vec<PathBuf> = dependencies.iter().map(|d| d.folder.clone()).collect();
-    folders.push(fs::canonicalize(folder)?);
-    s.places = Some(Places::new(&files, &s.roots, &s.crate_of, &folders));
+    s.places = Some(Places::new(&files, &s.roots, &s.crate_of, modules));
     // What lets an object hold a free function: the keys of the definitions need it.
     // The SDK gets the handler of a registration: no object of the worker holds it. Not
     // when the worker has its own `register_function` or `fn` (it can keep the handler),

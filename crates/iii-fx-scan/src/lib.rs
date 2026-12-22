@@ -128,7 +128,7 @@ mod tree;
 mod value;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -289,7 +289,7 @@ pub struct Scan {
 /// the range of i64 and u64 (`0x10`), or a fixed address without exactly a host
 /// and a port. The values of another definition are not read.
 pub fn scan(folder: &Path, bindings: Option<&Bindings>) -> anyhow::Result<Scan> {
-    scan::scan(folder, bindings, None)
+    scan_worker(folder, bindings, None)
 }
 
 /// [`scan`] of a worker named `worker`: the `name` of its `iii.worker.yaml`.
@@ -301,5 +301,17 @@ pub fn scan_worker(
     bindings: Option<&Bindings>,
     worker: Option<&str>,
 ) -> anyhow::Result<Scan> {
-    scan::scan(folder, bindings, worker)
+    scan_with_modules(folder, bindings, worker, &BTreeSet::new())
+}
+
+/// [`scan_worker`], with the files that the `source` of the worker has, by their
+/// real paths: the scan opens no other file that a `#[path]` names. A module
+/// with a file that is not there is one that the scan does not find.
+pub fn scan_with_modules(
+    folder: &Path,
+    bindings: Option<&Bindings>,
+    worker: Option<&str>,
+    modules: &BTreeSet<PathBuf>,
+) -> anyhow::Result<Scan> {
+    scan::scan(folder, bindings, worker, modules)
 }

@@ -10,10 +10,11 @@
 //! Each shape has its twin where the scan must keep the call, or must say that
 //! it cannot read the code.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use iii_fx_scan::scan;
+use iii_fx_scan::{path_modules, scan_with_modules};
 use serde_json::Value;
 
 /// The worker `w` with the shared crate `crates/ui` (`my-ui`, `my_ui`), in a
@@ -37,8 +38,15 @@ fn worker(base: &tempfile::TempDir, files: &[(&str, &str)]) -> PathBuf {
     root.join("w")
 }
 
+/// The scan with the files of a `#[path]` of the worker, but not one in `secret/`.
 fn scan_json(folder: &Path) -> Value {
-    serde_json::to_value(scan(folder, None).expect("the scan")).expect("JSON")
+    let mut modules: BTreeSet<PathBuf> = path_modules(folder, &[])
+        .expect("the modules")
+        .into_iter()
+        .collect();
+    modules.retain(|file| !file.iter().any(|part| part == "secret"));
+    let found = scan_with_modules(folder, None, None, &modules).expect("the scan");
+    serde_json::to_value(found).expect("JSON")
 }
 
 fn scan_of(files: &[(&str, &str)]) -> Value {
@@ -1352,9 +1360,14 @@ impl Reload {{
             with(case("#[path = \"../vendor/build.rs\"]\nmod more;", "let reload = my_ui::Reload::new(Arc::new(save));", ""), "w/vendor/build.rs", "// Reload { f }\npub fn log() { info!(\"Reload f\"); }\n#[cfg(test)] mod tests { use super::*; fn f() -> Reload { Reload::new(x) } }\n"),
         ),
         (
-            "a file out of the worker, which the scan does not read",
-            Says::Unread,
+            "a file out of the worker that `source` has, and that does not name the type",
+            Says::Found,
             with(case("#[path = \"../../more/build.rs\"]\nmod more;", "let reload = my_ui::Reload::new(Arc::new(save));", ""), "more/build.rs", "pub fn log() {}\n"),
+        ),
+        (
+            "a file that `source` does not have",
+            Says::Unread,
+            with(case("#[path = \"../../secret/build.rs\"]\nmod more;", "let reload = my_ui::Reload::new(Arc::new(save));", ""), "secret/build.rs", "pub fn log() {}\n"),
         ),
         (
             "a path with an escape",

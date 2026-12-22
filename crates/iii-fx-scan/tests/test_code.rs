@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use iii_fx_scan::{path_modules, scan, source_files};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// The folder `w` of a new repository with these files.
 fn worker(base: &tempfile::TempDir, files: &[(&str, &str)]) -> PathBuf {
@@ -396,6 +396,35 @@ fn a_root_of_the_manifest_is_no_test() {
     for (name, found, files) in cases {
         assert_eq!(finds(&files), found, "{name}");
     }
+}
+
+/// The crate roots of a package in the worker are not known: no function of the
+/// worker is read in full. No text of the file is in the reason.
+#[test]
+fn a_cargo_toml_that_does_not_parse_is_said() {
+    let files = [
+        ("w/src/main.rs", HANDLER),
+        (
+            "w/crates/inner/Cargo.toml",
+            "[lib]\npath = \"src/secret.rs\"\npath =",
+        ),
+        ("w/crates/inner/src/main.rs", "#[cfg(test)]\nmod secret;\n"),
+        ("w/crates/inner/src/secret.rs", ""),
+    ];
+    let base = tempfile::tempdir().expect("a temp folder");
+    let folder = worker(&base, &[&[TOML], &files[..]].concat());
+    let unread = json!([{
+        "file": "crates/inner/Cargo.toml",
+        "line": 1,
+        "id": "w::ping",
+        "why": "the worker has the local dependency `crates/inner` that the scan does not read: \
+                the crate roots of its Cargo.toml are not known, it is not TOML",
+    }]);
+    assert_eq!(scan_json(&folder)["unread"], unread);
+
+    // The manifest of the worker itself is an error.
+    fs::write(folder.join("Cargo.toml"), "[lib]\npath =").expect("write the file");
+    assert!(scan(&folder, None).is_err());
 }
 
 /// The library `crates/helper`, a path dependency of the worker.

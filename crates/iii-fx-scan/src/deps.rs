@@ -271,13 +271,15 @@ fn tables(manifest: &toml::Table) -> Vec<&toml::Table> {
 /// The local dependencies of the worker in `folder`: the Rust path
 /// dependencies, and theirs in turn, then the local dependencies of Go,
 /// JavaScript and Python ([`crate::local`]), each once, in the order that
-/// they are found; and the ones that the scan cannot read. A manifest that
+/// they are found; and the ones that the scan cannot read, with the packages in
+/// the worker folder that have a `Cargo.toml` that it cannot read. A manifest that
 /// the scan cannot parse is an error, as a file that the scan cannot read.
 pub(crate) fn path_dependencies(folder: &Path) -> Result<Found> {
     let mut found = walk(folder, &mut Vec::new())?;
     let local = crate::local::local_dependencies(folder)?;
     found.read.extend(local.read);
     found.refused.extend(local.refused);
+    found.refused.extend(crate::roots::broken(folder)?);
     Ok(found)
 }
 

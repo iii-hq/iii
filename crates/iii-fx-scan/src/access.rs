@@ -24,7 +24,7 @@
 //! macro. A file that no other one names, and that is no crate root, can be
 //! in any module (a macro such as `automod::dir!` names it): no limit.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -209,12 +209,12 @@ pub(crate) struct Places {
 }
 
 impl Places {
-    /// `folders`: the real folders of the worker and of its path dependencies.
+    /// `admitted`: the real files that the `source` of the worker has.
     pub(crate) fn new(
         files: &[Source],
         roots: &[N],
         crate_of: &[usize],
-        folders: &[PathBuf],
+        admitted: &BTreeSet<PathBuf>,
     ) -> Self {
         let by_name: HashMap<&str, usize> = files
             .iter()
@@ -246,7 +246,7 @@ impl Places {
                 {
                     continue;
                 }
-                let words = module.words(&files[file].path, &read, folders);
+                let words = module.words(&files[file].path, &read, admitted);
                 hidden = hidden.zip(words).map(|(mut all, words)| {
                     all.extend(words);
                     all
@@ -376,13 +376,13 @@ impl Module {
     }
 
     /// The names in its files that are not in `read`; None when there is no
-    /// file, when one has a module of its own, or when one is out of `folders`:
-    /// the scan does not read that one.
+    /// file, when one has a module of its own, or when one is not `admitted`: the
+    /// scan does not open that one.
     fn words(
         &self,
         file: &Path,
         read: &HashSet<PathBuf>,
-        folders: &[PathBuf],
+        admitted: &BTreeSet<PathBuf>,
     ) -> Option<Vec<String>> {
         if self.paths.iter().any(String::is_empty) {
             return None;
@@ -395,7 +395,7 @@ impl Module {
             if read.contains(&real) {
                 continue;
             }
-            if !folders.iter().any(|folder| real.starts_with(folder)) {
+            if !admitted.contains(&real) {
                 return None;
             }
             let code = fs::read(&path).ok()?;

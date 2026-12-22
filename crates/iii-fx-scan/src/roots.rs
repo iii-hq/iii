@@ -4,7 +4,6 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! The local path dependencies of a Rust worker: their code runs in the worker,
 //! The crate roots of a folder: the files that Cargo builds with no `mod`. Each
 //! `Cargo.toml` of the folder says them, by a path (`[lib] path`, `[[bin]] path`,
 //! `build`) or by the names that Cargo finds by itself. A folder with no
@@ -14,9 +13,11 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
+use anyhow::Result;
 use toml::{Table, Value};
 
-use crate::deps::lexical;
+use crate::deps::{Refused, lexical, repository, root_of};
+use crate::source::manifests;
 
 /// The names are from the folder: `crates/ui/src/lib.rs`.
 pub(crate) struct Roots {
@@ -30,8 +31,8 @@ pub(crate) struct Roots {
 
 impl Roots {
     /// `manifests`: each `Cargo.toml` of `folder`, by its name. One that cannot
-    /// be read names no file.
-    pub(crate) fn new(folder: &Path, manifests: impl Iterator<Item = String>) -> Self {
+    /// be read names no file: see [`broken`].
+    pub(crate) fn new(folder: &Path, manifests: &[String]) -> Self {
         let mut out = Roots {
             packages: BTreeSet::from([String::new()]),
             named: BTreeSet::new(),
@@ -39,8 +40,7 @@ impl Roots {
         };
         for manifest in manifests {
             let package = manifest.trim_end_matches("Cargo.toml").to_string();
-            let text = fs::read_to_string(folder.join(&manifest)).unwrap_or_default();
-            if let Ok(table) = text.parse::<Table>() {
+            if let Ok(table) = read(folder, manifest) {
                 let paths = lib(&table).into_iter().chain(not_lib(&table));
                 out.named.extend(paths.map(|path| plain(&package, path)));
                 let on_request = bins(&table).filter(|bin| bin.get("required-features").is_some());
@@ -63,6 +63,35 @@ impl Roots {
         let by_itself = |package: &String| name.strip_prefix(package).is_some_and(found_by_cargo);
         self.named.contains(name) || self.packages.iter().any(by_itself)
     }
+}
+
+/// The `Cargo.toml` with the name `manifest` in `folder`, or why the scan does
+/// not read it. The reason has no text of the file.
+fn read(folder: &Path, manifest: &str) -> Result<Table, &'static str> {
+    let path = folder.join(manifest);
+    let real = fs::canonicalize(&path).map_err(|_| "it cannot be read")?;
+    let worker = fs::canonicalize(folder).map_err(|_| "it cannot be read")?;
+    if !real.starts_with(repository(&worker).unwrap_or_else(|| root_of(&worker))) {
+        return Err("it links out of the repository");
+    }
+    let text = fs::read_to_string(real).map_err(|_| "it cannot be read")?;
+    text.parse().map_err(|_| "it is not TOML")
+}
+
+/// Each package in the worker `folder` whose `Cargo.toml` the scan cannot read: a
+/// crate root that it names can be missing in the scan.
+pub(crate) fn broken(folder: &Path) -> Result<Vec<Refused>> {
+    let manifests = manifests(folder)?.into_iter();
+    let refused = manifests.filter_map(|file| {
+        let why = read(folder, &file).err()?;
+        Some(Refused {
+            what: format!("`{}`", file.trim_end_matches("/Cargo.toml")),
+            why: format!("the crate roots of its Cargo.toml are not known, {why}"),
+            line: 1,
+            file,
+        })
+    });
+    Ok(refused.collect())
 }
 
 /// `src/bin/server.rs` and `src/bin/server/main.rs`, not `src/bin/server/other.rs`.
