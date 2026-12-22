@@ -173,13 +173,15 @@ fn rust_start_helper_law_and_test_module() {
 }
 
 /// Hidden files and folders, tests, dependencies, build output, probes and
-/// generated bindings are not the worker's source.
+/// generated bindings are not the worker's source. Rust code is a test only when
+/// the code says so: the name `foo_test.rs` says nothing.
 #[test]
 fn skipped_files() {
     let call = "iii.call({ function_id: \"x::y\" })\n";
     let mut files = vec![
         ("main.ts", "export const a = 1\n"),
         ("sub/lib.py", "x = 1\n"),
+        ("foo_test.rs", "x = 1\n"),
     ];
     for skipped in [
         ".hidden/x.ts",
@@ -187,8 +189,8 @@ fn skipped_files() {
         "foo.test.ts",
         "foo_test.go",
         "test_foo.py",
-        "foo_test.rs",
         "tests/x.py",
+        "tests/x.rs",
         "node_modules/m/index.js",
         "dist/x.js",
         "zz_iii_fx_probe.ts",
@@ -208,6 +210,10 @@ fn skipped_files() {
     assert_eq!(
         read,
         [
+            (
+                "foo_test.rs",
+                "sha256:9e26bf369911c45c243c684147b23fc9e1dcfcf257d299a1c632016a6fcd33f4"
+            ),
             (
                 "main.ts",
                 "sha256:a3b135bcfeaabda5d6780642cf256059889ad4649c9ba4f7a4d5d6e83a68b402"
@@ -1164,7 +1170,8 @@ fn a_syntax_error_is_found_at_its_line() {
 /// A `#[path]` module is where rustc reads it: from the folder of the file of
 /// the `mod` item, or from the folder of its inline block. The modules are the
 /// files that `source_files` does not list: in a skipped folder or out of the
-/// worker folder, and the modules of those files in turn.
+/// worker folder, and the modules of those files in turn. A `mod tests` with no
+/// `#[cfg(test)]` is code of the worker.
 #[test]
 fn rust_path_modules() {
     let root = worker(
@@ -1220,6 +1227,7 @@ fn rust_path_modules() {
             "w/src/a/vendor/b.rs",
             "w/src/vendor/impl/real.rs",
             "w/src/vendor/other.rs",
+            "w/src/vendor/tests.rs",
         ]
     );
     // A folder with no Rust code has no path modules.

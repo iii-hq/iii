@@ -967,7 +967,7 @@ fn glob(dir: &Path, parts: &[&str], out: &mut Vec<PathBuf>, budget: &mut usize) 
                 entry.path(),
             )
         })
-        .filter(|(name, _)| !name.starts_with('.') && !crate::source::SKIP.contains(&name.as_str()))
+        .filter(|(name, _)| !name.starts_with('.') && !crate::source::skipped_name(name))
         .collect();
     subfolders.sort();
     for (name, path) in subfolders {
