@@ -31,6 +31,8 @@ pub const NOTE: &str = "Written by the boundary test. Each effect comes from a t
     laws: what the author states on the registration; no test proves a law. \
     not_reached: the lines of the function that no case ran.";
 
+/// The text for a private function with a type on a table, and no case.
+const NEEDS_CASE: &str = "a private function needs a case of its own too, which the engine refuses";
 /// After [`NOTE`] in a list with a `not_seen`.
 pub const NOT_SEEN_NOTE: &str = " not_seen: what the check did not see; the function is at most declared, \
     also when the cases ran each line of it.";
@@ -1243,6 +1245,11 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
         if is_start {
             entry.insert("effects".into(), Json::Array(effects));
         } else if let Some(handlers) = &plan.handlers {
+            // `confirmed` needs a case of the function, also of a private one.
+            let mut tables = own.iter().map(|&t| databases.shows(&tested, types, t));
+            let needs_case = tried.is_none()
+                && is_private(&run.catalog, function_id)
+                && tables.any(|shown| shown.is_some());
             // What the types of the function say, and the check did not see: each text once.
             let blind: IndexSet<String> = own
                 .iter()
@@ -1256,6 +1263,7 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                         None => not_seen(effect),
                     }
                 })
+                .chain(needs_case.then(|| NEEDS_CASE.to_string()))
                 .chain(databases.not_told())
                 .chain(run.start.databases.not_told())
                 .collect();

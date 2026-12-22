@@ -784,6 +784,24 @@ fn the_case_of_its_caller_shows_the_table_of_a_private_function() {
     }
 }
 
+/// With no case of its own, it is `declared` also when the case of its caller shows the table.
+#[test]
+fn a_private_function_needs_a_case_of_its_own() {
+    let needs = "a private function needs a case of its own too, which the engine refuses";
+    let no_write = of_a_caller(NO_WRITE);
+    let cases: [(&[&str], Vec<&str>); 2] = [
+        (&["write orders"], vec![needs]),
+        (&[], vec![&no_write, needs]),
+    ];
+    for (seen, reasons) in cases {
+        let mut run = with_private(WRITE, WRITE, saw(PG, seen));
+        run.runs.remove(0);
+        let reasons = reasons.into_iter().map(String::from).collect();
+        let checked = run.check();
+        assert_eq!(grade(&checked, "w::private"), ("declared".into(), reasons));
+    }
+}
+
 /// Else it stays `declared`, and the chain of its caller too.
 #[test]
 fn what_does_not_show_the_table_of_a_private_function() {
