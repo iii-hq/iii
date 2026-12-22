@@ -1515,55 +1515,7 @@ In one line, the call is:
   </Tab>
   <Tab title="Rust">
     ```rust
-    let response = iii.call(CallRequest::observer(&obs, request)).await?; // the target's result
-    use iii_sdk::protocol::CallRequest;
-    use iii_sdk::{
-        AddedHook, Call, DeliverHook, Error, ObserveRejection, Observer, RemovedHook,
-    };
-    use serde_json::{json, Value};
-
-    #[iii_sdk::function(function_id = "http::on-request", args_format = HttpRouteArgs, private)]
-    fn on_request(request: HttpRequest) -> Result<HttpRequest, Error> {
-        Ok(request)
-    }
-
-    /// The route table, shared by its hooks, and the client to call targets with.
-    #[derive(Clone)]
-    struct Routes { /* table, worker: IIIClient */ }
-    impl AddedHook for Routes {
-        async fn on_added(&self, obs: Observer) -> Result<(), ObserveRejection> {
-            self.add(obs) // HTTP_ROUTE_CONFLICT
-        }
-    }
-    impl RemovedHook for Routes {
-        async fn on_removed(&self, obs: Observer) {
-            self.remove(obs.id());
-        }
-    }
-    impl DeliverHook for Routes {
-        async fn on_deliver(&self, call: Call, _observers: Vec<Observer>) -> Result<Value, Error> {
-            let request: HttpRequest = serde_json::from_value(call.input.clone())
-                .map_err(|e| Error::Handler(e.to_string()))?;
-            let Some(route) = self.matches(&request.method, &request.path) else {
-                return Ok(json!({ "status_code": 404 }));
-            };
-            if !route.obs.matches(&call) {
-                return Ok(json!({ "status_code": 422 }));
-            }
-            run_middleware(&route, &request).await?;
-            let payload = json!(HttpRequest { path_params: route.params.clone(), ..request });
-            self.worker.call(CallRequest::observer(&route.obs, payload)).await
-        }
-    }
-
-    // by id, right after the client is made, so the hooks see every observer
-    worker.on_observer_added_for("http::on-request", routes.clone());
-    worker.on_observer_removed_for("http::on-request", routes.clone());
-    worker.on_observation_deliver_for("http::on-request", routes.clone());
-
-    // each request is a call of http::on-request, and its result is the response
-    let request = json!(to_http_request(req));
-    let response = worker.call(CallRequest::new("http::on-request", request)).await?;
+    let response = worker.call(CallRequest::observer(&obs, request)).await?; // the target's result
     ```
 
   </Tab>
