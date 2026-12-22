@@ -88,6 +88,25 @@ impl<'a> N<'a> {
         self.node.prev_sibling().map(|n| self.wrap(n))
     }
 
+    /// The token before the node is no attribute and no comment. The siblings
+    /// of a node are slow to find: this reads only the text before it.
+    pub(crate) fn surely_has_no_attribute(self) -> bool {
+        let before = self.code[..self.start()].trim_ascii_end();
+        let line = before.rsplit(|b| *b == b'\n').next().unwrap_or_default();
+        before.last().is_none_or(|last| b"({[,;}".contains(last))
+            && !line.windows(2).any(|two| two == b"//")
+    }
+
+    /// The grammar does not read all of the node.
+    pub(crate) fn has_error(self) -> bool {
+        self.node.has_error()
+    }
+
+    /// The node is the first child of `parent`.
+    pub(crate) fn starts(self, parent: Self) -> bool {
+        self.node.parent() == Some(parent.node) && self.node.prev_sibling().is_none()
+    }
+
     /// The text of the node. An invalid UTF-8 byte becomes U+FFFD, as with
     /// Python's `decode(errors="replace")`.
     pub(crate) fn text(self) -> String {

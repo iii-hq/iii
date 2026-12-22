@@ -36,9 +36,9 @@ use super::{At, Scanner, enclosing_function, span_of, starts_upper};
 use crate::access::{Access, arguments, field_access, inert, is_inert, of_trait, parameters};
 use crate::lang::{
     Key, Lang, Name, Renamed, Span, field_of_type, impl_of, in_use, is_value_name, named_type,
-    type_name, typed_field,
+    shorthand, type_name, typed_field,
 };
-use crate::source::{attributes, in_test_code};
+use crate::source::{attributes, built, built_parts, elements, in_test_code, of_tests, sometimes};
 use crate::tree::{N, text, within};
 
 /// The derives that make no value of a field that is not a copy of another.
@@ -152,7 +152,11 @@ impl<'a> Types<'a> {
                         if node.kind() == "struct_item" {
                             out.structs.entry(name()).or_default().push((file, node));
                         }
-                        for field in fields_of(node) {
+                        let fields = match of_tests(node) {
+                            true => vec![],
+                            false => fields_of(node),
+                        };
+                        for field in fields {
                             let name = match field.field("name") {
                                 Some(name) => name.text(),
                                 None => "0".to_string(),
@@ -357,7 +361,7 @@ fn fields_of(item: N) -> Vec<N> {
         Some(body) if body.kind() == "field_declaration_list" => body
             .named()
             .into_iter()
-            .filter(|n| n.kind() == "field_declaration")
+            .filter(|n| n.kind() == "field_declaration" && !of_tests(*n))
             .collect(),
         Some(body) if body.kind() == "ordered_field_declaration_list" => vec![body],
         _ => vec![],
@@ -633,8 +637,8 @@ impl<'a> Search<'_, 'a> {
             }
             "generic_function" => self.function(file, value.field("function")?),
             "array_expression" => {
-                let mut elements = value.named_without(&["comment"]).into_iter();
-                elements.try_for_each(|element| self.function(file, element))
+                let mut all = elements(value).into_iter();
+                all.try_for_each(|element| self.function(file, element))
             }
             "if_expression" => {
                 self.function(file, value.field("consequence")?)?;
@@ -642,7 +646,7 @@ impl<'a> Search<'_, 'a> {
                 self.function(file, other)
             }
             "match_expression" => {
-                let arms = value.field("body")?.named();
+                let arms = built(value.field("body")?);
                 let mut arms = arms.into_iter().filter(|n| n.kind() == "match_arm");
                 arms.try_for_each(|arm| self.function(file, arm.field("value")?))
             }
@@ -671,6 +675,8 @@ impl<'a> Search<'_, 'a> {
     fn variable(&mut self, file: usize, name: N<'a>, binding: Binding<'a>) -> Option<()> {
         let at = binding.at();
         match binding {
+            // `#[cfg(unix)] let f = a; #[cfg(windows)] let f = b;`
+            Binding::Value(source) if source.parent().is_some_and(sometimes) => return None,
             Binding::Value(source) => self.function(file, source)?,
             Binding::Parameter(parameter) => {
                 for (from, argument) in self.arguments(file, parameter)? {
@@ -725,6 +731,7 @@ impl<'a> Search<'_, 'a> {
         for node in definition.walk().filter(|n| n.kind() == "identifier") {
             if is_called(node)
                 && let Some(binding) = self.binding(node)
+                && !in_test_code(node)
             {
                 self.variable(file, node, binding)?;
             }
@@ -835,7 +842,7 @@ impl<'a> Search<'_, 'a> {
     /// values of a function of the worker.
     fn returned(&mut self, file: usize, call: N<'a>) -> Option<()> {
         let callee = call.field("function")?;
-        let given = call.field("arguments")?.named_without(&["comment"]);
+        let given = elements(call.field("arguments")?);
         if callee.kind() == "field_expression" {
             // The scan does not know the type of `x` in `x.get()`.
             let same =
@@ -874,10 +881,13 @@ impl<'a> Search<'_, 'a> {
         let returns: Vec<N> = body
             .walk()
             .filter(|n| n.kind() == "return_expression" && enclosing(*n).same(definition))
+            .filter(|n| !in_test_code(*n))
             .collect();
         match last_expression(body) {
             Some(last) => self.function(file, last)?,
-            None if returns.is_empty() => return None,
+            None if returns.is_empty() || last_statement(body).is_some_and(sometimes) => {
+                return None;
+            }
             None => {}
         }
         for node in returns {
@@ -901,7 +911,7 @@ impl<'a> Search<'_, 'a> {
             if self.is_handler(file, node) && !node.same(value) {
                 continue;
             }
-            todo.extend(node.children());
+            todo.extend(built(node));
             found |= match node.kind() {
                 "closure_expression" => true,
                 "identifier" if is_value_name(node) => self.name(file, node, value)?,
@@ -1067,7 +1077,9 @@ impl<'a> Search<'_, 'a> {
             let found = match scope.kind() {
                 "function_item" => scope.field("parameters").and_then(|all| {
                     all.named().into_iter().find_map(|parameter| {
-                        Some(match binds(parameter.field("pattern")?, &name)? {
+                        let bound = binds(parameter.field("pattern")?, &name)?;
+                        Some(match bound {
+                            _ if of_tests(parameter) => return None,
                             Bound::Whole => Binding::Parameter(parameter),
                             _ => Binding::Unknown(parameter),
                         })
@@ -1100,7 +1112,10 @@ impl<'a> Search<'_, 'a> {
                     .into_iter()
                     .filter(|n| n.kind() == "let_declaration" && before(*n))
                     .rev()
-                    .find_map(|n| self.bound(n, &name)),
+                    .filter_map(|n| Some((n, self.bound(n, &name)?)))
+                    // The attributes are slow: only for a `let` with the name.
+                    .find(|(n, _)| !of_tests(*n))
+                    .map(|(_, bound)| bound),
             };
             if found.is_some() || scope.kind() == "function_item" {
                 return found;
@@ -1120,10 +1135,7 @@ impl<'a> Search<'_, 'a> {
         if let Some(value) = value.filter(|v| v.kind() == "tuple_expression")
             && pattern.kind() == "tuple_pattern"
         {
-            let (names, values) = (
-                pattern.named_without(&["comment"]),
-                value.named_without(&["comment"]),
-            );
+            let (names, values) = (pattern.named_without(&["comment"]), built_parts(value));
             if names.len() == values.len() {
                 let mut each = names.into_iter().zip(values);
                 return each.find_map(|(p, v)| self.pattern(p, Some(v), name));
@@ -1141,10 +1153,7 @@ impl<'a> Search<'_, 'a> {
     fn arguments(&self, file: usize, parameter: N<'a>) -> Option<Vec<At<'a>>> {
         let list = parameter.parent()?;
         let function = list.parent().filter(|f| f.kind() == "function_item")?;
-        let at = list
-            .named_without(&["comment"])
-            .iter()
-            .position(|p| p.same(parameter))?;
+        let at = built_parts(list).iter().position(|p| p.same(parameter))?;
         let mut out = Vec::new();
         // With no caller, the function does not run.
         for (from, call) in self.callers(file, function)? {
@@ -1154,7 +1163,11 @@ impl<'a> Search<'_, 'a> {
             }
             // The parameters count `self`: `x.f(a)` does not write it.
             let by_dot = usize::from(callee.kind() == "field_expression");
-            let given = call.field("arguments")?.named_without(&["comment"]);
+            let given = built_parts(call.field("arguments")?);
+            // `f(#[cfg(unix)] a, b)`: `b` is the first one in some builds.
+            if given.iter().any(|n| n.kind() == "attribute_item") {
+                return None;
+            }
             out.push((from, *given.get(at.checked_sub(by_dot)?)?));
         }
         Some(out)
@@ -1344,10 +1357,14 @@ fn is_called_field(field: N) -> bool {
 }
 
 /// The value of a block: its last expression, or the value of `return x;`.
+/// The last statement of a block in a normal build.
+fn last_statement(block: N) -> Option<N> {
+    elements(block).last().copied()
+}
+
+/// None also when another build has another one: `#[cfg(unix)] { a } #[cfg(windows)] { b }`.
 fn last_expression(block: N) -> Option<N> {
-    let last = *block
-        .named_without(&["line_comment", "block_comment"])
-        .last()?;
+    let last = last_statement(block).filter(|last| !sometimes(*last))?;
     if last.kind() != "expression_statement" {
         return (!last.kind().ends_with("_item") && !last.kind().ends_with("_declaration"))
             .then_some(last);
@@ -1445,7 +1462,7 @@ fn later_values<'a>(
                 if callee.kind() == "field_expression"
                     && first_name(callee).as_deref() == Some(name)
                 {
-                    out.extend(node.field("arguments")?.named_without(&["comment"]));
+                    out.extend(elements(node.field("arguments")?));
                 }
             }
             "reference_expression"
@@ -1544,8 +1561,7 @@ fn fields_named(node: N) -> HashSet<String> {
             (items.into_iter())
                 .filter_map(|item| match item.kind() {
                     "field_initializer" => Some(text(item.field("field"))),
-                    "shorthand_field_initializer" => Some(item.text()),
-                    _ => None,
+                    _ => shorthand(item).map(N::text),
                 })
                 .collect()
         }
@@ -1596,16 +1612,18 @@ fn field_value<'a>(
     };
     match node.kind() {
         "struct_expression" if of_type(node.field("name")) => {
-            let items = node.field("body").map(N::named).unwrap_or_default();
-            items.into_iter().find_map(|item| match item.kind() {
+            let items = node.field("body").map(elements).unwrap_or_default();
+            let mut given = items.into_iter().filter_map(|item| match item.kind() {
                 "field_initializer" if text(item.field("field")) == field => {
                     Some(item.field("value"))
                 }
-                "shorthand_field_initializer" if item.text() == field => {
-                    Some(item.named().first().copied())
-                }
-                _ => None,
-            })
+                _ => shorthand(item)
+                    .filter(|name| name.text() == field)
+                    .map(Some),
+            });
+            let first = given.next()?;
+            // `S { #[cfg(unix)] f: a, #[cfg(windows)] f: b }`
+            Some(first.filter(|_| given.next().is_none()))
         }
         "struct_pattern" if of_type(node.field("type")) => node
             .named()

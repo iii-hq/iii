@@ -29,7 +29,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::lang::Lang;
-use crate::source::{Source, attributes, in_test_code, parse_rust, rust_string};
+use crate::source::{Source, attributes, built_parts, in_test_code, parse_rust, rust_string};
 use crate::tree::{N, text};
 
 /// The attributes that change neither who can call a function nor its parameters.
@@ -158,12 +158,12 @@ pub(crate) fn field_access(item: N, field: N) -> Access {
 }
 
 /// The number of parameters of a function, `self` counted; None when the scan
-/// is not sure: a closure, an attribute on a parameter (`#[cfg]`), `...`.
+/// is not sure: a closure, an attribute on a parameter (`#[cfg(unix)]`), `...`.
 pub(crate) fn parameters(definition: N) -> Option<usize> {
     let parameters = definition
         .field("parameters")
-        .filter(|_| definition.kind() == "function_item" && inert(definition))?
-        .named_without(&["comment"]);
+        .filter(|_| definition.kind() == "function_item" && inert(definition))
+        .map(built_parts)?;
     parameters
         .iter()
         .all(|p| p.is(&["parameter", "self_parameter"]))
@@ -188,7 +188,7 @@ pub(crate) fn arguments(name: N) -> Option<usize> {
     if call.kind() != "call_expression" || !call.field("function")?.same(callee) {
         return None;
     }
-    let arguments = call.field("arguments")?.named_without(&["comment"]);
+    let arguments = built_parts(call.field("arguments")?);
     (!arguments.iter().any(|a| a.is(&["attribute_item", "ERROR"])))
         .then_some(arguments.len() + receiver)
 }

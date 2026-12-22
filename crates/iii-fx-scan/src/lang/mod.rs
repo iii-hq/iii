@@ -20,7 +20,7 @@ pub(crate) use library::Library;
 pub(crate) use names::{Name, Renamed, Renames};
 pub(crate) use rust::{
     Piece, field_of_type, format_pieces, impl_of, impl_trait_path, impl_type, in_use,
-    is_value_name, named_type, type_name, typed_field,
+    is_value_name, named_type, shorthand, type_name, typed_field,
 };
 
 use std::collections::HashSet;
@@ -28,6 +28,7 @@ use std::collections::HashSet;
 use anyhow::Result;
 
 use crate::Bindings;
+use crate::source::elements;
 use crate::tree::{N, object_of, starts_upper, strip_chars, text, unquote};
 use crate::value::{Dict, Value};
 
@@ -227,15 +228,14 @@ impl Lang {
     }
 
     pub(crate) fn call_args(self, call: N) -> Vec<N> {
-        let skip: &[&str] = match self {
-            Lang::Python => &["comment", "keyword_argument"],
-            // `comment` also skips `line_comment` and `block_comment` (see `named_without`).
-            Lang::Rust => &["comment", "attribute_item"],
-            _ => &["comment"],
+        let Some(arguments) = call.field("arguments") else {
+            return vec![];
         };
-        call.field("arguments")
-            .map(|args| args.named_without(skip))
-            .unwrap_or_default()
+        match self {
+            Lang::Python => arguments.named_without(&["comment", "keyword_argument"]),
+            Lang::Rust => elements(arguments),
+            _ => arguments.named_without(&["comment"]),
+        }
     }
 
     pub(crate) fn function_name(self, node: N) -> Option<String> {

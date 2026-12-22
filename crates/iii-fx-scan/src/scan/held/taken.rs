@@ -30,7 +30,7 @@ impl<'a> Search<'_, 'a> {
             if self.is_handler(file, node) && !node.same(value) {
                 continue;
             }
-            todo.extend(node.children());
+            todo.extend(built(node));
             let is_given = || given && self.is_given(file, node, value);
             match node.kind() {
                 // One in the handler, or in another closure, is code already.
@@ -218,7 +218,7 @@ impl<'a> Search<'_, 'a> {
                     let Some(call) = parent.parent() else {
                         return false;
                     };
-                    let first = parent.named_without(&["comment"]).first().copied();
+                    let first = elements(parent).first().copied();
                     let callee = call.field("function");
                     let of_worker = callee.is_none_or(|callee| {
                         callee.kind() == "field_expression"

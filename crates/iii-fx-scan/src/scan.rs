@@ -22,7 +22,7 @@ use crate::access::{Access, Places, access, parameters};
 use crate::deps::{Found, path_dependencies};
 use crate::lang::{Held, Id, Key, Lang, Library, Piece, Renames, Shapes, Site, Span};
 use crate::schema::Modules;
-use crate::source::{Source, dependency_sources, in_test_code, sources};
+use crate::source::{Source, built, dependency_sources, in_test_code, sources};
 use crate::tree::{N, keyed, last_part, squeeze, starts_upper, text, unquote, within};
 use crate::value::{Defined, Definition, read_laws, read_type, statement};
 use crate::{Bindings, Call, HELPER_STEPS, Inferred, Observer, START, Scan, Type, Unread};
@@ -683,7 +683,7 @@ impl<'a> Scanner<'a> {
             if lang == Lang::Rust {
                 held.extend(self.kept(file, current).flatten().into_iter().flatten());
             }
-            todo.extend(current.children());
+            todo.extend(built(current));
         }
         (out, held)
     }
@@ -1229,7 +1229,8 @@ pub(crate) fn scan(
     for (id, handlers) in &s.handlers {
         let code = s.function_reach[id].iter().any(|&(file, node)| {
             let kinds = s.langs[file].function_types();
-            node.is(kinds) || node.walk().any(|inner| inner.is(kinds))
+            let is_code = |inner: N| inner.is(kinds) && !in_test_code(inner);
+            node.is(kinds) || node.walk().any(is_code)
         });
         if code {
             continue;
@@ -1267,8 +1268,9 @@ pub(crate) fn scan(
             let places = places.entry(span_of(file, node)).or_insert_with(|| {
                 node.walk()
                     .filter(|&n| {
-                        not_followed.contains(&span_of(file, n))
-                            || matches!(s.kept(file, n), Some(None))
+                        let unread = not_followed.contains(&span_of(file, n))
+                            || matches!(s.kept(file, n), Some(None));
+                        unread && !in_test_code(n)
                     })
                     .collect()
             });

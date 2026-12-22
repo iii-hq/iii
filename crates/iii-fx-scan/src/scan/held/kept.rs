@@ -422,7 +422,7 @@ impl<'a> Search<'_, 'a> {
             }
             "call_expression" => {
                 let callee = value.field("function")?;
-                let given = value.field("arguments")?.named_without(&["comment"]);
+                let given = elements(value.field("arguments")?);
                 if callee.kind() == "field_expression" {
                     let same = ["as_ref", "borrow", "clone", "deref", "to_owned", "unwrap"]
                         .contains(&text(callee.field("field")).as_str());

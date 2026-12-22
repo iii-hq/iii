@@ -14,7 +14,7 @@ use anyhow::{Result, anyhow};
 use regex::Regex;
 
 use super::{Id, Key, Lang, Renamed, Renames, Site, TypeDefinition};
-use crate::source::{conditional, parse_rust};
+use crate::source::{conditional, elements, of_tests, parse_rust};
 use crate::tree::{N, last_part, starts_upper, strip, text, unquote, within};
 use crate::value::{dict_set, effect_field, value_of};
 
@@ -32,14 +32,14 @@ pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
             if !["CallRequest", "TriggerRequest"].contains(&last_part(&name, "::")) {
                 continue;
             }
-            for item in node.field("body").map(|b| b.named()).unwrap_or_default() {
+            for item in node.field("body").map(elements).unwrap_or_default() {
                 if item.kind() == "field_initializer" && text(item.field("field")) == "function_id"
                 {
                     out.push((node, item.field("value")));
-                } else if item.kind() == "shorthand_field_initializer"
-                    && item.text() == "function_id"
+                } else if let Some(name) = shorthand(item)
+                    && name.text() == "function_id"
                 {
-                    out.push((node, Some(item)));
+                    out.push((node, Some(name)));
                 }
             }
         } else if node.kind() == "call_expression"
@@ -50,6 +50,12 @@ pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
         }
     }
     out
+}
+
+/// The name `f` of `S { f }`, without its attributes.
+pub(crate) fn shorthand(item: N) -> Option<N> {
+    let name = item.named().last().copied();
+    name.filter(|n| item.kind() == "shorthand_field_initializer" && n.kind() == "identifier")
 }
 
 /// `CallRequest::new`, `TriggerRequest::new`, and the same with a path, as `iii_sdk::CallRequest::new`.
@@ -348,10 +354,7 @@ pub(super) fn has_self(node: N) -> bool {
 }
 
 pub(super) fn params(node: N) -> Vec<String> {
-    let params = node
-        .field("parameters")
-        .map(|p| p.named_without(&["comment", "attribute_item"]))
-        .unwrap_or_default();
+    let params = node.field("parameters").map(elements).unwrap_or_default();
     params
         .into_iter()
         .filter(|&p| !is_self(p))
@@ -604,12 +607,12 @@ pub(super) fn shadowed(function: N) -> Option<N> {
         match scope.kind() {
             _ if items_only && scope.kind() != "block" => {}
             "function_item" => {
-                for parameter in scope
-                    .field("parameters")
-                    .map(|p| p.named())
-                    .unwrap_or_default()
-                {
-                    pattern_names(parameter.field("pattern"), &mut local);
+                for parameter in scope.field("parameters").map(N::named).unwrap_or_default() {
+                    let mut names = Vec::new();
+                    pattern_names(parameter.field("pattern"), &mut names);
+                    if names.contains(&name) && !of_tests(parameter) {
+                        return Some(scope);
+                    }
                 }
             }
             "closure_expression" => pattern_names(scope.field("parameters"), &mut local),

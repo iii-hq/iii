@@ -14,8 +14,8 @@
 use std::collections::HashSet;
 
 use super::{At, Ids, Scanner, span_of};
-use crate::lang::{Name, Span, field_of_type, impl_type, type_name};
-use crate::source::in_test_code;
+use crate::lang::{Name, Span, field_of_type, impl_type, shorthand, type_name};
+use crate::source::{elements, in_test_code};
 use crate::tree::{N, text};
 
 /// The most `use` that the scan follows from a name to its type.
@@ -277,15 +277,15 @@ impl<'a> Scanner<'a> {
                 }
                 let sure = is_it(&named);
                 builds |= sure;
-                for part in node.field("body").map(N::named).unwrap_or_default() {
+                for part in node.field("body").map(elements).unwrap_or_default() {
                     let value = match part.kind() {
                         "field_initializer" if text(part.field("field")) == field => {
                             part.field("value")
                         }
-                        "shorthand_field_initializer" if part.text() == field => {
-                            part.named().first().copied()
-                        }
-                        _ => continue,
+                        _ => match shorthand(part).filter(|name| name.text() == field) {
+                            Some(name) => Some(name),
+                            None => continue,
+                        },
                     };
                     values.push((part, value.filter(|_| sure)));
                 }
