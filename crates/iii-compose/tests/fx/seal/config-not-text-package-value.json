@@ -1,0 +1,84 @@
+{
+  "about": "A configuration key that holds an object in the package's own configuration: no place, and its default does not apply. The operator did not set it: left out.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "get",
+            "name": "w:Svc",
+            "place": {
+              "config": "svc",
+              "default": "http://CANARY.example"
+            },
+            "grade": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::g",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "get",
+            "name": "w:Deep",
+            "place": {
+              "config": "deep",
+              "default": "http://CANARY.example"
+            },
+            "grade": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "config": {
+    "svc": {},
+    "deep": {
+      "inner": {}
+    }
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        }
+      ],
+      "left_out": [
+        {
+          "effect": "w:Deep",
+          "functions": [
+            "w::g"
+          ],
+          "key": {
+            "config": "deep"
+          },
+          "reason": "configuration key `deep` does not hold a text",
+          "to_open": "set it in config_override to one address (a URL or host:port) off this host, whose port is not a listener port of the engine"
+        },
+        {
+          "effect": "w:Svc",
+          "functions": [
+            "w::f"
+          ],
+          "key": {
+            "config": "svc"
+          },
+          "reason": "configuration key `svc` does not hold a text",
+          "to_open": "set it in config_override to one address (a URL or host:port) off this host, whose port is not a listener port of the engine"
+        }
+      ],
+      "mounts": [],
+      "digest": "sha256:473b56e8dbb0331f758d3ad543d43727c770965e323b7dde31f4ddfa45ddddc9",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

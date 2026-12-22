@@ -1504,7 +1504,9 @@ are true. A worker tier is a guard on routed iii calls, not an OS sandbox or a s
 ### Breaches
 
 A sealed worker is breached when its sandbox refuses a connection outside its seal, or loses refusal
-events. A breach applies to the worker name in its namespace. While a worker is breached, every
+events. An address that Compose left out of the seal is outside it (see
+[Places left out of the seal](../using-iii/compose#places-left-out-of-the-seal)).
+A breach applies to the worker name in its namespace. While a worker is breached, every
 function of every connection of that worker counts as `unknown`, sealed or not. The `grade` of
 `engine::functions::info` and the tier checks read `unknown`. When a breached function sets the
 `unknown` grade of a refused call, the `FX_DENIED` message names that function. It also names a

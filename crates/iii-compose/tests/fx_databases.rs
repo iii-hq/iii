@@ -774,6 +774,50 @@ fn the_address_of_a_table_can_come_from_a_key_of_the_configuration() {
     assert_eq!(grade(&run(&[]), "w::f"), declared(reason));
 }
 
+/// A key with `*` has a place for each entry: each one must be a test database.
+#[test]
+fn a_table_of_many_databases_is_seen_when_the_check_sees_each_one() {
+    let db2 = ("db2", 5432);
+    let run = |default: &str, databases: Vec<DbSeen>| {
+        let body = format!(
+            "type Store = Host<Config<'dbs.*.url'{default}>>\n\
+             type Accounts = Table<Store, 'accounts'>\n\
+             iii.registerFunction('w::f', async ({{ id }}) => {{\n\
+               await db.query(q) satisfies Fx<Write<Accounts>>\n}})\n"
+        );
+        let config = r#"{"dbs": {"a": {"url": "postgres://pg:5432/shop"},
+            "b": {"url": "postgres://db2:5432/shop"}}}"#;
+        let mut step = step(databases);
+        step.found = vec![flow(PG, "forwarded"), flow(db2, "forwarded")];
+        let checked = Run {
+            test: Given {
+                config: serde_json::from_str(config).expect("JSON"),
+                ..Given::default()
+            },
+            ..worker(&body, vec![("w::f", vec![step])])
+        }
+        .check();
+        assert_eq!(checked.error_texts(), [""; 0]);
+        // An entry of the test is not in the file.
+        assert!(!checked.interface_text().contains("db2"));
+        grade(&checked, "w::f")
+    };
+    let write = || saw(PG, &["write accounts"]);
+    let blind = "its table accounts is on the host of `dbs.*.url`: the check cannot see if the \
+        function reads or writes there. For Postgres, add a `postgres` entry to `fixtures` in \
+        cases.json";
+    let not_shown = "no case showed the write of its table accounts on the host of `dbs.*.url`: \
+        add a case that writes a row";
+    // The default is the test database, and an entry is not.
+    for default in [", 'pg:5432'", ""] {
+        assert_eq!(run(default, vec![write()]), declared(blind), "{default}");
+        let both = vec![write(), saw(db2, &[])];
+        assert_eq!(run(default, both), confirmed(), "{default}");
+        let nothing = vec![saw(PG, &[]), saw(db2, &[])];
+        assert_eq!(run(default, nothing), declared(not_shown), "{default}");
+    }
+}
+
 /// What `orders-pg` does on a real Postgres, in a container. With no container tool, `node` says
 /// that it skipped the tests.
 #[test]

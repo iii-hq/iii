@@ -334,6 +334,22 @@ impl Child {
         }
     }
 
+    /// The places that the seal of a sealed run leaves out; none for a process.
+    pub fn seal_left_out(&self) -> Vec<crate::fx::seal::LeftOut> {
+        match self {
+            Self::Process(_) => Vec::new(),
+            Self::Sealed(run) => run.left_out(),
+        }
+    }
+
+    /// How many more places it leaves out than [`Self::seal_left_out`] has.
+    pub fn seal_left_out_more(&self) -> usize {
+        match self {
+            Self::Process(_) => 0,
+            Self::Sealed(run) => run.left_out_more(),
+        }
+    }
+
     /// The local process; `None` for a sealed run.
     pub fn pid(&self) -> Option<u32> {
         match self {
@@ -5263,6 +5279,168 @@ containers:
             !error.to_string().contains("stored configuration entry"),
             "{error}"
         );
+    }
+
+    /// iii fx: a sealed worker with an optional backend on localhost (as `queue` with its
+    /// `builtin` adapter) starts when nobody sets the backend's key: the adapter gets a seal with
+    /// no loopback address, and the operator reads which defaults are not open. With the key set
+    /// to the same address, no call reaches the adapter.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sealed_start_leaves_out_the_loopback_defaults_of_unset_keys() {
+        use crate::fx::seal::checks::OPERATOR_PLANE;
+        use crate::sandbox::tests::{answered, not_found};
+        // Not under /tmp: a sealed guest keeps it for itself.
+        let root = tempfile::Builder::new()
+            .prefix(".seal-default-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .unwrap();
+        let started = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = started.clone();
+        let (url, _called) =
+            crate::sandbox::tests::fake_engine_url(move |function, data| match function {
+                "configuration::get" => serde_json::json!({
+                    "error": { "code": "NOT_FOUND", "message": "none" }
+                }),
+                "configuration::set" => answered(serde_json::json!({})),
+                "sandbox-libkrun::worker::start-sealed" => {
+                    seen.lock().unwrap().push(data["seal"].clone());
+                    answered(serde_json::json!({
+                        "run": {
+                            "vm_id": "vm-1", "instance": 1, "seal_id": data["seal"]["seal_id"],
+                        },
+                        "boundary": "vm",
+                    }))
+                }
+                "sandbox-libkrun::worker::seal-events" => answered(serde_json::json!({
+                    "run": data["run"], "events": [], "next": data["after"], "dropped": 0,
+                })),
+                "sandbox-libkrun::worker::status" | "sandbox-libkrun::worker::stop" => {
+                    answered(serde_json::json!({
+                        "vm_id": data["vm_id"], "instance": data["instance"],
+                        "state": if function.ends_with("stop") { "stopped" } else { "running" },
+                        "exit_code": null, "signal": null, "started_at_ms": 1, "ended_at_ms": null,
+                    }))
+                }
+                "engine::fx::seal::events" => answered(serde_json::json!({
+                    "state": "live", "cursor": data["page"]["next"], "breached": false,
+                })),
+                name if name.starts_with("engine::fx::seal::") => {
+                    answered(serde_json::json!({ "state": "live", "breached": false }))
+                }
+                _ => not_found(),
+            })
+            .await;
+        let mut parts = SealedParts::new().await;
+        parts.engine = EngineClient::connect(&url, "t", "t");
+        while !parts.engine.is_connected() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        parts
+            .engine
+            .set_seal_control(crate::managed_engine::SealControl::for_tests(root.path()));
+        crate::sandbox::tests::manifest(root.path(), "queue", "scripts: {start: run}\n");
+        let backend = |key: &str, default: &str| {
+            serde_json::json!({
+                "kind": "connect", "name": format!("queue:{key}"),
+                "place": {"config": key, "default": default}, "grade": "in code",
+            })
+        };
+        let interface = serde_json::json!({
+            "worker": "queue",
+            "functions": [{
+                "id": "queue::define", "grade": "confirmed", "laws": [],
+                "effects": [
+                    backend("adapter.config.amqp_url", "amqp://localhost:5672"),
+                    backend("adapter.config.redis_url", "redis://localhost:6379"),
+                ],
+            }],
+        });
+        std::fs::write(
+            root.path().join("queue/interface.json"),
+            interface.to_string(),
+        )
+        .unwrap();
+        let mut start = async |overrides: &str| {
+            parts.file = ComposeFile::parse(
+                &format!(
+                    "containers:\n  sb: {{worker: package://sandbox-libkrun, version: 0.5.0}}\n  \
+                     queue:\n    worker: path://./queue\n    config_name: queue\n    start_after: [sb]\n    \
+                     fx: {{sealed: true, stale: ignore}}\n    scripts: {{build: iii call \
+                     sandbox::build worker=queue, run: iii call sandbox::start \
+                     worker=queue}}\n{overrides}"
+                ),
+                root.path().join("worker-compose.yaml"),
+            )
+            .unwrap();
+            let container = parts.file.containers["queue"].clone();
+            let ctx = parts.ctx();
+            let shipped = yaml("adapter: {name: builtin, config: {save_interval_ms: 5000}}");
+            let config = resolve_config(&ctx, &container, "queue", Some(shipped))
+                .await
+                .unwrap();
+            let user_env = container_env(&ctx, "queue", &container, false).unwrap();
+            let limits = iii_sandbox_contract::SealLimits::FIRST_RELEASE;
+            crate::report::capture_daemon_lines(async {
+                match start_sealed_inner(
+                    &ctx, "queue", &container, &user_env, &config, limits, None,
+                )
+                .await
+                {
+                    Ok(run) => {
+                        run.stop(iii_sandbox_contract::SealRevokeReason::Stop, Duration::ZERO)
+                            .await;
+                        Ok(())
+                    }
+                    Err(failure) => match *failure.failure {
+                        StartFailure::Failed(error) => Err(error),
+                        StartFailure::Interrupted => panic!("not interrupted"),
+                    },
+                }
+            })
+            .await
+        };
+
+        let (result, lines) = start("").await;
+        result.expect("the operator uses neither backend");
+        let seals = std::mem::take(&mut *started.lock().unwrap());
+        assert_eq!(seals.len(), 1);
+        let network = seals[0]["network"].as_array().unwrap();
+        assert_eq!(network.len(), 1, "only the engine: {network:?}");
+        assert_eq!(
+            network[0]["host"],
+            serde_json::json!(iii_sandbox_contract::SEALED_ENGINE_GATEWAY)
+        );
+        for (key, address) in [
+            ("amqp_url", "localhost:5672"),
+            ("redis_url", "localhost:6379"),
+        ] {
+            let notice = format!(
+                "the compose file does not set configuration key `adapter.config.{key}`, and its \
+                 default {address} is closed to a sealed worker (the host's loopback)"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("left out of the seal: ") && line.contains(&notice)),
+                "{lines:?}"
+            );
+        }
+
+        // The operator writes the same address: the refusal stays, before any adapter call.
+        let set =
+            "    config_override: {adapter: {config: {redis_url: 'redis://localhost:6379'}}}\n";
+        let (result, _) = start(set).await;
+        let error = result.expect_err("the operator chose the host's loopback");
+        assert_eq!(error.code(), OPERATOR_PLANE, "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("localhost:6379 from configuration key `adapter.config.redis_url`"),
+            "{error}"
+        );
+        assert!(!error.to_string().contains("amqp_url"), "{error}");
+        assert!(started.lock().unwrap().is_empty());
     }
 
     /// iii fx: a sealed container's configuration entry is its own. A start of another

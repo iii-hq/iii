@@ -268,14 +268,28 @@ pub fn covers(effect: Option<&Obj>, seen: &Thing) -> bool {
         return false;
     };
     let pick = |test: &str, key: &str| effect.get(test).or_else(|| effect.get(key));
-    let at = |host: &str, port: u16| {
-        pick("test_host", "host").and_then(Json::as_str) == Some(host)
-            && pick("test_port", "port")
+    // The place of each entry of a key with `*`; no other place counts then.
+    let entries = effect.get("test_places").and_then(Json::as_array);
+    let is_at = |at_host: Option<&Json>, at_port: Option<&Json>, host: &str, port: u16| {
+        at_host.and_then(Json::as_str) == Some(host)
+            && at_port
                 .and_then(|p| match p {
                     Json::Number(n) => n.as_f64(),
                     _ => None,
                 })
                 .is_some_and(|p| p == f64::from(port))
+    };
+    let at = |host: &str, port: u16| match entries {
+        Some(places) => places
+            .iter()
+            .filter_map(Json::as_obj)
+            .any(|place| is_at(place.get("host"), place.get("port"), host, port)),
+        None => is_at(
+            pick("test_host", "host"),
+            pick("test_port", "port"),
+            host,
+            port,
+        ),
     };
     let kind = kind_of(effect);
     match seen {
@@ -300,10 +314,15 @@ pub fn covers(effect: Option<&Obj>, seen: &Thing) -> bool {
             same && at(host, *port) && stated.is_some_and(|stated| same_table(stated, table))
         }
         Thing::File { access, path } => {
-            let folder = pick("test_folder", "folder");
-            let file = pick("test_file", "file");
-            let inside = file.and_then(Json::as_str) == Some(path.as_str())
-                || folder.and_then(Json::as_str).is_some_and(|folder| {
+            let places = |test: &str, key: &str| -> Vec<&str> {
+                let found = effect.contains_key(key);
+                match entries.filter(|_| found) {
+                    Some(places) => places.iter().filter_map(Json::as_str).collect(),
+                    None => pick(test, key).and_then(Json::as_str).into_iter().collect(),
+                }
+            };
+            let inside = places("test_file", "file").contains(&path.as_str())
+                || places("test_folder", "folder").iter().any(|folder| {
                     path == folder
                         || path.starts_with(&format!("{}/", folder.trim_end_matches('/')))
                 });
@@ -324,6 +343,13 @@ pub fn visible(effect: &Obj) -> bool {
     kind_of(effect) == Some("call") || effect.contains_key("host") || given_by(effect).is_some()
 }
 
+/// The key with `*` that gives an effect a place for each entry. The place of an entry is not for
+/// a text: it is only in the configuration.
+pub(super) fn entries_key(effect: &Obj) -> Option<String> {
+    effect.get("test_places")?;
+    Some(py_str(given_by(effect)?.1))
+}
+
 /// What the check cannot see of an effect, for the author, or None. A read, a write or a
 /// delete of data on a host (a table) is a connection for the check: it does not see which one
 /// the function does. An effect type with a text here keeps its function at most `declared`.
@@ -334,13 +360,18 @@ pub fn not_seen(effect: &Obj) -> Option<String> {
     if !matches!(kind_of(effect), Some("read" | "write" | "delete")) {
         return None;
     }
-    let host = py_str(effect.get("host")?);
+    let host = effect.get("host")?;
     let text = |key: &str| effect.get(key).map(py_str).unwrap_or_default();
+    // A key that gives no one address leaves a null host.
+    let null_host = || given_by(effect).filter(|_| host.is_null());
+    let on = match entries_key(effect).or_else(|| Some(py_str(null_host()?.1))) {
+        Some(key) => format!("the host of `{key}`"),
+        None => format!("{}:{}", py_str(host), text("port")),
+    };
     Some(format!(
-        "its table {} is on {host}:{}: the check cannot see if the function reads or writes there. \
+        "its table {} is on {on}: the check cannot see if the function reads or writes there. \
          For Postgres, add a `postgres` entry to `fixtures` in cases.json",
         text("table"),
-        text("port")
     ))
 }
 
@@ -787,6 +818,16 @@ mod tests {
                 "{kind}"
             );
         }
+        // A key with no value has a null host, and the table is still not seen.
+        assert_eq!(
+            not_seen(&obj(
+                r#"{"kind": "read", "table": "orders", "config": "dbs.*.url", "host": null, "port": null}"#
+            ))
+            .as_deref(),
+            Some(
+                "its table orders is on the host of `dbs.*.url`: the check cannot see if the function reads or writes there. For Postgres, add a `postgres` entry to `fixtures` in cases.json"
+            )
+        );
         for seen in [
             r#"{"kind": "connect", "host": "pg", "port": 5432}"#,
             r#"{"kind": "get", "host": "api", "port": 443}"#,

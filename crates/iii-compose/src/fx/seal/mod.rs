@@ -18,6 +18,7 @@
 //!                             ▼
 //!                  own items (no `from`)
 //!                   ├─ get/post/connect, table ─► key now, else default ─► host:port
+//!                   │   (a place the operator did not choose, with no grant ─► [`left_out`])
 //!                   ├─ read/write/delete file ──► key now, else default ─► path ─► mount
 //!                   └─ call, unknown, memory ───► nothing
 //!                             ▼
@@ -30,6 +31,11 @@
 //! operator set: see [`author_may_place`]. A value that the stored configuration entry sets,
 //! which a sealed worker may write itself, places no grant for any author: the key must read
 //! the same without it ([`SealInput::grant_config`]).
+//!
+//! A place that the operator did not choose and that gives no grant is left out
+//! ([`left_out`]). So is an address of the operator plane (the engine, or the host's loopback)
+//! that only defaults give; the same address from the operator, or written in the type, stays,
+//! and [`checks::operator_plane`] refuses the start.
 
 mod address;
 pub mod checks;
@@ -37,6 +43,7 @@ pub mod config_refs;
 mod diagnostic;
 pub mod guest_env;
 mod interface;
+pub mod left_out;
 mod merge;
 pub mod package;
 mod path;
@@ -46,6 +53,7 @@ pub mod start;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -53,6 +61,7 @@ use iii_sandbox_contract::{SealDestination, SealId, SealMount, WorkerMount, Work
 use serde::Serialize;
 
 pub use diagnostic::{DiagnosticCode, KeyRef, SealDiagnostic, SealNote};
+pub use left_out::LeftOut;
 
 /// The exit code of a managed engine whose sealed listener port another process took after
 /// Compose picked it: Compose starts the engine again on another port.
@@ -63,6 +72,7 @@ pub const ENGINE_SEALED_LISTENER_LINE: &str = "iii-fx-sealed-listener:";
 
 use self::address::{Origin, Values};
 use self::interface::{Claim, Want};
+use self::left_out::{Asks, GivenBy, Places, Problem, leaves_out};
 use self::merge::MountWant;
 use self::path::Base;
 use crate::fx::places;
@@ -124,6 +134,8 @@ pub struct SealInput<'a> {
     pub paths: PathBase<'a>,
     /// The engine as the sealed guest reaches it: always granted.
     pub engine: &'a SealDestination,
+    /// Every other listener port of the engine: part of the operator plane.
+    pub listener_ports: &'a [u16],
     /// The mounts of the library `worker-clients`: always in the seal, read-only.
     pub library: &'a [WorkerMount],
     /// Host paths no grant may be at, under or above: the compose file, its lock, env files,
@@ -142,8 +154,11 @@ pub enum SealSource {
 /// Where a destination of the seal comes from: names only, never a value.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AddressFrom {
-    /// The value of an env name or of a configuration key.
+    /// The value of an env name or of a configuration key, which the operator set.
     Key(KeyRef),
+    /// The value of a configuration key that the operator did not set: the package's, or a
+    /// stored one that repeats the type's default.
+    PackageDefault(KeyRef),
     /// The default that `interface.json` gives a key that is not set.
     Default {
         key: KeyRef,
@@ -154,23 +169,30 @@ pub enum AddressFrom {
     Fixed { function: String, item: usize },
 }
 
+impl AddressFrom {
+    /// The key whose default this is, when the operator did not set it.
+    fn unset_key(&self) -> Option<&KeyRef> {
+        match self {
+            AddressFrom::PackageDefault(key) | AddressFrom::Default { key, .. } => Some(key),
+            AddressFrom::Key(_) | AddressFrom::Fixed { .. } => None,
+        }
+    }
+}
+
 impl fmt::Display for AddressFrom {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let key = |key: &KeyRef| match key {
-            KeyRef::Env(name) => format!("env {}", shown(name)),
-            KeyRef::Config(dotted) if plain(dotted) => format!("configuration key `{dotted}`"),
-            KeyRef::Config(dotted) => format!("configuration key {dotted:?}"),
-        };
         match self {
-            AddressFrom::Key(name) => f.write_str(&key(name)),
+            AddressFrom::Key(name) => write!(f, "{name}"),
+            AddressFrom::PackageDefault(name) => {
+                write!(f, "the default of {name} (not set in config_override)")
+            }
             AddressFrom::Default {
                 key: name,
                 function,
                 item,
             } => write!(
                 f,
-                "the default of {} (not set) in interface.json, {} item {item}",
-                key(name),
+                "the default of {name} (not set) in interface.json, {} item {item}",
                 shown(function)
             ),
             AddressFrom::Fixed { function, item } => {
@@ -180,27 +202,56 @@ impl fmt::Display for AddressFrom {
     }
 }
 
-/// A name of letters, digits, `_`, `-`, `.` and `:` only.
+/// A name of letters, digits, `_`, `-`, `.`, `:` and `*` only.
 fn plain(name: &str) -> bool {
     !name.is_empty()
         && name
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '*'))
 }
 
-/// A name of the env, the configuration or `interface.json` in a refusal: as it is when it is
-/// plain, else quoted and escaped, so that it cannot read as more of the refusal.
+/// Most characters of one name in a text.
+const MAX_NAME: usize = 200;
+
+/// `name`, cut after [`MAX_NAME`] characters.
+fn short(name: &str) -> Cow<'_, str> {
+    match name.char_indices().nth(MAX_NAME) {
+        Some((end, _)) => format!("{}…", &name[..end]).into(),
+        None => name.into(),
+    }
+}
+
+/// A name of the env, the configuration or `interface.json` in a refusal: cut when it is long,
+/// quoted and escaped when it is not plain, so that it cannot read as more of the refusal.
 fn shown(name: &str) -> String {
     if plain(name) {
-        name.to_string()
+        short(name).into_owned()
     } else {
-        format!("{name:?}")
+        format!("{:?}", short(name))
     }
 }
 
 /// Where each destination of a seal comes from, by host and port. The engine's own grant has
 /// no source.
 pub type AddressSources = BTreeMap<(String, u16), BTreeSet<AddressFrom>>;
+
+/// Who chose the path of a grant, for a refusal that names it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PathFrom {
+    /// The name of the effect.
+    pub effect: String,
+    /// The key of the place, if any.
+    pub key: Option<KeyRef>,
+    /// The path as the author wrote it. `None` when the operator chose it: never shown.
+    pub written: Option<String>,
+}
+
+/// Where each file or folder of a seal comes from, by host path. A library mount has no source.
+pub type PathSources = BTreeMap<String, BTreeSet<PathFrom>>;
+
+pub(crate) fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
 
 /// A seal with no `seal_id`: one is made for each start. Its JSON holds hosts and paths that can
 /// come from secret values: do not log it.
@@ -212,6 +263,15 @@ pub struct CompiledSeal {
     /// part of the seal or its digest.
     #[serde(skip)]
     pub sources: AddressSources,
+    /// The same for the files and folders.
+    #[serde(skip)]
+    pub paths: PathSources,
+    /// The places left out of the seal, by effect. Not part of the seal or its digest.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOut>,
+    /// How many more places are left out: `left_out` names the first ones only.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub left_out_more: usize,
     /// By guest path.
     pub mounts: Vec<SealMount>,
     /// `sha256:<hex>` of the network and the mounts: one configuration, one digest.
@@ -225,6 +285,7 @@ impl fmt::Debug for CompiledSeal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CompiledSeal")
             .field("network", &self.network.len())
+            .field("left_out", &self.left_out.len())
             .field("mounts", &self.mounts.len())
             .field("digest", &self.digest)
             .field("source", &self.source)
@@ -290,6 +351,14 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
     let mut network = engine_only(input.engine);
     let mut sources = AddressSources::new();
     let mut wants = Vec::new();
+    let mut paths = PathSources::new();
+    // The addresses that a default gives, and the places the seal leaves out.
+    let mut defaults = Vec::new();
+    let mut left_out = Places::default();
+    let by_operator = |key: Option<&KeyRef>| key.is_some_and(|key| values.set_by_operator(key));
+    let trusted = input.ceiling == Ceiling::Confirmed;
+    let claims = at_each_entry(claims, &values, &mut left_out, &mut problems)
+        .map_err(|problem| vec![problem])?;
     for Claim { at, want } in claims {
         match want {
             Want::Address(source) => match values.destination(&source) {
@@ -299,16 +368,34 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
                             function: at.function.clone(),
                             item: at.item,
                         },
-                        Some(key) if defaulted => AddressFrom::Default {
+                        Some(key) if defaulted && !by_operator(Some(key)) => AddressFrom::Default {
                             key: key.clone(),
                             function: at.function.clone(),
                             item: at.item,
                         },
-                        Some(key) => AddressFrom::Key(key.clone()),
+                        Some(key) if by_operator(Some(key)) => AddressFrom::Key(key.clone()),
+                        Some(key) => AddressFrom::PackageDefault(key.clone()),
                     };
                     let key = key_of(&destination);
+                    if let Some(unset) = from.unset_key() {
+                        defaults.push((at, unset.clone(), key.clone()));
+                    }
                     sources.entry(key.clone()).or_default().insert(from);
                     network.insert(key, destination);
+                }
+                Err(code) if leaves_out(&code) && !by_operator(source.key()) => {
+                    let wildcard =
+                        code == DiagnosticCode::HostNotSealable && values.wildcard_host(&source);
+                    left_out.problem(
+                        &at,
+                        Problem {
+                            from: GivenBy::address(&source),
+                            asks: Asks::Address,
+                            code: &code,
+                            wildcard,
+                            trusted,
+                        },
+                    );
                 }
                 Err(code) => problems.push(at.diagnostic(code, source.key())),
             },
@@ -317,17 +404,48 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
                 writable,
                 path,
             } => {
+                let mut in_operator_folder = false;
                 let resolved = values.get(&path).and_then(|(value, origin)| {
+                    // A relative path is reserved only because the compose folder is.
+                    in_operator_folder = !(value.starts_with('/') || path::in_home(&value));
                     grant_path(&base, &value, origin, input.ceiling, &protected)
+                        .map(|host_path| (host_path, (origin != Origin::Operator).then_some(value)))
                 });
                 match resolved {
-                    Ok(host_path) => wants.push(MountWant {
-                        path: host_path,
-                        kind,
-                        writable,
-                        at,
-                        key: path.key().cloned(),
-                    }),
+                    Ok((host_path, written)) => {
+                        paths
+                            .entry(host_path.clone())
+                            .or_default()
+                            .insert(PathFrom {
+                                effect: at.effect.clone().unwrap_or_default(),
+                                key: path.key().cloned(),
+                                written,
+                            });
+                        wants.push(MountWant {
+                            path: host_path,
+                            kind,
+                            writable,
+                            at,
+                            key: path.key().cloned(),
+                        });
+                    }
+                    Err(code)
+                        if leaves_out(&code)
+                            && !by_operator(path.key())
+                            && !(in_operator_folder
+                                && matches!(code, DiagnosticCode::PathReserved { .. })) =>
+                    {
+                        left_out.problem(
+                            &at,
+                            Problem {
+                                from: GivenBy::path(&path),
+                                asks: Asks::Mount(kind),
+                                code: &code,
+                                wildcard: false,
+                                trusted,
+                            },
+                        );
+                    }
                     Err(code) => problems.push(at.diagnostic(code, path.key())),
                 }
             }
@@ -339,13 +457,92 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
         problems.dedup();
         return Err(problems);
     }
+    let closed = checks::close_defaults(
+        &mut network,
+        &mut sources,
+        input.engine,
+        input.listener_ports,
+    );
+    for (at, key, address) in defaults {
+        if let Some(plane) = closed.get(&address) {
+            left_out.plane(&at, &key, address, plane);
+        }
+    }
     Ok(sealed(
         network,
         sources,
+        paths,
+        left_out.into_list(),
         mounts,
         SealSource::Interface,
         notes,
     ))
+}
+
+/// Most bytes that the places of the keys with `*` of one worker take: the names and the default
+/// of each one, and [`ENTRY_BYTES`].
+const MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
+const ENTRY_BYTES: usize = 64;
+
+/// `claims` with one claim for each entry of the map that a key with `*` names
+/// ([`Values::entries`]): each has the key of its entry, so every rule holds for one entry alone.
+/// Over [`MAX_ENTRY_BYTES`] the worker gets no seal: a small package can ask for any number.
+fn at_each_entry(
+    claims: Vec<Claim>,
+    values: &Values<'_>,
+    left_out: &mut Places,
+    problems: &mut Vec<SealDiagnostic>,
+) -> Result<Vec<Claim>, SealDiagnostic> {
+    let too_many = || SealDiagnostic::new(DiagnosticCode::TooManyPlaces);
+    let mut left = MAX_ENTRY_BYTES;
+    let mut out = Vec::with_capacity(claims.len());
+    for claim in claims {
+        let Some(key) = claim.want.key() else {
+            out.push(claim);
+            continue;
+        };
+        let effect = claim.at.effect.as_deref().unwrap_or_default();
+        let names = claim.at.function.len() + effect.len() + claim.want.default_len() + ENTRY_BYTES;
+        if let KeyRef::Config(dotted) = key
+            && places::has_entries(dotted)
+            && dotted.len() > MAX_ENTRY_BYTES / places::MAX_ENTRIES
+        {
+            return Err(too_many());
+        }
+        let entries = match values.entries(key) {
+            Ok(entries) => entries,
+            Err(code) => {
+                problems.push(claim.at.diagnostic(code, Some(key)));
+                continue;
+            }
+        };
+        for (entry, problem) in entries {
+            if let (KeyRef::Config(name), true) = (&entry, entry != *key) {
+                let size = names + name.len();
+                left = left.checked_sub(size).ok_or_else(too_many)?;
+            }
+            match problem {
+                None => out.push(Claim {
+                    at: claim.at.clone(),
+                    want: claim.want.at_key(&entry),
+                }),
+                Some(code) if leaves_out(&code) && !values.set_by_operator(&entry) => {
+                    left_out.problem(
+                        &claim.at,
+                        Problem {
+                            from: GivenBy::Key(entry),
+                            asks: Asks::of(&claim.want),
+                            code: &code,
+                            wildcard: false,
+                            trusted: true,
+                        },
+                    );
+                }
+                Some(code) => problems.push(claim.at.diagnostic(code, Some(&entry))),
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Whether the author of a worker may place a file or folder grant, by the trust of the
@@ -405,7 +602,16 @@ fn no_interface(input: &SealInput<'_>, base: &Base) -> CompiledSeal {
     // Library mounts only: no grant to merge, so no conflict.
     let mounts = merge::mounts(Vec::new(), input.library, &base.compose_dir, &mut problems);
     let notes = vec![SealNote::EnvAddresses { names }];
-    sealed(network, sources, mounts, SealSource::NoInterface, notes)
+    // Each address is a value of the container env: the operator set it, so none is left out.
+    sealed(
+        network,
+        sources,
+        PathSources::new(),
+        (Vec::new(), 0),
+        mounts,
+        SealSource::NoInterface,
+        notes,
+    )
 }
 
 type Network = BTreeMap<(String, u16), SealDestination>;
@@ -424,6 +630,8 @@ fn key_of(destination: &SealDestination) -> (String, u16) {
 fn sealed(
     network: Network,
     sources: AddressSources,
+    paths: PathSources,
+    (left_out, left_out_more): (Vec<LeftOut>, usize),
     mounts: Vec<SealMount>,
     source: SealSource,
     notes: Vec<SealNote>,
@@ -433,6 +641,9 @@ fn sealed(
         digest: merge::digest(&network, &mounts),
         network,
         sources,
+        paths,
+        left_out,
+        left_out_more,
         mounts,
         source,
         notes,

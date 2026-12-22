@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use indexmap::IndexMap;
 
 use super::json::{Json, Obj, py_str};
-use super::judge::{Found, Thing, kind_of};
+use super::judge::{Found, Thing, entries_key, kind_of};
 use super::run::DbSeen;
 
 /// The host and the port of a database.
@@ -89,11 +89,12 @@ impl Databases {
         self.shown.extend(&other.shown);
     }
 
-    /// Whether a step showed the effect of the type `t`. None: it is no table of a test
-    /// database (`all`: what they saw in the whole run).
+    /// Whether a step showed the effect of the type `t`. None: it is no table, or one of its
+    /// addresses is no test database (`all`: what they saw in the whole run).
     pub fn shows(&self, all: &Databases, types: &[Found], t: usize) -> Option<bool> {
         let effect = types[t].effect.as_ref()?;
-        let tested = effect.contains_key("table") && all.at.contains(&address(effect)?);
+        let at = addresses(effect)?;
+        let tested = effect.contains_key("table") && !at.is_empty() && at.is_subset(&all.at);
         tested.then(|| self.shown.contains(&t))
     }
 
@@ -119,11 +120,16 @@ impl Databases {
     /// Why a table effect that no case showed keeps its function `declared`, for the author.
     /// None: [`Databases::not_told`] says it.
     pub fn not_shown(&self, effect: &Obj) -> Option<String> {
-        let at = address(effect).unwrap_or_default();
+        let at = addresses(effect).unwrap_or_default();
         let kind = kind_of(effect).unwrap_or_default();
-        if kind == "read" && self.unsure.contains_key(&at) {
+        if kind == "read" && at.iter().any(|at| self.unsure.contains_key(at)) {
             return None;
         }
+        let on = match (entries_key(effect), at.first()) {
+            (Some(key), _) => format!("the host of `{key}`"),
+            (None, Some((host, port))) => format!("{host}:{port}"),
+            (None, None) => return None,
+        };
         let table = effect.get("table").map(py_str).unwrap_or_default();
         let add = match kind {
             "read" => "reads it",
@@ -131,20 +137,31 @@ impl Databases {
             _ => "deletes a row",
         };
         Some(format!(
-            "no case showed the {kind} of its table {table} on {}:{}: add a case that {add}",
-            at.0, at.1
+            "no case showed the {kind} of its table {table} on {on}: add a case that {add}"
         ))
     }
 }
 
-/// The address of an effect in the test: the one of the test when a key gives it.
-fn address(effect: &Obj) -> Option<Address> {
-    let pick = |test: &str, key: &str| effect.get(test).or_else(|| effect.get(key));
-    let Json::Number(port) = pick("test_port", "port")? else {
-        return None;
+/// The addresses of an effect in the test: the one of the test when a key gives it, and the one
+/// of each entry when the key has `*`. None: one of them is no address.
+fn addresses(effect: &Obj) -> Option<BTreeSet<Address>> {
+    let address = |host: Option<&Json>, port: Option<&Json>| {
+        let Json::Number(port) = port? else {
+            return None;
+        };
+        let port = u16::try_from(port.as_u64()?).ok()?;
+        Some((host?.as_str()?.to_string(), port))
     };
-    let host = pick("test_host", "host")?.as_str()?.to_string();
-    Some((host, u16::try_from(port.as_u64()?).ok()?))
+    if let Some(places) = effect.get("test_places").and_then(Json::as_array) {
+        let places = places.iter().map(|place| {
+            let place = place.as_obj()?;
+            address(place.get("host"), place.get("port"))
+        });
+        return places.collect();
+    }
+    let pick = |test: &str, key: &str| effect.get(test).or_else(|| effect.get(key));
+    let one = address(pick("test_host", "host"), pick("test_port", "port"))?;
+    Some(BTreeSet::from([one]))
 }
 
 /// True when `stated`, the name in a type, is the table `seen`, the name in the catalog
