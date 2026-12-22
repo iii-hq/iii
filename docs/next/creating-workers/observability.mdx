@@ -35,6 +35,9 @@ iii call -n dev compose::restart worker=links
 
 <Tabs>
   <Tab title="Node / TypeScript">
+    Add the package of the logger, at the version of `iii-sdk`: `npm install @iii-dev/helpers`, or
+    `pnpm add @iii-dev/helpers`.
+
     ```typescript
     import { appendFile } from "node:fs/promises";
     import { fn, registerWorker } from "iii-sdk";
