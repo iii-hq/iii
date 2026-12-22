@@ -2,16 +2,16 @@
 #   dir       the folder of the server
 #   port      its port on 127.0.0.1
 #   database  the database of the fixture, and hba_database: the same in double quotes
+#   admin     the superuser, of the check alone
 #   reader    the role that reads the rows of the tables for the check
-#   setup     the name of the setup file in cases.json; its text is in "$dir/setup.sql"
-# Exit 3: the server did not start. Exit 4: an error of the setup file.
+# Exit 3: the server did not start.
 export PATH="/usr/local/bin:$PATH"
-cd "$dir" || exit 3
+mkdir -p "$dir" && cd "$dir" || exit 3
 # The loopback of the VM is down at its boot.
 ip link set lo up 2> /dev/null
 chown -R postgres "$dir" || exit 3
 as() { gosu postgres "$@"; }
-as initdb -D data -U postgres -E UTF8 --locale=C --locale-provider=builtin \
+as initdb -D data -U "$admin" -E UTF8 --locale=C --locale-provider=builtin \
   --builtin-locale=C.UTF-8 --no-sync -A reject > initdb.log 2>&1 || {
   tail -n 5 initdb.log >&2
   exit 3
@@ -19,10 +19,11 @@ as initdb -D data -U postgres -E UTF8 --locale=C --locale-provider=builtin \
 # The worker comes from 127.0.0.1 and gives the password that the setup file gave its
 # role. The check comes from 127.0.0.2, and psql here by the socket.
 cat > data/pg_hba.conf <<HBA
-local all postgres peer
-host all postgres,$reader 127.0.0.2/32 trust
+local all $admin,postgres peer map=here
+host all $admin,$reader 127.0.0.2/32 trust
 host $hba_database all 127.0.0.1/32 md5
 HBA
+printf 'here postgres %s\n' "$admin" postgres > data/pg_ident.conf
 # auto_explain and pg_stat_statements are loaded for the server and not for a session: a
 # login can give a setting of a library that comes later, and it stays. The ledger counts
 # each plan: so a statement with parameters has a new one each time.
@@ -75,12 +76,20 @@ as pg_ctl -D data -l start.log -w -t 60 start > /dev/null 2>&1 || {
   exit 3
 }
 export PGOPTIONS='-c auto_explain.log_min_duration=-1'
-as createdb -h "$dir" -p "$port" -- "$database" >&2 || exit 3
+# "postgres" runs the setup file (see setup.sh): it owns the database and is no superuser, as
+# on a hosted server. A dump of a usual server names it.
+#
 # The reader is no superuser: what it reads can have code of the worker. A policy does
 # not hide a row from it, its scans do not count, and it has no plan in the log.
-as psql -h "$dir" -p "$port" -d postgres -X -q -v ON_ERROR_STOP=1 -v reader="$reader" >&2 << 'SQL' || exit 3
+as psql -h "$dir" -p "$port" -U "$admin" -d postgres -X -q -v ON_ERROR_STOP=1 -v admin="$admin" \
+  -v reader="$reader" -v database="$database" >&2 << 'SQL' || exit 3
 CREATE EXTENSION pg_stat_statements;
+ALTER ROLE :"admin" SET event_triggers = off;
+CREATE ROLE postgres LOGIN CREATEROLE;
+ALTER ROLE postgres SET createrole_self_grant = 'set, inherit';
+ALTER ROLE postgres SET auto_explain.log_min_duration = -1;
 CREATE ROLE :"reader" LOGIN BYPASSRLS IN ROLE pg_read_all_data;
+ALTER ROLE :"reader" SET event_triggers = off;
 ALTER ROLE :"reader" SET default_transaction_read_only = on;
 ALTER ROLE :"reader" SET search_path = pg_catalog, pg_temp;
 ALTER ROLE :"reader" SET row_security = off;
@@ -90,10 +99,7 @@ ALTER ROLE :"reader" SET auto_explain.log_min_duration = -1;
 ALTER ROLE :"reader" SET pg_stat_statements.track = 'none';
 ALTER ROLE :"reader" SET lock_timeout = '3s';
 ALTER ROLE :"reader" SET statement_timeout = '30s';
+CREATE DATABASE :"database" OWNER postgres;
+\connect :"database"
+GRANT USAGE ON SCHEMA pg_toast TO :"reader" WITH GRANT OPTION;
 SQL
-as psql -h "$dir" -p "$port" -d "$database" -X -q -v ON_ERROR_STOP=1 -f setup.sql \
-  > /dev/null 2> setup.log < /dev/null || {
-  # psql names the file and the line: "psql:setup.sql:12: ERROR:  ..."
-  head -c 4000 setup.log >&2
-  exit 4
-}

@@ -21,7 +21,6 @@
 //! The port has no secret, as the ones of the mocks: a process of the host can
 //! connect, and needs a login of the setup file.
 
-use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -33,6 +32,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
+use super::admin::{ADMIN, READER};
 use super::relay::Relay;
 use super::wire::{self, Counts, Session, Start};
 
@@ -85,8 +85,6 @@ struct Shared {
     /// The port of the server in the VM.
     server_port: u16,
     database: String,
-    /// The roles that can hide what they do (see `server::POWERFUL`).
-    powerful: BTreeSet<String>,
     links: Mutex<Vec<Arc<Link>>>,
     /// No step is open: a new session waits. It changes under the lock of `links`.
     held: watch::Sender<bool>,
@@ -132,7 +130,6 @@ impl Proxy {
         relay: Arc<Relay>,
         server_port: u16,
         database: String,
-        powerful: BTreeSet<String>,
     ) -> std::io::Result<Proxy> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
@@ -140,7 +137,6 @@ impl Proxy {
             relay,
             server_port,
             database,
-            powerful,
             links: Mutex::default(),
             held: watch::Sender::new(false),
         });
@@ -309,15 +305,15 @@ async fn serve(mut worker: TcpStream, shared: Arc<Shared>, full: bool) {
             "53300",
             format!("the check allows {CONNECTIONS_MAX} connections at a time to a test database"),
         )),
-        // The server cuts it, and logs in the role with the shorter name.
+        // The server cuts it, and logs in to the one with the shorter name.
         Start::Session { user, database } if user.len().max(database.len()) > NAME_MAX => Some((
             "42622",
             format!("a name of a role or a database has at most {NAME_MAX} bytes"),
         )),
-        Start::Session { user, .. } if shared.powerful.contains(user) => Some((
+        Start::Session { user, .. } if [ADMIN, READER].contains(&user.as_str()) => Some((
             "28000",
             format!(
-                "the role \"{user}\" can hide what it does from the check. Log in with a role that is no superuser: the setup file makes it"
+                "the role \"{user}\" is one of the check: log in with a role that the setup file makes"
             ),
         )),
         Start::Session { database, .. } if *database != shared.database => Some((
@@ -560,8 +556,7 @@ mod tests {
         let relay = Arc::new(Relay::start().await.expect("the relay"));
         let guest = guest(&relay, server.local_addr().expect("an address").port()).await;
         assert!(relay.up(Duration::from_secs(5)).await);
-        let powerful = BTreeSet::from(["postgres".to_string()]);
-        let proxy = Proxy::start(relay, 5432, "shop".into(), powerful)
+        let proxy = Proxy::start(relay, 5432, "shop".into())
             .await
             .expect("the proxy");
         (server, proxy, guest)
@@ -736,9 +731,9 @@ mod tests {
         let (_server, proxy, _guest) = bench().await;
         for (user, database, expected) in [
             (
-                "postgres",
+                ADMIN,
                 "shop",
-                "the role \"postgres\" can hide what it does",
+                "the role \"iii_fx_admin\" is one of the check",
             ),
             (
                 "app",

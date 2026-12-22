@@ -12,18 +12,22 @@
 //!                                    Admin (host) ──► Relay: a superuser, and a reader
 //! ```
 //!
+//! The setup file is of the worker, and the check does not trust it: it runs as a role that owns
+//! the database and is no superuser (`setup.sh`). The check opens its sessions before that, so
+//! that no setting of the database is in them, and compares [`GUARD`] after it and in each step.
+//!
 //! [`Databases::step`] ends a step: it waits for the statements that still run,
 //! takes a snapshot, reads the plans in the log and the ledger of the statements,
 //! and says what changed since the last step (see `evidence`), and which statement
 //! nothing explains (see `ledger`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use iii_sandbox_contract::{NetworkForward, NetworkMode};
 
-use super::admin::{ADMIN, Admin, Failure, READER, Row, identifier};
+use super::admin::{ADMIN, ADMIN_DATABASE, Admin, Failure, READER, Row, identifier};
 use super::evidence::{Plans, RELATIONS, Snapshot, Tables};
 use super::ledger::{self, Ledger, Page};
 use super::proxy::Proxy;
@@ -54,7 +58,8 @@ const SIZE: Size = Size {
     memory_mb: 1024,
 };
 const START: &str = include_str!("server.sh");
-/// The start of a server and its setup file.
+const SETUP: &str = include_str!("setup.sh");
+/// The start of a server, and its setup file.
 const START_LIMIT: Duration = Duration::from_secs(180);
 const RELAY_UP: Duration = Duration::from_secs(20);
 /// The port of the first server in the VM.
@@ -77,15 +82,17 @@ const TEXT_MAX: usize = 1 << 20;
 
 /// The settings of the superuser's session. Its scans do not count, and its statements are
 /// neither in the log nor in the ledger. No name of the worker comes before one of the server,
-/// and no view of the worker runs. The reader has its settings from `server.sh`.
-const SESSION: &str = "SET search_path = pg_catalog, pg_temp; SET track_counts = off; \
+/// and no view or event trigger of the worker runs. The reader has its settings from `server.sh`.
+const SESSION: &str = "SET search_path = pg_catalog, pg_temp; SET event_triggers = off; \
+SET track_counts = off; \
 SET auto_explain.log_min_duration = -1; SET pg_stat_statements.track = 'none'; \
 SET lock_timeout = '3s'; SET statement_timeout = '30s'; \
 SET restrict_nonsystem_relation_kind = 'view, foreign-table'";
 
 /// What the setup file made that the check cannot watch: it can open a connection, or
-/// read a file of the server. A trusted extension is one that Postgres lets each owner of
-/// a database make. The functions of a range type are internal, and a part of the type.
+/// read a file of the server. The server refuses these to a role that is no superuser: this
+/// looks again. A trusted extension is one that Postgres lets each owner of a database make. The
+/// functions of a range type are internal, and a part of the type.
 const UNSAFE: &str = r"
 SELECT 'the extension ' || e.extname FROM pg_catalog.pg_extension e
 WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_available_extension_versions v
@@ -97,48 +104,44 @@ WHERE p.oid >= 16384 AND NOT l.lanpltrusted
   AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend d
     WHERE d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid = p.oid AND d.deptype IN ('e', 'i'))";
 
-/// The login roles that can hide what they do: they can turn the plans off, write in the
-/// log, or read the file of a table.
-const POWERFUL: &str = r"
-SELECT r.rolname FROM pg_catalog.pg_roles r WHERE r.rolcanlogin AND (
-  EXISTS (SELECT FROM pg_catalog.pg_roles s
-    WHERE (s.rolsuper OR s.rolname IN ('pg_execute_server_program', 'pg_write_server_files',
-        'pg_read_server_files', 'pg_create_subscription'))
-      AND pg_catalog.pg_has_role(r.oid, s.oid, 'MEMBER'))
-  OR EXISTS (SELECT FROM pg_catalog.pg_parameter_acl p
-    WHERE p.parname ~* '^(auto_explain|pg_stat_statements|session_preload_libraries|track_|compute_query_id|log_)'
-      AND pg_catalog.has_parameter_privilege(r.oid, p.parname, 'SET')))";
-
 /// The login roles with a password.
 const LOGINS: &str =
     "SELECT rolname FROM pg_catalog.pg_authid WHERE rolcanlogin AND rolpassword IS NOT NULL";
 
-/// A hash of the roles, their members, their rights to a setting, and the settings of a
-/// role or a database. A role that gets a right and gives it back is a change too.
-const ROLES: &str = r"
-SELECT pg_catalog.md5(pg_catalog.concat_ws('/',
-  (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', xmin, ctid), ',' ORDER BY oid) FROM pg_catalog.pg_authid),
-  (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', xmin, ctid), ',' ORDER BY oid) FROM pg_catalog.pg_auth_members),
-  (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', xmin, ctid), ',' ORDER BY oid) FROM pg_catalog.pg_parameter_acl),
-  (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', xmin, ctid), ',' ORDER BY setdatabase, setrole) FROM pg_catalog.pg_db_role_setting)))";
+/// What can make a session of the check run code of the worker or miss what it does: a hash of
+/// each. The setup file can change the ones of [`FREE`] only, and a call none of them. A role
+/// that gets a right and gives it back is a change too. The settings of `plpgsql` come with its
+/// first use in a session.
+const GUARD: &str = r"
+WITH roles AS (SELECT oid, xmin, rolsuper OR rolname = 'iii_fx_reader' AS own FROM pg_catalog.pg_authid)
+SELECT 'the event triggers', pg_catalog.string_agg(pg_catalog.concat_ws(' ', oid, xmin), ',' ORDER BY oid)
+FROM pg_catalog.pg_event_trigger
+UNION ALL SELECT 'the functions or the operators in pg_catalog', pg_catalog.md5(pg_catalog.concat_ws('/',
+  (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', oid, xmin), ',' ORDER BY oid) FROM pg_catalog.pg_proc
+    WHERE pronamespace = 'pg_catalog'::pg_catalog.regnamespace),
+  (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', oid, xmin), ',' ORDER BY oid) FROM pg_catalog.pg_operator
+    WHERE oprnamespace = 'pg_catalog'::pg_catalog.regnamespace)))
+UNION ALL SELECT 'the settings of the server', pg_catalog.md5(pg_catalog.concat_ws('/',
+  (SELECT pg_catalog.string_agg(pg_catalog.concat_ws('=', name, setting), ',' ORDER BY name) FROM pg_catalog.pg_settings
+    WHERE name !~ '^plpgsql\.'),
+  (SELECT pg_catalog.string_agg(pg_catalog.concat_ws('=', name, setting), ',' ORDER BY seqno) FROM pg_catalog.pg_file_settings)))
+UNION ALL SELECT 'the roles of the server', pg_catalog.md5(pg_catalog.concat_ws('/',
+  (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', oid, xmin), ',' ORDER BY oid) FROM roles WHERE own),
+  (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', m.oid, m.xmin), ',' ORDER BY m.oid) FROM pg_catalog.pg_auth_members m
+    WHERE m.roleid < 16384 OR m.roleid IN (SELECT oid FROM roles WHERE own)),
+  (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', setdatabase, setrole, s.xmin), ',' ORDER BY setdatabase, setrole)
+    FROM pg_catalog.pg_db_role_setting s WHERE setrole IN (SELECT oid FROM roles WHERE own)),
+  (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', oid, xmin), ',' ORDER BY oid) FROM pg_catalog.pg_parameter_acl)))
+UNION ALL SELECT 'the roles, or their settings', pg_catalog.md5(pg_catalog.concat_ws('/',
+  (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', oid, xmin), ',' ORDER BY oid) FROM roles),
+  (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', oid, xmin), ',' ORDER BY oid) FROM pg_catalog.pg_auth_members),
+  (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', setdatabase, setrole, xmin), ',' ORDER BY setdatabase, setrole)
+    FROM pg_catalog.pg_db_role_setting)))
+UNION ALL SELECT 'the extensions', pg_catalog.string_agg(pg_catalog.concat_ws(' ', oid, xmin), ',' ORDER BY oid)
+FROM pg_catalog.pg_extension";
 
-/// The settings that hide statements, and that the setup file gives to a role, a database, a
-/// function or the server, or that a function of it can change with the rights of a superuser.
-/// That function can also hide the name of the setting: the check trusts the file, and this
-/// finds a mistake.
-const HIDING: &str = r"
-SELECT DISTINCT pg_catalog.split_part(s, '=', 1)
-FROM (SELECT setconfig FROM pg_catalog.pg_db_role_setting
-    WHERE setrole NOT IN (SELECT oid FROM pg_catalog.pg_authid WHERE rolname = 'iii_fx_reader')
-  UNION ALL SELECT proconfig FROM pg_catalog.pg_proc
-  UNION ALL SELECT ARRAY[name] FROM pg_catalog.pg_file_settings WHERE sourcefile ~ 'postgresql\.auto\.conf$') c (config),
-  pg_catalog.unnest(config) s
-WHERE s ~* '^(auto_explain|pg_stat_statements|session_preload_libraries|shared_preload_libraries|track_|compute_query_id|logging_collector|log_)'
-UNION SELECT DISTINCT m[1] || ' in the function ' || p.proname
-FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_authid o ON o.oid = p.proowner,
-  pg_catalog.regexp_matches(coalesce(pg_catalog.pg_get_function_sqlbody(p.oid), p.prosrc),
-    '\m(auto_explain\.\w+|pg_stat_statements\.\w+|session_preload_libraries|track_(?:activities|counts|functions)|compute_query_id|log_(?:destination|min_messages|min_error_statement|statement|error_verbosity))\M', 'gi') m
-WHERE p.prosecdef AND o.rolsuper AND p.oid >= 16384";
+/// The names of [`GUARD`] that the setup file can change.
+const FREE: &[&str] = &["the roles, or their settings", "the extensions"];
 
 /// The functions of the server that can do more than give a value, by the server itself.
 const VOLATILE: &str = "SELECT DISTINCT proname FROM pg_catalog.pg_proc \
@@ -203,8 +206,9 @@ const CATALOG: &str = "SELECT coalesce(pg_catalog.sum(pg_catalog.pg_stat_get_tup
 FROM pg_catalog.pg_class WHERE relkind = 'r' AND relnamespace = 'pg_catalog'::pg_catalog.regnamespace";
 
 /// It changes nothing. The server then makes each plan that a session keeps again, as for each
-/// change of a schema: so the ledger has each statement that starts in a step.
-const NEW_PLANS: &str = "GRANT USAGE ON SCHEMA pg_toast TO postgres";
+/// change of a schema: so the ledger has each statement that starts in a step. The reader has the
+/// right to do this one: the superuser changes no schema after the setup file.
+const NEW_PLANS: &str = "BEGIN READ WRITE; GRANT USAGE ON SCHEMA pg_toast TO iii_fx_reader; COMMIT";
 
 /// The test databases of a check. With no fixture it has no VM and does nothing.
 #[derive(Default)]
@@ -230,8 +234,8 @@ struct Database {
     watched: BTreeSet<String>,
     /// The number of [`CATALOG`] at the end of the last step.
     catalog: BTreeSet<String>,
-    /// The hash of [`ROLES`] at the start.
-    roles: BTreeSet<String>,
+    /// [`GUARD`] after the setup file.
+    guard: Guard,
     /// At the end of the last step.
     last: Snapshot,
     /// The file of the log in the VM, and the bytes of it that were read.
@@ -342,59 +346,106 @@ async fn start_in(
     // The VM reaches the relay, and nothing else.
     vm.policy(stack, NetworkMode::Observe, vec![relay.port], Vec::new())
         .await?;
-    progress.working(TYPE, "running the setup files").await;
+    progress.working(TYPE, "starting its servers").await;
     for (number, fixture) in fixtures.iter().enumerate() {
         start_server(vm, stack, number, fixture).await?;
     }
     start_relay(vm, stack, &relay).await?;
+    progress.working(TYPE, "running the setup files").await;
     let mut list = Vec::new();
     for (number, fixture) in fixtures.iter().enumerate() {
-        list.push(Database::open(relay.clone(), number, fixture).await?);
+        list.push(Database::open(vm, stack, relay.clone(), number, fixture).await?);
     }
     Ok(list)
 }
 
-/// Makes the server of a fixture and runs its setup file.
+/// Makes the server of a fixture, with its empty database.
 async fn start_server(
     vm: &Vm,
     stack: &Stack,
     number: usize,
     fixture: &Fixture,
 ) -> Result<(), FxError> {
-    let dir = folder(number);
-    let sql = Content::Bytes(fixture.sql.clone().into_bytes());
-    vm.write(stack, &format!("{dir}/setup.sql"), sql).await?;
-    let script = start_script(&dir, port(number), fixture);
+    let head = head(&folder(number), port(number), fixture);
+    let script = format!("{head}{START}");
     let done = vm.exec(stack, &script, START_LIMIT).await?;
     if done.ok() {
         return Ok(());
     }
-    let why = done.stderr.trim();
+    Err(not_started(fixture, &done.stderr))
+}
+
+/// Runs the setup file of a fixture, as a role that is no superuser.
+async fn run_setup(
+    vm: &Vm,
+    stack: &Stack,
+    number: usize,
+    fixture: &Fixture,
+) -> Result<(), FxError> {
+    let dir = folder(number);
+    let sql = Content::Bytes(plain_sql(&fixture.sql).into_bytes());
+    vm.write(stack, &format!("{dir}/setup.sql"), sql).await?;
+    let head = head(&dir, port(number), fixture);
+    let key = uuid::Uuid::new_v4().simple();
+    let script = format!("{head}key={key}\n{SETUP}");
+    let done = vm.exec(stack, &script, START_LIMIT).await?;
+    if done.ok() {
+        return Ok(());
+    }
     if done.code == Some(4) {
         return Err(FxError::bad(format!(
             "the setup file of {} failed.\n{}",
             shown(fixture),
-            setup_error(why, &fixture.setup)
+            setup_error(done.stderr.trim(), &fixture.setup)
         )));
     }
+    Err(not_started(fixture, &done.stderr))
+}
+
+fn not_started(fixture: &Fixture, why: &str) -> FxError {
+    let why = why.trim();
     let why = if why.is_empty() {
         format!("no answer in {} s", START_LIMIT.as_secs())
     } else {
         why.to_string()
     };
-    Err(failed(format!(
+    failed(format!(
         "the test database {} did not start: {why}",
         shown(fixture)
-    )))
+    ))
 }
 
-fn start_script(dir: &str, port: u16, fixture: &Fixture) -> String {
+/// The values that both scripts have before them.
+fn head(dir: &str, port: u16, fixture: &Fixture) -> String {
     format!(
-        "dir={}\nport={port}\ndatabase={}\nhba_database={}\nreader={READER}\n{START}",
+        "dir={}\nport={port}\ndatabase={}\nhba_database={}\nadmin={ADMIN}\nreader={READER}\n",
         quote(dir),
         quote(&fixture.database),
         quote(&identifier(&fixture.database)),
     )
+}
+
+/// The setup file with no `\\restrict` of a dump. `pg_dump` writes these two lines so that psql
+/// takes no command from the text between them, and the check does the same for each file.
+fn plain_sql(sql: &str) -> String {
+    let word = |line: &'_ str, command: &str| -> Option<String> {
+        let word = line.trim_end().strip_prefix(command)?.trim_start();
+        let is_word = !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_alphanumeric());
+        is_word.then(|| word.to_string())
+    };
+    let mut key: Option<String> = None;
+    let lines = sql.split('\n').map(|line| match &key {
+        None => {
+            key = word(line, "\\restrict ");
+            if key.is_some() { "" } else { line }
+        }
+        Some(open) if word(line, "\\unrestrict ").as_ref() == Some(open) => {
+            key = None;
+            ""
+        }
+        Some(_) => line,
+    });
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 /// psql names its own copy of the file: `psql:setup.sql:12: ERROR: ...`.
@@ -403,7 +454,17 @@ fn setup_error(text: &str, setup: &str) -> String {
         line.strip_prefix("psql:setup.sql:")
             .map_or_else(|| line.to_string(), |rest| format!("{setup}:{rest}"))
     });
-    lines.collect::<Vec<_>>().join("\n")
+    let mut text = lines.collect::<Vec<_>>().join("\n").replace(
+        "backslash commands are restricted; only \\unrestrict is allowed",
+        "a command of psql (a line with a backslash) is not allowed here: the file is SQL",
+    );
+    let denied = ["permission denied", "must be owner", "ust be superuser"];
+    if denied.iter().any(|part| text.contains(part)) {
+        text.push_str(
+            "\nThe file runs as the role \"postgres\", which owns the database and is no superuser.",
+        );
+    }
+    text
 }
 
 /// Starts the guest side of the relay, and waits for its control connection.
@@ -435,9 +496,11 @@ async fn start_relay(vm: &Vm, stack: &Stack, relay: &Relay) -> Result<(), FxErro
 }
 
 impl Database {
-    /// Connects the check to the server of a fixture, looks at what its setup file
-    /// made, and opens its proxy.
+    /// Connects the check to the server of a fixture, runs its setup file, looks at what
+    /// that made, and opens the proxy.
     async fn open(
+        vm: &Vm,
+        stack: &Stack,
         relay: Arc<Relay>,
         number: usize,
         fixture: &Fixture,
@@ -449,6 +512,27 @@ impl Database {
             .await
             .map_err(lost)?;
         admin.query(SESSION).await.map_err(lost)?;
+        let reader = Admin::connect(&relay, port, READER, &fixture.database)
+            .await
+            .map_err(lost)?;
+        let mut clerk = Admin::connect(&relay, port, ADMIN, ADMIN_DATABASE)
+            .await
+            .map_err(lost)?;
+        clerk.query(SESSION).await.map_err(lost)?;
+        let before = guard_of(admin.query(GUARD).await.map_err(lost)?);
+
+        run_setup(vm, stack, number, fixture).await?;
+
+        let guard = guard_of(admin.query(GUARD).await.map_err(lost)?);
+        let changed: Vec<&str> = changed(&before, &guard)
+            .filter(|name| !FREE.contains(name))
+            .collect();
+        if !changed.is_empty() {
+            return Err(FxError::bad(format!(
+                "{setup} changes {}. The check needs them as they are, to see what the worker does.",
+                changed.join(", and ")
+            )));
+        }
         let unwatched = names(admin.query(UNSAFE).await.map_err(lost)?);
         if !unwatched.is_empty() {
             return Err(FxError::bad(format!(
@@ -458,36 +542,18 @@ impl Database {
                 unwatched.into_iter().collect::<Vec<_>>().join(", ")
             )));
         }
-        let hiding = names(admin.query(HIDING).await.map_err(lost)?);
-        if !hiding.is_empty() {
+        if names(admin.query(LOGINS).await.map_err(lost)?).is_empty() {
             return Err(FxError::bad(format!(
-                "{setup} changes the setting {}. The check needs it as it is, to see what the worker reads.",
-                hiding.into_iter().collect::<Vec<_>>().join(", ")
+                "{setup} makes no role that the worker can log in with. Add one, for example: \
+                 CREATE ROLE app LOGIN PASSWORD 'app';"
             )));
         }
-        let mut powerful = names(admin.query(POWERFUL).await.map_err(lost)?);
-        powerful.extend([ADMIN.into(), READER.into()]);
-        let logins = names(admin.query(LOGINS).await.map_err(lost)?);
-        if logins.is_subset(&powerful) {
-            return Err(FxError::bad(format!(
-                "{setup} makes no role that the worker can log in with. Add one that is no superuser, \
-                 for example: CREATE ROLE app LOGIN PASSWORD 'app';"
-            )));
-        }
-        let reader = Admin::connect(&relay, port, READER, &fixture.database)
-            .await
-            .map_err(lost)?;
-        let mut clerk = Admin::connect(&relay, port, ADMIN, ADMIN)
-            .await
-            .map_err(lost)?;
-        clerk.query(SESSION).await.map_err(lost)?;
         let id =
             "SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()";
         let id = names(admin.query(id).await.map_err(lost)?).pop_first();
         let mut watched = names(admin.query(VOLATILE).await.map_err(lost)?);
         watched.retain(|name| !HARMLESS.contains(&name.as_str()));
-        let roles = names(admin.query(ROLES).await.map_err(lost)?);
-        let proxy = Proxy::start(relay, port, fixture.database.clone(), powerful)
+        let proxy = Proxy::start(relay, port, fixture.database.clone())
             .await
             .map_err(|error| failed(format!("the listener of {}: {error}", shown(fixture))))?;
         let mut database = Database {
@@ -500,7 +566,7 @@ impl Database {
             ledger: Ledger::default(),
             watched,
             catalog: BTreeSet::new(),
-            roles,
+            guard,
             last: Snapshot::default(),
             log: format!("{}/log/server.json", folder(number)),
             log_at: 0,
@@ -553,10 +619,11 @@ enum NoSnapshot {
 impl Database {
     async fn step(&mut self) -> Result<DbSeen, FxError> {
         let sessions = self.proxy.settle().await;
-        if names(self.ask(ROLES).await?) != self.roles {
+        let guard = guard_of(self.ask(GUARD).await?);
+        if let Some(name) = changed(&self.guard, &guard).next() {
             return Err(FxError::bad(format!(
-                "a call changed the roles of the test database {}, or their settings: the check cannot \
-                 say what such a role did. Make the roles in {}.",
+                "a call changed {name} on the test database {}: the check cannot say what the worker does \
+                 with them. Make this change in {}.",
                 shown(&self.fixture),
                 self.fixture.setup
             )));
@@ -573,7 +640,8 @@ impl Database {
         // ledger has the one that has no plan yet.
         let mut plans = self.plans().await?;
         let page = self.page().await?;
-        self.ask(NEW_PLANS).await?;
+        let new_plans = self.reader.query(NEW_PLANS).await;
+        new_plans.map_err(|error| lost(&self.fixture, error))?;
         plans.named.append(&mut self.named);
 
         let settled = sessions.iter().all(|seen| seen.settled);
@@ -736,6 +804,26 @@ impl Database {
     }
 }
 
+/// The names of [`GUARD`], with the hash of each.
+type Guard = BTreeMap<String, Option<String>>;
+
+fn guard_of(rows: Vec<Row>) -> Guard {
+    rows.into_iter()
+        .filter_map(|row| {
+            let mut row = row.into_iter();
+            Some((row.next()??, row.next().flatten()))
+        })
+        .collect()
+}
+
+/// The names with another hash.
+fn changed<'a>(before: &'a Guard, after: &'a Guard) -> impl Iterator<Item = &'a str> {
+    let names = before
+        .iter()
+        .filter(|(name, hash)| after.get(*name) != Some(*hash));
+    names.map(|(name, _)| name.as_str())
+}
+
 /// The first column of the rows.
 fn names(rows: Vec<Row>) -> BTreeSet<String> {
     rows.into_iter()
@@ -759,8 +847,8 @@ mod tests {
             setup: "cases/orders.sql".into(),
             sql: String::new(),
         };
-        let script = start_script("/var/lib/iii-fx/0", 5432, &fixture);
-        let head: Vec<&str> = script.lines().take(5).collect();
+        let script = head("/var/lib/iii-fx/0", 5432, &fixture);
+        let head: Vec<&str> = script.lines().collect();
         assert_eq!(
             head,
             [
@@ -768,6 +856,7 @@ mod tests {
                 "port=5432",
                 r#"database='it'\''s "b" $(x)'"#,
                 r#"hba_database='"it'\''s ""b"" $(x)"'"#,
+                "admin=iii_fx_admin",
                 "reader=iii_fx_reader",
             ]
         );
@@ -781,6 +870,67 @@ mod tests {
             setup_error(psql, "cases/orders.sql"),
             "cases/orders.sql:12: ERROR:  syntax error at or near \"TABEL\"\n\
              LINE 1: CREATE TABEL orders\n               ^"
+        );
+    }
+
+    #[test]
+    fn an_error_of_the_setup_says_who_runs_the_file() {
+        let denied = "psql:setup.sql:3: ERROR:  permission denied to create event trigger \"e\"\n\
+                      HINT:  Must be superuser to create an event trigger.";
+        let text = setup_error(denied, "cases/a.sql");
+        assert!(
+            text.starts_with("cases/a.sql:3: ERROR:  permission denied"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("owns the database and is no superuser."),
+            "{text}"
+        );
+
+        let command = "psql:setup.sql:1: error: backslash commands are restricted; only \\unrestrict is allowed";
+        assert_eq!(
+            setup_error(command, "cases/a.sql"),
+            "cases/a.sql:1: error: a command of psql (a line with a backslash) is not allowed here: \
+             the file is SQL"
+        );
+    }
+
+    /// The two lines of a dump go, each error keeps its line, and no other command does.
+    #[test]
+    fn a_dump_is_plain_sql() {
+        let dump = "-- a dump\n\\restrict aB1\nCOPY t FROM stdin;\n\\restrict x\n\\unrestrict x\n\\.\n\\unrestrict aB1\nEND";
+        assert_eq!(
+            plain_sql(dump),
+            "-- a dump\n\nCOPY t FROM stdin;\n\\restrict x\n\\unrestrict x\n\\.\n\nEND"
+        );
+        for kept in [
+            "\\unrestrict a\n\\! id",
+            "\\restrict `id`",
+            "\\restrict",
+            "SELECT 1;\r\n",
+        ] {
+            assert_eq!(plain_sql(kept), kept);
+        }
+    }
+
+    #[test]
+    fn the_guard_names_what_changed() {
+        let guard = |a: Option<&str>, b: &str| {
+            let row = |name: &str, hash: Option<&str>| {
+                vec![Some(name.to_string()), hash.map(str::to_string)]
+            };
+            guard_of(vec![row("a", a), row("b", Some(b))])
+        };
+        let before = guard(None, "1");
+        assert_eq!(changed(&before, &before).count(), 0);
+        let after = guard(Some("5 7"), "1");
+        assert_eq!(changed(&before, &after).collect::<Vec<_>>(), ["a"]);
+        // An answer with a part missing is a change.
+        assert_eq!(changed(&before, &guard_of(vec![])).count(), 2);
+        // The names that the setup file can change are names of the statement.
+        assert!(
+            FREE.iter()
+                .all(|name| GUARD.contains(&format!("SELECT '{name}', ")))
         );
     }
 

@@ -19,8 +19,10 @@ use tokio::net::TcpStream;
 use super::relay::Relay;
 use super::wire;
 
-/// The superuser of the server.
-pub const ADMIN: &str = "postgres";
+/// The superuser of the server. Nothing of the worker runs as this role, also not the setup file.
+pub const ADMIN: &str = "iii_fx_admin";
+/// The database of its sessions that need no table of the worker.
+pub const ADMIN_DATABASE: &str = "postgres";
 /// The role that reads the rows. `server.sh` makes it.
 pub const READER: &str = "iii_fx_reader";
 /// The address of these connections in the VM.

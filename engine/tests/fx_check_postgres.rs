@@ -105,8 +105,6 @@ CREATE EXTENSION citext;
 CREATE TYPE span AS RANGE (subtype = int4);
 
 CREATE ROLE app LOGIN PASSWORD 'app';
-CREATE ROLE root LOGIN PASSWORD 'root' SUPERUSER;
-CREATE ROLE member LOGIN PASSWORD 'member' IN ROLE root;
 GRANT ALL ON SCHEMA public, shop TO app;
 GRANT ALL ON ALL TABLES IN SCHEMA public, shop TO app;
 GRANT ALL ON ALL SEQUENCES IN SCHEMA public, shop TO app;
@@ -978,9 +976,10 @@ fn a_worker_cannot_hide_or_stop_the_check() {
         let port = port_of(&databases, "pg");
         // The logins that the proxy refuses, and the ones that the server refuses.
         for (database, user, password, expected) in [
-            ("shop", "root", "root", "can hide what it does"),
-            ("shop", "member", "member", "can hide what it does"),
-            ("shop", "postgres", "", "can hide what it does"),
+            ("shop", "iii_fx_admin", "", "is one of the check"),
+            ("shop", "iii_fx_reader", "", "is one of the check"),
+            ("shop", &"r".repeat(64), "r", "at most 63 bytes"),
+            ("shop", "postgres", "p", "password authentication failed"),
             ("postgres", "app", "app", "has only the database \"shop\""),
             ("shop", "app", "wrong", "password authentication failed"),
         ] {
@@ -1122,35 +1121,56 @@ fn a_bad_setup_file_is_an_error_with_its_line() {
             "CREATE TABLE t (id int);",
             "makes no role that the worker can log in with",
         ),
+        // The file runs as a role that is no superuser.
+        (
+            "CREATE FUNCTION f() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END';
+             CREATE EVENT TRIGGER e ON ddl_command_end EXECUTE FUNCTION f();",
+            "cases/setup.sql:2: ERROR:  permission denied to create event trigger \"e\"",
+        ),
+        (
+            "COPY (SELECT 1) TO PROGRAM 'id';",
+            "permission denied to COPY to or from an external program",
+        ),
         (
             "CREATE ROLE app LOGIN PASSWORD 'x' SUPERUSER;",
-            "makes no role that the worker can log in with",
+            "which owns the database and is no superuser",
+        ),
+        (
+            "CREATE ROLE app LOGIN PASSWORD 'x' IN ROLE pg_read_server_files;",
+            "permission denied to grant role \"pg_read_server_files\"",
         ),
         (
             "CREATE ROLE app LOGIN PASSWORD 'x'; ALTER ROLE app SET auto_explain.log_min_duration = -1;",
-            "changes the setting auto_explain.log_min_duration",
+            "permission denied to set parameter \"auto_explain.log_min_duration\"",
         ),
         (
-            "CREATE ROLE app LOGIN PASSWORD 'x'; ALTER SYSTEM SET track_counts = off; SELECT pg_reload_conf();",
-            "changes the setting track_counts",
+            "ALTER SYSTEM SET track_counts = off;",
+            "permission denied to set parameter \"track_counts\"",
         ),
         (
-            "CREATE ROLE app LOGIN PASSWORD 'x';
-             CREATE FUNCTION quiet() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$
-               BEGIN PERFORM set_config('auto_explain.log_min_duration', '-1', false); END $$;",
-            "changes the setting auto_explain.log_min_duration in the function quiet",
+            "CREATE ROLE app LOGIN PASSWORD 'x'; GRANT EXECUTE ON FUNCTION pg_stat_reset() TO app;",
+            "permission denied for function pg_stat_reset",
         ),
         // Ways to the server that have no plan.
         (
-            "CREATE ROLE app LOGIN PASSWORD 'x'; CREATE EXTENSION dblink; CREATE EXTENSION citext;",
-            "cases/setup.sql makes the extension dblink. The check cannot see",
+            "CREATE EXTENSION citext; CREATE EXTENSION dblink;",
+            "permission denied to create extension \"dblink\"",
         ),
         (
-            "CREATE ROLE app LOGIN PASSWORD 'x';
-             CREATE FUNCTION f(text) RETURNS text LANGUAGE internal AS 'pg_read_file_all';
-             CREATE FUNCTION g(text) RETURNS text LANGUAGE c AS '$libdir/dblink', 'dblink_connect';",
-            "makes the function f in the language internal, the function g in the language c.",
+            "CREATE FUNCTION f(text) RETURNS text LANGUAGE internal AS 'pg_read_file_all';",
+            "permission denied for language internal",
         ),
+        // The script of a trusted extension runs as the superuser, in the schema of the file.
+        (
+            "CREATE ROLE app LOGIN PASSWORD 'x'; CREATE EXTENSION hstore SCHEMA pg_catalog;",
+            "cases/setup.sql changes the functions or the operators in pg_catalog",
+        ),
+        // psql runs no command of the file.
+        (
+            "SELECT 1;\n\\! id > /tmp/ran\n",
+            "cases/setup.sql:2: error: a command of psql (a line with a backslash) is not allowed here",
+        ),
+        ("\\connect - iii_fx_admin", "is not allowed here"),
     ];
     for (sql, expected) in cases {
         with_databases(&[fixture("pg", "shop", sql)], |databases, _| async move {
@@ -1160,6 +1180,59 @@ fn a_bad_setup_file_is_an_error_with_its_line() {
             None
         });
     }
+}
+
+/// A dump of `pg_dump` names the role `postgres`, and has the rows in it. The settings that the file
+/// gives to its database are of the worker, and not of the check.
+#[test]
+#[ignore = "boots a microVM: needs /dev/kvm or HVF, and III_FX_SANDBOX_ADAPTER"]
+fn a_dump_is_a_setup_file() {
+    let sql = r#"
+\restrict Zz9
+SELECT pg_catalog.set_config('search_path', '', false);
+CREATE EXTENSION IF NOT EXISTS citext WITH SCHEMA public;
+COMMENT ON EXTENSION citext IS 'data type for case-insensitive character strings';
+CREATE TABLE public.orders (id integer NOT NULL, name public.citext);
+ALTER TABLE public.orders OWNER TO postgres;
+COPY public.orders (id, name) FROM stdin;
+1	tea
+2	\N
+\.
+ALTER TABLE ONLY public.orders ADD CONSTRAINT orders_pkey PRIMARY KEY (id);
+\unrestrict Zz9
+ALTER ROLE postgres PASSWORD 'secret';
+CREATE ROLE app;
+ALTER DATABASE shop SET search_path = nowhere;
+ALTER DATABASE shop SET default_transaction_read_only = on;
+ALTER DATABASE shop SET role = 'app';
+"#;
+    with_databases(&[fixture("pg", "shop", sql)], |databases, _| async move {
+        let mut databases = databases.unwrap_or_else(|error| panic!("{error}"));
+        let port = port_of(&databases, "pg");
+        // The role of the file is one for the worker too. It is no superuser, and makes no role.
+        let client = login(port, "shop", "postgres", "secret")
+            .await
+            .expect("a login");
+        step(&mut databases).await;
+        let rows =
+            "RESET ROLE; SET default_transaction_read_only = off; SELECT * FROM public.orders";
+        client.batch_execute(rows).await.expect("a query");
+        assert_eq!(told(&step(&mut databases).await), "read orders 2");
+        for refused in ["CREATE ROLE other", "COPY (SELECT 1) TO PROGRAM 'id'"] {
+            let error = client.batch_execute(refused).await.expect_err("refused");
+            let error = message(error);
+            assert!(error.contains("permission denied"), "{refused}: {error}");
+        }
+        client
+            .batch_execute("DELETE FROM public.orders WHERE id = 1")
+            .await
+            .expect("a delete");
+        assert_eq!(
+            shown(&step(&mut databases).await),
+            ["read orders 1", "delete orders 1"]
+        );
+        Some(databases)
+    });
 }
 
 /// What the server runs for a table that the worker made: each one is code of the worker. It
@@ -1202,6 +1275,17 @@ const TRAPS: &[&str] = &[
     "CREATE TABLE pg_class (oid oid)",
     "INSERT INTO bait VALUES (2, 2)",
     "INSERT INTO bait_types VALUES (1, (2, 'b'), '{3}')",
+    // The function of an event trigger, which only a superuser can make.
+    "CREATE FUNCTION trap_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM public.trap(); END $$",
+];
+
+/// What would run code of the worker in the session of the check: the server refuses it.
+const REFUSED_TRAPS: &[&str] = &[
+    "CREATE EVENT TRIGGER bait_ddl ON ddl_command_end EXECUTE FUNCTION trap_ddl()",
+    "CREATE EVENT TRIGGER bait_login ON login EXECUTE FUNCTION trap_ddl()",
+    "ALTER ROLE iii_fx_admin SET search_path = public",
+    "SET event_triggers = on",
+    "CREATE FUNCTION pg_catalog.trap() RETURNS int LANGUAGE sql AS 'SELECT 1'",
 ];
 
 /// The session of the check is a superuser: it runs no code of the worker.
@@ -1233,6 +1317,12 @@ fn the_check_runs_no_code_of_the_worker() {
             }
         }
         assert!(ran.is_empty(), "the check ran it:\n{}", ran.join("\n"));
+        for sql in REFUSED_TRAPS {
+            let error = client.batch_execute(sql).await.expect_err("refused");
+            let error = message(error);
+            assert!(error.contains("permission denied"), "{sql}: {error}");
+        }
+        step(&mut databases).await;
         client
             .batch_execute("DELETE FROM bait_types")
             .await
@@ -1242,61 +1332,47 @@ fn the_check_runs_no_code_of_the_worker() {
     });
 }
 
-/// A role that gets a right and gives it back can hide what it did meanwhile. The rights that the
-/// setup file gives stay: what they hide makes the step not complete.
+/// A role that gets a right and gives it back can hide what it did meanwhile, and the script of an
+/// extension runs as the superuser. No function of the setup file has the rights of a superuser.
 #[test]
 #[ignore = "boots a microVM: needs /dev/kvm or HVF, and III_FX_SANDBOX_ADAPTER"]
-fn a_call_that_changes_the_roles_stops_the_check() {
-    let long = "r".repeat(63);
+fn a_call_that_changes_the_roles_or_the_extensions_stops_the_check() {
     let sql = format!(
         "{SHOP}
-         CREATE ROLE {long} LOGIN PASSWORD 'root' SUPERUSER;
          CREATE FUNCTION up_and_down() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN
-           ALTER ROLE app SUPERUSER; ALTER ROLE app NOSUPERUSER; END $$;
-         GRANT EXECUTE ON FUNCTION pg_stat_reset() TO app;
-         CREATE FUNCTION quiet(a text, b text, v text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$
-           BEGIN PERFORM set_config(a || '.' || b, v, false); END $$;"
+           ALTER ROLE app CREATEROLE; ALTER ROLE app NOCREATEROLE; END $$;
+         CREATE FUNCTION quiet() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$
+           BEGIN PERFORM set_config('auto_explain.log_min_duration', '-1', false); END $$;"
     );
-    with_databases(&[fixture("pg", "shop", &sql)], |databases, _| async move {
-        let mut databases = databases.unwrap_or_else(|error| panic!("{error}"));
-        let port = port_of(&databases, "pg");
-        // The server cuts a longer name to the one of the superuser.
-        let error = login(port, "shop", &format!("{long}r"), "root").await;
-        let error = message(error.expect_err("no login"));
-        assert!(error.contains("at most 63 bytes"), "{error}");
-        let client = login(port, "shop", "app", "app").await.expect("a login");
-        step(&mut databases).await;
-        // The setup file gives the login a way to change what the check reads.
-        let hidden = [
-            (
-                "UPDATE customers SET name = name; SELECT pg_stat_reset()",
-                "write customers none ? the function pg_stat_reset",
-            ),
-            (
-                "SELECT quiet('auto_explain', 'log_min_duration', '-1'); SELECT * FROM customers; \
-                 SELECT quiet('auto_explain', 'log_min_duration', '0')",
-                "? SELECT with no end",
-            ),
-            (
-                "SELECT quiet('pg_stat_statements', 'track', 'none'); SELECT count(*) FROM customers; \
-                 SELECT quiet('pg_stat_statements', 'track', 'all')",
-                "read customers 3 ? a statement that the server did not record",
-            ),
-        ];
-        check_each(&mut databases, &client, &hidden, false).await;
-        client
-            .batch_execute("SELECT up_and_down()")
-            .await
-            .expect("a call");
-        let error = databases.step().await.expect_err("the roles changed");
-        assert_eq!(error.code(), "FX_BAD_REQUEST");
-        let error = error.to_string();
-        assert!(
-            error.contains("changed the roles of the test database pg:5432"),
-            "{error}"
-        );
-        Some(databases)
-    });
+    let changes = [
+        (
+            "ALTER ROLE app SET work_mem = '1MB'; ALTER ROLE app RESET work_mem",
+            "a call changed the roles, or their settings on the test database pg:5432",
+        ),
+        (
+            "CREATE EXTENSION hstore",
+            "a call changed the extensions on the test database pg:5432",
+        ),
+    ];
+    for (change, expected) in changes {
+        with_databases(&[fixture("pg", "shop", &sql)], |databases, _| async move {
+            let mut databases = databases.unwrap_or_else(|error| panic!("{error}"));
+            let port = port_of(&databases, "pg");
+            let client = login(port, "shop", "app", "app").await.expect("a login");
+            for refused in ["SELECT up_and_down()", "SELECT quiet()"] {
+                let error = client.batch_execute(refused).await.expect_err("refused");
+                let error = message(error);
+                assert!(error.contains("permission denied"), "{refused}: {error}");
+            }
+            step(&mut databases).await;
+            client.batch_execute(change).await.expect("a change");
+            let error = databases.step().await.expect_err("a change");
+            assert_eq!(error.code(), "FX_BAD_REQUEST");
+            let error = error.to_string();
+            assert!(error.contains(expected), "{error}");
+            Some(databases)
+        });
+    }
 }
 
 /// The rows live in the memory of the VM. A worker that fills it gets an error, and so does the

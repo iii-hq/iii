@@ -874,12 +874,12 @@ changes, and a function with an effect on a table can be `confirmed`.
 
 A file has at most 4 fixtures. Each key is required.
 
-| Key            | Description                                                                                                                                                                                                            |
-| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `type`         | `postgres`.                                                                                                                                                                                                            |
-| `host`, `port` | The destination that the worker dials. One destination has one fixture, and no mock.                                                                                                                                   |
-| `database`     | The database that the check makes, empty. 1 to 63 bytes, and not `postgres`, `template0`, or `template1`.                                                                                                              |
-| `setup`        | A SQL file that runs one time in `database`, as the administrator. It makes the tables, the rows, and the logins: the check makes none. A path from the worker folder, to a regular UTF-8 file in it of at most 4 MiB. |
+| Key            | Description                                                                                                                                                                                                                          |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `type`         | `postgres`.                                                                                                                                                                                                                          |
+| `host`, `port` | The destination that the worker dials. One destination has one fixture, and no mock.                                                                                                                                                 |
+| `database`     | The database that the check makes, empty. 1 to 63 bytes, and not `postgres`, `template0`, or `template1`.                                                                                                                            |
+| `setup`        | A SQL file that runs one time in `database`, as the role `postgres` (see below). It makes the tables, the rows, and the logins: the check makes none. A path from the worker folder, to a regular UTF-8 file in it of at most 4 MiB. |
 
 - The servers of a file have one VM of their own, of 1024 MiB for the servers and the rows, and are up
   before the workers start. A case that fills it stops the check with an error. Only the worker under
@@ -894,14 +894,22 @@ A file has at most 4 fixtures. Each key is required.
   a line of any function that ran, or of the start. With no such type, it is an ERROR of the start, and
   each function is `unknown`.
 - There is no TLS: a client that requires it (`sslmode=require`) fails.
-- The login of the worker is one that `setup` makes, and no superuser. A call that changes a role, or
-  a setting of a role or of the database, stops the check with an error.
-- The check trusts `setup`, as it trusts the cases: it runs as the administrator, and what it gives to
-  the login of the worker can hide what the worker does. An example is the right to `pg_read_file`. The check refuses an extension that Postgres
-  does not mark as trusted (`dblink`, `postgres_fdw`, `file_fdw`, `moddatetime`), a function in C or
-  another language that is not trusted, and a setting that hides statements: of a role, of the database, of the
-  server (`ALTER SYSTEM`), or in the text of a `SECURITY DEFINER` function of a superuser.
-- The role `iii_fx_reader` of the server is the one of the check.
+- The role `postgres` runs `setup`. It owns `database`, and is no superuser, as on a hosted server. It can
+  make schemas, tables, functions, types, roles, and the extensions that Postgres marks as trusted
+  (`citext`, `pgcrypto`, `hstore`, and so on).
+- A statement of `setup` that needs more is an ERROR with its line: an event trigger, `ALTER SYSTEM`,
+  `COPY` with a file or a program, `SET session_replication_role`, a function in C, `dblink`,
+  `postgres_fdw`, `file_fdw`, or a role with `SUPERUSER`, `BYPASSRLS`, `REPLICATION`, or `CREATEDB`. An
+  extension in the schema `pg_catalog` is an ERROR too.
+- `ALTER TABLE ... OWNER TO app` needs `GRANT CREATE ON SCHEMA public TO app` before it.
+- `setup` can be a dump in SQL of `pg_dump`, after the roles that it names. Another command of psql
+  (`\connect`, `\i`) is an ERROR.
+- The worker logs in with a role that `setup` gives a password to: a new one, or `postgres`. After
+  `setup`, `postgres` makes no more roles.
+- A call that changes a role, a setting of a role or of the database, or the extensions stops the check
+  with an ERROR: `setup` is the place for that.
+- The roles `iii_fx_admin` and `iii_fx_reader` are the ones of the check. The check has no code of `setup`
+  or of the worker in their sessions.
 - As for a mock, a process of the host can connect to the test server while the check runs. It needs a
   login of `setup`.
 
