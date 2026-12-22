@@ -577,6 +577,9 @@ fn default_root(name: &str) -> bool {
 /// The attributes of an item: the `#[...]` items before it.
 pub(crate) fn attributes(item: N) -> Vec<N> {
     let mut out = Vec::new();
+    if item.surely_has_no_attribute() {
+        return out;
+    }
     let mut before = item.prev_sibling();
     while let Some(node) = before {
         match node.kind() {
@@ -596,10 +599,20 @@ pub(crate) fn attributes(item: N) -> Vec<N> {
 fn test_item(attributes: &[N]) -> bool {
     attributes.iter().any(|a| {
         let path = a.named().first().map(|p| p.text()).unwrap_or_default();
-        path == "test"
-            || path.ends_with("::test")
-            || path == "cfg" && a.field("arguments").is_some_and(|cfg| any_needs_test(cfg))
-    })
+        path == "test" || path.ends_with("::test")
+    }) || cfg_test(attributes)
+}
+
+/// `#[cfg(test)]`: a normal build surely does not have the code.
+fn cfg_test(attributes: &[N]) -> bool {
+    cfgs(attributes).any(any_needs_test)
+}
+
+/// The predicate of each `cfg`, in its `( .. )`.
+fn cfgs<'a>(attributes: &[N<'a>]) -> impl Iterator<Item = N<'a>> {
+    (attributes.iter())
+        .filter(|a| a.named().first().is_some_and(|p| p.text() == "cfg"))
+        .filter_map(|a| a.field("arguments"))
 }
 
 /// One of the predicates of a `cfg`, in `( .. )`, is true only in a build of
@@ -636,22 +649,240 @@ pub(crate) fn conditional(item: N) -> bool {
     (attributes(item).iter()).any(|a| a.named().first().is_some_and(|p| p.text() == "cfg"))
 }
 
-/// In an item under `#[cfg(test)]`, or in a test function: code that is surely
-/// not in the worker. A `mod tests` with no attribute is in it.
+/// Some normal builds have the part `node`, and others do not: `#[cfg(unix)]`,
+/// and not `#[cfg(not(test))]`.
+pub(crate) fn sometimes(node: N) -> bool {
+    let all = attributes(node);
+    let by_macro = all.iter().any(|a| {
+        let parts = a.named();
+        parts.first().is_some_and(|p| p.text() == "cfg_attr")
+            && a.walk().any(|token| token.text() == "cfg")
+    });
+    by_macro || cfgs(&all).any(|list| !predicates(list).iter().any(|p| always(p)))
+}
+
+/// The predicate is true in each normal build: `not(test)`, `all()`.
+fn always(predicate: &[N]) -> bool {
+    match predicate {
+        [name, list] if name.text() == "not" => any_needs_test(*list),
+        [name, list] if name.text() == "all" => predicates(*list).iter().all(|p| always(p)),
+        [name, list] if name.text() == "any" => predicates(*list).iter().any(|p| always(p)),
+        _ => false,
+    }
+}
+
+/// In code of the tests (see [`of_tests`]): code that is surely not in the
+/// worker. A `mod tests` with no attribute is in it.
 pub(crate) fn in_test_code(node: N) -> bool {
     let mut up = Some(node);
-    while let Some(item) = up {
-        let kind = item.kind();
-        let is_item = kind.ends_with("_item") || kind.ends_with("_declaration");
-        // `#[cfg(test)] cfg_if! { .. }`
-        if (is_item || item.is(&["macro_invocation", "expression_statement"]))
-            && test_item(&attributes(item))
-        {
+    while let Some(part) = up {
+        up = part.parent();
+        if is_of_tests(part, up) {
             return true;
         }
-        up = item.parent();
     }
     false
+}
+
+/// The nodes that have their attributes in them. Each other one has them before it.
+const HOLDS_ATTRIBUTES: [&str; 3] = [
+    "field_initializer",
+    "match_arm",
+    "shorthand_field_initializer",
+];
+
+/// The lists whose parts can have attributes.
+const LISTS: [&str; 8] = [
+    "arguments",
+    "array_expression",
+    "block",
+    "enum_variant_list",
+    "ordered_field_declaration_list",
+    "parameters",
+    "tuple_expression",
+    "type_parameters",
+];
+
+/// An expression that ends its statement: what is after it is another statement,
+/// also where the grammar reads one: `m! { .. } (save)(x)?`. Only a `.` or a `?`
+/// after it continues the statement (see [`first_statement`]).
+fn ends_statement(node: N) -> bool {
+    match node.kind() {
+        "macro_invocation" => {
+            let tokens = node.children().last().map(|tokens| tokens.children());
+            tokens.is_some_and(|tokens| tokens.first().is_some_and(|t| t.kind() == "{"))
+        }
+        "async_block" | "block" | "const_block" | "for_expression" | "if_expression"
+        | "loop_expression" | "match_expression" | "try_block" | "unsafe_block"
+        | "while_expression" => true,
+        _ => false,
+    }
+}
+
+/// Whether `node` itself is code of the tests: an item, a statement, an arm, a
+/// field, a variant, a parameter or an element under `#[cfg(test)]`, or a test
+/// function. A part of an item that the grammar does not read in full is not.
+pub(crate) fn of_tests(node: N) -> bool {
+    is_of_tests(node, node.parent())
+}
+
+/// [`of_tests`], with the parent of `node`: it is slow to find.
+fn is_of_tests<'a>(node: N<'a>, parent: Option<N<'a>>) -> bool {
+    let kind = node.kind();
+    if kind.ends_with("_item") || kind.ends_with("_declaration") && kind != "let_declaration" {
+        return test_item(&attributes(node));
+    }
+    if node.is(&HOLDS_ATTRIBUTES) {
+        let own: Vec<N> = (node.named().into_iter())
+            .take_while(|n| n.is(&["attribute_item", "line_comment", "block_comment"]))
+            .flat_map(N::named)
+            .filter(|n| n.kind() == "attribute")
+            .collect();
+        return cfg_test(&own) && is_read(node);
+    }
+    // The part with the attribute, and the list that it is in. `m! { .. }` of
+    // `m! { .. } (save)(x)?` can have the attribute of the whole.
+    let mut part = node;
+    let mut list = parent;
+    if ends_statement(node) {
+        while let Some(up) = list.filter(|up| up.start() == node.start()) {
+            part = up;
+            list = up.parent();
+        }
+    }
+    let in_list = list.is_some_and(|list| list.is(&LISTS));
+    let can_be = in_list
+        || part.is(&["expression_statement", "let_declaration"])
+        || part.is(&["macro_definition", "macro_invocation"]);
+    if !can_be || !cfg_test(&own_attributes(part)) || !is_read(part) {
+        return false;
+    }
+    if in_list && list.is_some_and(|list| list.kind() != "block") {
+        return true;
+    }
+    match first_statement(part) {
+        Some(first) => first.same(node),
+        None => true,
+    }
+}
+
+/// The first expression of `part`, a statement of the grammar, when rustc reads
+/// another statement after it. The kinds of the nodes around it do not say so:
+/// only the token after the first expression.
+fn first_statement(part: N) -> Option<N> {
+    let mut first = part;
+    while !ends_statement(first) {
+        first = *first.children().first()?;
+    }
+    let mut at = first;
+    while !at.same(part) {
+        let mut next = at.next_sibling();
+        while let Some(n) = next.filter(|n| n.is(&["line_comment", "block_comment"])) {
+            next = n.next_sibling();
+        }
+        match next.map(N::kind) {
+            None => at = at.parent()?,
+            Some("." | "?" | ";") => return None,
+            Some(_) => return Some(first),
+        }
+    }
+    None
+}
+
+/// The attributes before a part of a list.
+fn own_attributes(part: N) -> Vec<N> {
+    if part.surely_has_no_attribute() {
+        return vec![];
+    }
+    // `struct S(#[cfg(test)] pub T);`
+    let visibility = part
+        .prev_sibling()
+        .filter(|n| n.kind() == "visibility_modifier");
+    attributes(visibility.unwrap_or(part))
+}
+
+/// The grammar reads all of the item around `node`. If not, an attribute can be
+/// before code that it is not on: in `|#[a] y, #[cfg(test)] z| f(x)`, the
+/// grammar puts it on `z| f(x)`.
+fn is_read(node: N) -> bool {
+    let mut item = node;
+    while let Some(up) = item.parent() {
+        item = up;
+        if item.kind().ends_with("_item") {
+            break;
+        }
+    }
+    !item.has_error()
+}
+
+/// The children of `node` that a normal build can have: not the ones of
+/// [`of_tests`], and not their attributes.
+pub(crate) fn built(node: N) -> Vec<N> {
+    let all = node.children();
+    let kinds: Vec<&str> = match node.kind() {
+        "ERROR"
+        | "declaration_list"
+        | "field_declaration_list"
+        | "field_initializer_list"
+        | "match_block"
+        | "source_file" => all.iter().map(|n| n.kind()).collect(),
+        kind if LISTS.contains(&kind) => all.iter().map(|n| n.kind()).collect(),
+        // The first one can be another statement than the rest.
+        _ => {
+            let first = all.first().filter(|first| ends_statement(**first));
+            let of_tests = first.is_some_and(|first| is_of_tests(*first, Some(node)));
+            return all.into_iter().skip(usize::from(of_tests)).collect();
+        }
+    };
+    let marked = kinds.contains(&"attribute_item");
+    if !marked && !kinds.iter().any(|kind| HOLDS_ATTRIBUTES.contains(kind)) {
+        return all;
+    }
+    let mut out = Vec::new();
+    let mut before = 0;
+    for (child, kind) in all.into_iter().zip(kinds) {
+        if ["attribute_item", "line_comment", "block_comment"].contains(&kind) {
+            before += 1;
+            out.push(child);
+            continue;
+        }
+        if is_of_tests(child, Some(node)) {
+            out.truncate(out.len() - before);
+        } else {
+            out.push(child);
+        }
+        before = 0;
+    }
+    out
+}
+
+/// The parts of a list in a normal build, with their attributes.
+pub(crate) fn built_parts(list: N) -> Vec<N> {
+    (built(list).into_iter())
+        .filter(|n| n.node.is_named() && !n.is(&["line_comment", "block_comment"]))
+        .collect()
+}
+
+/// The number of the parts of `list` is not sure: a build can have more of them,
+/// or the grammar does not read one.
+pub(crate) fn unsure_parts(list: N) -> bool {
+    list.has_error() || elements(list).into_iter().any(sometimes)
+}
+
+/// For each part of `list`, the attributes that take it out of some builds.
+pub(crate) fn conditions(list: N) -> Vec<Vec<String>> {
+    let of_part = |part: N| match sometimes(part) {
+        true => attributes(part).into_iter().map(N::text).collect(),
+        false => vec![],
+    };
+    elements(list).into_iter().map(of_part).collect()
+}
+
+/// The arguments, the parameters or the elements of a list in a normal build.
+pub(crate) fn elements(list: N) -> Vec<N> {
+    let mut parts = built_parts(list);
+    parts.retain(|n| n.kind() != "attribute_item");
+    parts
 }
 
 /// The text of a Rust string literal, as rustc reads it: `"a\x62"` is `ab`,

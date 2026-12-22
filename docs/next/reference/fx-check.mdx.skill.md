@@ -203,8 +203,12 @@ function: its types, its calls, and its grade.
   dependency has the path of its real file from the real worker folder:
   `../crates/console-ui/src/lib.rs`.
 - Rust code is test code only when the code says so: a function with `#[test]`; an item, a `mod` or
-  a file under `#[cfg(test)]`, also through the `mod` items that lead to the file; and the folders
-  `tests/`, `benches/` and `examples/` beside `src/`. A crate root is no test code: a file that a
+  a file under `#[cfg(test)]`, also through the `mod` items that lead to the file; a part of the code
+  under `#[cfg(test)]`: a statement, a `match` arm, a field and its value, a variant, a parameter, an
+  argument or an element of an array; and the folders `tests/`, `benches/` and `examples/` beside
+  `src/`. `#[cfg(all(test, ..))]` is the same. A part under another predicate, as
+  `#[cfg(any(test, feature = "x"))]`, `#[cfg(not(test))]` or `#[cfg_attr(test, ..)]`, is code of the
+  worker, and so is the code after the part. A crate root is no test code: a file that a
   `Cargo.toml` names (`[lib]` `path`, `[[bin]]` `path`, `package.build`), or that Cargo finds by
   itself. A `[[bin]]` with `required-features` in one of those folders is a program for the tests:
   the scan does not read it. A folder in the worker with its own `Cargo.toml` is a package with its own `src/` and

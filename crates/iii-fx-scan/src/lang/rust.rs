@@ -14,7 +14,7 @@ use anyhow::{Result, anyhow};
 use regex::Regex;
 
 use super::{Id, Key, Lang, Renamed, Renames, Site, TypeDefinition};
-use crate::source::{conditional, parse_rust};
+use crate::source::{conditional, elements, in_test_code, of_tests, parse_rust, sometimes};
 use crate::tree::{N, last_part, starts_upper, strip, text, unquote, within};
 use crate::value::{dict_set, effect_field, value_of};
 
@@ -32,14 +32,14 @@ pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
             if !["CallRequest", "TriggerRequest"].contains(&last_part(&name, "::")) {
                 continue;
             }
-            for item in node.field("body").map(|b| b.named()).unwrap_or_default() {
+            for item in node.field("body").map(elements).unwrap_or_default() {
                 if item.kind() == "field_initializer" && text(item.field("field")) == "function_id"
                 {
                     out.push((node, item.field("value")));
-                } else if item.kind() == "shorthand_field_initializer"
-                    && item.text() == "function_id"
+                } else if let Some(name) = shorthand(item)
+                    && name.text() == "function_id"
                 {
-                    out.push((node, Some(item)));
+                    out.push((node, Some(name)));
                 }
             }
         } else if node.kind() == "call_expression"
@@ -50,6 +50,12 @@ pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
         }
     }
     out
+}
+
+/// The name `f` of `S { f }`, without its attributes.
+pub(crate) fn shorthand(item: N) -> Option<N> {
+    let name = item.named().last().copied();
+    name.filter(|n| item.kind() == "shorthand_field_initializer" && n.kind() == "identifier")
 }
 
 /// `CallRequest::new`, `TriggerRequest::new`, and the same with a path, as `iii_sdk::CallRequest::new`.
@@ -100,12 +106,43 @@ pub(super) fn unwrap(node: Option<N>) -> Option<N> {
 }
 
 pub(super) fn constants(root: N) -> Vec<(String, String)> {
-    root.walk()
-        .filter(|node| node.is(&["const_item", "static_item"]))
+    constant_items(root)
         .filter_map(|node| {
             unquote(node.field("value")).map(|value| (text(node.field("name")), value))
         })
         .collect()
+}
+
+/// The constants of a file that are not in test code.
+fn constant_items(root: N) -> impl Iterator<Item = N> {
+    root.walk()
+        .filter(|node| node.is(&["const_item", "static_item"]) && !in_test_code(*node))
+}
+
+/// The names of the constants that have another value in another build:
+/// `#[cfg(unix)] const ID: &str = "a"; #[cfg(windows)] const ID: &str = "b";`.
+pub(crate) fn varied_constants(root: N) -> HashSet<String> {
+    let mut all: HashMap<String, Vec<N>> = HashMap::new();
+    for node in constant_items(root) {
+        all.entry(text(node.field("name"))).or_default().push(node);
+    }
+    all.retain(|_, items| {
+        let other = |one: &N| text(one.field("value")) != text(items[0].field("value"));
+        items.iter().any(other) && items.iter().any(|one| of_some_builds(*one))
+    });
+    all.into_keys().collect()
+}
+
+/// The item, or a module around it, is in some normal builds only.
+fn of_some_builds(item: N) -> bool {
+    let mut up = Some(item);
+    while let Some(part) = up {
+        if part.kind().ends_with("_item") && sometimes(part) {
+            return true;
+        }
+        up = part.parent();
+    }
+    false
 }
 
 pub(super) fn function_name(node: N) -> Option<String> {
@@ -348,10 +385,7 @@ pub(super) fn has_self(node: N) -> bool {
 }
 
 pub(super) fn params(node: N) -> Vec<String> {
-    let params = node
-        .field("parameters")
-        .map(|p| p.named_without(&["comment", "attribute_item"]))
-        .unwrap_or_default();
+    let params = node.field("parameters").map(elements).unwrap_or_default();
     params
         .into_iter()
         .filter(|&p| !is_self(p))
@@ -604,12 +638,12 @@ pub(super) fn shadowed(function: N) -> Option<N> {
         match scope.kind() {
             _ if items_only && scope.kind() != "block" => {}
             "function_item" => {
-                for parameter in scope
-                    .field("parameters")
-                    .map(|p| p.named())
-                    .unwrap_or_default()
-                {
-                    pattern_names(parameter.field("pattern"), &mut local);
+                for parameter in scope.field("parameters").map(N::named).unwrap_or_default() {
+                    let mut names = Vec::new();
+                    pattern_names(parameter.field("pattern"), &mut names);
+                    if names.contains(&name) && !of_tests(parameter) {
+                        return Some(scope);
+                    }
                 }
             }
             "closure_expression" => pattern_names(scope.field("parameters"), &mut local),

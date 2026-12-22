@@ -126,7 +126,9 @@ impl<'a> Scanner<'a> {
                     callee.is_some_and(|name| {
                         name.kind() == "identifier"
                             && binds(pattern, &name.text()).is_some()
-                            && search.binding(name).is_some_and(|b| within(b.at(), node))
+                            && (search.binding(name).is_some_and(|b| within(b.at(), node))
+                                // Another `let` has the name in some builds.
+                                || node.kind() == "let_declaration" && sometimes(node))
                     })
                 });
         }
@@ -422,7 +424,7 @@ impl<'a> Search<'_, 'a> {
             }
             "call_expression" => {
                 let callee = value.field("function")?;
-                let given = value.field("arguments")?.named_without(&["comment"]);
+                let given = elements(value.field("arguments")?);
                 if callee.kind() == "field_expression" {
                     let same = ["as_ref", "borrow", "clone", "deref", "to_owned", "unwrap"]
                         .contains(&text(callee.field("field")).as_str());
@@ -480,6 +482,18 @@ impl<'a> Search<'_, 'a> {
                 Some(binding) if within(binding.at(), value) => {}
                 Some(Binding::Value(source) | Binding::Part(source)) => {
                     all &= self.evidence(file, source, depth);
+                    match self.other_values(node, source) {
+                        Some((others, or_item)) => {
+                            for other in others {
+                                all &= self.evidence(file, other, depth);
+                            }
+                            if or_item {
+                                let found = self.definitions(file, node);
+                                self.code.extend(found);
+                            }
+                        }
+                        None => all = false,
+                    }
                 }
                 Some(Binding::Parameter(parameter)) => {
                     let function = enclosing_item(node);
