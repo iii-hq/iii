@@ -615,7 +615,6 @@ struct ResolvedUpdate {
 /// What an update writes: the edited compose text and the lock inputs.
 struct UpdateEdit {
     edited: String,
-    yaml_changed: bool,
     selected_versions: BTreeMap<String, String>,
     selections: BTreeMap<String, crate::registry::Selection>,
     resolved_graphs: BTreeMap<String, BTreeSet<String>>,
@@ -696,13 +695,11 @@ fn apply_update_plan(
         .collect::<BTreeMap<_, _>>();
     let stale = stale_graph_members(previous_graphs, &resolved_graphs);
     let mut edited = text.to_string();
-    let mut yaml_changed = false;
     for worker in &plan.containers {
         match crate::edit::upsert_container(&edited, worker)? {
             crate::edit::Outcome::Unchanged => {}
             crate::edit::Outcome::Replaced { text, .. } | crate::edit::Outcome::Added(text) => {
                 edited = text;
-                yaml_changed = true;
             }
         }
     }
@@ -749,11 +746,9 @@ fn apply_update_plan(
     if !removable.is_empty() {
         let keys: Vec<&str> = removable.iter().map(String::as_str).collect();
         edited = crate::edit::remove_containers(&edited, &keys)?;
-        yaml_changed = true;
     }
     Ok(UpdateEdit {
         edited,
-        yaml_changed,
         selected_versions: plan.selected_versions,
         selections: plan.selections,
         resolved_graphs,
@@ -799,7 +794,8 @@ pub struct Daemon {
     builds: Mutex<BTreeMap<PathBuf, Arc<BuildGate>>>,
     /// Set while an engine update runs, here or resumed after its restart: add, update, remove
     /// and build are refused rather than queued, since the restart would cancel them.
-    engine_update_running: std::sync::atomic::AtomicBool,
+    /// A preview also needs to detect an update that ended while it was resolving.
+    engine_update_running: tokio::sync::watch::Sender<bool>,
     /// The running engine update's operation, once it has one, for the refusals to name.
     engine_update_operation: std::sync::Mutex<Option<String>>,
     /// The latest stable iii release `compose::engine-check` looked up, for its next callers.
@@ -1092,7 +1088,7 @@ impl Daemon {
             shutdown,
             supervisor: Mutex::new(None),
             builds: Mutex::new(BTreeMap::new()),
-            engine_update_running: std::sync::atomic::AtomicBool::new(false),
+            engine_update_running: tokio::sync::watch::channel(false).0,
             engine_update_operation: std::sync::Mutex::new(None),
             latest_releases: Default::default(),
         });
@@ -1990,18 +1986,25 @@ impl Daemon {
         file: Option<&Path>,
         workers: &[String],
     ) -> Result<crate::update_plan::UpdatePlan> {
+        let updates = self.engine_update_running.subscribe();
         self.refuse_during_engine_update()?;
-        let path = self.resolve_file(file).await?;
-        crate::report::quietly(self.update_check_scoped(&path, workers)).await
+        let result = crate::report::quietly(self.update_check_scoped(file, workers)).await;
+        // The update may have both started and ended since the first check.
+        if updates.has_changed().unwrap_or(true) {
+            return Err(self.engine_update_running());
+        }
+        result
     }
 
     async fn update_check_scoped(
         &self,
-        path: &Path,
+        file: Option<&Path>,
         workers: &[String],
     ) -> Result<crate::update_plan::UpdatePlan> {
         use crate::update_plan::{Resolution, UpdatePlan};
 
+        let path = self.resolve_file(file).await?;
+        let path = path.as_path();
         let text = std::fs::read_to_string(path).map_err(|source| ComposeError::Io {
             path: path.to_path_buf(),
             source,
@@ -2066,8 +2069,7 @@ impl Daemon {
             considered,
             unreached: resolved.unreached.iter().cloned().collect(),
             generated: &resolved.generated,
-            // Match persist_mutation: a later step can undo an earlier selector edit.
-            file_changed: resolved.edited != text,
+            file_changed: resolved.yaml_changed,
             lock_changed: resolved.prepared.changed(),
             restart: resolved.package_changed || resolved.topology_changed,
         }))
@@ -2133,7 +2135,6 @@ impl Daemon {
         let resolved_edges = resolved_edges(&plan);
         let UpdateEdit {
             mut edited,
-            yaml_changed,
             mut selected_versions,
             selections,
             resolved_graphs,
@@ -2174,13 +2175,13 @@ impl Daemon {
                 ),
             )
             .await??;
-        let migration = self
+        let _ = self
             .prepare_for(
                 operation_id,
                 crate::sandbox::migrate(path, &mut edited, &mut current, &mut prepared),
             )
             .await??;
-        let adapter = self
+        let _ = self
             .prepare_for(
                 operation_id,
                 crate::sandbox::apply_adapter_change(
@@ -2196,7 +2197,8 @@ impl Daemon {
                 ),
             )
             .await??;
-        let yaml_changed = yaml_changed || adapter.is_some() || migration.is_some();
+        // Match persist_mutation. The adapter can undo an earlier selector edit.
+        let yaml_changed = edited != text;
         let topology_changed = runtime_topology_changed(compose, &current);
         for (root, nodes) in resolved_graphs {
             // Updating a generated adapter asks for a version, not for the adapter: a graph root
@@ -2902,8 +2904,7 @@ impl Daemon {
     pub(crate) fn set_engine_update_running(&self, running: bool) -> bool {
         let changed = self
             .engine_update_running
-            .swap(running, std::sync::atomic::Ordering::SeqCst)
-            != running;
+            .send_if_modified(|state| std::mem::replace(state, running) != running);
         if !running {
             *self
                 .engine_update_operation
@@ -2935,10 +2936,7 @@ impl Daemon {
 
     /// `ENGINE_UPDATE_RUNNING` while an engine update runs.
     pub(crate) fn refuse_during_engine_update(&self) -> Result<()> {
-        if self
-            .engine_update_running
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
+        if *self.engine_update_running.borrow() {
             return Err(self.engine_update_running());
         }
         Ok(())
@@ -4533,6 +4531,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn update_check_refuses_an_overlapping_engine_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        std::fs::write(
+            &path,
+            "containers:\n  worker:\n    worker: path://.\n    scripts: { run: echo ready }\n",
+        )
+        .unwrap();
+        let daemon = Daemon::start(
+            "ws://127.0.0.1:1/ws".into(),
+            format!("check-overlap-{}", uuid::Uuid::new_v4()),
+            None,
+            EnginePolicy::External,
+        );
+        daemon.project(&path).await.unwrap();
+        for finished in [false, true] {
+            // Hold file selection after admission, without racing a timer.
+            let projects = daemon.projects.lock().await;
+            let mut check = Box::pin(daemon.update_check(None, &[]));
+            assert!(futures::poll!(check.as_mut()).is_pending());
+            assert!(daemon.set_engine_update_running(true));
+            daemon.name_engine_update("engine-1");
+            if finished {
+                assert!(daemon.set_engine_update_running(false));
+            }
+            drop(projects);
+            let error = check.await.unwrap_err();
+            assert_eq!(error.code(), "ENGINE_UPDATE_RUNNING");
+            if !finished {
+                assert!(error.to_string().contains("engine-1"));
+                assert!(daemon.set_engine_update_running(false));
+            }
+            daemon.update_check(None, &[]).await.unwrap();
+        }
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn remote_stop_cancels_pending_and_future_preparation() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("worker-compose.yaml");
@@ -5022,7 +5058,7 @@ containers:
             crate::ComposeFile::parse(&edit.edited, tmp.path().join("worker-compose.yaml"))
                 .unwrap();
 
-        assert!(edit.yaml_changed);
+        assert_ne!(edit.edited, text);
         assert_eq!(
             edited
                 .containers
@@ -5081,7 +5117,6 @@ containers:
         assert!(edited.containers.contains_key("owned-dep"));
         assert_eq!(edited.containers["api"].start_after, vec!["owned-dep"]);
         assert!(!edit.resolved_graphs["api"].contains("owned-dep"));
-        assert!(!edit.yaml_changed);
         assert_eq!(edit.edited, text);
     }
 
@@ -5164,7 +5199,6 @@ containers:
         .expect("a worker both requested and needed by another request is declared once");
         let edit = apply_update_plan(text, &compose, &graphs, &roots, plan).unwrap();
 
-        assert!(!edit.yaml_changed, "{}", edit.edited);
         assert_eq!(edit.edited, text);
         assert_eq!(
             edit.selected_versions,
@@ -5249,7 +5283,6 @@ containers:
             edited.containers["shell"].start_after,
             vec!["local-db", "helper"]
         );
-        assert!(!edit.yaml_changed);
         assert_eq!(edit.edited, text);
         assert!(!runtime_topology_changed(&compose, &edited));
     }
@@ -7553,7 +7586,8 @@ containers:
             EnginePolicy::External,
         );
         // Both latest and the adapter range resolve to the release already in the file.
-        let plan = crate::registry::TEST_REGISTRY
+        let cache = tempfile::tempdir().unwrap();
+        let (plan, outcome) = crate::registry::TEST_REGISTRY
             .scope(server.uri(), async {
                 let mut compose = ComposeFile::parse(text, &path).unwrap();
                 crate::lockfile::prepare_metadata(&mut compose, &BTreeSet::new())
@@ -7561,15 +7595,27 @@ containers:
                     .unwrap()
                     .write_if_changed()
                     .unwrap();
-                daemon
-                    .update_check(Some(&path), &["sandbox-libkrun@latest".into()])
+                let workers = ["sandbox-libkrun@latest".into()];
+                let plan = daemon.update_check(Some(&path), &workers).await.unwrap();
+                let lock = crate::lockfile::lock_path(&path);
+                let before = std::fs::read(&lock).unwrap();
+                let outcome = crate::state::TEST_PACKAGE_CACHE
+                    .scope(
+                        cache.path().to_path_buf(),
+                        daemon.update(Some(&path), &workers, "adapter-update".into()),
+                    )
                     .await
-                    .unwrap()
+                    .unwrap();
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+                assert_eq!(std::fs::read(lock).unwrap(), before);
+                (plan, outcome)
             })
             .await;
         daemon.shutdown().await;
         assert!(!plan.file_changed, "{plan:?}");
         assert!(!plan.lock_changed && !plan.changed, "{plan:?}");
+        assert_eq!(outcome.status, OpStatus::Ok, "{outcome:?}");
+        assert!(!outcome.changed(), "{outcome:?}");
     }
 
     #[cfg(unix)]
