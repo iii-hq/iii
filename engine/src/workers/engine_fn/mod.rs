@@ -1866,10 +1866,34 @@ impl EngineFunctionsWorker {
                 ),
             ));
         }
-        // A connection bound to a sealed run registers only as the run's worker.
+        // A connection bound to a sealed run registers only as the run's worker. A worker of a
+        // check can open more connections under names of its own, never of another worker of
+        // the check: its token says which worker they are.
+        let mut check_worker = None;
         if let Some(worker) = uuid.and_then(|id| self.engine.worker_registry.get_worker(&id))
             && let Some(bond) = &worker.fx_seal
             && worker_name.as_deref() != Some(bond.worker.as_str())
+            && if !bond.check {
+                true
+            } else if let Some(name) = worker_name
+                .as_deref()
+                .filter(|name| self.engine.fx_seal.names_another_worker(bond, name))
+            {
+                self.engine.record_refusal(
+                    bond,
+                    crate::fx::seal::check::Refusal {
+                        action: crate::workers::calls_record::RefusedAction::Name,
+                        namespace: Some(&declared),
+                        function_id: name,
+                        by: None,
+                        id: None,
+                    },
+                );
+                true
+            } else {
+                check_worker = Some(bond.worker.clone());
+                false
+            }
         {
             tracing::warn!(%worker_id, expected = %bond.worker, "sealed worker name mismatch; closing connection");
             self.engine.abort_namespace_resolution(&worker);
@@ -1931,6 +1955,9 @@ impl EngineFunctionsWorker {
             && let Some(uuid) = uuid
         {
             self.engine.set_worker_fx(&uuid, fx, scope);
+        }
+        if check_worker.is_some() {
+            input.name = check_worker;
         }
         let features_fixed = self.register_worker_metadata(input).await;
 

@@ -717,15 +717,6 @@ fn restricted_http_refusal() -> ErrorBody {
     )
 }
 
-/// Calls the calls record never holds, direct or through an observer: its own
-/// (reading the record does not change it), the fx check, and the seal control,
-/// which carries the control secret.
-fn never_recorded(namespace: &str, function_id: &str) -> bool {
-    function_id.starts_with(calls_record::OWN_PREFIX)
-        || fx_check::is_fx_check(namespace, function_id)
-        || iii_sandbox_contract::SEAL_CONTROL_FUNCTIONS.contains(&function_id)
-}
-
 fn resolve_registration_id(worker: &WorkerConnection, id: &str) -> String {
     if let Some(prefix) = worker
         .session
@@ -841,6 +832,7 @@ impl Engine {
         let functions = Arc::new(FunctionsRegistry::with_scope(active_scope.clone()));
         let invocations = Arc::new(InvocationHandler::new());
         let observers = Arc::new(crate::observer::ObserverRegistry::new());
+        let calls = Arc::new(calls_record::CallRecord::default());
         let function_owners = Arc::new(DashMap::new());
         let fx_graphs = Arc::new(fx_graph::FxGraphs::new(&functions));
         observers.attach(
@@ -849,6 +841,7 @@ impl Engine {
             Arc::downgrade(&invocations),
             Arc::clone(&function_owners),
             fx_graphs.clone(),
+            calls.clone(),
         );
         invocations.set_observers(observers.clone());
         // Weak: the registry is owned by this engine through `observers`.
@@ -937,7 +930,7 @@ impl Engine {
             namespace_grace_tasks: Arc::new(DashMap::new()),
             active_scope,
             registration_namespace_grace_ms: Arc::new(std::sync::OnceLock::new()),
-            calls: Arc::new(crate::workers::calls_record::CallRecord::default()),
+            calls,
             fx_seal,
         }
     }
@@ -1044,6 +1037,7 @@ impl Engine {
                 .remove(key)
                 .and_then(|(_, receipt)| (receipt.owner == *owner).then_some(receipt.id));
             self.fx_graphs.disconnect(namespace, function_id, owner);
+            self.record_release(owner, namespace, function_id);
             true
         }) else {
             return;
@@ -1074,7 +1068,7 @@ impl Engine {
             owner_worker_id: String::new(),
             publication_id,
         };
-        self.record_rejected(&rejected, || {
+        self.record_rejected(&rejected, None, || {
             self.worker_registry
                 .get_worker_name(&owner)
                 .unwrap_or_else(|| owner.to_string())
@@ -1167,14 +1161,22 @@ impl Engine {
     }
 
     async fn send_msg(&self, worker: &WorkerConnection, msg: Message) -> bool {
-        self.record_rejected(&msg, || self.worker_label(worker));
+        self.record_rejected(&msg, worker.fx_seal.as_deref(), || {
+            self.worker_label(worker)
+        });
         worker.channel.send(Outbound::Protocol(msg)).await.is_ok()
     }
 
     /// Records a `RegistrationRejected` the engine sends, while
-    /// `iii-calls-record` runs. `worker` names the receiver when the refusal
+    /// `iii-calls-record` runs. `bond`: the run of the receiver, which names its
+    /// worker. `worker` names the receiver when it has none and the refusal
     /// names no worker. Each path that sends one calls this once.
-    fn record_rejected(&self, msg: &Message, worker: impl FnOnce() -> String) {
+    fn record_rejected(
+        &self,
+        msg: &Message,
+        bond: Option<&crate::fx::seal::SealBond>,
+        worker: impl FnOnce() -> String,
+    ) {
         if let Message::RegistrationRejected {
             code,
             namespace,
@@ -1184,23 +1186,58 @@ impl Engine {
         } = msg
             && self.calls.is_on()
         {
+            if let Some(bond) = bond
+                && code == NAMESPACE_FORBIDDEN
+            {
+                self.record_refusal(
+                    bond,
+                    crate::fx::seal::check::Refusal {
+                        action: calls_record::RefusedAction::Namespace,
+                        namespace: Some(namespace),
+                        function_id: "",
+                        by: None,
+                        id: None,
+                    },
+                );
+            }
             self.calls
                 .record(calls_record::CallEvent::Rejected(calls_record::Rejected {
                     at_ms: calls_record::now_ms(),
                     namespace: namespace.clone(),
-                    worker: worker_name.clone().unwrap_or_else(worker),
+                    worker: bond
+                        .map(|bond| bond.worker.clone())
+                        .or_else(|| worker_name.clone())
+                        .unwrap_or_else(worker),
                     function_id: function_id.clone(),
                     code: code.clone(),
                 }));
         }
     }
 
-    /// The name of a connection's worker, or the connection's id before the
-    /// worker has a name.
+    /// [`calls_record::worker_label`] of a connection.
     fn worker_label(&self, worker: &WorkerConnection) -> String {
-        self.worker_registry
-            .get_worker_name(&worker.id)
-            .unwrap_or_else(|| worker.id.to_string())
+        calls_record::worker_label(&self.worker_registry, worker)
+    }
+
+    /// Who has a function now, for the record.
+    fn host_of(&self, namespace: &str, function_id: &str) -> Option<calls_record::Host> {
+        calls_record::host_of(
+            &self.functions,
+            &self.function_owners,
+            &self.worker_registry,
+            namespace,
+            function_id,
+        )
+    }
+
+    /// Calls that the record never holds, direct or through an observer: the seal control,
+    /// which carries the control secret, and, only while the engine hosts them, the record's
+    /// own (reading the record does not change it) and the fx check.
+    fn never_recorded(&self, namespace: &str, function_id: &str) -> bool {
+        iii_sandbox_contract::SEAL_CONTROL_FUNCTIONS.contains(&function_id)
+            || (function_id.starts_with(calls_record::OWN_PREFIX)
+                || fx_check::is_fx_check(namespace, function_id))
+                && self.host_of(namespace, function_id) == Some(calls_record::Host::Engine)
     }
 
     /// Records a function a worker registered, while `iii-calls-record` runs.
@@ -1213,9 +1250,55 @@ impl Engine {
                     function_id: function_id.to_string(),
                     worker: self.worker_label(worker),
                     owner_id: Some(worker.id.to_string()),
+                    proof: calls_record::proof_of(worker),
                 },
             ));
         }
+    }
+
+    /// Records that a connection has a function no more, while `iii-calls-record` runs. Called
+    /// with the owner entry locked: a next owner registers after it.
+    fn record_release(&self, connection: &Uuid, namespace: &str, function_id: &str) {
+        if !self.calls.is_on() {
+            return;
+        }
+        let worker = self.worker_registry.get_worker(connection);
+        self.calls
+            .record(calls_record::CallEvent::Release(calls_record::Released {
+                at_ms: calls_record::now_ms(),
+                namespace: namespace.to_string(),
+                function_id: function_id.to_string(),
+                worker: worker.as_ref().map_or_else(
+                    || connection.to_string(),
+                    |worker| self.worker_label(worker),
+                ),
+                proof: worker.as_ref().and_then(calls_record::proof_of),
+            }));
+    }
+
+    /// Records an observer a worker made, while `iii-calls-record` runs.
+    pub(crate) fn record_observer(
+        &self,
+        worker: &WorkerConnection,
+        observer: &crate::observer::lifecycle::Observer,
+    ) {
+        if !self.calls.is_on() {
+            return;
+        }
+        let (namespace, function_id) = &*observer.function;
+        let (target_namespace, target_function_id) = &*observer.target;
+        self.calls
+            .record(calls_record::CallEvent::Observe(calls_record::Observed {
+                at_ms: calls_record::now_ms(),
+                observer: observer.id.clone(),
+                worker: self.worker_label(worker),
+                proof: calls_record::proof_of(worker),
+                namespace: namespace.clone(),
+                function_id: function_id.clone(),
+                target_namespace: target_namespace.clone(),
+                target_function_id: target_function_id.clone(),
+                target_host: self.host_of(target_namespace, target_function_id),
+            }));
     }
 
     /// Records a call a worker makes, while `iii-calls-record` runs, and
@@ -1227,9 +1310,7 @@ impl Engine {
     /// caller's session may call, and a private function only for its host.
     /// It never answers a function the engine hosts, or a call that a
     /// listener's middleware intercepts. A call to a queue goes on: the queue makes
-    /// the call later. The calls of
-    /// `engine::calls::*` are neither recorded nor mocked, so reading the
-    /// record does not change it.
+    /// the call later. The calls of [`Self::never_recorded`] are neither recorded nor mocked.
     #[allow(clippy::too_many_arguments)]
     async fn record_or_mock_call(
         &self,
@@ -1242,7 +1323,7 @@ impl Engine {
         caller: Option<&crate::protocol::Caller>,
         allow_mock: bool,
     ) -> bool {
-        if !self.calls.is_on() || never_recorded(effective_namespace(namespace), function_id) {
+        if !self.calls.is_on() || self.never_recorded(effective_namespace(namespace), function_id) {
             return false;
         }
         // A worker's function only, checked as the call itself is: a blank
@@ -1251,7 +1332,10 @@ impl Engine {
         let allowed = !crate::protocol::is_blank_namespace(namespace)
             && !self.is_engine_owned_builtin(effective_namespace(namespace), function_id)
             && worker.session.as_ref().is_none_or(|session| {
-                self.is_function_allowed(session, namespace.as_deref(), function_id)
+                // In a check, also an id that is closed to a worker: the mock is the
+                // case's, and nothing runs.
+                (session.fx_seal.as_ref().is_some_and(|bond| bond.check)
+                    || self.is_function_allowed(session, namespace.as_deref(), function_id))
                     // A listener's middleware sees each call first; the
                     // call it forwards can get a mock.
                     && (session.config.middleware_function_id.is_none()
@@ -1276,14 +1360,17 @@ impl Engine {
                 at_ms: calls_record::now_ms(),
                 namespace: effective_namespace(namespace).to_string(),
                 function_id: function_id.to_string(),
+                host: self.host_of(effective_namespace(namespace), function_id),
                 payload: data.clone(),
                 invocation_id: invocation_id.map(|id| id.to_string()),
                 caller: calls_record::Caller {
                     worker: self.worker_label(worker),
+                    proof: calls_record::proof_of(worker),
                     function_id: caller.and_then(|caller| caller.function_id.clone()),
                     invocation_id: caller.and_then(|caller| caller.invocation_id.clone()),
                 },
                 observer: None,
+                observing: None,
                 mock: mock.as_ref().map(|(index, _)| *index),
             }));
         let Some((_, response)) = mock else {
@@ -2470,23 +2557,29 @@ impl Engine {
                     // observer's target, from the function it observes.
                     if self.calls.is_on()
                         && let Some(observer) = self.observers.get(&activation.observer_id)
-                        && !never_recorded(&observer.target.0, &observer.target.1)
+                        && !self.never_recorded(&observer.target.0, &observer.target.1)
                     {
                         self.calls
                             .record(calls_record::CallEvent::Call(calls_record::Call {
                                 at_ms: calls_record::now_ms(),
                                 namespace: observer.target.0.clone(),
                                 function_id: observer.target.1.clone(),
+                                host: self.host_of(&observer.target.0, &observer.target.1),
                                 payload: data.clone(),
                                 invocation_id: invocation_id.map(|id| id.to_string()),
                                 caller: calls_record::Caller {
                                     worker: self.worker_label(worker),
+                                    proof: calls_record::proof_of(worker),
                                     function_id: Some(observer.function.1.clone()),
                                     invocation_id: caller
                                         .as_deref()
                                         .and_then(|caller| caller.invocation_id.clone()),
                                 },
                                 observer: Some(observer.id.clone()),
+                                observing: Some(calls_record::observing_worker(
+                                    &self.worker_registry,
+                                    &observer.observing(),
+                                )),
                                 mock: None,
                             }));
                     }
@@ -2634,6 +2727,18 @@ impl Engine {
                                 namespace.as_deref(),
                                 function_id,
                                 "call",
+                            );
+                            self.record_refusal(
+                                bond,
+                                crate::fx::seal::check::Refusal {
+                                    action: calls_record::RefusedAction::Call,
+                                    namespace: namespace.as_deref(),
+                                    function_id,
+                                    by: caller
+                                        .as_deref()
+                                        .and_then(|caller| caller.function_id.as_deref()),
+                                    id: data.get("id").and_then(Value::as_str),
+                                },
                             );
                         }
                         if restricted_void {
@@ -3436,14 +3541,69 @@ impl Engine {
                 // whole prefixes the engine serves, hosted ids or not; outside
                 // `default` there is nothing to conflict with, so reserve
                 // `engine::*` here.
-                let reserved_engine_id = reg_id.starts_with("engine::")
-                    && namespace != DEFAULT_NAMESPACE
-                    && !is_namespace_scoped_queue_function(&reg_id);
+                let engine_id =
+                    reg_id.starts_with("engine::") && !is_namespace_scoped_queue_function(&reg_id);
+                let reserved_engine_id = engine_id && namespace != DEFAULT_NAMESPACE;
                 let reserved_builtin_prefix = namespace == DEFAULT_NAMESPACE
                     && ENGINE_RESERVED_PREFIXES
                         .iter()
                         .any(|p| reg_id.starts_with(p));
-                if reserved_engine_id || reserved_builtin_prefix {
+                let reserved = reserved_engine_id || reserved_builtin_prefix;
+
+                // iii fx: a sealed guest registers only plain functions of its own code. An
+                // HTTP function would run from the host, outside the seal, and an id of the
+                // operator plane would answer a call that Compose or the engine makes.
+                if let Some(bond) = &worker.fx_seal
+                    && (bond.check || !reserved)
+                    && (invocation.is_some()
+                        // The check takes the calls of such an id for calls of the engine's own.
+                        || (bond.check && engine_id)
+                        || !crate::fx::seal::sealed_may_register(&reg_id)
+                        || self.check_holds(bond, &namespace, &reg_id))
+                {
+                    self.record_refusal(
+                        bond,
+                        crate::fx::seal::check::Refusal {
+                            action: if invocation.is_some() {
+                                calls_record::RefusedAction::RegisterHttp
+                            } else {
+                                calls_record::RefusedAction::Register
+                            },
+                            namespace: Some(&namespace),
+                            function_id: &reg_id,
+                            by: None,
+                            id: None,
+                        },
+                    );
+                    tracing::warn!(
+                        worker_id = %worker.id,
+                        function_id = %reg_id,
+                        "refusing a registration that a sealed worker may not make"
+                    );
+                    let refusal = |code: &str, owner: &str| Message::RegistrationRejected {
+                        code: code.to_string(),
+                        namespace: namespace.clone(),
+                        worker_name: None,
+                        function_id: Some(reg_id.clone()),
+                        publication_id,
+                        owner_worker_id: owner.to_string(),
+                    };
+                    if bond.check {
+                        // The one code that no released SDK stops at: the check still sees the
+                        // other functions of the worker. The refusal is in the record already.
+                        let msg = refusal(
+                            FUNCTION_NAMESPACE_CONFLICT,
+                            "engine (not open in fx::check)",
+                        );
+                        let _ = worker.channel.send(Outbound::Protocol(msg)).await;
+                    } else {
+                        self.send_msg(worker, refusal(crate::protocol::FORBIDDEN, ""))
+                            .await;
+                    }
+                    return Ok(());
+                }
+
+                if reserved {
                     if reserved_builtin_prefix {
                         tracing::warn!(
                             worker_id = %worker.id,
@@ -3473,32 +3633,6 @@ impl Engine {
                             // engine owns it, and the SDKs print this field as the
                             // owner ("already exported by worker <owner>").
                             owner_worker_id: "engine (reserved prefix)".to_string(),
-                        },
-                    )
-                    .await;
-                    return Ok(());
-                }
-
-                // iii fx: a sealed guest registers only plain functions of its own code. An
-                // HTTP function would run from the host, outside the seal, and an id of the
-                // operator plane would answer a call that Compose or the engine makes.
-                if worker.fx_seal.is_some()
-                    && (invocation.is_some() || !crate::fx::seal::sealed_may_register(&reg_id))
-                {
-                    tracing::warn!(
-                        worker_id = %worker.id,
-                        function_id = %reg_id,
-                        "refusing a registration that a sealed worker may not make"
-                    );
-                    self.send_msg(
-                        worker,
-                        Message::RegistrationRejected {
-                            code: crate::protocol::FORBIDDEN.to_string(),
-                            namespace: namespace.clone(),
-                            worker_name: None,
-                            function_id: Some(reg_id.clone()),
-                            publication_id,
-                            owner_worker_id: String::new(),
                         },
                     )
                     .await;
@@ -4322,6 +4456,8 @@ impl Engine {
             .transpose()?;
         // On the sealed listener the run token binds the connection to its sealed run, or
         // nothing does: there is no auth function and no other session.
+        let check_client =
+            !config.fx_sealed && self.fx_seal.has_check_token(&headers) == Some(true);
         let sealed = config.fx_sealed.then(|| {
             crate::fx::seal::listener::bearer(&headers)
                 .and_then(|token| self.fx_seal.bond_for(token, tokio::time::Instant::now()))
@@ -4363,8 +4499,8 @@ impl Engine {
         if let Some(ns) = &handshake_namespace
             && let Some(rejected) = self.admission_rejection(&session, Some(ns))
         {
-            // No connection id yet: the record names the peer.
-            self.record_rejected(&rejected, || peer.to_string());
+            // No connection id yet: the record names the peer, or the worker of a run token.
+            self.record_rejected(&rejected, bond.as_deref(), || peer.to_string());
             ws_tx
                 .send(WsMessage::Text(serde_json::to_string(&rejected)?.into()))
                 .await?;
@@ -4374,6 +4510,7 @@ impl Engine {
         let (tx, mut rx) = mpsc::channel::<Outbound>(64);
         let mut worker = WorkerConnection::with_session(tx.clone(), session);
         worker.handshake_namespace = handshake_namespace;
+        worker.fx_check_client = check_client;
         if let Some(bond) = bond
             && !self.fx_seal_bind(&mut worker, &bond)
         {
@@ -4941,7 +5078,7 @@ impl Engine {
         Ok(())
     }
 
-    async fn cleanup_worker(&self, worker: &WorkerConnection) {
+    pub(crate) async fn cleanup_worker(&self, worker: &WorkerConnection) {
         // Run this connection's teardown exactly once, with COMPLETION
         // visible to every caller: the loser of the claim waits for the
         // winner to finish instead of returning early. "cleanup_worker
@@ -5304,7 +5441,9 @@ impl Engine {
             return;
         }
 
-        self.record_rejected(&message, || self.worker_label(&worker));
+        self.record_rejected(&message, worker.fx_seal.as_deref(), || {
+            self.worker_label(&worker)
+        });
         let (flushed, written) = oneshot::channel();
         // Tier admission waits for this task on failure, not just for queueing
         // the rejection. The reader keeps staging data and listening for peer
@@ -5552,6 +5691,7 @@ impl Engine {
                     self.publication_ids.remove(entry.key());
                     self.fx_graphs.disconnect(namespace, function_id, worker_id);
                     self.remove_function_from_engine(namespace, function_id);
+                    self.record_release(worker_id, namespace, function_id);
                     entry.remove();
                     true
                 }
@@ -5588,6 +5728,7 @@ impl Engine {
                     }
                     None => self.remove_function_from_engine(namespace, function_id),
                 }
+                self.record_release(worker_id, namespace, function_id);
                 true
             }
             _ => false,

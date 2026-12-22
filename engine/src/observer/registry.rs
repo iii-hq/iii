@@ -546,6 +546,16 @@ impl ObserverRegistry {
                             function,
                             "observer",
                         );
+                        engine.record_refusal(
+                            bond,
+                            crate::fx::seal::check::Refusal {
+                                action: crate::workers::calls_record::RefusedAction::Observe,
+                                namespace: Some(namespace),
+                                function_id: function,
+                                by: None,
+                                id: None,
+                            },
+                        );
                     }
                     return Err(reject(
                         observe_codes::FORBIDDEN,
@@ -696,6 +706,7 @@ impl ObserverRegistry {
             });
         }
 
+        engine.record_observer(worker, &observer);
         // The registry may have changed between the checks above and the
         // insert; the listener only sees observers it can find.
         let function_available = self.is_registered(&observer.function);

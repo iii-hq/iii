@@ -606,6 +606,9 @@ pub struct WorkerConnection {
     /// iii fx: the sealed run this connection is bound to, by its run token on the
     /// sealed listener. Set before the first frame, never changed.
     pub fx_seal: Option<Arc<crate::fx::seal::SealBond>>,
+    /// The engine of an `fx::check` only: the connection has the token of the check, so it is
+    /// the check's client or its adapter. Set before the first frame, never changed.
+    pub fx_check_client: bool,
     /// The removed message types (`REMOVED_MESSAGES` in the engine) this
     /// connection was warned about, one bit each.
     pub removed_messages_warned: Arc<AtomicU8>,
@@ -696,6 +699,7 @@ impl WorkerConnection {
             features: Arc::new(WorkerFeatures::default()),
             fx_bindings: Default::default(),
             fx_seal: None,
+            fx_check_client: false,
             removed_messages_warned: Arc::new(AtomicU8::new(0)),
             removed_messages_pending: Arc::default(),
             inflight_depths: Arc::default(),
@@ -745,6 +749,7 @@ impl WorkerConnection {
             features: Arc::new(WorkerFeatures::default()),
             fx_bindings: Default::default(),
             fx_seal: None,
+            fx_check_client: false,
             removed_messages_warned: Arc::new(AtomicU8::new(0)),
             removed_messages_pending: Arc::default(),
             inflight_depths: Arc::default(),

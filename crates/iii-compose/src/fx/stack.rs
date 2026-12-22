@@ -11,11 +11,17 @@
 //! ```text
 //! Stack::start       temp dir, free port, engine (iii-calls-record), client
 //! start_sandbox      the adapter's configuration, its process, network.policy
+//! arm                a token for one worker, on the listener of the VMs
 //! CallsReader        engine::calls::events, page by page (after / next)
 //! NetworkReader      sandbox::network::events of one VM, the same way
 //! calls_of, flows_of the records as the parts of a Step
 //! close              sandbox::stop each VM, the adapter group, the engine, the dir
 //! ```
+//!
+//! The engine has two listeners on 127.0.0.1, and each asks for a token that is new for each
+//! check. `port` is of the client and the adapter: they control the check. `guest_port` is the
+//! only one that a VM reaches: its token says which worker it is, and the engine holds that
+//! worker to what a sealed run may do (`engine/src/fx/seal/check.rs`).
 //!
 //! The cleanup runs on `close`. A stack dropped without it (an error, a
 //! cancel, a panic) cleans up on a thread of its own, with no runtime: it
@@ -24,7 +30,7 @@
 //! engine and removes the directory. When the engine does not start, the
 //! directory stays, for its log.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -32,8 +38,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use iii_sandbox_contract::{
-    AdapterInfo, DEFAULT_ADAPTER, FEATURE_NETWORK_POLICY, FlowPeer, NetworkEvent,
-    NetworkEventsRequest, NetworkEventsResponse, ROUTER_INFO_ID, RouterInfo,
+    AdapterInfo, ConfigReference, ContentDigest, DEFAULT_ADAPTER, FEATURE_NETWORK_POLICY, FlowPeer,
+    NetworkEvent, NetworkEventsRequest, NetworkEventsResponse, ROUTER_INFO_ID, RouterInfo,
+    SEAL_ARM, SealArmRequest, SealId, TokenHash,
 };
 use iii_sdk::{IIIClient, InitOptions, WorkerIdentityMode, protocol::CallRequest};
 use indexmap::IndexMap;
@@ -43,11 +50,13 @@ use serde_json::{Value, json};
 use super::boundary::Boundary;
 use super::env::not_for_engine;
 use super::error::FxError;
+use super::gate::Token;
 use super::mocks::FunctionMocks;
+use super::refusals::{Act, Did, Refusals, Refused, Stranger, Taken};
 use super::run::{Delivered, Flow, refused_text};
 use super::sealed_calls::EngineCall;
 use crate::config::{EngineSpec, SandboxSpec};
-use crate::managed_engine::{Isolated, ManagedEngine};
+use crate::managed_engine::{Isolated, ManagedEngine, SealControl};
 use crate::process::Supervised;
 
 /// A local build of the adapter, in place of the registry package.
@@ -65,6 +74,9 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 const VM_STOP: Duration = Duration::from_secs(60);
 const SHORT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(400);
+/// The code of a registration that the engine does not allow.
+const FORBIDDEN: &str = "FORBIDDEN";
+const NAMESPACE_FORBIDDEN: &str = "NAMESPACE_FORBIDDEN";
 
 /// The images a VM of the check boots.
 pub const IMAGES: [&str; 2] = ["node", "python"];
@@ -232,6 +244,9 @@ impl Vms {
 /// The engine, the adapter and the client of one check.
 pub struct Stack {
     port: u16,
+    seal: SealControl,
+    /// The token of each armed worker.
+    tokens: Mutex<Vec<Arc<Token>>>,
     dir: PathBuf,
     client: IIIClient,
     vms: Vms,
@@ -281,7 +296,21 @@ impl Stack {
                     ));
                 }
             };
+        let seal = engine.seal_control().cloned();
         parts.engine = Some(engine);
+        // Without a token each connection is refused: `wait_engine` says so.
+        let headers = seal
+            .as_ref()
+            .and_then(SealControl::check_token)
+            .map(|token| {
+                HashMap::from([(
+                    "Authorization".to_string(),
+                    format!("Bearer {}", token.as_str()),
+                )])
+            });
+        let Some(seal) = seal else {
+            return Err(failed("the engine of the check has no seal control".into()));
+        };
         let client = iii_sdk::register_worker(
             &format!("ws://127.0.0.1:{port}"),
             InitOptions {
@@ -290,6 +319,7 @@ impl Stack {
                     description: Some("the client of fx::check".to_string()),
                     ..Default::default()
                 }),
+                headers,
                 namespace: Some(NAMESPACE.to_string()),
                 identity: WorkerIdentityMode::Explicit,
                 ..Default::default()
@@ -298,6 +328,8 @@ impl Stack {
         parts.client = Some(client.clone());
         let mut stack = Stack {
             port,
+            seal,
+            tokens: Mutex::default(),
             dir,
             client,
             vms: parts.vms.clone(),
@@ -346,13 +378,91 @@ impl Stack {
         }
     }
 
+    /// The port of the client and of the adapter. No VM reaches it.
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// The port of the workers of the check: the only one that the policy of a VM opens.
+    pub fn guest_port(&self) -> u16 {
+        self.seal.sealed_listener().port()
     }
 
     /// The address of the engine, as the host sees it.
     pub fn url(&self) -> String {
         format!("ws://127.0.0.1:{}", self.port)
+    }
+
+    /// Arms `worker` on the listener of the VMs, until the engine ends, and gives its token.
+    /// A connection with the token is `worker`, whatever name it says. `entry`: its
+    /// configuration entry, the only one that it reaches. `references`: the only `${VAR}`
+    /// that expand there.
+    pub async fn arm(
+        &self,
+        worker: &str,
+        entry: &str,
+        references: Vec<ConfigReference>,
+    ) -> Result<Arc<Token>, FxError> {
+        let failed = |why: String| FxError::EngineFailed {
+            message: format!("the engine of the check did not take the worker `{worker}`: {why}"),
+            log: Some(self.engine_log()),
+        };
+        // The entry of the adapter says which images a VM boots.
+        for name in [worker, entry] {
+            if [ADAPTER, CLIENT_NAME].contains(&name) {
+                return Err(FxError::bad(format!(
+                    "`{worker}`: the name `{name}` is of the check itself. Give the worker \
+                     another name and another `config_name`."
+                )));
+            }
+        }
+        let token = Arc::new(Token::new());
+        let seal_id = SealId::try_from(uuid::Uuid::new_v4().simple().to_string())
+            .map_err(|error| failed(error.to_string()))?;
+        // No package and no seal: the digests only name this check.
+        let digest = ContentDigest::of(seal_id.as_str().as_bytes());
+        let request = SealArmRequest {
+            control_token: self.seal.secret().clone(),
+            namespace: NAMESPACE.to_string(),
+            worker: worker.to_string(),
+            seal_id,
+            generation: digest.clone(),
+            package: digest,
+            token_hash: TokenHash::of(token.text()),
+            fx: None,
+            config_name: Some(entry.to_string()),
+            config_references: (!references.is_empty()).then_some(references),
+            check: true,
+            // The check gives the configuration of a worker as its entry.
+            config_override: None,
+        };
+        let request = serde_json::to_value(request).map_err(|error| failed(error.to_string()))?;
+        self.call(SEAL_ARM, request, SHORT)
+            .await
+            .map_err(|error| failed(error.to_string()))?;
+        self.tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(token.clone());
+        Ok(token)
+    }
+
+    /// `text` with no token of the check: a worker can print its environment.
+    pub fn hide(&self, mut text: String) -> String {
+        let tokens = self
+            .tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let own = [self.seal.secret()]
+            .into_iter()
+            .chain(self.seal.check_token());
+        let own = own.map(|secret| secret.as_str());
+        for token in tokens.iter().map(|token| token.text()).chain(own) {
+            if text.contains(token) {
+                text = text.replace(token, "[token]");
+            }
+        }
+        text
     }
 
     /// The temp dir: the engine's cwd, its state and the logs.
@@ -456,6 +566,10 @@ impl Stack {
             .chain(iii_registry::credentials::CREDENTIAL_ENV)
         {
             command.env_remove(name);
+        }
+        // Its environment, never an argument: `ps` shows those to each user of the host.
+        if let Some(token) = self.seal.check_token() {
+            command.env("III_TOKEN", token.as_str());
         }
         if let Some(home) = &sandbox.home {
             command.env("HOME", home);
@@ -749,18 +863,77 @@ where
 }
 
 /// One event of `engine::calls::events`, as the engine writes it
-/// (`engine/src/workers/calls_record`). An unknown kind is skipped.
+/// (`engine/src/workers/calls_record`).
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum CallEvent {
     Register(Registered),
+    Release(Registered),
+    Observe(Observed),
     Call(RecordedCall),
+    Deliver(Delivery),
     Rejected(Rejected),
+    Refused(Refused),
+    /// A kind that this check does not know: [`Refusals::unread`].
     #[serde(other)]
     Other,
 }
 
-/// A worker registered a function.
+/// Who had a function at the time of an event.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Host {
+    Engine,
+    Worker(String),
+}
+
+/// The worker that made an observer.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct ObservingWorker {
+    pub worker: String,
+    #[serde(default)]
+    pub proof: Option<Proof>,
+}
+
+/// A worker made an observer.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Observed {
+    pub worker: String,
+    #[serde(default)]
+    pub proof: Option<Proof>,
+    /// The observed function.
+    pub function_id: String,
+    pub target_function_id: String,
+    #[serde(default)]
+    pub target_host: Option<Host>,
+}
+
+/// The engine called the target of an observer.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Delivery {
+    /// The observer's target.
+    pub function_id: String,
+    #[serde(default)]
+    pub namespace: String,
+    #[serde(default)]
+    pub host: Option<Host>,
+    pub observer: String,
+    pub observing: ObservingWorker,
+    /// The observed function.
+    pub source_function_id: String,
+}
+
+/// How the engine knows who a connection is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Proof {
+    /// The token of a worker that this check armed.
+    RunToken,
+    /// The token of the check's client and adapter.
+    CheckToken,
+}
+
+/// A worker registered a function, or has it no more.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Registered {
     pub function_id: String,
@@ -770,6 +943,8 @@ pub struct Registered {
     pub namespace: String,
     #[serde(default)]
     pub owner_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<Proof>,
 }
 
 /// A worker called a function, or called through an observer.
@@ -779,6 +954,9 @@ pub struct RecordedCall {
     pub function_id: String,
     #[serde(default)]
     pub namespace: String,
+    /// None: nobody had the function.
+    #[serde(default)]
+    pub host: Option<Host>,
     /// What the payload names. The rest of it is not kept.
     #[serde(default, deserialize_with = "payload_names")]
     pub payload: PayloadNames,
@@ -786,6 +964,9 @@ pub struct RecordedCall {
     /// Through an observer: its id.
     #[serde(default)]
     pub observer: Option<String>,
+    /// Through an observer: the worker that made it.
+    #[serde(default)]
+    pub observing: Option<ObservingWorker>,
     /// The place in the list of `engine::calls::set` of the mock that answered.
     #[serde(default)]
     pub mock: Option<usize>,
@@ -816,6 +997,8 @@ fn payload_names<'de, D: serde::Deserializer<'de>>(payload: D) -> Result<Payload
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Caller {
     pub worker: String,
+    #[serde(default)]
+    pub proof: Option<Proof>,
     /// The function whose handler made the call. Through an observer: the
     /// observed function.
     #[serde(default)]
@@ -838,8 +1021,24 @@ pub struct CallsReader {
     after: u64,
     /// For each bare function ID, the latest publication by each exact
     /// (namespace, worker) pair. Different pairs are ambiguous, not replacements.
-    registered: IndexMap<String, BTreeMap<(String, String), Option<String>>>,
-    rejected: Vec<Rejected>,
+    registered: IndexMap<String, BTreeMap<(String, String), Publication>>,
+    /// The workers with an observer that calls a function of somebody else.
+    sending: BTreeSet<String>,
+    /// The cases run: what a worker registers, releases or observes from now on is an
+    /// [`Act`]. Before them it is of the start, which interface.json does not list.
+    started: bool,
+    /// The workers of which the engine refused a client.
+    rejected: BTreeSet<String>,
+    refusals: Refusals,
+    /// The function that the check calls now ([`Refused::during`]).
+    during: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Publication {
+    connection: Option<String>,
+    /// The worker has the function no more.
+    released: bool,
 }
 
 impl CallsReader {
@@ -863,37 +1062,181 @@ impl CallsReader {
         Ok(self.take(events))
     }
 
-    /// Keeps the registrations and the refusals; returns the calls.
+    /// Keeps the registrations and the refusals; returns the calls. A connection that no
+    /// token explains is a stranger, never dropped.
     pub fn take(&mut self, events: Vec<CallEvent>) -> Vec<RecordedCall> {
         let mut calls = Vec::new();
         for event in events {
             match event {
-                CallEvent::Register(registered) => {
-                    self.record(registered);
+                CallEvent::Register(registered) => match registered.proof {
+                    Some(Proof::RunToken) => {
+                        if !self.has(&registered.worker, &registered.function_id) {
+                            self.act(
+                                Did::Registered,
+                                registered.worker.clone(),
+                                registered.function_id.clone(),
+                            );
+                        }
+                        self.record(registered);
+                    }
+                    // The adapter: no worker of the run.
+                    Some(Proof::CheckToken) => {}
+                    None => self.stranger(registered.worker, registered.function_id, true),
+                },
+                CallEvent::Release(released) => {
+                    if released.proof == Some(Proof::RunToken) {
+                        self.release(released);
+                    }
+                }
+                CallEvent::Observe(observed) => match observed.proof {
+                    Some(Proof::RunToken) => self.observe(observed),
+                    Some(Proof::CheckToken) => {}
+                    None => self.stranger(observed.worker, observed.target_function_id, false),
+                },
+                CallEvent::Call(call) if call.caller.proof.is_none() => {
+                    self.stranger(call.caller.worker, call.function_id, false);
                 }
                 CallEvent::Call(call) => calls.push(call),
-                CallEvent::Rejected(rejected) => self.rejected.push(rejected),
-                CallEvent::Other => {}
+                CallEvent::Deliver(delivery) if delivery.observing.proof.is_none() => {
+                    self.stranger(delivery.observing.worker, delivery.function_id, false);
+                }
+                CallEvent::Deliver(delivery) => calls.push(RecordedCall {
+                    function_id: delivery.function_id,
+                    namespace: delivery.namespace,
+                    host: delivery.host,
+                    payload: PayloadNames::default(),
+                    caller: Caller {
+                        worker: ENGINE_CALLER.to_string(),
+                        proof: None,
+                        function_id: Some(delivery.source_function_id),
+                    },
+                    observer: Some(delivery.observer),
+                    observing: Some(delivery.observing),
+                    mock: None,
+                }),
+                CallEvent::Rejected(rejected) => self.reject(rejected),
+                CallEvent::Refused(refused) => self.refusals.add(Refused {
+                    during: self.during.clone(),
+                    ..refused
+                }),
+                CallEvent::Other => self.refusals.unread = true,
             }
         }
         calls
     }
 
+    /// What the engine refuses from now on, and each [`Act`], is of a case of `function`.
+    pub fn during(&mut self, function: Option<&str>) {
+        self.started |= function.is_some();
+        self.during = function.map(str::to_string);
+    }
+
+    /// `worker` has the function now.
+    fn has(&self, worker: &str, function_id: &str) -> bool {
+        self.registered.get(function_id).is_some_and(|by| {
+            by.iter()
+                .any(|((_, owner), publication)| owner == worker && !publication.released)
+        })
+    }
+
+    fn act(&mut self, did: Did, worker: String, function_id: String) {
+        if self.started {
+            self.refusals.add_act(Act {
+                did,
+                worker,
+                function_id,
+                during: self.during.clone(),
+            });
+        }
+    }
+
+    fn release(&mut self, released: Registered) {
+        let publications = self.registered.get_mut(&released.function_id);
+        let key = (released.namespace, released.worker.clone());
+        if let Some(publication) = publications.and_then(|by| by.get_mut(&key)) {
+            publication.released = true;
+        }
+        self.act(Did::Released, released.worker, released.function_id);
+    }
+
+    fn observe(&mut self, observed: Observed) {
+        if observed.target_host.as_ref() != Some(&Host::Worker(observed.worker.clone())) {
+            self.sending.insert(observed.worker.clone());
+        }
+        let did = Did::Observed {
+            target: observed.target_function_id,
+        };
+        self.act(did, observed.worker, observed.function_id);
+    }
+
+    /// An observer of `worker` calls a function of somebody else: it runs after the call that
+    /// it observes, and nobody waits for it.
+    pub fn sends(&self, worker: &str) -> bool {
+        self.sending.contains(worker)
+    }
+
+    /// An id that another worker of the run has is no second client of this one, and what a
+    /// check does not allow is in [`Self::refusals`].
+    fn reject(&mut self, rejected: Rejected) {
+        if matches!(rejected.code.as_str(), FORBIDDEN | NAMESPACE_FORBIDDEN) {
+            return;
+        }
+        let owner = rejected
+            .function_id
+            .as_ref()
+            .and_then(|function_id| self.registered.get_key_value(function_id))
+            .and_then(|(function_id, owners)| {
+                let mut owners = owners.keys().map(|(_, by)| by);
+                let first = owners.next()?;
+                (*first != rejected.worker && owners.next().is_none()).then(|| Taken {
+                    function_id: function_id.clone(),
+                    owner: first.clone(),
+                    worker: rejected.worker.clone(),
+                })
+            });
+        match owner {
+            Some(taken) => self.refusals.add_taken(taken),
+            None => {
+                self.rejected.insert(rejected.worker);
+            }
+        }
+    }
+
+    fn stranger(&mut self, worker: String, function_id: String, registered: bool) {
+        self.refusals.add_stranger(Stranger {
+            worker,
+            function_id,
+            registered,
+        });
+    }
+
+    /// What the engine refused to the workers of the run, and the strangers.
+    pub fn refusals(&self) -> &Refusals {
+        &self.refusals
+    }
+
     pub(super) fn record(&mut self, row: Registered) {
-        self.registered
-            .entry(row.function_id)
-            .or_default()
-            .insert((row.namespace, row.worker), row.owner_id);
+        self.registered.entry(row.function_id).or_default().insert(
+            (row.namespace, row.worker),
+            Publication {
+                connection: row.owner_id,
+                released: false,
+            },
+        );
     }
 
     /// The only recorded publication for a bare ID, if its owner is unambiguous.
     pub(super) fn publication(&self, function_id: &str) -> Option<(&str, &str, Option<&str>)> {
         let publications = self.registered.get(function_id)?;
-        if publications.len() != 1 {
-            return None;
-        }
-        let ((namespace, worker), connection) = publications.first_key_value()?;
-        Some((namespace, worker, connection.as_deref()))
+        let mut held = publications.iter().filter(|(_, by)| !by.released);
+        // Nobody has it now: the only worker that had it.
+        let one = match (held.next(), held.next()) {
+            (Some(one), None) => Some(one),
+            (None, _) if publications.len() == 1 => publications.first_key_value(),
+            _ => None,
+        };
+        let ((namespace, worker), publication) = one?;
+        Some((namespace, worker, publication.connection.as_deref()))
     }
 
     /// `{function id: worker}` for unambiguous owners, in record order.
@@ -907,12 +1250,12 @@ impl CallsReader {
             .collect()
     }
 
-    /// The functions that `worker` registered.
+    /// The functions that `worker` has now.
     pub fn functions_of(&self, worker: &str) -> BTreeSet<String> {
         self.registered
-            .iter()
-            .filter(|(_, owners)| owners.keys().any(|(_, by)| by == worker))
-            .map(|(function_id, _)| function_id.clone())
+            .keys()
+            .filter(|function_id| self.has(worker, function_id))
+            .cloned()
             .collect()
     }
 
@@ -937,11 +1280,10 @@ impl CallsReader {
         })
     }
 
-    /// The engine refused a client of `worker`: another live client has its name.
+    /// The engine refused a client of `worker`: another live client has its name. A
+    /// registration that a check does not allow is in [`Self::refusals`].
     pub fn refused(&self, worker: &str) -> bool {
-        self.rejected
-            .iter()
-            .any(|rejected| rejected.worker == worker)
+        self.rejected.contains(worker)
     }
 
     /// Reads the record until `up` holds, up to `within`. Returns the calls
@@ -971,6 +1313,9 @@ impl CallsReader {
                 if refused {
                     message.push(' ');
                     message.push_str(&refused_text(worker));
+                } else if let Some(why) = self.refusals.why_not_up(worker) {
+                    message.push(' ');
+                    message.push_str(&why);
                 }
                 return Err(FxError::WorkerNotUp {
                     message,
@@ -1079,14 +1424,21 @@ pub async fn set_mocks(client: &IIIClient, mocks: &FunctionMocks) -> Result<(), 
 // The records as the parts of a Step
 // ---------------------------------------------------------------------------
 
+/// The caller of a delivery that the engine made.
+const ENGINE_CALLER: &str = "engine";
+
 /// What the record of calls says the target did in one step.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CallParts {
-    /// The functions it called, not through an observer, in order.
+    /// The functions it called, and the ones of others that an observer of its own called, in
+    /// order.
     pub calls: Vec<String>,
+    /// Of `calls`, the ones that the target did not have then: an id of `mine` can be here.
+    pub not_own: Vec<String>,
     /// Of `calls`, the ones with a known caller function.
     pub called_by: Vec<Delivered>,
-    /// Its calls through an observer of one of its functions.
+    /// Its calls through an observer that do not count for it: the observer of another worker
+    /// (that worker says what it does), or one that calls a function of the target.
     pub delivered: Vec<Delivered>,
     /// The functions whose call a mock answered, once each.
     pub mocked: Vec<String>,
@@ -1098,10 +1450,12 @@ pub struct CallParts {
     pub engine: Vec<EngineCall>,
 }
 
-/// The calls of `target`, as the demo reads them. A call to a function the
+/// The calls of `target`, as the demo reads them: of each connection with its token, under
+/// any name. A call to a function the
 /// engine hosts (`configuration::get`, `engine::*`) is not a call to another
 /// worker: only a function a worker registered, or one that a mock answered,
-/// stays in `calls` (R3). The others go to `engine`.
+/// stays in `calls` (R3). The others go to `engine`. An observer calls for the worker that made
+/// it, whoever sends the call: the engine, or the worker of the observed function.
 pub fn calls_of(
     target: &str,
     calls: &[RecordedCall],
@@ -1109,15 +1463,29 @@ pub fn calls_of(
     mocks: &FunctionMocks,
 ) -> CallParts {
     let mut parts = CallParts::default();
-    for call in calls.iter().filter(|call| call.caller.worker == target) {
+    let is_target =
+        |worker: &str, proof: Option<Proof>| proof == Some(Proof::RunToken) && worker == target;
+    for call in calls {
+        let sent = is_target(&call.caller.worker, call.caller.proof);
+        let own = call.host == Some(Host::Worker(target.to_string()));
         if call.observer.is_some() {
-            parts.delivered.push(Delivered {
-                function_id: call.function_id.clone(),
-                caller_function: call.caller.function_id.clone(),
-            });
+            let observing = call.observing.as_ref();
+            let made = observing.is_some_and(|by| is_target(&by.worker, by.proof));
+            if !made || own {
+                if sent {
+                    parts.delivered.push(Delivered {
+                        function_id: call.function_id.clone(),
+                        caller_function: call.caller.function_id.clone(),
+                    });
+                }
+                continue;
+            }
+        } else if !sent {
             continue;
         }
-        if call.mock.is_none() && !is_worker_function(&call.function_id) {
+        if call.mock.is_none()
+            && (call.host == Some(Host::Engine) || !is_worker_function(&call.function_id))
+        {
             let engine = EngineCall {
                 function_id: call.function_id.clone(),
                 namespace: call.namespace.clone(),
@@ -1125,6 +1493,7 @@ pub fn calls_of(
                 id: call.payload.id.clone(),
                 about: call.payload.function_id.clone(),
                 about_namespace: call.payload.namespace.clone(),
+                nobody: call.host.is_none(),
             };
             if !parts.engine.contains(&engine) {
                 parts.engine.push(engine);
@@ -1132,6 +1501,9 @@ pub fn calls_of(
             continue;
         }
         parts.calls.push(call.function_id.clone());
+        if !own && !parts.not_own.contains(&call.function_id) {
+            parts.not_own.push(call.function_id.clone());
+        }
         if call.caller.function_id.is_some() {
             parts.called_by.push(Delivered {
                 function_id: call.function_id.clone(),
@@ -1231,63 +1603,65 @@ mod tests {
         json!({
             "events": [
                 { "kind": "register", "at_ms": 1, "namespace": "default",
-                  "function_id": "orders::create", "worker": "orders" },
+                  "function_id": "orders::create", "worker": "orders", "proof": "run-token" },
                 { "kind": "register", "at_ms": 2, "namespace": "default",
-                  "function_id": "orders::on-created", "worker": "orders" },
+                  "function_id": "orders::on-created", "worker": "orders", "proof": "run-token" },
                 { "kind": "register", "at_ms": 3, "namespace": "default",
-                  "function_id": "notes::save", "worker": "notes" },
+                  "function_id": "notes::save", "worker": "notes", "proof": "run-token" },
                 { "kind": "register", "at_ms": 4, "namespace": "default",
-                  "function_id": "audit::record", "worker": "audit" },
+                  "function_id": "audit::record", "worker": "audit", "proof": "run-token" },
                 // The check calls the target: not the target's call.
                 { "kind": "call", "at_ms": 5, "namespace": "default",
                   "function_id": "orders::create", "payload": { "sku": "A-1" },
                   "invocation_id": "11111111-1111-1111-1111-111111111111",
-                  "caller": { "worker": "iii-fx-check" } },
+                  "caller": { "worker": "iii-fx-check", "proof": "check-token" } },
                 // Engine-hosted functions: out of the calls (R3), kept for the seal warning.
                 { "kind": "call", "at_ms": 6, "namespace": "default",
-                  "function_id": "configuration::get", "payload": { "id": "orders" },
+                  "function_id": "configuration::get", "host": "engine",
+                  "payload": { "id": "orders" },
                   "invocation_id": "22222222-2222-2222-2222-222222222222",
-                  "caller": { "worker": "orders", "function_id": "orders::create",
+                  "caller": { "worker": "orders", "proof": "run-token", "function_id": "orders::create",
                               "invocation_id": "11111111-1111-1111-1111-111111111111" } },
                 { "kind": "call", "at_ms": 6, "namespace": "default",
-                  "function_id": "configuration::set",
+                  "function_id": "configuration::set", "host": "engine",
                   "payload": { "id": "orders", "value": { "a": 1 } },
-                  "caller": { "worker": "orders", "function_id": "orders::create" } },
+                  "caller": { "worker": "orders", "proof": "run-token", "function_id": "orders::create" } },
                 { "kind": "call", "at_ms": 6, "namespace": "default",
-                  "function_id": "engine::workers::list", "payload": [],
-                  "caller": { "worker": "orders" } },
+                  "function_id": "engine::workers::list", "host": "engine", "payload": [],
+                  "caller": { "worker": "orders", "proof": "run-token" } },
                 // The same engine call again: one engine call.
                 { "kind": "call", "at_ms": 6, "namespace": "default",
-                  "function_id": "engine::workers::list", "payload": [],
-                  "caller": { "worker": "orders" } },
+                  "function_id": "engine::workers::list", "host": "engine", "payload": [],
+                  "caller": { "worker": "orders", "proof": "run-token" } },
                 { "kind": "call", "at_ms": 7, "namespace": "default",
-                  "function_id": "notes::save", "payload": { "text": "hi" },
+                  "function_id": "notes::save", "host": { "worker": "notes" },
+                  "payload": { "text": "hi" },
                   "invocation_id": "33333333-3333-3333-3333-333333333333",
-                  "caller": { "worker": "orders", "function_id": "orders::create",
+                  "caller": { "worker": "orders", "proof": "run-token", "function_id": "orders::create",
                               "invocation_id": "11111111-1111-1111-1111-111111111111" } },
                 // A mock answered: it stays though no worker registered it.
                 { "kind": "call", "at_ms": 8, "namespace": "default",
                   "function_id": "stock::reserve", "payload": { "sku": "A-1" },
                   "invocation_id": "44444444-4444-4444-4444-444444444444",
-                  "caller": { "worker": "orders", "function_id": "orders::create" },
+                  "caller": { "worker": "orders", "proof": "run-token", "function_id": "orders::create" },
                   "mock": 1 },
                 { "kind": "call", "at_ms": 9, "namespace": "default",
                   "function_id": "stock::reserve", "payload": { "sku": "B-2" },
-                  "caller": { "worker": "orders" }, "mock": 0 },
+                  "caller": { "worker": "orders", "proof": "run-token" }, "mock": 0 },
                 // A call to nobody's function: out of the calls, kept as an engine call.
                 { "kind": "call", "at_ms": 10, "namespace": "default",
                   "function_id": "ghost::run", "payload": {},
-                  "caller": { "worker": "orders" } },
+                  "caller": { "worker": "orders", "proof": "run-token" } },
                 // Through an observer of the target's function.
                 { "kind": "call", "at_ms": 11, "namespace": "default",
                   "function_id": "audit::record", "payload": { "id": 7 },
                   "invocation_id": "55555555-5555-5555-5555-555555555555",
-                  "caller": { "worker": "orders", "function_id": "orders::on-created" },
+                  "caller": { "worker": "orders", "proof": "run-token", "function_id": "orders::on-created" },
                   "observer": "obs-1" },
                 // Another worker's call.
                 { "kind": "call", "at_ms": 12, "namespace": "default",
                   "function_id": "audit::record", "payload": {},
-                  "caller": { "worker": "notes", "function_id": "notes::save" } },
+                  "caller": { "worker": "notes", "proof": "run-token", "function_id": "notes::save" } },
                 { "kind": "rejected", "at_ms": 13, "namespace": "default",
                   "worker": "orders", "code": "WORKER_NAMESPACE_CONFLICT" },
                 // A kind this reader does not know.
@@ -1295,6 +1669,87 @@ mod tests {
             ],
             "next": 14,
         })
+    }
+
+    /// The adapter is no worker of the run. A connection that no token explains is one that
+    /// the check names, even with the name of the target or of the check.
+    #[test]
+    fn a_connection_with_no_token_is_a_stranger_and_not_the_target() {
+        let page: Page<CallEvent> = from_value(json!({
+            "events": [
+                { "kind": "register", "at_ms": 1, "namespace": "default", "proof": "check-token",
+                  "function_id": "sandbox-libkrun::exec", "worker": "sandbox-libkrun" },
+                { "kind": "register", "at_ms": 2, "namespace": "default",
+                  "function_id": "orders::create", "worker": "orders" },
+                { "kind": "call", "at_ms": 3, "namespace": "default",
+                  "function_id": "stock::reserve", "caller": { "worker": "orders" } },
+                { "kind": "call", "at_ms": 3, "namespace": "default",
+                  "function_id": "stock::reserve", "caller": { "worker": "orders" } },
+                { "kind": "call", "at_ms": 4, "namespace": "default",
+                  "function_id": "stock::reserve", "caller": { "worker": "iii-fx-check" } },
+                { "kind": "refused", "at_ms": 5, "namespace": "default", "worker": "orders",
+                  "action": "call", "function_id": "engine::calls::set",
+                  "caller_function_id": "orders::create" },
+                { "kind": "rejected", "at_ms": 6, "namespace": "default", "worker": "orders",
+                  "function_id": "orders::hook", "code": "FORBIDDEN" },
+            ],
+            "next": 6,
+        }))
+        .expect("a page");
+        let mut reader = CallsReader::new();
+        assert!(reader.take(page.events).is_empty());
+        assert!(reader.registered().is_empty());
+        assert!(!reader.refused("orders"), "not another client of its name");
+        let stranger = |worker: &str, function_id: &str, registered| Stranger {
+            worker: worker.into(),
+            function_id: function_id.into(),
+            registered,
+        };
+        let refusals = reader.refusals();
+        assert_eq!(
+            refusals.strangers,
+            [
+                stranger("orders", "orders::create", true),
+                stranger("orders", "stock::reserve", false),
+                stranger("iii-fx-check", "stock::reserve", false),
+            ]
+        );
+        assert_eq!(refusals.refused.len(), 1);
+
+        // A token of the check does not make a call the target's.
+        let call: RecordedCall = from_value(json!({
+            "function_id": "stock::reserve",
+            "caller": { "worker": "orders", "proof": "check-token" },
+        }))
+        .expect("a call");
+        let parts = calls_of("orders", &[call], |_| true, &FunctionMocks::default());
+        assert_eq!(parts, CallParts::default());
+    }
+
+    #[test]
+    fn an_id_that_another_worker_has_is_no_second_client() {
+        let refused = |by: &str| {
+            let page: Page<CallEvent> = from_value(json!({
+                "events": [
+                    { "kind": "register", "at_ms": 1, "namespace": "default",
+                      "proof": "run-token", "function_id": "orders::create", "worker": "stock" },
+                    { "kind": "rejected", "at_ms": 2, "namespace": "default", "worker": by,
+                      "function_id": "orders::create", "code": "FUNCTION_NAMESPACE_CONFLICT" },
+                ],
+                "next": 2,
+            }))
+            .expect("a page");
+            let mut reader = CallsReader::new();
+            reader.take(page.events);
+            (reader.refused(by), reader.refusals().taken.clone())
+        };
+        let taken = Taken {
+            function_id: "orders::create".into(),
+            owner: "stock".into(),
+            worker: "orders".into(),
+        };
+        assert_eq!(refused("orders"), (false, vec![taken]));
+        assert_eq!(refused("stock"), (true, vec![]));
     }
 
     fn function_mocks() -> FunctionMocks {
@@ -1327,6 +1782,10 @@ mod tests {
                 .into()
         );
         assert!(reader.refused("orders") && !reader.refused("notes"));
+        assert!(
+            reader.refusals().unread,
+            "a kind it does not know is not silent"
+        );
         assert!(reader.has_all(["orders::create", "notes::save"]));
         assert!(!reader.has_all(["orders::create", "orders::get"]));
         assert!(reader.has_any_of("audit") && !reader.has_any_of("stock"));
@@ -1343,6 +1802,7 @@ mod tests {
                 calls: ["notes::save", "stock::reserve", "stock::reserve"]
                     .map(String::from)
                     .into(),
+                not_own: ["notes::save", "stock::reserve"].map(String::from).into(),
                 called_by: ["notes::save", "stock::reserve"]
                     .map(|id| Delivered {
                         function_id: id.into(),
@@ -1361,10 +1821,156 @@ mod tests {
                     engine_call("configuration::get", Some("orders::create"), Some("orders")),
                     engine_call("configuration::set", Some("orders::create"), Some("orders")),
                     engine_call("engine::workers::list", None, None),
-                    engine_call("ghost::run", None, None),
+                    EngineCall {
+                        nobody: true,
+                        ..engine_call("ghost::run", None, None)
+                    },
                 ],
             }
         );
+    }
+
+    fn page_of(events: Value) -> Vec<CallEvent> {
+        from_value(events).expect("events")
+    }
+
+    /// The target registers an id of its dependency, lets it go, and calls it when the
+    /// dependency has it.
+    #[test]
+    fn a_call_is_of_the_worker_that_had_the_function_then() {
+        let row = |kind: &str, worker: &str| {
+            json!({ "kind": kind, "namespace": "default", "function_id": "stock::later",
+                    "worker": worker, "proof": "run-token" })
+        };
+        let call = |host: Value| {
+            json!({ "kind": "call", "namespace": "default", "function_id": "stock::later",
+                    "host": host, "caller": { "worker": "orders", "proof": "run-token",
+                    "function_id": "orders::create" } })
+        };
+        let not_own = |reader: &CallsReader, calls: &[RecordedCall]| {
+            let mocks = FunctionMocks::default();
+            calls_of("orders", calls, |id| reader.is_worker_function(id), &mocks).not_own
+        };
+        let mut reader = CallsReader::new();
+        let own = json!({ "worker": "orders" });
+        let calls = reader.take(page_of(json!([row("register", "orders"), call(own)])));
+        assert!(reader.functions_of("orders").contains("stock::later"));
+        assert!(not_own(&reader, &calls).is_empty());
+
+        reader.during(Some("orders::create"));
+        let calls = reader.take(page_of(json!([
+            row("release", "orders"),
+            call(Value::Null)
+        ])));
+        assert_eq!(not_own(&reader, &calls), ["stock::later"], "nobody has it");
+        let other = json!({ "worker": "stock" });
+        let calls = reader.take(page_of(json!([row("register", "stock"), call(other)])));
+        assert_eq!(not_own(&reader, &calls), ["stock::later"]);
+        assert!(!reader.functions_of("orders").contains("stock::later"));
+        assert_eq!(reader.registered()["stock::later"], "stock");
+        let acts: Vec<_> = reader
+            .refusals()
+            .acts
+            .iter()
+            .map(|act| (act.worker.as_str(), &act.did, act.during.as_deref()))
+            .collect();
+        let during = Some("orders::create");
+        assert_eq!(
+            acts,
+            [
+                ("orders", &Did::Released, during),
+                ("stock", &Did::Registered, during)
+            ]
+        );
+    }
+
+    /// Before the cases, all is of the start. Then an id that the worker has already is no act.
+    #[test]
+    fn an_act_of_the_start_is_not_kept() {
+        let rows = |id: &str| {
+            page_of(json!([
+                { "kind": "register", "namespace": "default", "function_id": id,
+                  "worker": "orders", "proof": "run-token" },
+                { "kind": "observe", "function_id": id, "target_function_id": "stock::sink",
+                  "target_host": { "worker": "stock" }, "worker": "orders", "proof": "run-token" },
+            ]))
+        };
+        let mut reader = CallsReader::new();
+        assert!(!reader.sends("orders"));
+        reader.take(rows("orders::create"));
+        assert!(reader.sends("orders") && !reader.sends("stock"));
+        assert!(reader.refusals().is_empty());
+        reader.during(Some("orders::create"));
+        reader.during(None);
+        reader.take(rows("orders::create"));
+        let observed = Did::Observed {
+            target: "stock::sink".into(),
+        };
+        let [act] = &reader.refusals().acts[..] else {
+            panic!("only the observer: {:?}", reader.refusals());
+        };
+        assert_eq!((&act.did, &act.during), (&observed, &None));
+    }
+
+    /// An observer calls for the worker that made it, whoever sends the call.
+    #[test]
+    fn an_observer_of_the_target_calls_for_the_target() {
+        let deliver = |observing: &str, host: &str| {
+            json!({ "kind": "deliver", "function_id": format!("{host}::sink"), "namespace": "default",
+                    "host": { "worker": host }, "observer": "o", "source_function_id": "orders::hook",
+                    "observing": { "worker": observing, "proof": "run-token" } })
+        };
+        let sent = |sender: &str, observing: &str| {
+            json!({ "kind": "call", "function_id": "audit::sink", "namespace": "default",
+                    "host": { "worker": "audit" }, "observer": "o",
+                    "caller": { "worker": sender, "proof": "run-token", "function_id": "stock::on" },
+                    "observing": { "worker": observing, "proof": "run-token" } })
+        };
+        let register = |worker: &str| {
+            json!({ "kind": "register", "namespace": "default", "worker": worker,
+                    "function_id": format!("{worker}::sink"), "proof": "run-token" })
+        };
+        let mut reader = CallsReader::new();
+        let calls = reader.take(page_of(json!([
+            register("orders"),
+            register("stock"),
+            register("audit"),
+            deliver("orders", "stock"),
+            // Its own function, and the observer of another worker.
+            deliver("orders", "orders"),
+            deliver("stock", "stock"),
+            // The worker of the observed function sends the call.
+            sent("stock", "orders"),
+            sent("orders", "audit"),
+        ])));
+        let is_worker_function = |id: &str| reader.is_worker_function(id);
+        let parts = calls_of(
+            "orders",
+            &calls,
+            is_worker_function,
+            &FunctionMocks::default(),
+        );
+        let by = |function_id: &str, caller: &str| Delivered {
+            function_id: function_id.into(),
+            caller_function: Some(caller.into()),
+        };
+        assert_eq!(parts.calls, ["stock::sink", "audit::sink"]);
+        assert_eq!(parts.not_own, parts.calls);
+        assert_eq!(
+            parts.called_by,
+            [
+                by("stock::sink", "orders::hook"),
+                by("audit::sink", "stock::on")
+            ]
+        );
+        assert_eq!(parts.delivered, [by("audit::sink", "stock::on")]);
+        assert!(reader.refusals().is_empty());
+
+        // An observer of a connection that no token explains.
+        let mut unknown = deliver("ghost", "stock");
+        unknown["observing"]["proof"] = Value::Null;
+        assert!(reader.take(page_of(json!([unknown]))).is_empty());
+        assert_eq!(reader.refusals().strangers[0].worker, "ghost");
     }
 
     /// The record keeps what a payload names: a namespace that is no text stays another one.
@@ -1420,6 +2026,7 @@ mod tests {
             namespace: namespace.into(),
             worker: worker.into(),
             owner_id: Some(connection.into()),
+            proof: Some(Proof::RunToken),
         })
     }
 
@@ -1467,12 +2074,15 @@ mod tests {
         let event = CallEvent::Call(RecordedCall {
             function_id: "other::run".into(),
             namespace: "chosen".into(),
+            host: None,
             payload: PayloadNames::default(),
             caller: Caller {
                 worker: "w".into(),
+                proof: Some(Proof::RunToken),
                 function_id: Some("w::f".into()),
             },
             observer: None,
+            observing: None,
             mock: None,
         });
         // Event 1 was already consumed; the ring now starts at 2. Its registration
@@ -1502,6 +2112,7 @@ mod tests {
             worker: "6b1f0c1e-connection".into(),
             namespace: "default".into(),
             owner_id: None,
+            proof: Some(Proof::RunToken),
         })]);
         assert!(reader.has_any_of("state"));
     }

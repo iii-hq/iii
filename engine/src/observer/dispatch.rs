@@ -83,6 +83,7 @@ use crate::{
         ObservedItem, ObservedItems, RawJson, observe_codes,
     },
     worker_connections::WorkerConnection,
+    workers::calls_record::{self, CallEvent},
 };
 
 mod projection;
@@ -1911,6 +1912,24 @@ impl ObserverRegistry {
             return;
         };
         let (target_namespace, target_function) = &*observer.target;
+        if deps.calls.is_on() && !observer.is_engine_owned() {
+            deps.calls
+                .record(CallEvent::Deliver(calls_record::Delivered {
+                    at_ms: calls_record::now_ms(),
+                    namespace: target_namespace.clone(),
+                    function_id: target_function.clone(),
+                    host: calls_record::host_of(
+                        &deps.functions,
+                        &deps.function_owners,
+                        &deps.workers,
+                        target_namespace,
+                        target_function,
+                    ),
+                    observer: observer.id.clone(),
+                    observing: calls_record::observing_worker(&deps.workers, &observer.observing()),
+                    source_function_id: observer.function.1.clone(),
+                }));
+        }
         let Some((handler, encoded_handler)) = deps
             .functions
             .get_handlers(target_namespace, target_function)

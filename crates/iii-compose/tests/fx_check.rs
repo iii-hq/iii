@@ -19,7 +19,7 @@ use iii_compose::fx::error::FxError;
 use iii_compose::fx::json::{Json, Obj};
 use iii_compose::fx::list::Checked;
 use iii_compose::fx::report::Progress;
-use iii_compose::fx::run::{FileChange, Observed, Replay, RunError, check};
+use iii_compose::fx::run::{FileChange, Observed, Replay, RunError, Step, check};
 use iii_compose::fx::sealed_calls::EngineCall;
 use iii_compose::fx::stack::Registered;
 use iii_compose::fx::{Bench, CheckRequest, Place, check_request};
@@ -289,6 +289,7 @@ async fn replay_requires_the_exact_bound_publication_not_just_catalog_names() {
             namespace: namespace.into(),
             worker: worker.into(),
             owner_id: Some(owner_id.into()),
+            proof: None,
         };
     let exact = registration(id, &namespace, &worker, "current");
     let prior = registration(id, &namespace, &worker, "prior");
@@ -645,6 +646,363 @@ async fn an_engine_call_that_the_seal_never_opens_is_a_warning() {
         .text("interface.json")
         .expect("fixture");
     assert_eq!(written, golden, "the bytes of interface.json");
+}
+
+/// The engine refused `function_id` to `stock::refill`.
+fn refused_call(observed: &mut Observed, function_id: &str) {
+    let refused = serde_json::json!({
+        "action": "call",
+        "worker": "stock",
+        "function_id": function_id,
+        "caller_function_id": "stock::refill",
+        "during": "stock::refill",
+    });
+    observed
+        .refusals
+        .refused
+        .push(serde_json::from_value(refused).expect("a refusal"));
+}
+
+/// The grade of each function in the file and in the result, and the result.
+async fn graded(change: fn(&mut Observed)) -> (Vec<(String, String)>, Value) {
+    let root = tempfile::tempdir().expect("root");
+    let folder = copy("stock", root.path());
+    let result = run(&Changed(change), &request("stock"), &place(root.path()))
+        .await
+        .expect("a result");
+    let written =
+        entries(&std::fs::read_to_string(folder.join("interface.json")).expect("written"));
+    let grades = written
+        .into_iter()
+        .map(|(id, entry)| (id, entry["grade"].as_str().expect("a grade").to_string()))
+        .collect();
+    (grades, result)
+}
+
+/// A call that the check closes keeps its function from `confirmed`, and is a warning.
+#[tokio::test]
+async fn a_refused_call_keeps_its_function_from_confirmed() {
+    let (before, _) = graded(|_| {}).await;
+    assert!(before.contains(&("stock::refill".into(), "confirmed".into())));
+    let (after, result) = graded(|run| refused_call(run, "sandbox::exec")).await;
+    let wanted: Vec<(String, String)> = before
+        .into_iter()
+        .map(|(id, grade)| match id.as_str() {
+            "stock::refill" => (id, "declared".into()),
+            _ => (id, grade),
+        })
+        .collect();
+    assert_eq!(after, wanted);
+    let warnings = result["warnings"].to_string();
+    assert!(
+        warnings.contains("stock::refill calls sandbox::exec"),
+        "{warnings}"
+    );
+    assert_eq!(result["errors"], serde_json::json!([]));
+}
+
+/// `stock::refill` calls `sandbox::exec` in each of its cases. The record has the call and its
+/// refusal.
+fn refused_and_recorded(observed: &mut Observed) {
+    refused_call(observed, "sandbox::exec");
+    observed.hosted.insert("sandbox::exec".into());
+    for run in &mut observed.runs {
+        if run.function == "stock::refill" {
+            run.step.engine.push(EngineCall {
+                function_id: "sandbox::exec".into(),
+                namespace: "default".into(),
+                caller_function: Some("stock::refill".into()),
+                ..EngineCall::default()
+            });
+        }
+    }
+}
+
+/// [`refused_and_recorded`], and the engine refused the call of the case too: the function is
+/// private.
+fn refused_in_a_refused_step(observed: &mut Observed) {
+    refused_and_recorded(observed);
+    let detail = serde_json::json!({ "private": true });
+    observed.catalog.insert(
+        "stock::refill".into(),
+        serde_json::from_value(detail).expect("a detail"),
+    );
+    for run in &mut observed.runs {
+        if run.function == "stock::refill" {
+            (run.step.ok, run.step.refused) = (false, true);
+        }
+    }
+}
+
+/// One refused call has one warning, not the one of the seal too.
+#[tokio::test]
+async fn one_refused_call_has_one_result() {
+    let grade = |grades: &[(String, String)], id: &str| {
+        let found = grades.iter().find(|(function, _)| function == id);
+        found.expect("the function").1.clone()
+    };
+    for change in [refused_and_recorded, refused_in_a_refused_step] {
+        let (grades, result) = graded(change).await;
+        let warnings = result["warnings"].as_array().expect("warnings");
+        let about = warnings
+            .iter()
+            .filter(|text| text.as_str().is_some_and(|t| t.contains("sandbox::exec")))
+            .count();
+        assert_eq!(about, 1, "{warnings:?}");
+        assert_eq!(grade(&grades, "stock::refill"), "declared");
+    }
+    // In the refused step, `stock::refill` did not run: the call is of any function.
+    let (grades, _) = graded(refused_in_a_refused_step).await;
+    assert!(
+        grades.iter().all(|(_, grade)| grade != "confirmed"),
+        "{grades:?}"
+    );
+}
+
+/// The items of a function in the written file.
+async fn items_in_file(change: fn(&mut Observed), id: &str) -> Vec<Value> {
+    let root = tempfile::tempdir().expect("root");
+    let folder = copy("stock", root.path());
+    run(&Changed(change), &request("stock"), &place(root.path()))
+        .await
+        .expect("a result");
+    let written =
+        entries(&std::fs::read_to_string(folder.join("interface.json")).expect("written"));
+    let (_, entry) = written
+        .iter()
+        .find(|(of, _)| of == id)
+        .expect("the function");
+    entry["effects"].as_array().expect("effects").clone()
+}
+
+/// The own `call` items (no `from`) that `change` adds to a function in the written file.
+async fn added_calls(change: fn(&mut Observed), id: &str) -> Vec<String> {
+    let calls = |items: Vec<Value>| -> Vec<String> {
+        let own = |item: &&Value| item["kind"] == "call" && item["from"].is_null();
+        let id = |item: &Value| item["function"].as_str().expect("an id").to_string();
+        items.iter().filter(own).map(id).collect()
+    };
+    let before = calls(items_in_file(|_| {}, id).await);
+    let mut after = calls(items_in_file(change, id).await);
+    after.retain(|call| !before.contains(call));
+    after
+}
+
+/// The engine calls of a step: `function_id`, which nobody has.
+fn to_nobody(function_id: &str, by: &str) -> EngineCall {
+    EngineCall {
+        function_id: function_id.into(),
+        namespace: "default".into(),
+        caller_function: Some(by.into()),
+        nobody: true,
+        ..EngineCall::default()
+    }
+}
+
+/// Each call that the target caused is an item of a function: to a function that nobody has,
+/// to one that it had at its start and another worker has now, and after the last case.
+#[tokio::test]
+async fn a_call_in_the_record_is_never_silent() {
+    let (reserve, refill) = ("stock::reserve", "stock::refill");
+    let nobody = |run: &mut Observed| {
+        run.runs[0].step.engine = vec![to_nobody("ghost::run", "stock::reserve")];
+    };
+    assert_eq!(added_calls(nobody, reserve).await, ["ghost::run"]);
+    assert_eq!(added_calls(nobody, refill).await, [""; 0]);
+
+    let own = |run: &mut Observed| run.runs[0].step.calls = vec!["stock::refill".into()];
+    assert_eq!(added_calls(own, reserve).await, [""; 0]);
+    let given_away = |run: &mut Observed| {
+        run.runs[0].step.calls = vec!["stock::refill".into()];
+        run.runs[0].step.not_own = run.runs[0].step.calls.clone();
+        run.registered
+            .insert("stock::refill".into(), "audit".into());
+    };
+    assert_eq!(added_calls(given_away, reserve).await, ["stock::refill"]);
+
+    // What it does is not what the worker did with that id.
+    let items = items_in_file(given_away, reserve).await;
+    let of_audit = items
+        .iter()
+        .filter(|item| item["kind"] == "unknown" && item["from"]["function"] == "stock::refill");
+    assert_eq!(of_audit.count(), 1, "{items:?}");
+
+    let after_last = |run: &mut Observed| {
+        run.after_last = Some(Step {
+            calls: vec!["audit::record".into()],
+            engine: vec![to_nobody("ghost::run", "stock::reserve")],
+            ..Step::default()
+        });
+    };
+    let last = added_calls(after_last, refill).await;
+    assert_eq!(last, ["audit::record", "ghost::run"]);
+    // The SDK names this one.
+    assert_eq!(added_calls(after_last, reserve).await, ["ghost::run"]);
+}
+
+/// A loop of the worker calls a function that no worker of the run has: the case that runs then
+/// tells nothing. No function gets the item, and none is `confirmed`.
+#[tokio::test]
+async fn a_call_of_the_background_to_nobody_is_of_no_function() {
+    fn in_a_case(run: &mut Observed) {
+        let mut call = to_nobody("ghost::run", "");
+        call.caller_function = None;
+        run.runs.last_mut().expect("a case").step.engine = vec![call];
+    }
+    fn also_at_the_start(run: &mut Observed) {
+        in_a_case(run);
+        let call = run.runs.last().expect("a case").step.engine[0].clone();
+        run.start.step.engine.push(call);
+    }
+    let (before, _) = graded(|_| {}).await;
+    let confirmed = ("stock::refill".to_string(), "confirmed".to_string());
+    assert!(before.contains(&confirmed));
+
+    // The function of the case can be the one: it has the item.
+    let refill = "stock::refill";
+    assert_eq!(added_calls(in_a_case, refill).await, ["ghost::run"]);
+
+    assert_eq!(added_calls(also_at_the_start, refill).await, [""; 0]);
+    let (after, result) = graded(also_at_the_start).await;
+    assert!(
+        after.iter().all(|(_, grade)| grade != "confirmed"),
+        "{after:?}"
+    );
+    let warnings = result["warnings"].as_array().expect("warnings");
+    let of_ghost = warnings.iter().filter_map(Value::as_str);
+    let of_ghost: Vec<&str> = of_ghost
+        .filter(|text| text.contains("ghost::run"))
+        .collect();
+    assert_eq!(of_ghost.len(), 1, "{warnings:?}");
+
+    // The engine refused the call of the case: the call counts for the start, with a warning.
+    let (_, result) = graded(|run| {
+        refused_in_a_refused_step(run);
+        in_a_case(run);
+    })
+    .await;
+    let warnings = result["warnings"].as_array().expect("warnings");
+    let of_ghost = warnings.iter().filter_map(Value::as_str);
+    let of_ghost: Vec<&str> = of_ghost
+        .filter(|text| text.contains("ghost::run"))
+        .collect();
+    assert_eq!(of_ghost.len(), 1, "{warnings:?}");
+    assert!(of_ghost[0].contains("counts for the start"), "{of_ghost:?}");
+}
+
+/// `FORBIDDEN` can be the answer of the worker: a call in such a step can be of the function, so
+/// it is not `confirmed`. With no call, the step changes no grade.
+#[tokio::test]
+async fn a_call_in_a_refused_step_keeps_its_function_from_confirmed() {
+    fn refused(run: &mut Observed) {
+        let detail = serde_json::json!({ "private": true });
+        let detail = serde_json::from_value(detail).expect("a detail");
+        run.catalog.insert("stock::refill".into(), detail);
+        for run in &mut run.runs {
+            if run.function == "stock::refill" {
+                run.step = Step {
+                    refused: true,
+                    snapshot: run.step.snapshot.take(),
+                    ..Step::default()
+                };
+            }
+        }
+    }
+    fn last(run: &mut Observed) -> &mut Step {
+        refused(run);
+        &mut run.runs.last_mut().expect("a case").step
+    }
+    let grade_of = |grades: Vec<(String, String)>, id: &str| {
+        let found = grades.into_iter().find(|(function, _)| function == id);
+        found.expect("the function").1
+    };
+    let (quiet, _) = graded(refused).await;
+    assert_eq!(grade_of(quiet, "stock::refill"), "confirmed");
+
+    let to_worker = |run: &mut Observed| last(run).calls = vec!["audit::record".into()];
+    let to_nobody = |run: &mut Observed| {
+        let mut call = to_nobody("audit::record", "");
+        call.caller_function = None;
+        last(run).engine = vec![call];
+    };
+    for change in [to_worker, to_nobody] {
+        let (grades, result) = graded(change).await;
+        assert_eq!(grade_of(grades, "stock::refill"), "declared");
+        let warnings = result["warnings"].as_array().expect("warnings");
+        let about: Vec<&str> = warnings
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|text| text.contains("a call audit::record"))
+            .collect();
+        let [warning] = about[..] else {
+            panic!("one warning: {warnings:?}")
+        };
+        assert!(warning.starts_with("stock::refill, case"), "{warning}");
+        assert!(
+            warning.ends_with("At most declared: stock::refill."),
+            "{warning}"
+        );
+    }
+}
+
+/// `compose::status` in a function: refused with no mock, so a warning and no item; an answer of
+/// a mock is a call as each other.
+#[tokio::test]
+async fn a_call_of_the_compose_daemon_is_refused_or_mocked() {
+    fn refused(run: &mut Observed) {
+        refused_call(run, "compose::status");
+        for run in &mut run.runs {
+            if run.function == "stock::refill" {
+                let call = to_nobody("compose::status", "stock::refill");
+                run.step.engine = vec![call];
+            }
+        }
+    }
+    let (grades, result) = graded(refused).await;
+    assert!(grades.contains(&("stock::refill".into(), "declared".into())));
+    assert_eq!(result["errors"], serde_json::json!([]));
+    assert_eq!(added_calls(refused, "stock::refill").await, [""; 0]);
+
+    let mocked = |run: &mut Observed| {
+        for run in &mut run.runs {
+            if run.function == "stock::refill" {
+                run.step.calls = vec!["compose::status".into()];
+                run.step.not_own = run.step.calls.clone();
+                run.step.mocked = run.step.calls.clone();
+            }
+        }
+    };
+    let (_, result) = graded(mocked).await;
+    assert_eq!(result["errors"], serde_json::json!([]));
+    let calls = added_calls(mocked, "stock::refill").await;
+    assert_eq!(calls, ["compose::status"]);
+}
+
+/// A call that controls the check, and a caller that no worker of the run explains, are an
+/// ERROR of each function.
+#[tokio::test]
+async fn a_call_that_controls_the_check_or_an_unknown_caller_leaves_no_grade() {
+    for (change, named) in [
+        (
+            (|run| refused_call(run, "engine::calls::set")) as fn(&mut Observed),
+            "engine::calls::set",
+        ),
+        (
+            |run| {
+                let stranger = serde_json::json!({ "worker": "ghost", "function_id": "a::b" });
+                run.refusals
+                    .strangers
+                    .push(serde_json::from_value(stranger).expect("a stranger"));
+            },
+            "`ghost`",
+        ),
+    ] {
+        let (grades, result) = graded(change).await;
+        assert!(!grades.is_empty() && grades.iter().all(|(_, grade)| grade == "unknown"));
+        let errors = result["errors"].as_array().expect("errors");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].as_str().is_some_and(|text| text.contains(named)));
+    }
 }
 
 #[tokio::test]

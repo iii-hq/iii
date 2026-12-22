@@ -503,7 +503,7 @@ What a step sees belongs to the function of its case, with these rules:
 
 | Step                                                                                                    | Where it goes                                                                                      |
 | ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| The engine refused the call of the case: `FORBIDDEN` for a private function, so its handler did not run | The start of the worker, not the function. `interface.json` does not list the start. A type of the start or of the function can explain what it saw, each step by itself. A warning names each thing. |
+| The call of the case of a private function ended with `FORBIDDEN`: the engine refused it, so its handler did not run | The start of the worker, not the function. `interface.json` does not list the start. A type of the start or of the function can explain what it saw, each step by itself. A warning names each thing, and the function is at most `declared`: a worker can answer `FORBIDDEN` too. |
 | A call that has another function of the worker as its `caller.function_id`                              | Also that function. The function of the case keeps the call. The copy does not stop the ERROR of a line that did not run. |
 | A call with no `caller.function_id`                                                                     | The function of the case, or the start.                                                            |
 
@@ -617,7 +617,8 @@ The items of a called function come from the first of these:
 | A function that no file has, or an entry with `effects: null`                                      | `{ "kind": "unknown", "function": "<id>", "from": { "function": "<id>", "grade": "unknown" } }`                                              |
 
 A function of the worker is one that it registered in the run. A case that runs a function of
-another worker does not make it one. When more than one file has the function, the check uses the
+another worker does not make it one, and one that the worker released and another worker has is no
+more one. When more than one file has the function, the check uses the
 file of the worker that registered it in the run. When the run does not show that worker, the check
 gives a warning and uses no file: the function gets the `unknown` item.
 
@@ -638,7 +639,7 @@ does not open. A function of the engine is one that no worker of the run registe
 | Source                                                                                                 | What the check reads                                            |
 | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------- |
 | An own `call` item of a function in the `interface.json` that the check writes                         | The called function. An item has no namespace and no payload.   |
-| The record of the run: a call of the worker under test, not through an observer, that no mock answered | The function, its namespace, and the names in the payload       |
+| The record of the run: a call of the worker under test, or of an observer that it made, that no mock answered | The function, its namespace, and the names in the payload       |
 
 | Called function                                                                                     | Warning                                                                                           |
 | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
@@ -673,12 +674,85 @@ orders::create calls engine::observers::list with the function `billing::event`:
 orders (outside a function) calls configuration::list: a sealed worker cannot call it (FORBIDDEN at run time).
 ```
 
-The warning changes no grade and no byte of `interface.json`. The record of the run makes no item
-for a function of the engine. The check asks the engine only about the functions that the seal
+The warning changes no grade and no byte of `interface.json`. The engine of the check refuses most of
+these calls too. Such a call does not get this warning: it has the ERROR or the warning of
+[What a worker of a check can reach](#what-a-worker-of-a-check-can-reach), which lowers the grade and
+says if a seal opens the function. The record of the run makes no item for a function of the engine. The check asks the engine only about the functions that the seal
 refuses, one function at a time. When the engine does not describe a function of the run only, the
 check gives one warning that names it, in place of the warnings of that function. With `verify`, the
 relink gives no such warning: with no engine, it cannot tell a function of the engine from a
 function of a worker whose `interface.json` it did not read.
+
+## What a worker of a check can reach
+
+The engine of a check has two listeners on `127.0.0.1`. Each one refuses a connection with no
+token of its own with HTTP 401. Each token is new for each check.
+
+```text
+the check's client, the sandbox adapter ── token of the check ──► main listener: controls the check
+a worker, in its VM or jail             ── token of that worker ► listener of the workers
+     the network policy opens only this port                       └► the name is the token's
+```
+
+| Item | Rule |
+| --- | --- |
+| The token of a worker | The check gives it in `III_TOKEN` at the start of the worker, in the place of one that `environment` or `env` of `cases.json` gives. The iii SDKs send it on each connection, from 0.24.6. |
+| The name of a worker | The one of its token. A connection of the worker with another name, or with no name, is the same worker: its calls and its functions count for that worker. The name of another worker of the run is refused. |
+
+A worker can call the functions that a seal opens (see
+[Calls that a seal refuses](#calls-that-a-seal-refuses)), and these:
+
+| Function | Condition |
+| --- | --- |
+| A function that a worker of the run registered | |
+| An id that nothing has | A mock answers it, or it is `function_not_found`. |
+| A function that has a mock in the case, not of `engine::*` | The mock answers, also for a function that is closed. The run of the case without its mocks gets the refusal. |
+| `engine::workers::info` | |
+| `configuration::register`, `configuration::schema` | With the `id` of its own entry. |
+| `engine::on-functions-changed`, `engine::on-workers-changed` | It can observe them, not call them. |
+
+The engine refuses each other function that it hosts with `FORBIDDEN`: `sandbox::*`,
+`engine::calls::*`, `engine::fx::*`, the functions of the sandbox adapter, `configuration::*` of
+another entry, and a function that a later engine adds. It refuses `compose::*` too: no Compose daemon
+is on the engine of a check. It also refuses an HTTP function: the engine
+calls its URL from outside the VM, where the check does not see it. A worker registers no id
+`engine::*` but the ones of the queue (`engine::queue::enqueue` and the four that read topics).
+Only that registration fails (`FUNCTION_NAMESPACE_CONFLICT`): the other functions of the worker
+stay. A `${VAR}` reference expands only when the `config_override` of the worker has the same string
+at the same place. The engine refuses a `configuration::set` or an `initial_value` with another
+reference, and each read that has to expand one, such as one from the `config` of `cases.json`.
+
+The check reports each refusal, and each function keeps at most the grade in this table:
+
+| Refused | Result |
+| --- | --- |
+| A call or an observer that controls the check: `engine::calls::*`, `engine::fx::*`, `sandbox::network::*`, a function of the adapter | An ERROR of each function of the worker: `unknown`. |
+| The name of another worker, another namespace, or the registration of an id of the engine, of `sandbox::*`, of the adapter or of `compose::*` | The same. |
+| A function id that another worker of the run has | When one of the two is the worker under test, an ERROR of each function, with the name of the worker that has the id. Else a warning. |
+| An HTTP function, or an id `<name>::adapter::*` or `<name>::worker::*` | An ERROR of that function. |
+| Any other call or observer, such as `compose::status` | A warning. The function of the case that ran, each function that ran before it, and the one that the SDK names as the caller, are at most `declared`: a handler can go on after its answer. Outside a case, each function is. A case of a private function, whose call the engine refuses, is outside a case here. |
+| More than 1000 different refusals of one worker | An ERROR of each function. |
+| The same by another worker of the run | A warning that names the worker. |
+| A connection with no token | A warning. |
+| A call or a registration in the record that no token explains | An ERROR of each function, with the name that the connection gave. |
+
+### What the record shows
+
+The engine records what each worker does through it. Each event that the worker under test caused has
+one of these explanations, or it lowers a grade:
+
+| Event | Explanation | With no explanation |
+| --- | --- | --- |
+| A call | A function that the worker had at that time, an open function of the engine, or a mock. | A `call` item of the function of the case, and of the caller that the SDK names. Also when nobody has the function. |
+| A call to a function that nobody has, in no function of the worker, at its start and while the cases run | None: a loop of the worker makes it, and the case that runs then tells nothing. | A warning, and each function is at most `declared`. With the worker that has the function in the run, the call is as any other. |
+| A call of an observer that the worker made, also when the engine or another worker sends it | The same. | The same: the item is also of the observed function when the worker has it. |
+| A call of an observer that another worker made | That worker made it. | |
+| An observer that the worker makes while the cases run | The scan finds it in the code, on a line that ran until then. The report shows it, and `interface.json` does not list it. | A warning, and the functions that ran until then are at most `declared`. |
+| A function that the worker registers, or has no more, while the cases run | None. | The same. |
+| An event of a kind that this version does not know | None. | An ERROR of each function. |
+
+What a worker registers, releases or observes before the first case is of its start, which
+`interface.json` does not list. A call after the last case is of the last function.
 
 ## The compose run
 
@@ -891,7 +965,7 @@ or the `GOFLAGS` of the host: give build tags in [`build`](#build).
 | Key      | Type   | Required | Description                                                                                                                                                                              |
 | -------- | ------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `env`    | object | no       | Env of the worker under test, over its compose env. Each value is sent as text: a text as it is, another value as Python's `str()` of it (`true` as `True`, `[1, null]` as `[1, None]`). |
-| `config` | object | no       | Configuration of the worker under test, merged over its `config_override`.                                                                                                               |
+| `config` | object | no       | Configuration of the worker under test, merged over its `config_override`. It has no `${VAR}` reference of its own.                                                                                                               |
 | `cases`  | array  | yes      | The cases, run in file order, grouped by function.                                                                                                                                       |
 
 The place of an effect type that names an env or configuration key comes from the compose value of
@@ -1051,15 +1125,14 @@ environment only.
 | The build of a Rust worker, in the builder VM                   | The names of the row **Env** of [Rust builds](#rust-builds).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | The build of a Go worker, on the host                           | The same names; `PATH`, `HOME`, `USER`, `LOGNAME`, `TMPDIR`, `TMP`, `TEMP`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `LD_LIBRARY_PATH`, `DYLD_LIBRARY_PATH`, `DYLD_FALLBACK_LIBRARY_PATH`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NIX_SSL_CERT_FILE`, `RUST_LOG`; and the settings of Go: `GOAMD64`, `GOARM64`, `GOCACHE`, `GODEBUG`, `GOENV`, `GOEXPERIMENT`, `GOFIPS140`, `GOGC`, `GOINSECURE`, `GOMAXPROCS`, `GOMEMLIMIT`, `GOMODCACHE`, `GONOPROXY`, `GONOSUMDB`, `GOPATH`, `GOPRIVATE`, `GOPROXY`, `GOROOT`, `GOSUMDB`, `GOTMPDIR`, `GOTOOLCHAIN`, `GOVCS`. |
 | The VM of a worker: its install, its start, its coverage        | None. It gets the `environment` of its container, the `env` of its `cases.json`, and the variables of iii.                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| The engine of the check                                         | The places and the log level of the row above (`PATH` to `RUST_LOG`), `RUST_BACKTRACE`, `LANG`, `LC_*`, `TZ`, and each variable that the `config_override` of a worker of the run references (`${NAME}`). A reference to another variable, such as one in the `config` of a `cases.json` or in a default of a worker, gets its own default (`${NAME:default}`) or has no value: then `configuration::get` fails with `EXPAND_FAILED`, and the worker gets no part of that configuration.                                                                                 |
+| The engine of the check                                         | The places and the log level of the row above (`PATH` to `RUST_LOG`), `RUST_BACKTRACE`, `LANG`, `LC_*`, `TZ`, and each variable that the `config_override` of a worker of the run references (`${NAME}`). A reference with no value and no default makes `configuration::get` fail with `EXPAND_FAILED`, and one that the `config_override` does not have with `FORBIDDEN` (see [What a worker of a check can reach](#what-a-worker-of-a-check-can-reach)): the worker gets no part of that configuration.                                                                                 |
 | The sandbox adapter                                             | All, but the credentials of the registry and the `III_*` names of a worker. It passes none to a VM.                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `go tool covdata`, on the host, for the coverage of a Go worker | All. It runs no code of a worker.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 
-When the configuration of a worker has a reference with no value and no default, the check names the
+When the configuration of a worker has a reference that does not expand, the check names the
 variable, its key, and where it is written: `cases.json`, the `config_override`, or a default of the
 worker. It is a WARNING, and it is in the message of `FX_WORKER_NOT_UP`. For a reference in
-`cases.json`, write a value or `${NAME:default}` there, or put the reference in the
-`config_override` of the compose file.
+`cases.json`, write a value there, or put the reference in the `config_override` of the compose file.
 
 When a Rust or Go build fails and its log names a variable that the daemon has and the build did
 not get, `FX_BUILD_FAILED` gives the name and how to add it. It never gives the value.
@@ -1206,3 +1279,8 @@ panic, and a failure before the first log remove the check's folder.
 | The options of the root step that read files of the user (`--trust-dev-key`, `--trust-key`, `--trust-build`)                                                                                                                                                                        | The door finds the `SUDO_USER` account with a static musl libc: it reads `/etc/passwd` and `/etc/group`, then asks `nscd`, and it loads no NSS module. An LDAP or SSSD account needs `nscd` with its passwd and group caches on; without it, `install` refuses with `SUDO_USER <name> has no passwd entry`. The dev key file must be owned by that user, with no group or other permission bits. A `--trust-key` or `--trust-build` file must be owned by that user or by root.                                                                                                                        |
 | A jail maps one user: the upload unpacks as the user of the guest                                                                                                                                                                                                                   | An install step that changes the owner of a file fails in a jail, and not in a VM.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | Windows and Intel Macs                                                                                                                                                                                                                                                              | `FX_NO_SANDBOX`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| The token of a worker is in the environment of its processes. The token of the check is in the environment of the sandbox adapter | Another program of the same user on the host can read `/proc/<pid>/environ` and connect to the engine of a check that runs. A VM or a jail cannot. |
+| A worker that connects in a namespace other than `default` | The engine of the check refuses it: `FX_WORKER_NOT_UP`, with the namespace. |
+| A worker with an iii SDK older than 0.24.6 | It sends no token, and the engine of the check refuses it: `FX_WORKER_NOT_UP`. |
+| Two workers of the run with one `config_name` | The engine of the check refuses the second one: `FX_ENGINE_FAILED`. |
+| A worker or a `config_name` with the name `sandbox-libkrun` or `iii-fx-check` | The names of the check itself: `FX_BAD_REQUEST`. |

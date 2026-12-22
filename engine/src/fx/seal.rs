@@ -30,6 +30,9 @@ mod binding;
 pub(crate) mod breach;
 #[cfg(test)]
 mod breach_tests;
+pub(crate) mod check;
+#[cfg(test)]
+mod check_tests;
 pub(crate) mod denials;
 pub mod listener;
 #[cfg(test)]
@@ -61,6 +64,8 @@ use crate::observer::events::CONFIGURATION_ON_UPDATED;
 use crate::protocol::{DEFAULT_NAMESPACE, ErrorBody};
 
 const ARM_DEADLINE: Duration = Duration::from_millis(SEAL_ARM_DEADLINE_MS);
+/// Longer than any check: its engine ends first.
+const CHECK_ARMED: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// The prefix of the Compose daemon's functions. A sealed connection never reaches them.
 const COMPOSE_PREFIX: &str = "compose::";
@@ -88,6 +93,7 @@ pub(crate) use iii_sandbox_contract::SEALED_ENGINE_FUNCTIONS;
 use iii_sandbox_contract::SEALED_OWN_CONFIGURATION_CALLS as OWN_CONFIGURATION_CALLS;
 use iii_sandbox_contract::SEALED_OWN_FUNCTION_CALLS as OWN_FUNCTION_CALLS;
 const CONFIGURATION_ENSURE: &str = "configuration::ensure";
+const CONFIGURATION_REGISTER: &str = "configuration::register";
 const CONFIGURATION_SET: &str = "configuration::set";
 
 /// What a bound connection carries: the run it belongs to and the operator's fx.
@@ -103,6 +109,8 @@ pub struct SealBond {
     /// The references of the operator's `config_override`: the only ones a read of the entry
     /// by the connection expands. Empty: none expands.
     pub config_references: std::collections::HashSet<iii_sandbox_contract::ConfigReference>,
+    /// A worker of a run of `fx::check` ([`check`]), not a sealed run.
+    pub check: bool,
     /// The operator's `config_override`, which each answer to the connection holds.
     pub config_override: Option<iii_sandbox_contract::ConfigOverride>,
 }
@@ -118,7 +126,10 @@ impl SealBond {
         function_id: &str,
         data: &Value,
     ) -> bool {
-        OWN_CONFIGURATION_CALLS.contains(&function_id)
+        let opened = OWN_CONFIGURATION_CALLS.contains(&function_id)
+            || self.check
+                && iii_sandbox_contract::CHECK_OWN_CONFIGURATION_CALLS.contains(&function_id);
+        opened
             && namespace.unwrap_or(DEFAULT_NAMESPACE) == DEFAULT_NAMESPACE
             && self
                 .config_name
@@ -126,11 +137,11 @@ impl SealBond {
                 .is_some_and(|name| data.get("id").and_then(Value::as_str) == Some(name))
     }
 
-    /// Whether `data` is a `configuration::ensure` whose `initial_value` holds a `${VAR}`
-    /// reference. A sealed guest never seeds one: a read of its entry would fill it from
-    /// the engine's environment.
+    /// Whether `data` is a `configuration::ensure` or a `configuration::register` whose
+    /// `initial_value` holds a `${VAR}` reference. A sealed guest never seeds one: a read of
+    /// its entry would fill it from the engine's environment.
     pub(crate) fn seeds_placeholder(function_id: &str, data: &Value) -> bool {
-        function_id == CONFIGURATION_ENSURE
+        (function_id == CONFIGURATION_ENSURE || function_id == CONFIGURATION_REGISTER)
             && data
                 .get("initial_value")
                 .is_some_and(crate::workers::configuration::store::holds_placeholder)
@@ -253,6 +264,9 @@ pub struct SealRegistry {
     pub(crate) breaches: breach::BreachBook,
     /// The refusals logged lately, to log each once per window.
     denials: denials::Denials,
+    /// The engine of `fx::check` only: the token of the check's own connections.
+    check_token: OnceLock<TokenHash>,
+    refused_connections: std::sync::atomic::AtomicUsize,
 }
 
 impl SealRegistry {
@@ -537,7 +551,9 @@ impl SealRegistry {
             let old = binding.token_hash.clone();
             bindings.by_token.remove(&old);
         }
-        let deadline = now + ARM_DEADLINE;
+        // A worker of a check stays armed until its engine ends.
+        let check = arming.bond.check;
+        let deadline = now + if check { CHECK_ARMED } else { ARM_DEADLINE };
         bindings
             .by_token
             .insert(arming.token_hash.clone(), key.clone());
@@ -550,7 +566,7 @@ impl SealRegistry {
                     close,
                     ..Outcome::state(SealState::Armed)
                 },
-                Some(deadline),
+                (!check).then_some(deadline),
             )),
             sync,
         )
@@ -710,7 +726,10 @@ pub(crate) struct ConfigurationCaller {
 /// the queue's consumer runs it later, maybe after the run ends, with no caller the
 /// configuration worker can check. The seal opens a write by a call only.
 pub(crate) fn queues_own_write(function_id: &str, queued: bool) -> bool {
-    queued && (function_id == CONFIGURATION_SET || function_id == CONFIGURATION_ENSURE)
+    queued
+        && (function_id == CONFIGURATION_SET
+            || function_id == CONFIGURATION_ENSURE
+            || function_id == CONFIGURATION_REGISTER)
 }
 
 impl Engine {
@@ -730,6 +749,9 @@ impl Engine {
         let namespace = requested_ns.unwrap_or(DEFAULT_NAMESPACE);
         if SEALED_ENGINE_FUNCTIONS.contains(&function_id) {
             return namespace == DEFAULT_NAMESPACE;
+        }
+        if bond.check {
+            return self.check_allows(bond, namespace, function_id);
         }
         let owned = |id: &str| {
             self.function_owners
@@ -849,6 +871,7 @@ impl Engine {
     ) -> bool {
         session.fx_seal.as_ref().is_some_and(|bond| {
             self.sealed_observes_own_configuration(bond, namespace, function_id)
+                || self.check_observes(bond, namespace, function_id)
         }) || self.is_function_allowed(session, Some(namespace), function_id)
     }
 
@@ -920,6 +943,16 @@ impl Engine {
             Some(DEFAULT_NAMESPACE),
             "configuration::get",
             "configuration reference",
+        );
+        self.record_refusal(
+            &bond,
+            check::Refusal {
+                action: crate::workers::calls_record::RefusedAction::Call,
+                namespace: None,
+                function_id: "configuration::get",
+                by: None,
+                id: bond.config_name.as_deref(),
+            },
         );
         let path = if unlisted.path.is_empty() {
             "the whole value".to_owned()
@@ -1178,6 +1211,12 @@ impl Engine {
                 "namespace and worker must not be blank",
             ));
         }
+        if request.check != self.fx_seal.is_check() {
+            return Err(ErrorBody::new(
+                FX_SEAL_INVALID,
+                "the engine of an fx::check arms the workers of the check, and no other engine does",
+            ));
+        }
         // The guest registers under this name, cleaned as every worker name is.
         if crate::workers::engine_fn::sanitize_worker_text(request.worker.clone()).as_deref()
             != Some(request.worker.as_str())
@@ -1235,6 +1274,7 @@ impl Engine {
                 fx,
                 config_name: request.config_name,
                 config_references: config_references.into_iter().collect(),
+                check: request.check,
                 config_override: request.config_override,
             }),
             token_hash: request.token_hash,

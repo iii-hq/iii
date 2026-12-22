@@ -45,13 +45,17 @@ use super::build;
 use super::builder::VM_ENV;
 use super::clients::Alias;
 use super::error::FxError;
-use super::gate::{Body, Payload};
+use super::gate::{Body, Payload, Token};
 use super::mocks::FileMock;
 use super::run::FileChange;
 use super::stack::{Flows, NetworkReader, Stack, flows_of};
 
 /// The folder of the check in the VM. The disk listing skips it.
 pub const STATE: &str = "/run/.iii-fx";
+/// The token of a worker for the engine: its SDK sends it on each connection.
+const TOKEN_ENV: &str = "III_TOKEN";
+/// Where the start of a worker reads the token, once.
+const TOKEN_FILE: &str = "/run/.iii-fx/token";
 /// The folder of the worker in the VM.
 pub const WORK: &str = "/work";
 
@@ -289,11 +293,8 @@ impl Vm {
                 sandbox_error(format!("an exec in the VM of `{}`: {error}", self.name))
             })?;
         let text = |key: &str| {
-            reply
-                .get(key)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string()
+            let text = reply.get(key).and_then(Value::as_str).unwrap_or_default();
+            stack.hide(text.to_string())
         };
         Ok(Exec {
             code: reply
@@ -615,13 +616,16 @@ impl Vm {
         })
     }
 
-    /// Starts the worker in `/work`, its output in `worker.log`.
+    /// Starts the worker in `/work` with its token, its output in `worker.log`. The token goes
+    /// in a file: an exec has its script in the arguments of a process and in the record.
     pub async fn start(
         &self,
         stack: &Stack,
         env: &[(String, String)],
+        token: &Token,
         command: &str,
     ) -> Result<(), FxError> {
+        self.write(stack, TOKEN_FILE, Payload::token(token)).await?;
         self.must(
             stack,
             &start_script(env, command),
@@ -646,7 +650,7 @@ impl Vm {
     pub async fn flows(&mut self, stack: &Stack) -> Result<Flows, FxError> {
         tokio::time::sleep(FLOW_DELAY).await;
         let events = self.network.read(stack.client()).await?;
-        Ok(flows_of(&events, stack.port()))
+        Ok(flows_of(&events, stack.guest_port()))
     }
 
     /// The last lines of the worker's output.
@@ -985,14 +989,17 @@ fn failure(what: &str, worker: &str, done: &Exec) -> FxError {
     ))
 }
 
-/// The start of a worker: in `/work`, with its env, apart from the exec.
+/// The start of a worker: in `/work`, with its token and its env, apart from the exec.
 pub fn start_script(env: &[(String, String)], command: &str) -> String {
     let pairs: Vec<String> = env
         .iter()
+        // The one of the check, not one that the compose file or a case gives.
+        .filter(|(key, _)| key != TOKEN_ENV)
         .map(|(key, value)| quote(&format!("{key}={value}")))
         .collect();
     format!(
-        "cd {WORK} && env {} nohup sh -c {} > {STATE}/worker.log 2>&1 < /dev/null &",
+        "{TOKEN_ENV}=\"$(cat {TOKEN_FILE})\" && rm -f {TOKEN_FILE} && export {TOKEN_ENV} || exit 1\n\
+         cd {WORK} && env {} nohup sh -c {} > {STATE}/worker.log 2>&1 < /dev/null &",
         pairs.join(" "),
         quote(command)
     )
@@ -1042,10 +1049,12 @@ mod tests {
         let env = vec![
             ("III_URL".to_string(), "ws://100.96.0.1:4000".to_string()),
             ("NOTE".to_string(), "it's $HOME".to_string()),
+            ("III_TOKEN".to_string(), "of-another-engine".to_string()),
         ];
         assert_eq!(
             start_script(&env, "python worker.py --name 'a b'"),
-            "cd /work && env 'III_URL=ws://100.96.0.1:4000' 'NOTE=it'\\''s $HOME' nohup sh -c \
+            "III_TOKEN=\"$(cat /run/.iii-fx/token)\" && rm -f /run/.iii-fx/token && \
+             export III_TOKEN || exit 1\ncd /work && env 'III_URL=ws://100.96.0.1:4000' 'NOTE=it'\\''s $HOME' nohup sh -c \
              'python worker.py --name '\\''a b'\\''' > /run/.iii-fx/worker.log 2>&1 < /dev/null &"
         );
     }
@@ -1053,9 +1062,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_start_runs_in_sh() {
-        let script = start_script(&[("A".into(), "x y".into())], "echo \"$A\" > out");
+        let script = start_script(
+            &[("A".into(), "x y".into())],
+            "echo \"$A $III_TOKEN\" > out",
+        );
         let dir = tempfile::tempdir().expect("dir");
+        let token = dir.path().join("token");
+        std::fs::write(&token, "secret").expect("the token");
         let local = script
+            .replace("/run/.iii-fx/token", &token.display().to_string())
             .replace("cd /work", &format!("cd {}", dir.path().display()))
             .replace("/run/.iii-fx/worker.log", "/dev/null");
         let local = local.strip_suffix(" &").expect("in the background");
@@ -1065,7 +1080,8 @@ mod tests {
             .expect("sh");
         assert!(status.success());
         let out = std::fs::read_to_string(dir.path().join("out")).expect("out");
-        assert_eq!(out, "x y\n");
+        assert_eq!(out, "x y secret\n");
+        assert!(!token.exists(), "read once");
     }
 
     /// A jail maps one uid: a tar that keeps the owners of the archive fails

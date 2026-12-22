@@ -25,6 +25,7 @@ fn registered(n: u64) -> CallEvent {
         function_id: format!("f{n}"),
         worker: "w".into(),
         owner_id: None,
+        proof: None,
     })
 }
 
@@ -130,6 +131,7 @@ fn a_reply_holds_one_page_of_events_and_next_goes_on_from_it() {
             function_id: big.clone(),
             worker: "w".into(),
             owner_id: None,
+            proof: None,
         }));
     }
 
@@ -163,6 +165,7 @@ fn an_event_bigger_than_a_page_comes_alone() {
         function_id: "x".repeat(MAX_PAGE_BYTES + 1),
         worker: "w".into(),
         owner_id: None,
+        proof: None,
     }));
     record.record(registered(2));
 
@@ -553,6 +556,7 @@ async fn a_mock_answers_a_call_of_a_worker_and_the_record_has_it() {
         call.caller,
         Caller {
             worker: "shop".into(),
+            proof: None,
             function_id: Some("shop::checkout".into()),
             invocation_id: Some("inv-0".into()),
         }
@@ -834,9 +838,15 @@ async fn a_function_the_engine_takes_over_is_recorded_as_refused() {
         json!({}),
     );
 
-    let CallEvent::Rejected(rejected) = &engine.calls.events(0).events[1] else {
-        panic!("expected a refusal");
+    let [
+        _,
+        CallEvent::Release(released),
+        CallEvent::Rejected(rejected),
+    ] = &engine.calls.events(0).events[..]
+    else {
+        panic!("expected a release and a refusal");
     };
+    assert_eq!(released.function_id, "stream::on-change");
     assert_eq!(
         (
             rejected.worker.as_str(),

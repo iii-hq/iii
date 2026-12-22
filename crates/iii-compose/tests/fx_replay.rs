@@ -616,8 +616,8 @@ impl Driver for Undescribed {
         self.replay.refused().await
     }
 
-    fn engine_left(&mut self) -> Vec<EngineCall> {
-        self.replay.engine_left()
+    fn after_last(&mut self) -> Step {
+        self.replay.after_last()
     }
 
     async fn hosted(&mut self, functions: &BTreeSet<String>) -> Result<BTreeSet<String>, RunError> {

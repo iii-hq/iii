@@ -15,8 +15,9 @@
 //!   └─ nothing ─────────────────────────────────────────────► the VM of a worker
 //! ```
 //!
-//! The engine fills a `${VAR}` of a configuration from its own environment, and a worker of the
-//! run can write a configuration: so it has only what the compose file references.
+//! The engine fills a `${VAR}` of a configuration from its own environment: so it has only what
+//! the compose file references, and it expands for a worker only the references of its own
+//! `config_override`.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;

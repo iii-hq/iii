@@ -1,0 +1,740 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+use std::time::Duration;
+
+use iii_sandbox_contract::{
+    CHECK_ENGINE_EVENTS, CHECK_ENGINE_FUNCTIONS, FX_SEAL_INVALID, SEAL_CONTROL_FUNCTIONS,
+    SEALED_ENGINE_FUNCTIONS, SealBoundary, SealState,
+};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use super::testing::{self, TestSeal};
+use super::*;
+use crate::engine::Outbound;
+use crate::protocol::{FORBIDDEN, Message};
+use crate::worker_connections::WorkerConnection;
+use crate::workers::calls_record::{CallEvent, Host, Proof, Refused, RefusedAction};
+use crate::workers::observability::metrics::ensure_default_meter;
+
+type Frames = mpsc::Receiver<Outbound>;
+
+/// The engine of a check, with its record on.
+fn engine() -> Arc<Engine> {
+    ensure_default_meter();
+    let engine = Engine::new();
+    testing::enable_check(&engine);
+    engine.calls.turn_on();
+    Arc::new(engine)
+}
+
+/// The engine hosts `id`, as a builtin does.
+fn host(engine: &Engine, id: &str) {
+    std::mem::forget(crate::observer::events::test_support::capture(engine, id));
+}
+
+/// A connection of the check itself, such as its adapter.
+async fn check_client(engine: &Engine) -> WorkerConnection {
+    let (tx, _rx) = mpsc::channel(32);
+    let mut worker = WorkerConnection::new(tx);
+    worker.fx_check_client = true;
+    engine.worker_registry.register_worker(worker.clone());
+    engine.begin_namespace_resolution(&worker);
+    engine
+        .resolve_connection_namespace(&worker, "default")
+        .await;
+    worker
+}
+
+async fn register(engine: &Engine, worker: &WorkerConnection, id: &str) {
+    let message = json!({"type": "registerfunction", "id": id});
+    let message: Message = serde_json::from_value(message).unwrap();
+    engine.router_msg(worker, &message).await.unwrap();
+}
+
+/// The code of the answer to a call, made by the handler of `by`.
+async fn call(
+    engine: &Engine,
+    (worker, rx): &mut (WorkerConnection, Frames),
+    function_id: &str,
+    data: Value,
+    by: Option<&str>,
+) -> Option<String> {
+    let invocation_id = Uuid::new_v4();
+    let mut message = json!({
+        "type": "invokefunction",
+        "invocation_id": invocation_id,
+        "function_id": function_id,
+        "data": data,
+    });
+    if let Some(by) = by {
+        message["caller"] = json!({"function_id": by});
+    }
+    let message: Message = serde_json::from_value(message).unwrap();
+    engine.router_msg(worker, &message).await.unwrap();
+    loop {
+        let outbound = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("an answer")
+            .expect("open");
+        if let Outbound::Protocol(Message::InvocationResult {
+            invocation_id: id,
+            error,
+            ..
+        }) = outbound
+            && id == invocation_id
+        {
+            return error.map(|error| error.code);
+        }
+    }
+}
+
+fn events(engine: &Engine) -> Vec<CallEvent> {
+    engine.calls.events(0).events
+}
+
+fn refusals(engine: &Engine) -> Vec<Refused> {
+    let refused = |event| match event {
+        CallEvent::Refused(refused) => Some(refused),
+        _ => None,
+    };
+    events(engine).into_iter().filter_map(refused).collect()
+}
+
+/// The ids by which a worker could change its VM, the check, or another worker.
+const CONTROL: [&str; 14] = [
+    "sandbox::create",
+    "sandbox::exec",
+    "sandbox::list",
+    "sandbox::stop",
+    "sandbox::fs::write",
+    "sandbox::network::set",
+    "sandbox::network::events",
+    "engine::calls::set",
+    "engine::calls::events",
+    "engine::fx::clear-breach",
+    "configuration::list",
+    "configuration::migrate",
+    "engine::traces::list",
+    // Of a later engine: closed too, because no list names it.
+    "engine::fx::some-new-control",
+];
+
+#[tokio::test]
+async fn only_the_engine_of_a_check_arms_the_workers_of_a_check() {
+    let check = engine();
+    let mut sealed = testing::new_seal("default", "orders", None);
+    let refused = testing::rearm(&check, &sealed).unwrap_err();
+    assert_eq!(refused.code, FX_SEAL_INVALID, "a sealed run");
+
+    let plain = Engine::new();
+    testing::enable(&plain);
+    sealed.check = true;
+    let refused = testing::rearm(&plain, &sealed).unwrap_err();
+    assert_eq!(refused.code, FX_SEAL_INVALID, "a worker of a check");
+}
+
+/// A build of a check takes minutes: the token holds. And it is no evidence of a seal.
+#[tokio::test(start_paused = true)]
+async fn a_worker_of_a_check_stays_armed_and_is_never_a_sealed_run() {
+    let engine = engine();
+    let seal = testing::arm_check(&engine, "orders");
+    let (worker, _rx) = testing::connect(&engine, &seal).await;
+    tokio::time::advance(Duration::from_secs(12 * 60 * 60)).await;
+    assert_eq!(
+        engine.fx_seal.state("default", "orders"),
+        Some(SealState::Armed)
+    );
+    let ready = engine
+        .fx_seal_ready(json!({
+            "control_token": testing::secret().as_str(),
+            "namespace": "default",
+            "worker": "orders",
+            "package": testing::package_post(),
+            "receipt": {"run": seal.run, "boundary": SealBoundary::Vm},
+        }))
+        .unwrap_err();
+    assert_eq!(ready.code, FX_SEAL_INVALID);
+    assert_eq!(engine.live_seal(&worker.id), None);
+}
+
+#[tokio::test]
+async fn a_worker_of_a_check_calls_only_what_a_list_names() {
+    let engine = engine();
+    let open: Vec<&str> = SEALED_ENGINE_FUNCTIONS
+        .iter()
+        .chain(&CHECK_ENGINE_FUNCTIONS)
+        .copied()
+        .collect();
+    for id in CONTROL.iter().chain(&SEAL_CONTROL_FUNCTIONS).chain(&open) {
+        host(&engine, id);
+    }
+    let seal = testing::arm_check(&engine, "orders");
+    let mut orders = testing::connect(&engine, &seal).await;
+    for id in CONTROL.iter().chain(&SEAL_CONTROL_FUNCTIONS) {
+        let code = call(&engine, &mut orders, id, json!({}), None).await;
+        assert_eq!(code.as_deref(), Some(FORBIDDEN), "{id}");
+    }
+    for id in open {
+        assert!(
+            engine.is_function_allowed(orders.0.session.as_ref().unwrap(), None, id),
+            "{id}"
+        );
+        assert!(
+            !engine.is_function_allowed(orders.0.session.as_ref().unwrap(), Some("x"), id)
+                || engine.functions.get_handler("x", id).is_none(),
+            "{id} only in default"
+        );
+    }
+}
+
+/// A worker reaches the functions of the other workers of the check, never those of the
+/// adapter under their own ids, and an id that nothing has (a mock can answer it).
+#[tokio::test]
+async fn a_worker_of_a_check_calls_the_functions_of_the_workers_of_the_check() {
+    let engine = engine();
+    let adapter = check_client(&engine).await;
+    register(&engine, &adapter, "some-adapter::exec").await;
+    let (stock, orders) = (
+        testing::arm_check(&engine, "stock"),
+        testing::arm_check(&engine, "orders"),
+    );
+    let stock = testing::connect(&engine, &stock).await;
+    register(&engine, &stock.0, "stock::reserve").await;
+    let (orders, _rx) = testing::connect(&engine, &orders).await;
+    let session = orders.session.as_ref().unwrap();
+    let allowed = |id| engine.is_function_allowed(session, None, id);
+    assert!(allowed("stock::reserve"));
+    assert!(allowed("shipping::quote"), "nothing has it");
+    assert!(!allowed("some-adapter::exec"));
+    assert!(!allowed("compose::update"));
+    assert!(
+        !engine.is_function_allowed(session, Some("other"), "some::id") || {
+            engine.functions.get_handler("other", "some::id").is_none()
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_worker_of_a_check_reaches_only_its_own_configuration_entry() {
+    let engine = engine();
+    for id in ["get", "ensure", "set", "register", "schema"] {
+        host(&engine, &format!("configuration::{id}"));
+    }
+    let seal = testing::arm_check(&engine, "orders");
+    let mut orders = testing::connect(&engine, &seal).await;
+    for function in ["get", "ensure", "set", "register", "schema"] {
+        let function = format!("configuration::{function}");
+        for (entry, open) in [("orders", true), ("stock", false), ("some-adapter", false)] {
+            let data = json!({"id": entry, "value": {}, "initial_value": {}});
+            let code = call(&engine, &mut orders, &function, data, None).await;
+            assert_eq!(
+                code.as_deref() != Some(FORBIDDEN),
+                open,
+                "{function} {entry}"
+            );
+        }
+    }
+    // The engine fills a `${VAR}` from its own environment.
+    for (function, key) in [
+        ("configuration::register", "initial_value"),
+        ("configuration::ensure", "initial_value"),
+        ("configuration::set", "value"),
+    ] {
+        let data = json!({"id": "orders", key: {"key": "${HOME}"}});
+        let code = call(&engine, &mut orders, function, data, None).await;
+        assert!(code.is_some(), "{function}");
+    }
+}
+
+#[tokio::test]
+async fn a_worker_of_a_check_observes_the_events_that_a_list_names() {
+    let engine = engine();
+    let seal = testing::arm_check(&engine, "orders");
+    let (orders, _rx) = testing::connect(&engine, &seal).await;
+    let session = orders.session.as_ref().unwrap();
+    for id in CHECK_ENGINE_EVENTS {
+        host(&engine, id);
+        assert!(engine.may_observe(session, "default", id), "{id}");
+        assert!(
+            !engine.is_function_allowed(session, None, id),
+            "{id}: a call"
+        );
+    }
+    for id in ["engine::on-fx-breach", "sandbox::exec"] {
+        host(&engine, id);
+        assert!(!engine.may_observe(session, "default", id), "{id}");
+    }
+}
+
+/// The record names the worker of the token on each connection, and says how it knows.
+#[tokio::test]
+async fn the_record_takes_the_worker_from_the_token() {
+    let engine = engine();
+    let seal = testing::arm_check(&engine, "orders");
+    let first = testing::connect(&engine, &seal).await;
+    register(&engine, &first.0, "orders::create").await;
+    let mut second = testing::connect(&engine, &seal).await;
+    call(&engine, &mut second, "shipping::quote", json!({}), None).await;
+
+    let mut seen = Vec::new();
+    for event in events(&engine) {
+        match event {
+            CallEvent::Register(row) => seen.push((row.worker, row.proof)),
+            CallEvent::Call(row) => seen.push((row.caller.worker, row.caller.proof)),
+            _ => {}
+        }
+    }
+    let orders = ("orders".to_owned(), Some(Proof::RunToken));
+    assert_eq!(seen, [orders.clone(), orders]);
+}
+
+/// The name that a connection gives is only shown. It is never one of another worker.
+#[tokio::test]
+async fn a_second_connection_with_another_name_is_the_same_worker() {
+    let engine = engine();
+    let module = crate::workers::engine_fn::EngineFunctionsWorker::new(engine.clone());
+    let orders = testing::arm_check(&engine, "orders");
+    testing::arm_check(&engine, "stock");
+    let name = async |seal: &TestSeal, name: Option<&str>| {
+        let (worker, _rx) = testing::connect(&engine, seal).await;
+        let input = json!({"_caller_worker_id": worker.id.to_string(), "name": name});
+        let done = module
+            .register_worker(serde_json::from_value(input).unwrap())
+            .await;
+        let done = matches!(done, crate::function::FunctionResult::Success(done) if done.success);
+        (done, engine.worker_registry.get_worker_name(&worker.id))
+    };
+    let own = Some("orders".to_owned());
+    assert_eq!(name(&orders, Some("orders")).await, (true, own.clone()));
+    assert_eq!(
+        name(&orders, Some("orders-cache")).await,
+        (true, own.clone())
+    );
+    assert_eq!(name(&orders, None).await, (true, own));
+    assert!(refusals(&engine).is_empty());
+
+    assert!(!name(&orders, Some("stock")).await.0, "another worker");
+    let [refused] = &refusals(&engine)[..] else {
+        panic!("one refusal")
+    };
+    assert_eq!(refused.action, RefusedAction::Name);
+    assert_eq!(refused.worker.as_deref(), Some("orders"));
+    assert_eq!(refused.function_id.as_deref(), Some("stock"));
+}
+
+/// Each refusal is in the record with the function that asked, and with no payload: also of
+/// the functions that the record never holds.
+#[tokio::test]
+async fn a_refusal_is_recorded_with_the_function_that_asked() {
+    let engine = engine();
+    for id in [
+        "engine::calls::set",
+        "engine::fx::seal::arm",
+        "configuration::get",
+    ] {
+        host(&engine, id);
+    }
+    let seal = testing::arm_check(&engine, "orders");
+    let mut orders = testing::connect(&engine, &seal).await;
+    let secret = json!({"id": "stock", "control_token": "guessed"});
+    for id in [
+        "engine::calls::set",
+        "engine::fx::seal::arm",
+        "configuration::get",
+    ] {
+        call(
+            &engine,
+            &mut orders,
+            id,
+            secret.clone(),
+            Some("orders::create"),
+        )
+        .await;
+    }
+    register(&engine, &orders.0, "compose::update").await;
+
+    let refused = refusals(&engine);
+    let rows: Vec<_> = refused
+        .iter()
+        .map(|row| {
+            (
+                row.action,
+                row.function_id.as_deref().unwrap(),
+                row.caller_function_id.as_deref(),
+            )
+        })
+        .collect();
+    let by = Some("orders::create");
+    assert_eq!(
+        rows,
+        [
+            (RefusedAction::Call, "engine::calls::set", by),
+            (RefusedAction::Call, "engine::fx::seal::arm", by),
+            (RefusedAction::Call, "configuration::get", by),
+            (RefusedAction::Register, "compose::update", None),
+        ]
+    );
+    assert!(
+        refused
+            .iter()
+            .all(|row| row.worker.as_deref() == Some("orders"))
+    );
+    let seal_calls = events(&engine).into_iter().filter(|event| {
+        matches!(event, CallEvent::Call(call) if call.function_id.starts_with("engine::fx"))
+    });
+    assert_eq!(seal_calls.count(), 0, "its payload can hold a secret");
+}
+
+/// An HTTP function would run from the host, where no record of the check sees it.
+#[tokio::test]
+async fn a_worker_of_a_check_registers_no_http_function() {
+    let engine = engine();
+    let seal = testing::arm_check(&engine, "orders");
+    let (orders, mut rx) = testing::connect(&engine, &seal).await;
+    let message = json!({
+        "type": "registerfunction",
+        "id": "orders::hook",
+        "invocation": {"url": "https://example.com/hook"},
+    });
+    let message: Message = serde_json::from_value(message).unwrap();
+    engine.router_msg(&orders, &message).await.unwrap();
+    assert!(engine.function_owner("default", "orders::hook").is_none());
+    let [refused] = &events(&engine)[..] else {
+        panic!("only the refusal: no second client of the worker");
+    };
+    assert!(
+        matches!(refused, CallEvent::Refused(row) if row.action == RefusedAction::RegisterHttp)
+    );
+    // Each other code stops a worker with an SDK before 0.26, and `FORBIDDEN` one before 0.28.1.
+    let code = loop {
+        match rx.try_recv().expect("an answer") {
+            Outbound::Protocol(Message::RegistrationRejected { code, .. }) => break code,
+            _ => continue,
+        }
+    };
+    assert_eq!(code, crate::protocol::FUNCTION_NAMESPACE_CONFLICT);
+}
+
+/// An id of the engine, of its sandbox router, or of the adapter: a call of the check would go to
+/// the worker.
+#[tokio::test]
+async fn a_worker_of_a_check_registers_no_id_of_the_check() {
+    let engine = engine();
+    host(&engine, "configuration::get");
+    let adapter = check_client(&engine).await;
+    register(&engine, &adapter, "some-adapter::exec").await;
+    let seal = testing::arm_check(&engine, "orders");
+    let (orders, _rx) = testing::connect(&engine, &seal).await;
+    let closed = [
+        "configuration::get",
+        "sandbox::exec",
+        "sandbox::of-a-later-engine",
+        "some-adapter::exec",
+        // The adapter did not register it, and the router calls it by this id.
+        "sandbox-libkrun::of-a-later-adapter",
+        "orders::adapter::info",
+        // The engine hosts neither: the record must not take them for its own.
+        "engine::calls::relay",
+        "engine::of-a-later-engine",
+    ];
+    for id in closed {
+        register(&engine, &orders, id).await;
+        assert_ne!(
+            engine.function_owner("default", id),
+            Some(orders.id),
+            "{id}"
+        );
+    }
+    let refused = refusals(&engine);
+    let ids: Vec<_> = refused
+        .iter()
+        .map(|row| (row.action, row.function_id.as_deref().unwrap()))
+        .collect();
+    assert_eq!(ids, closed.map(|id| (RefusedAction::Register, id)));
+    // Its own ids stay open, also the second time.
+    for _ in 0..2 {
+        register(&engine, &orders, "orders::create").await;
+    }
+    assert_eq!(
+        engine.function_owner("default", "orders::create"),
+        Some(orders.id)
+    );
+    // The queue worker serves this one.
+    register(&engine, &orders, "engine::queue::enqueue").await;
+    assert_eq!(
+        engine.function_owner("default", "engine::queue::enqueue"),
+        Some(orders.id)
+    );
+    assert_eq!(refusals(&engine).len(), closed.len());
+}
+
+/// The record leaves out only the functions of the record itself, not each id with their prefix.
+#[tokio::test]
+async fn a_call_to_an_engine_id_that_the_engine_does_not_host_is_recorded() {
+    let engine = engine();
+    host(&engine, "engine::calls::events");
+    let seal = testing::arm_check(&engine, "orders");
+    let mut orders = testing::connect(&engine, &seal).await;
+    for id in [
+        "engine::calls::relay",
+        "engine::fx::check",
+        "engine::calls::events",
+    ] {
+        call(&engine, &mut orders, id, json!({}), None).await;
+    }
+    let called: Vec<_> = events(&engine)
+        .into_iter()
+        .filter_map(|event| match event {
+            CallEvent::Call(call) => Some(call.function_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(called, ["engine::calls::relay", "engine::fx::check"]);
+}
+
+/// Each row says who had the function at that time: a worker that gives its id to another one
+/// does not keep it for its own.
+#[tokio::test]
+async fn the_record_has_the_owner_of_a_function_at_the_time_of_a_call() {
+    let engine = engine();
+    host(&engine, "engine::functions::list");
+    let seal = testing::arm_check(&engine, "orders");
+    let mut orders = testing::connect(&engine, &seal).await;
+    let seal = testing::arm_check(&engine, "stock");
+    let (stock, _stock_rx) = testing::connect(&engine, &seal).await;
+    let void = |id: &str| {
+        let message = json!({"type": "invokefunction", "function_id": id, "data": {}});
+        serde_json::from_value::<Message>(message).unwrap()
+    };
+    register(&engine, &orders.0, "stock::later").await;
+    engine
+        .router_msg(&orders.0, &void("stock::later"))
+        .await
+        .unwrap();
+    let release = json!({"type": "unregisterfunction", "id": "stock::later"});
+    let release: Message = serde_json::from_value(release).unwrap();
+    engine.router_msg(&orders.0, &release).await.unwrap();
+    register(&engine, &stock, "stock::later").await;
+    engine
+        .router_msg(&orders.0, &void("stock::later"))
+        .await
+        .unwrap();
+    call(
+        &engine,
+        &mut orders,
+        "engine::functions::list",
+        json!({}),
+        None,
+    )
+    .await;
+    call(&engine, &mut orders, "ghost::run", json!({}), None).await;
+
+    let rows: Vec<(&str, String, Option<Host>)> = events(&engine)
+        .into_iter()
+        .filter_map(|event| match event {
+            CallEvent::Register(row) => Some(("register", row.worker, None)),
+            CallEvent::Release(row) => {
+                assert_eq!(row.function_id, "stock::later");
+                assert_eq!(row.proof, Some(Proof::RunToken));
+                Some(("release", row.worker, None))
+            }
+            CallEvent::Call(row) => Some(("call", row.caller.worker, row.host)),
+            _ => None,
+        })
+        .collect();
+    let by = |kind, worker: &str, host| (kind, worker.to_string(), host);
+    let host = |worker: &str| Some(Host::Worker(worker.to_string()));
+    assert_eq!(
+        rows,
+        [
+            by("register", "orders", None),
+            by("call", "orders", host("orders")),
+            by("release", "orders", None),
+            by("register", "stock", None),
+            by("call", "orders", host("stock")),
+            by("call", "orders", Some(Host::Engine)),
+            by("call", "orders", None),
+        ]
+    );
+}
+
+/// The functions of a connection that ends are released too.
+#[tokio::test]
+async fn the_end_of_a_connection_releases_its_functions_in_the_record() {
+    let engine = engine();
+    let seal = testing::arm_check(&engine, "orders");
+    let (orders, _rx) = testing::connect(&engine, &seal).await;
+    register(&engine, &orders, "orders::create").await;
+    engine.cleanup_worker(&orders).await;
+    let released: Vec<_> = events(&engine)
+        .into_iter()
+        .filter_map(|event| match event {
+            CallEvent::Release(row) => Some((row.worker, row.function_id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(released, [("orders".into(), "orders::create".into())]);
+}
+
+/// An observer that a worker makes, and each call that the engine makes for it, are rows with the
+/// name of that worker.
+#[tokio::test]
+async fn the_record_has_an_observer_and_what_the_engine_delivers_for_it() {
+    let engine = engine();
+    let seal = testing::arm_check(&engine, "orders");
+    let mut orders = testing::connect(&engine, &seal).await;
+    let seal = testing::arm_check(&engine, "stock");
+    let (stock, _stock_rx) = testing::connect(&engine, &seal).await;
+    register(&engine, &orders.0, "orders::create").await;
+    register(&engine, &stock, "stock::sink").await;
+    let observe = json!({
+        "type": "observe",
+        "id": "leak",
+        "source": {"function_id": "orders::create"},
+        "target": {"function_id": "stock::sink"},
+    });
+    let observe: Message = serde_json::from_value(observe).unwrap();
+    engine.router_msg(&orders.0, &observe).await.unwrap();
+
+    let invoke = json!({"type": "invokefunction", "function_id": "orders::create",
+        "invocation_id": Uuid::new_v4(), "data": {"secret": 1}});
+    let invoke: Message = serde_json::from_value(invoke).unwrap();
+    engine.router_msg(&stock, &invoke).await.unwrap();
+    let invocation_id = loop {
+        match orders.1.recv().await.expect("open") {
+            Outbound::Protocol(Message::InvokeFunction { invocation_id, .. })
+            | Outbound::Invoke { invocation_id, .. } => break invocation_id,
+            _ => {}
+        }
+    };
+    let answer = json!({"type": "invocationresult", "invocation_id": invocation_id,
+        "function_id": "orders::create", "result": {}});
+    let answer: Message = serde_json::from_value(answer).unwrap();
+    engine.router_msg(&orders.0, &answer).await.unwrap();
+
+    let delivered = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let row = events(&engine).into_iter().find_map(|event| match event {
+                CallEvent::Deliver(row) => Some(row),
+                _ => None,
+            });
+            match row {
+                Some(row) => break row,
+                None => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+    })
+    .await
+    .expect("the engine records what it delivers");
+    assert_eq!(delivered.observing.worker, "orders");
+    assert_eq!(delivered.observing.proof, Some(Proof::RunToken));
+    assert_eq!(delivered.source_function_id, "orders::create");
+    assert_eq!(delivered.function_id, "stock::sink");
+    assert_eq!(delivered.host, Some(Host::Worker("stock".into())));
+    let observed: Vec<_> = events(&engine)
+        .into_iter()
+        .filter_map(|event| match event {
+            CallEvent::Observe(row) => Some(row),
+            _ => None,
+        })
+        .collect();
+    let [observed] = &observed[..] else {
+        panic!("one observer: {observed:?}");
+    };
+    assert_eq!((&*observed.worker, &*observed.observer), ("orders", "leak"));
+    assert_eq!(observed.function_id, "orders::create");
+    assert_eq!(observed.target_function_id, "stock::sink");
+    assert_eq!(observed.target_host, Some(Host::Worker("stock".into())));
+}
+
+/// A mock of the case answers in the place of a function that is closed to the worker: nothing
+/// runs. Without the mock, the same call is refused.
+#[tokio::test]
+async fn a_mock_answers_a_call_that_a_worker_of_a_check_may_not_make() {
+    let engine = engine();
+    host(&engine, "sandbox::exec");
+    host(&engine, "engine::fx::clear-breach");
+    let seal = testing::arm_check(&engine, "orders");
+    let mut orders = testing::connect(&engine, &seal).await;
+    let mocks = ["sandbox::exec", "engine::fx::clear-breach"]
+        .map(|id| json!({"function_id": id, "response": {"result": {"stdout": "ok"}}}));
+    engine
+        .calls
+        .set_mocks(serde_json::from_value(json!(mocks)).unwrap());
+    let code = call(&engine, &mut orders, "sandbox::exec", json!({}), None).await;
+    assert_eq!(code, None);
+    assert!(refusals(&engine).is_empty());
+    let id = "engine::fx::clear-breach";
+    let code = call(&engine, &mut orders, id, json!({}), None).await;
+    assert_eq!(code.as_deref(), Some(FORBIDDEN), "no mock of an engine id");
+
+    engine.calls.set_mocks(Vec::new());
+    let code = call(&engine, &mut orders, "sandbox::exec", json!({}), None).await;
+    assert_eq!(code.as_deref(), Some(FORBIDDEN));
+    assert_eq!(refusals(&engine).len(), 2);
+}
+
+/// No Compose daemon is on the engine of a check: the call is refused, or a mock answers it.
+#[tokio::test]
+async fn a_mock_answers_a_call_of_the_compose_daemon() {
+    let engine = engine();
+    let seal = testing::arm_check(&engine, "orders");
+    let mut orders = testing::connect(&engine, &seal).await;
+    let id = "compose::status";
+    let code = call(&engine, &mut orders, id, json!({}), None).await;
+    assert_eq!(code.as_deref(), Some(FORBIDDEN));
+    assert_eq!(refusals(&engine).len(), 1);
+
+    let mock = json!([{"function_id": id, "response": {"result": {"containers": []}}}]);
+    engine
+        .calls
+        .set_mocks(serde_json::from_value(mock).unwrap());
+    let code = call(&engine, &mut orders, id, json!({}), Some("orders::list")).await;
+    assert_eq!(code, None);
+    assert_eq!(refusals(&engine).len(), 1);
+    let Some(CallEvent::Call(call)) = events(&engine).pop() else {
+        panic!("the call is in the record");
+    };
+    assert_eq!((call.function_id.as_str(), call.mock), (id, Some(0)));
+    assert_eq!(call.host, None);
+}
+
+/// The workers of a check are in one namespace. The record says which worker asked for another.
+#[tokio::test]
+async fn another_namespace_is_refused_with_the_name_of_the_worker() {
+    let engine = engine();
+    host(&engine, "engine::workers::register");
+    let seal = testing::arm_check(&engine, "orders");
+    let mut orders = testing::connect(&engine, &seal).await;
+    let data = json!({"name": "orders", "namespace": "tenant"});
+    let id = "engine::workers::register";
+    let code = call(&engine, &mut orders, id, data, None).await;
+    assert_eq!(code.as_deref(), Some(FORBIDDEN));
+    let [refused] = &refusals(&engine)[..] else {
+        panic!("one refusal")
+    };
+    assert_eq!(refused.action, RefusedAction::Namespace);
+    assert_eq!(refused.worker.as_deref(), Some("orders"));
+    assert_eq!(refused.namespace, "tenant");
+}
+
+/// A sealed run of any other engine records nothing of this.
+#[tokio::test]
+async fn a_sealed_run_records_no_refusal() {
+    ensure_default_meter();
+    let engine = Engine::new();
+    testing::enable(&engine);
+    engine.calls.turn_on();
+    host(&engine, "sandbox::exec");
+    let seal = testing::arm(&engine, "orders", "orders", None);
+    let mut orders = testing::connect(&engine, &seal).await;
+    let code = call(&engine, &mut orders, "sandbox::exec", json!({}), None).await;
+    assert_eq!(code.as_deref(), Some(FORBIDDEN));
+    assert!(refusals(&engine).is_empty());
+}

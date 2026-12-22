@@ -733,6 +733,7 @@ impl SealedRun {
             config_name: start.config_name.clone(),
             config_references: (!start.config_references.is_empty())
                 .then(|| start.config_references.clone()),
+            check: false,
             config_override: start.config_override.clone(),
         };
         let revoke = SealRevokeRequest {
