@@ -123,47 +123,50 @@ to reject the connection.**
   number of `iii-worker-manager`s in iii's configuration.
 </Note>
 
+The function is in the worker `auth`. It uses `fn` (`@fn` in Python, `#[iii_sdk::function]` in Rust,
+`iii.Fn` in Go), as [Register a function](./functions#register-a-function) shows.
+
+```yaml iii.worker.yaml
+iii: v1
+name: auth
+```
+
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript src/index.ts
-    import { registerWorker } from "iii-sdk";
+    import { fn, registerWorker } from "iii-sdk";
+
+    async function browser(input: {
+      headers: Record<string, string>;
+      query_params: Record<string, string[]>;
+      ip_address: string;
+    }) {
+      const token = input.query_params.token?.[0];
+      if (token !== (process.env.BROWSER_TOKEN ?? "dev-token")) {
+        throw new Error("unauthorized");
+      }
+      return {
+        allowed_functions: [],
+        forbidden_functions: [],
+        allow_function_registration: true,
+        context: { source: "browser" },
+      };
+    }
+
+    fn(browser);
 
     const worker = registerWorker(process.env.III_URL ?? "ws://localhost:49134", {
       workerName: "auth",
     });
-
-    worker.registerFunction(
-      "auth::browser",
-      async (input: {
-        headers: Record<string, string>;
-        query_params: Record<string, string[]>;
-        ip_address: string;
-      }) => {
-        const token = input.query_params.token?.[0];
-        if (token !== (process.env.BROWSER_TOKEN ?? "dev-token")) {
-          throw new Error("unauthorized");
-        }
-        return {
-          allowed_functions: [],
-          forbidden_functions: [],
-          allow_function_registration: true,
-          context: { source: "browser" },
-        };
-      },
-    );
     ```
 
   </Tab>
   <Tab title="Python">
     ```python src/main.py
     import os
-    from iii import register_worker, InitOptions
+    from iii import fn, register_worker, InitOptions
 
-    worker = register_worker(
-        os.environ.get("III_URL", "ws://localhost:49134"),
-        InitOptions(worker_name="auth"),
-    )
-
+    @fn
     def browser(req: dict) -> dict:
         token = (req.get("query_params", {}).get("token") or [None])[0]
         if token != os.environ.get("BROWSER_TOKEN", "dev-token"):
@@ -175,37 +178,37 @@ to reject the connection.**
             "context": {"source": "browser"},
         }
 
-    worker.register_function("auth::browser", browser)
+    worker = register_worker(
+        os.environ.get("III_URL", "ws://localhost:49134"),
+        InitOptions(worker_name="auth"),
+    )
     ```
 
   </Tab>
   <Tab title="Rust">
     ```rust src/main.rs
     use iii_helpers::worker_connection_manager::AuthInput;
-    use iii_sdk::{register_worker, Error, InitOptions, RegisterFunction};
-    use serde_json::json;
+    use iii_sdk::{register_worker, Error, InitOptions};
+    use serde_json::{json, Value};
+
+    #[iii_sdk::function]
+    fn browser(input: AuthInput) -> Result<Value, Error> {
+        let token = input.query_params.get("token").and_then(|v| v.first());
+        let expected = std::env::var("BROWSER_TOKEN").unwrap_or_else(|_| "dev-token".into());
+        if token.map(String::as_str) != Some(expected.as_str()) {
+            return Err(Error::Handler("unauthorized".into()));
+        }
+        Ok(json!({
+            "allowed_functions": [],
+            "forbidden_functions": [],
+            "allow_function_registration": true,
+            "context": { "source": "browser" },
+        }))
+    }
 
     fn main() {
         let url = std::env::var("III_URL").unwrap_or_else(|_| "ws://localhost:49134".into());
-        let worker = register_worker(&url, InitOptions::default());
-
-        worker.register_function(
-            "auth::browser",
-            RegisterFunction::new(|input: AuthInput| {
-                let token = input.query_params.get("token").and_then(|v| v.first());
-                let expected =
-                    std::env::var("BROWSER_TOKEN").unwrap_or_else(|_| "dev-token".into());
-                if token.map(String::as_str) != Some(expected.as_str()) {
-                    return Err(Error::Handler("unauthorized".into()));
-                }
-                Ok(json!({
-                    "allowed_functions": [],
-                    "forbidden_functions": [],
-                    "allow_function_registration": true,
-                    "context": { "source": "browser" },
-                }))
-            }),
-        );
+        let _worker = register_worker(&url, InitOptions::default());
 
         // The connection runs on a background thread; keep the process alive.
         std::thread::park();
@@ -219,7 +222,6 @@ to reject the connection.**
 
     import (
     	"context"
-    	"encoding/json"
     	"errors"
     	"log"
     	"os"
@@ -230,34 +232,30 @@ to reject the connection.**
     	"github.com/iii-hq/iii/sdk/packages/go/iii/helpers/workerconnection"
     )
 
+    func browser(ctx context.Context, input workerconnection.AuthInput) (map[string]any, error) {
+    	expected := os.Getenv("BROWSER_TOKEN")
+    	if expected == "" {
+    		expected = "dev-token"
+    	}
+    	if token := input.QueryParams["token"]; len(token) == 0 || token[0] != expected {
+    		return nil, errors.New("unauthorized")
+    	}
+    	return map[string]any{
+    		"allowed_functions":           []string{},
+    		"forbidden_functions":         []string{},
+    		"allow_function_registration": true,
+    		"context":                     map[string]string{"source": "browser"},
+    	}, nil
+    }
+
+    var _ = iii.Fn(browser)
+
     func main() {
     	url := os.Getenv("III_URL")
     	if url == "" {
     		url = iii.DefaultEngineURL
     	}
     	client := iii.RegisterWorker(url, iii.WithName("auth"))
-
-    	if _, err := client.RegisterFunction("auth::browser", func(ctx context.Context, data json.RawMessage) (any, error) {
-    		var input workerconnection.AuthInput
-    		if err := json.Unmarshal(data, &input); err != nil {
-    			return nil, err
-    		}
-    		expected := os.Getenv("BROWSER_TOKEN")
-    		if expected == "" {
-    			expected = "dev-token"
-    		}
-    		if token := input.QueryParams["token"]; len(token) == 0 || token[0] != expected {
-    			return nil, errors.New("unauthorized")
-    		}
-    		return map[string]any{
-    			"allowed_functions":           []string{},
-    			"forbidden_functions":         []string{},
-    			"allow_function_registration": true,
-    			"context":                     map[string]string{"source": "browser"},
-    		}, nil
-    	}); err != nil {
-    		log.Fatalf("register auth::browser: %v", err)
-    	}
 
     	// Serve until interrupted.
     	stop := make(chan os.Signal, 1)
@@ -349,27 +347,28 @@ acts as a proxy: forward the (optionally rewritten) call and return its result, 
           namespace: browser
 ```
 
+In the same worker `auth`:
+
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript src/index.ts
-    import { registerWorker } from "iii-sdk";
+    import { fn, registerWorker } from "iii-sdk";
+
+    async function middleware(input: {
+      function_id: string;
+      payload: Record<string, unknown>;
+      context: Record<string, unknown>;
+    }) {
+      // stamp the authenticated caller onto every payload, then forward the call
+      const payload = { ...input.payload, _source: input.context.source };
+      return worker.call({ function_id: input.function_id, payload });
+    }
+
+    fn(middleware);
 
     const worker = registerWorker(process.env.III_URL ?? "ws://localhost:49134", {
       workerName: "auth",
     });
-
-    worker.registerFunction(
-      "auth::middleware",
-      async (input: {
-        function_id: string;
-        payload: Record<string, unknown>;
-        context: Record<string, unknown>;
-      }) => {
-        // stamp the authenticated caller onto every payload, then forward the call
-        const payload = { ...input.payload, _source: input.context.source };
-        return worker.call({ function_id: input.function_id, payload });
-      },
-    );
     ```
 
   </Tab>
@@ -377,53 +376,46 @@ acts as a proxy: forward the (optionally rewritten) call and return its result, 
     ```python src/main.py
     import os
 
-    from iii import register_worker, InitOptions
-
-    worker = register_worker(
-        os.environ.get("III_URL", "ws://localhost:49134"),
-        InitOptions(worker_name="auth"),
-    )
+    from iii import fn, register_worker, InitOptions
 
 
+    @fn
     def middleware(req: dict) -> dict:
         # stamp the authenticated caller onto every payload, then forward the call
         payload = {**req["payload"], "_source": req["context"]["source"]}
         return worker.call({"function_id": req["function_id"], "payload": payload})
 
 
-    worker.register_function("auth::middleware", middleware)
+    worker = register_worker(
+        os.environ.get("III_URL", "ws://localhost:49134"),
+        InitOptions(worker_name="auth"),
+    )
     ```
 
   </Tab>
   <Tab title="Rust">
     ```rust src/main.rs
-    use iii_sdk::{
-        register_worker, CallRequest, InitOptions, MiddlewareFunctionInput, RegisterFunction,
-    };
+    use iii_sdk::{register_worker, CallRequest, Error, InitOptions, MiddlewareFunctionInput};
     use serde_json::Value;
+
+    #[iii_sdk::function]
+    async fn middleware(input: MiddlewareFunctionInput) -> Result<Value, Error> {
+        // stamp the authenticated caller onto every payload, then forward the call
+        let mut payload = input.payload.clone();
+        if let Some(object) = payload.as_object_mut() {
+            object.insert(
+                "_source".into(),
+                input.context.get("source").cloned().unwrap_or(Value::Null),
+            );
+        }
+        iii_sdk::current_client()?
+            .call(CallRequest::new(input.function_id, payload))
+            .await
+    }
 
     fn main() {
         let url = std::env::var("III_URL").unwrap_or_else(|_| "ws://localhost:49134".into());
-        let worker = register_worker(&url, InitOptions::default());
-
-        let forwarder = worker.clone();
-        worker.register_function(
-            "auth::middleware",
-            RegisterFunction::new_async(move |input: MiddlewareFunctionInput| {
-                let forwarder = forwarder.clone();
-                async move {
-                    // stamp the authenticated caller onto every payload, then forward the call
-                    let mut payload = input.payload.clone();
-                    if let Some(object) = payload.as_object_mut() {
-                        object.insert(
-                            "_source".into(),
-                            input.context.get("source").cloned().unwrap_or(Value::Null),
-                        );
-                    }
-                    forwarder.call(CallRequest::new(input.function_id, payload)).await
-                }
-            }),
-        );
+        let _worker = register_worker(&url, InitOptions::default());
 
         // The connection runs on a background thread; keep the process alive.
         std::thread::park();
@@ -446,42 +438,42 @@ acts as a proxy: forward the (optionally rewritten) call and return its result, 
     	iii "github.com/iii-hq/iii/sdk/packages/go/iii"
     )
 
+    func middleware(ctx context.Context, input iii.MiddlewareFunctionInput) (json.RawMessage, error) {
+    	var payload, session map[string]any
+    	if err := json.Unmarshal(input.Payload, &payload); err != nil {
+    		return nil, err
+    	}
+    	if err := json.Unmarshal(input.Context, &session); err != nil {
+    		return nil, err
+    	}
+    	// stamp the authenticated caller onto every payload, then forward the call
+    	if payload == nil {
+    		payload = map[string]any{}
+    	}
+    	payload["_source"] = session["source"]
+    	forwarded, err := json.Marshal(payload)
+    	if err != nil {
+    		return nil, err
+    	}
+    	client, err := iii.CurrentClient(ctx)
+    	if err != nil {
+    		return nil, err
+    	}
+    	return client.Call(ctx, iii.CallRequest{
+    		FunctionID: input.FunctionID,
+    		Payload:    forwarded,
+    		Namespace:  input.Namespace,
+    	})
+    }
+
+    var _ = iii.Fn(middleware)
+
     func main() {
     	url := os.Getenv("III_URL")
     	if url == "" {
     		url = iii.DefaultEngineURL
     	}
     	client := iii.RegisterWorker(url, iii.WithName("auth"))
-
-    	if _, err := client.RegisterFunction("auth::middleware", func(ctx context.Context, data json.RawMessage) (any, error) {
-    		var input iii.MiddlewareFunctionInput
-    		if err := json.Unmarshal(data, &input); err != nil {
-    			return nil, err
-    		}
-    		var payload, session map[string]any
-    		if err := json.Unmarshal(input.Payload, &payload); err != nil {
-    			return nil, err
-    		}
-    		if err := json.Unmarshal(input.Context, &session); err != nil {
-    			return nil, err
-    		}
-    		// stamp the authenticated caller onto every payload, then forward the call
-    		if payload == nil {
-    			payload = map[string]any{}
-    		}
-    		payload["_source"] = session["source"]
-    		forwarded, err := json.Marshal(payload)
-    		if err != nil {
-    			return nil, err
-    		}
-    		return client.Call(ctx, iii.CallRequest{
-    			FunctionID: input.FunctionID,
-    			Payload:    forwarded,
-    			Namespace:  input.Namespace,
-    		})
-    	}); err != nil {
-    		log.Fatalf("register auth::middleware: %v", err)
-    	}
 
     	// Serve until interrupted.
     	stop := make(chan os.Signal, 1)
