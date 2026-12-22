@@ -178,7 +178,6 @@ impl ConfigurationAdapter for BridgeAdapter {
                     flush: true,
                     id: id.to_string(),
                     value,
-                    sealed_start: None,
                     caller_worker_id: None,
                 },
             )

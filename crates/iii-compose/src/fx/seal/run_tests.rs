@@ -223,6 +223,7 @@ pub(crate) fn sealed_start() -> SealedStart {
             path: vec![iii_sandbox_contract::ConfigPathStep::Key("token".into())],
             value: "${GH_TOKEN}".into(),
         }],
+        config_override: None,
         host_runs_vms: false,
     }
 }

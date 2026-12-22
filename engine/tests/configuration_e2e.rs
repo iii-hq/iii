@@ -152,7 +152,6 @@ async fn register_set_get_round_trip_with_env_var_expansion() {
             flush: true,
             id: "iii-stream".into(),
             value: json!({ "host": "${CFG_E2E_HOST:fallback}", "port": 4242 }),
-            sealed_start: None,
             caller_worker_id: None,
         })
         .await;
@@ -288,7 +287,6 @@ async fn observers_get_events_without_values() {
             flush: true,
             id: "iii-stream".into(),
             value: json!({ "host": "set.local" }),
-            sealed_start: None,
             caller_worker_id: None,
         })
         .await;
@@ -411,7 +409,6 @@ async fn ensure_seeds_once_then_preserves_and_fires_registered_event() {
             flush: true,
             id: "iii-stream".into(),
             value: json!({ "port": 4242 }),
-            sealed_start: None,
             caller_worker_id: None,
         })
         .await;
@@ -462,7 +459,6 @@ async fn migration_events_and_restart_preserve_the_entry() {
                     id: id.into(),
                     value,
                     flush: false,
-                    sealed_start: None,
                     caller_worker_id: None,
                 })
                 .await,

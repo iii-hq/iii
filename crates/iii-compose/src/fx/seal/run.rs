@@ -571,6 +571,8 @@ pub struct SealedStart {
     /// The references of the operator's `config_override`: the only ones that expand in a
     /// read of the entry by the guest (see [`super::config_refs`]).
     pub config_references: Vec<iii_sandbox_contract::ConfigReference>,
+    /// The operator's `config_override`.
+    pub config_override: Option<iii_sandbox_contract::ConfigOverride>,
     /// Whether this host runs VMs ([`crate::fx::boundary::host_vm`]). A run in a jail on such a
     /// host gets a warning: the VM was not available for a reason other than no KVM.
     pub host_runs_vms: bool,
@@ -731,6 +733,7 @@ impl SealedRun {
             config_name: start.config_name.clone(),
             config_references: (!start.config_references.is_empty())
                 .then(|| start.config_references.clone()),
+            config_override: start.config_override.clone(),
         };
         let revoke = SealRevokeRequest {
             control_token: start.control.clone(),

@@ -24,14 +24,16 @@
 //! [`SEALED_ENTRIES`] without it.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::configuration::ConfigurationWorker;
-use super::store::{StoreError, expand_value, holds_placeholder, validate_against_schema};
+use super::store::{StoreError, expand_value, validate_against_schema};
 use super::structs::ConfigurationEntry;
+use crate::fx::seal::SealBond;
 use crate::protocol::{ErrorBody, FORBIDDEN};
 
 /// The entry that holds the claims: `{ "<config name>": { "namespace", "worker" } }`.
@@ -199,51 +201,70 @@ impl ConfigurationWorker {
                 .is_none_or(|caller| caller.bond.is_some())
     }
 
-    /// `value` of the entry `id` as a sealed run gets it: with the `config_override` of its start
-    /// merged over it, by the function that Compose uses at the start.
-    pub(crate) fn with_override(&self, id: &str, value: Value) -> Result<Value, ErrorBody> {
-        let Some(config_override) = self.engine.fx_seal.override_of(id) else {
+    /// The bond of the sealed run of the caller. For a caller that is gone, the one of a run
+    /// whose entry is `id`.
+    pub(crate) fn bond_of_reader(&self, caller: Option<&str>, id: &str) -> Option<Arc<SealBond>> {
+        match self.engine.configuration_caller(caller) {
+            Some(caller) => caller.bond,
+            None => self.engine.fx_seal.bond_of_entry(id),
+        }
+    }
+
+    /// `value` of the entry `id` as the sealed run of `caller` gets it: with the
+    /// `config_override` of the run merged over it, by the function that Compose uses at the start.
+    pub(crate) fn with_override(
+        &self,
+        caller: Option<&str>,
+        id: &str,
+        value: Value,
+    ) -> Result<Value, ErrorBody> {
+        let bond = self.bond_of_reader(caller, id);
+        let Some(config_override) = bond.and_then(|bond| bond.config_override.clone()) else {
             return Ok(value);
         };
         let yaml = |value: Value| serde_yaml::to_value(value).ok();
         yaml(value)
-            .zip(yaml(config_override))
+            .zip(yaml(config_override.0))
             .map(|(base, over)| iii_compose::configuration::merge(base, over))
             .and_then(|merged| serde_json::to_value(merged).ok())
             .ok_or_else(override_mismatch)
     }
 
-    /// The active entry `id` as the sealed run of `caller_worker_id` reads it. A stored value that
-    /// changed during the run is an error when the schema refuses its merge with the override.
+    /// [`Self::with_override`], refused when the override changes `value` and `schema` refuses
+    /// the result.
+    pub(crate) fn checked_override(
+        &self,
+        caller: Option<&str>,
+        id: &str,
+        value: &Value,
+        schema: &Value,
+    ) -> Result<Value, ErrorBody> {
+        let merged = self.with_override(caller, id, value.clone())?;
+        if merged == *value || schema.is_null() {
+            return Ok(merged);
+        }
+        // Only the references of the operator expand for the run, also in this check.
+        let foreign = self.bond_of_reader(caller, id).is_none_or(|bond| {
+            iii_sandbox_contract::first_unlisted_reference(&merged, &bond.config_references)
+                .is_some()
+        });
+        let (applied, missing) = expand_value(&merged);
+        if !foreign && missing.is_empty() && validate_against_schema(&applied, schema).is_err() {
+            return Err(override_mismatch());
+        }
+        Ok(merged)
+    }
+
+    /// The active entry `id` as the sealed run of `caller` reads it.
     pub(crate) async fn sealed_entry(
         &self,
-        caller_worker_id: Option<&str>,
+        caller: Option<&str>,
         id: &str,
     ) -> Result<Option<ConfigurationEntry>, ErrorBody> {
         let Some(mut entry) = self.store.get_active(id).await else {
             return Ok(None);
         };
-        let merged = self.with_override(id, entry.value.clone())?;
-        if merged != entry.value {
-            // Only the references of the operator expand for the run, also in this check.
-            let caller = self.engine.configuration_caller(caller_worker_id);
-            let foreign = match caller.and_then(|caller| caller.bond) {
-                Some(bond) => {
-                    let listed = &bond.config_references;
-                    iii_sandbox_contract::first_unlisted_reference(&merged, listed).is_some()
-                }
-                None => holds_placeholder(&merged),
-            };
-            let (applied, missing) = expand_value(&merged);
-            if !foreign
-                && missing.is_empty()
-                && !entry.schema.is_null()
-                && validate_against_schema(&applied, &entry.schema).is_err()
-            {
-                return Err(override_mismatch());
-            }
-            entry.value = merged;
-        }
+        entry.value = self.checked_override(caller, id, &entry.value, &entry.schema)?;
         Ok(Some(entry))
     }
 
@@ -401,7 +422,6 @@ mod tests {
                     id: OWN.into(),
                     value,
                     flush,
-                    sealed_start: None,
                     caller_worker_id: caller,
                 })
                 .await,

@@ -251,34 +251,16 @@ impl EngineClient {
     }
 
     /// Update active configuration before spawn without touching persistent storage.
-    ///
-    /// `sealed_override`: for a sealed start, its `config_override` or null. The engine merges it
-    /// again over a stored value that changes during the run (iii fx). An engine that does not
-    /// know the field ignores it.
-    pub async fn set_config(
-        &self,
-        name: &str,
-        value: serde_yaml::Value,
-        sealed_override: Option<serde_yaml::Value>,
-    ) -> Result<()> {
-        let json = |value| {
-            serde_json::to_value(value).map_err(|err| ComposeError::ConfigFetchFailed {
-                name: name.into(),
-                message: err.to_string(),
-            })
-        };
-        let mut payload = json!({"id": name, "value": json(value)?, "flush": false});
-        if let (Some(config_override), Some(control)) = (sealed_override, self.seal_control()) {
-            payload["sealed_start"] = json!({
-                "control_token": control.secret(),
-                "config_override": json(config_override)?,
-            });
-        }
+    pub async fn set_config(&self, name: &str, value: serde_yaml::Value) -> Result<()> {
+        let value = serde_json::to_value(value).map_err(|err| ComposeError::ConfigFetchFailed {
+            name: name.into(),
+            message: err.to_string(),
+        })?;
         self.client
             .call(
                 CallRequest {
                     function_id: "configuration::set".into(),
-                    payload,
+                    payload: json!({"id": name, "value": value, "flush": false}),
                     action: None,
                     timeout_ms: Some(CALL_TIMEOUT_MS),
                 }

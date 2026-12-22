@@ -1318,6 +1318,9 @@ change `fx.trust.authors`, apply it with one of these:
 - `iii call compose::restart worker=<name>` restarts one worker with its new ceiling. A warning
   names each other worker that still runs with the older trust.
 
+A VM keeps the trust that it booted with. When its `iii call sandbox::start` ended and the trust
+changed, the next start boots the VM anew: it does not reattach.
+
 #### Worker tiers
 
 A worker entry's `fx.tiers` assigns named tiers to the worker. See
@@ -1524,7 +1527,7 @@ The seal opens only these functions to the worker:
   can reload its configuration live, and a stored value that `config_override` hides stays hidden.
   A key that the worker itself writes, and that `config_override` holds, keeps the value of
   `config_override` for the worker. When the merged value does not match the schema of the entry,
-  the call fails with `SCHEMA_INVALID`, with no value in the message.
+  the call fails with `SCHEMA_INVALID`, with no value in the message, and a write changes nothing.
   A `configuration::ensure` or `configuration::set` of the entry through a queue (`Enqueue`) is
   refused: the queue runs it later, with no caller to check. `configuration::register` and
   `configuration::migrate` stay closed: a worker seeds its entry with `configuration::ensure`, and
@@ -1757,7 +1760,9 @@ keeps the record of the worker until then, also when the worker leaves the file:
 again, its start asks the adapter first. When the adapter says that the run ended, the last evidence
 of the run was never sent: `compose::down` and `compose::remove` fail with
 `FX_SEAL_EVIDENCE_UNDELIVERED`, and a restart or an `up` starts the worker, and only the daemon log
-names the code. No `post_run` runs for that run. A sealed run is never adopted: when the daemon
+names the code. When `restart` starts it again, the daemon log and the `last_error` of the worker
+name the code: `compose::status` shows it while the new run is `ready`. No `post_run` runs for that
+run. A sealed run is never adopted: when the daemon
 stops without stopping it, as in a crash, the next start of the daemon records the worker `failed`
 with `FX_SEAL_STOP_UNCONFIRMED`, and keeps the boot of the run for the adapter to answer for. A
 sealed start first stops a run that is left from before, and goes on only when the adapter confirms

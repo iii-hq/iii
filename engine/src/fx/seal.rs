@@ -103,6 +103,8 @@ pub struct SealBond {
     /// The references of the operator's `config_override`: the only ones a read of the entry
     /// by the connection expands. Empty: none expands.
     pub config_references: std::collections::HashSet<iii_sandbox_contract::ConfigReference>,
+    /// The operator's `config_override`, which each answer to the connection holds.
+    pub config_override: Option<iii_sandbox_contract::ConfigOverride>,
 }
 
 impl SealBond {
@@ -251,9 +253,6 @@ pub struct SealRegistry {
     pub(crate) breaches: breach::BreachBook,
     /// The refusals logged lately, to log each once per window.
     denials: denials::Denials,
-    /// The `config_override` of the last sealed start of each configuration entry. It lives as
-    /// long as the runs, also when the configuration worker starts again.
-    overrides: Mutex<HashMap<String, Value>>,
 }
 
 impl SealRegistry {
@@ -278,27 +277,9 @@ impl SealRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Keeps the `config_override` of a sealed start whose configuration entry is `id`, in place
-    /// of the one of an earlier start. `start` holds the `control_token`: only Compose has it.
-    pub(crate) fn hold_override(&self, id: &str, start: &Value) -> Result<(), ErrorBody> {
-        self.check_secret(start)?;
-        let mut overrides = self.overrides.lock().unwrap_or_else(|e| e.into_inner());
-        match start.get("config_override") {
-            None | Some(Value::Null) => overrides.remove(id),
-            Some(value) => overrides.insert(id.to_owned(), value.clone()),
-        };
-        Ok(())
-    }
-
-    /// The `config_override` that covers the configuration entry `id`.
-    pub(crate) fn override_of(&self, id: &str) -> Option<Value> {
-        let overrides = self.overrides.lock().unwrap_or_else(|e| e.into_inner());
-        overrides.get(id).cloned()
-    }
-
     /// Checks the control secret before anything else of `input` is read. A wrong or
     /// missing secret gets no detail.
-    fn check_secret(&self, input: &Value) -> Result<(), ErrorBody> {
+    fn authorize(&self, input: &Value) -> Result<(), ErrorBody> {
         let Some(secret) = self.secret.get() else {
             return Err(ErrorBody::new(
                 FX_SEAL_UNAVAILABLE,
@@ -312,12 +293,6 @@ impl SealRegistry {
         if !secret.matches(presented) {
             return Err(ErrorBody::new(FX_SEAL_FORBIDDEN, "forbidden"));
         }
-        Ok(())
-    }
-
-    /// [`Self::check_secret`], for a control call: the sealed listener accepts too.
-    fn authorize(&self, input: &Value) -> Result<(), ErrorBody> {
-        self.check_secret(input)?;
         if self.listener.get().is_none() {
             return Err(ErrorBody::new(
                 FX_SEAL_UNAVAILABLE,
@@ -449,6 +424,17 @@ impl SealRegistry {
             .filter(|binding| binding.bond.config_name.as_deref() == Some(name))
             .map(|binding| (binding.bond.namespace.clone(), binding.bond.worker.clone()))
             .collect()
+    }
+
+    /// The bond of a run, of any state, whose configuration name is `name`: the one that a
+    /// caller that is gone may have had.
+    pub(crate) fn bond_of_entry(&self, name: &str) -> Option<Arc<SealBond>> {
+        self.lock()
+            .by_worker
+            .values()
+            .map(|binding| &binding.bond)
+            .find(|bond| bond.config_name.as_deref() == Some(name))
+            .cloned()
     }
 
     fn bond_of(&self, namespace: &str, worker: &str) -> Option<Arc<SealBond>> {
@@ -1249,6 +1235,7 @@ impl Engine {
                 fx,
                 config_name: request.config_name,
                 config_references: config_references.into_iter().collect(),
+                config_override: request.config_override,
             }),
             token_hash: request.token_hash,
             generation: request.generation,

@@ -287,14 +287,11 @@ async fn a_sealed_state_reloads_its_settings_live_under_its_override() {
         .await
         .unwrap();
     let boot = async |control: &iii_sdk::IIIClient| {
-        let sealed_start = json!({
-            "control_token": iii_sandbox_contract::ControlSecret::from_bytes(common::fx_seal::SECRET),
-            "config_override": {"adapter": {"config": {"password": "of-the-run"}}},
-        });
         let value = settings(5000, "of-the-run");
-        let set = json!({"id": ID, "value": value, "flush": false, "sealed_start": sealed_start});
+        let set = json!({"id": ID, "value": value, "flush": false});
         call(control, "configuration::set", set).await.unwrap();
-        let start = Start::new("iii", "state");
+        let mut start = Start::new("iii", "state");
+        start.config_override = Some(json!({"adapter": {"config": {"password": "of-the-run"}}}));
         start.arm(control, None).await.unwrap();
         start
     };
@@ -1122,6 +1119,7 @@ mod driver {
             fx: Some(json!({"ceiling": "confirmed"})),
             config_name: Some("shop-api".into()),
             config_references: Vec::new(),
+            config_override: None,
             host_runs_vms: false,
         }
     }

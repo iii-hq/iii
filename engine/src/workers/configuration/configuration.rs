@@ -448,7 +448,18 @@ impl ConfigurationWorker {
         {
             return FunctionResult::Failure(refused);
         }
-        let reads_active = self.reads_active_value_only(input.caller_worker_id.as_deref());
+        let caller = input.caller_worker_id.as_deref();
+        let reads_active = self.reads_active_value_only(caller);
+        if reads_active {
+            // Before the write: a refusal changes nothing.
+            let active = self.store.get_active(&input.id).await;
+            let active = active.map(|entry| entry.value).filter(|v| !v.is_null());
+            let value = active.as_ref().or(input.initial_value.as_ref());
+            let value = value.unwrap_or(&Value::Null);
+            if let Err(refused) = self.checked_override(caller, &input.id, value, &input.schema) {
+                return FunctionResult::Failure(refused);
+            }
+        }
         let mut outcome = match self
             .store
             .ensure(
@@ -520,11 +531,16 @@ impl ConfigurationWorker {
         {
             return FunctionResult::Failure(refused);
         }
-        // Before the value: a run never reads the entry under the override of an older start.
-        if let Some(start) = &input.sealed_start
-            && let Err(refused) = self.engine.fx_seal.hold_override(&input.id, &start.0)
-        {
-            return FunctionResult::Failure(refused);
+        let caller = input.caller_worker_id.as_deref();
+        let sealed = self.reads_active_value_only(caller);
+        if sealed {
+            // Before the write: a refusal changes nothing.
+            let active = self.store.get_active(&input.id).await;
+            let schema = active.map_or(Value::Null, |entry| entry.schema);
+            let checked = self.checked_override(caller, &input.id, &input.value, &schema);
+            if let Err(refused) = checked {
+                return FunctionResult::Failure(refused);
+            }
         }
         // A write of the claims waits for a claim in flight, and needs the entry's schema.
         let _claiming = if input.id == super::SEALED_ENTRIES {
@@ -543,21 +559,14 @@ impl ConfigurationWorker {
         };
         let mut outcome = match result {
             Ok(o) => o,
-            // The schema error shows the value, and so the override in it.
-            Err(StoreError::SchemaInvalid(_))
-                if input.sealed_start.is_some()
-                    && self.engine.fx_seal.override_of(&input.id).is_some() =>
-            {
-                return FunctionResult::Failure(super::sealed_entries::override_mismatch());
-            }
             Err(err) => return FunctionResult::Failure(store_error_to_failure(err)),
         };
 
         let event = entry_to_event(&outcome.entry, ConfigurationEventType::Updated);
         self.fan_out(event).await;
 
-        if self.reads_active_value_only(input.caller_worker_id.as_deref()) {
-            let covered = |value| self.with_override(&input.id, value);
+        if sealed {
+            let covered = |value| self.with_override(caller, &input.id, value);
             let old_value = outcome.old_value.map(covered).transpose();
             match (old_value, covered(outcome.entry.value)) {
                 (Ok(old_value), Ok(new_value)) => {
@@ -645,7 +654,12 @@ impl ConfigurationWorker {
                 if !entry.schema.is_null()
                     && let Err(errs) = validate_against_schema(&applied, &entry.schema)
                 {
-                    if sealed && self.engine.fx_seal.override_of(&entry.id).is_some() {
+                    // The schema error shows the value, and so the override in it.
+                    if sealed
+                        && self
+                            .bond_of_reader(caller, &entry.id)
+                            .is_some_and(|bond| bond.config_override.is_some())
+                    {
                         return FunctionResult::Failure(super::sealed_entries::override_mismatch());
                     }
                     tracing::error!(
@@ -817,7 +831,6 @@ mod tests {
                 id: "iii-stream".into(),
                 value: json!({ "port": 2 }),
                 flush: true,
-                sealed_start: None,
                 caller_worker_id: None,
             })
             .await;
@@ -852,7 +865,6 @@ mod tests {
                 id: "iii-stream".into(),
                 value: json!({ "port": 4242 }),
                 flush: true,
-                sealed_start: None,
                 caller_worker_id: None,
             })
             .await;
@@ -1092,7 +1104,6 @@ mod tests {
                 flush: true,
                 id: "iii-stream".into(),
                 value: json!({ "port": "wrong" }),
-                sealed_start: None,
                 caller_worker_id: None,
             })
             .await;
@@ -1106,7 +1117,6 @@ mod tests {
                 flush: true,
                 id: "iii-stream".into(),
                 value: json!({ "port": 4242 }),
-                sealed_start: None,
                 caller_worker_id: None,
             })
             .await;
@@ -1127,7 +1137,6 @@ mod tests {
                 flush: true,
                 id: "missing".into(),
                 value: json!({}),
-                sealed_start: None,
                 caller_worker_id: None,
             })
             .await;
@@ -1158,7 +1167,6 @@ mod tests {
                 flush: true,
                 id: "iii-stream".into(),
                 value: json!({ "port": 4242 }),
-                sealed_start: None,
                 caller_worker_id: None,
             })
             .await;

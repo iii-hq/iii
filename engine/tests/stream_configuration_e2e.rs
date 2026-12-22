@@ -86,7 +86,6 @@ async fn set_value(harness: &Harness, value: Value) {
             flush: true,
             id: CONFIG_ID.to_string(),
             value,
-            sealed_start: None,
             caller_worker_id: None,
         })
         .await;
@@ -107,7 +106,6 @@ async fn set_value_expect_rejection(harness: &Harness, value: Value) {
             flush: true,
             id: CONFIG_ID.to_string(),
             value: value.clone(),
-            sealed_start: None,
             caller_worker_id: None,
         })
         .await;

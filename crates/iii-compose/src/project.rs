@@ -5638,6 +5638,33 @@ mod adapter_restart_tests {
         project.shutdown().await;
     }
 
+    /// iii fx: the VM keeps the trust of its boot. Once the file gives another, neither the policy
+    /// nor an `up` reattaches: the VM boots anew, so the record shows the trust of its guest.
+    #[tokio::test]
+    async fn a_killed_iii_sandbox_run_with_an_older_trust_boots_its_vm_anew() {
+        for policy in ["restart: always", ""] {
+            let (dir, project, vm) = own_vm_project(policy).await;
+            let up = project.up(None, "up".into()).await;
+            assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+            let older = Some("self-declared".to_string());
+            let mut inner = project.inner.lock().await;
+            inner.state.containers.get_mut("own").unwrap().ceiling = older;
+            drop(inner);
+
+            let killed = kill_own_vm_command(dir.path(), &project, &vm).await;
+            if policy.is_empty() {
+                let up = project.up(None, "up".into()).await;
+                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+            }
+
+            assert_own_vm_came_back(&project, killed).await;
+            assert_eq!(vm.lock().unwrap().stops.len(), 1, "{policy:?}");
+            let record = project.inner.lock().await.state.containers["own"].clone();
+            assert_eq!(record.ceiling.as_deref(), Some("confirmed"));
+            project.shutdown().await;
+        }
+    }
+
     /// A restart someone asked for, after an edit say, boots the VM anew even though the
     /// command that ran it is already gone.
     #[tokio::test]

@@ -311,6 +311,7 @@ fn only_the_own_configuration_entry_is_reachable() {
         fx: None,
         config_name: Some("orders-orders".into()),
         config_references: Default::default(),
+        config_override: None,
     };
     let own = json!({"id": "orders-orders"});
     let other = json!({"id": "billing-billing"});
@@ -352,6 +353,7 @@ fn only_the_own_configuration_entry_is_reachable() {
             seal_id: bond.seal_id.clone(),
             fx: None,
             config_references: Default::default(),
+            config_override: None,
         }
     };
     let set = |value: serde_json::Value| json!({"id": "orders-orders", "value": value});
@@ -738,7 +740,6 @@ async fn a_sealed_write_is_checked_again_by_the_configuration_worker() {
             id: id.into(),
             value,
             flush: true,
-            sealed_start: None,
             caller_worker_id: caller.map(|id| id.to_string()),
         })
     };
@@ -952,6 +953,7 @@ async fn a_read_after_the_lease_never_hides_the_transition_from_the_watcher() {
         fx: None,
         config_name: None,
         config_references: Default::default(),
+        config_override: None,
     });
     let digest = |byte: char| {
         ContentDigest::try_from(format!("sha256:{}", byte.to_string().repeat(64))).unwrap()
@@ -1183,6 +1185,7 @@ async fn the_watcher_keeps_watching_a_suspended_run() {
         fx: None,
         config_name: None,
         config_references: Default::default(),
+        config_override: None,
     });
     let digest = |byte: char| {
         ContentDigest::try_from(format!("sha256:{}", byte.to_string().repeat(64))).unwrap()
@@ -1228,6 +1231,7 @@ async fn a_control_call_after_the_armed_deadline_closes_the_bound_connections() 
         fx: None,
         config_name: None,
         config_references: Default::default(),
+        config_override: None,
     });
     let digest = |byte: char| {
         ContentDigest::try_from(format!("sha256:{}", byte.to_string().repeat(64))).unwrap()
@@ -1671,7 +1675,6 @@ async fn a_sealed_run_never_writes_an_entry_that_another_namespace_reads_by_defa
             id: id.into(),
             value,
             flush: true,
-            sealed_start: None,
             caller_worker_id: caller.map(|id| id.to_string()),
         })
     };
@@ -1949,7 +1952,6 @@ async fn write(
             id: id.into(),
             value,
             flush,
-            sealed_start: None,
             caller_worker_id: None,
         })
         .await;

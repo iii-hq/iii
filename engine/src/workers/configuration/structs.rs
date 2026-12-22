@@ -148,11 +148,6 @@ pub struct ConfigurationSetInput {
     /// and permits delivery before the owning worker registers its schema.
     #[serde(default = "default_flush")]
     pub flush: bool,
-    /// Only from Compose, for the start of a sealed worker (iii fx). Never serialized, and
-    /// skipped in the published request format.
-    #[serde(default, skip_serializing)]
-    #[schemars(skip)]
-    pub sealed_start: Option<SealedStart>,
     /// Engine-injected id of the calling worker connection: a sealed run writes only its own
     /// entry, with only the references of its operator (iii fx). Never serialized, and
     /// skipped in the published request format.
@@ -163,17 +158,6 @@ pub struct ConfigurationSetInput {
 
 fn default_flush() -> bool {
     true
-}
-
-/// `{control_token, config_override}`: the engine's control secret, and the `config_override` of
-/// the start or null. Both can be secrets, so `Debug` shows neither.
-#[derive(Clone, Deserialize)]
-pub struct SealedStart(pub Value);
-
-impl std::fmt::Debug for SealedStart {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SealedStart(<redacted>)")
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
