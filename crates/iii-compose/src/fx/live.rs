@@ -44,7 +44,7 @@ use super::run::{
     self, Driver, Run as CaseRun, RunError, Started, Step, publication_detail, recorded_identity,
 };
 use super::sealed_calls::EngineCall;
-use super::source::unlisted;
+use super::source::{not_uploaded, unlisted};
 use super::stack::{
     self, CallsReader, IMAGES, Options, RecordedCall, Sandbox, Stack, WORKER_UP, calls_of,
     set_mocks,
@@ -328,8 +328,9 @@ async fn build_all(
         .collect())
 }
 
-/// The ERRORs of the build of the target `name`, a Rust worker of `jobs`: it read a file of
-/// the project that `source`, the one of its interface, does not have.
+/// The ERRORs of the build of the target `name`, a Rust worker of `jobs`: it names a file that
+/// the upload leaves out, or it read a file of the project that `source`, the one of its
+/// interface, does not have.
 fn build_faults(
     name: &str,
     jobs: &[Job],
@@ -340,8 +341,12 @@ fn build_faults(
     let (Some(job), Some(built)) = (job, built.get(name)) else {
         return Ok(Vec::new()); // no build of Rust code
     };
-    let fault = unlisted(&job.request.folder, &built.reads, source, &job.refused)?;
-    Ok(fault.into_iter().collect())
+    let folder = &job.request.folder;
+    let faults = [
+        not_uploaded(folder, &job.refused),
+        unlisted(folder, &built.reads, source, &job.refused)?,
+    ];
+    Ok(faults.into_iter().flatten().collect())
 }
 
 /// The workers of the run in their order, the coverage of the target, and the
@@ -1558,6 +1563,22 @@ mod tests {
         assert!(faults("w", &["main.rs"]).is_empty());
         let found = faults("w", &["main.rs", "a.md"]);
         assert!(found[0].contains("stale: a.md. Give"), "{found:?}");
+        // A file that the upload leaves out: also when the build does not read it.
+        let mut left_out = jobs.clone();
+        left_out[0].refused = vec![super::super::includes::Refused {
+            literal: "../.env".into(),
+            path: folder.parent().expect("a parent").join(".env"),
+            why: "`.env` is a name that the upload leaves out".into(),
+            error: true,
+        }];
+        let found = build_faults("w", &left_out, &built(&["main.rs"]), &source).expect("faults");
+        assert_eq!(
+            found,
+            [
+                "a `#[path]`, a target of Cargo.toml, or a link names a file that the upload leaves \
+              out: ../.env (`.env` is a name that the upload leaves out)."
+            ]
+        );
         // Another worker of the run: its `source` is not of this check.
         assert!(faults("other", &["a.md"]).is_empty());
     }

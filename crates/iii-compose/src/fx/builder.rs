@@ -568,19 +568,8 @@ async fn build_group(
         }
         vm.policy(stack, NetworkMode::Allow, Vec::new(), Vec::new())
             .await?;
-        let files: BTreeSet<&PathBuf> = group
-            .iter()
-            .flat_map(|&index| &jobs[index].closure)
-            .collect();
-        let names: Vec<(PathBuf, String)> = files
-            .into_iter()
-            .map(|file| (file.clone(), archive_name(file)))
-            .collect();
-        let links: BTreeSet<(String, String)> = group
-            .iter()
-            .flat_map(|&index| jobs[index].links.iter().cloned())
-            .collect();
-        let links: Vec<_> = links.into_iter().collect();
+        let group_jobs: Vec<&Job> = group.iter().map(|&index| &jobs[index]).collect();
+        let (names, links) = upload_of(&group_jobs);
         let bytes = tokio::task::spawn_blocking(move || archive_with_links(&names, &links))
             .await
             .map_err(|error| FxError::bad(format!("the archive stopped: {error}")))?
@@ -615,6 +604,22 @@ async fn build_group(
     let built = built?;
     stopped?;
     Ok(built)
+}
+
+/// The archive of the upload of `jobs`: each file with its name, and each link.
+type Upload = (Vec<(PathBuf, String)>, Vec<(String, String)>);
+
+fn upload_of(jobs: &[&Job]) -> Upload {
+    let files: BTreeSet<&PathBuf> = jobs.iter().flat_map(|job| &job.closure).collect();
+    let names = files
+        .into_iter()
+        .map(|file| (file.clone(), archive_name(file)))
+        .collect();
+    let links: BTreeSet<(String, String)> = jobs
+        .iter()
+        .flat_map(|job| job.links.iter().cloned())
+        .collect();
+    (names, links.into_iter().collect())
 }
 
 /// Builds one worker in the builder VM `vm`.
@@ -922,6 +927,7 @@ mod tests {
             literal: literal.into(),
             path: literal.into(),
             why: "git ignores it".into(),
+            error: false,
         };
         let log = "error: couldn't read `src/../../kits/a.md`: No such file or directory";
         let refused = [refused("../../kits/a.md"), refused("../../kits/b.md")];
@@ -930,6 +936,208 @@ mod tests {
             " The upload does not have `../../kits/a.md`: git ignores it."
         );
         assert_eq!(left_out("error: x", &refused), "");
+    }
+
+    /// The text of the upload of the worker `w` in `repo`, and what the upload leaves out
+    /// with an ERROR: each file, and why.
+    #[cfg(unix)]
+    fn uploaded(repo: &Path) -> (String, Vec<(String, String)>) {
+        use std::io::Read as _;
+        let request = Request {
+            folder: repo.join("w"),
+            ..request("w", false)
+        };
+        let job = Job::new(host(), request, &repo.join("check")).expect("a job");
+        let (names, links) = upload_of(&[&job]);
+        let bytes = archive_with_links(&names, &links).expect("archive");
+        let mut text = Vec::new();
+        flate2::read::GzDecoder::new(bytes.as_slice())
+            .read_to_end(&mut text)
+            .expect("gzip");
+        let errors = job.refused.iter().filter(|one| one.error);
+        let errors = errors.map(|one| {
+            let file = super::super::source::relative(repo, &one.path);
+            (file, one.why.clone())
+        });
+        (
+            String::from_utf8_lossy(&text).into_owned(),
+            errors.collect(),
+        )
+    }
+
+    #[cfg(unix)]
+    fn link(target: &str, at: PathBuf) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, at)
+    }
+
+    /// A repository in a folder, with the worker `w`; the text of a secret is `TOP-SECRET`.
+    #[cfg(unix)]
+    fn repository(main: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tree();
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        for (name, text) in [
+            ("repo/.git/HEAD", ""),
+            ("repo/.gitignore", "private/\n"),
+            ("repo/w/Cargo.toml", "[package]\nname = \"w\"\n"),
+            ("repo/w/src/main.rs", main),
+            ("repo/w/.env", "TOP-SECRET"),
+            ("repo/.env", "TOP-SECRET"),
+            ("repo/private/key.rs", "TOP-SECRET"),
+            ("repo/.git/config", "TOP-SECRET"),
+            ("repo/shared/a.rs", "SHARED-A"),
+            ("outside/secret.rs", "TOP-SECRET"),
+            ("outside/other.rs", "TOP-SECRET"),
+        ] {
+            write(&root, name, text);
+        }
+        (dir, root.join("repo"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_module_out_of_the_rules_is_an_error_and_not_in_the_upload() {
+        let hidden = "`.env` is a name that the upload leaves out";
+        for (path, file, why) in [
+            ("../../.env", ".env", hidden),
+            ("../.env", "w/.env", hidden),
+            (
+                "../../../outside/secret.rs",
+                "../outside/secret.rs",
+                "it is out of the repository",
+            ),
+            ("../../private/key.rs", "private/key.rs", "git ignores it"),
+            (
+                "../../link.rs",
+                "../outside/secret.rs",
+                "it is out of the repository",
+            ),
+            (
+                "../../linked/secret.rs",
+                "../outside/secret.rs",
+                "it is out of the repository",
+            ),
+            ("../../env.rs", ".env", hidden),
+            ("../../large.rs", "large.rs", "it is larger than 64 MiB"),
+        ] {
+            // Code that no build compiles.
+            let main = format!("#[cfg(any())]\n#[path = \"{path}\"]\nmod a;\nfn main() {{}}\n");
+            let (_dir, repo) = repository(&main);
+            if path != "../.env" {
+                // The folder of the worker is uploaded as it is.
+                std::fs::remove_file(repo.join("w/.env")).expect("remove");
+            }
+            link("../outside/secret.rs", repo.join("link.rs")).expect("link");
+            link("../outside", repo.join("linked")).expect("link");
+            link(".env", repo.join("env.rs")).expect("link");
+            let large = std::fs::File::create(repo.join("large.rs")).expect("create");
+            large.set_len((64 << 20) + 1).expect("a sparse file");
+            let (bytes, errors) = uploaded(&repo);
+            assert!(!bytes.contains("TOP-SECRET"), "{path}");
+            assert!(bytes.len() < 1 << 20, "{path}: {}", bytes.len());
+            assert_eq!(errors, [(file.to_string(), why.to_string())], "{path}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_of_the_package_out_of_the_rules_is_an_error_and_not_in_the_upload() {
+        for (target, file, why) in [
+            (
+                "../../outside/secret.rs",
+                "../outside/secret.rs",
+                "it is out of the repository",
+            ),
+            (
+                "../.env",
+                ".env",
+                "`.env` is a name that the upload leaves out",
+            ),
+            ("../private/key.rs", "private/key.rs", "git ignores it"),
+            (
+                "../.git/config",
+                ".git/config",
+                "`.git` is a name that the upload leaves out",
+            ),
+        ] {
+            for name in ["notes.md", "src/linked.rs"] {
+                let (_dir, repo) = repository("fn main() {}\n");
+                std::fs::remove_file(repo.join("w/.env")).expect("remove");
+                let target = format!("{}{target}", if name.contains('/') { "../" } else { "" });
+                link(&target, repo.join("w").join(name)).expect("link");
+                let (bytes, errors) = uploaded(&repo);
+                assert!(!bytes.contains("TOP-SECRET"), "{name} -> {target}");
+                assert_eq!(
+                    errors,
+                    [(file.to_string(), why.to_string())],
+                    "{name} -> {target}"
+                );
+            }
+        }
+    }
+
+    /// The target of a manifest, and the folder of the code, through a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_target_out_of_the_repository_is_an_error_and_not_in_the_upload() {
+        let (_dir, repo) = repository("fn main() {}\n");
+        std::fs::remove_file(repo.join("w/.env")).expect("remove");
+        write(
+            &repo,
+            "w/Cargo.toml",
+            "[package]\nname = \"w\"\n[lib]\npath = \"../../outside/secret.rs\"\n",
+        );
+        let out = |file: &str| (file.to_string(), "it is out of the repository".to_string());
+        let (bytes, errors) = uploaded(&repo);
+        assert!(!bytes.contains("TOP-SECRET"));
+        assert_eq!(errors, [out("../outside/secret.rs")]);
+
+        write(&repo, "w/Cargo.toml", "[package]\nname = \"w\"\n");
+        std::fs::remove_dir_all(repo.join("w/src")).expect("remove");
+        write(&repo, "../outside/main.rs", "TOP-SECRET");
+        std::os::unix::fs::symlink("../../outside", repo.join("w/src")).expect("link");
+        let (bytes, errors) = uploaded(&repo);
+        assert!(!bytes.contains("TOP-SECRET"));
+        assert!(errors.contains(&out("../outside")), "{errors:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_module_and_a_link_in_the_project_are_in_the_upload() {
+        let main =
+            "#[path = \"../../shared/a.rs\"]\nmod a;\n#[path = \"../../data/t.rs\"]\nmod t;\n";
+        let (_dir, repo) = repository(main);
+        // Tracked, in spite of the pattern.
+        write(&repo, ".gitignore", "data/\nw/gen.rs\n");
+        write(&repo, "data/t.rs", "TRACKED-T");
+        write(&repo, "shared/b.md", "SHARED-B");
+        std::os::unix::fs::symlink("../shared/b.md", repo.join("w/b.md")).expect("link");
+        std::fs::remove_dir_all(repo.join(".git")).expect("remove");
+        for args in [&["init", "-q"][..], &["add", "-f", "data/t.rs"]] {
+            let done = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(done.status.success(), "{done:?}");
+        }
+        let (bytes, errors) = uploaded(&repo);
+        assert_eq!(errors, []);
+        for text in ["SHARED-A", "SHARED-B", "TRACKED-T"] {
+            assert!(bytes.contains(text), "{text}");
+        }
+    }
+
+    /// With no `.git`, the check does not know what is of the project.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_module_out_of_a_package_with_no_repository_is_an_error() {
+        let (_dir, repo) = repository("#[path = \"../../shared/a.rs\"]\nmod a;\n");
+        std::fs::remove_dir_all(repo.join(".git")).expect("remove");
+        let (bytes, errors) = uploaded(&repo);
+        assert!(!bytes.contains("SHARED-A"));
+        let why = "the project has no `.git`, so its root is not known";
+        assert_eq!(errors, [("shared/a.rs".to_string(), why.to_string())]);
     }
 
     #[test]

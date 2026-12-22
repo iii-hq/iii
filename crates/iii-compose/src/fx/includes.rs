@@ -15,6 +15,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use ignore::gitignore::GitignoreBuilder;
 use iii_fx_coverage::ARCHIVE_BUDGET;
@@ -35,14 +36,16 @@ pub(crate) struct Included {
     pub refused: Vec<Refused>,
 }
 
-/// An included file that its include does not put in the upload or in `source`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A file that the project names, and that its name does not put in the upload or in `source`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Refused {
     /// The path in the code: `../../.env`.
     pub literal: String,
     pub path: PathBuf,
     /// The reason: `git ignores it`.
     pub why: String,
+    /// An ERROR of the check also when the build does not read the file.
+    pub error: bool,
 }
 
 /// The includes of the Rust files `rust` of `package` (a canonical folder). For an
@@ -83,6 +86,7 @@ pub(crate) fn included(
                     literal: literal.to_string(),
                     path,
                     why,
+                    error: false,
                 }),
             }
         }
@@ -98,22 +102,32 @@ fn refusal(package: &Path, path: &Path, name: &str, upload: bool) -> Option<Stri
     if fs::canonicalize(path).ok().as_deref() != Some(path) {
         return Some("a link is on the way to it".into());
     }
-    let own = path.starts_with(package);
+    if output(package, path) {
+        return Some(format!("it is the output of a build, in `{OUTPUT}`"));
+    }
+    project_rule(package, path, upload)
+}
+
+/// Why `real` (a canonical path), which the code, the manifest or a link of `package` (a
+/// canonical folder) names, does not go into the upload and into `source`. None: it is of the
+/// project. It must be in the repository of the package, with no hidden name and no name of
+/// `NOT_SOURCE` on its path there, not ignored by git, and not larger than [`ARCHIVE_BUDGET`].
+pub(crate) fn project_rule(package: &Path, real: &Path, upload: bool) -> Option<String> {
     let repository = package
         .ancestors()
         .find(|dir| fs::symlink_metadata(dir.join(".git")).is_ok());
     let root = match repository {
-        Some(repository) if !path.starts_with(repository) => {
+        Some(repository) if !real.starts_with(repository) => {
             return Some("it is out of the repository".into());
         }
-        None if upload && !own => {
+        None if upload && !real.starts_with(package) => {
             return Some("the project has no `.git`, so its root is not known".into());
         }
         Some(repository) => repository,
         // The folder that has the two.
-        None => package.ancestors().find(|dir| path.starts_with(dir))?,
+        None => package.ancestors().find(|dir| real.starts_with(dir))?,
     };
-    let mut names = path.strip_prefix(root).ok()?.iter();
+    let mut names = real.strip_prefix(root).ok()?.iter();
     let left_out = names.find(|name| {
         let name = name.to_string_lossy();
         name.starts_with('.') || NOT_SOURCE.contains(&&*name)
@@ -122,13 +136,10 @@ fn refusal(package: &Path, path: &Path, name: &str, upload: bool) -> Option<Stri
         let name = name.to_string_lossy();
         return Some(format!("`{name}` is a name that the upload leaves out"));
     }
-    if output(package, path) {
-        return Some(format!("it is the output of a build, in `{OUTPUT}`"));
-    }
-    if ignored(root, path) {
+    if ignored(root, real) && !tracked(root, real) {
         return Some("git ignores it".into());
     }
-    let size = fs::metadata(path).map_or(0, |meta| meta.len());
+    let size = fs::metadata(real).map_or(0, |meta| meta.len());
     (size > ARCHIVE_BUDGET).then(|| format!("it is larger than {} MiB", ARCHIVE_BUDGET >> 20))
 }
 
@@ -155,7 +166,7 @@ fn ignored(root: &Path, path: &Path) -> bool {
         let mut found = rules
             .iter()
             .rev()
-            .map(|rule| rule.matched(&place, place != path));
+            .map(|rule| rule.matched(&place, place != path || path.is_dir()));
         if found
             .find(|found| !found.is_none())
             .is_some_and(|found| found.is_ignore())
@@ -164,6 +175,26 @@ fn ignored(root: &Path, path: &Path) -> bool {
         }
     }
     false
+}
+
+/// Whether the index of git has `path`: a pattern does not ignore a tracked file. With no
+/// `git` on the host, no file is tracked.
+fn tracked(root: &Path, path: &Path) -> bool {
+    let mut git = Command::new("git");
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            git.env_remove(name);
+        }
+    }
+    git.args(["--literal-pathspecs", "-c", "core.fsmonitor=false", "-C"])
+        .arg(root)
+        .args(["ls-files", "--error-unmatch", "--"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// The macro and the path of each include below `node`, not in an item of tests.
@@ -387,7 +418,8 @@ const P: &str = include_str!("../ui/dist/page.js");
         let large = fs::File::create(repo.join("large.bin")).expect("create");
         large.set_len((64 << 20) + 1).expect("a sparse file");
         assert_eq!(outside(&repo), ["keys/public.txt", "x.md"]);
-        let expected = cases.map(|(path, why)| (path.to_string(), why.to_string()));
+        let mut expected = cases.map(|(path, why)| (path.to_string(), why.to_string()));
+        expected.sort();
         assert_eq!(refused(&repo), expected);
     }
 

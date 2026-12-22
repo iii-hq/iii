@@ -41,11 +41,11 @@ use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use super::build::source_files;
+use super::build::{NOT_SOURCE, source_files};
 use super::clients::generated_package;
 use super::error::FxError;
 use super::generate::text::MARK;
-use super::includes::{Included, Refused, included, output};
+use super::includes::{Included, Refused, included, output, project_rule};
 use super::json::{Json, Obj};
 
 /// The files at the top of a worker folder that its interface depends on:
@@ -174,22 +174,48 @@ struct PackageCode {
 fn package_code(dir: &Path, upload: bool) -> Result<PackageCode, FxError> {
     let failed =
         |error: &dyn std::fmt::Display| bad(format!("the source of {}: {error:#}", dir.display()));
-    let listed = iii_fx_scan::source_files(dir).map_err(|error| failed(&error))?;
+    let package = fs::canonicalize(dir).map_err(|error| failed(&error))?;
+    let mut listed = iii_fx_scan::source_files(dir).map_err(|error| failed(&error))?;
     let roots = crate_roots(dir)?;
-    let modules =
+    let mut modules =
         iii_fx_scan::path_modules_declared(dir, &roots).map_err(|error| failed(&error))?;
+    let mut refused = Vec::new();
+    listed.retain(|(name, _)| match fs::canonicalize(dir.join(name)) {
+        // A link out of the package.
+        Ok(real) if !real.starts_with(&package) => {
+            of_project(&package, &real, upload, &mut refused)
+        }
+        _ => true,
+    });
+    modules.retain(|(_, real)| of_project(&package, real, upload, &mut refused));
     let names = listed.iter().map(|(name, _)| name);
     let mut rust: Vec<PathBuf> = names
         .filter(|name| name.ends_with(".rs"))
         .map(|name| dir.join(name))
         .collect();
     rust.extend(modules.iter().map(|(declared, _)| declared.clone()));
-    let included = included(dir, &rust, upload)?;
+    let mut included = included(&package, &rust, upload)?;
+    included.refused.extend(refused);
     Ok(PackageCode {
         listed,
         modules,
         included,
     })
+}
+
+/// Whether the upload may have `real`, which a `#[path]`, the manifest or a link of `package`
+/// names ([`project_rule`]). If not, `refused` gets it, as an ERROR.
+fn of_project(package: &Path, real: &Path, upload: bool, refused: &mut Vec<Refused>) -> bool {
+    let Some(why) = project_rule(package, real, upload) else {
+        return true;
+    };
+    refused.push(Refused {
+        literal: relative(package, real),
+        path: real.to_path_buf(),
+        why,
+        error: true,
+    });
+    false
 }
 
 /// The crate roots that the `Cargo.toml` of `dir` names: `package.build`,
@@ -359,7 +385,7 @@ pub struct BuildClosure {
     pub files: Vec<PathBuf>,
     /// The links of the host on the way to them.
     pub links: Vec<Symlink>,
-    /// The included files that it leaves out.
+    /// The files that the project names, and that it leaves out.
     pub refused: Vec<Refused>,
 }
 
@@ -528,6 +554,10 @@ fn path_crates(
 ///           rustc reads it; not another link to a folder (`data -> ...`)
 /// ```
 ///
+/// A module, a target of a manifest or a link that leaves its package has the rule of
+/// [`project_rule`]: the build runs `build.rs` with an open network, so no file that is not of
+/// the project goes into the upload.
+///
 /// A path that is not UTF-8 is refused: the VM gets its files by name.
 pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildClosure, FxError> {
     let manifest = read_toml(&folder.join("Cargo.toml"))?;
@@ -592,11 +622,14 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
     }
     let mut found = BTreeSet::new();
     let mut refused = Vec::new();
+    // The folders that a link of a package reaches.
+    let mut linked = BTreeSet::new();
     for dir in &packages {
         let failed = |error: &dyn std::fmt::Display| {
             bad(format!("the build files of {}: {error:#}", dir.display()))
         };
         let code = package_code(dir, true)?;
+        let package = fs::canonicalize(dir).map_err(|error| failed(&error))?;
         // Where rustc opens it: the links on the way go into the upload, and
         // a module folder through a link is uploaded whole (`include_str!`).
         for (declared, _) in code.modules {
@@ -604,8 +637,11 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
             let parent = declared.parent().unwrap_or(dir);
             let real = follow(parent, &mut on_the_way).map_err(|error| failed(&error))?;
             if !on_the_way.is_empty() {
+                if !of_project(&package, &real, true, &mut refused) {
+                    continue;
+                }
                 links.extend(on_the_way);
-                folders.push(real);
+                linked.insert((package.clone(), real));
             }
             found.insert(declared);
         }
@@ -619,21 +655,49 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
             if fs::symlink_metadata(&target).is_err() {
                 continue;
             }
+            let failed =
+                |e: std::io::Error| bad(format!("the build files of {}: {e}", target.display()));
             let mut on_the_way = BTreeSet::new();
-            let real = follow(&target, &mut on_the_way)
-                .map_err(|e| bad(format!("the build files of {}: {e}", target.display())))?;
-            if !on_the_way.is_empty() {
+            let real = follow(&target, &mut on_the_way).map_err(failed)?;
+            let package = fs::canonicalize(dir).map_err(failed)?;
+            if !on_the_way.is_empty() && of_project(&package, &real, true, &mut refused) {
                 links.extend(on_the_way);
-                folders.push(real);
+                linked.insert((package, real));
             }
         }
     }
     let mut walked = BTreeSet::new();
     for dir in &folders {
         let failed = |e: std::io::Error| bad(format!("the build files of {}: {e}", dir.display()));
-        let real = fs::canonicalize(dir).map_err(failed)?;
-        if walked.insert(real.clone()) {
-            found.extend(source_files(&real).map_err(failed)?);
+        walked.insert(fs::canonicalize(dir).map_err(failed)?);
+    }
+    for dir in &walked {
+        let failed = |e: std::io::Error| bad(format!("the build files of {}: {e}", dir.display()));
+        for file in source_files(dir).map_err(failed)? {
+            let real = fs::canonicalize(&file).map_err(failed)?;
+            // A link to a file of a folder of the upload, or to one that the walk leaves out.
+            let own = walked.iter().find_map(|dir| real.strip_prefix(dir).ok());
+            let kept = match own {
+                Some(inner) => !inner
+                    .iter()
+                    .any(|name| NOT_SOURCE.iter().any(|n| name == *n)),
+                None => of_project(dir, &real, true, &mut refused),
+            };
+            if kept {
+                found.insert(file);
+            }
+        }
+    }
+    // A linked folder is no package: each file of it has the rule of the project.
+    for (package, dir) in &linked {
+        let failed = |e: std::io::Error| bad(format!("the build files of {}: {e}", dir.display()));
+        for file in source_files(dir).map_err(failed)? {
+            let real = fs::canonicalize(&file).map_err(failed)?;
+            if walked.iter().any(|dir| file.starts_with(dir))
+                || project_rule(package, &real, true).is_none()
+            {
+                found.insert(file);
+            }
         }
     }
     found.extend(roots.iter().map(|root| root.join("Cargo.toml")));
@@ -658,6 +722,18 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
             links.extend(on_the_way);
         }
     }
+    // An ERROR says that the upload does not have the file: also not by another way.
+    refused.sort();
+    refused.dedup();
+    let errors: BTreeSet<&Path> = refused
+        .iter()
+        .filter(|one| one.error)
+        .map(|one| one.path.as_path())
+        .collect();
+    files.retain(|file| {
+        errors.is_empty()
+            || fs::canonicalize(file).is_ok_and(|real| !errors.contains(real.as_path()))
+    });
     let names = files
         .iter()
         .chain(links.iter().flat_map(|link| [&link.path, &link.target]));
@@ -674,7 +750,7 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
     })
 }
 
-/// The most files that the ERROR of [`unlisted`] names.
+/// The most files that an ERROR of the build names.
 const NAMED: usize = 5;
 
 /// The ERROR of a build of the Rust worker in `folder` that read a file of the project that
@@ -721,17 +797,38 @@ pub(crate) fn unlisted(
     if found.is_empty() {
         return Ok(None);
     }
+    Ok(Some(format!(
+        "the build reads files that `source` does not have, so a change of them does not make \
+         interface.json stale: {}. Give `include_str!` or `include_bytes!` a literal path \
+         (`\"../kits/a.md\"`), and make Rust code a module (`mod`).",
+        named(found)
+    )))
+}
+
+/// The ERROR of the files that a `#[path]`, the manifest or a link names and that the upload
+/// leaves out, also when the build does not read them.
+pub(crate) fn not_uploaded(folder: &Path, refused: &[Refused]) -> Option<String> {
+    let errors = refused.iter().filter(|one| one.error);
+    let found: BTreeSet<String> = errors
+        .map(|one| format!("{} ({})", relative(folder, &one.path), one.why))
+        .collect();
+    (!found.is_empty()).then(|| {
+        format!(
+            "a `#[path]`, a target of Cargo.toml, or a link names a file that the upload leaves \
+             out: {}.",
+            named(found)
+        )
+    })
+}
+
+/// The first [`NAMED`] of `found`, and how many more there are.
+fn named(found: BTreeSet<String>) -> String {
     let more = found.len().saturating_sub(NAMED);
     let mut names: Vec<String> = found.into_iter().take(NAMED).collect();
     if more > 0 {
         names.push(format!("and {more} more"));
     }
-    Ok(Some(format!(
-        "the build reads files that `source` does not have, so a change of them does not make \
-         interface.json stale: {}. Give `include_str!` or `include_bytes!` a literal path \
-         (`\"../kits/a.md\"`), and make Rust code a module (`mod`).",
-        names.join(", ")
-    )))
+    names.join(", ")
 }
 
 /// Whether the text of `file` starts with the mark of the generator, as the scan reads it.
@@ -961,6 +1058,13 @@ mod tests {
     impl Tree {
         fn new() -> Self {
             Tree(tempfile::tempdir().expect("a temp folder"))
+        }
+
+        /// A project with a repository: a link and a `#[path]` can leave their package.
+        fn repository() -> Self {
+            let tree = Tree::new();
+            tree.write(".git/HEAD", "");
+            tree
         }
 
         fn path(&self, relative: &str) -> PathBuf {
@@ -1557,6 +1661,7 @@ mod tests {
     #[test]
     fn the_build_closure_has_the_library_and_the_path_modules() {
         let tree = with_library();
+        tree.write(".git/HEAD", "");
         tree.write(
             "workers/notes/Cargo.toml",
             "[package]\nname = \"notes\"\n[dependencies]\n\
@@ -1791,7 +1896,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_link_to_a_file_is_a_file_in_its_canonical_folder() {
-        let tree = Tree::new();
+        let tree = Tree::repository();
         tree.write("w/Cargo.toml", "[package]\nname = \"w\"\n")
             .write("w/src/main.rs", "fn main() {}\n")
             .write("shared/notes.md", "x");
@@ -1846,7 +1951,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_build_closure_follows_a_link_to_a_target_folder_only() {
-        let tree = Tree::new();
+        let tree = Tree::repository();
         tree.write(
             "w/Cargo.toml",
             "[package]\nname = \"w\"\n[[bin]]\nname = \"tool\"\npath = \"tools/main.rs\"\n",
@@ -1897,7 +2002,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_build_closure_follows_a_target_link_of_a_member_in_the_root() {
-        let tree = Tree::new();
+        let tree = Tree::repository();
         tree.write(
             "ws/Cargo.toml",
             "[workspace]\nmembers = [\"w\", \"other\"]\n",
@@ -1921,7 +2026,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_build_closure_follows_a_link_to_a_module_folder() {
-        let tree = Tree::new();
+        let tree = Tree::repository();
         tree.write("w/Cargo.toml", "[package]\nname = \"w\"\n")
             .write("w/src/main.rs", "mod util;\nfn main() {}\n")
             .write(
@@ -1951,7 +2056,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_build_closure_has_the_links_on_the_way_to_a_path_module() {
-        let tree = Tree::new();
+        let tree = Tree::repository();
         tree.write("w/Cargo.toml", "[package]\nname = \"w\"\n")
             .write(
                 "w/src/main.rs",
