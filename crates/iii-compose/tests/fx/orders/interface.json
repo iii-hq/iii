@@ -241,7 +241,7 @@
       "description": null,
       "request": null,
       "response": null,
-      "grade": "confirmed",
+      "grade": "declared",
       "laws": [],
       "effects": [
         {
@@ -352,7 +352,7 @@
       "description": null,
       "request": null,
       "response": null,
-      "grade": "confirmed",
+      "grade": "declared",
       "laws": [],
       "effects": [
         {
