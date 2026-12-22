@@ -731,21 +731,26 @@ fn acts_of(
         .collect()
 }
 
+/// The grade of the function in the list of a run.
+pub fn is_confirmed(list: &Obj, function: &str) -> bool {
+    let functions = list.get("functions").and_then(Json::as_obj);
+    let entry = functions.and_then(|functions| functions.get(function));
+    let grade = entry.and_then(Json::as_obj).and_then(|e| e.get("grade"));
+    grade.and_then(Json::as_str) == Some("confirmed")
+}
+
 /// `confirmed` is `declared` for each function of `lowered` in the list of a run.
-pub fn lower(list: &mut Obj, lowered: &BTreeSet<String>) -> bool {
-    let mut changed = false;
+pub fn lower(list: &mut Obj, lowered: &BTreeSet<String>) {
     let Some(Json::Object(functions)) = list.get_mut("functions") else {
-        return changed;
+        return;
     };
     for function in lowered {
         if let Some(Json::Object(entry)) = functions.get_mut(function)
             && entry.get("grade").and_then(Json::as_str) == Some("confirmed")
         {
             entry.insert("grade".into(), "declared".into());
-            changed = true;
         }
     }
-    changed
 }
 
 #[cfg(test)]

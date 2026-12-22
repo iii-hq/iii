@@ -680,10 +680,12 @@ pub struct RunResult {
     /// The functions of the target with cases, when the engine refused each of these and no case
     /// of another function proves them (see [`Private`]), each with the reason.
     pub no_case_ran: BTreeMap<String, &'static str>,
-    /// The functions whose cases all failed, each with its first one.
+    /// The functions with a case that failed, each with its first one.
     pub failed: BTreeMap<String, String>,
-    /// Of the other ones, each case with no answer.
-    pub no_answer: Vec<String>,
+    /// The functions with a case that passed.
+    pub passed: BTreeSet<String>,
+    /// Each case with no answer, with its function.
+    pub no_answer: Vec<(String, String)>,
     pub functions: IndexMap<String, Function>,
     pub coverage: Option<Coverage>,
     pub mine: BTreeSet<String>,
@@ -873,8 +875,8 @@ impl<'a> Private<'a> {
     }
 
     /// Adds the step of a case. `calls`: what the function of the case calls. `clear`: each thing
-    /// of the step has a type or a caller.
-    fn add(&mut self, step: &Step, calls: &BTreeSet<String>, clear: bool) {
+    /// of the step has a type or a caller. `passes`: the case passes with it.
+    fn add(&mut self, step: &Step, calls: &BTreeSet<String>, clear: bool, passes: bool) {
         let Some(snapshot) = &step.snapshot else {
             return;
         };
@@ -891,7 +893,7 @@ impl<'a> Private<'a> {
                 self.doubt.entry(id).or_insert(NOT_CLEAR);
             }
             // A case that fails can stop before the function does what it does.
-            for part in parts.iter_mut().filter(|_| ran && step.ok) {
+            for part in parts.iter_mut().filter(|_| ran && passes) {
                 part.ran |= if part.own {
                     part.ran_in(snapshot, self.start)
                 } else {
@@ -1040,7 +1042,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
     let mut not_run: BTreeSet<String> = BTreeSet::new();
     let mut passed: BTreeSet<String> = BTreeSet::new();
     let mut failed: BTreeMap<String, String> = BTreeMap::new();
-    let mut no_answer: Vec<(&str, String)> = Vec::new();
+    let mut no_answer: Vec<(String, String)> = Vec::new();
     let [mut with_case, mut case_ran] = [BTreeSet::new(), BTreeSet::new()];
 
     let mut functions: IndexMap<String, Function> = IndexMap::new();
@@ -1091,18 +1093,6 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                     .await?;
                 if !step.refused {
                     case_ran.extend(keys.iter().cloned());
-                    // Without its mocks, a case can fail as planned.
-                    let is_last = with_mocks != given.is_empty();
-                    if step.ok {
-                        passed.insert(function_id.to_string());
-                    } else if is_last {
-                        let error = step.error.as_deref().unwrap_or("an error");
-                        let ended = format!("the case `{}` ended with {error}", case.name);
-                        if error == NO_ANSWER {
-                            no_answer.push((function_id, format!("{function_id}: {ended}")));
-                        }
-                        failed.entry(function_id.to_string()).or_insert(ended);
-                    }
                 }
                 // The engine refused the call: what the step saw is not of the function. It
                 // stays on one that the list has as public.
@@ -1151,7 +1141,24 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                 let mut nobody = step.engine.iter().filter(|call| call.nobody);
                 let with_caller = step.calls.len() == step.called_by.len()
                     && nobody.all(|call| call.caller_function.is_some());
-                private.add(&step, &calls, typed && with_caller);
+                // The run without the mocks of a case says nothing of its end: it can fail as
+                // planned, or pass before it needs them.
+                let is_last = with_mocks != given.is_empty();
+                private.add(&step, &calls, typed && with_caller, is_last && step.ok);
+                if is_last && !step.refused {
+                    if step.ok {
+                        passed.extend(keys.iter().cloned());
+                    } else {
+                        let error = step.error.as_deref().unwrap_or("an error");
+                        let ended = format!("the case `{}` ended with {error}", case.name);
+                        for id in &keys {
+                            if error == NO_ANSWER {
+                                no_answer.push((id.clone(), ended.clone()));
+                            }
+                            failed.entry(id.clone()).or_insert_with(|| ended.clone());
+                        }
+                    }
+                }
                 if let Some(snapshot) = &step.snapshot {
                     total = Some(snapshot.total.clone());
                     // Also of a refused step: they are no lines of the start, and a
@@ -1340,15 +1347,9 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             .into_iter()
             .filter_map(|id| private.no_proof(&id).map(|why| (id, why)))
             .collect(),
-        failed: failed
-            .into_iter()
-            .filter(|(id, _)| !passed.contains(id))
-            .collect(),
-        no_answer: no_answer
-            .into_iter()
-            .filter(|(id, _)| passed.contains(*id))
-            .map(|(_, ended)| ended)
-            .collect(),
+        failed,
+        passed,
+        no_answer,
         mine,
         catalog,
         engine,
@@ -1528,6 +1529,37 @@ fn renamed(inferred: &[Inferred], mine: &BTreeSet<String>) -> Vec<String> {
     out
 }
 
+/// The warnings on the cases that failed. A function with no case that passed is at most `declared`.
+/// Many cases fail as planned, so a function that has another reason for its grade has none.
+fn failed_cases(run: &RunResult, errors: &[Fault], list: &mut Obj) -> Vec<String> {
+    let mut out = Vec::new();
+    for (id, first) in &run.failed {
+        let is_confirmed = refusals::is_confirmed(list, id);
+        let passed = run.passed.contains(id);
+        if !passed {
+            refusals::lower(list, &BTreeSet::from([id.clone()]));
+        }
+        if !is_confirmed || errors.iter().any(|fault| fault.names(id)) {
+            continue;
+        }
+        out.push(match passed {
+            true => format!(
+                "{id}: {first}. The lines that it ran count as run: `confirmed` does not show what the function does after the error."
+            ),
+            false => format!(
+                "{id}: each of its cases failed: {first}. A case that fails can stop before the function does what it does. Add a case that passes. At most declared."
+            ),
+        });
+    }
+    for (id, ended) in &run.no_answer {
+        let has_it = |w: &String| w.starts_with(&format!("{id}: ")) && w.contains(ended);
+        if !out.iter().any(has_it) {
+            out.push(format!("{id}: {ended}"));
+        }
+    }
+    out
+}
+
 pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, RunError> {
     let mut run = run_cases(plan, driver).await?;
     let refusals = driver.refusals();
@@ -1537,22 +1569,6 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
     let background = take_background(&mut run.absent);
     let run = run;
     let (mut list, mut errors, mut warnings) = build_list(plan, &run);
-    warnings.extend(run.no_answer.iter().cloned());
-    if refusals.gone {
-        errors.push(Fault::all(format!(
-            "`{}` stopped while the check ran: at the end the engine has none of its functions.",
-            plan.name
-        )));
-    }
-    for (id, first) in &run.failed {
-        // Many workers have a case that fails as planned. A function that is `declared` has its
-        // reason: the lines that did not run.
-        if refusals::lower(&mut list, &BTreeSet::from([id.clone()])) && !refusals.gone {
-            warnings.push(format!(
-                "{id}: each of its cases failed: {first}. A case that fails can stop before the function does what it does. Add a case that passes. At most declared."
-            ));
-        }
-    }
     for absent in run.absent.iter().filter(|absent| absent.function == START) {
         if let Some((function_id, case)) = &absent.in_refused {
             let call = Thing::Call(absent.call.function_id.clone());
@@ -1608,7 +1624,15 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
     if run.start.refused {
         errors.push(Fault::all(refused_text(&plan.name)));
     }
+    if refusals.gone {
+        errors.push(Fault::all(format!(
+            "`{}` stopped while the check ran: at the end the engine has none of its functions.",
+            plan.name
+        )));
+    }
     errors.extend(plan.faults.iter().map(Fault::all));
+    // The last one: it reads the grades and the ERRORs.
+    warnings.extend(failed_cases(&run, &errors, &mut list));
     warnings.extend(plan.warnings.iter().cloned());
     warnings.extend(renamed(&plan.inferred, &run.mine));
     let (owners, mut hosted) = if plan.has_source() {
@@ -2107,9 +2131,12 @@ mod tests {
         assert!(run.refused_warnings[0].contains("state::claim"));
     }
 
-    /// The checked run of `w::a` with a case for each of `ends`, which runs each line of it.
-    /// `None` passes, `Some` is the error. The bool: the run with the mocks of the case.
-    fn with_ends(ends: &[(bool, Option<&str>)], gone: bool) -> Checked {
+    /// The checked run of `w::a` with a case for each of `ends`, which runs each line of it and of
+    /// `w::c`. `None` passes, `Some` is the error. The bool: the run with the mocks of the case.
+    fn with_ends(
+        ends: &[(bool, Option<&str>)],
+        change: impl FnOnce(&mut Plan, &mut Observed),
+    ) -> Checked {
         with_private(&[20, 21, 22], |plan, run| {
             let runs = ends.iter().map(|(with_mocks, error)| {
                 let mut run = run.runs[0].clone();
@@ -2126,59 +2153,112 @@ mod tests {
             let cases = vec![case; if mocks { 1 } else { ends.len() }];
             plan.cases.splice(..1, cases);
             run.runs.splice(..1, runs);
-            run.refusals.gone = gone;
+            change(plan, run);
         })
     }
 
-    /// A function whose cases all fail did not show what it does.
+    /// The warnings on the failed cases of a function.
+    fn on_cases(checked: &Checked, id: &str) -> Vec<String> {
+        let warnings = checked.warnings.iter();
+        let of_it = warnings.filter_map(|w| w.strip_prefix(&format!("{id}: ")));
+        let on_cases = of_it.filter(|w| w.contains("the case `") && !w.contains("mock"));
+        on_cases.map(String::from).collect()
+    }
+
+    const ALL_FAILED: &str = "A case that fails can stop before the function does what it does. Add a case that passes. At most declared.";
+    const SOME_FAILED: &str = "The lines that it ran count as run: `confirmed` does not show what the function does after the error.";
+
+    /// A function whose cases all fail did not show what it does, nor did the private function
+    /// that it calls. With one that passes, a warning names the one that failed.
     #[test]
     fn a_function_whose_cases_all_fail_is_declared() {
-        let late = "w::a: the case `w::a` ended with no answer in 20 s";
-        let failed = |how: &str| {
-            format!(
-                "w::a: each of its cases failed: the case `w::a` ended with {how}. A case that fails can stop before the function does what it does. Add a case that passes. At most declared."
-            )
-        };
-        let bad = Some("the error `E`");
+        let late = format!("the case `w::a` ended with {NO_ANSWER}");
+        let bad = "the case `w::a` ended with the error `E`";
+        let all = |ended: &str| vec![format!("each of its cases failed: {ended}. {ALL_FAILED}")];
+        let some = |ended: &str| vec![format!("{ended}. {SOME_FAILED}")];
+        let error = Some("the error `E`");
         let slow = Some(NO_ANSWER);
         type Ends<'a> = &'a [(bool, Option<&'a str>)];
-        let table: [(Ends, &str, Vec<String>); 7] = [
+        let table: [(Ends, &str, Vec<String>); 8] = [
             (&[(false, None)], "confirmed", vec![]),
-            (&[(false, bad)], "declared", vec![failed("the error `E`")]),
-            (&[(false, bad), (false, None)], "confirmed", vec![]),
-            (&[(false, slow)], "declared", vec![failed(NO_ANSWER)]),
-            (
-                &[(false, slow), (false, None)],
-                "confirmed",
-                vec![late.into()],
-            ),
+            (&[(false, error)], "declared", all(bad)),
+            (&[(false, error), (false, None)], "confirmed", some(bad)),
+            (&[(false, slow)], "declared", all(&late)),
+            (&[(false, None), (false, slow)], "confirmed", some(&late)),
+            // Only the run with the mocks says how the case ends.
             (&[(false, slow), (true, None)], "confirmed", vec![]),
-            (
-                &[(false, slow), (true, bad)],
-                "declared",
-                vec![failed("the error `E`")],
-            ),
+            (&[(false, None), (true, error)], "declared", all(bad)),
+            (&[(false, slow), (true, error)], "declared", all(bad)),
         ];
         for (ends, grade, wanted) in table {
-            let checked = with_ends(ends, false);
-            assert_eq!(entry_of(&checked, "w::a").0, grade, "{ends:?}");
-            let of_a = checked.warnings.iter().filter(|w| w.contains("the case `"));
-            let of_a = of_a.filter(|w| !w.contains("mock")).cloned();
-            assert_eq!(of_a.collect::<Vec<_>>(), wanted, "{ends:?}");
+            let checked = with_ends(ends, |_, _| {});
+            for id in ["w::a", "w::c"] {
+                assert_eq!(entry_of(&checked, id).0, grade, "{id} {ends:?}");
+            }
+            assert_eq!(on_cases(&checked, "w::a"), wanted, "{ends:?}");
             assert_eq!(checked.error_texts(), [""; 0]);
+        }
+    }
+
+    /// A function that is `declared` for another reason has no warning on a case that fails, but
+    /// always one on a case with no answer.
+    #[test]
+    fn a_case_with_no_answer_has_a_warning_with_each_grade() {
+        let late = format!("the case `w::a` ended with {NO_ANSWER}");
+        for (end, wanted) in [("the error `E`", vec![]), (NO_ANSWER, vec![late])] {
+            let checked = with_ends(&[(false, Some(end))], |_, run| {
+                for run in &mut run.runs {
+                    let total = &mut run.step.snapshot.as_mut().expect("lines").total;
+                    let total = total.get_mut("w.ts").expect("w.ts");
+                    total.not_run.push((13, String::new()));
+                    run.step.snapshot.as_mut().expect("lines").last = Default::default();
+                }
+            });
+            assert_eq!(entry_of(&checked, "w::a").0, "declared");
+            assert_eq!(on_cases(&checked, "w::a"), wanted);
+        }
+    }
+
+    /// The case calls a function of another worker, and `w::a` is the target of an observer of it.
+    #[test]
+    fn a_failed_case_of_another_worker_is_one_of_the_observer() {
+        let (pass, fail) = ((false, None), (false, Some("the error `E`")));
+        for (ends, grade, warnings) in [
+            (vec![pass], "confirmed", 0),
+            (vec![fail], "declared", 1),
+            (vec![pass, fail], "confirmed", 1),
+        ] {
+            let checked = with_ends(&ends, |plan, run| {
+                for case in &mut plan.cases[..ends.len()] {
+                    case.function = "x::saved".into();
+                }
+                for run in &mut run.runs[..ends.len()] {
+                    run.function = "x::saved".into();
+                }
+                plan.observing = vec![Observer {
+                    source: "x::saved".into(),
+                    target: "w::a".into(),
+                    file: "w.ts".into(),
+                    line: 9,
+                    args: String::new(),
+                    functions: Vec::new(),
+                }];
+            });
+            assert_eq!(entry_of(&checked, "w::a").0, grade, "{ends:?}");
+            assert_eq!(on_cases(&checked, "w::a").len(), warnings, "{ends:?}");
         }
     }
 
     /// Each function is `unknown` when the worker stopped, with one ERROR and no more warnings.
     #[test]
     fn a_worker_that_stopped_is_an_error() {
-        let checked = with_ends(&[(false, Some("the error `function_not_found`"))], true);
+        let ends = [(false, Some("the error `function_not_found`"))];
+        let checked = with_ends(&ends, |_, run| run.refusals.gone = true);
         let wanted =
             "`w` stopped while the check ran: at the end the engine has none of its functions.";
         assert_eq!(checked.error_texts(), [wanted]);
         assert_eq!(entry_of(&checked, "w::b").0, "unknown");
-        let of_a = checked.warnings.iter().find(|w| w.starts_with("w::a: "));
-        assert_eq!(of_a, None);
+        assert_eq!(on_cases(&checked, "w::a"), [""; 0]);
     }
 
     /// `w::a` (the lines 10-14) and `w::b` (15) are public, and `w::a` calls `w::c`, a private

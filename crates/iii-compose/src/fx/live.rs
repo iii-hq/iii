@@ -26,6 +26,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
 use iii_fx_coverage::Tool;
 use iii_sandbox_contract::{
     ConfigReference, NetworkMode, config_references, referenced_names, shown_config_names,
@@ -69,6 +71,8 @@ pub const SANDBOX_HOME_ENV: &str = "III_FX_SANDBOX_HOME";
 const CALL: Duration = Duration::from_secs(20);
 /// After the start of a worker, as the demo.
 const SETTLE: Duration = Duration::from_millis(600);
+/// The most time that a worker with no connection has to come back, at the end of the run.
+const BACK: Duration = Duration::from_secs(5);
 /// An observer runs after the call, and nobody waits for it.
 const OBSERVER: Duration = Duration::from_millis(500);
 const SHORT: Duration = Duration::from_secs(10);
@@ -1288,6 +1292,15 @@ fn noted(error: FxError, logs: &Path) -> FxError {
     }
 }
 
+impl Live {
+    /// Reads the record, and says if the target has no function now.
+    async fn reads_gone(&mut self) -> Result<bool, FxError> {
+        let calls = self.calls.read(self.stack.client()).await?;
+        self.pending.extend(calls);
+        Ok(self.calls.is_gone(&self.target))
+    }
+}
+
 impl Driver for Live {
     async fn start(&mut self) -> Result<Started, RunError> {
         Ok(self.start_all().await?)
@@ -1333,8 +1346,7 @@ impl Driver for Live {
     }
 
     async fn refused(&mut self) -> Result<bool, RunError> {
-        let calls = self.calls.read(self.stack.client()).await?;
-        self.pending.extend(calls);
+        wait_back(self, |live| live.reads_gone().boxed()).await?;
         self.progress.done(&self.target, "checked").await;
         Ok(self.calls.refused(&self.target))
     }
@@ -1396,11 +1408,27 @@ fn code_of(error: &iii_sdk::Error) -> String {
         let plain = |c: char| c.is_ascii_alphanumeric() || "_-.:".contains(c);
         (1..=40).contains(&code.len()) && code.chars().all(plain)
     };
-    match error.code().filter(is_code) {
-        Some("TIMEOUT") => NO_ANSWER.into(),
-        Some(code) => format!("the error `{code}`"),
-        None => "an error".into(),
+    match error {
+        // Not by its code: a worker can answer `TIMEOUT` too.
+        iii_sdk::Error::Timeout => NO_ANSWER.into(),
+        _ => match error.code().filter(is_code) {
+            Some(code) => format!("the error `{code}`"),
+            None => "an error".into(),
+        },
     }
+}
+
+/// Asks `is_gone` until it says no, for [`BACK`] at most, and once when it says no at first: a
+/// worker can connect again.
+async fn wait_back<T: Send>(
+    of: &mut T,
+    is_gone: impl for<'a> Fn(&'a mut T) -> BoxFuture<'a, Result<bool, FxError>>,
+) -> Result<(), FxError> {
+    let end = tokio::time::Instant::now() + BACK;
+    while is_gone(of).await? && tokio::time::Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Ok(())
 }
 
 /// `message` of a worker that is not up, with each reason of [`unfilled`].
@@ -1442,6 +1470,23 @@ mod tests {
         assert_eq!(done.boundary, Some(boundary));
     }
 
+    /// A worker that connects again at the end of the run has time for it. One that is there
+    /// costs no time, and one that stopped is waited for once.
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_that_is_gone_has_a_few_seconds_to_come_back() {
+        for (gone_for, waits) in [(0, 0), (1500, 1500), (60_000, 5000)] {
+            let start = tokio::time::Instant::now();
+            let mut asked = 0_u64;
+            let done = wait_back(&mut asked, |asked| {
+                *asked += 1;
+                async move { Ok(start.elapsed() < Duration::from_millis(gone_for)) }.boxed()
+            });
+            done.await.expect("a wait");
+            assert_eq!(start.elapsed(), Duration::from_millis(waits));
+            assert_eq!(asked, waits / 250 + 1);
+        }
+    }
+
     /// The text of an error can have a secret, and a worker can put any text in its code.
     #[test]
     fn a_failed_case_shows_only_the_code_of_its_error() {
@@ -1455,6 +1500,7 @@ mod tests {
         for code in ["TOP SECRET", "", &"a".repeat(41)] {
             assert_eq!(code_of(&remote(code)), "an error");
         }
+        assert_eq!(code_of(&remote("TIMEOUT")), "the error `TIMEOUT`");
         assert_eq!(code_of(&iii_sdk::Error::Timeout), NO_ANSWER);
         assert_eq!(NO_ANSWER, format!("no answer in {} s", CALL.as_secs()));
     }
