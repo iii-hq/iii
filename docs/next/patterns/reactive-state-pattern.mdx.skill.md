@@ -25,9 +25,15 @@ when a user record updates, propagate a calculated value into another scope when
 When the `status` key in the `orders` scope changes, run `orders::notify-status-change` with the
 change. `capture: ["input"]` gives the target the change document as the payload's `input`.
 
+The function is in the worker `orders` (`name: orders` in its `iii.worker.yaml`) and is defined with
+`fn` (see [Functions](../creating-workers/functions#register-a-function)). Its id has a `-`, so the
+definition gives it as `function_id` (`FunctionID` in Go).
+
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
+    import { fn, type Observed } from "iii-sdk";
+
     type StateChange = {
       event_type: "state:created" | "state:updated" | "state:deleted";
       scope: string;
@@ -36,10 +42,12 @@ change. `capture: ["input"]` gives the target the change document as the payload
       new_value: unknown;
     };
 
-    worker.registerFunction("orders::notify-status-change", async ({ input }: Observed<StateChange>) => {
-      await notifyCustomer(input.new_value);
+    async function notifyStatusChange({ input }: Observed<StateChange>) {
+      await notifyCustomer(input?.new_value);
       return null;
-    });
+    }
+
+    fn(notifyStatusChange, { function_id: "orders::notify-status-change" });
 
     // When orders/status changes, run orders::notify-status-change with the change.
     worker.observe(
@@ -55,10 +63,11 @@ change. `capture: ["input"]` gives the target the change document as the payload
   </Tab>
   <Tab title="Python">
     ```python
+    from iii import fn
+
+    @fn(function_id="orders::notify-status-change")
     def notify_status_change(observed: dict) -> None:
         notify_customer(observed["input"]["new_value"])
-
-    worker.register_function("orders::notify-status-change", notify_status_change)
 
     # When orders/status changes, run orders::notify-status-change with the change.
     worker.observe(
@@ -74,17 +83,15 @@ change. `capture: ["input"]` gives the target the change document as the payload
   </Tab>
   <Tab title="Rust">
     ```rust
-    use iii_sdk::{Capture, Error, Observed, RegisterFunction, Source};
+    use iii_sdk::{Capture, Error, Observed, Source};
     use serde_json::{Value, json};
 
-    worker.register_function(
-        "orders::notify-status-change",
-        RegisterFunction::new(|observed: Observed<Value>| {
-            let change = observed.input.unwrap_or_default();
-            notify_customer(&change["new_value"]);
-            Ok::<_, Error>(())
-        }),
-    );
+    #[iii_sdk::function(function_id = "orders::notify-status-change")]
+    fn notify_status_change(observed: Observed<Value>) -> Result<(), Error> {
+        let change = observed.input.unwrap_or_default();
+        notify_customer(&change["new_value"]);
+        Ok(())
+    }
 
     // When orders/status changes, run orders::notify-status-change with the change.
     worker.observe(
@@ -98,17 +105,17 @@ change. `capture: ["input"]` gives the target the change document as the payload
   </Tab>
   <Tab title="Go">
     ```go
-    worker.RegisterFunction("orders::notify-status-change", func(ctx context.Context, data json.RawMessage) (any, error) {
-        var observed struct {
-            Input struct {
-                NewValue json.RawMessage `json:"new_value"`
-            } `json:"input"`
+    func notifyStatusChange(ctx context.Context, observed iii.Observed) (any, error) {
+        var change struct {
+            NewValue json.RawMessage `json:"new_value"`
         }
-        if err := json.Unmarshal(data, &observed); err != nil {
+        if err := json.Unmarshal(observed.Input, &change); err != nil {
             return nil, err
         }
-        return nil, notifyCustomer(ctx, observed.Input.NewValue)
-    })
+        return nil, notifyCustomer(ctx, change.NewValue)
+    }
+
+    var _ = iii.Fn(notifyStatusChange, iii.RegisterFunctionOptions{FunctionID: "orders::notify-status-change"})
 
     // When orders/status changes, run orders::notify-status-change with the change.
     if _, err := worker.Observe(iii.Source{
