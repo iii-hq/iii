@@ -74,7 +74,8 @@ check ended.
 | `not_seen`    | array   | What the check cannot see, one text for each table (see below). Not empty: at most `declared`.                                                                                         |
 
 `grade` and `not_reached` read the coverage of the whole run of the worker: its start and each case.
-A line of the function that ran only at the start counts as run.
+A line of the function that ran only at the start counts as run. The run includes the steps of the
+calls that the engine refused.
 
 `not_seen` has a text for each table that the function reads, writes, or deletes from by its own
 types: `its table orders is on pg.internal:5432: the check cannot see if the function reads or writes
@@ -404,6 +405,14 @@ an item.
 | A `Call` type that names another function                                                                        | The functions that reach the call.                                     |
 | A refused client                                                                                                 | Each function.                                                         |
 | Code of the function that the scan cannot read (see [The functions of the source](#the-functions-of-the-source)) | The function.                                                          |
+
+What a step sees belongs to the function of its case, with these rules:
+
+| Step                                                                                                    | Where it goes                                                                                      |
+| ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| The engine refused the call of the case: `FORBIDDEN` for a private function, so its handler did not run | The start of the worker, not the function. `interface.json` does not list the start. A type of the start or of the function can explain what it saw, each step by itself. A warning names each thing. |
+| A call that has another function of the worker as its `caller.function_id`                              | Also that function. The function of the case keeps the call. The copy does not stop the ERROR of a line that did not run. |
+| A call with no `caller.function_id`                                                                     | The function of the case, or the start.                                                            |
 
 #### Schemas from TypeScript types
 
