@@ -256,6 +256,11 @@ announcement of another namespace closes that connection. With an explicit decla
 releases registrations: they wait for matching authorized metadata and admission of the worker name.
 A waiting worker queues at most 64 MiB of registrations; past that, the engine closes its connection.
 
+A supervisor that starts both instances does not need `wait`: with `engine::workers::handover` it
+tells the engine which worker is being replaced, on any listener, and the old one finishes its calls
+before it stops. `iii compose` does this for a worker with
+[`order: start-first`](compose#restarting-a-worker-without-a-gap).
+
 A connection that stops answering, such as a frozen process or a host lost behind a partition, keeps
 its name until the engine drops it after `idle_timeout_ms` (default `60000`, `0` turns it off, at
 least `1000` otherwise): a

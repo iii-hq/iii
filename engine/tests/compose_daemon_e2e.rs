@@ -2055,6 +2055,320 @@ containers:
     daemon.shutdown().await;
 }
 
+/// A project of one `start-first` worker, up, with its process registered by the test: `starts`
+/// has one line with the process's pid per start, and the second start does `second`.
+async fn start_first_project(
+    port: u16,
+    daemon: &Daemon,
+    dir: &std::path::Path,
+    namespace: &str,
+    second: &str,
+) -> (std::path::PathBuf, std::path::PathBuf, iii_sdk::IIIClient) {
+    let file = project(
+        dir,
+        &format!(
+            r#"
+namespace: {namespace}
+startup_timeout: 5s
+stop_timeout: 5s
+containers:
+  api:
+    worker: path://./workers/api
+    config_override:
+      mode: declared
+    restart:
+      condition: on-failure
+      order: start-first
+    scripts:
+      run: "sh ./run.sh"
+"#
+        ),
+        &["api"],
+    );
+    std::fs::write(
+        dir.join("workers/api/run.sh"),
+        format!(
+            "echo $$ >> starts\nif [ $(wc -l < starts) -eq 2 ]; then {second}; fi\nexec sleep 30\n"
+        ),
+    )
+    .unwrap();
+    let starts = dir.join("workers/api/starts");
+    let up = call(
+        port,
+        "compose::up",
+        json!({ "file": file.to_str().unwrap() }),
+    );
+    let ready = async {
+        wait_for_attempts(&starts, 1).await;
+        let api = register_answering_worker(port, namespace, "old");
+        wait_for_worker_state(daemon, namespace, "api", true).await;
+        api
+    };
+    let (up, api) = tokio::join!(up, ready);
+    let up = up.expect("compose::up should answer");
+    assert_eq!(up["status"], "ok", "{up}");
+    (file, starts, api)
+}
+
+/// Worker `api`, whose `api::who` answers `who` after the payload's `ms`.
+fn register_answering_worker(port: u16, namespace: &str, who: &'static str) -> iii_sdk::IIIClient {
+    let api = register_test_worker(port, namespace, "api");
+    api.register_function(
+        "api::who",
+        RegisterFunction::new_async(move |input: Value| async move {
+            let ms = input["ms"].as_u64().unwrap_or_default();
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            Ok::<_, iii_sdk::Error>(json!(who))
+        }),
+    );
+    api
+}
+
+fn pids(starts: &std::path::Path) -> Vec<i32> {
+    std::fs::read_to_string(starts)
+        .unwrap()
+        .lines()
+        .map(|line| line.trim().parse().unwrap())
+        .collect()
+}
+
+fn alive(pid: i32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// `order: start-first`: the running worker serves until the new one has registered, finishes the
+/// call it is running, and only then is stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_first_restart_replaces_the_worker_without_a_gap() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let daemon = start_daemon(port).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (file, starts, old) =
+        start_first_project(port, &daemon, tmp.path(), "start-first", "true").await;
+    let who = |ms: u64| call_in(port, Some("start-first"), "api::who", json!({ "ms": ms }));
+
+    let restart = call(
+        port,
+        "compose::restart",
+        json!({ "file": file.to_str().unwrap(), "worker": "api" }),
+    );
+    let replaced = async {
+        wait_for_attempts(&starts, 2).await;
+        assert!(
+            alive(pids(&starts)[0]),
+            "the running process is not stopped first"
+        );
+        assert_eq!(who(0).await.unwrap(), "old");
+        let long = tokio::spawn(call_in(
+            port,
+            Some("start-first"),
+            "api::who",
+            json!({ "ms": 1_500 }),
+        ));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let new = register_answering_worker(port, "start-first", "new");
+        // Every call from here on is answered, first by one and then by the other.
+        let mut answers = Vec::new();
+        while answers.last() != Some(&json!("new")) {
+            answers.push(who(0).await.expect("a call through the replacement"));
+        }
+        assert!(
+            alive(pids(&starts)[0]),
+            "the replaced process stays until its call is answered"
+        );
+        assert_eq!(long.await.unwrap().unwrap(), "old");
+        new
+    };
+    let (restart, new) = tokio::join!(restart, replaced);
+    let restart = restart.expect("compose::restart should answer");
+    assert_eq!(restart["status"], "ok", "{restart}");
+    let pids = pids(&starts);
+    assert_eq!(pids.len(), 2);
+    assert!(!alive(pids[0]), "the replaced process is stopped");
+    assert!(alive(pids[1]));
+    old.shutdown_async().await;
+    assert_eq!(who(0).await.unwrap(), "new");
+
+    new.shutdown_async().await;
+    daemon.shutdown().await;
+}
+
+/// A replacement that does not start is reported, and the running worker keeps serving.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_first_restart_that_fails_leaves_the_worker_running() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let daemon = start_daemon(port).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (file, starts, old) =
+        start_first_project(port, &daemon, tmp.path(), "start-first-fails", "exit 3").await;
+
+    // Changed since it started: the restart sets the file's value again, for the new process.
+    let name = "start-first-fails-api";
+    for (function, more) in [
+        (
+            "configuration::register",
+            json!({ "name": "api", "description": "", "schema": {} }),
+        ),
+        (
+            "configuration::set",
+            json!({ "value": { "mode": "changed live" } }),
+        ),
+    ] {
+        let mut input = more;
+        input["id"] = json!(name);
+        call(port, function, input)
+            .await
+            .expect("change api's configuration");
+    }
+
+    let restart = call(
+        port,
+        "compose::restart",
+        json!({ "file": file.to_str().unwrap(), "worker": "api" }),
+    )
+    .await
+    .expect("compose::restart should answer");
+
+    assert_eq!(restart["status"], "failed", "{restart}");
+    assert_eq!(restart["changed"], false, "{restart}");
+    assert_eq!(
+        restart["error"]["code"], "CHILD_EXITED_BEFORE_REGISTRATION",
+        "{restart}"
+    );
+    let message = restart["error"]["message"].as_str().unwrap();
+    assert!(
+        message.ends_with("api keeps running as it was"),
+        "{message}"
+    );
+    let active = call(
+        port,
+        "configuration::get",
+        json!({ "id": name, "raw": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        active["value"],
+        json!({ "mode": "changed live" }),
+        "{active}"
+    );
+    assert!(alive(pids(&starts)[0]));
+    wait_for_container_state(port, &file, "api", "ready").await;
+    let who = call_in(port, Some("start-first-fails"), "api::who", json!({})).await;
+    assert_eq!(who.unwrap(), "old");
+
+    old.shutdown_async().await;
+    daemon.shutdown().await;
+}
+
+/// One edit of two `start-first` workers, where the second one's new process fails: each is
+/// replaced in turn, the first one runs with its new settings, and the second one keeps serving
+/// until the same edit is asked for again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_of_two_start_first_workers_replaces_each_in_turn() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let daemon = start_daemon(port).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let container = |name: &str, more: &str| {
+        format!(
+            r#"  {name}:
+    worker: path://./workers/{name}
+{more}    restart:
+      condition: on-failure
+      order: start-first
+    scripts:
+      run: "sh ./run.sh"
+"#
+        )
+    };
+    let file = project(
+        tmp.path(),
+        &format!(
+            "namespace: two-edited\nstartup_timeout: 5s\nstop_timeout: 5s\ncontainers:\n{}{}",
+            container("api", ""),
+            container("web", "    start_after: [api]\n"),
+        ),
+        &["api", "web"],
+    );
+    let run = |second: &str| {
+        format!(
+            "echo $$ >> starts\necho \"$MODE\" >> modes\nif [ $(wc -l < starts) -eq 2 ]; then {second}; fi\nexec sleep 30\n"
+        )
+    };
+    let dir = |name: &str| tmp.path().join("workers").join(name);
+    std::fs::write(dir("api").join("run.sh"), run("true")).unwrap();
+    std::fs::write(dir("web").join("run.sh"), run("exit 3")).unwrap();
+    let (api_starts, web_starts) = (dir("api").join("starts"), dir("web").join("starts"));
+
+    let up = call(
+        port,
+        "compose::up",
+        json!({ "file": file.to_str().unwrap() }),
+    );
+    let ready = async {
+        wait_for_attempts(&api_starts, 1).await;
+        let api = register_answering_worker(port, "two-edited", "old");
+        wait_for_attempts(&web_starts, 1).await;
+        let web = register_test_worker(port, "two-edited", "web");
+        wait_for_worker_state(&daemon, "two-edited", "web", true).await;
+        (api, web)
+    };
+    let (up, (old, web)) = tokio::join!(up, ready);
+    assert_eq!(up.expect("compose::up should answer")["status"], "ok");
+
+    let edit = json!({
+        "file": file.to_str().unwrap(),
+        "workers": [
+            { "worker": "./workers/api", "environment": { "MODE": "new" } },
+            { "worker": "./workers/web", "environment": { "MODE": "new" } },
+        ],
+    });
+    let edited = call(port, "compose::add", edit.clone())
+        .await
+        .expect("compose::add should answer");
+    wait_for_attempts(&api_starts, 2).await;
+    assert!(alive(pids(&api_starts)[0]), "not stopped first");
+    let new = register_answering_worker(port, "two-edited", "new");
+    let operation = wait_for_operation(port, None, edited["operation_id"].as_str().unwrap()).await;
+    assert_eq!(operation["status"], "failed", "{operation}");
+
+    let who = call_in(port, Some("two-edited"), "api::who", json!({})).await;
+    assert_eq!(who.unwrap(), "new");
+    let (api_pids, web_pids) = (pids(&api_starts), pids(&web_starts));
+    assert_eq!((api_pids.len(), web_pids.len()), (2, 2));
+    assert!(!alive(api_pids[0]) && alive(api_pids[1]));
+    assert!(alive(web_pids[0]), "the one that failed was not replaced");
+    let modes = std::fs::read_to_string(dir("api").join("modes")).unwrap();
+    assert_eq!(modes, "\nnew\n");
+
+    // The same edit again changes nothing in the file, and web does not run what the file says.
+    let retried = call(port, "compose::add", edit)
+        .await
+        .expect("compose::add should answer");
+    wait_for_attempts(&web_starts, 3).await;
+    let replaced = register_test_worker(port, "two-edited", "web");
+    let operation = wait_for_operation(port, None, retried["operation_id"].as_str().unwrap()).await;
+    assert_eq!(operation["status"], "succeeded", "{operation}");
+    let (api_after, web_after) = (pids(&api_starts), pids(&web_starts));
+    assert_eq!(api_after, api_pids, "api already runs it");
+    assert!(!alive(web_after[0]) && alive(web_after[2]));
+    let modes = std::fs::read_to_string(dir("web").join("modes")).unwrap();
+    assert_eq!(modes, "\nnew\nnew\n");
+
+    for worker in [old, new, web, replaced] {
+        worker.shutdown_async().await;
+    }
+    daemon.shutdown().await;
+}
+
 /// `on-failure` does not restart a successful run-time exit. The worker is
 /// stopped, has no live PID, and does not retain an error from an earlier
 /// state.

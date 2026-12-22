@@ -1302,7 +1302,7 @@ impl ObserverRegistry {
             };
             sync.revision += 1;
             let revision = sync.revision;
-            self.announce(observer, announced_to, revision);
+            self.announce(observer, announced_to, revision, false);
             self.notify(
                 announced_to,
                 Message::ObserverAdded {
@@ -1583,6 +1583,12 @@ impl ObserverRegistry {
             // Only a registration reads `function_owners`: a release calls
             // this while holding the function's shard.
             let acked = registered && self.acked_by_default(&key);
+            // The worker that replaces the function's host acks its observers
+            // too, and they stay active meanwhile.
+            let handed_over = registered
+                && self
+                    .owner_of(&key)
+                    .is_some_and(|owner| self.successors.contains_key(&owner.connection));
             {
                 let mut sync = entry.sync.write();
                 sync.announced_to = None;
@@ -1600,8 +1606,9 @@ impl ObserverRegistry {
                 }
                 // The function's set is rebuilt once for all of them below.
                 if let Some(transition) = self.transition(&observer, |flags| {
+                    let kept = handed_over && flags.function_available && flags.owner_acked;
                     flags.function_available = registered;
-                    flags.owner_acked = acked;
+                    flags.owner_acked = acked || kept;
                     flags.announced = None;
                     flags.rejected_by_owner = false;
                 }) && self
@@ -1797,8 +1804,9 @@ impl ObserverRegistry {
                     })
                 })
                 .collect();
+            let keeping_acks = self.successors.contains_key(&worker.id);
             for observer in &observers {
-                self.announce(observer, worker.id, revision);
+                self.announce(observer, worker.id, revision, keeping_acks);
             }
             self.notify(
                 worker.id,
@@ -1831,12 +1839,19 @@ impl ObserverRegistry {
 
     /// Records that `owner` is being told about `observer` at `revision` (the
     /// caller holds the function's `sync` and sends the message): the
-    /// observer waits for the ack of this announcement.
-    fn announce(self: &Arc<Self>, observer: &Arc<Observer>, owner: Uuid, revision: u64) {
+    /// observer waits for the ack of this announcement. With `keeping_ack`,
+    /// one that the owner before acked is active meanwhile.
+    fn announce(
+        self: &Arc<Self>,
+        observer: &Arc<Observer>,
+        owner: Uuid,
+        revision: u64,
+        keeping_ack: bool,
+    ) {
         let generation = self.announcements.fetch_add(1, Ordering::Relaxed) + 1;
         // Nothing to dispose here: clearing the ack only gates `active`.
         self.update(observer, |flags| {
-            flags.owner_acked = false;
+            flags.owner_acked &= keeping_ack;
             flags.returning = false;
             flags.rejected_by_owner = false;
             flags.announced = Some(Announcement {
@@ -2044,7 +2059,7 @@ impl ObserverRegistry {
             };
             sync.revision += 1;
             let revision = sync.revision;
-            self.announce(observer, announced_to, revision);
+            self.announce(observer, announced_to, revision, false);
             self.notify(
                 announced_to,
                 Message::ObserverAdded {
@@ -2544,6 +2559,24 @@ mod tests {
         assert_eq!(needs(&engine), read.union(delivered));
     }
 
+    /// The end of a connection's observing leaves alone an observer that its
+    /// replacement took over after the list of them was read.
+    #[tokio::test]
+    async fn only_the_worker_observing_now_suspends_an_observer() {
+        use super::super::events::test_support;
+        let engine = std::sync::Arc::new(crate::engine::Engine::new());
+        let _source = test_support::capture(&engine, "test::src");
+        let _target = test_support::capture(&engine, "test::dst");
+        let _socket = test_support::observe(&engine, "obs", "test::src", "test::dst", None).await;
+        let registry = engine.observers.clone();
+        let observer = registry.get("obs").unwrap();
+
+        assert!(registry.suspend(&observer, Uuid::new_v4()).is_none());
+        assert!(observer.flags().observing_connected);
+        registry.suspend(&observer, observer.observing_connection());
+        assert!(!observer.flags().observing_connected);
+    }
+
     /// An ack timeout fires for the announcement it was armed for only: a
     /// re-announcement in between makes the first one's timer a no-op.
     #[tokio::test]
@@ -2558,9 +2591,9 @@ mod tests {
         let owner = Uuid::new_v4();
         let generation = |o: &Observer| o.flags().announced.unwrap().generation;
 
-        registry.announce(&observer, owner, 1);
+        registry.announce(&observer, owner, 1, false);
         let first = generation(&observer);
-        registry.announce(&observer, owner, 2);
+        registry.announce(&observer, owner, 2, false);
         let second = generation(&observer);
         assert_ne!(first, second);
 

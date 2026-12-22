@@ -43,6 +43,13 @@ const DEFAULT_NAMESPACE: &str = "default";
 /// Budget for a single introspection or configuration call.
 const CALL_TIMEOUT_MS: u64 = 10_000;
 
+/// Moves a worker's name to a replacement started beside it.
+const HANDOVER: &str = "engine::workers::handover";
+
+/// How long a handover stays open: a build and a `pre_run` run inside it. Compose closes the ones
+/// it gives up, so this only ends one left by a daemon that died.
+const HANDOVER_OPEN_FOR: Duration = Duration::from_secs(3600);
+
 pub struct EngineClient {
     client: IIIClient,
     /// Namespace this daemon registered in — the same one `compose::*` lands
@@ -470,6 +477,118 @@ impl EngineClient {
 
             tokio::time::sleep(READINESS_POLL_INTERVAL).await;
         }
+    }
+
+    async fn handover(
+        &self,
+        payload: Value,
+        timeout: Duration,
+    ) -> std::result::Result<Value, iii_sdk::Error> {
+        self.client
+            .call(
+                CallRequest {
+                    function_id: HANDOVER.to_string(),
+                    payload,
+                    action: None,
+                    timeout_ms: Some(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)),
+                }
+                .namespace(DEFAULT_NAMESPACE),
+            )
+            .await
+    }
+
+    /// Lets a second worker named `container` start and wait for the name. Returns the handover's
+    /// id, or why this engine cannot do it: it is older, it does not let this daemon, or no worker
+    /// of that name is connected.
+    pub(crate) async fn open_handover(
+        &self,
+        namespace: &str,
+        container: &str,
+    ) -> std::result::Result<String, String> {
+        let answer = self
+            .handover(
+                json!({
+                    "action": "open",
+                    "name": container,
+                    "namespace": namespace,
+                    "timeout_ms": u64::try_from(HANDOVER_OPEN_FOR.as_millis()).unwrap_or(u64::MAX),
+                }),
+                Duration::from_millis(CALL_TIMEOUT_MS),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        answer
+            .get("handover_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| format!("{HANDOVER} answered without a handover_id"))
+    }
+
+    /// Moves the name to `child` once it has registered, within `wait`, and gives the worker it
+    /// replaces `drain` to answer the calls it is running. Returns how many it did not.
+    pub(crate) async fn complete_handover(
+        &self,
+        id: &str,
+        container: &str,
+        child: &Child,
+        wait: Duration,
+        drain: Duration,
+        log_dir: &std::path::Path,
+    ) -> Result<u64> {
+        let millis = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        let moved = self.handover(
+            json!({
+                "action": "complete",
+                "handover_id": id,
+                "timeout_ms": millis(wait),
+                "drain_timeout_ms": millis(drain),
+            }),
+            // The engine keeps both deadlines; this one is for an engine that does not answer.
+            wait.saturating_add(drain)
+                .saturating_add(Duration::from_secs(30)),
+        );
+        let exited = async {
+            loop {
+                if let crate::process::Outcome::Exited(status) = child.poll() {
+                    return status;
+                }
+                tokio::time::sleep(READINESS_POLL_INTERVAL).await;
+            }
+        };
+        tokio::select! {
+            moved = moved => match moved {
+                Ok(answer) => Ok(answer
+                    .get("unfinished_calls")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default()),
+                Err(iii_sdk::Error::Remote { code, .. }) if code == "HANDOVER_TIMEOUT" => {
+                    Err(ComposeError::ReadinessTimeout {
+                        container: container.to_string(),
+                        seconds: wait.as_secs(),
+                    })
+                }
+                Err(source) => Err(ComposeError::EngineCallFailed {
+                    function: HANDOVER.to_string(),
+                    message: source.to_string(),
+                }),
+            },
+            status = exited => Err(ComposeError::ChildExitedBeforeReady {
+                container: container.to_string(),
+                code: status.code().unwrap_or(-1),
+                tail: log_tail(log_dir, container),
+            }),
+        }
+    }
+
+    /// Gives up a handover. `true` only when the engine says that nothing moved: with no answer
+    /// the name may be the replacement's, and stopping and starting the worker is right either way.
+    pub(crate) async fn cancel_handover(&self, id: &str) -> bool {
+        self.handover(
+            json!({ "action": "cancel", "handover_id": id }),
+            Duration::from_millis(CALL_TIMEOUT_MS),
+        )
+        .await
+        .is_ok()
     }
 
     /// Whether a worker named `container` is connected in `namespace`.

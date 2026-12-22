@@ -1,0 +1,635 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! `engine::workers::handover` end to end, on a listener that refuses a second
+//! worker of the same name (the default): the supervisor opens a handover,
+//! starts the replacement beside the worker, and completes it.
+
+mod observe_support;
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use iii::observer::ObserversConfig;
+use observe_support::{
+    Client, TestEngine, connect, connect_query, connect_v2, eventually, in_process, registered,
+    spawn_engine, spawn_engine_with, unrestricted_listener,
+};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+const HANDOVER: &str = "engine::workers::handover";
+
+async fn engine() -> TestEngine {
+    spawn_engine(ObserversConfig::default()).await
+}
+
+fn rejected(frame: &Value) -> bool {
+    frame["type"] == "registrationrejected"
+}
+
+async fn open(supervisor: &mut Client, name: &str, timeout_ms: u64) -> Value {
+    let call = supervisor
+        .call(
+            HANDOVER,
+            json!({ "action": "open", "name": name, "timeout_ms": timeout_ms }),
+        )
+        .await;
+    supervisor.result(call).await
+}
+
+async fn opened(supervisor: &mut Client, name: &str) -> String {
+    let answer = open(supervisor, name, 30_000).await;
+    answer["result"]["handover_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("open answered {answer}"))
+        .to_string()
+}
+
+async fn complete(supervisor: &mut Client, id: &str, drain_ms: u64) -> Uuid {
+    supervisor
+        .call(
+            HANDOVER,
+            json!({
+                "action": "complete", "handover_id": id,
+                "timeout_ms": 4_000, "drain_timeout_ms": drain_ms,
+            }),
+        )
+        .await
+}
+
+/// A second `svc`, waiting for the name with `functions` queued.
+async fn replacement(t: &TestEngine, functions: &[&str]) -> Client {
+    let mut next = Client::connect_with(t.port, "svc", true, None).await;
+    for id in functions {
+        next.register_function(id).await;
+    }
+    next
+}
+
+fn holds_name(t: &TestEngine, worker: &Client) -> bool {
+    t.engine
+        .worker_registry
+        .get_worker_name(&worker.worker_id)
+        .as_deref()
+        == Some("svc")
+}
+
+/// The replacement takes the name and the functions; the call the old worker
+/// was running is answered by it, and only then does the handover complete.
+#[tokio::test]
+async fn a_replacement_takes_over_and_the_old_worker_finishes_its_call() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut caller = connect(&t, "caller", true).await;
+    let mut old = connect(&t, "svc", true).await;
+    old.register_function("svc::run").await;
+    old.register_function("svc::dropped").await;
+    registered(&t.engine, "default", "svc::dropped").await;
+
+    let running = caller.call("svc::run", json!({ "n": 1 })).await;
+    let invoke = old.invoked("svc::run").await;
+
+    let id = opened(&mut supervisor, "svc").await;
+    let mut next = replacement(&t, &["svc::run", "svc::added"]).await;
+    let completing = complete(&mut supervisor, &id, 5_000).await;
+    assert!(
+        eventually(|| holds_name(&t, &next)).await,
+        "the replacement takes the name with the old worker still connected"
+    );
+    assert!(!next.has_seen(rejected));
+    registered(&t.engine, "default", "svc::added").await;
+
+    // New calls go to the replacement while the old one is still busy.
+    let call = caller.call("svc::run", json!({ "n": 2 })).await;
+    let served = next.invoked("svc::run").await;
+    next.reply(&served, json!({ "by": "next" })).await;
+    assert_eq!(caller.result(call).await["result"]["by"], "next");
+    assert!(
+        !supervisor.has_seen(|frame| frame["invocation_id"] == completing.to_string()),
+        "the handover waits for the call the old worker is running"
+    );
+
+    old.reply(&invoke, json!({ "by": "old" })).await;
+    assert_eq!(caller.result(running).await["result"]["by"], "old");
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+    assert_eq!(done["result"]["unfinished_calls"], 0);
+    assert_eq!(done["result"]["worker_id"], next.worker_id.to_string());
+    assert_eq!(
+        done["result"]["previous_worker_id"],
+        old.worker_id.to_string()
+    );
+
+    let gone = caller.call("svc::dropped", json!({})).await;
+    assert!(
+        !caller.result(gone).await["error"].is_null(),
+        "a function the replacement does not register goes with the old worker"
+    );
+    old.disconnect().await;
+    let call = caller.call("svc::run", json!({ "n": 3 })).await;
+    let served = next.invoked("svc::run").await;
+    next.reply(&served, json!({ "by": "next" })).await;
+    assert_eq!(
+        caller.result(call).await["result"]["by"],
+        "next",
+        "the old connection closing takes nothing from the replacement"
+    );
+}
+
+/// Calls made without a pause through the whole handover are all answered.
+#[tokio::test]
+async fn no_call_fails_during_a_handover() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut old = connect(&t, "svc", true).await;
+    old.register_function("svc::run").await;
+    registered(&t.engine, "default", "svc::run").await;
+
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let serve = |mut worker: Client, by: &'static str| {
+        let mut stopped = stopped.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stopped.changed() => break,
+                    frame = worker.recv() => match frame {
+                        Some(frame) if frame["type"] == "invokefunction" => {
+                            worker.reply(&frame, json!({ "by": by })).await;
+                        }
+                        Some(_) => {}
+                        None => break,
+                    },
+                }
+            }
+        })
+    };
+    let mut caller = connect(&t, "caller", true).await;
+    let calling = Arc::new(AtomicBool::new(true));
+    let until = calling.clone();
+    let calls = tokio::spawn(async move {
+        let mut answers = Vec::new();
+        while until.load(Ordering::Relaxed) {
+            let call = caller.call("svc::run", json!({})).await;
+            answers.push(caller.result(call).await);
+        }
+        answers
+    });
+
+    let serving_old = serve(old, "old");
+    let id = opened(&mut supervisor, "svc").await;
+    let serving_next = serve(replacement(&t, &["svc::run"]).await, "next");
+    let completing = complete(&mut supervisor, &id, 5_000).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The last call is answered before the workers go.
+    calling.store(false, Ordering::Relaxed);
+    let answers = calls.await.unwrap();
+    stop.send_replace(true);
+    serving_old.await.unwrap();
+    serving_next.await.unwrap();
+    let failed: Vec<(usize, &Value)> = answers
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| !a["error"].is_null())
+        .collect();
+    assert!(
+        failed.is_empty(),
+        "{} of {} calls failed: {:?}",
+        failed.len(),
+        answers.len(),
+        failed.first()
+    );
+    for by in ["old", "next"] {
+        assert!(
+            answers.iter().any(|a| a["result"]["by"] == by),
+            "{by} answered some of {} calls",
+            answers.len()
+        );
+    }
+}
+
+fn invoked(frame: &Value) -> bool {
+    frame["type"] == "invokefunction"
+}
+
+/// Ids as an SDK gives them: a new one for each observer of each process.
+const OLD: &str = "0b0e8b0c-54a5-4c5e-9d52-6a3c4a1f0001";
+const NEXT: &str = "0b0e8b0c-54a5-4c5e-9d52-6a3c4a1f0002";
+
+/// An observer the replacement registers again is the same one: the worker
+/// that hosts the observed function hears nothing, and what it says of the
+/// observer, under the id it knows, reaches the replacement, which hears the
+/// id it gave.
+#[tokio::test]
+async fn an_observer_changes_hands_without_its_host_hearing_of_it() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut source = connect(&t, "source", true).await;
+    source.register_function("source::event").await;
+    registered(&t.engine, "default", "source::event").await;
+    let observe = |id: &str| json!({ "type": "observe", "id": id, "source": { "function_id": "source::event" }, "target": { "function_id": "svc::on" } });
+
+    let mut old = connect(&t, "svc", true).await;
+    old.register_function("svc::on").await;
+    old.observe_active(observe(OLD)).await;
+    source
+        .expect("the old observer", |f| f["type"] == "observeradded")
+        .await;
+
+    let id = opened(&mut supervisor, "svc").await;
+    let mut next = replacement(&t, &["svc::on"]).await;
+    next.send(observe(NEXT)).await;
+    let completing = complete(&mut supervisor, &id, 5_000).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+    let answer = next
+        .expect("its observeresult", |f| f["type"] == "observeresult")
+        .await;
+    assert_eq!(answer["id"], NEXT, "{answer}");
+    assert_eq!(answer["state"], "active", "{answer}");
+
+    // An event the host matched, and a call it makes through the observer.
+    let mut caller = connect(&t, "caller", true).await;
+    let call = caller.call("source::event", json!({})).await;
+    let invoke = source.invoked("source::event").await;
+    source.reply_matched(&invoke, json!({}), &[OLD]).await;
+    caller.result(call).await;
+    let event = next.invoked("svc::on").await;
+    assert_eq!(event["activation"]["observer_id"], NEXT, "{event}");
+    let through = source
+        .call_with(
+            "svc::on",
+            json!({}),
+            json!({ "activation": { "observer_id": OLD } }),
+        )
+        .await;
+    let invoke = next.invoked("svc::on").await;
+    next.reply(&invoke, json!({ "ok": true })).await;
+    assert_eq!(source.result(through).await["result"]["ok"], true);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!next.has_seen(invoked), "each runs once");
+    assert!(!old.has_seen(invoked), "not through the old worker");
+    let of_observers = |f: &Value| f["type"] == "observeradded" || f["type"] == "observerremoved";
+    assert!(!source.has_seen(of_observers), "the host hears nothing");
+
+    // The old worker has it no more, and its last frames change nothing.
+    old.send(json!({ "type": "unobserve", "id": OLD })).await;
+    old.disconnect().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(t.engine.observers.len(), 1);
+    // The replacement disposes of it by the id it gave.
+    next.send(json!({ "type": "unobserve", "id": NEXT })).await;
+    let removed = source
+        .expect("its removal", |f| f["type"] == "observerremoved")
+        .await;
+    assert_eq!(removed["id"], OLD, "{removed}");
+    assert!(eventually(|| t.engine.observers.is_empty()).await);
+}
+
+/// What the replacement registers another way, under the same id or not,
+/// takes the place of what the old worker had.
+#[tokio::test]
+async fn an_observer_registered_another_way_replaces_the_old_one() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut source = connect(&t, "source", true).await;
+    source.register_function("source::event").await;
+    registered(&t.engine, "default", "source::event").await;
+    let observe = |id: &str, version: u64| json!({ "type": "observe", "id": id, "source": { "function_id": "source::event" }, "target": { "function_id": "svc::on" }, "metadata": { "version": version } });
+
+    let mut old = connect(&t, "svc", true).await;
+    old.register_function("svc::on").await;
+    old.observe_active(observe("stable", 1)).await;
+    old.observe_active(observe("dropped", 1)).await;
+    // Another worker's stable id is not for the replacement to take.
+    let mut other = connect(&t, "other", true).await;
+    other.register_function("other::on").await;
+    other
+        .observe_active(json!({ "type": "observe", "id": "theirs", "source": { "function_id": "source::event" }, "target": { "function_id": "other::on" } }))
+        .await;
+
+    let id = opened(&mut supervisor, "svc").await;
+    let mut next = replacement(&t, &["svc::on"]).await;
+    next.send(observe("stable", 2)).await;
+    next.send(observe("theirs", 2)).await;
+    let completing = complete(&mut supervisor, &id, 5_000).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+    let refused = next
+        .expect("the refusal", |f| {
+            f["type"] == "observeresult" && f["id"] == "theirs"
+        })
+        .await;
+    assert_eq!(refused["state"], "error", "{refused}");
+    let version = |id: &str| {
+        t.engine
+            .observers
+            .get(id)
+            .filter(|observer| observer.is_active())
+            .and_then(|observer| observer.metadata.clone())
+    };
+    assert!(eventually(|| version("stable") == Some(json!({ "version": 2 }))).await);
+    assert!(eventually(|| version("dropped").is_none()).await);
+    assert!(t.engine.observers.get("theirs").unwrap().is_active());
+
+    let mut caller = connect(&t, "caller", true).await;
+    let call = caller.call("source::event", json!({})).await;
+    let invoke = source.invoked("source::event").await;
+    source.reply_matched(&invoke, json!({}), &["stable"]).await;
+    caller.result(call).await;
+    next.invoked("svc::on").await;
+    assert!(!old.has_seen(invoked), "not through the old worker");
+}
+
+/// Giving up, or running out of time, refuses the replacement and leaves the
+/// worker as it was.
+#[tokio::test]
+async fn a_handover_that_does_not_complete_changes_nothing() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut caller = connect(&t, "caller", true).await;
+    let mut old = connect(&t, "svc", true).await;
+    old.register_function("svc::run").await;
+    registered(&t.engine, "default", "svc::run").await;
+
+    let mut id = opened(&mut supervisor, "svc").await;
+    let mut next = replacement(&t, &["svc::run"]).await;
+    let mut second = json!(null);
+    for _ in 0..100 {
+        // Until its replacement is waiting, an open handover gives way to a new one.
+        second = open(&mut supervisor, "svc", 30_000).await;
+        match second["result"]["handover_id"].as_str() {
+            Some(newer) => id = newer.to_string(),
+            None => break,
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(second["error"]["code"], "HANDOVER_IN_PROGRESS", "{second}");
+    let cancel = supervisor
+        .call(HANDOVER, json!({ "action": "cancel", "handover_id": id }))
+        .await;
+    let cancelled = supervisor.result(cancel).await;
+    assert_eq!(cancelled["result"]["status"], "cancelled", "{cancelled}");
+    next.expect("the refusal", rejected).await;
+    let late = complete(&mut supervisor, &id, 0).await;
+    let late = supervisor.result(late).await;
+    assert_eq!(late["error"]["code"], "HANDOVER_NOT_FOUND", "{late}");
+
+    let expiring = open(&mut supervisor, "svc", 300).await;
+    assert_eq!(expiring["result"]["status"], "open", "{expiring}");
+    let mut next = replacement(&t, &["svc::run"]).await;
+    next.expect("the refusal", rejected).await;
+
+    let id = opened(&mut supervisor, "svc").await;
+    let nobody = supervisor
+        .call(
+            HANDOVER,
+            json!({ "action": "complete", "handover_id": id, "timeout_ms": 200 }),
+        )
+        .await;
+    let nobody = supervisor.result(nobody).await;
+    assert_eq!(nobody["error"]["code"], "HANDOVER_TIMEOUT", "{nobody}");
+
+    let missing = open(&mut supervisor, "nobody", 1_000).await;
+    assert_eq!(missing["error"]["code"], "HANDOVER_NO_HOLDER", "{missing}");
+
+    assert!(holds_name(&t, &old));
+    let call = caller.call("svc::run", json!({})).await;
+    let invoke = old.invoked("svc::run").await;
+    old.reply(&invoke, json!({ "by": "old" })).await;
+    assert_eq!(caller.result(call).await["result"]["by"], "old");
+}
+
+/// The worker dies while its replacement is starting: the replacement has the
+/// name already, and completing says so.
+#[tokio::test]
+async fn a_worker_that_dies_during_the_handover_is_replaced_all_the_same() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut old = connect(&t, "svc", true).await;
+    old.register_function("svc::run").await;
+    registered(&t.engine, "default", "svc::run").await;
+
+    let id = opened(&mut supervisor, "svc").await;
+    let next = replacement(&t, &["svc::run"]).await;
+    old.disconnect().await;
+    assert!(eventually(|| holds_name(&t, &next)).await);
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+    assert_eq!(done["result"]["worker_id"], next.worker_id.to_string());
+    assert!(holds_name(&t, &next));
+}
+
+/// The replacement drops and comes back: it reattaches, and replays the
+/// observer it took over under the id it gave.
+#[tokio::test]
+async fn an_observer_that_changed_hands_survives_a_reconnect() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut source = connect(&t, "source", true).await;
+    source.register_function("source::event").await;
+    registered(&t.engine, "default", "source::event").await;
+    let observe = |id: &str| json!({ "type": "observe", "id": id, "source": { "function_id": "source::event" }, "target": { "function_id": "svc::on" } });
+
+    let mut old = connect(&t, "svc", true).await;
+    old.register_function("svc::on").await;
+    old.observe_active(observe(OLD)).await;
+    let id = opened(&mut supervisor, "svc").await;
+    let mut next = replacement(&t, &["svc::on"]).await;
+    next.send(observe(NEXT)).await;
+    let completing = complete(&mut supervisor, &id, 5_000).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+
+    let previous = (next.worker_id, next.reattach_token.clone());
+    next.disconnect().await;
+    let mut back = Client::connect_with(t.port, "svc", true, Some(previous)).await;
+    back.register_function("svc::on").await;
+    let answer = back.observe(observe(NEXT)).await;
+    assert_eq!(answer["id"], NEXT, "{answer}");
+    let active = || {
+        t.engine
+            .observers
+            .get(NEXT)
+            .is_some_and(|observer| observer.is_active())
+    };
+    assert!(eventually(active).await);
+    assert_eq!(t.engine.observers.len(), 1, "it is not created again");
+
+    let mut caller = connect(&t, "caller", true).await;
+    let call = caller.call("source::event", json!({})).await;
+    let invoke = source.invoked("source::event").await;
+    source.reply_matched(&invoke, json!({}), &[OLD]).await;
+    caller.result(call).await;
+    back.invoked("svc::on").await;
+}
+
+/// Ids the worker's author chose say which observer each is, whatever a
+/// version observes with them.
+#[tokio::test]
+async fn stable_ids_that_swap_functions_keep_every_observer() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut source = connect(&t, "source", true).await;
+    for id in ["source::a", "source::b", "source::c"] {
+        source.register_function(id).await;
+        registered(&t.engine, "default", id).await;
+    }
+    let observe = |id: &str, function: &str| json!({ "type": "observe", "id": id, "source": { "function_id": function }, "target": { "function_id": "svc::on" } });
+
+    let mut old = connect(&t, "svc", true).await;
+    old.register_function("svc::on").await;
+    for (id, function) in [("0", "source::a"), ("1", "source::b"), ("2", "source::c")] {
+        old.observe_active(observe(id, function)).await;
+    }
+    let id = opened(&mut supervisor, "svc").await;
+    let mut next = replacement(&t, &["svc::on"]).await;
+    // The first one is gone, and the others moved up.
+    next.send(observe("0", "source::b")).await;
+    next.send(observe("1", "source::c")).await;
+    let completing = complete(&mut supervisor, &id, 5_000).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+
+    let observed = |id: &str| {
+        t.engine
+            .observers
+            .get(id)
+            .filter(|observer| observer.is_active())
+            .map(|observer| observer.function.1.clone())
+    };
+    assert!(eventually(|| observed("0").as_deref() == Some("source::b")).await);
+    assert!(eventually(|| observed("1").as_deref() == Some("source::c")).await);
+    assert!(eventually(|| observed("2").is_none()).await);
+    next.send(json!({ "type": "unobserve", "id": "0" })).await;
+    assert!(eventually(|| observed("0").is_none()).await);
+}
+
+/// The worker replaced is the one whose function is observed: a call it was
+/// running is an event like any other, and so is one its replacement runs
+/// before it has indexed the observers.
+#[tokio::test]
+async fn calls_of_a_replaced_worker_reach_the_observers_of_its_function() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut caller = connect(&t, "caller", true).await;
+    let mut watcher = connect(&t, "watcher", true).await;
+    watcher.register_function("watcher::on").await;
+    let mut old = connect_v2(&t, "svc").await;
+    old.register_function("svc::run").await;
+    registered(&t.engine, "default", "svc::run").await;
+    watcher
+        .observe_active(json!({ "type": "observe", "id": "watching", "source": { "function_id": "svc::run" }, "target": { "function_id": "watcher::on" } }))
+        .await;
+
+    let running = caller.call("svc::run", json!({ "n": 1 })).await;
+    let invoke = old.invoked("svc::run").await;
+    let id = opened(&mut supervisor, "svc").await;
+    let mut next = Client::open(t.port, "svc").await;
+    next.manual_acks();
+    next.announce_with(&["observe.v1", "observe.v2"]).await;
+    next.register_function("svc::run").await;
+    let completing = complete(&mut supervisor, &id, 5_000).await;
+    assert!(eventually(|| holds_name(&t, &next)).await);
+    next.expect("the function's observers", |f| {
+        f["type"] == "functionregistered"
+    })
+    .await;
+
+    let call = caller.call("svc::run", json!({ "n": 2 })).await;
+    let served = next.invoked("svc::run").await;
+    next.reply(&served, json!({ "by": "next" })).await;
+    assert_eq!(caller.result(call).await["result"]["by"], "next");
+    let event = watcher.invoked("watcher::on").await;
+    assert!(event.to_string().contains("next"), "{event}");
+
+    old.reply(&invoke, json!({ "by": "old" })).await;
+    assert_eq!(caller.result(running).await["result"]["by"], "old");
+    let event = watcher.invoked("watcher::on").await;
+    assert!(event.to_string().contains("\"old\""), "{event}");
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!watcher.has_seen(invoked), "one event for each call");
+}
+
+/// A replacement that has its name announced and registers nothing yet is
+/// still starting: the worker it replaces serves until it does.
+#[tokio::test]
+async fn a_replacement_that_has_registered_nothing_is_waited_for() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut old = connect(&t, "svc", true).await;
+    old.register_function("svc::run").await;
+    registered(&t.engine, "default", "svc::run").await;
+
+    let id = opened(&mut supervisor, "svc").await;
+    let mut next = replacement(&t, &[]).await;
+    let completing = complete(&mut supervisor, &id, 0).await;
+    tokio::time::sleep(Duration::from_millis(2_600)).await;
+    assert!(!holds_name(&t, &next), "it is not done starting");
+    let call = supervisor.call("svc::run", json!({})).await;
+    let invoke = old.invoked("svc::run").await;
+    old.reply(&invoke, json!({ "by": "old" })).await;
+    assert_eq!(supervisor.result(call).await["result"]["by"], "old");
+    next.register_function("svc::run").await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+    assert!(holds_name(&t, &next));
+}
+
+/// A worker name is only what a connection declares: during a handover
+/// another principal is refused it as at any time, and a session opens a
+/// handover only where it may register a worker.
+#[tokio::test]
+async fn only_the_same_principal_replaces_a_worker() {
+    let rbac = json!({
+        "auth_function_id": "test::auth",
+        "expose_functions": ["match(\"engine::workers::*\")"]
+    });
+    let t = spawn_engine_with(ObserversConfig::default(), Some(rbac)).await;
+    let trusted = unrestricted_listener(&t).await;
+    in_process(&t.engine, "test::auth", |input| {
+        let user = &input["query_params"]["user"];
+        match user.as_array() {
+            Some(_) => json!({ "context": { "user": user } }),
+            None => json!({ "context": { "scoped": true }, "namespaces": { "mine": [] } }),
+        }
+    });
+    let mut supervisor = Client::connect(trusted, "supervisor", true).await;
+    let old = Client::connect(trusted, "svc", true).await;
+    assert!(eventually(|| holds_name(&t, &old)).await);
+
+    let id = opened(&mut supervisor, "svc").await;
+    let mut mallory = Client::open_query(t.port, "svc", "user=mallory").await;
+    mallory.announce(true).await;
+    mallory.expect("the refusal", rejected).await;
+    let next = Client::connect(trusted, "svc", true).await;
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["worker_id"], next.worker_id.to_string());
+
+    let alice = connect_query(&t, "hers", true, "user=alice").await;
+    let id = opened(&mut supervisor, "hers").await;
+    let mut hers = Client::open_query(t.port, "hers", "user=alice").await;
+    hers.announce(true).await;
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["worker_id"], hers.worker_id.to_string());
+    drop(alice);
+
+    let mut scoped = Client::open_query(t.port, "scoped", "").await;
+    let refused = open(&mut scoped, "svc", 1_000).await;
+    assert_eq!(refused["error"]["code"], "FORBIDDEN", "{refused}");
+}

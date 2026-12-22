@@ -31,6 +31,7 @@ use crate::{
         ObserverState, is_blank_namespace, observe_codes,
     },
     worker_connections::WorkerConnection,
+    workers::worker::rbac_session::same_principal,
 };
 
 /// Longest observer id accepted. Ids are client-generated UUIDs; the
@@ -241,7 +242,7 @@ fn requested_registration_hook_input(observer: &Observer, context: &Value) -> Va
     };
     let filters = (!filters.as_object().is_some_and(Map::is_empty)).then_some(filters);
     registration_hook_input(
-        &observer.id,
+        &observer.id_for_worker(),
         (&function.0, &function.1),
         (&target.0, &target.1),
         args,
@@ -403,8 +404,15 @@ impl ObserverRegistry {
         // 51) when the new observer is created: every check below runs
         // first, and the suspended observer keeps the id meanwhile. Anyone
         // else waits for the grace period to end.
+        // The worker this one replaces still has its observers: this
+        // `observe` takes over the one that is the same, below, or replaces
+        // the one that has its id.
+        let predecessor = self.successors.get(&worker.id).map(|previous| *previous);
         let replacing = match existing {
             Some(existing) if self.left_behind_by(&existing, worker) => Some(existing),
+            Some(existing) if predecessor == Some(existing.observing_connection()) => {
+                Some(existing)
+            }
             Some(_) => return Err(owned_by_another_connection(&request.id)),
             None => None,
         };
@@ -571,6 +579,55 @@ impl ObserverRegistry {
             Vec::new()
         };
 
+        let observing = {
+            let (worker_name, namespace) = self.worker_identity(worker.id);
+            Observing {
+                connection: worker.id,
+                worker_name,
+                namespace,
+                session: worker.session.clone(),
+                // Its creation's answer is queued under its status lock,
+                // before any transition is reported (see `publish`).
+                answered: true,
+            }
+        };
+        if let Some(predecessor) = predecessor {
+            let same = |observer: &Observer| {
+                observer.spec_matches(&spec)
+                    // What a registration hook may have rewritten.
+                    && *observer.function == function
+                    && *observer.target == target_key
+                    && observer.args == args
+                    && observer.filter.to_normalized() == filter.to_normalized()
+                    && observer.metadata == activation_metadata
+            };
+            // An SDK gives each observer a new UUID; an id the worker's author
+            // chose says which observer it is.
+            let random = |id: &str| Uuid::parse_str(id).is_ok();
+            let candidates = match &replacing {
+                Some(existing) => vec![existing.clone()],
+                None if random(&id) => {
+                    let mut held = self.observing_for(predecessor);
+                    held.retain(|observer| random(&observer.id));
+                    held
+                }
+                None => Vec::new(),
+            };
+            let taken = candidates.iter().any(|observer| {
+                same(observer) && self.take_over(observer, predecessor, &id, observing.clone())
+            });
+            if taken {
+                self.suspend_if_closing(worker);
+                return Ok(());
+            }
+            // Another spec under its id: it leaves as this one is created.
+            if let Some(replaced) = &replacing
+                && replaced.observing_connection() == predecessor
+            {
+                self.update(replaced, |flags| flags.observing_connected = false);
+            }
+        }
+
         let config = self.config();
         let owned = self
             .by_connection
@@ -622,18 +679,7 @@ impl ObserverRegistry {
                 max_queue: config.max_queue_per_observer,
             },
             warnings: warnings.clone(),
-            observing: {
-                let (worker_name, namespace) = self.worker_identity(worker.id);
-                Observing {
-                    connection: worker.id,
-                    worker_name,
-                    namespace,
-                    session: worker.session.clone(),
-                    // Its creation's answer is queued under its status lock,
-                    // before any transition is reported (see `publish`).
-                    answered: true,
-                }
-            },
+            observing,
             flags: Flags {
                 observing_connected: true,
                 function_available: formats.is_some(),
@@ -672,17 +718,68 @@ impl ObserverRegistry {
             flags.target_available = target_available;
         });
         self.arm_expiry(&observer);
-        // The connection went away while this `observe` was being handled:
-        // its teardown may already have suspended its other observers, so
-        // this one joins them (suspended, grace timer) instead of staying
-        // active with nobody to report to.
+        self.suspend_if_closing(worker);
+        Ok(())
+    }
+
+    /// The connection went away while its `observe` was being handled: its
+    /// teardown may already have suspended its other observers, so this one
+    /// joins them (suspended, grace timer) instead of staying active with
+    /// nobody to report to.
+    fn suspend_if_closing(self: &Arc<Self>, worker: &WorkerConnection) {
         if worker
             .cleanup_claimed
             .load(std::sync::atomic::Ordering::SeqCst)
         {
             self.connection_closed(worker.id, worker.reattach_token);
         }
-        Ok(())
+    }
+
+    /// Starts moving what `previous` has to `successor`, the worker that
+    /// replaces it, until [`Self::handed_over`]:
+    ///
+    /// - An `observe` from `successor` with the spec of an observer `previous`
+    ///   has takes that observer over instead of creating one. An event finds
+    ///   one of the two workers behind the observer, never both and never
+    ///   none.
+    /// - The observers of a function that `successor` registers again stay
+    ///   active while it acks them.
+    ///
+    /// Until its connection closes, `previous` answers for the calls it was
+    /// running, and the observers of its functions get them.
+    pub(crate) fn hand_over(&self, previous: Uuid, successor: Uuid) {
+        self.successors.insert(successor, previous);
+        self.replaced.insert(previous, successor);
+    }
+
+    /// Whether `owner` replaced `connection`, itself or through the workers
+    /// in between.
+    pub(super) fn was_replaced_by(&self, connection: Uuid, owner: Uuid) -> bool {
+        let mut current = connection;
+        while let Some(next) = self.replaced.get(&current).map(|next| *next) {
+            if next == owner {
+                return true;
+            }
+            current = next;
+        }
+        false
+    }
+
+    /// `successor` has observed all it was going to: what `previous` still
+    /// has leaves with it, as when its connection closes.
+    pub(crate) fn handed_over(
+        self: &Arc<Self>,
+        previous: Uuid,
+        reattach_token: Uuid,
+        successor: Uuid,
+    ) {
+        self.successors.remove(&successor);
+        self.observing_ended(previous, reattach_token);
+        // Closed before the handover began: nothing else would remove it.
+        let open = |deps: &super::Deps| deps.workers.workers.contains_key(&previous);
+        if !self.deps.get().is_some_and(open) {
+            self.replaced.remove(&previous);
+        }
     }
 
     /// Makes `observer` visible to every index, queues its `observeresult`
@@ -829,32 +926,17 @@ impl ObserverRegistry {
     /// disposed meanwhile frees the id anyway.
     ///
     /// A worker name is whatever a connection declares, so the two
-    /// connections must also be the same principal: both on ports without
-    /// `rbac`, or both on RBAC ports with the same auth context, one that
-    /// names someone (an empty context names no one).
+    /// connections must also be the same principal ([`same_principal`]).
     fn left_behind_by(&self, existing: &Arc<Observer>, worker: &WorkerConnection) -> bool {
         if existing.is_engine_owned() {
             return false;
         }
         let observing = existing.observing();
         let (worker_name, namespace) = self.worker_identity(worker.id);
-        let names_someone =
-            |c: &Value| !matches!(c, Value::Null) && !matches!(c, Value::Object(m) if m.is_empty());
-        let same_principal = match (&observing.session, &worker.session) {
-            (None, None) => true,
-            (Some(before), Some(now)) => match (&before.config.rbac, &now.config.rbac) {
-                (None, None) => true,
-                (Some(_), Some(_)) => {
-                    names_someone(&before.context) && before.context == now.context
-                }
-                _ => false,
-            },
-            _ => false,
-        };
         if worker_name.is_none()
             || observing.worker_name != worker_name
             || observing.namespace != namespace
-            || !same_principal
+            || !same_principal(observing.session.as_deref(), worker.session.as_deref())
         {
             return false;
         }
@@ -936,9 +1018,16 @@ impl ObserverRegistry {
     /// period, the connection's expired record) answers their replays with
     /// the disposal.
     pub fn connection_closed(self: &Arc<Self>, connection: Uuid, reattach_token: Uuid) {
+        self.replaced.remove(&connection);
+        self.observing_ended(connection, reattach_token);
+    }
+
+    /// [`Self::connection_closed`] for what `connection` observed. A replaced
+    /// worker observes nothing more and still answers for its functions.
+    fn observing_ended(self: &Arc<Self>, connection: Uuid, reattach_token: Uuid) {
         // Nothing more is queued for this connection.
         self.notifiers.remove(&connection);
-        let observers: Vec<Arc<Observer>> = self
+        let mut observers: Vec<Arc<Observer>> = self
             .observing_for(connection)
             .into_iter()
             .filter(|o| o.observing_connection() == connection)
@@ -955,9 +1044,7 @@ impl ObserverRegistry {
         let mut left = Vec::with_capacity(observers.len());
         let mut gone = Vec::new();
         for observer in &observers {
-            if let Some(transition) =
-                self.transition_telling(observer, |flags| flags.observing_connected = false, false)
-            {
+            if let Some(transition) = self.suspend(observer, connection) {
                 let settled = self.settle_deferring_refresh(observer, transition);
                 if settled.refresh {
                     left.push(observer.clone());
@@ -971,6 +1058,8 @@ impl ObserverRegistry {
         for observer in gone {
             self.forget(observer);
         }
+        // Not those its replacement took over meanwhile.
+        observers.retain(|observer| observer.observing_connection() == connection);
         // Their functions' owners let them go until the worker reattaches.
         self.withdraw_all_while_away(&observers);
         // A returning observer may have held later returning observers of
@@ -1203,7 +1292,7 @@ impl ObserverRegistry {
                              for the reconnected worker"
                         ),
                     );
-                    self.note_tombstone_of(connection, &observer.id);
+                    self.note_tombstone_of(connection, &observer.id_for_worker());
                     continue;
                 }
             }
@@ -1260,7 +1349,7 @@ impl ObserverRegistry {
                         "observer registration denied by the registration hook for the \
                          reconnected worker",
                     );
-                    self.note_tombstone_of(connection, &observer.id);
+                    self.note_tombstone_of(connection, &observer.id_for_worker());
                     continue;
                 }
             }

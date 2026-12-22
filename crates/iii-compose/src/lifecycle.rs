@@ -28,7 +28,7 @@ use futures::StreamExt;
 use serde::Serialize;
 
 use crate::{
-    config::{ComposeFile, Container, RestartPolicy},
+    config::{ComposeFile, Container, RestartOrder, RestartPolicy},
     configuration::merge,
     dag,
     engine::EngineClient,
@@ -805,6 +805,30 @@ async fn restart_one_scoped(
     } else {
         report::plan_labeled(&[(key.to_string(), 0)], &version_labels(ctx.file, [key]));
     }
+    if retry.is_none()
+        && let Some(handover) = open_handover(ctx, children, key).await
+    {
+        let shutdown = match shutdown.clone().filter(|_| cancel_replacement) {
+            Some(signal) => signal.or(ctx.shutdown.signal()),
+            None => ctx.shutdown.signal(),
+        };
+        match replace_running(
+            ctx,
+            children,
+            records,
+            key,
+            &operation_id,
+            &handover,
+            shutdown,
+            began,
+        )
+        .await
+        {
+            Replaced::Done(result) => return Some(result),
+            Replaced::Interrupted => return None,
+            Replaced::Lost => {}
+        }
+    }
     emit(&operation_id, key, "stopping", "stopping").await;
     let stopped = stop_one(ctx, children, records, key).await;
 
@@ -845,8 +869,14 @@ async fn restart_one_scoped(
     let started = Instant::now();
     // Public individual restarts finish their replacement. Preparation's explicit signal
     // instead drains the replacement, as daemon shutdown does, without dropping ownership.
-    let outcome =
-        start_one_attempt(ctx, key, Some(replacement_shutdown), Some(&operation_id)).await;
+    let outcome = start_one_attempt(
+        ctx,
+        key,
+        Some(replacement_shutdown),
+        Some(&operation_id),
+        None,
+    )
+    .await;
     let took = started.elapsed();
 
     let result = match outcome {
@@ -928,6 +958,138 @@ async fn restart_one_scoped(
         containers: vec![result],
         primary_error: None,
     })
+}
+
+/// What starting a replacement beside a running container came to.
+enum Replaced {
+    /// It took over, or did not start and the running one was left as it was.
+    Done(OpResult),
+    /// The daemon is shutting down.
+    Interrupted,
+    /// It took the name and then failed. The container is to be stopped and started as any other.
+    Lost,
+}
+
+/// Opens the handover of a container that restarts `start-first`. `None` when it restarts by
+/// stopping first: it asked for that, it is not running, or it cannot run twice, which is said.
+async fn open_handover(ctx: &LifecycleCtx<'_>, children: &Children, key: &str) -> Option<String> {
+    let container = ctx.file.containers.get(key)?;
+    if container.restart.order != RestartOrder::StartFirst || !is_running(children, key) {
+        return None;
+    }
+    let refused = if crate::sandbox::runs_in_vm(container) {
+        "it runs in a VM".to_string()
+    } else {
+        match ctx.engine.open_handover(ctx.project_namespace, key).await {
+            Ok(handover) => return Some(handover),
+            Err(reason) => reason,
+        }
+    };
+    report::daemon_line(
+        &format!("{key}: cannot start before it stops, stopping it first: {refused}"),
+        false,
+    );
+    None
+}
+
+/// Starts the replacement of a running container beside it, and stops the running one once the
+/// replacement has its name and the calls it was running are answered.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The restart's state, borrowed apart so the two processes can be held at once"
+)]
+async fn replace_running(
+    ctx: &LifecycleCtx<'_>,
+    children: &mut Children,
+    records: &mut BTreeMap<String, ChildRecord>,
+    key: &str,
+    operation_id: &str,
+    handover: &str,
+    shutdown: crate::shutdown::ShutdownSignal,
+    began: Instant,
+) -> Replaced {
+    report::starting(key, "starting beside the running worker");
+    emit(
+        operation_id,
+        key,
+        "starting",
+        "starting beside the running worker",
+    )
+    .await;
+    let started = Instant::now();
+    let configured = active_config(ctx, key).await;
+    let outcome =
+        start_one_attempt(ctx, key, Some(shutdown), Some(operation_id), Some(handover)).await;
+    match outcome {
+        StartAttempt::Ready { record, child, .. } => {
+            let took = started.elapsed();
+            // Nothing is routed to it any more: it only has to exit.
+            stop_one(ctx, children, records, key).await;
+            report::ready(key, took);
+            emit(operation_id, key, "ready", "registered with engine").await;
+            records.insert(key.to_string(), record);
+            children.insert(key.to_string(), *child);
+            report::plan_done();
+            report::summary_ok("restart", 1, 1, began.elapsed());
+            Replaced::Done(OpResult {
+                operation_id: operation_id.to_string(),
+                status: OpStatus::Ok,
+                changed: true,
+                containers: vec![ContainerResult {
+                    container: key.to_string(),
+                    state: ChildStatus::Ready,
+                    changed: true,
+                    error: None,
+                }],
+                primary_error: None,
+            })
+        }
+        StartAttempt::Failed(error) => {
+            if !ctx.engine.cancel_handover(handover).await {
+                report::daemon_line(
+                    &format!(
+                        "{key}: the replacement failed after it may have taken over, starting again: {error}"
+                    ),
+                    false,
+                );
+                return Replaced::Lost;
+            }
+            restore_config(ctx, key, configured).await;
+            let message = format!("{error}; {key} keeps running as it was");
+            report::failed(key, error.code(), &strip_container_prefix(&message, key));
+            emit(operation_id, key, "failed", &message).await;
+            if let Some(record) = records.get_mut(key) {
+                record.last_error = Some(message.clone());
+            }
+            report::plan_done();
+            report::summary_failed("restart", error.code(), began.elapsed());
+            // Failed even when the container is not required: that says the project can do without
+            // it, and here what was asked for did not happen while it kept running.
+            let error = OpError::from_parts(error.code().to_string(), message);
+            Replaced::Done(OpResult {
+                operation_id: operation_id.to_string(),
+                status: OpStatus::Failed,
+                changed: false,
+                containers: vec![ContainerResult {
+                    container: key.to_string(),
+                    state: ChildStatus::Ready,
+                    changed: false,
+                    error: Some(error.clone()),
+                }],
+                primary_error: Some(error),
+            })
+        }
+        StartAttempt::Interrupted => {
+            if !ctx.engine.cancel_handover(handover).await {
+                // The name went with the replacement, which is stopped: this one serves nothing.
+                stop_one(ctx, children, records, key).await;
+            } else {
+                restore_config(ctx, key, configured).await;
+            }
+            report::plan_done();
+            Replaced::Interrupted
+        }
+    }
 }
 
 /// Stops one container because its declaration is being removed.
@@ -1193,7 +1355,7 @@ async fn start_one_with_retries(
         .get(key)
         .map(|container| container.restart.clone())
         .unwrap_or_default();
-    let mut error = match start_one_attempt(ctx, key, shutdown.clone(), operation_id).await {
+    let mut error = match start_one_attempt(ctx, key, shutdown.clone(), operation_id, None).await {
         StartAttempt::Failed(error) if retries_start_failure(restart_config.condition, &error) => {
             error
         }
@@ -1216,7 +1378,7 @@ async fn start_one_with_retries(
         }
 
         let began = Instant::now();
-        match start_one_attempt(ctx, key, shutdown.clone(), operation_id).await {
+        match start_one_attempt(ctx, key, shutdown.clone(), operation_id, None).await {
             StartAttempt::Ready {
                 record,
                 child,
@@ -1299,8 +1461,9 @@ async fn start_one_attempt(
     key: &str,
     shutdown: Option<crate::shutdown::ShutdownSignal>,
     operation_id: Option<&str>,
+    handover: Option<&str>,
 ) -> StartAttempt {
-    match start_one_until_shutdown(ctx, key, shutdown, operation_id).await {
+    match start_one_until_shutdown(ctx, key, shutdown, operation_id, handover).await {
         Ok((record, child)) => StartAttempt::Ready {
             record,
             child: Box::new(child),
@@ -1311,11 +1474,14 @@ async fn start_one_attempt(
     }
 }
 
+/// `handover` is open when the container's running process is to be replaced by this one: the name
+/// is then expected to be held, and readiness is taking it over.
 async fn start_one_until_shutdown(
     ctx: &LifecycleCtx<'_>,
     key: &str,
     mut shutdown: Option<crate::shutdown::ShutdownSignal>,
     operation_id: Option<&str>,
+    handover: Option<&str>,
 ) -> std::result::Result<(ChildRecord, Child), StartFailure> {
     macro_rules! wait_or_interrupt {
         ($future:expr) => {{
@@ -1360,7 +1526,8 @@ async fn start_one_until_shutdown(
     // Refuse instead, and say who is holding the name. The guest of a VM that
     // outlived its `iii call sandbox::start` is no stranger: the command started below
     // reattaches to it, and that registration is the readiness it is after.
-    if wait_or_interrupt!(ctx.engine.is_registered(ctx.project_namespace, key))?
+    if handover.is_none()
+        && wait_or_interrupt!(ctx.engine.is_registered(ctx.project_namespace, key))?
         && wait_or_interrupt!(crate::sandbox::own_vm_running(ctx, key)).is_none()
     {
         return Err(ComposeError::ContainerNameTaken {
@@ -1566,24 +1733,28 @@ async fn start_one_until_shutdown(
             .await;
     }
 
-    let readiness = if let Some(signal) = shutdown.as_mut() {
-        tokio::select! {
-            biased;
-            _ = signal.wait() => {
-                stop_attempt(ctx, &child).await;
-                fire_post_run(ctx, &spawn_ctx, container).await;
-                return Err(StartFailure::Interrupted);
+    let ready = async {
+        if let Some(handover) = handover {
+            let unfinished = ctx
+                .engine
+                .complete_handover(
+                    handover,
+                    key,
+                    &child,
+                    container.startup_timeout,
+                    ctx.file.stop_timeout,
+                    ctx.logs.dir(),
+                )
+                .await?;
+            if unfinished > 0 {
+                report::daemon_line(
+                    &format!(
+                        "{key}: calls still running when its stop_timeout ended: {unfinished}"
+                    ),
+                    false,
+                );
             }
-            readiness = ctx.engine.wait_until_ready(
-                ctx.project_namespace,
-                key,
-                &child,
-                container.startup_timeout,
-                &baseline,
-                ctx.logs.dir(),
-            ) => readiness,
         }
-    } else {
         ctx.engine
             .wait_until_ready(
                 ctx.project_namespace,
@@ -1594,6 +1765,19 @@ async fn start_one_until_shutdown(
                 ctx.logs.dir(),
             )
             .await
+    };
+    let readiness = if let Some(signal) = shutdown.as_mut() {
+        tokio::select! {
+            biased;
+            _ = signal.wait() => {
+                stop_attempt(ctx, &child).await;
+                fire_post_run(ctx, &spawn_ctx, container).await;
+                return Err(StartFailure::Interrupted);
+            }
+            readiness = ready => readiness,
+        }
+    } else {
+        ready.await
     };
 
     if let Err(error) = readiness {
@@ -1922,6 +2106,39 @@ async fn resolve_config(
         ctx.engine.set_config(&name, value).await?;
     }
     Ok(ResolvedConfig { name })
+}
+
+/// The configuration a running container has, as its id and value. `None` when it has none.
+async fn active_config(ctx: &LifecycleCtx<'_>, key: &str) -> Option<(String, serde_yaml::Value)> {
+    let container = ctx.file.containers.get(key)?;
+    let name = container
+        .resolved_config_name(ctx.project_namespace, key)
+        .ok()?;
+    let value = ctx.engine.fetch_config(&name).await.ok()??;
+    Some((name, value))
+}
+
+/// Puts back the configuration a running container had, which its replacement was started with
+/// another of: the two share one entry, and a worker that applies changes live has seen it.
+async fn restore_config(
+    ctx: &LifecycleCtx<'_>,
+    key: &str,
+    configured: Option<(String, serde_yaml::Value)>,
+) {
+    let Some((name, value)) = configured else {
+        return;
+    };
+    let restored = match ctx.engine.fetch_config(&name).await {
+        Ok(Some(now)) if now == value => return,
+        Ok(_) => ctx.engine.set_config(&name, value).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = restored {
+        report::daemon_line(
+            &format!("{key}: its configuration is the one its replacement got: {error}"),
+            true,
+        );
+    }
 }
 
 /// What to inject as the execution value. A null delivers nothing: the active

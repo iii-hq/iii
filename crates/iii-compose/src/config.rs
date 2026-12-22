@@ -164,6 +164,20 @@ impl RestartPolicy {
     }
 }
 
+/// Which process goes first when a running container is restarted: by someone, or because its
+/// declaration changed. A container that exited has nothing left to keep running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum RestartOrder {
+    /// Stop the running process, then start the new one. The default: a worker that holds a port,
+    /// a lock or a file cannot run twice.
+    #[default]
+    StopFirst,
+    /// Start the new process beside the running one, which serves until the new one takes over
+    /// and answers the calls it already has. A new process that does not start changes nothing.
+    StartFirst,
+}
+
 /// Restart behavior and retry limits for one container.
 ///
 /// A scalar `restart` value uses these defaults. The object form can override
@@ -180,6 +194,8 @@ pub struct RestartConfig {
     pub max_attempts: u32,
     /// Time a ready container must hold before its restart budget refills.
     pub window: Duration,
+    /// Which process goes first when a running container is restarted.
+    pub order: RestartOrder,
 }
 
 impl Default for RestartConfig {
@@ -190,6 +206,7 @@ impl Default for RestartConfig {
             max_delay: DEFAULT_RESTART_MAX_DELAY,
             max_attempts: DEFAULT_RESTART_MAX_ATTEMPTS,
             window: DEFAULT_RESTART_WINDOW,
+            order: RestartOrder::default(),
         }
     }
 }
@@ -969,6 +986,7 @@ fn validate_restart(key: &str, raw: &RawRestart) -> Result<RestartConfig> {
             max_delay: restart_duration(key, &raw.max_delay, DEFAULT_RESTART_MAX_DELAY)?,
             max_attempts: raw.max_attempts.unwrap_or(DEFAULT_RESTART_MAX_ATTEMPTS),
             window: restart_duration(key, &raw.window, DEFAULT_RESTART_WINDOW)?,
+            order: raw.order,
         }),
     }
 }
@@ -1499,6 +1517,8 @@ struct RawRestartConfig {
     max_attempts: Option<u32>,
     #[serde(default)]
     window: Option<String>,
+    #[serde(default)]
+    order: RestartOrder,
 }
 
 fn deserialize_optional_bool<'de, D>(deserializer: D) -> std::result::Result<Option<bool>, D::Error>
@@ -2034,8 +2054,9 @@ containers:
                 properties.get("max_delay").is_some(),
                 properties.get("max_attempts").is_some(),
                 properties.get("window").is_some(),
+                properties.get("order").is_some(),
             ),
-            (Some(2), true, true, true, true, true)
+            (Some(2), true, true, true, true, true, true)
         );
     }
     #[test]

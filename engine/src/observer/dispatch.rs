@@ -1513,13 +1513,16 @@ impl ObserverRegistry {
         }
     }
 
-    /// Whether `connection` hosts `(namespace, function_id)` now.
+    /// Whether `connection` hosts `(namespace, function_id)` now, or did until
+    /// the worker that hosts it now replaced it: it answers for the calls it
+    /// was running then ([`Self::hand_over`]).
     fn hosts(&self, connection: Uuid, namespace: &str, function_id: &str) -> bool {
-        self.deps.get().is_some_and(|deps| {
+        let owner = self.deps.get().and_then(|deps| {
             deps.function_owners
                 .get(&(namespace, function_id) as &dyn crate::function::FunctionKey)
-                .is_some_and(|owner| owner.0 == connection)
-        })
+                .map(|owner| owner.0)
+        });
+        owner.is_some_and(|owner| owner == connection || self.was_replaced_by(connection, owner))
     }
 
     /// The observers a host's match hook named for a call of `(namespace,
@@ -1900,7 +1903,7 @@ impl ObserverRegistry {
             },
             event.depth.saturating_add(1),
             Activation {
-                observer_id: observer.id.clone(),
+                observer_id: observer.id_for_worker(),
                 activation_id: Some(activation_id),
             },
         );
@@ -2117,7 +2120,7 @@ impl ObserverRegistry {
                 .into_iter()
                 .filter(|id| seen.insert(id.clone()))
                 .collect();
-            if self.owner_of(&key).map(|owner| owner.connection) != Some(connection) {
+            if !self.hosts(connection, &key.0, &key.1) {
                 self.drop_matched(&key, &matched, observe_codes::REPORTER_NOT_OWNER);
                 continue;
             }
@@ -2349,11 +2352,7 @@ impl ObserverRegistry {
                 format!("no observer `{observer_id}`"),
             );
         };
-        if self
-            .owner_of(&observer.function)
-            .map(|owner| owner.connection)
-            != Some(worker)
-        {
+        if !self.hosts(worker, &observer.function.0, &observer.function.1) {
             return refuse(
                 Some(&observer),
                 observe_codes::NOT_FUNCTION_OWNER,
@@ -2509,7 +2508,7 @@ impl ObserverRegistry {
             call.caller,
             depth.saturating_add(1),
             Activation {
-                observer_id: observer.id.clone(),
+                observer_id: observer.id_for_worker(),
                 activation_id: Some(Uuid::new_v4().to_string()),
             },
         );
@@ -2900,7 +2899,7 @@ fn payload(
     }
     let capture = observer.capture;
     let mut envelope = Map::new();
-    envelope.insert("observer_id".into(), observer.id.clone().into());
+    envelope.insert("observer_id".into(), observer.id_for_worker().into());
     envelope.insert("activation_id".into(), activation_id.into());
     envelope.insert("function_id".into(), completed.function.1.clone().into());
     envelope.insert("namespace".into(), completed.function.0.clone().into());
@@ -2960,7 +2959,7 @@ fn project_encoded(observer: &Observer, completed: &Completed, activation_id: &s
     }
     let capture = observer.capture;
     let mut envelope = ObjectWriter::new();
-    envelope.field("observer_id", &observer.id);
+    observer.with_id_for_worker(|id| envelope.field("observer_id", &id));
     envelope.field("activation_id", &activation_id);
     envelope.field("function_id", &completed.function.1);
     envelope.field("namespace", &completed.function.0);
