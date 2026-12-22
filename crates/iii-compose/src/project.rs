@@ -456,9 +456,9 @@ impl Project {
         }
     }
 
-    /// Takes `fx.trust.authors` of `declared`, the compose file read again, for a restart of `key`:
+    /// Takes `fx.trust.authors` of `declared`, the compose file read again, for a start of `key`:
     /// each later start gives the ceiling of this trust. Nothing when `key` is not held, as the
-    /// restart then fails.
+    /// start then fails.
     pub(crate) async fn adopt_trusted_authors(&self, declared: &ComposeFile, key: &str) {
         let mut file = self.file.write().await;
         if file.containers.contains_key(key) {

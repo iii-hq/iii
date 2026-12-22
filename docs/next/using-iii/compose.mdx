@@ -600,7 +600,7 @@ Other calls that read the file:
   on disk, with that change. The call starts, restarts, or stops the workers its change touches,
   then starts every declared worker that is not running, from that file. An edit by hand of another
   running worker applies at that worker's next start: as Compose then holds the edited declaration,
-  `compose::up` does not restart the worker.
+  `compose::up` does not restart the worker, unless `fx.trust.authors` gives it another ceiling.
 - A `compose::update` that restarts the project reads the file again.
 
 ### Updating workers

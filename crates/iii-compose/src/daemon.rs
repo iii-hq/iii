@@ -3050,11 +3050,16 @@ impl Daemon {
         // resolved and installed the whole file's packages too, so a broken one failed it already.
         // On top, this loads the project when it is not loaded and puts back a package gone from
         // the cache; like `compose::up`, the outcome counts none of that as a change.
-        let project = self.prepare_start_project(path, false, &shutdown).await;
+        let prepared = self
+            .prepare_declared_project(path, false, false, &shutdown)
+            .await;
         if shutdown.requested() {
             return Err(cancelled());
         }
-        let project = project?;
+        let (project, declared) = prepared?;
+        project
+            .adopt_trusted_authors(&declared, &not_running[0])
+            .await;
         crate::report::containers_starting();
         let Some(up) = project
             .up_targets_until_shutdown(&not_running, format!("{operation_id}-up"), shutdown)
@@ -6559,6 +6564,7 @@ containers:
                     .to_string();
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({ "graph": [{
                     "name": name, "version": version, "type": "bundle",
+                    "author": { "handle": "acme" },
                     "archive_url": format!("{uri}/bundle/{name}/{version}"),
                     "sha256": hex::encode(Sha256::digest(bundle(&name, &version))),
                 }]}))
@@ -6960,6 +6966,36 @@ containers:
                 assert_eq!(up.as_ref().unwrap().status, OpStatus::Ok, "{up:?}");
                 assert_eq!(fx_env_of(&root, "job"), UNTRUSTED);
                 assert_eq!(pid_of(&root, "web"), web, "the up restarted web again");
+                daemon.shutdown().await;
+            })
+            .await;
+    }
+
+    /// iii fx: `compose::add` of a worker that is there and stopped starts it with the trust of the
+    /// file.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_add_starts_a_stopped_worker_with_the_trust_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let cache = tempfile::tempdir().unwrap();
+        crate::state::TEST_PACKAGE_CACHE
+            .scope(cache.path().to_path_buf(), async {
+                let (server, path, daemon, project, text) = running_trusted_project(&root).await;
+                let web = ["web@0.1.0".to_string()];
+                // The first add completes the lock, so the second one changes nothing.
+                for (trust, ceiling) in [(true, TRUSTED), (false, UNTRUSTED)] {
+                    let down = project.down(Some("web"), "down".into()).await;
+                    assert_eq!(down.status, OpStatus::Ok, "{down:?}");
+                    if !trust {
+                        std::fs::write(&path, &text).unwrap();
+                    }
+                    let add = daemon.add(Some(&path), &web, "add".into());
+                    let registry = &crate::registry::TEST_REGISTRY;
+                    let added = registry.scope(server.uri(), add).await;
+                    assert_eq!(added.as_ref().unwrap().status, OpStatus::Ok, "{added:?}");
+                    assert_eq!(fx_env_of(&root, "web"), ceiling);
+                }
                 daemon.shutdown().await;
             })
             .await;
