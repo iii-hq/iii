@@ -7,9 +7,18 @@ background, with retries and a dead-letter queue (DLQ) for messages that keep fa
 
 ## Before adding the worker
 
-`compose::add` is served by a running Compose daemon. Keep the engine and a daemon for this project
-running in separate terminals before using any of the commands below. If this project does not have
-a Compose file yet, create `worker-compose.yaml` containing `containers: {}` first.
+The `compose::*` functions are served by a running Compose daemon. Keep the engine and a daemon for
+this project running in separate terminals before using any of the commands below. The daemon needs a
+Compose file that declares at least one worker. If this project does not have a Compose file yet,
+create `worker-compose.yaml` with the `queue` worker:
+
+```yaml worker-compose.yaml
+containers:
+  queue:
+    worker: package://queue
+    version: "latest"
+    config_name: queue
+```
 
 ```bash
 # terminal 1
@@ -23,11 +32,18 @@ iii compose --namespace dev --engine ws://127.0.0.1:49134
 [CLI reference](../cli-reference/index#iii-compose). The `-n` used below is the short form of
 `--namespace` for [`iii call`](../using-iii/cli).
 
-Run the remaining commands from a third terminal in that same project directory:
+Run the remaining commands from a third terminal in that same project directory. Start the workers of
+the file:
 
 ```bash
-iii call -n dev compose::add worker=queue
+iii call -n dev compose::up
 ```
+
+If the project already had a Compose file without the `queue` worker, add it with
+`iii call -n dev compose::add worker=queue`.
+
+Compose runs each worker in the namespace of the daemon, `dev` here, and sets `III_NAMESPACE`. So the
+clients on this page set no namespace. To run a client outside Compose, set `III_NAMESPACE=dev`.
 
 <Note>
   This page covers common queue patterns. For the complete configuration and function API, see the
@@ -38,7 +54,11 @@ iii call -n dev compose::add worker=queue
 
 When you need to control function execution for time consuming operations, or guarantee a certain
 number of retries, call the function with the enqueue action. The `queue` field of the action names
-the queue to use, so configure that queue in the queue worker configuration first.
+the queue to use, so define that queue first:
+
+```bash
+iii call -n dev queue::define --json '{"queue":"email-jobs","config":{}}'
+```
 
 ### Enqueue a function
 
@@ -52,7 +72,7 @@ the caller gets a receipt before the function starts:
 
     const url = process.env.III_URL;
     if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, { workerName: "email", namespace: "email" });
+    const worker = registerWorker(url, { workerName: "email-client" });
 
     const { messageReceiptId } = await worker.call<unknown, EnqueueResult>({
       function_id: "email::send",
@@ -71,7 +91,7 @@ the caller gets a receipt before the function starts:
 
     worker = register_worker(
         os.environ["III_URL"],
-        InitOptions(worker_name="email", namespace="email"),
+        InitOptions(worker_name="email-client"),
     )
 
     receipt = worker.call(
@@ -92,10 +112,7 @@ the caller gets a receipt before the function starts:
 
     let worker = register_worker(
         &std::env::var("III_URL").expect("III_URL must be set"),
-        InitOptions {
-            namespace: Some("email".into()),
-            ..Default::default()
-        },
+        InitOptions::default(),
     );
 
     let receipt = worker
@@ -177,7 +194,7 @@ handler `send` is then the function `email::send`:
 
     const url = process.env.III_URL;
     if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, { workerName: "email", namespace: "email" });
+    const worker = registerWorker(url, { workerName: "email" });
 
     worker.observe({ function_id: "queue::on-message", args: { topic: "emails" } }, "email::send");
     ```
@@ -197,7 +214,7 @@ handler `send` is then the function `email::send`:
 
     worker = register_worker(
         os.environ["III_URL"],
-        InitOptions(worker_name="email", namespace="email"),
+        InitOptions(worker_name="email"),
     )
 
     worker.observe({"function_id": "queue::on-message", "args": {"topic": "emails"}}, "email::send")
@@ -225,10 +242,7 @@ handler `send` is then the function `email::send`:
 
     let worker = register_worker(
         &std::env::var("III_URL").expect("III_URL must be set"),
-        InitOptions {
-            namespace: Some("email".into()),
-            ..Default::default()
-        },
+        InitOptions::default(),
     );
 
     worker.observe(
@@ -263,7 +277,6 @@ handler `send` is then the function `email::send`:
 
     client := iii.RegisterWorker(os.Getenv("III_URL"),
         iii.WithName("email"),
-        iii.WithNamespace("email"),
     )
     defer client.Close()
 
@@ -293,7 +306,7 @@ With the consumer running, publish to its topic:
 
 ```bash
 # publish a message to the "emails" topic
-iii call iii::durable::publish --json '{"topic":"emails","data":{"to":"a@b.com","subject":"hi"}}'
+iii call -n dev iii::durable::publish --json '{"topic":"emails","data":{"to":"a@b.com","subject":"hi"}}'
 ```
 
 <Tip>
@@ -317,7 +330,7 @@ classes.
 
     const url = process.env.III_URL;
     if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, { workerName: "email", namespace: "email" });
+    const worker = registerWorker(url, { workerName: "email" });
 
     worker.observe({ function_id: "queue::on-message", args: { topic: "emails" } }, "email::send");
     ```
@@ -331,7 +344,7 @@ classes.
 
     worker = register_worker(
         os.environ["III_URL"],
-        InitOptions(worker_name="email", namespace="email"),
+        InitOptions(worker_name="email"),
     )
 
     worker.observe({"function_id": "queue::on-message", "args": {"topic": "emails"}}, "email::send")
@@ -345,10 +358,7 @@ classes.
 
     let worker = register_worker(
         &std::env::var("III_URL").expect("III_URL must be set"),
-        InitOptions {
-            namespace: Some("email".into()),
-            ..Default::default()
-        },
+        InitOptions::default(),
     );
 
     worker.observe(
@@ -369,7 +379,6 @@ classes.
 
     client := iii.RegisterWorker(os.Getenv("III_URL"),
         iii.WithName("email"),
-        iii.WithNamespace("email"),
     )
     defer client.Close()
 
@@ -398,7 +407,7 @@ it is published.
 
     const url = process.env.III_URL;
     if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, { workerName: "email", namespace: "email" });
+    const worker = registerWorker(url, { workerName: "email" });
 
     worker.observe(
       {
@@ -418,7 +427,7 @@ it is published.
 
     worker = register_worker(
         os.environ["III_URL"],
-        InitOptions(worker_name="email", namespace="email"),
+        InitOptions(worker_name="email"),
     )
 
     worker.observe(
@@ -438,10 +447,7 @@ it is published.
 
     let worker = register_worker(
         &std::env::var("III_URL").expect("III_URL must be set"),
-        InitOptions {
-            namespace: Some("email".into()),
-            ..Default::default()
-        },
+        InitOptions::default(),
     );
 
     worker.observe(
@@ -463,7 +469,6 @@ it is published.
 
     client := iii.RegisterWorker(os.Getenv("III_URL"),
         iii.WithName("email"),
-        iii.WithNamespace("email"),
     )
     defer client.Close()
 
@@ -496,7 +501,7 @@ group share one consumer, which handles each message once.
 
     const url = process.env.III_URL;
     if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, { workerName: "email", namespace: "email" });
+    const worker = registerWorker(url, { workerName: "email" });
 
     worker.observe(
       {
@@ -516,7 +521,7 @@ group share one consumer, which handles each message once.
 
     worker = register_worker(
         os.environ["III_URL"],
-        InitOptions(worker_name="email", namespace="email"),
+        InitOptions(worker_name="email"),
     )
 
     worker.observe(
@@ -540,10 +545,7 @@ group share one consumer, which handles each message once.
 
     let worker = register_worker(
         &std::env::var("III_URL").expect("III_URL must be set"),
-        InitOptions {
-            namespace: Some("email".into()),
-            ..Default::default()
-        },
+        InitOptions::default(),
     );
 
     worker.observe(
@@ -568,7 +570,6 @@ group share one consumer, which handles each message once.
 
     client := iii.RegisterWorker(os.Getenv("III_URL"),
         iii.WithName("email"),
-        iii.WithNamespace("email"),
     )
     defer client.Close()
 
@@ -609,7 +610,7 @@ there is nothing to inspect.
 List every topic:
 
 ```bash
-iii call engine::queue::list_topics
+iii call -n dev engine::queue::list_topics
 ```
 
 ```json
@@ -619,7 +620,7 @@ iii call engine::queue::list_topics
 Get the counters of the `emails` topic:
 
 ```bash
-iii call engine::queue::topic_stats topic=emails
+iii call -n dev engine::queue::topic_stats topic=emails
 ```
 
 ```json
@@ -639,7 +640,11 @@ functions return empty until something fails.
 ### Forcing a message into the dead-letter queue
 
 To see the DLQ populated, make `email::send` fail by changing the handler to throw. Each message
-then fails all of its deliveries and dead-letters.
+then fails all of its deliveries and dead-letters. After you change the handler, restart the worker:
+
+```bash
+iii call -n dev compose::restart container=email
+```
 
 <Tabs>
   <Tab title="Node / TypeScript">
@@ -654,7 +659,7 @@ then fails all of its deliveries and dead-letters.
 
     const url = process.env.III_URL;
     if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, { workerName: "email", namespace: "email" });
+    const worker = registerWorker(url, { workerName: "email" });
 
     worker.observe({ function_id: "queue::on-message", args: { topic: "emails" } }, "email::send");
     ```
@@ -673,7 +678,7 @@ then fails all of its deliveries and dead-letters.
 
     worker = register_worker(
         os.environ["III_URL"],
-        InitOptions(worker_name="email", namespace="email"),
+        InitOptions(worker_name="email"),
     )
 
     worker.observe({"function_id": "queue::on-message", "args": {"topic": "emails"}}, "email::send")
@@ -692,10 +697,7 @@ then fails all of its deliveries and dead-letters.
 
     let worker = register_worker(
         &std::env::var("III_URL").expect("III_URL must be set"),
-        InitOptions {
-            namespace: Some("email".into()),
-            ..Default::default()
-        },
+        InitOptions::default(),
     );
 
     worker.observe(
@@ -725,7 +727,6 @@ then fails all of its deliveries and dead-letters.
 
     client := iii.RegisterWorker(os.Getenv("III_URL"),
         iii.WithName("email"),
-        iii.WithNamespace("email"),
     )
     defer client.Close()
 
@@ -744,13 +745,13 @@ Now publish a message; after the retries run out it lands in the DLQ (exact ids,
 sizes vary per run):
 
 ```bash
-iii call iii::durable::publish --json '{"topic":"emails","data":{"to":"a@b.com","subject":"hi"}}'
+iii call -n dev iii::durable::publish --json '{"topic":"emails","data":{"to":"a@b.com","subject":"hi"}}'
 ```
 
 ### Listing topics with dead-lettered messages
 
 ```bash
-iii call engine::queue::dlq_topics
+iii call -n dev engine::queue::dlq_topics
 ```
 
 ```json
@@ -760,7 +761,7 @@ iii call engine::queue::dlq_topics
 ### Browsing dead-lettered messages
 
 ```bash
-iii call engine::queue::dlq_messages topic=emails
+iii call -n dev engine::queue::dlq_messages topic=emails
 ```
 
 ```json
@@ -778,11 +779,12 @@ iii call engine::queue::dlq_messages topic=emails
 
 ### Redriving dead-lettered messages
 
-Restore the handler, then move the topic's dead-lettered messages back to the main queue for
-reprocessing:
+Restore the handler and restart the worker, then move the topic's dead-lettered messages back to the
+main queue for reprocessing:
 
 ```bash
-iii call iii::queue::redrive topic=emails
+iii call -n dev compose::restart container=email
+iii call -n dev iii::queue::redrive topic=emails
 ```
 
 ```json
@@ -792,7 +794,7 @@ iii call iii::queue::redrive topic=emails
 The fixed function now processes them, so the DLQ is empty again:
 
 ```bash
-iii call engine::queue::dlq_messages topic=emails
+iii call -n dev engine::queue::dlq_messages topic=emails
 ```
 
 ### Redriving or discarding a single message
@@ -801,7 +803,7 @@ To handle one message instead of the whole topic, pass the `id` from `engine::qu
 Redrive one message back to the main queue:
 
 ```bash
-iii call iii::queue::redrive_message topic=emails message_id=0b9c…
+iii call -n dev iii::queue::redrive_message topic=emails message_id=0b9c…
 ```
 
 ```json
@@ -811,7 +813,7 @@ iii call iii::queue::redrive_message topic=emails message_id=0b9c…
 Or discard it, deleting it from the DLQ permanently:
 
 ```bash
-iii call iii::queue::discard_message topic=emails message_id=0b9c…
+iii call -n dev iii::queue::discard_message topic=emails message_id=0b9c…
 ```
 
 ```json

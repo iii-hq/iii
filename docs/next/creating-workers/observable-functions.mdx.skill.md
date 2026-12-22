@@ -455,12 +455,13 @@ For one function, pass its id to the same pair: The hook names in each SDK:
 | Deliver, one function   | `onObservationDeliver(id, hook)` | `on_observation_deliver(id, hook)` | `on_observation_deliver_for(id, hook)` | `OnObservationDeliverFor(id, hook)` |
 
 A `FunctionRef` (what `registerFunction` returns, and what `fn` returns in Node; in Python, Rust
-and Go, `fn` returns none, so set the hook by id) has the same methods with the id filled in: `onObserverAdded(hook)` and its
-siblings in Node, Python and Rust (`on_observer_added(hook)`), and `OnObserverAdded(hook)` in Go. In
-Node, Rust and Go each method returns its receiver, so calls chain. In Python each returns the hook,
-so it also works as a decorator, and `on_observer_added("id")` without a hook is a decorator
-factory. Added, removed and deliver hooks may be sync or async in Node and Python. A match predicate
-and key functions are sync, since they run on every call. In Rust a hook is an async closure or a
+and Go, `fn` returns none, so set the hook by id) has the same methods with the id filled in:
+`onObserverAdded(hook)` and its siblings in Node, Python and Rust (`on_observer_added(hook)`), and
+`OnObserverAdded(hook)` in Go. In Node, Rust and Go each method returns its receiver, so calls chain.
+In Python each returns the hook, so it also works as a decorator, and `on_observer_added("id")`
+without a hook is a decorator factory. Added, removed and deliver hooks may be sync or async in Node
+and Python. A match predicate and key functions are sync, since they run on every call. In Rust a
+hook is an async closure or a
 type that implements `AddedHook`, `RemovedHook` or `DeliverHook`.
 
 A match hook is a predicate or a pair of key functions (see
@@ -632,8 +633,9 @@ a mistyped id.
 
 A hook for one function is set by id (see [Hooks](#hooks)) or chained on the `FunctionRef` that
 `registerFunction` returns, and that `fn` returns in Node. In Python, Rust and Go, `fn` returns no
-`FunctionRef`: set the hook by id. Each method of a `FunctionRef` returns its receiver, so calls
-chain. Added, removed and deliver hooks can be sync or async. A match predicate is sync, since it runs on every call. In Rust
+`FunctionRef`: set the hook by id. In Node, Rust and Go, each method of a `FunctionRef` returns its
+receiver, so calls chain. Added, removed and deliver hooks can be sync or async. A match predicate is
+sync, since it runs on every call. In Rust
 a hook is an async closure or a type that implements `AddedHook`, `RemovedHook` or `DeliverHook`.
 Implement these traits with native `async fn`, without `#[async_trait]`: their futures must be
 `Send` and may borrow `self` across `.await`. See
@@ -1701,8 +1703,8 @@ the worker `http`, where `function_id` gives the id because it has a `-`:
         }
     }
 
-    // start-up: `fn` registered the function when the client was made. For an observer that is
-    // already active, the SDK runs the added hook late and logs a warning
+    // start-up: `#[iii_sdk::function]` registered the function when the client was made. For an
+    // observer that is already active, the SDK runs the added hook late and logs a warning
     let iii = worker.clone();
     let hooks = Hooks {
         routes: Arc::new(RwLock::new(HashMap::new())),

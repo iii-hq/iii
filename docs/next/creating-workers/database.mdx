@@ -144,7 +144,7 @@ To observe this function from another worker, see [Observers](../using-iii/obser
 
     const url = process.env.III_URL;
     if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, { workerName: "database", namespace: "orders" });
+    const worker = registerWorker(url, { workerName: "database" });
 
     // each notification of the database becomes a call, when an observer wants it
     const listener = new Client({ connectionString: process.env.PRIMARY_DATABASE_URL });
@@ -170,7 +170,7 @@ To observe this function from another worker, see [Observers](../using-iii/obser
 
     worker = register_worker(
         os.environ.get("III_URL"),
-        InitOptions(worker_name="database", namespace="orders"),
+        InitOptions(worker_name="database"),
     )
 
     ROW_CHANGED_ARGS = {
@@ -458,14 +458,11 @@ To observe this function from another worker, see [Observers](../using-iii/obser
     let url = std::env::var("III_URL").expect("III_URL must be set");
     let worker = register_worker(
         &url,
-        InitOptions {
-            namespace: Some("orders".into()),
-            ..Default::default()
-        },
+        InitOptions::default(),
     );
 
-    // set by id after `fn` registered the function: for an observer that is already active, the
-    // SDK runs the added hook late and logs a warning
+    // set by id after `#[iii_sdk::function]` registered the function: for an observer that is
+    // already active, the SDK runs the added hook late and logs a warning
     worker.on_observer_added_for("database::on-row-changed", capture.clone());
     worker.on_observer_removed_for("database::on-row-changed", capture.clone());
     // an observer gets the changes of its database, table and operation
@@ -567,10 +564,9 @@ To observe this function from another worker, see [Observers](../using-iii/obser
         // the client registers the function when it is made
         worker := iii.RegisterWorker(os.Getenv("III_URL"),
             iii.WithName("database"),
-            iii.WithNamespace("orders"),
         )
 
-        // set by id after `fn` registered the function: for an observer that is already active, the
+        // set by id after `iii.Fn` registered the function: for an observer that is already active, the
         // SDK runs the added hook late and logs a warning
         worker.OnObserverAddedFor("database::on-row-changed", func(ctx context.Context, obs *iii.Observer) error {
             var args rowChangedArgs

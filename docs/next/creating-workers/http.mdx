@@ -9,9 +9,18 @@ The `http` worker turns your functions into REST routes exposed as HTTP endpoint
 
 ## Before adding the worker
 
-`compose::add` is served by a running Compose daemon. Keep the engine and a daemon for this project
-running in separate terminals before using any of the commands below. If this project does not have
-a Compose file yet, create `worker-compose.yaml` containing `containers: {}` first.
+The `compose::*` functions are served by a running Compose daemon. Keep the engine and a daemon for
+this project running in separate terminals before using any of the commands below. The daemon needs
+a Compose file that declares at least one worker. If this project does not have a Compose file yet,
+create `worker-compose.yaml` with the `http` worker:
+
+```yaml worker-compose.yaml
+containers:
+  http:
+    worker: package://http
+    version: "latest"
+    config_name: http
+```
 
 ```bash
 # terminal 1
@@ -25,11 +34,18 @@ iii compose --namespace dev --engine ws://127.0.0.1:49134
 and `--engine` connects it to the existing engine. These options are listed in the generated
 [CLI reference](../cli-reference/index#iii-compose).
 
-Run the remaining commands from a third terminal in that same project directory:
+Run the remaining commands from a third terminal in that same project directory. Start the workers
+of the file:
 
 ```bash
-iii call -n dev compose::add worker=http
+iii call -n dev compose::up
 ```
+
+If the project already had a Compose file without the `http` worker, add it with
+`iii call -n dev compose::add worker=http`.
+
+Compose runs each worker in the namespace of the daemon, `dev` here, and sets `III_NAMESPACE`. So
+the clients on this page set no namespace. To run a client outside Compose, set `III_NAMESPACE=dev`.
 
 <Note>
   The http worker's server settings (port, host, CORS, timeouts) are managed at runtime through the
@@ -64,10 +80,7 @@ route when the observer is added, and the target's return value is the response.
 
     const url = process.env.III_URL;
     if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, {
-      workerName: "orders",
-      namespace: "orders",
-    });
+    const worker = registerWorker(url, { workerName: "orders" });
 
     // a request without the tenant header gets 422, and orders::get does not run
     const observer = worker.observe(
@@ -101,7 +114,7 @@ route when the observer is added, and the target's return value is the response.
 
     worker = register_worker(
         os.environ["III_URL"],
-        InitOptions(worker_name="orders", namespace="orders"),
+        InitOptions(worker_name="orders"),
     )
 
     # a request without the tenant header gets 422, and orders::get does not run
@@ -155,7 +168,6 @@ route when the observer is added, and the target's return value is the response.
                     name: "orders".into(),
                     ..Default::default()
                 }),
-                namespace: Some("orders".into()),
                 ..Default::default()
             },
         );
@@ -208,7 +220,6 @@ route when the observer is added, and the target's return value is the response.
     func main() {
     	client := iii.RegisterWorker(os.Getenv("III_URL"),
     		iii.WithName("orders"),
-    		iii.WithNamespace("orders"),
     	)
 
     	// a request without the tenant header gets 422, and orders::get does not run
