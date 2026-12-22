@@ -448,7 +448,8 @@ impl ConfigurationWorker {
         {
             return FunctionResult::Failure(refused);
         }
-        let outcome = match self
+        let reads_active = self.reads_active_value_only(input.caller_worker_id.as_deref());
+        let mut outcome = match self
             .store
             .ensure(
                 input.id,
@@ -479,6 +480,13 @@ impl ConfigurationWorker {
             self.fan_out(event).await;
         }
 
+        if reads_active {
+            outcome.entry.value = self
+                .store
+                .get_active(&outcome.entry.id)
+                .await
+                .map_or(Value::Null, |active| active.value);
+        }
         FunctionResult::Success(ConfigurationEnsureResult {
             action: outcome.action,
             entry: outcome.entry,

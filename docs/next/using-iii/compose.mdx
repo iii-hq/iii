@@ -1514,6 +1514,9 @@ The seal opens only these functions to the worker:
   the engine checks the value against the schema. The message gives the path and the variable
   names, never a value. So a worker that reads its value with `raw: true` and writes it back, as
   `storage::saveBucket` does, keeps the operator's references and adds none.
+  The answer of `configuration::ensure` and the `old_value` of `configuration::set` hold the value
+  that `configuration::get` gives with `raw: true`, never a stored value that `config_override`
+  hides.
   A `configuration::ensure` or `configuration::set` of the entry through a queue (`Enqueue`) is
   refused: the queue runs it later, with no caller to check. `configuration::register` and
   `configuration::migrate` stay closed: a worker seeds its entry with `configuration::ensure`, and

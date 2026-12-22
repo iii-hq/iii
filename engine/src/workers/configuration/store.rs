@@ -587,6 +587,9 @@ impl ConfigurationStore {
         // Only a successful explicit save supersedes execution-time injection.
         if let Some(active) = self.runtime_values.write().await.remove(id) {
             outcome.old_value = Some(active);
+        } else if self.adapter.ensure_support() == EnsureSupport::Local {
+            // The adapter's copy can hold a file edit that the schema refused: `get` never gave it.
+            outcome.old_value = Some(entry.value);
         }
         self.entries
             .write()
