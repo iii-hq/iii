@@ -27,7 +27,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use iii_fx_coverage::Tool;
-use iii_sandbox_contract::NetworkMode;
+use iii_sandbox_contract::{
+    NetworkMode, config_references, referenced_names, shown_config_names, shown_config_path,
+};
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 
@@ -35,8 +37,9 @@ use super::boundary::{self, Chosen, HostProbe, SandboxChoice};
 use super::build::{self, Built, Host, Kind, ProjectLibrary, Request};
 use super::builder::{self, Job};
 use super::clients::{self, Alias, Library};
+use super::env;
 use super::error::FxError;
-use super::json::{Json, py_str};
+use super::json::{Json, dumps, py_str};
 use super::list::Checked;
 use super::mocks::{FunctionMocks, Mocks, file_mocks};
 use super::places::{Given, over};
@@ -169,7 +172,7 @@ async fn check_in(
     let aliases = aliases(&target, &binaries)?;
     let interfaces = target.interfaces(&folders)?;
     let (files, unread) = target.files(&folders);
-    let (target, plan) = tokio::task::spawn_blocking(move || {
+    let (target, mut plan) = tokio::task::spawn_blocking(move || {
         let reads = target.reads(&interfaces)?;
         let mut plan = target.plan(&reads, &interfaces)?;
         plan.files = files;
@@ -192,9 +195,18 @@ async fn check_in(
         }
         let mut request = member_request(member, member.name == target.name)?;
         request.library = library.clone();
-        let rust =
-            build::plan(host, &request, scratch.dir()).is_ok_and(|plan| plan.kind == Kind::Rust);
-        if rust {
+        let kind = build::plan(host, &request, scratch.dir()).map(|plan| plan.kind);
+        let build_env = match kind {
+            Ok(Kind::Rust) => env::build_env(std::env::vars_os()),
+            Ok(Kind::Go) => env::go_env(std::env::vars_os()),
+            _ => env::BuildEnv::default(),
+        };
+        for warning in build_env.warnings {
+            if !plan.warnings.contains(&warning) {
+                plan.warnings.push(warning);
+            }
+        }
+        if kind == Ok(Kind::Rust) {
             let (job_host, dir) = (host, scratch.dir().to_path_buf());
             let job = tokio::task::spawn_blocking(move || Job::new(job_host, request, &dir))
                 .await
@@ -215,6 +227,7 @@ async fn check_in(
         None => Options::new()?,
     };
     options.temp_root = scratch.dir().to_path_buf();
+    options.engine_references = references(&target.members);
     let mut stack = Stack::start(&options).await?;
     progress.phase("starting the sandbox").await;
     let mut chosen = None;
@@ -249,7 +262,9 @@ async fn check_in(
     let result = match run::check(&plan, &mut live).await {
         Ok(checked) => {
             let left_out = live.measure.take().map(|measure| measure.warnings);
-            Ok(finished(checked, left_out.unwrap_or_default(), chosen))
+            let mut warnings = std::mem::take(&mut live.unfilled);
+            warnings.extend(left_out.unwrap_or_default());
+            Ok(finished(checked, warnings, chosen))
         }
         Err(error) => {
             save_logs(&live.stack, &live.vms, &scratch.logs()).await;
@@ -266,6 +281,65 @@ fn finished(mut checked: Checked, left_out: Vec<String>, boundary: Option<Chosen
     checked.warnings.extend(left_out);
     checked.boundary = boundary;
     checked
+}
+
+/// The names of the `${NAME}` references in the `config_override` of the workers of the run:
+/// those of each string alone, as the engine reads them.
+fn references(members: &[Member]) -> BTreeSet<String> {
+    members
+        .iter()
+        .filter_map(|member| serde_json::from_str(&dumps(&member.config)).ok())
+        .flat_map(|config: Value| config_references(&config))
+        .flat_map(|reference| referenced_names(&reference.value))
+        .collect()
+}
+
+/// Why a worker of the run gets no configuration: each reference with no default in `value`, its
+/// configuration, that the engine of the check has no value for; where it is written; what to do.
+/// `cases`: the `config` of `cases.json`, for the worker under test. `has`: whether the engine has
+/// a variable.
+fn unfilled(
+    worker: &str,
+    value: &Value,
+    cases: &Value,
+    compose: &Value,
+    has: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let (cases, compose) = (config_references(cases), config_references(compose));
+    let mut out = Vec::new();
+    for reference in config_references(value) {
+        let mut names = referenced_names(&reference.value);
+        names.retain(|name| reference.value.contains(&format!("${{{name}}}")) && !has(name));
+        if names.is_empty() {
+            continue;
+        }
+        let (written, to_do) = if cases.contains(&reference) {
+            (
+                "the `config` of cases.json",
+                "Write a value or `${NAME:default}` there, or put the reference in the \
+                 `config_override` of the compose file.",
+            )
+        } else if compose.contains(&reference) {
+            (
+                "the `config_override` of the compose file",
+                "Set the variable in the environment of the daemon, or write `${NAME:default}` there.",
+            )
+        } else {
+            (
+                "a default of the worker",
+                "Give the key a value in the `config` of cases.json, or put the reference in the \
+                 `config_override` of the compose file.",
+            )
+        };
+        out.push(format!(
+            "the configuration of `{worker}` has {} at `{}`, from {written}, and the engine of \
+             the check has no value for it: the worker gets no configuration (EXPAND_FAILED). \
+             {to_do}",
+            shown_config_names(&names),
+            shown_config_path(&reference.path),
+        ));
+    }
+    out
 }
 
 /// Whether the worker under test, measured with `tool`, writes the caches of Python.
@@ -595,6 +669,10 @@ pub struct Live {
     runs: usize,
     /// The library `worker-clients` of the project: each VM gets it.
     library: Option<Library>,
+    /// The names that the engine gets for the compose file ([`references`]).
+    references: BTreeSet<String>,
+    /// Why a worker of the run gets no configuration ([`unfilled`]).
+    unfilled: Vec<String>,
 }
 
 impl Live {
@@ -632,6 +710,8 @@ impl Live {
             progress,
             runs: 0,
             library: target.library.clone(),
+            references: references(&target.members),
+            unfilled: Vec::new(),
         }
     }
 
@@ -732,18 +812,18 @@ impl Live {
             if is_target {
                 config = over(&config, &self.test.config);
             }
+            let config_name = env
+                .iter()
+                .rev()
+                .find(|(key, _)| key == "III_CONFIG_NAME")
+                .map_or(worker.name.as_str(), |(_, value)| value.as_str());
             if config.truthy() {
-                let name = env
-                    .iter()
-                    .rev()
-                    .find(|(key, _)| key == "III_CONFIG_NAME")
-                    .map_or(worker.name.as_str(), |(_, value)| value.as_str());
                 // As compose does before it starts a container.
                 let value = serde_json::to_value(&config).unwrap_or(Value::Null);
                 stack
                     .call(
                         "configuration::set",
-                        json!({ "id": name, "value": value, "flush": false }),
+                        json!({ "id": config_name, "value": value, "flush": false }),
                         SHORT,
                     )
                     .await
@@ -775,6 +855,22 @@ impl Live {
                     }
                 })
                 .await;
+            // Its default can be in the configuration only now.
+            let asked = json!({ "id": config_name, "raw": true });
+            if let Ok(entry) = stack.call("configuration::get", asked, SHORT).await {
+                let value_of = |config: &Json| serde_json::to_value(config).unwrap_or(Value::Null);
+                let cases = is_target.then(|| value_of(&self.test.config));
+                self.unfilled.extend(unfilled(
+                    &name,
+                    &entry["value"],
+                    &cases.unwrap_or(Value::Null),
+                    &value_of(&worker.config),
+                    |name| {
+                        env::is_for_engine(name, &self.references)
+                            && std::env::var_os(name).is_some()
+                    },
+                ));
+            }
             match up {
                 Ok(calls) => self.pending.extend(calls),
                 Err(FxError::WorkerNotUp {
@@ -782,7 +878,7 @@ impl Live {
                 }) => {
                     progress.failed(&name, "not up").await;
                     return Err(FxError::WorkerNotUp {
-                        message,
+                        message: with_unfilled(message, &self.unfilled),
                         tail: vm.log_tail(stack).await,
                         refused,
                     });
@@ -844,12 +940,13 @@ impl Live {
                     .filter(|id| !self.calls.is_worker_function(id))
                     .map(String::as_str)
                     .collect();
+                let message = format!(
+                    "no worker of the run registered the function of a case in {} s: {}.",
+                    WORKER_UP.as_secs(),
+                    missing.join(", ")
+                );
                 return Err(FxError::WorkerNotUp {
-                    message: format!(
-                        "no worker of the run registered the function of a case in {} s: {}.",
-                        WORKER_UP.as_secs(),
-                        missing.join(", ")
-                    ),
+                    message: with_unfilled(message, &self.unfilled),
                     tail: self.vms[self.at].log_tail(stack).await,
                     refused,
                 });
@@ -1140,6 +1237,12 @@ impl Driver for Live {
     }
 }
 
+/// `message` of a worker that is not up, with each reason of [`unfilled`].
+fn with_unfilled(message: String, unfilled: &[String]) -> String {
+    let texts = std::iter::once(&message).chain(unfilled);
+    texts.map(String::as_str).collect::<Vec<_>>().join(" ")
+}
+
 /// The engine has a function that no worker of the run registered: it hosts
 /// it. A function that it does not have is of no worker of the run.
 fn is_hosted(function_id: &str, reply: Result<Value, iii_sdk::Error>) -> Result<bool, FxError> {
@@ -1179,6 +1282,93 @@ mod tests {
         for tool in [None, Some(Tool::V8), Some(Tool::GoCover), Some(Tool::Llvm)] {
             assert!(!is_python(tool), "{tool:?}");
         }
+    }
+
+    /// The compose file is of the operator; `cases.json` is a file of the worker.
+    #[test]
+    fn the_references_of_the_engine_are_those_of_the_compose_file() {
+        let root = tempfile::tempdir().expect("dir");
+        let write = |path: &str, text: &str| {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+            std::fs::write(path, text).expect("write");
+        };
+        write(
+            "worker-compose.yaml",
+            "containers:\n  web:\n    worker: path://./web\n    start_after: [other]\n    \
+             config_override:\n      db: {url: 'pg://${DB_USER}:${DB_PASSWORD:x}@db'}\n  \
+             other:\n    worker: path://./other\n    \
+             config_override: {keys: ['open ${', '${API_KEY}']}\n",
+        );
+        for name in ["web", "other"] {
+            write(
+                &format!("{name}/iii.worker.yaml"),
+                &format!("name: {name}\nlanguage: javascript\nscripts:\n  start: node w.js\n"),
+            );
+            write(&format!("{name}/w.js"), "");
+            write(
+                &format!("{name}/cases.json"),
+                r#"{"config": {"a": "${OF_THE_CASES}"}, "cases": [{"function": "web::get"}]}"#,
+            );
+        }
+        let compose = target::load_compose(&root.path().join("worker-compose.yaml"));
+        let compose = compose.expect("a compose file");
+        let target = target::read_target("web", root.path(), Some(&compose)).expect("a target");
+        assert_eq!(
+            references(&target.members),
+            ["API_KEY", "DB_PASSWORD", "DB_USER"]
+                .map(String::from)
+                .into()
+        );
+    }
+
+    /// A reference that the engine does not fill leaves the worker with no configuration: the
+    /// check says which one, where it is written, and what to do. Never the text beside it.
+    #[test]
+    fn a_reference_with_no_value_says_where_it_is_written() {
+        let cases = json!({"token": "CANARY ${TOKEN}", "db": {"url": "${DB}", "ok": "${X:y}"}});
+        let compose = json!({"hosts": ["a", "${HOST}"], "home": "${HOME}"});
+        let mut value = json!({"key": "${KEY}-${HOME}-${KEY:x}-${LOG:x}"});
+        for part in [&cases, &compose] {
+            let part = part.as_object().expect("a map").clone();
+            value.as_object_mut().expect("a map").extend(part);
+        }
+        let mut texts = unfilled("w", &value, &cases, &compose, |name| name == "HOME");
+        texts.sort();
+        let text = |reference: &str, at: &str, from: &str, to_do: &str| {
+            format!(
+                "the configuration of `w` has {reference} at `{at}`, from {from}, and the engine \
+                 of the check has no value for it: the worker gets no configuration \
+                 (EXPAND_FAILED). {to_do}"
+            )
+        };
+        let in_cases = "Write a value or `${NAME:default}` there, or put the reference in the \
+                        `config_override` of the compose file.";
+        let cases_json = "the `config` of cases.json";
+        assert_eq!(
+            texts,
+            [
+                text("${DB}", "db.url", cases_json, in_cases),
+                text(
+                    "${HOST}",
+                    "hosts[1]",
+                    "the `config_override` of the compose file",
+                    "Set the variable in the environment of the daemon, or write \
+                     `${NAME:default}` there."
+                ),
+                text(
+                    "${KEY}",
+                    "key",
+                    "a default of the worker",
+                    "Give the key a value in the `config` of cases.json, or put the reference in \
+                     the `config_override` of the compose file."
+                ),
+                text("${TOKEN}", "token", cases_json, in_cases),
+            ]
+        );
+        let message = with_unfilled("not up.".into(), &texts[..1]);
+        assert_eq!(message, format!("not up. {}", texts[0]));
+        assert_eq!(with_unfilled("not up.".into(), &[]), "not up.");
     }
 
     fn scratch_with(log: bool) -> (Scratch, PathBuf) {
