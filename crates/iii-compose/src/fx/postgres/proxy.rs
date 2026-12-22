@@ -422,6 +422,7 @@ async fn asks(mut worker: OwnedReadHalf, link: &Link) {
         let mut server = link.way(&buffer[..n]).await;
         if lock(&link.state).session.sent(&buffer[..n]).is_err()
             || server.write_all(&buffer[..n]).await.is_err()
+            || lock(&link.state).session.over()
         {
             return;
         }
@@ -442,6 +443,15 @@ async fn answers(mut server: OwnedReadHalf, mut worker: OwnedWriteHalf, link: &L
         };
         if !gone && worker.write_all(&bytes).await.is_err() {
             gone = true;
+        }
+        // `nc` in the VM does not say that the server closed, while this side is open.
+        if !gone && lock(&link.state).session.over() {
+            gone = true;
+            link.closing.store(true, Ordering::Release);
+            let _ = worker.shutdown().await;
+            if let Ok(mut server) = tokio::time::timeout(FLUSH, link.to_server.lock()).await {
+                let _ = server.shutdown().await;
+            }
         }
     }
 }
@@ -687,7 +697,11 @@ mod tests {
         // The end of a session does not wait for a step.
         late.write_all(&TERMINATE).await.expect("the end");
         assert_eq!(next(&mut late_backend).await.0, b'X');
-        drop((late, late_backend));
+        // The client waits for the end, and so does the VM.
+        assert_eq!(late_backend.read(&mut [0; 8]).await.expect("the end"), 0);
+        drop(late_backend);
+        assert_eq!(late.read(&mut [0; 8]).await.expect("the end"), 0);
+        drop(late);
 
         // The worker goes: the server ends its part, and the link is gone after the step.
         drop(client);
@@ -697,6 +711,24 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert!(seen.iter().all(|seen| seen.settled));
         assert_eq!(proxy.settle().await, []);
+    }
+
+    /// The server ends a session with a fatal error, and nobody closes first.
+    #[tokio::test]
+    async fn a_fatal_error_ends_both_sides() {
+        let (server, proxy, _guest) = bench().await;
+        let mut client = login(proxy.port, "app", "shop").await;
+        let mut backend = accepted(&server).await;
+        for tag in *b"RKZ" {
+            assert_eq!(next(&mut client).await.0, tag);
+        }
+        let error = wire::fatal("57P01", "terminating connection");
+        backend.write_all(&error).await.expect("an error");
+        assert_eq!(next(&mut client).await.0, b'E');
+        assert_eq!(client.read(&mut [0; 8]).await.expect("the end"), 0);
+        assert_eq!(backend.read(&mut [0; 8]).await.expect("the end"), 0);
+        drop(backend);
+        assert!(proxy.settle().await.iter().all(|seen| seen.settled));
     }
 
     #[tokio::test]

@@ -281,6 +281,8 @@ pub struct Session {
     bound: bool,
     /// The state that the last `ReadyForQuery` gave: `I`, `T` or `E`; 0 before the first.
     status: u8,
+    /// See [`Session::over`].
+    over: bool,
     counts: Counts,
 }
 
@@ -294,9 +296,11 @@ impl Session {
             copying,
             binds,
             again,
+            over,
             ..
         } = self;
         client.feed(bytes, |tag, _| match tag {
+            b'X' => *over = true,
             b'Q' | b'F' => {
                 turns.forget_ends();
                 turns.push(Turn::Simple);
@@ -336,57 +340,66 @@ impl Session {
             again,
             bound,
             status,
+            over,
             counts,
             ..
         } = self;
-        server.feed(bytes, |tag, body| match tag {
-            b'Z' => {
-                if *status != 0 {
-                    turns.answered();
+        server.feed(bytes, |tag, body| {
+            *over |= tag == b'E' && is_fatal(body);
+            match tag {
+                b'Z' => {
+                    if *status != 0 {
+                        turns.answered();
+                    }
+                    *status = body.first().copied().unwrap_or(b'I');
+                    *copying = false;
+                    *bound = false;
                 }
-                *status = body.first().copied().unwrap_or(b'I');
-                *copying = false;
-                *bound = false;
-            }
-            b'2' => *bound = true,
-            b'C' => {
-                counts.statements += 1;
-                counts.recorded += u64::from(body != b"PREPARE\0");
-                if std::mem::take(copying) {
-                    turns.end_copy();
+                b'2' => *bound = true,
+                b'C' => {
+                    counts.statements += 1;
+                    counts.recorded += u64::from(body != b"PREPARE\0");
+                    if std::mem::take(copying) {
+                        turns.end_copy();
+                    }
                 }
-            }
-            b'E' if *status != 0 && (*open || !turns.list.is_empty()) => {
-                counts.statements += 1;
-                // `Query` gives the text and runs it in one turn: the error does not say when.
-                let ran = match turns.list.front() {
-                    Some(Turn::Sync { again }) => *again,
-                    Some(_) => true,
-                    None => *again,
-                };
-                if ran || *bound {
-                    counts.refused.truncate(REFUSED_MAX);
-                    counts.refused.push(refused(body));
+                b'E' if *status != 0 && (*open || !turns.list.is_empty()) => {
+                    counts.statements += 1;
+                    // `Query` gives the text and runs it in one turn: the error does not say when.
+                    let ran = match turns.list.front() {
+                        Some(Turn::Sync { again }) => *again,
+                        Some(_) => true,
+                        None => *again,
+                    };
+                    if ran || *bound {
+                        counts.refused.truncate(REFUSED_MAX);
+                        counts.refused.push(refused(body));
+                    }
+                    if std::mem::take(copying) {
+                        turns.end_copy();
+                    }
                 }
-                if std::mem::take(copying) {
-                    turns.end_copy();
+                b'V' => {
+                    counts.statements += 1;
+                    counts.function_calls = true;
                 }
+                b'G' => {
+                    *copying = true;
+                    // A Sync that came before the data: the server reads it in the COPY and ignores it.
+                    while turns
+                        .list
+                        .pop_front_if(|turn| matches!(turn, Turn::Sync { .. }))
+                        .is_some()
+                    {}
+                }
+                _ => {}
             }
-            b'V' => {
-                counts.statements += 1;
-                counts.function_calls = true;
-            }
-            b'G' => {
-                *copying = true;
-                // A Sync that came before the data: the server reads it in the COPY and ignores it.
-                while turns
-                    .list
-                    .pop_front_if(|turn| matches!(turn, Turn::Sync { .. }))
-                    .is_some()
-                {}
-            }
-            _ => {}
         })
+    }
+
+    /// One side ended the session: the client said so, or the server gave a fatal error.
+    pub fn over(&self) -> bool {
+        self.over
     }
 
     /// The login is done.
@@ -412,6 +425,10 @@ impl Session {
     pub fn take(&mut self) -> Counts {
         std::mem::take(&mut self.counts)
     }
+}
+
+fn is_fatal(body: &[u8]) -> bool {
+    matches!(error_field(body, b'V').as_deref(), Some("FATAL" | "PANIC"))
 }
 
 fn refused(body: &[u8]) -> Refused {
