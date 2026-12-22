@@ -64,16 +64,31 @@ check ended.
 
 `functions[]`:
 
-| Field         | Type    | Description                                                                                                                                                                                |
-| ------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `id`          | string  | The function id.                                                                                                                                                                           |
-| `grade`       | string  | `confirmed` when each line of the function ran in the run of the worker and the check knows the place of each of its effects, else `declared`. `unknown` when an ERROR names the function. |
-| `cases`       | integer | The cases of the function. `0` when `relinked`.                                                                                                                                            |
-| `stopped`     | boolean | A call of a case failed after a refused connection, or after a request that no mock answered.                                                                                              |
-| `not_reached` | object  | The lines of the function that did not run in the run of the worker: `{ "<file>": "<line ranges>" }`.                                                                                      |
+| Field         | Type    | Description                                                                                                                                                                            |
+| ------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`          | string  | The function id.                                                                                                                                                                       |
+| `grade`       | string  | `confirmed` when each line ran in the run of the worker, the check knows the place of each of its effects, and `not_seen` is empty, else `declared`. `unknown` when an ERROR names it. |
+| `cases`       | integer | The cases of the function. `0` when `relinked`.                                                                                                                                        |
+| `stopped`     | boolean | A call of a case failed after a refused connection, or after a request that no mock answered.                                                                                          |
+| `not_reached` | object  | The lines of the function that did not run in the run of the worker: `{ "<file>": "<line ranges>" }`.                                                                                  |
+| `not_seen`    | array   | What the check cannot see, one text for each table (see below). Not empty: at most `declared`.                                                                                         |
 
 `grade` and `not_reached` read the coverage of the whole run of the worker: its start and each case.
 A line of the function that ran only at the start counts as run.
+
+`not_seen` has a text for each table that the function reads, writes, or deletes from by its own
+types: `its table orders is on pg.internal:5432: the check cannot see if the function reads or writes
+there`. The check sees the connection to the host and the port, and not the SQL in it. Then the
+function is at most `declared`, also when each line ran: more cases do not change the grade. The
+report and `list` have the same text; `interface.json` has only the grade. These add no text:
+
+- A `get` or a `post` effect: an `http` mock sees the method. With no mock of the request, or over
+  `https` (the mock gets only the start of TLS), the check sees the connection to the host and the
+  port, and not the method. The function can still be `confirmed`. See
+  [Limits of the detection](./fx-known-limits#limits-of-the-detection).
+- A `connect` effect: it states nothing of reads and writes.
+- An effect of a called function: the caller keeps its own grade, and the engine takes the lowest
+  grade of the chain.
 
 `coverage`:
 
@@ -122,11 +137,13 @@ change to the key changes the hash of `iii.worker.yaml` in `source`. A folder wi
 | `full` is `false`, the file has `source` and `build`, each hash of `source` is the hash of its file now, and `build` is the block of `iii.worker.yaml` now | The relink           |
 | Any other case, or two `interface.json` of the run have one called function                                                                                | The run of the cases |
 
-The relink keeps each key, each grade, and each own item of the file. It makes each `from` item
-again, as the run does (see [An item](#an-item)), from the `interface.json` of the other workers of
-the compose file and of the `package://` workers of the run. A call to a function that no file has,
-and that has no `from` item in the file, is a function that the engine hosts: no item. Each text of
-the `errors` of a function stays an ERROR. No engine, adapter, VM, or jail starts.
+The relink keeps each key, each grade, and each own item of the file, except for one grade: a
+`confirmed` of a function that has a `not_seen` (an older iii wrote it) becomes `declared`. It makes
+each `from` item again, as the run does (see [An item](#an-item)), from the `interface.json` of the
+other workers of the compose file and of the `package://` workers of the run. A call to a function
+that no file has, and that has no `from` item in the file, is a function that the engine hosts: no
+item. Each text of the `errors` of a function stays an ERROR. No engine, adapter, VM, or jail
+starts. `full=true` runs the cases, and gives each grade of this iii.
 
 ## The worker folder
 
@@ -518,33 +535,39 @@ does not open. A function of the engine is one that no worker of the run registe
 
 | Source                                                                                                 | What the check reads                                            |
 | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------- |
-| An own `call` item of a function in the `interface.json` that the check writes                         | The called function. An item has no namespace and no `id`.      |
-| The record of the run: a call of the worker under test, not through an observer, that no mock answered | The called function, its namespace, and the `id` of the payload |
+| An own `call` item of a function in the `interface.json` that the check writes                         | The called function. An item has no namespace and no payload.   |
+| The record of the run: a call of the worker under test, not through an observer, that no mock answered | The function, its namespace, and the names in the payload       |
 
 | Called function                                                                                     | Warning                                                                                           |
 | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
 | A function that the seal opens in `default`, such as `engine::workers::list` or `engine::log::info` | None.                                                                                             |
 | A function that the seal opens for the own entry only, such as `configuration::get`, in `default`   | From the record of the run, when the `id` of the payload is not the own entry. None from an item. |
+| `engine::observers::list`, which the seal opens for an own function only, in `default`              | From the record of the run, when the payload names no own function. None from an item.            |
 | A function of the engine in another namespace                                                       | One warning.                                                                                      |
 | Any other function of the engine, such as `configuration::register` or `configuration::list`        | One warning.                                                                                      |
 
 The check and the engine read one list of the functions that the seal opens: a change to the seal
 changes the warnings. A call outside a handler has no function: the warning names the worker. The
 calls of one function of the worker to one function of the engine give one warning. It names each
-other entry and each other namespace of these calls, and gives the rule of the function in
-`default`.
+other entry, each other function that it asks about, and each other namespace of these calls, and
+gives the rule of the function in `default`.
 
 The own entry is `III_CONFIG_NAME` of the worker in the run: the `env` of `cases.json`, else
 `config_name` of the compose entry, else the container key. See [The compose run](#the-compose-run).
+
+An own function is one that the worker under test registered in the run: the `function_id` of the
+payload names it, and `namespace` is absent, null, or the namespace of the worker.
+
 The check does not read the value or the action of a call: a `configuration::ensure` of the own
 entry whose `initial_value` holds a `${VAR}` reference, a `configuration::set` of the own entry
 whose `value` holds a reference that `config_override` does not hold, and a `configuration::set`
-or `configuration::ensure` of the own entry through a queue get no warning, and the engine refuses
-each of them.
+or `configuration::ensure` of the own entry or an `engine::observers::list` of an own function
+through a queue get no warning, and the engine refuses each of them.
 
 ```text
 orders::create calls configuration::register: a sealed worker cannot call it (FORBIDDEN at run time).
 orders::create calls configuration::get with the id `billing`: a sealed worker can call it only with its own configuration id `orders` (FORBIDDEN at run time).
+orders::create calls engine::observers::list with the function `billing::event`: a sealed worker can call it only with a `function_id` that it registered (FORBIDDEN at run time).
 orders (outside a function) calls configuration::list: a sealed worker cannot call it (FORBIDDEN at run time).
 ```
 
@@ -794,6 +817,8 @@ A case:
 - A `tcp` mock answers when the bytes received start with its `request` and no mock before it in the
   case can still match. With no more bytes in 3 s, the first mock whose `request` the bytes start
   with answers.
+- A connection to a mock closes when its run ends. Between two runs, a mock answers nothing: it closes
+  each new connection at once. The next use must connect again, and the run of that use records it.
 - A request that starts in one run and ends in the next is not answered and not recorded.
 
 ## Worker kinds
@@ -969,6 +994,7 @@ panic, and a failure before the first log remove the check's folder.
 | An engine call in a Rust macro (`tokio::try_join!(iii.call(..))`), or with a request in a variable (`iii.call(request)` in JavaScript or Python)                                                                                                                                    | The scan does not find the call: it is not an item. The VM run records it when its line runs.                                                                                                                                                                                                                                                                                                                                                                                   |
 | A name of another crate (`use other_crate::handle`) that a local function also has                                                                                                                                                                                                  | The scan finds a function by its name: the code is the local function.                                                                                                                                                                                                                                                                                                                                                                                                          |
 | A line that ran in part, as `if rare { write(..) }` on one line                                                                                                                                                                                                                     | It counts as a line that ran: for `confirmed`, and for the ERRORs of [The functions of the source](#the-functions-of-the-source).                                                                                                                                                                                                                                                                                                                                               |
+| An effect on a table of a host: `Read<Orders>`, `Write<Orders>`, `Delete<Orders>`                                                                                                                                                                                                   | The run sees a connection to the host and the port, and not the SQL in it: a read and a write look the same. The function is at most `declared`, and `not_seen` says why (see [Result](#result)). More cases do not change it.                                                                                                                                                                                                                                                  |
 | A line that only the case of another function ran, or a file of the function that the coverage does not have                                                                                                                                                                        | `confirmed` counts it as code that ran. The ERRORs of [The functions of the source](#the-functions-of-the-source) do not.                                                                                                                                                                                                                                                                                                                                                       |
 | Code of a path dependency that a function calls (a crate of `../crates`, a local package)                                                                                                                                                                                           | Its calls and types are no items of the function that calls it: that function can be `declared` or `confirmed` without them.                                                                                                                                                                                                                                                                                                                                                    |
 | The scan of calls through the library reads a branch (`if`, `try`, a loop) as a step of the text                                                                                                                                                                                    | A name bound again in a branch is bound again after it on each path: a call through the library after it is not read. The VM run still records the call.                                                                                                                                                                                                                                                                                                                        |

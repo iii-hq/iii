@@ -14,7 +14,9 @@
 //! ```
 //!
 //! A listener answers with the mocks of the run ([`Mocks::give`]) and records
-//! each request ([`Mocks::taken`]).
+//! each request ([`Mocks::taken`]). Its connections end with the run, and between
+//! two runs it answers nothing: the next use must connect again, and the run of
+//! that use shows it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -32,6 +34,7 @@ use iii_sandbox_contract::NetworkForward;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
 use super::error::FxError;
@@ -548,6 +551,8 @@ pub struct Taken {
 struct State {
     /// The number of the run: a request of an older run changes nothing.
     run: u64,
+    /// False between two runs: no request is recorded or answered.
+    open: bool,
     /// The mocks of the run, each with its place in the case.
     active: Vec<(usize, Obj)>,
     used: BTreeSet<usize>,
@@ -557,6 +562,24 @@ struct State {
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
+    /// Changes when a run ends: each connection that is open closes.
+    ended: watch::Sender<()>,
+    #[cfg(test)]
+    hook: std::sync::OnceLock<Box<dyn Fn(At) + Send + Sync>>,
+}
+
+/// Where a test can hold a thread, to force an order.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum At {
+    /// A listener has a connection, which is not in a run yet.
+    Enter,
+    /// The connections of a run are told to close.
+    Change,
+    /// A request is read, and not recorded yet.
+    Record,
+    /// A request is recorded, and has no answer yet.
+    Answer,
 }
 
 /// A request in the record: its run and its place.
@@ -566,20 +589,41 @@ struct Seen {
 }
 
 impl Shared {
+    #[cfg(test)]
+    fn at(&self, at: At) {
+        if let Some(hook) = self.hook.get() {
+            hook(at);
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The run of now: a request belongs to the run it started in.
-    fn run(&self) -> u64 {
-        self.lock().run
+    /// The run of a new connection, and the signal of its end. None between two
+    /// runs. A connection cannot enter while [`Shared::change`] has the lock, so
+    /// it does not miss the end of its run.
+    fn enter(&self) -> Option<(u64, watch::Receiver<()>)> {
+        #[cfg(test)]
+        self.at(At::Enter);
+        let state = self.lock();
+        state.open.then(|| (state.run, self.ended.subscribe()))
+    }
+
+    /// The state, to start or to end a run. The connections that are open close.
+    fn change(&self) -> MutexGuard<'_, State> {
+        let state = self.lock();
+        self.ended.send_replace(());
+        #[cfg(test)]
+        self.at(At::Change);
+        state
     }
 
     /// Records `request` in `run`, with the mocks of that run for its
-    /// destination; None when another run started since (the request is
-    /// dropped: not answered, not recorded).
+    /// destination; None when the run ended (the request is dropped: not
+    /// answered, not recorded).
     fn record_in(
         &self,
         run: u64,
@@ -587,8 +631,10 @@ impl Shared {
         destination: &Destination,
         request: Request,
     ) -> Option<(Seen, Vec<(usize, Obj)>)> {
+        #[cfg(test)]
+        self.at(At::Record);
         let mut state = self.lock();
-        if state.run != run {
+        if !state.open || state.run != run {
             return None;
         }
         let candidates = state
@@ -607,10 +653,14 @@ impl Shared {
         Some((seen, candidates))
     }
 
-    fn answered(&self, seen: &Seen, index: usize, status: Option<u16>, sent: Option<u64>) {
+    /// Records the answer of the mock `index`, before it goes out. False when the
+    /// run ended: then no answer goes out.
+    fn answered(&self, seen: &Seen, index: usize, status: Option<u16>, sent: Option<u64>) -> bool {
+        #[cfg(test)]
+        self.at(At::Answer);
         let mut state = self.lock();
-        if state.run != seen.run {
-            return;
+        if !state.open || state.run != seen.run {
+            return false;
         }
         state.used.insert(index);
         if let Some(request) = state.seen.get_mut(seen.at) {
@@ -618,6 +668,7 @@ impl Shared {
             request.status = status.or(request.status);
             request.sent = sent.or(request.sent);
         }
+        true
     }
 }
 
@@ -670,10 +721,11 @@ impl Mocks {
     }
 
     /// The mocks of the next run, each with its place in the case. The record of
-    /// the run before is dropped.
+    /// the run before is dropped, and its connections close.
     pub fn give(&self, mocks: &[Obj]) {
-        let mut state = self.shared.lock();
+        let mut state = self.shared.change();
         state.run += 1;
+        state.open = true;
         state.active = mocks.iter().cloned().enumerate().collect();
         state.used.clear();
         state.seen.clear();
@@ -712,9 +764,12 @@ impl Mocks {
         FunctionMocks::of_placed(state.active.iter().map(|(index, mock)| (*index, mock)))
     }
 
-    /// What the listeners saw since [`Mocks::give`].
+    /// What the listeners saw since [`Mocks::give`]. The run ends here: its
+    /// connections close, and the worker has the time to the next run to see it.
+    /// No request is answered from here to the next run.
     pub fn taken(&self) -> Taken {
-        let state = self.shared.lock();
+        let mut state = self.shared.change();
+        state.open = false;
         Taken {
             requests: state.seen.clone(),
             used: state.used.clone(),
@@ -722,7 +777,7 @@ impl Mocks {
     }
 }
 
-/// Accepts the connections of one listener. Its connections end with it.
+/// Accepts the connections of one listener. Its connections end with it, and with their run.
 async fn accept(listener: TcpListener, kind: Kind, destination: Destination, shared: Arc<Shared>) {
     let mut connections = JoinSet::new();
     loop {
@@ -734,10 +789,22 @@ async fn accept(listener: TcpListener, kind: Kind, destination: Destination, sha
                     continue;
                 };
                 let (destination, shared) = (destination.clone(), shared.clone());
-                match kind {
-                    Kind::Http => connections.spawn(serve_http(stream, destination, shared)),
-                    Kind::Tcp => connections.spawn(serve_tcp(stream, destination, shared)),
+                let Some((run, mut ended)) = shared.enter() else {
+                    continue; // between two runs: it closes at once
                 };
+                connections.spawn(async move {
+                    let serve = async {
+                        match kind {
+                            Kind::Http => serve_http(stream, run, destination, shared).await,
+                            Kind::Tcp => serve_tcp(stream, run, destination, shared).await,
+                        }
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = ended.changed() => {}
+                        () = serve => {}
+                    }
+                });
             }
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
         }
@@ -756,7 +823,7 @@ impl std::fmt::Display for NoMock {
 
 impl std::error::Error for NoMock {}
 
-async fn serve_http(stream: TcpStream, destination: Destination, shared: Arc<Shared>) {
+async fn serve_http(stream: TcpStream, run: u64, destination: Destination, shared: Arc<Shared>) {
     let mut first = [0u8; 1];
     match stream.peek(&mut first).await {
         Ok(1) if first[0] == TLS_HANDSHAKE => {
@@ -767,13 +834,14 @@ async fn serve_http(stream: TcpStream, destination: Destination, shared: Arc<Sha
                 tls: true,
                 ..Request::default()
             };
-            shared.record_in(shared.run(), Kind::Http, &destination, request);
+            shared.record_in(run, Kind::Http, &destination, request);
             return;
         }
         Ok(1) => {}
         _ => return,
     }
-    let service = service_fn(move |request| answer(request, destination.clone(), shared.clone()));
+    let service =
+        service_fn(move |request| answer(request, run, destination.clone(), shared.clone()));
     // One request per connection, as the demo's HTTP/1.0 server: a forward
     // applies to new connections only. A client that closes its side after
     // the request still gets the answer, as from Python's server.
@@ -787,11 +855,10 @@ async fn serve_http(stream: TcpStream, destination: Destination, shared: Arc<Sha
 
 async fn answer(
     request: hyper::Request<hyper::body::Incoming>,
+    run: u64,
     destination: Destination,
     shared: Arc<Shared>,
 ) -> Result<Response<Full<Bytes>>, NoMock> {
-    // The run of the request is the one it started in, not the one its body ends in.
-    let run = shared.run();
     let method = request.method().as_str().to_string();
     let path = request.uri().path().to_string();
     let query = request.uri().query().unwrap_or_default().to_string();
@@ -841,7 +908,9 @@ async fn answer(
         Some(Json::String(text)) => text.clone(),
         Some(other) => dumps(other),
     };
-    shared.answered(&seen, index, Some(status.as_u16()), None);
+    if !shared.answered(&seen, index, Some(status.as_u16()), None) {
+        return Err(NoMock);
+    }
     let mut out = Response::new(Full::new(Bytes::from(data)));
     *out.status_mut() = status;
     for (name, value) in headers {
@@ -880,8 +949,7 @@ fn choose(asked: &[&[u8]], got: &[u8]) -> Choice {
     Choice::None
 }
 
-async fn serve_tcp(mut stream: TcpStream, destination: Destination, shared: Arc<Shared>) {
-    let run = shared.run();
+async fn serve_tcp(mut stream: TcpStream, run: u64, destination: Destination, shared: Arc<Shared>) {
     let Some((seen, candidates)) = shared.record_in(
         run,
         Kind::Tcp,
@@ -929,16 +997,13 @@ async fn serve_tcp(mut stream: TcpStream, destination: Destination, shared: Arc<
     let Some((index, _, answer)) = chosen.map(|place| candidates[place].clone()) else {
         return; // no mock for what the worker sent: the connection closes
     };
-    if shared.run() != run {
-        return; // the request ended in the next run: no answer, as for http
+    if !shared.answered(&seen, index, None, Some(answer.len() as u64)) {
+        return; // the run ended: no answer, as for http
     }
-    let sent = if !answer.is_empty() && stream.write_all(&answer).await.is_ok() {
-        answer.len() as u64
-    } else {
-        0
-    };
-    shared.answered(&seen, index, None, Some(sent));
-    // Until the worker closes.
+    if stream.write_all(&answer).await.is_err() {
+        shared.answered(&seen, index, None, Some(0));
+    }
+    // Until the worker closes, or the run ends (see `accept`).
     while let Ok(Ok(n)) = tokio::time::timeout(TCP_CLOSE, stream.read(&mut buffer)).await {
         if n == 0 {
             break;
@@ -948,6 +1013,8 @@ async fn serve_tcp(mut stream: TcpStream, destination: Destination, shared: Arc<
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
     use super::*;
 
     fn json(text: &str) -> Json {
@@ -1518,6 +1585,169 @@ mod tests {
         assert!(taken.used.is_empty());
     }
 
+    /// A connection of one run does not carry what the next run sends: the record of the next
+    /// run would not show it.
+    #[tokio::test]
+    async fn a_connection_that_is_open_closes_when_its_run_ends() {
+        let pg = r#"{"type": "tcp", "host": "pg", "port": 5432, "response": {"data": "R"}}"#;
+        let mocks = start(&[pg, CARRIER]).await;
+        let open = |host: &str| TcpStream::connect(("127.0.0.1", port(&mocks, host)));
+        // A pool that has its answer, and an http request with a body that has no end yet.
+        let mut pool = open("pg").await.expect("connect");
+        let mut byte = [0u8; 1];
+        pool.read_exact(&mut byte).await.expect("the answer");
+        let mut upload = open("carrier.mock").await.expect("connect");
+        let request = http("POST", "/v1/shipments?service=express", r#"{"id": "o-7"}"#);
+        let head = &request[..request.len() - 3];
+        upload.write_all(head).await.expect("head");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(mocks.taken().requests.len(), 1, "the pool of the first run");
+
+        mocks.give(&case(&[pg]).mocks);
+        for (name, mut stream) in [("pool", pool), ("upload", upload)] {
+            let _ = stream.write_all(b"DELETE FROM orders").await;
+            let read = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut byte)).await;
+            assert!(matches!(read, Ok(Ok(0) | Err(_))), "{name}: {read:?}");
+        }
+        assert_eq!(mocks.taken(), Taken::default());
+
+        // The next use connects again, and the record of its run has it.
+        mocks.give(&case(&[pg]).mocks);
+        let mut pool = open("pg").await.expect("connect");
+        pool.read_exact(&mut byte).await.expect("the answer");
+        assert_eq!(mocks.taken().requests.len(), 1);
+    }
+
+    const PG: &str = r#"{"type": "tcp", "host": "pg", "port": 5432, "response": {"data": "R"}}"#;
+
+    fn shipment() -> Vec<u8> {
+        http("POST", "/v1/shipments?service=express", r#"{"id": "o-7"}"#)
+    }
+
+    /// A worker that connects again between two runs gets no answer: no record would have it.
+    #[tokio::test]
+    async fn between_two_runs_a_listener_answers_nothing() {
+        let mocks = start(&[PG, CARRIER]).await;
+        let (pg, carrier) = (port(&mocks, "pg"), port(&mocks, "carrier.mock"));
+        assert_eq!(exchange(pg, b"").await, b"R");
+        let first = mocks.taken();
+        assert_eq!(first.requests.len(), 1);
+
+        assert_eq!(exchange(pg, b"").await, b"", "tcp");
+        assert_eq!(exchange(carrier, &shipment()).await, b"", "http");
+        assert_eq!(mocks.taken(), first);
+
+        // The pool connects again on its next use, and the record of that run has it.
+        mocks.give(&case(&[PG, CARRIER]).mocks);
+        assert_eq!(exchange(pg, b"").await, b"R");
+        assert!(
+            exchange(carrier, &shipment())
+                .await
+                .starts_with(b"HTTP/1.1 201 ")
+        );
+        let next = mocks.taken();
+        assert_eq!(next.requests.len(), 2);
+        assert_eq!(next.used, BTreeSet::from([0, 1]));
+    }
+
+    // ---- the orders of a connection and the end of its run, forced with `At`
+
+    /// A client in its own thread: it connects, sends `bytes`, and gives what it reads first.
+    fn client(port: u16, bytes: Vec<u8>) -> mpsc::Receiver<Vec<u8>> {
+        use std::io::{Read, Write};
+        let (out, answer) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            let _ = stream.write_all(&bytes);
+            let mut buffer = [0u8; 4096];
+            let read = stream.read(&mut buffer).unwrap_or(0);
+            let _ = out.send(buffer[..read].to_vec());
+        });
+        answer
+    }
+
+    fn hook(mocks: &Mocks, hook: impl Fn(At) + Send + Sync + 'static) {
+        assert!(mocks.shared.hook.set(Box::new(hook)).is_ok(), "one hook");
+    }
+
+    const LONG: Duration = Duration::from_secs(10);
+
+    /// A connection that the listener has, and that is not in a run yet, waits for the change of
+    /// the run: it cannot get an answer of the run that ends, whose record is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_connection_enters_a_run_while_it_changes() {
+        let mocks = start(&[PG]).await;
+        let (has, connection) = mpsc::channel();
+        let (go, wait) = mpsc::channel();
+        let answer = Arc::new(Mutex::new(None::<mpsc::Receiver<Vec<u8>>>));
+        let early = Arc::new(Mutex::new(None));
+        let (wait, client_answer, seen) = (Mutex::new(wait), answer.clone(), early.clone());
+        hook(&mocks, move |at| match at {
+            At::Enter => {
+                has.send(()).expect("the test");
+                wait.lock().expect("go").recv().expect("go");
+            }
+            // Only the change of `give`: the client is there, and the listener goes on now.
+            At::Change if go.send(()).is_ok() => {
+                if let Some(answer) = &*client_answer.lock().expect("answer") {
+                    *seen.lock().expect("early") =
+                        answer.recv_timeout(Duration::from_millis(100)).ok();
+                }
+            }
+            _ => {}
+        });
+        *answer.lock().expect("answer") = Some(client(port(&mocks, "pg"), Vec::new()));
+        connection.recv_timeout(LONG).expect("a connection");
+        mocks.give(&case(&[PG]).mocks);
+        assert_eq!(
+            *early.lock().expect("early"),
+            None,
+            "an answer in the change"
+        );
+        let answer = answer.lock().expect("answer").take().expect("a client");
+        assert_eq!(answer.recv_timeout(LONG).expect("an answer"), b"R");
+        assert_eq!(mocks.taken().requests.len(), 1, "the record of the answer");
+    }
+
+    /// The run ends while the listener reads a request (`at`). What the worker gets, and the
+    /// record of the run.
+    async fn ends_at(at: At, host: &str, bytes: Vec<u8>) -> (Vec<u8>, Taken) {
+        let mocks = start(&[PG, CARRIER]).await;
+        let (is_there, there) = mpsc::channel();
+        let (go, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        hook(&mocks, move |now| {
+            if now == at {
+                is_there.send(()).expect("the test");
+                wait.lock().expect("go").recv().expect("go");
+            }
+        });
+        let answer = client(port(&mocks, host), bytes);
+        there.recv_timeout(LONG).expect("the listener");
+        let taken = mocks.taken();
+        go.send(()).expect("the listener");
+        (answer.recv_timeout(LONG).expect("the client"), taken)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_request_that_is_read_when_its_run_ends_gets_no_answer() {
+        for (host, bytes) in [("pg", Vec::new()), ("carrier.mock", shipment())] {
+            let (answer, taken) = ends_at(At::Record, host, bytes.clone()).await;
+            assert_eq!(answer, b"", "{host}: an answer with no record");
+            assert_eq!(taken, Taken::default(), "{host}");
+
+            // The record has it, with no mock: it got no answer.
+            let (answer, taken) = ends_at(At::Answer, host, bytes).await;
+            assert_eq!(
+                answer, b"",
+                "{host}: an answer that the record does not have"
+            );
+            assert_eq!(taken.requests.len(), 1, "{host}");
+            assert_eq!(taken.requests[0].mock, None, "{host}");
+            assert!(taken.used.is_empty(), "{host}");
+        }
+    }
+
     #[tokio::test]
     async fn a_tls_start_is_recorded_and_closed_as_the_demo() {
         let mocks = start(&[CARRIER]).await;
@@ -1612,6 +1842,7 @@ mod tests {
         assert_eq!(mocks.taken(), Taken::default());
         assert_eq!(mocks.function_mocks().case_index(0), Some(0));
         // A connection with no mock of the run gets no answer.
+        mocks.give(&cases[1].mocks);
         assert!(
             exchange(
                 port(&mocks, "carrier.mock"),

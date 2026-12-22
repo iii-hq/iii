@@ -257,7 +257,8 @@ pub fn covers(effect: Option<&Obj>, seen: &Thing) -> bool {
         Thing::Http { host, port, method } => {
             at(host, *port) && kind == Some(method.to_lowercase().as_str())
         }
-        // A table is on the host of its store. Over TCP a read and a write look the same.
+        // A table is on the host of its store. Over TCP a read and a write look the same:
+        // see `not_seen`.
         Thing::External { host, port, .. } => at(host, *port),
         Thing::File { access, path } => {
             let places = |test: &str, key: &str| -> Vec<&str> {
@@ -287,6 +288,30 @@ pub fn visible(effect: &Obj) -> bool {
         return matches!(kind_of(effect), Some("write" | "delete"));
     }
     kind_of(effect) == Some("call") || effect.contains_key("host") || given_by(effect).is_some()
+}
+
+/// What the check cannot see of an effect, for the author, or None. A read, a write or a
+/// delete of data on a host (a table) is a connection for the check: it does not see which one
+/// the function does. An effect type with a text here keeps its function at most `declared`.
+///
+/// This is the one place that decides it: evidence of the operation (a real database in the
+/// check) makes it None. A `get` or a `post` has its method, and a `connect` says nothing of
+/// reads and writes.
+pub fn not_seen(effect: &Obj) -> Option<String> {
+    if !matches!(kind_of(effect), Some("read" | "write" | "delete")) {
+        return None;
+    }
+    let host = effect.get("host")?;
+    let text = |key: &str| effect.get(key).map(py_str).unwrap_or_default();
+    // A key that gives no one address leaves a null host.
+    let on = match given_by(effect).filter(|_| host.is_null()) {
+        Some((_, key)) => format!("the host of `{}`", py_str(key)),
+        None => format!("{}:{}", py_str(host), text("port")),
+    };
+    Some(format!(
+        "its table {} is on {on}: the check cannot see if the function reads or writes there",
+        text("table"),
+    ))
 }
 
 /// The lines that ran in a step: `{file: [line]}`.
@@ -715,6 +740,44 @@ mod tests {
         assert!(!visible(&obj(r#"{"kind": "write", "memory": "notes"}"#)));
         assert!(visible(&obj(r#"{"kind": "post", "env": "URL"}"#)));
         assert!(visible(&obj(r#"{"kind": "call", "function": "a::b"}"#)));
+    }
+
+    #[test]
+    fn the_operation_on_a_table_of_a_host_is_not_seen() {
+        for kind in ["read", "write", "delete"] {
+            let table = format!(
+                r#"{{"kind": "{kind}", "table": "orders", "env": "PG_URL", "host": "pg", "port": 5432,
+                    "test_host": "pg.mock", "test_port": 6000}}"#
+            );
+            assert_eq!(
+                not_seen(&obj(&table)).as_deref(),
+                Some(
+                    "its table orders is on pg:5432: the check cannot see if the function reads or writes there"
+                ),
+                "{kind}"
+            );
+        }
+        // A key with no value has a null host, and the table is still not seen.
+        assert_eq!(
+            not_seen(&obj(
+                r#"{"kind": "read", "table": "orders", "config": "dbs.*.url", "host": null, "port": null}"#
+            ))
+            .as_deref(),
+            Some(
+                "its table orders is on the host of `dbs.*.url`: the check cannot see if the function reads or writes there"
+            )
+        );
+        for seen in [
+            r#"{"kind": "connect", "host": "pg", "port": 5432}"#,
+            r#"{"kind": "get", "host": "api", "port": 443}"#,
+            r#"{"kind": "post", "env": "URL", "host": "api", "port": 443}"#,
+            r#"{"kind": "call", "function": "orders::get"}"#,
+            r#"{"kind": "read", "folder": "/a"}"#,
+            r#"{"kind": "delete", "file": "/a", "config": "path"}"#,
+            r#"{"kind": "write", "memory": "notes"}"#,
+        ] {
+            assert_eq!(not_seen(&obj(seen)), None, "{seen}");
+        }
     }
 
     #[test]
