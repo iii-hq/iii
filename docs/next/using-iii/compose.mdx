@@ -1831,6 +1831,12 @@ The URL of a file (`sqlite:/data/x.db`, `file:///data/x`) has no address: it ope
 not stop the start, and Compose prints no line for it. See
 [the table of values](../reference/fx-check#casesjson).
 
+For a file or a folder, the URL of a file (`sqlite:./data/x.db`, `file:///data/x`) gives its path,
+without its query and with its percent escapes decoded. Each rule for a path is for this path. A
+database in memory (`sqlite::memory:`) and the URL of a server (`postgres://pg.example/db`) give no
+path: they grant nothing, they do not stop the start, and Compose prints no line for them. See
+[the table of values](../reference/fx-check#casesjson).
+
 A configuration key of an effect can have `*` as one of its parts, for each entry of a map:
 `buckets.*.endpoint_url`. The seal has one place for each entry of `buckets`: the value of the entry,
 else the default of the type. Each rule here is for one entry, so one bucket can have a grant while

@@ -1058,6 +1058,116 @@ mod tests {
         );
     }
 
+    /// A worker for SQL databases: the URL of a file grants its path, by the rules of a plain
+    /// path. The URL of a server and a database in memory grant no file and stop no start.
+    #[test]
+    fn a_file_url_grants_its_path() {
+        let lite = |default: &str| {
+            json!([{"kind": "write", "name": "api:Db", "place": {
+                "file": null, "config": "dbs.*.url", "default": default}},
+                {"kind": "read", "name": "api:Env", "place": {"file": null, "env": "DB_URL"}}])
+        };
+        let open = SealLimits {
+            files: None,
+            folders: None,
+            mixed: true,
+            writable_folders: true,
+        };
+        let project = |config: serde_json::Value, default: &str| {
+            let entry = format!(
+                "{{worker: path://./api, fx: {{sealed: true, stale: ignore}}, \
+                 config_override: {config}}}"
+            );
+            let project = setup(Some(effects(lite(default))), &entry);
+            let dir = project.file.path.parent().unwrap();
+            std::fs::create_dir_all(dir.join("data")).unwrap();
+            for name in ["a b.db", "d.db", "e.db"] {
+                std::fs::write(dir.join("data").join(name), "").unwrap();
+            }
+            project
+        };
+        let on = |url: &str| json!({"dbs": {"one": {"url": url}}});
+        let memory = [("DB_URL", "sqlite::memory:")];
+        // The paths of a seal from the compose folder.
+        let granted = |project: &Project, env: &[(&str, &str)]| {
+            let compiled = seal_with(project, env, &[], open)?;
+            let dir = project.file.path.parent().unwrap().canonicalize().unwrap();
+            let paths = compiled.mounts.iter().map(|mount| {
+                let path = std::path::Path::new(mount.host_path.as_str());
+                let path = path.canonicalize().unwrap();
+                let path = path.strip_prefix(&dir).unwrap().to_str().unwrap();
+                (path.to_string(), mount.read_only)
+            });
+            Ok::<_, Refusal>(paths.collect::<Vec<_>>())
+        };
+
+        let config = json!({"dbs": {
+            "lite": {"url": "sqlite:./data/a%20b.db?mode=rwc"},
+            "default": {},
+            "pg": {"url": "postgres://u@pg.example/x"},
+            "memory": {"url": "sqlite:x.db?mode=memory"},
+        }});
+        let lite = project(config, "sqlite:data/d.db");
+        let want = [
+            ("data/a b.db", false),
+            ("data/d.db", false),
+            ("data/e.db", true),
+        ];
+        assert_eq!(
+            granted(&lite, &[("DB_URL", "file:data/e.db")]).unwrap(),
+            want.map(|(path, read_only)| (path.to_string(), read_only))
+        );
+
+        // No file: the seal of no grant, with nothing to say.
+        let none = project(on("mysql://my.example"), "sqlite::memory:");
+        let compiled = seal_with(&none, &memory, &[], open).unwrap();
+        assert!(compiled.mounts.is_empty() && compiled.left_out.is_empty());
+
+        // After the decode, each rule of a plain path. The refusal never shows the value.
+        for (url, code, reason) in [
+            ("sqlite:%2e%2e/CANARY.db", NOT_COMPILED, "has a `..` part"),
+            (
+                "sqlite:///%65tc/CANARY.db",
+                NOT_COMPILED,
+                "is at or under /etc",
+            ),
+            ("sqlite:~/CANARY.db", NOT_COMPILED, "starts with `~`"),
+            ("sqlite:", NOT_COMPILED, "is empty"),
+            ("file://CANARY/x.db", NOT_COMPILED, "is not a plain path"),
+            ("sqlite:CANARY%00.db", NOT_COMPILED, "is not a plain path"),
+            (
+                "sqlite:%77orker-compose.yaml",
+                NOT_COMPILED,
+                "protected project path",
+            ),
+        ] {
+            let refused = granted(&project(on(url), "x.db"), &memory).unwrap_err();
+            assert_eq!(refused.code, code, "{url}: {refused:?}");
+            assert!(
+                refused.reason.contains("`dbs.one.url`"),
+                "{url}: {refused:?}"
+            );
+            assert!(refused.reason.contains(reason), "{url}: {refused:?}");
+            assert!(!refused.reason.contains("CANARY"), "{refused:?}");
+        }
+        #[cfg(unix)]
+        {
+            let linked = project(on("sqlite:data/li%6Ek.db"), "x.db");
+            let data = linked.file.path.parent().unwrap().join("data");
+            std::os::unix::fs::symlink(data.join("d.db"), data.join("link.db")).unwrap();
+            let refused = granted(&linked, &memory).unwrap_err();
+            assert_eq!(
+                refused.code,
+                crate::fx::seal::checks::PROTECTED,
+                "{refused:?}"
+            );
+            assert!(
+                refused.reason.contains("has a link on its path"),
+                "{refused:?}"
+            );
+        }
+    }
+
     /// The text for an entry that only the stored value has: null takes it away, and the key of
     /// its field would grant it again.
     #[test]

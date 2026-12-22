@@ -5,7 +5,7 @@
 // See LICENSE and PATENTS files for details.
 
 //! The builder VM of `fx::check` on the stack of this build: Rust workers
-//! built in a Linux VM of the `rust:<version>-bookworm` image, with no
+//! built in a Linux VM of the `rust:<version>-trixie` image, with no
 //! Rust tool on the host. Ignored: they boot microVMs and pull the image.
 //!
 //! - `III_FX_SANDBOX_ADAPTER`: a `sandbox-libkrun` with `network.policy`.
@@ -204,6 +204,8 @@ fn linked_workspace(root: &Path) -> PathBuf {
     write(
         root,
         &[
+            // Its links and its members leave their folders: they must be of one repository.
+            (".git/HEAD", ""),
             (
                 "lws/Cargo.toml",
                 &format!(

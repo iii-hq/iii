@@ -27,8 +27,7 @@
 //! `llvm-cov export` of its binary.
 
 use std::collections::BTreeSet;
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -46,6 +45,7 @@ use super::build;
 use super::builder::VM_ENV;
 use super::clients::Alias;
 use super::error::FxError;
+use super::gate::{Body, Payload};
 use super::mocks::FileMock;
 use super::run::FileChange;
 use super::stack::{Flows, NetworkReader, Stack, flows_of};
@@ -204,13 +204,6 @@ impl Exec {
     }
 }
 
-/// The body of a file to write.
-pub enum Content {
-    Text(String),
-    /// Sent as a stream: no size cap.
-    Bytes(Vec<u8>),
-}
-
 /// One worker's VM.
 pub struct Vm {
     pub name: String,
@@ -325,11 +318,12 @@ impl Vm {
         Err(failure(what, &self.name, &done))
     }
 
-    /// Writes a file; its folders are made.
-    pub async fn write(&self, stack: &Stack, path: &str, content: Content) -> Result<(), FxError> {
-        let content = match content {
-            Content::Text(text) => Value::String(text),
-            Content::Bytes(bytes) => serde_json::to_value(InputStream::from_bytes(bytes))
+    /// Writes a file; its folders are made. Each byte of the host comes through the gate
+    /// ([`super::gate`]).
+    pub async fn write(&self, stack: &Stack, path: &str, content: Payload) -> Result<(), FxError> {
+        let content = match content.body() {
+            Body::Text(text) => Value::String(text),
+            Body::Bytes(bytes) => serde_json::to_value(InputStream::from_bytes(bytes))
                 .map_err(|error| sandbox_error(format!("a stream for {path}: {error}")))?,
         };
         let request = json!({
@@ -396,19 +390,19 @@ impl Vm {
     pub async fn upload_to(
         &self,
         stack: &Stack,
-        archive: Vec<u8>,
+        archive: Payload,
         dir: &str,
         what: &str,
     ) -> Result<(), FxError> {
         let staged = format!("{STATE}/upload.tar.gz");
-        self.write(stack, &staged, Content::Bytes(archive)).await?;
+        self.write(stack, &staged, archive).await?;
         self.must(stack, &upload_script(&staged, dir), what)
             .await
             .map(drop)
     }
 
     /// Puts the files of the worker in `/work`, and reads the address of the host.
-    pub async fn upload(&mut self, stack: &Stack, archive: Vec<u8>) -> Result<(), FxError> {
+    pub async fn upload(&mut self, stack: &Stack, archive: Payload) -> Result<(), FxError> {
         self.upload_to(stack, archive, WORK, "the upload of the worker")
             .await?;
         let found = self
@@ -437,12 +431,12 @@ impl Vm {
     pub async fn upload_library(
         &self,
         stack: &Stack,
-        archive: Vec<u8>,
+        archive: Payload,
         place: &str,
         alias: Option<&Alias>,
     ) -> Result<(), FxError> {
         let staged = format!("{STATE}/worker-clients.tar.gz");
-        self.write(stack, &staged, Content::Bytes(archive)).await?;
+        self.write(stack, &staged, archive).await?;
         let script = library_script(&staged, place, alias.map(|alias| alias.place.as_str()));
         let done = self.exec(stack, &script, EXEC_TIMEOUT).await?;
         library_outcome(&done, alias, &self.name)
@@ -455,12 +449,8 @@ impl Vm {
 
     /// The listing script and the first listing.
     pub async fn prepare_disk(&self, stack: &Stack) -> Result<(), FxError> {
-        self.write(
-            stack,
-            &format!("{STATE}/scan.sh"),
-            Content::Text(SCAN.into()),
-        )
-        .await?;
+        self.write(stack, &format!("{STATE}/scan.sh"), Payload::made(SCAN))
+            .await?;
         self.files(stack).await.map(drop)
     }
 
@@ -643,8 +633,7 @@ impl Vm {
 
     /// A file of a `file` mock.
     pub async fn put_file(&self, stack: &Stack, mock: &FileMock) -> Result<(), FxError> {
-        let text = String::from_utf8_lossy(&mock.content).into_owned();
-        self.write(stack, &mock.path, Content::Text(text)).await
+        self.write(stack, &mock.path, Payload::mock(mock)).await
     }
 
     pub async fn remove_file(&self, stack: &Stack, path: &str) -> Result<(), FxError> {
@@ -732,12 +721,8 @@ impl Measure {
     /// Its files in the VM, before the start.
     pub async fn prepare(&self, vm: &Vm, stack: &Stack) -> Result<(), FxError> {
         for (name, content) in vm_files(self.tool) {
-            vm.write(
-                stack,
-                &format!("{STATE}/{name}"),
-                Content::Text(content.into()),
-            )
-            .await?;
+            vm.write(stack, &format!("{STATE}/{name}"), Payload::made(content))
+                .await?;
         }
         vm.must(
             stack,
@@ -1013,35 +998,6 @@ pub fn start_script(env: &[(String, String)], command: &str) -> String {
     )
 }
 
-/// The files of a worker as one tar.gz: `(file on the host, name in /work)`.
-/// It follows a link to a file and keeps the mode, as Python's `tarfile`.
-pub fn archive(files: &[(PathBuf, String)]) -> std::io::Result<Vec<u8>> {
-    archive_with_links(files, &[])
-}
-
-/// [`archive`], and each link of `links` (its name, then its target) as a link.
-pub fn archive_with_links(
-    files: &[(PathBuf, String)],
-    links: &[(String, String)],
-) -> std::io::Result<Vec<u8>> {
-    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    let mut tar = tar::Builder::new(encoder);
-    tar.follow_symlinks(true);
-    for (path, name) in files {
-        tar.append_path_with_name(path, name)?;
-    }
-    for (name, target) in links {
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Symlink);
-        header.set_size(0);
-        header.set_mode(0o777);
-        tar.append_link(&mut header, name, target)?;
-    }
-    let mut encoder = tar.into_inner()?;
-    encoder.flush()?;
-    encoder.finish()
-}
-
 fn exit_text(code: Option<i32>) -> String {
     match code {
         Some(code) => format!("exit {code}"),
@@ -1057,7 +1013,9 @@ fn last_lines(text: &str, lines: usize) -> String {
 #[cfg(test)]
 mod tests {
     use std::io::Read as _;
+    use std::path::PathBuf;
 
+    use super::super::gate::packed;
     use super::*;
 
     #[test]
@@ -1118,9 +1076,11 @@ mod tests {
     fn each_upload_unpacks_as_the_user_of_the_guest() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().expect("dir");
-        let source = root.path().join("main.py");
-        std::fs::write(&source, "print(1)\n").expect("write");
-        let bytes = archive(&[(source, "main.py".into())]).expect("archive");
+        // On macOS the temporary folder is behind a link.
+        let source = std::fs::canonicalize(root.path()).expect("canonical");
+        let main = source.join("main.py");
+        std::fs::write(&main, "print(1)\n").expect("write");
+        let bytes = packed(&source, &[(main, "main.py".into())]);
         let bin = root.path().join("bin");
         std::fs::create_dir_all(&bin).expect("mkdir");
         let real = String::from_utf8(
@@ -1182,17 +1142,18 @@ mod tests {
     #[test]
     fn the_archive_keeps_the_names_and_the_mode() {
         let dir = tempfile::tempdir().expect("dir");
-        let bin = dir.path().join("stock");
+        let folder = std::fs::canonicalize(dir.path()).expect("canonical");
+        let bin = folder.join("stock");
         std::fs::write(&bin, b"\x7fELF").expect("write");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         }
-        let interface = dir.path().join("i.json");
+        let interface = folder.join("i.json");
         std::fs::write(&interface, b"{}").expect("write");
-        let bytes = archive(&[(bin, "stock".into()), (interface, "interface.json".into())])
-            .expect("archive");
+        let files = [(bin, "stock".into()), (interface, "interface.json".into())];
+        let bytes = packed(&folder, &files);
         let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
         let mut seen = Vec::new();
         for entry in tar.entries().expect("entries") {
@@ -1231,8 +1192,8 @@ mod tests {
             folder,
             workers: Vec::new(),
         };
-        let files = super::super::clients::files(&library).expect("files");
-        let bytes = archive(&files).expect("archive");
+        let (gate, files) = super::super::clients::files(&library).expect("files");
+        let bytes = gate.pack(&files).expect("archive").bytes();
         let bin = root.join("bin");
         std::fs::create_dir_all(&bin).expect("mkdir");
         let log = root.join("mount.log");
