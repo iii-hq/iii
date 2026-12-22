@@ -44,6 +44,7 @@ pub mod config_refs;
 mod diagnostic;
 pub mod guest_env;
 mod interface;
+mod journal;
 pub mod left_out;
 mod merge;
 pub mod package;
@@ -246,6 +247,18 @@ pub struct PathFrom {
     /// The path of the author, with no scheme and decoded when it was the URL of a file. `None`
     /// when the operator chose it: never shown.
     pub written: Option<String>,
+}
+
+/// The effect with its key, else the path of the author: never the path of the operator.
+impl fmt::Display for PathFrom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", shown(&self.effect))?;
+        match (&self.key, &self.written) {
+            (Some(key), _) => write!(f, " ({key})"),
+            (None, Some(path)) => write!(f, " ({:?})", short(path)),
+            (None, None) => Ok(()),
+        }
+    }
 }
 
 impl PathFrom {
