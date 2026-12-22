@@ -16,7 +16,7 @@ use super::json::{Json, Obj, dumps_sorted};
 use super::judge::{
     Found, Thing, calls_of, does, flat, kind_of, named, not_seen, reads_of, visible,
 };
-use super::places::{file_key, resolved, unset_key};
+use super::places::{no_place_key, resolved, unset_key};
 use super::run::{Coverage, Plan, RunResult, spans};
 use crate::fx_obj;
 
@@ -1292,8 +1292,14 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             (key, why)
         });
         let no_place = unset.or_else(|| {
-            let why = "no network address, only the URL of a file";
-            effect.and_then(file_key).map(|key| (key, why))
+            let is_path =
+                effect.is_some_and(|e| e.contains_key("file") || e.contains_key("folder"));
+            let why = if is_path {
+                "no path, only the URL of a server or of a database in memory"
+            } else {
+                "no network address, only the URL of a file"
+            };
+            effect.and_then(no_place_key).map(|key| (key, why))
         });
         if let Some(((what, key), why)) = no_place {
             let what = if what == "env" {
@@ -2430,6 +2436,73 @@ mod tests {
         assert_eq!(
             places_not_known(&warnings),
             [text(1, "dbs.*.url"), text(3, "db.url")]
+        );
+    }
+
+    /// The entries of a worker for SQL databases, and the type of their file: the URL of a server
+    /// and a database in memory have no file, so they are no error, and they prove nothing.
+    #[test]
+    fn a_url_with_no_file_gives_no_path_and_no_better_grade() {
+        let effects = [
+            (
+                "w::write",
+                r#"{"kind": "write", "file": null, "config": "dbs.*.url", "default": "sqlite:./data/iii.db"}"#,
+            ),
+            (
+                "w::read",
+                r#"{"kind": "read", "file": null, "config": "dbs.*.url"}"#,
+            ),
+            (
+                "w::one",
+                r#"{"kind": "write", "folder": null, "config": "db.url", "default": "sqlite::memory:"}"#,
+            ),
+        ];
+        let no_file =
+            r#""pg": {"url": "postgres://pg.example/x"}, "m": {"url": "sqlite::memory:"}"#;
+        let on = |entries: &str, db: &str| {
+            let config = format!(r#"{{"dbs": {{{no_file}{entries}}}, "db": {{{db}}}}}"#);
+            let (plan, run) = each_line_ran(&effects, &config);
+            (build_list(&plan, &run), plan)
+        };
+
+        let ((list, errors, warnings), plan) = on(
+            r#", "lite": {"url": "sqlite:/tmp/x%20y.db?mode=rwc"}"#,
+            r#""url": "file:///tmp/one""#,
+        );
+        assert_eq!((errors, places_not_known(&warnings)), (vec![], vec![]));
+        for (id, _) in effects {
+            assert_eq!(grades(&list, id), ["confirmed", "ran"], "{id}");
+        }
+        for (path, by) in [("/tmp/x y.db", 0), ("/tmp/one/a", 2)] {
+            let seen = Thing::File {
+                access: "write".into(),
+                path: path.into(),
+            };
+            for (n, found) in plan.types.iter().enumerate() {
+                let covers = super::super::judge::covers(found.effect.as_ref(), &seen);
+                assert_eq!(covers, n == by, "{path} {n}");
+            }
+        }
+
+        // No file at all: the run knows no place of the types.
+        let ((list, errors, warnings), _) = on("", "");
+        assert_eq!(errors, []);
+        for (id, _) in effects {
+            assert_eq!(grades(&list, id), ["declared", "in code"], "{id}");
+        }
+        let text = |line: usize, key: &str| {
+            format!(
+                "src/a.rs:{line}: Post<Api>: the configuration key {key} has no path, only the URL \
+                 of a server or of a database in memory: the test does not know its place"
+            )
+        };
+        assert_eq!(
+            places_not_known(&warnings),
+            [
+                text(1, "dbs.*.url"),
+                text(2, "dbs.*.url"),
+                text(3, "db.url")
+            ]
         );
     }
 
