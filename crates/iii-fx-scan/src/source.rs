@@ -649,19 +649,24 @@ pub(crate) fn conditional(item: N) -> bool {
     (attributes(item).iter()).any(|a| a.named().first().is_some_and(|p| p.text() == "cfg"))
 }
 
-/// Some normal builds have the statement `node`, and others do not:
-/// `#[cfg(unix)]`, and not `#[cfg(not(test))]`.
+/// Some normal builds have the part `node`, and others do not: `#[cfg(unix)]`,
+/// and not `#[cfg(not(test))]`.
 pub(crate) fn sometimes(node: N) -> bool {
-    cfgs(&attributes(node)).any(|list| {
-        let always = match predicates(list).as_slice() {
-            [predicate] => match predicate.as_slice() {
-                [not, list] => not.text() == "not" && any_needs_test(*list),
+    let all = attributes(node);
+    let by_macro = all.iter().any(|a| {
+        let parts = a.named();
+        parts.first().is_some_and(|p| p.text() == "cfg_attr")
+            && a.walk().any(|token| token.text() == "cfg")
+    });
+    by_macro
+        || cfgs(&all).any(|list| {
+            let predicates = predicates(list);
+            let always = match predicates.first().map(Vec::as_slice) {
+                Some([not, list]) => not.text() == "not" && any_needs_test(*list),
                 _ => false,
-            },
-            _ => false,
-        };
-        !always
-    })
+            };
+            !always
+        })
 }
 
 /// In code of the tests (see [`of_tests`]): code that is surely not in the
@@ -725,7 +730,7 @@ fn ends_statement(node: N) -> bool {
 
 /// Whether `node` itself is code of the tests: an item, a statement, an arm, a
 /// field, a variant, a parameter or an element under `#[cfg(test)]`, or a test
-/// function. A part that the grammar does not read in full is not.
+/// function. A part of an item that the grammar does not read in full is not.
 pub(crate) fn of_tests(node: N) -> bool {
     is_of_tests(node, node.parent())
 }
@@ -742,7 +747,7 @@ fn is_of_tests<'a>(node: N<'a>, parent: Option<N<'a>>) -> bool {
             .flat_map(N::named)
             .filter(|n| n.kind() == "attribute")
             .collect();
-        return cfg_test(&own) && !node.has_error();
+        return cfg_test(&own) && is_read(node);
     }
     // The part with the attribute, and the list that it is in.
     let mut part = node;
@@ -757,7 +762,7 @@ fn is_of_tests<'a>(node: N<'a>, parent: Option<N<'a>>) -> bool {
     let can_be = in_list
         || part.is(&["expression_statement", "let_declaration"])
         || part.is(&["macro_definition", "macro_invocation"]);
-    if !can_be || !cfg_test(&own_attributes(part)) || part.has_error() {
+    if !can_be || !cfg_test(&own_attributes(part)) || !is_read(part) {
         return false;
     }
     let of_block = !in_list || list.is_some_and(|list| list.kind() == "block");
@@ -777,8 +782,7 @@ fn is_of_tests<'a>(node: N<'a>, parent: Option<N<'a>>) -> bool {
     first.same(node) || !ends_statement(first) || only() && first.starts(node)
 }
 
-/// The attributes before a part of a list; none after code that the grammar
-/// does not read: there, the attribute can be of another part.
+/// The attributes before a part of a list.
 fn own_attributes(part: N) -> Vec<N> {
     if part.surely_has_no_attribute() {
         return vec![];
@@ -787,17 +791,21 @@ fn own_attributes(part: N) -> Vec<N> {
     let visibility = part
         .prev_sibling()
         .filter(|n| n.kind() == "visibility_modifier");
-    let all = attributes(visibility.unwrap_or(part));
-    let mut before = all.first().and_then(|a| a.parent());
-    while let Some(node) =
-        before.filter(|n| n.is(&["attribute_item", "line_comment", "block_comment"]))
-    {
-        before = node.prev_sibling();
+    attributes(visibility.unwrap_or(part))
+}
+
+/// The grammar reads all of the item around `node`. If not, an attribute can be
+/// before code that it is not on: in `|#[a] y, #[cfg(test)] z| f(x)`, the
+/// grammar puts it on `z| f(x)`.
+fn is_read(node: N) -> bool {
+    let mut item = node;
+    while let Some(up) = item.parent() {
+        item = up;
+        if item.kind().ends_with("_item") {
+            break;
+        }
     }
-    match before {
-        Some(node) if node.kind() == "ERROR" => vec![],
-        _ => all,
-    }
+    !item.has_error()
 }
 
 /// The children of `node` that a normal build can have: not the ones of
@@ -847,6 +855,12 @@ pub(crate) fn built_parts(list: N) -> Vec<N> {
     (built(list).into_iter())
         .filter(|n| n.node.is_named() && !n.is(&["line_comment", "block_comment"]))
         .collect()
+}
+
+/// The number of the parts of `list` is not sure: a build can have more of them,
+/// or the grammar does not read one.
+pub(crate) fn unsure_parts(list: N) -> bool {
+    list.has_error() || elements(list).into_iter().any(sometimes)
 }
 
 /// The arguments, the parameters or the elements of a list in a normal build.

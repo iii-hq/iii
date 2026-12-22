@@ -22,7 +22,7 @@ use crate::access::{Access, Places, access, parameters};
 use crate::deps::{Found, path_dependencies};
 use crate::lang::{Held, Id, Key, Lang, Library, Piece, Renames, Shapes, Site, Span};
 use crate::schema::Modules;
-use crate::source::{Source, built, dependency_sources, in_test_code, sources};
+use crate::source::{Source, built, dependency_sources, in_test_code, sources, unsure_parts};
 use crate::tree::{N, keyed, last_part, squeeze, starts_upper, text, unquote, within};
 use crate::value::{Defined, Definition, read_laws, read_type, statement};
 use crate::{Bindings, Call, HELPER_STEPS, Inferred, Observer, START, Scan, Type, Unread};
@@ -411,6 +411,12 @@ impl<'a> Scanner<'a> {
                 if lang.has_self(helper) && by_path && args.len() == params.len() + 1 {
                     shift = 1;
                 } else if args.len() != params.len() {
+                    // `ask(#[cfg(unix)] "a::b", #[cfg(windows)] "a::c", x)`: the argument
+                    // is not known.
+                    let lists = [helper.field("parameters"), caller.field("arguments")];
+                    if lists.into_iter().flatten().any(unsure_parts) {
+                        out.push((caller_file, caller, None, weak));
+                    }
                     continue;
                 }
             }

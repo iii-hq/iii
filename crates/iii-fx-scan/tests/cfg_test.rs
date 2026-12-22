@@ -36,20 +36,20 @@ fn scan_of(items: &str, body: &str) -> Scan {
     scan(&folder, None).expect("the scan")
 }
 
-/// The calls of `w::run`: `db`, `state`; and `unread`.
-fn says(found: &Scan) -> Vec<&str> {
-    let run = |ids: &[String]| ids.iter().any(|id| id == "w::run");
-    let mut out: Vec<&str> = (TARGETS.into_iter())
+/// The calls of `w::run` that are in [`TARGETS`], and `unread`.
+fn says(found: &Scan) -> Vec<&'static str> {
+    says_of(found, "w::run")
+}
+
+fn says_of(found: &Scan, id: &str) -> Vec<&'static str> {
+    let run = |ids: &[String]| ids.iter().any(|one| one == id);
+    let mut out: Vec<_> = (TARGETS.into_iter())
         .filter(|target| {
             let mut calls = found.calls.iter();
             calls.any(|c| c.target.as_deref() == Some(target) && run(&c.functions))
         })
         .collect();
-    if found
-        .unread
-        .iter()
-        .any(|u| u.id.as_deref() == Some("w::run"))
-    {
+    if found.unread.iter().any(|u| u.id.as_deref() == Some(id)) {
         out.push("unread");
     }
     out
@@ -301,6 +301,11 @@ fn an_attribute_that_the_grammar_does_not_read_hides_nothing() {
         "T ; real(x)",
         "send(S { a, T ..b }, real(x))",
         "match a { T b | T c => 1, _ => real(x) }",
+        // The grammar puts `T` on `[z | real(x)]`.
+        "send(|#[allow(a)] y, T z| real(x))",
+        "send(&move |#[allow(a)] y, T z| real(x))",
+        "a.send([|T y, T z| real(x)])",
+        "S { a: |#[allow(a)] y, T z: u8| real(x), b: 1 }",
     ] {
         cases.push(body.to_string());
     }
@@ -433,6 +438,62 @@ fn a_value_is_the_one_of_a_normal_build() {
     check(&cases, TEST, &["db::write"]);
 }
 
+/// A client of another crate holds a function: the scan has what it surely gets.
+/// An attribute beside the function does not take it away.
+#[test]
+fn a_function_in_a_client_is_found_with_an_attribute_beside_it() {
+    let field = "struct R { c: Client }\nimpl R { fn go(&self, x: In) -> Out { self.c.send(x) } }\n\
+                 fn new(n: u8, c: Client, m: u8) -> R { R { c } }\n";
+    let makes = [
+        "new(1, Client::new(real), T 1)",
+        "new(1, Client::new(real), #[cfg(unix)] 1, #[cfg(windows)] 2)",
+        "new(1, Client::new(real), #[allow(a)] 1)",
+        "new(#[allow(a)] 1, Client::new(real), 1)",
+        "new(#[cfg(unix)] 1, #[cfg(windows)] 2, Client::new(real), 1)",
+        "new(1, #[cfg(windows)] Client::new(save), #[cfg(unix)] Client::new(real), 1)",
+        "R { #[cfg(unix)] c: Client::new(real), #[cfg(windows)] c: Client::new(save) }",
+        "R { #[cfg(windows)] c: Client::new(save), #[cfg(unix)] c: Client::new(real) }",
+    ];
+    let cases = makes.map(|make| (make, format!("{field}fn make() -> R {{ {make} }}")));
+    let cases = cases.each_ref();
+    let cases = cases.map(|(name, items)| (*name, items.as_str(), "r.go(x)"));
+    check(&cases, "#[cfg(not(test))]", &["db::write"]);
+}
+
+/// `T` is on one side only for the scan: the target of the call is not known.
+#[test]
+fn a_call_with_another_number_of_arguments_is_not_known() {
+    let ask = "fn ask(T m: u8, id: &str, x: In) -> Out { iii.call(CallRequest::new(id, x)) }";
+    for argument in [
+        "#[cfg_attr(all(), cfg(test))] 1",
+        "#[cfg(not(not(test)))] 1",
+        "T (1, #[cfg(unix)] 2)",
+        "T (|#[allow(a)] a| 1)",
+    ] {
+        let body = format!("ask(T 2, \"state::get\", x); ask({argument}, \"db::write\", x)");
+        let put = |text: &str| text.replace("T ", "#[cfg(test)] ");
+        let found = scan_of(&put(ask), &put(&body));
+        let mut calls = found.calls.iter().filter(|c| c.functions == ["w::run"]);
+        let known = calls.any(|c| c.target.is_none() || c.target.as_deref() == Some("db::write"));
+        assert!(known, "{argument}");
+    }
+}
+
+/// A constant of the tests is not the one of the worker, also when it is the last one.
+#[test]
+fn a_constant_of_the_tests_is_not_the_one_of_the_worker() {
+    let of_worker = "const ID: &str = \"db::write\";";
+    let cases = [
+        format!("#[cfg(not(test))] {of_worker} T const ID: &str = \"state::set\";"),
+        format!("{of_worker} T mod tests {{ const ID: &str = \"state::set\"; }}"),
+        format!("{of_worker} T fn test() {{ const ID: &str = \"state::set\"; }}"),
+    ];
+    let cases = cases.each_ref();
+    let body = "iii.call(CallRequest::new(ID, x))";
+    let cases = cases.map(|items| (items.as_str(), items.as_str(), body));
+    check(&cases, TEST, &["db::write"]);
+}
+
 /// Two normal builds have two values: the function has the two, or it is unread.
 #[test]
 fn a_value_of_some_builds_is_never_lost() {
@@ -457,6 +518,10 @@ fn a_value_of_some_builds_is_never_lost() {
             "T { return Box::new(real); } #[cfg(windows)] { Box::new(save) }",
         ),
         (
+            "two tuples",
+            "T let (f, g) = (Box::new(real), 1); #[cfg(windows)] let (f, g) = (Box::new(save), 1); f",
+        ),
+        (
             "two fields",
             "let r = R { T f: Box::new(real), #[cfg(windows)] f: Box::new(save) }; r.f",
         ),
@@ -469,4 +534,9 @@ fn a_value_of_some_builds_is_never_lost() {
             "{name}: {found:?}"
         );
     }
+    let handler = "fn more() { #[cfg(unix)] let h = real; #[cfg(windows)] let h = save;\n\
+                   iii.register_function(\"w::more\", RegisterFunction::new(h)); }";
+    let found = scan_of(handler, "1");
+    let found = says_of(&found, "w::more");
+    assert!(!found.is_empty(), "a handler: {found:?}");
 }

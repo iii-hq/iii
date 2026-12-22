@@ -172,7 +172,7 @@ pub(crate) fn parameters(definition: N) -> Option<usize> {
 
 /// The number of arguments of the call whose callee is the name `name`, the
 /// receiver of `x.f()` counted; None for a name that is no callee, a call in
-/// the tokens of a macro, or an attribute on an argument.
+/// the tokens of a macro, or an attribute on an argument (`#[cfg(unix)]`).
 pub(crate) fn arguments(name: N) -> Option<usize> {
     let mut callee = name;
     let mut receiver = 0;

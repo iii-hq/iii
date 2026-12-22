@@ -92,9 +92,14 @@ impl<'a> N<'a> {
     /// of a node are slow to find: this reads only the text before it.
     pub(crate) fn surely_has_no_attribute(self) -> bool {
         let before = self.code[..self.start()].trim_ascii_end();
-        let line = before.rsplit(|b| *b == b'\n').next().unwrap_or_default();
-        before.last().is_none_or(|last| b"({[,;}".contains(last))
-            && !line.windows(2).any(|two| two == b"//")
+        if before.last().is_some_and(|last| !b"({[,;}".contains(last)) {
+            return false;
+        }
+        // `// a comment,`: not sure on a long line.
+        let near = &before[before.len().saturating_sub(200)..];
+        let line = near.iter().rposition(|b| *b == b'\n');
+        (line.is_some() || near.len() == before.len())
+            && !near[line.unwrap_or(0)..].windows(2).any(|two| two == b"//")
     }
 
     /// The grammar does not read all of the node.

@@ -75,6 +75,9 @@ impl<'a> Search<'_, 'a> {
         }
         let at = binding.at();
         let source = match binding {
+            Binding::Value(source) | Binding::Part(source) if given && of_some_builds(source) => {
+                return None;
+            }
             Binding::Value(source) | Binding::Part(source) => source,
             Binding::Unknown(at) => {
                 let unread = given || self.binds_function(at, &node.text());

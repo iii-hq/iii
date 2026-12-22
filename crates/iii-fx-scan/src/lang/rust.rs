@@ -14,7 +14,7 @@ use anyhow::{Result, anyhow};
 use regex::Regex;
 
 use super::{Id, Key, Lang, Renamed, Renames, Site, TypeDefinition};
-use crate::source::{conditional, elements, of_tests, parse_rust};
+use crate::source::{conditional, elements, in_test_code, of_tests, parse_rust};
 use crate::tree::{N, last_part, starts_upper, strip, text, unquote, within};
 use crate::value::{dict_set, effect_field, value_of};
 
@@ -107,7 +107,7 @@ pub(super) fn unwrap(node: Option<N>) -> Option<N> {
 
 pub(super) fn constants(root: N) -> Vec<(String, String)> {
     root.walk()
-        .filter(|node| node.is(&["const_item", "static_item"]))
+        .filter(|node| node.is(&["const_item", "static_item"]) && !in_test_code(*node))
         .filter_map(|node| {
             unquote(node.field("value")).map(|value| (text(node.field("name")), value))
         })

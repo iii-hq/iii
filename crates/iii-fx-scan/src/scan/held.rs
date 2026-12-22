@@ -112,7 +112,7 @@ pub(super) struct Types<'a> {
     bounds: HashMap<(String, usize), Vec<(N<'a>, N<'a>)>>,
     /// Each place that has a name, by the name.
     places: HashMap<String, Vec<At<'a>>>,
-    /// The nodes that can give a field a value (see [`field_value`]), by each
+    /// The nodes that can give a field a value (see [`field_values`]), by each
     /// field that they name; the tokens of a macro by each name.
     setters: HashMap<String, Vec<At<'a>>>,
     /// Whether a place with this field name can hold a function.
@@ -590,10 +590,9 @@ impl<'a> Search<'_, 'a> {
         nodes.dedup_by_key(|&mut (file, node)| span_of(file, node));
         let mut values = Vec::new();
         for (file, node) in nodes {
-            if let Some(value) = field_value(node, &names, field, self.types)
-                && !in_test_code(node)
-            {
-                values.push((file, value));
+            let given = field_values(node, &names, field, self.types);
+            if !given.is_empty() && !in_test_code(node) {
+                values.extend(given.into_iter().map(|value| (file, value)));
             }
         }
         values
@@ -676,7 +675,7 @@ impl<'a> Search<'_, 'a> {
         let at = binding.at();
         match binding {
             // `#[cfg(unix)] let f = a; #[cfg(windows)] let f = b;`
-            Binding::Value(source) if source.parent().is_some_and(sometimes) => return None,
+            Binding::Value(source) if of_some_builds(source) => return None,
             Binding::Value(source) => self.function(file, source)?,
             Binding::Parameter(parameter) => {
                 for (from, argument) in self.arguments(file, parameter)? {
@@ -1153,7 +1152,7 @@ impl<'a> Search<'_, 'a> {
     fn arguments(&self, file: usize, parameter: N<'a>) -> Option<Vec<At<'a>>> {
         let list = parameter.parent()?;
         let function = list.parent().filter(|f| f.kind() == "function_item")?;
-        let at = built_parts(list).iter().position(|p| p.same(parameter))?;
+        let at = elements(list).iter().position(|p| p.same(parameter))?;
         let mut out = Vec::new();
         // With no caller, the function does not run.
         for (from, call) in self.callers(file, function)? {
@@ -1163,12 +1162,15 @@ impl<'a> Search<'_, 'a> {
             }
             // The parameters count `self`: `x.f(a)` does not write it.
             let by_dot = usize::from(callee.kind() == "field_expression");
-            let given = built_parts(call.field("arguments")?);
-            // `f(#[cfg(unix)] a, b)`: `b` is the first one in some builds.
-            if given.iter().any(|n| n.kind() == "attribute_item") {
-                return None;
+            let given = elements(call.field("arguments")?);
+            let at = at.checked_sub(by_dot)?;
+            let unsure = |n: &N| n.kind() == "ERROR" || sometimes(*n);
+            if given.iter().take(at + 1).any(unsure) {
+                // `f(#[cfg(unix)] a, #[cfg(windows)] b)`: each one can be the argument.
+                out.extend(given.into_iter().map(|argument| (from, argument)));
+            } else {
+                out.push((from, *given.get(at)?));
             }
-            out.push((from, *given.get(at.checked_sub(by_dot)?)?));
         }
         Some(out)
     }
@@ -1356,13 +1358,23 @@ fn is_called_field(field: N) -> bool {
         .is_some_and(|p| p.is(&["parenthesized_expression", "unary_expression"]))
 }
 
-/// The value of a block: its last expression, or the value of `return x;`.
+/// The `let` that gives a name the value `source`, also as a part of a tuple, is
+/// in some builds only: another build has another value.
+fn of_some_builds(source: N) -> bool {
+    let mut up = source.parent();
+    while let Some(tuple) = up.filter(|p| p.kind() == "tuple_expression") {
+        up = tuple.parent();
+    }
+    up.is_some_and(|up| up.kind() == "let_declaration" && sometimes(up))
+}
+
 /// The last statement of a block in a normal build.
 fn last_statement(block: N) -> Option<N> {
     elements(block).last().copied()
 }
 
-/// None also when another build has another one: `#[cfg(unix)] { a } #[cfg(windows)] { b }`.
+/// The value of a block: its last expression, or the value of `return x;`. None
+/// also when another build has another one: `#[cfg(unix)] { a } #[cfg(windows)] { b }`.
 fn last_expression(block: N) -> Option<N> {
     let last = last_statement(block).filter(|last| !sometimes(*last))?;
     if last.kind() != "expression_statement" {
@@ -1551,7 +1563,7 @@ fn tokens_of(node: N) -> impl Iterator<Item = N> {
         .filter(|n| n.parent().is_some_and(|p| p.kind() == "token_tree"))
 }
 
-/// The fields that `node` can give a value (see [`field_value`]); for the
+/// The fields that `node` can give a value (see [`field_values`]); for the
 /// tokens of a macro, each name in them.
 fn fields_named(node: N) -> HashSet<String> {
     match node.kind() {
@@ -1578,14 +1590,15 @@ fn fields_named(node: N) -> HashSet<String> {
     }
 }
 
-/// What `node` gives the field `field` of a type with one of `names`: None
-/// when it gives nothing, Some(None) when the scan does not know the value.
-fn field_value<'a>(
+/// The values that `node` gives the field `field` of a type with one of `names`:
+/// None for one that the scan does not know. `S { #[cfg(unix)] f: a,
+/// #[cfg(windows)] f: b }` gives two.
+fn field_values<'a>(
     node: N<'a>,
     names: &HashSet<String>,
     field: &str,
     types: &Types<'a>,
-) -> Option<Option<N<'a>>> {
+) -> Vec<Option<N<'a>>> {
     let of_type = |written: Option<N>| {
         let name = type_name(written).unwrap_or_default();
         names.contains(&name)
@@ -1610,21 +1623,17 @@ fn field_value<'a>(
                 && !(v.field("value").is_some_and(|v| v.kind() == "self") && of_other())
         })
     };
-    match node.kind() {
-        "struct_expression" if of_type(node.field("name")) => {
-            let items = node.field("body").map(elements).unwrap_or_default();
-            let mut given = items.into_iter().filter_map(|item| match item.kind() {
-                "field_initializer" if text(item.field("field")) == field => {
-                    Some(item.field("value"))
-                }
-                _ => shorthand(item)
-                    .filter(|name| name.text() == field)
-                    .map(Some),
-            });
-            let first = given.next()?;
-            // `S { #[cfg(unix)] f: a, #[cfg(windows)] f: b }`
-            Some(first.filter(|_| given.next().is_none()))
-        }
+    if node.kind() == "struct_expression" && of_type(node.field("name")) {
+        let items = node.field("body").map(elements).unwrap_or_default();
+        let value = |item: N<'a>| match item.kind() {
+            "field_initializer" if text(item.field("field")) == field => Some(item.field("value")),
+            _ => shorthand(item)
+                .filter(|name| name.text() == field)
+                .map(Some),
+        };
+        return items.into_iter().filter_map(value).collect();
+    }
+    let other = match node.kind() {
         "struct_pattern" if of_type(node.field("type")) => node
             .named()
             .iter()
@@ -1683,7 +1692,8 @@ fn field_value<'a>(
             (changes || builds || given).then_some(None)
         }
         _ => None,
-    }
+    };
+    other.into_iter().collect()
 }
 
 fn in_macro_definition(node: N) -> bool {
