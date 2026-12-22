@@ -28,13 +28,13 @@
 //! record of the check does not see the builder: it is not a worker of the run.
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use iii_sandbox_contract::NetworkMode;
 
 use super::build::{self, Arch, BuildErrorKind, Built, Coverage, Host, Kind, Log, Plan, Request};
+use super::env::{BuildEnv, build_env};
 use super::error::FxError;
 use super::report::Progress;
 use super::source::Symlink;
@@ -85,7 +85,7 @@ pub const SYSTEM_FOLDERS: [&str; 25] = [
     "/var/tmp",
 ];
 
-/// The env of each build in the VM, over the daemon's: the Rust of the image, and no rustc
+/// The env of each build in the VM, over [`build_env`]: the Rust of the image, and no rustc
 /// wrapper. Cargo reads an empty wrapper as none, also over the `build.rustc-wrapper` and
 /// `build.rustc-workspace-wrapper` of a cargo config of the upload: a tool of the host, such
 /// as `sccache`, that the VM does not have. A step can set its own (the coverage wrapper).
@@ -99,42 +99,6 @@ pub const VM_ENV: [(&str, &str); 6] = [
     ("CARGO_HOME", "/usr/local/cargo"),
     ("RUSTC_WRAPPER", ""),
     ("RUSTC_WORKSPACE_WRAPPER", ""),
-];
-
-/// The names of the daemon's env that are of the host, its places and its
-/// tools: the build in the VM does not get them. Also each `RUSTC_*WRAPPER`,
-/// and each `CARGO_TARGET_*_LINKER` and `CARGO_TARGET_*_RUNNER`.
-const HOST_NAMES: [&str; 18] = [
-    "PATH",
-    "HOME",
-    "TMPDIR",
-    "CARGO_HOME",
-    "CARGO_TARGET_DIR",
-    "CARGO",
-    "RUSTC",
-    "RUSTDOC",
-    "CC",
-    "CXX",
-    "AR",
-    "LD",
-    "TARGET_CC",
-    "TARGET_CXX",
-    "TARGET_AR",
-    "HOST_CC",
-    "HOST_CXX",
-    "HOST_AR",
-];
-const HOST_PREFIXES: [&str; 10] = [
-    "RUSTUP_",
-    "LD_",
-    "DYLD_",
-    "SSH_",
-    "III_",
-    "CARGO_BUILD_",
-    "CARGO_HOST_",
-    "CC_",
-    "CXX_",
-    "AR_",
 ];
 
 /// The tools of the builder image that the build runs, on the `PATH` of [`VM_ENV`].
@@ -327,34 +291,6 @@ pub fn check_place(host: &Path, link: bool) -> Result<(), FxError> {
         )));
     }
     Ok(())
-}
-
-/// The env of the daemon that the build in the VM gets: each name with a
-/// text value, that a shell can export, and that is not of the host.
-pub fn build_env(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<(String, String)> {
-    let mut env: Vec<(String, String)> = vars
-        .into_iter()
-        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
-        .filter(|(key, _)| is_name(key) && !is_host_name(key))
-        .collect();
-    env.sort();
-    env
-}
-
-fn is_name(key: &str) -> bool {
-    let mut bytes = key.bytes();
-    bytes
-        .next()
-        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-fn is_host_name(key: &str) -> bool {
-    HOST_NAMES.contains(&key)
-        || HOST_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
-        || (key.starts_with("RUSTC_") && key.ends_with("WRAPPER"))
-        || (key.starts_with("CARGO_TARGET_")
-            && (key.ends_with("_LINKER") || key.ends_with("_RUNNER")))
 }
 
 /// The script that builds the worker of `plan` in the builder VM, with `env`
@@ -614,7 +550,7 @@ async fn build_one(
     vm: &Vm,
     guest: Arch,
     job: &Job,
-    env: &[(String, String)],
+    env: &BuildEnv,
     log: &Log,
 ) -> Result<Built, FxError> {
     let (request, plan) = (&job.request, &job.plan);
@@ -632,7 +568,7 @@ async fn build_one(
     vm.write(
         stack,
         &text(&script),
-        Content::Text(build_script(plan, env)),
+        Content::Text(build_script(plan, &env.vars)),
     )
     .await?;
     let run = format!("build-{name}");
@@ -676,6 +612,7 @@ async fn build_one(
                         .map_or("no exit code".to_string(), |code| format!("exit {code}"))
                 )
             });
+        let message = env.said(message, &log.path);
         return Err(log.error(BuildErrorKind::Failed, message).into());
     }
     let failed = |message: String| -> FxError { log.error(BuildErrorKind::Failed, message).into() };
@@ -1065,73 +1002,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_build_env_leaves_out_the_names_of_the_host() {
-        let vars = [
-            "PATH",
-            "HOME",
-            "TMPDIR",
-            "RUSTUP_HOME",
-            "RUSTUP_TOOLCHAIN",
-            "CARGO_HOME",
-            "CARGO_TARGET_DIR",
-            "RUSTC_WRAPPER",
-            "RUSTC_WORKSPACE_WRAPPER",
-            "LD_LIBRARY_PATH",
-            "DYLD_LIBRARY_PATH",
-            "SSH_AUTH_SOCK",
-            "III_URL",
-            "III_FX_SANDBOX_HOME",
-            "SKIP_UI_BUILD",
-            "RUSTFLAGS",
-            "CARGO_NET_RETRY",
-            // The tools of the host: the VM has its own.
-            "RUSTC",
-            "RUSTDOC",
-            "CARGO",
-            "CARGO_BUILD_RUSTC",
-            "CARGO_BUILD_RUSTC_WRAPPER",
-            "CARGO_BUILD_RUSTDOC",
-            "CARGO_BUILD_TARGET_DIR",
-            "CARGO_BUILD_BUILD_DIR",
-            "CARGO_HOST_LINKER",
-            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
-            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
-            "CC",
-            "CXX",
-            "AR",
-            "LD",
-            "CC_x86_64_unknown_linux_gnu",
-            "TARGET_CC",
-            "HOST_CXX",
-            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
-            "CARGO_INCREMENTAL",
-            "LANG",
-            "BASH_FUNC_x%%",
-            "1BAD",
-            "",
-        ]
-        .map(|key| (OsString::from(key), OsString::from("v")));
-        let mut vars = vars.to_vec();
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStringExt;
-            vars.push((OsString::from("NOT_TEXT"), OsString::from_vec(vec![0xff])));
-        }
-        let names: Vec<String> = build_env(vars).into_iter().map(|(key, _)| key).collect();
-        assert_eq!(
-            names,
-            [
-                "CARGO_INCREMENTAL",
-                "CARGO_NET_RETRY",
-                "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
-                "LANG",
-                "RUSTFLAGS",
-                "SKIP_UI_BUILD"
-            ]
-        );
-    }
-
     /// An upload takes each `.cargo/config.toml` from the worker folder up, and one can name a
     /// rustc wrapper of the host, such as `sccache`, that the VM does not have.
     const WRAPPER_CONFIG: &str = "[build]\nrustc-wrapper = \"/no/such/sccache\"\n\
@@ -1189,7 +1059,7 @@ mod tests {
             "CARGO_BUILD_RUSTC_WRAPPER",
             "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
         ] {
-            assert!(is_host_name(key), "{key}");
+            assert!(crate::fx::env::is_host_name(key), "{key}");
             command.env_remove(key);
         }
         for (key, value) in VM_ENV.iter().filter(|(key, _)| key.ends_with("WRAPPER")) {

@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use iii_fx_coverage::Tool;
-use iii_sandbox_contract::NetworkMode;
+use iii_sandbox_contract::{NetworkMode, referenced_names};
 use indexmap::IndexMap;
 use serde_json::{Value, json};
 
@@ -35,8 +35,9 @@ use super::boundary::{self, Chosen, HostProbe, SandboxChoice};
 use super::build::{self, Built, Host, Kind, ProjectLibrary, Request};
 use super::builder::{self, Job};
 use super::clients::{self, Alias, Library};
+use super::env;
 use super::error::FxError;
-use super::json::{Json, py_str};
+use super::json::{Json, dumps, py_str};
 use super::list::Checked;
 use super::mocks::{FunctionMocks, Mocks, file_mocks};
 use super::places::{Given, over};
@@ -169,7 +170,7 @@ async fn check_in(
     let aliases = aliases(&target, &binaries)?;
     let interfaces = target.interfaces(&folders)?;
     let (files, unread) = target.files(&folders);
-    let (target, plan) = tokio::task::spawn_blocking(move || {
+    let (target, mut plan) = tokio::task::spawn_blocking(move || {
         let reads = target.reads(&interfaces)?;
         let mut plan = target.plan(&reads, &interfaces)?;
         plan.files = files;
@@ -192,9 +193,18 @@ async fn check_in(
         }
         let mut request = member_request(member, member.name == target.name)?;
         request.library = library.clone();
-        let rust =
-            build::plan(host, &request, scratch.dir()).is_ok_and(|plan| plan.kind == Kind::Rust);
-        if rust {
+        let kind = build::plan(host, &request, scratch.dir()).map(|plan| plan.kind);
+        let build_env = match kind {
+            Ok(Kind::Rust) => env::build_env(std::env::vars_os()),
+            Ok(Kind::Go) => env::go_env(std::env::vars_os()),
+            _ => env::BuildEnv::default(),
+        };
+        for warning in build_env.warnings {
+            if !plan.warnings.contains(&warning) {
+                plan.warnings.push(warning);
+            }
+        }
+        if kind == Ok(Kind::Rust) {
             let (job_host, dir) = (host, scratch.dir().to_path_buf());
             let job = tokio::task::spawn_blocking(move || Job::new(job_host, request, &dir))
                 .await
@@ -215,6 +225,7 @@ async fn check_in(
         None => Options::new()?,
     };
     options.temp_root = scratch.dir().to_path_buf();
+    options.engine_references = references(&target.members);
     let mut stack = Stack::start(&options).await?;
     progress.phase("starting the sandbox").await;
     let mut chosen = None;
@@ -266,6 +277,14 @@ fn finished(mut checked: Checked, left_out: Vec<String>, boundary: Option<Chosen
     checked.warnings.extend(left_out);
     checked.boundary = boundary;
     checked
+}
+
+/// The names of the `${NAME}` references in the `config_override` of the workers of the run.
+fn references(members: &[Member]) -> BTreeSet<String> {
+    members
+        .iter()
+        .flat_map(|member| referenced_names(&dumps(&member.config)))
+        .collect()
 }
 
 /// Whether the worker under test, measured with `tool`, writes the caches of Python.
@@ -1179,6 +1198,44 @@ mod tests {
         for tool in [None, Some(Tool::V8), Some(Tool::GoCover), Some(Tool::Llvm)] {
             assert!(!is_python(tool), "{tool:?}");
         }
+    }
+
+    /// The compose file is of the operator; `cases.json` is a file of the worker.
+    #[test]
+    fn the_references_of_the_engine_are_those_of_the_compose_file() {
+        let root = tempfile::tempdir().expect("dir");
+        let write = |path: &str, text: &str| {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+            std::fs::write(path, text).expect("write");
+        };
+        write(
+            "worker-compose.yaml",
+            "containers:\n  web:\n    worker: path://./web\n    start_after: [other]\n    \
+             config_override:\n      db: {url: 'pg://${DB_USER}:${DB_PASSWORD:x}@db'}\n  \
+             other:\n    worker: path://./other\n    \
+             config_override: {keys: ['${API_KEY}']}\n",
+        );
+        for name in ["web", "other"] {
+            write(
+                &format!("{name}/iii.worker.yaml"),
+                &format!("name: {name}\nlanguage: javascript\nscripts:\n  start: node w.js\n"),
+            );
+            write(&format!("{name}/w.js"), "");
+            write(
+                &format!("{name}/cases.json"),
+                r#"{"config": {"a": "${OF_THE_CASES}"}, "cases": [{"function": "web::get"}]}"#,
+            );
+        }
+        let compose = target::load_compose(&root.path().join("worker-compose.yaml"));
+        let compose = compose.expect("a compose file");
+        let target = target::read_target("web", root.path(), Some(&compose)).expect("a target");
+        assert_eq!(
+            references(&target.members),
+            ["API_KEY", "DB_PASSWORD", "DB_USER"]
+                .map(String::from)
+                .into()
+        );
     }
 
     fn scratch_with(log: bool) -> (Scratch, PathBuf) {
