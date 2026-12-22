@@ -18,7 +18,7 @@ use super::judge::{
     Found, Thing, calls_of, does, flat, kind_of, named, not_seen, reads_of, visible,
 };
 use super::places::{no_place_key, resolved, unset_key};
-use super::run::{Coverage, Plan, RunResult, spans};
+use super::run::{Coverage, Plan, RunResult, is_private, spans};
 use crate::fx_obj;
 
 /// The note at the top of the list.
@@ -1250,7 +1250,9 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                     let effect = types[t].effect.as_ref()?;
                     match databases.shows(&tested, types, t) {
                         Some(true) => None,
-                        Some(false) => databases.not_shown(types, t),
+                        Some(false) => {
+                            databases.not_shown(types, t, is_private(&run.catalog, function_id))
+                        }
                         None => not_seen(effect),
                     }
                 })

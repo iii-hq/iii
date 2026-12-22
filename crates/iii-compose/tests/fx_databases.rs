@@ -134,7 +134,7 @@ const WRITE: &str = "  await db.query(q) satisfies Fx<Write<Orders>>";
 const DELETE: &str = "  await db.query(q) satisfies Fx<Delete<Orders>>";
 
 impl Run {
-    /// The check of the run. Each step ran each line.
+    /// The check of the run. Each step with no coverage ran each line.
     fn check(self) -> Checked {
         let spans = || self.scan.functions.values().flatten();
         let mut last: BTreeMap<String, Vec<u32>> = BTreeMap::new();
@@ -164,7 +164,7 @@ impl Run {
             last,
         };
         let ran = |step: Step| Step {
-            snapshot: Some(snapshot.clone()),
+            snapshot: step.snapshot.or_else(|| Some(snapshot.clone())),
             ..step
         };
         let mut cases = Vec::new();
@@ -276,6 +276,10 @@ const NO_WRITE: &str =
     "no case showed the write of its table orders on pg:5432: add a case that writes a row";
 const NO_DELETE: &str =
     "no case showed the delete of its table orders on pg:5432: add a case that deletes a row";
+/// The engine refuses each case of a private function.
+const NO_CASE: &str = "no case can show the read of its table orders on pg:5432: a private \
+    function runs in the case of another function, and the check does not know which of them used \
+    the table";
 const EMPTY_DELETE: &str = "the delete of its table orders on pg:5432 ran and found no row: `setup`, \
     or a case before this one, must make a row that it deletes";
 const EMPTY_WRITE: &str = "the write of its table orders on pg:5432 ran and found no row: `setup`, \
@@ -664,7 +668,8 @@ fn a_refused_step_is_of_each_function() {
     };
     // It is no evidence for a type of the function.
     let checked = run(saw(PG, &["delete orders"]));
-    assert_eq!(grade(&checked, "w::private"), declared(NO_DELETE));
+    let no_delete = NO_CASE.replace("the read", "the delete");
+    assert_eq!(grade(&checked, "w::private"), declared(&no_delete));
     let checked = run(saw(PG, &["delete users"]));
     for id in ["w::f", "w::private"] {
         assert_eq!(grade(&checked, id).0, "unknown", "{id}");
@@ -677,20 +682,34 @@ fn a_refused_step_is_of_each_function() {
     assert_eq!(grade(&checked, "w::f"), declared(NOT_TOLD));
 }
 
-/// A case of `w::f` can prove `w::private`, which it calls, but not a table effect of it: the check
-/// does not know which of the two used the table.
+/// A case of `w::f` proves `w::private`, which it calls, but the check does not know which of the
+/// two used the table. A type on the table keeps `w::private` at `declared`. With no type, nothing
+/// says that a table can be missing (a known limit): the type of `w::f` explains it.
 #[test]
-fn a_table_effect_of_a_private_function_stays_declared() {
-    let body = format!(
-        "iii.registerFunction('w::f', async ({{ id }}) => {{\n{READ}\n  \
-         await iii.trigger({{ function_id: 'w::private', payload: {{ id }} }})\n}})\n\
-         iii.registerFunction('w::private', async ({{ id }}) => {{\n{READ}\n}})\n"
-    );
-    let steps = vec![step(vec![saw(PG, &["read orders"])])];
-    let checked = worker(&body, vec![("w::f", steps)]).check();
-    assert_eq!(checked.error_texts(), [""; 0]);
-    assert_eq!(grade(&checked, "w::f"), confirmed());
-    assert_eq!(grade(&checked, "w::private"), declared(NO_READ));
+fn the_check_does_not_know_which_function_of_a_case_used_the_table() {
+    for (line, expected) in [
+        (READ, declared(NO_CASE)),
+        ("  await db.query(q)", confirmed()),
+    ] {
+        let body = format!(
+            "iii.registerFunction('w::f', async ({{ id }}) => {{\n{READ}\n  \
+             await iii.trigger({{ function_id: 'w::private', payload: {{ id }} }})\n}})\n\
+             iii.registerFunction('w::private', async ({{ id }}) => {{\n{line}\n}})\n"
+        );
+        let refused = Step {
+            ok: false,
+            refused: true,
+            // It ran no line.
+            snapshot: Some(Snapshot::default()),
+            ..Step::default()
+        };
+        let read = step(vec![saw(PG, &["read orders"])]);
+        let runs = vec![("w::private", vec![refused]), ("w::f", vec![read])];
+        let checked = worker(&body, runs).check();
+        assert_eq!(checked.error_texts(), [""; 0]);
+        assert_eq!(grade(&checked, "w::f"), confirmed());
+        assert_eq!(grade(&checked, "w::private"), expected, "{line}");
+    }
 }
 
 /// The file has the database, and no case calls the function: a case is what it needs.

@@ -82,6 +82,9 @@ ran. The report and `list` have the same text; `interface.json` has only the gra
   cases do not change the grade.
 - The database has a fixture, and no case showed the effect: `no case showed the delete of its table
   orders on pg:5432: add a case that deletes a row`.
+- The function is private, so the engine refuses each case of it: `no case can show the read of its
+  table orders on pg:5432: a private function runs in the case of another function, and the check does
+  not know which of them used the table`.
 - The statement ran and found no row: `the delete of its table orders on pg:5432 ran and found no row:
   setup, or a case before this one, must make a row that it deletes`.
 - The type has a configuration key with `*`, and one of its entries is not the address of a fixture. The
@@ -1176,8 +1179,10 @@ What the check does with a table that the database saw, and with a type on a tab
   statement that started it. The read of a foreign key check needs no type.
 - A write or a delete that the function rolls back counts as done: the function ran it.
 - A case that ends with an error counts as the others.
-- The case of another function does not show a type on a table of a private function: the check does not
-  know which of the two used the table. That private function is at most `declared`.
+- The case of a function that calls a private function shows a table, and not which of the two used it:
+  - With a type on the table, the private function is at most `declared`.
+  - With no type, there is no ERROR when a type of the caller explains the table. The private function
+    can be `confirmed`, and its items do not have the table.
 - A read of `pg_catalog` or `information_schema` needs no type: a driver reads them when it connects.
 - What the worker does when it starts is an effect of the start, as a file is, and needs its type there.
 - The name in a type is the name in SQL, with its schema when it is not `public`: `orders`,

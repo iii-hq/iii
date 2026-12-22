@@ -841,7 +841,7 @@ fn does_call(ids: &[String], project: &Project) -> BTreeSet<String> {
 }
 
 /// True when the engine has the function as private.
-fn is_private(catalog: &IndexMap<String, Json>, function_id: &str) -> bool {
+pub(super) fn is_private(catalog: &IndexMap<String, Json>, function_id: &str) -> bool {
     let detail = catalog.get(function_id).and_then(Json::as_obj);
     detail.and_then(|detail| detail.get("private")) == Some(&Json::Bool(true))
 }
