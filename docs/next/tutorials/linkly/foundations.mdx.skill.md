@@ -344,8 +344,8 @@ only the functions of `state`.
 An error thrown by `link::create` reaches `http::create` as an `InvocationError` from `iii-sdk`. Its
 `code` is `invocation_failed`, and its `message` is that code, a colon, and the message
 `link::create` threw. The handler cuts the prefix off, so the response carries `link::create`'s
-exact words. Add `InvocationError` to the `iii-sdk` import at the top of the file, and import the
-type of the request:
+exact words. The imports at the top of the scaffold's `index.ts` already have `InvocationError` and
+the type of the request. If you write the file yourself, add them:
 
 ```typescript {1,2} src/index.ts
 import { fn, InvocationError, registerWorker } from "iii-sdk";

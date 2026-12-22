@@ -359,6 +359,9 @@ useEffect(() => {
 }, []);
 ```
 
+In development, React runs each effect two times, so the browser console shows one harmless
+`live clicks unavailable: ObserveRejection: disposed by the observing worker` at each load.
+
 #### Create a function
 
 Register the function the server calls back when it needs human confirmation. It shows a native

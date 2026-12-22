@@ -125,6 +125,9 @@ library exists for JavaScript and TypeScript, Python, Rust, and Go.
     [Sandboxes](../creating-workers/sandboxes#vm-workers) and
     [`/worker-clients` in a VM](../reference/fx-check#worker-clients-in-a-vm).
 
+    A VM can read the old files of the library for up to 5 seconds after `fx::generate`. If the
+    worker fails with `does not provide an export named` in that time, save its file again.
+
   </Step>
   <Step title="Call the other worker">
     Import the worker by the first part of its function ids (in Go, by its container key), and call

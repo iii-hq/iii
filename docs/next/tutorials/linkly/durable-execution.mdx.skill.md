@@ -313,8 +313,7 @@ The per-day counts come from `daily_link_counts`, a view that counts those rows 
 iii call fx::generate target=python worker=database
 ```
 
-Then add the library to the requirements of `analytics`, as one line of
-`analytics/requirements.txt`:
+Then uncomment the library in `analytics/requirements.txt`, in its Ch. 4 block:
 
 ```text analytics/requirements.txt
 ../worker-clients/python
