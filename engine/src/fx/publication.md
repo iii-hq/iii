@@ -28,8 +28,12 @@ replay: a peer must not reuse UUIDs.
 A missing feature or missing identity refuses only dependent work. HTTP targets
 cannot carry a function policy or accept a restricted continuation; ordinary
 HTTP success does not require a registration ACK. Queue admission checks the
-enqueuer's path, but persists neither its context nor a publication ID. The
-consumer selects the current publication and starts a new tree.
+target and then the queue provider against the enqueuer's path, but persists
+neither its context nor a publication ID. The provider gets an ordinary call from
+the handler that was checked. Unless the provider has a function policy, that call
+has no publication ID: when the same connection registers the provider again
+before it reads the call, the newer handler runs it. The consumer selects the
+current publication and starts a new tree.
 
 For encoded observer input, the engine indexes an immutable payload once and
 queries only the paths in the selected plan. The index is size-limited and its

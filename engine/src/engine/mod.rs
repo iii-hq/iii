@@ -3072,6 +3072,28 @@ impl Engine {
                 match action {
                     Some(crate::protocol::CallAction::Enqueue { queue }) => {
                         let ns = effective_namespace(namespace);
+                        let message_receipt_id = Uuid::new_v4().to_string();
+                        let queued_baggage = crate::telemetry::baggage_with_function_id(
+                            baggage.as_deref(),
+                            function_id,
+                        );
+                        let mut enqueue_input = serde_json::json!({
+                            "queue": queue,
+                            "function_id": function_id,
+                            "data": data,
+                            "messageReceiptId": message_receipt_id,
+                            "traceparent": traceparent,
+                            "baggage": queued_baggage,
+                        });
+                        // The default namespace remains compatible with old
+                        // providers. A scoped provider gets the namespace
+                        // needed by its consumer.
+                        if ns != DEFAULT_NAMESPACE {
+                            enqueue_input["namespace"] = Value::from(ns);
+                        }
+                        // With a path, the provider that was checked, or its
+                        // absence: the task below calls no other one.
+                        let mut provider = None;
                         if fx_path.is_some() || self.fx_graphs.policy_bearing(ns, function_id) {
                             let checked = self
                                 .observers
@@ -3086,6 +3108,27 @@ impl Engine {
                                         &handler,
                                         fx_path.as_ref(),
                                         fx_graph::RouteInput::Payload(data),
+                                    )
+                                })
+                                .and_then(|_| {
+                                    // Not the path of the target: its bound limits
+                                    // the target, not who queues it.
+                                    let Some(path) = &fx_path else {
+                                        return Ok(None);
+                                    };
+                                    let found = self.internal_function_handler(
+                                        ns,
+                                        ENQUEUE_PROVIDER_FUNCTION_ID,
+                                    );
+                                    let Ok(handler) = provider.insert(found) else {
+                                        return Ok(None);
+                                    };
+                                    self.fx_graphs.check_route(
+                                        ns,
+                                        ENQUEUE_PROVIDER_FUNCTION_ID,
+                                        handler,
+                                        Some(path),
+                                        fx_graph::RouteInput::Payload(&enqueue_input),
                                     )
                                 });
                             if let Err(error) = checked {
@@ -3115,19 +3158,13 @@ impl Engine {
                         let invocation_id = *invocation_id;
                         let function_id = function_id.to_string();
                         let queue = queue.to_string();
-                        let message_receipt_id = Uuid::new_v4().to_string();
                         let cause = self.cause_of_message(Why::Enqueue, &worker, caller.as_deref());
-                        let data = data.clone();
                         // Capture the invoke's namespace so the queue provider
                         // enqueues (and the consumer later resolves) the target
                         // in the caller's namespace rather than `default`.
-                        let target_namespace = effective_namespace(namespace).to_string();
+                        let target_namespace = ns.to_string();
                         let traceparent = traceparent.clone();
                         let baggage = baggage.clone();
-                        let queued_baggage = crate::telemetry::baggage_with_function_id(
-                            baggage.as_deref(),
-                            &function_id,
-                        );
 
                         let span = {
                             // Parent context must be on `Context::current()`
@@ -3186,26 +3223,18 @@ impl Engine {
                                         ),
                                     ))
                                 } else {
-                                    let mut enqueue_input = serde_json::json!({
-                                        "queue": queue.clone(),
-                                        "function_id": function_id.clone(),
-                                        "data": data,
-                                        "messageReceiptId": message_receipt_id.clone(),
-                                        "traceparent": traceparent.clone(),
-                                        "baggage": queued_baggage,
+                                    let provider = provider.unwrap_or_else(|| {
+                                        engine.internal_function_handler(
+                                            &target_namespace,
+                                            ENQUEUE_PROVIDER_FUNCTION_ID,
+                                        )
                                     });
-                                    // The default namespace remains compatible
-                                    // with old providers. A scoped provider gets
-                                    // the namespace needed by its consumer.
-                                    if target_namespace != DEFAULT_NAMESPACE {
-                                        enqueue_input["namespace"] =
-                                            Value::String(target_namespace.clone());
-                                    }
                                     engine
-                                        .call_value_with_metadata_ns(
+                                        .call_found_with_metadata_ns(
                                             cause,
                                             &target_namespace,
                                             ENQUEUE_PROVIDER_FUNCTION_ID,
+                                            provider,
                                             enqueue_input,
                                             None,
                                         )
@@ -4429,10 +4458,23 @@ impl Engine {
         input: Value,
         metadata: Option<Arc<Value>>,
     ) -> Result<Option<Value>, ErrorBody> {
+        let found = self.internal_function_handler(namespace, function_id);
+        self.call_found_with_metadata_ns(cause, namespace, function_id, found, input, metadata)
+            .await
+    }
+
+    /// [`Self::call_value_with_metadata_ns`] of the handler that the caller already found.
+    async fn call_found_with_metadata_ns(
+        &self,
+        cause: Cause,
+        namespace: &str,
+        function_id: &str,
+        found: Result<Arc<crate::function::HandlerFn>, ErrorBody>,
+        input: Value,
+        metadata: Option<Arc<Value>>,
+    ) -> Result<Option<Value>, ErrorBody> {
         let made = |_: Option<&ErrorBody>| self.record_made(&cause, namespace, function_id);
-        let function = self
-            .internal_function_handler(namespace, function_id)
-            .inspect_err(|error| made(Some(error)))?;
+        let function = found.inspect_err(|error| made(Some(error)))?;
         self.call_handler_with_metadata(
             namespace,
             function_id.to_owned(),
@@ -8907,12 +8949,8 @@ mod tests {
             let (queue, mut queued) = peer(&engine, "jobs", None).await;
             let target = "jobs::run";
             let a = publish(&engine, &host, &mut rx, json!({"id":target})).await;
-            send(
-                &engine,
-                &queue,
-                json!({"type":"registerfunction", "id":ENQUEUE_PROVIDER_FUNCTION_ID}),
-            )
-            .await;
+            let provider = json!({"id":ENQUEUE_PROVIDER_FUNCTION_ID});
+            publish(&engine, &queue, &mut queued, provider).await;
             let downstream = engine.clone();
             engine.register_function_handler_ns(
                 "clients",
