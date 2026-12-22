@@ -1192,7 +1192,9 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                     })
                     .await?;
                 if !step.refused {
-                    case_ran.extend(keys.iter().cloned());
+                    // The engine sends no event to a private target.
+                    let ran = |id: &&String| *id == function_id || !is_private(&catalog, id);
+                    case_ran.extend(keys.iter().filter(ran).cloned());
                 }
                 // The engine refused the call: what the step saw is not of the function. It
                 // stays on one that the list has as public.
@@ -2561,6 +2563,37 @@ mod tests {
             let text = "w::a: no case calls it or a function that its observer watches.";
             let has_it = checked.warnings.iter().any(|w| w.starts_with(text));
             assert_eq!(has_it, warnings == 0 && grade == "declared", "{ends:?}");
+        }
+    }
+
+    /// `w::c` is private, and the engine sends no event to it: a case of a function of another
+    /// worker does not run it.
+    #[test]
+    fn a_private_target_of_an_observer_did_not_run() {
+        let (pass, fail) = ((false, None), (false, Some("the error `E`")));
+        for (ends, other, grade) in [
+            ([pass, pass], "x::saved", "confirmed"),
+            ([fail, pass], "x::saved", "declared"),
+            ([fail, pass], "x::other", "declared"),
+            ([fail, fail], "x::other", "declared"),
+        ] {
+            let checked = with_ends(&ends, |plan, run| {
+                plan.cases[1].function = other.into();
+                run.runs[1].function = other.into();
+                run.runs[1].step.snapshot = None;
+                plan.observing = vec![Observer {
+                    source: "x::saved".into(),
+                    target: "w::c".into(),
+                    file: "w.ts".into(),
+                    line: 9,
+                    args: String::new(),
+                    functions: Vec::new(),
+                }];
+            });
+            assert_eq!(entry_of(&checked, "w::c").0, grade, "{ends:?} {other}");
+            let text = "`w`: the engine refused each case of w::c";
+            let has_it = checked.warnings.iter().any(|w| w.starts_with(text));
+            assert_eq!(has_it, grade == "declared", "{:?}", checked.warnings);
         }
     }
 

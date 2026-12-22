@@ -1101,8 +1101,8 @@ pub struct CallsReader {
     ended: Option<String>,
     /// The attempts of the workers of the run that the record does not decide yet.
     attempts: BTreeMap<u64, Attempt>,
-    /// The time of the first call of each observer, by its id and its target.
-    events: BTreeMap<(String, String), u64>,
+    /// The time of the first call of each observer, and how many, by its id and its target.
+    events: BTreeMap<(String, String), (u64, u64)>,
     /// The calls of a [`Self::read`] that did not end.
     unread: Vec<RecordedCall>,
 }
@@ -1113,7 +1113,9 @@ struct ListedObserver {
     id: String,
     target: ListedTarget,
     created_at_ms: u64,
-    /// Its calls that failed, by reason.
+    /// Its calls until now.
+    fires: u64,
+    /// The ones that failed, by reason.
     activation_failures: BTreeMap<String, u64>,
 }
 
@@ -1264,7 +1266,7 @@ impl CallsReader {
         for call in &calls {
             if let Some(observer) = &call.observer {
                 let key = (observer.clone(), call.function_id.clone());
-                self.events.entry(key).or_insert(call.at_ms);
+                self.events.entry(key).or_insert((call.at_ms, 0)).1 += 1;
             }
         }
         calls
@@ -1286,12 +1288,12 @@ impl CallsReader {
 
     fn ended_events(&mut self, listed: &[ListedObserver]) {
         let mut out = BTreeMap::new();
-        for ((id, target), &first) in &self.events {
+        for ((id, target), &(first, calls)) in &self.events {
             // A new observer can have the id of an old one, and has none of its failures.
             let mut same = listed
                 .iter()
                 .filter(|o| o.id == *id && o.target.function_id == *target);
-            if !same.any(|o| o.created_at_ms <= first) {
+            if !same.any(|o| o.created_at_ms <= first && o.fires >= calls) {
                 out.insert(target.clone(), EVENT_LOST.to_string());
             }
         }
@@ -2511,15 +2513,16 @@ mod tests {
     fn a_failed_call_of_an_observer_is_kept_for_its_target() {
         let failed = "a call of its observer failed with `TARGET_ERROR`";
         for (listed, why) in [
-            (json!([["o", "w::f", 5, {}]]), None),
+            (json!([["o", "w::f", 5, 2, {}]]), None),
             (
-                json!([["o", "w::f", 5, { "TARGET_ERROR": 1 }]]),
+                json!([["o", "w::f", 5, 2, { "TARGET_ERROR": 1 }]]),
                 Some(failed),
             ),
-            // Made after the first call: another observer with the same id.
-            (json!([["o", "w::f", 6, {}]]), Some(EVENT_LOST)),
-            (json!([["o", "w::g", 5, {}]]), Some(EVENT_LOST)),
-            (json!([["p", "w::f", 5, {}]]), Some(EVENT_LOST)),
+            // Another observer with the same id: made after the first call, or with fewer calls.
+            (json!([["o", "w::f", 6, 2, {}]]), Some(EVENT_LOST)),
+            (json!([["o", "w::f", 5, 1, {}]]), Some(EVENT_LOST)),
+            (json!([["o", "w::g", 5, 2, {}]]), Some(EVENT_LOST)),
+            (json!([["p", "w::f", 5, 2, {}]]), Some(EVENT_LOST)),
             (json!([]), Some(EVENT_LOST)),
         ] {
             let mut reader = CallsReader::new();
@@ -2536,7 +2539,7 @@ mod tests {
             let observers = listed.as_array().expect("a list").iter().map(|o| {
                 from_value(json!({
                     "id": o[0], "target": { "function_id": o[1], "namespace": "default" },
-                    "created_at_ms": o[2], "activation_failures": o[3], "state": "active",
+                    "created_at_ms": o[2], "fires": o[3], "activation_failures": o[4], "state": "active",
                 }))
                 .expect("an observer")
             });
