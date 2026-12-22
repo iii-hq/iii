@@ -214,7 +214,7 @@ fn minimal_config_for_builder_tests() -> (iii::workers::config::EngineConfig, te
 #[tokio::test]
 async fn engine_config_binds_the_mandatory_router_on_build() {
     use iii::EngineBuilder;
-    use iii::engine::EngineTrait;
+    use iii::engine::{Cause, EngineTrait};
     use iii::workers::sandbox::config::SandboxRouterConfig;
     use serde_json::json;
 
@@ -231,7 +231,7 @@ async fn engine_config_binds_the_mandatory_router_on_build() {
     assert_eq!(
         builder
             .engine()
-            .call("sandbox::adapter::info", json!({}))
+            .call(Cause::unknown(), "sandbox::adapter::info", json!({}))
             .await
             .unwrap(),
         Some(

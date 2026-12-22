@@ -29,7 +29,7 @@ use crate::{
     engine::{Engine, EngineTrait, RegisterFunctionRequest},
     function::{FunctionHandler, FunctionResult, HandlerFn},
     protocol::ErrorBody,
-    workers::traits::Worker,
+    workers::{calls_record::Why, traits::Worker},
 };
 
 /// How long a missing op may take to (re)register before the router answers.
@@ -145,7 +145,13 @@ impl SandboxRouter {
         // error unless the op dropped since (a disconnect racing this call).
         match self
             .engine
-            .call_value_with_metadata_ns(&b.namespace, &target, input, metadata)
+            .call_value_with_metadata_ns(
+                self.engine.cause_of_invocation(Why::Sandbox),
+                &b.namespace,
+                &target,
+                input,
+                metadata,
+            )
             .await
         {
             Ok(v) => FunctionResult::Success(v),
@@ -199,6 +205,7 @@ impl SandboxRouter {
         let reply = self
             .engine
             .call_value_with_metadata_ns(
+                self.engine.cause_of_invocation(Why::Sandbox),
                 &b.namespace,
                 &adapter_function_id(&b.adapter, ADAPTER_INFO_SUFFIX),
                 json!({}),

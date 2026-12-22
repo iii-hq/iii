@@ -127,7 +127,11 @@ impl Fixture {
 
     async fn trigger(&mut self, payload: Value) {
         let engine = self.engine.clone();
-        let source = tokio::spawn(async move { engine.call(SOURCE, payload).await });
+        let source = tokio::spawn(async move {
+            engine
+                .call(crate::engine::Cause::unknown(), SOURCE, payload)
+                .await
+        });
         let (id, _, _) = next_delivery(&mut self.host_rx, None).await;
         self.engine
             .router_msg(&self.host, &reply(SOURCE, id, None))

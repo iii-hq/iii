@@ -250,6 +250,9 @@ The door runs only a payload that a trusted key signed for its role (`jail`: `ii
 | `enforced` | `confirmed`, from a trusted package, and its worker runs under a live seal now. | A worker that does more than it declares: the boundary refuses it. |
 | `proven` | Reserved. No function reaches it. | A tier that requires `proven` admits no function. |
 
+A worker whose author hides on purpose what it does can get `confirmed`: it can act in the check in
+one way and later in another. Use a seal (`enforced`) for a worker that you do not trust.
+
 ### Limits of the detection
 
 | Limit | Effect |
@@ -263,7 +266,7 @@ The door runs only a payload that a trusted key signed for its role (`jail`: `ii
 | A local dependency of a Go, JavaScript or Python worker | The scan reads it in the bounds of a Rust path dependency: in the repository of the worker, at most 64. One that it cannot read makes each function of the worker `unknown`. Its lines are not in the coverage. |
 | A Rust path dependency (a crate of `../crates`) out of the repository of the worker | The scan does not read it, and each function of the worker is `unknown`. |
 | A function that the scan did not find, or whose handler it cannot read; or a function with a line that did not run, in a worker with no effect type or with no item for it | `unknown`, with an ERROR of the function. The check gives no `declared` to code that it did not read. See [The functions of the source](./fx-check#the-functions-of-the-source). |
-| A connection that a worker opens only at its start, and that its functions use later | It is not in `interface.json`, which lists the effects of functions. A tier with a restricted `connects` list does not see it: the tier only requires that the function is `confirmed`. A sealed worker cannot open it, because the seal reads only the effects of the functions: `state` with the `redis` adapter does not work sealed. |
+| A connection, a pipe or a channel that a worker opens only at its start, and that its functions use later | It is not in `interface.json`, which lists the effects of functions. A tier with a restricted `connects` list does not see it: the tier only requires that the function is `confirmed`. A sealed worker cannot open it, because the seal reads only the effects of the functions: `state` with the `redis` adapter does not work sealed. |
 | A Rust function that the code keeps in a field, a part of an enum or a `static`, when the scan cannot tell each value of it | Each function of the worker whose code calls or reads the place is `unknown`, also when no value has an effect: a callback that each request sets, a table that the code fills at run time. |
 | A function in a value of a type of another crate (`client: Client`), when the scan does not see that function go in the value | The effects of that function are not in `interface.json`, unless a case runs them. The check gives no ERROR. |
 | A Rust call of a trait function by its path (`T::put(&k)`, `<K as Store>::put(&k)`), a call through a type alias (`type Q = K; Q::make()`), the code in a `macro_rules!` of the worker or that a macro makes (`thread_local!`, `lazy_static!`), and the name of a function in a macro with no call (`vec![save]`) | The scan does not follow it, and the check gives no ERROR. A method call (`k.put()`) and a call by the name of the type (`K::make()`) are followed. |

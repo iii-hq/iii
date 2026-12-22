@@ -110,7 +110,12 @@ async fn the_envelope_carries_the_call_metadata_unchanged() {
     .await;
 
     let out = engine
-        .call_with_metadata("test::src", json!({ "n": 1 }), Some(call_metadata()))
+        .call_with_metadata(
+            crate::engine::Cause::unknown(),
+            "test::src",
+            json!({ "n": 1 }),
+            Some(call_metadata()),
+        )
         .await;
     assert_eq!(out.unwrap(), Some(json!({ "n": 1 })));
     let payload = test_support::next(&mut sink).await;
@@ -122,7 +127,12 @@ async fn the_envelope_carries_the_call_metadata_unchanged() {
 
     // A call without metadata: the field is left out, not `null`.
     engine
-        .call_with_metadata("test::src", json!({ "n": 2 }), None)
+        .call_with_metadata(
+            crate::engine::Cause::unknown(),
+            "test::src",
+            json!({ "n": 2 }),
+            None,
+        )
         .await
         .unwrap();
     let payload = test_support::next(&mut sink).await;
@@ -149,7 +159,12 @@ async fn every_observer_capturing_metadata_receives_identical_metadata() {
     observe(&engine, "obs-plain", "test::dst", vec![Capture::Input]).await;
 
     engine
-        .call_with_metadata("test::src", json!({ "n": 1 }), Some(call_metadata()))
+        .call_with_metadata(
+            crate::engine::Cause::unknown(),
+            "test::src",
+            json!({ "n": 1 }),
+            Some(call_metadata()),
+        )
         .await
         .unwrap();
     let mut got = std::collections::BTreeMap::new();

@@ -383,6 +383,7 @@ async fn the_worker_turns_the_record_on_and_its_functions_answer() {
 
     let set = engine
         .call(
+            crate::engine::Cause::unknown(),
             "engine::calls::set",
             json!({ "mocks": [{ "function_id": "orders::get", "response": { "result": 1 } }] }),
         )
@@ -395,6 +396,7 @@ async fn the_worker_turns_the_record_on_and_its_functions_answer() {
 
     let refused = engine
         .call(
+            crate::engine::Cause::unknown(),
             "engine::calls::set",
             json!({ "mocks": [{ "function": "orders::get" }] }),
         )
@@ -407,7 +409,11 @@ async fn the_worker_turns_the_record_on_and_its_functions_answer() {
     );
 
     let events = engine
-        .call("engine::calls::events", json!({ "after": 0 }))
+        .call(
+            crate::engine::Cause::unknown(),
+            "engine::calls::events",
+            json!({ "after": 0 }),
+        )
         .await
         .expect("engine::calls::events");
     assert_eq!(events, Some(json!({ "events": [], "next": 0 })));

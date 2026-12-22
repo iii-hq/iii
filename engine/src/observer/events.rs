@@ -590,7 +590,13 @@ mod tests {
             json!({ "event": "worker_metadata_updated", "worker_id": "w-1" })
         );
 
-        let refused = engine.call(ON_WORKERS_CHANGED, json!({})).await;
+        let refused = engine
+            .call(
+                crate::engine::Cause::unknown(),
+                ON_WORKERS_CHANGED,
+                json!({}),
+            )
+            .await;
         assert_eq!(refused.unwrap_err().code, "FORBIDDEN");
         assert_eq!(
             engine.observers.evaluated(),

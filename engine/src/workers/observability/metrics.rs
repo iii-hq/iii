@@ -1492,7 +1492,7 @@ pub fn get_worker_metrics_from_storage(worker_id: &str) -> Option<WorkerMetrics>
 // =============================================================================
 
 use super::config::{AlertAction, AlertRule};
-use crate::engine::EngineTrait;
+use crate::engine::{Cause, EngineTrait};
 use std::collections::HashMap;
 
 /// State for a single alert
@@ -1948,7 +1948,7 @@ impl AlertManager {
                     });
 
                     tokio::spawn(async move {
-                        match engine.call(&function_id, payload).await {
+                        match engine.call(Cause::unknown(), &function_id, payload).await {
                             Ok(_) => {
                                 tracing::debug!(
                                     function_id = %function_id,

@@ -224,7 +224,8 @@ async fn denied_worker_admission_preserves_the_serving_connection() {
         assert_eq!(rejection.unwrap()["code"], "FORBIDDEN");
         assert!(closed);
     }
-    let call = engine.call_with_metadata_ns("orders", id, json!({}), None);
+    let call =
+        engine.call_with_metadata_ns(iii::engine::Cause::unknown(), "orders", id, json!({}), None);
     let serve = async {
         while let Some(Ok(WsMessage::Text(text))) = current.next().await {
             let msg: Value = serde_json::from_str(&text).unwrap();

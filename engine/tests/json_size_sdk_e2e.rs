@@ -402,7 +402,11 @@ async fn worker_ids(engine: &TestEngine) -> Vec<String> {
     let response = engine
         .builder
         .engine()
-        .call("engine::workers::list", json!({}))
+        .call(
+            iii::engine::Cause::unknown(),
+            "engine::workers::list",
+            json!({}),
+        )
         .await
         .unwrap()
         .unwrap();

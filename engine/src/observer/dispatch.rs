@@ -3623,7 +3623,14 @@ mod tests {
         test_support::observe_request(&engine, &worker, request).await;
 
         for n in 1..=2 {
-            engine.call("test::src", json!({ "n": n })).await.unwrap();
+            engine
+                .call(
+                    crate::engine::Cause::unknown(),
+                    "test::src",
+                    json!({ "n": n }),
+                )
+                .await
+                .unwrap();
         }
         let delivered = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
             .await
@@ -4325,7 +4332,14 @@ mod tests {
             test_support::observe_request(&engine, &worker, request).await;
         }
         for n in 1..=2 {
-            engine.call("test::src", json!({ "n": n })).await.unwrap();
+            engine
+                .call(
+                    crate::engine::Cause::unknown(),
+                    "test::src",
+                    json!({ "n": n }),
+                )
+                .await
+                .unwrap();
         }
         // Each observer runs the first event and queues the second.
         until(|| {
@@ -4361,7 +4375,14 @@ mod tests {
         request.max_in_flight = Some(1);
         test_support::observe_request(&engine, &worker, request).await;
         for n in 0..200 {
-            engine.call("test::src", json!({ "n": n })).await.unwrap();
+            engine
+                .call(
+                    crate::engine::Cause::unknown(),
+                    "test::src",
+                    json!({ "n": n }),
+                )
+                .await
+                .unwrap();
         }
         until(|| engine.observers.in_flight("obs") == Some((1, 199))).await;
         let observer = engine.observers.get("obs").unwrap();
@@ -4410,7 +4431,10 @@ mod tests {
                 };
                 for n in 0..50u64 {
                     let body = json!({ "caller": caller, "n": n });
-                    engine.call(function, body).await.unwrap();
+                    engine
+                        .call(crate::engine::Cause::unknown(), function, body)
+                        .await
+                        .unwrap();
                 }
             });
         }
@@ -4643,7 +4667,14 @@ mod tests {
             test_support::observe_request(&engine, &worker, request).await;
         }
         for n in 1..=2 {
-            engine.call("test::src", json!({ "n": n })).await.unwrap();
+            engine
+                .call(
+                    crate::engine::Cause::unknown(),
+                    "test::src",
+                    json!({ "n": n }),
+                )
+                .await
+                .unwrap();
         }
         until(|| {
             ["a", "b"]
@@ -4683,7 +4714,14 @@ mod tests {
         // The first runs, the second queues: the budget is then made room
         // for two events like it.
         for n in 0..2 {
-            engine.call("test::src", json!({ "n": n })).await.unwrap();
+            engine
+                .call(
+                    crate::engine::Cause::unknown(),
+                    "test::src",
+                    json!({ "n": n }),
+                )
+                .await
+                .unwrap();
         }
         until(|| engine.observers.in_flight("obs") == Some((1, 1))).await;
         let cost = {
@@ -4698,7 +4736,14 @@ mod tests {
             .limit
             .store(limit, Ordering::SeqCst);
         for n in 2..6 {
-            engine.call("test::src", json!({ "n": n })).await.unwrap();
+            engine
+                .call(
+                    crate::engine::Cause::unknown(),
+                    "test::src",
+                    json!({ "n": n }),
+                )
+                .await
+                .unwrap();
         }
         until(|| engine.observers.evaluated() >= 6).await;
         assert_eq!(engine.observers.in_flight("obs"), Some((1, 2)));

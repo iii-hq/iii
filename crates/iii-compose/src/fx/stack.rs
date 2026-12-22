@@ -876,6 +876,7 @@ pub enum CallEvent {
     Call(RecordedCall),
     Attempt(Attempt),
     Denied(Denied),
+    Made(Made),
     Deliver(Delivery),
     Unrouted(Unrouted),
     Rejected(Rejected),
@@ -1014,14 +1015,37 @@ pub struct Caller {
     pub function_id: Option<String>,
 }
 
-/// A worker sent a call through an observer. The engine writes it before it looks for the
-/// observer, and says in a [`RecordedCall`] or a [`Denied`] what came of it.
+/// A worker sent a call through an observer, or a message for which the engine calls a function
+/// (`why`). The engine writes it before it looks for the observer or the function, and says in a
+/// [`RecordedCall`], a [`Made`] or a [`Denied`] what came of it.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Attempt {
     pub attempt: u64,
-    pub observer: String,
+    #[serde(default)]
+    pub observer: Option<String>,
+    #[serde(default)]
+    pub why: Option<String>,
     /// `function_id` is the word of the worker's SDK.
     pub caller: Caller,
+}
+
+/// The engine itself called a function of a worker, or one that nobody has: the queue provider
+/// for an `enqueue`, a hook.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Made {
+    pub function_id: String,
+    #[serde(default)]
+    pub namespace: String,
+    #[serde(default)]
+    pub host: Option<Host>,
+    /// Why the engine called it. For the text only.
+    #[serde(default)]
+    pub why: String,
+    /// For whom. None: the engine does not know.
+    #[serde(default)]
+    pub caller: Option<Caller>,
+    #[serde(default)]
+    pub attempt: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -1156,13 +1180,17 @@ impl CallsReader {
                         self.attempts.insert(row.attempt, row.caller);
                     }
                     Some(Proof::CheckToken) => {}
-                    None => self.stranger(row.caller.worker, row.observer, false),
+                    None => {
+                        let what = row.observer.or(row.why).unwrap_or_default();
+                        self.stranger(row.caller.worker, what, false);
+                    }
                 },
                 CallEvent::Denied(row) => {
                     if let Some(caller) = self.attempts.remove(&row.attempt) {
                         self.through(caller, Did::Denied { code: row.code });
                     }
                 }
+                CallEvent::Made(made) => calls.extend(self.made(made)),
                 CallEvent::Deliver(delivery) if delivery.observing.proof.is_none() => {
                     self.stranger(delivery.observing.worker, delivery.function_id, false);
                 }
@@ -1220,6 +1248,50 @@ impl CallsReader {
             let caller = known.unwrap_or_else(|| call.caller.clone());
             self.through(caller, Did::Undecided);
         }
+    }
+
+    /// A call that the engine made for a worker of the run is a call of that worker, as a direct
+    /// one. When the record does not say for whom, or not in which case the worker asked for it,
+    /// it can be of each function.
+    fn made(&mut self, made: Made) -> Option<RecordedCall> {
+        if let Some(attempt) = made.attempt {
+            self.attempts.remove(&attempt);
+        }
+        let proof = made.caller.as_ref().map(|by| by.proof);
+        match (proof, made.attempt) {
+            // The check itself.
+            (Some(Some(Proof::CheckToken)), _) => return None,
+            (Some(None), _) => {
+                let worker = made.caller.map(|by| by.worker).unwrap_or_default();
+                self.stranger(worker, made.function_id, false);
+                return None;
+            }
+            (Some(Some(Proof::RunToken)), Some(_)) => {}
+            (None, _) | (_, None) => {
+                self.refusals.add_act(Act {
+                    did: Did::Made { why: made.why },
+                    worker: made
+                        .caller
+                        .as_ref()
+                        .map(|by| by.worker.clone())
+                        .unwrap_or_default(),
+                    function_id: made.function_id.clone(),
+                    during: self.during.clone(),
+                    after: self.ended.clone().filter(|_| self.during.is_none()),
+                });
+            }
+        }
+        Some(RecordedCall {
+            function_id: made.function_id,
+            namespace: made.namespace,
+            host: made.host,
+            payload: PayloadNames::default(),
+            caller: made.caller?,
+            observer: None,
+            observing: None,
+            attempt: None,
+            mock: None,
+        })
     }
 
     /// The attempts that the record does not decide until now. What it says later is in another
@@ -2167,6 +2239,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The engine calls the queue provider for a worker that enqueues: a call of that worker, as
+    /// a direct one, also when nobody has the provider. With no known worker, or no message of
+    /// it, it is an act that lowers each function.
+    #[test]
+    fn a_call_that_the_engine_makes_is_one_of_the_worker_behind_it() {
+        let provider = "engine::queue::enqueue";
+        let by =
+            |proof: Option<&str>| json!({ "worker": "w", "proof": proof, "function_id": "w::go" });
+        let attempt = json!({ "kind": "attempt", "attempt": 1, "why": "enqueue",
+            "caller": by(Some("run-token")) });
+        let made = |host: Value, caller: Value, attempt: Option<u64>| {
+            json!({ "kind": "made", "function_id": provider, "namespace": "default", "host": host,
+                    "why": "enqueue", "caller": caller, "attempt": attempt })
+        };
+        let of = |rows: Value| {
+            let mut reader = CallsReader::new();
+            reader.during(Some("w::go"));
+            let calls = reader.take(page_of(rows));
+            reader.during(None);
+            let parts = calls_of(
+                "w",
+                &calls,
+                |id| reader.is_worker_function(id),
+                &FunctionMocks::default(),
+            );
+            let acts = &reader.refusals().acts;
+            let acts: Vec<Did> = acts.iter().map(|act| act.did.clone()).collect();
+            (parts, acts, reader.refusals().strangers.len())
+        };
+        let run = || by(Some("run-token"));
+        let queue = json!({ "worker": "queue" });
+
+        let (parts, acts, _) = of(json!([attempt, made(queue.clone(), run(), Some(1))]));
+        assert_eq!(parts.not_own, [provider]);
+        assert_eq!(parts.called_by[0].caller_function.as_deref(), Some("w::go"));
+        assert!(acts.is_empty());
+
+        let (parts, acts, _) = of(json!([attempt, made(Value::Null, run(), Some(1))]));
+        let [call] = &parts.engine[..] else {
+            panic!("one call: {parts:?}")
+        };
+        assert_eq!((call.function_id.as_str(), call.nobody), (provider, true));
+        assert_eq!(call.caller_function.as_deref(), Some("w::go"));
+        assert!(acts.is_empty());
+
+        // The second row never comes.
+        assert_eq!(of(json!([attempt])).1, [Did::Undecided]);
+        let unknown = [Did::Made {
+            why: "enqueue".into(),
+        }];
+        let (parts, acts, _) = of(json!([made(queue.clone(), Value::Null, None)]));
+        assert_eq!((parts, &acts[..]), (CallParts::default(), &unknown[..]));
+        let (parts, acts, _) = of(json!([made(queue.clone(), run(), None)]));
+        assert_eq!((parts.not_own.len(), &acts[..]), (1, &unknown[..]));
+
+        // The check itself, and a connection that no token explains.
+        let check = by(Some("check-token"));
+        let (parts, acts, _) = of(json!([made(queue.clone(), check, None)]));
+        assert_eq!((parts, acts.len()), (CallParts::default(), 0));
+        assert_eq!(of(json!([made(queue, by(None), Some(1))])).2, 1);
     }
 
     /// The second row can come after the read of the first one: the read waits for it, and not

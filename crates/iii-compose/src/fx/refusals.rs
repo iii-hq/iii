@@ -20,7 +20,8 @@
 //!  an HTTP function ─────────────────────────────────► ERROR of that function
 //!  any other closed call or observer ────────────────► warning, at most `declared`
 //!  a call through an observer that the engine refused,
-//!  or that the record does not explain ──────────────► warning, at most `declared`
+//!  or that the record does not explain; a call that
+//!  the engine made, with no known worker behind it ──► warning, at most `declared`
 //!  a registration, a release, or an observer that the
 //!  code does not show, while the cases run ──────────► warning, at most `declared`
 //!  a row of a kind that this check does not know ────► ERROR, each function `unknown`
@@ -129,8 +130,11 @@ pub enum Did {
     Observed { target: String },
     /// It called through an observer, and the engine refused it.
     Denied { code: String },
-    /// It called through an observer, and the record does not say what came of it.
+    /// It called through an observer or a queue, and the record does not say what came of it.
     Undecided,
+    /// The engine itself called the function, and the record does not say for which worker, or
+    /// not when that one asked for it.
+    Made { why: String },
 }
 
 impl Did {
@@ -661,7 +665,8 @@ fn acts_of(
 ) -> Vec<(String, BTreeSet<String>)> {
     let mut kinds: BTreeMap<&str, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
     // The observer can be one of the target: who sent the undecided call does not matter.
-    let of_target = |act: &&Act| act.worker == target || act.did == Did::Undecided;
+    let of_target =
+        |act: &&Act| act.worker == target || matches!(act.did, Did::Undecided | Did::Made { .. });
     for act in acts.iter().filter(of_target) {
         let function = &act.function_id;
         let during = act.during.as_ref();
@@ -691,9 +696,14 @@ fn acts_of(
                 format!("{} ({code})", by()),
             ),
             Did::Undecided => (
-                "or another worker called through an observer, and the record of the engine does \
-                 not say what the call was",
+                "or another worker called through an observer or a queue, and the record of the \
+                 engine does not say what the call was",
                 by(),
+            ),
+            Did::Made { why } => (
+                "or another worker made the engine call a function, and the record of the engine \
+                 does not say which one or when",
+                format!("{} ({why})", shown(function)),
             ),
         };
         let (ids, names) = kinds.entry(text).or_default();
@@ -1217,6 +1227,17 @@ mod tests {
         assert_eq!(lowered(denied(), "stock", "stock::f"), [""; 0]);
         assert_eq!(lowered(Did::Undecided, "orders", list), [create, list]);
         assert_eq!(lowered(Did::Undecided, "stock", ""), [create, list]);
+        let made = |worker: &str| {
+            lowered(
+                Did::Made {
+                    why: "stream".into(),
+                },
+                worker,
+                create,
+            )
+        };
+        assert_eq!(made("orders"), [create, list]);
+        assert_eq!(made(""), [create, list]);
     }
 
     /// The same observer on a line that did not run until then explains nothing.

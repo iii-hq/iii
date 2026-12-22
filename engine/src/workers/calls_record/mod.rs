@@ -15,9 +15,9 @@
 //! - `engine::calls::events` reads the record: each function a worker
 //!   registers or releases, each observer it makes, each call a worker makes
 //!   and whether the engine refused it as a call of a private function or
-//!   through an observer, each call the engine makes for an observer, and
-//!   each registration the engine refuses. On the engine of an `fx::check`, also each call that is closed to
-//!   its workers.
+//!   through an observer, each call the engine makes for an observer or by
+//!   itself, and each registration the engine refuses. On the engine of an
+//!   `fx::check`, also each call that is closed to its workers.
 
 use std::{
     collections::VecDeque,
@@ -71,11 +71,13 @@ pub enum CallEvent {
     Observe(Observed),
     /// A worker called a function, or a call through an observer goes to its target.
     Call(Call),
-    /// A worker sent a call through an observer. The `call` or the `denied` event with the same
-    /// `attempt` says what came of it.
+    /// A worker sent a call through an observer, or something for which the engine calls a
+    /// function. The `call`, `made` or `denied` event with the same `attempt` says what came of it.
     Attempt(Attempt),
-    /// The engine refused a call through an observer.
+    /// The engine refused a call through an observer, or did not make the call.
     Denied(Denied),
+    /// The engine itself called a function of a worker, or one that nobody has.
+    Made(Made),
     /// The engine called the target of an observer.
     Deliver(Delivered),
     /// The engine refused a call of a private function: no function got it.
@@ -229,21 +231,25 @@ pub struct Caller {
     pub invocation_id: Option<String>,
 }
 
-/// The engine writes it when it reads the message, before it looks for the observer. So a worker
-/// cannot send one that the record does not have, whatever it sends next.
+/// The engine writes it when it reads the message, before it looks for the observer or the
+/// function. So a worker cannot send one that the record does not have, whatever it sends next.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Attempt {
     /// Milliseconds since the Unix epoch.
     pub at_ms: u64,
     /// The number of the attempt, which the engine gives.
     pub attempt: u64,
-    /// The id of the observer, as the message has it. Maybe no observer has it.
-    pub observer: String,
+    /// The id of the observer, as the message has it. Maybe no observer has it. Absent: the
+    /// engine makes the call, and `why` says for what.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<Why>,
     /// `function_id` is the word of the worker's SDK here.
     pub caller: Caller,
 }
 
-/// Written at the place that refuses. An attempt with no `call` and no `denied` event is one
+/// Written at the place that refuses. An attempt with no `call`, `made` or `denied` event is one
 /// that the engine did not decide.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Denied {
@@ -252,6 +258,78 @@ pub struct Denied {
     pub attempt: u64,
     /// The code of the refusal, such as `OBSERVER_NOT_ACTIVE`.
     pub code: String,
+}
+
+/// Why the engine itself calls a function.
+///
+/// In a check only [`Why::Enqueue`] reaches a function of a worker. Its engine has no other
+/// worker than `iii-worker-manager` with no `rbac` and no middleware, `iii-calls-record` and the
+/// sandbox router (`engine_spec` of `iii-compose`), its sealed listener has no hook and no
+/// middleware (`sealed_config`), and it refuses `sandbox::*` to the workers. The rest is for the
+/// day when that changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum Why {
+    /// A call with the action `enqueue`: the engine calls the queue provider.
+    Enqueue,
+    /// A call that goes to the middleware of its listener.
+    Middleware,
+    /// The hook of a listener for the registration of a function.
+    RegisterHook,
+    /// The hook of a listener for the registration of an observer.
+    ObserveHook,
+    /// A `sandbox::*` function goes to its adapter.
+    Sandbox,
+    /// A `stream::*` function goes to the one of a worker for that stream.
+    Stream,
+    /// A worker of the engine calls it for no known worker, such as an alert.
+    Unknown,
+}
+
+/// Why the engine itself calls a function, and for whom. Each such call must have one: a call
+/// with no row in the record is one that a check cannot see. It is not `Default` and not an
+/// `Option`, so the compiler asks a new call for it.
+///
+/// - A worker's message is the cause: [`Engine::cause_of_message`].
+/// - The call of an engine function that runs now is: [`Engine::cause_of_invocation`].
+/// - Nobody is known: [`Cause::unknown`]. In a check it lowers each function.
+#[derive(Debug)]
+#[must_use]
+pub struct Cause {
+    pub(crate) why: Why,
+    pub(crate) caller: Option<Caller>,
+    pub(crate) attempt: Option<u64>,
+}
+
+impl Cause {
+    pub fn unknown() -> Self {
+        Self {
+            why: Why::Unknown,
+            caller: None,
+            attempt: None,
+        }
+    }
+}
+
+/// Written where the engine routes the call, before the function gets it, also when nobody has
+/// the function or the engine refuses the call there. A call of a function that the engine hosts
+/// has the event only when it has an `attempt`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Made {
+    /// Milliseconds since the Unix epoch.
+    pub at_ms: u64,
+    pub namespace: String,
+    pub function_id: String,
+    /// Who has the function. Absent: nobody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<Host>,
+    pub why: Why,
+    /// For whom the engine calls it. Absent: the engine does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<Caller>,
+    /// The `attempt` event of it. Absent: no message is the cause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u64>,
 }
 
 /// A call that a worker sent, of a private function that it does not host. The `call` event of it
@@ -557,9 +635,14 @@ impl CallRecord {
         }
     }
 
-    /// Records a call through `observer` that a worker sent, and gives its number. `None` when
-    /// the record is off.
-    pub fn attempt(&self, observer: &str, caller: impl FnOnce() -> Caller) -> Option<u64> {
+    /// Records a call through `observer` that a worker sent, or one that the engine makes for it
+    /// (`why`), and gives its number. `None` when the record is off.
+    pub fn attempt(
+        &self,
+        observer: Option<&str>,
+        why: Option<Why>,
+        caller: impl FnOnce() -> Caller,
+    ) -> Option<u64> {
         if !self.is_on() {
             return None;
         }
@@ -567,7 +650,8 @@ impl CallRecord {
         self.record(CallEvent::Attempt(Attempt {
             at_ms: now_ms(),
             attempt,
-            observer: observer.to_string(),
+            observer: observer.map(str::to_string),
+            why,
             caller: caller(),
         }));
         Some(attempt)

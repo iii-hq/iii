@@ -33,7 +33,10 @@ use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 use crate::{
     engine::Engine,
     protocol::ErrorBody,
-    workers::worker::channels::{ChannelItem, ChannelManager},
+    workers::{
+        calls_record::Why,
+        worker::channels::{ChannelItem, ChannelManager},
+    },
 };
 
 /// How long the adapter may take to register `adapter::info` after it connects.
@@ -166,8 +169,13 @@ impl Adapter<'_> {
         let id = adapter_function_id(self.name, suffix);
         let reply = tokio::time::timeout(
             timeout,
-            self.engine
-                .call_value_with_metadata_ns(self.namespace, &id, input, None),
+            self.engine.call_value_with_metadata_ns(
+                self.engine.cause_of_invocation(Why::Sandbox),
+                self.namespace,
+                &id,
+                input,
+                None,
+            ),
         )
         .await
         .map_err(|_| {

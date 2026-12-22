@@ -781,7 +781,7 @@ impl EngineBuilder {
         // and doesn't needlessly restart the worker. Done before the watcher below exists, so these
         // self-writes never trigger a reload.
         if let Some(ref path) = config_path {
-            use crate::engine::EngineTrait;
+            use crate::engine::{Cause, EngineTrait};
             use crate::workers::configuration::adapters::fs::{
                 ADAPTER_NAME, DEFAULT_DIRECTORY, FILE_EXTENSION,
             };
@@ -815,7 +815,11 @@ impl EngineBuilder {
                 }
                 let id = rw.entry.name.clone();
                 let persisted = match engine
-                    .call("configuration::get", serde_json::json!({ "id": id }))
+                    .call(
+                        Cause::unknown(),
+                        "configuration::get",
+                        serde_json::json!({ "id": id }),
+                    )
                     .await
                 {
                     Ok(Some(body)) => body.get("value").is_some_and(|v| !v.is_null()),

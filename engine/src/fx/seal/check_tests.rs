@@ -16,11 +16,11 @@ use uuid::Uuid;
 
 use super::testing::{self, TestSeal};
 use super::*;
-use crate::engine::Outbound;
+use crate::engine::{Cause, EngineTrait, Outbound};
 use crate::protocol::{FORBIDDEN, Message};
 use crate::worker_connections::WorkerConnection;
 use crate::workers::calls_record::{
-    Attempt, Call, CallEvent, Host, Proof, Refused, RefusedAction, Unrouted,
+    Attempt, Call, CallEvent, Host, Made, Proof, Refused, RefusedAction, Unrouted, Why,
 };
 use crate::workers::observability::metrics::ensure_default_meter;
 
@@ -1041,7 +1041,7 @@ async fn a_call_through_an_observer_is_in_the_record_in_each_order_of_the_frames
             let [(attempt, calls, denied)] = &rows[..] else {
                 panic!("{sent:?}: {rows:?}")
             };
-            assert_eq!(attempt.observer, "one");
+            assert_eq!(attempt.observer.as_deref(), Some("one"));
             assert_eq!(attempt.caller.worker, "orders");
             assert_eq!(attempt.caller.function_id.as_deref(), Some("orders::go"));
             assert_eq!(calls.len() + denied.len(), 1, "{sent:?}: {rows:?}");
@@ -1170,4 +1170,148 @@ async fn a_long_id_is_whole_in_the_record_of_a_refusal() {
         assert_eq!(row.id.as_deref(), Some(id));
         assert_eq!(row.caller_function_id.as_deref(), Some(id));
     }
+}
+
+const PROVIDER: &str = "engine::queue::enqueue";
+
+fn enqueue(invocation_id: Option<Uuid>, function_id: &str) -> Message {
+    let frame = json!({"type": "invokefunction", "invocation_id": invocation_id,
+        "function_id": function_id, "data": {"n": 1}, "caller": {"function_id": "orders::go"},
+        "action": {"type": "enqueue", "queue": "default"}});
+    serde_json::from_value(frame).unwrap()
+}
+
+/// The rows of the calls that the engine made itself.
+fn made(engine: &Engine) -> Vec<Made> {
+    let events = events(engine).into_iter();
+    let made = events.filter_map(|event| match event {
+        CallEvent::Made(row) => Some(row),
+        _ => None,
+    });
+    made.collect()
+}
+
+/// The engine calls the queue provider for the worker that enqueues. The record has the attempt
+/// when the engine has read the message, whoever has the function that the worker names, also
+/// when nobody waits for an answer and with no provider.
+#[tokio::test]
+async fn an_enqueue_is_a_call_of_the_queue_provider_by_the_worker() {
+    for named in ["orders::create", "stock::sink", "nobody::has"] {
+        for waits in [true, false] {
+            for provider in [true, false] {
+                let engine = engine();
+                let ((orders, _orders_rx), (stock, mut stock_rx)) = orders_and_stock(&engine).await;
+                if provider {
+                    register(&engine, &stock, PROVIDER).await;
+                }
+                got(&mut stock_rx);
+                let frame = enqueue(waits.then(Uuid::new_v4), named);
+                engine.router_msg(&orders, &frame).await.unwrap();
+
+                // The engine did not run a task since the message.
+                let events = events(&engine);
+                let Some(CallEvent::Attempt(attempt)) = events.last() else {
+                    panic!("{named}: {events:?}")
+                };
+                assert_eq!(
+                    (attempt.why, &attempt.observer),
+                    (Some(Why::Enqueue), &None)
+                );
+                assert!(made(&engine).is_empty());
+
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let rows = made(&engine);
+                let [row] = &rows[..] else {
+                    panic!("{named}: {rows:?}")
+                };
+                assert_eq!(
+                    (row.function_id.as_str(), row.why),
+                    (PROVIDER, Why::Enqueue)
+                );
+                assert_eq!(row.attempt, Some(attempt.attempt));
+                assert_eq!(row.host, provider.then(|| Host::Worker("stock".into())));
+                assert_eq!(row.caller.as_ref(), Some(&attempt.caller));
+                assert_eq!(attempt.caller.worker, "orders");
+                assert_eq!(attempt.caller.proof, Some(Proof::RunToken));
+                assert_eq!(attempt.caller.function_id.as_deref(), Some("orders::go"));
+                assert_eq!(got(&mut stock_rx), usize::from(provider));
+            }
+        }
+    }
+}
+
+/// A mock answers a direct call: the engine makes no call. An enqueue goes on, as the queue makes
+/// the call of the function later.
+#[tokio::test]
+async fn a_mocked_call_makes_no_call_of_the_engine() {
+    let engine = engine();
+    let (mut orders, (stock, mut stock_rx)) = orders_and_stock(&engine).await;
+    register(&engine, &stock, PROVIDER).await;
+    got(&mut stock_rx);
+    let mocks =
+        [PROVIDER, "stock::sink"].map(|id| json!({"function_id": id, "response": {"result": 1}}));
+    engine
+        .calls
+        .set_mocks(serde_json::from_value(json!(mocks)).unwrap());
+    let code = call(&engine, &mut orders, PROVIDER, json!({}), None).await;
+    assert_eq!((code, got(&mut stock_rx)), (None, 0));
+    assert!(made(&engine).is_empty());
+
+    let frame = enqueue(None, "stock::sink");
+    engine.router_msg(&orders.0, &frame).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!((made(&engine).len(), got(&mut stock_rx)), (1, 1));
+}
+
+/// The one place of the calls of the engine writes the row of each cause, also when the engine
+/// refuses the call there. A function that the engine hosts is no worker's.
+#[tokio::test]
+async fn a_call_of_the_engine_is_recorded_with_its_cause() {
+    let engine = engine();
+    let ((orders, _orders_rx), (stock, mut stock_rx)) = orders_and_stock(&engine).await;
+    register_as(&engine, &stock, "stock::own", json!({"private": true})).await;
+    host(&engine, "engine::hosted");
+    got(&mut stock_rx);
+    let stock_has = Some(Host::Worker("stock".into()));
+    for (id, host, out) in [
+        ("stock::sink", stock_has.clone(), 1),
+        ("stock::own", stock_has, 0),
+        ("nobody::has", None, 0),
+    ] {
+        let before = made(&engine).len();
+        let call = engine.call(Cause::unknown(), id, json!({}));
+        let _ = tokio::time::timeout(Duration::from_millis(50), call).await;
+        let rows = made(&engine);
+        let [row] = &rows[before..] else {
+            panic!("{id}: {rows:?}")
+        };
+        assert_eq!((row.function_id.as_str(), &row.host), (id, &host));
+        assert_eq!(
+            (row.why, &row.caller, row.attempt),
+            (Why::Unknown, &None, None)
+        );
+        assert_eq!(got(&mut stock_rx), out);
+    }
+    let before = made(&engine).len();
+    let call = engine.call(Cause::unknown(), "engine::hosted", json!({}));
+    let _ = tokio::time::timeout(Duration::from_millis(50), call).await;
+    assert_eq!(made(&engine).len(), before);
+
+    // An engine function that runs for a call of `orders`.
+    let ctx = crate::observer::InvocationCtx::from_connection(
+        orders.id,
+        engine.worker_registry.clone(),
+        serde_json::from_value(json!({"function_id": "orders::go"})).unwrap(),
+        None,
+    );
+    let cause = crate::observer::InvocationCtx::scope(Arc::new(ctx), async {
+        engine.cause_of_invocation(Why::Sandbox)
+    })
+    .await;
+    let caller = cause.caller.expect("the worker");
+    assert_eq!(
+        (caller.worker.as_str(), caller.function_id.as_deref()),
+        ("orders", Some("orders::go"))
+    );
+    assert!(engine.cause_of_invocation(Why::Sandbox).caller.is_none());
 }

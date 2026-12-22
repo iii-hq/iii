@@ -29,6 +29,7 @@ use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use uuid::Uuid;
 
+pub use crate::workers::calls_record::Cause;
 use crate::{
     function::{Function, FunctionHandler, FunctionResult, FunctionsRegistry},
     invocation::{InvocationHandler, http_function::HttpFunctionConfig},
@@ -44,7 +45,7 @@ use crate::{
     worker_connections::{RuntimeWorkerInfo, WorkerConnection, WorkerConnectionRegistry},
     workers::worker::rbac_session::Session,
     workers::{
-        calls_record,
+        calls_record::{self, Why},
         http_functions::HttpFunctionsWorker,
         worker::{
             WorkerManagerConfig,
@@ -380,22 +381,26 @@ where
 
 #[allow(async_fn_in_trait)]
 pub trait EngineTrait: Send + Sync {
+    /// `cause`: see [`Cause`].
     async fn call(
         &self,
+        cause: Cause,
         function_id: &str,
         input: impl Serialize + Send,
     ) -> Result<Option<Value>, ErrorBody> {
-        self.call_with_metadata(function_id, input, None).await
+        self.call_with_metadata(cause, function_id, input, None)
+            .await
     }
 
     /// Engine-orchestration call in the default namespace.
     async fn call_with_metadata(
         &self,
+        cause: Cause,
         function_id: &str,
         input: impl Serialize + Send,
         metadata: Option<Value>,
     ) -> Result<Option<Value>, ErrorBody> {
-        self.call_with_metadata_ns(DEFAULT_NAMESPACE, function_id, input, metadata)
+        self.call_with_metadata_ns(cause, DEFAULT_NAMESPACE, function_id, input, metadata)
             .await
     }
 
@@ -403,6 +408,7 @@ pub trait EngineTrait: Send + Sync {
     /// explicit `namespace`, rather than unconditionally in `default`.
     async fn call_with_metadata_ns(
         &self,
+        cause: Cause,
         namespace: &str,
         function_id: &str,
         input: impl Serialize + Send,
@@ -1219,6 +1225,75 @@ impl Engine {
         calls_record::worker_label(&self.worker_registry, worker)
     }
 
+    /// `worker` as the caller of a call in the record. `by`: what its SDK says.
+    fn recorded_caller(
+        &self,
+        worker: &WorkerConnection,
+        by: Option<&crate::protocol::Caller>,
+    ) -> calls_record::Caller {
+        calls_record::Caller {
+            worker: self.worker_label(worker),
+            proof: calls_record::proof_of(worker),
+            function_id: by.and_then(|by| by.function_id.clone()),
+            invocation_id: by.and_then(|by| by.invocation_id.clone()),
+        }
+    }
+
+    /// The cause of a call that the engine makes for a message of `worker`. The record has the
+    /// attempt from here on: ask for it before the call goes to a task of its own.
+    pub(crate) fn cause_of_message(
+        &self,
+        why: Why,
+        worker: &WorkerConnection,
+        by: Option<&crate::protocol::Caller>,
+    ) -> Cause {
+        let caller = self.calls.is_on().then(|| self.recorded_caller(worker, by));
+        let attempt = caller
+            .as_ref()
+            .and_then(|caller| self.calls.attempt(None, Some(why), || caller.clone()));
+        Cause {
+            why,
+            caller,
+            attempt,
+        }
+    }
+
+    /// The cause of a call that an engine function makes for the call of it that runs now. With
+    /// no worker behind that one, or out of its task: nobody is known.
+    pub(crate) fn cause_of_invocation(&self, why: Why) -> Cause {
+        let ctx = crate::observer::InvocationCtx::current().filter(|_| self.calls.is_on());
+        let caller = ctx.as_ref().and_then(|ctx| {
+            let worker = self.worker_registry.get_worker(&ctx.connection_id()?)?;
+            Some(self.recorded_caller(&worker, ctx.caller()))
+        });
+        Cause {
+            why,
+            caller,
+            attempt: None,
+        }
+    }
+
+    /// Records a call that the engine itself makes, while `iii-calls-record` runs.
+    fn record_made(&self, cause: &Cause, namespace: &str, function_id: &str) {
+        if !self.calls.is_on() {
+            return;
+        }
+        let host = self.host_of(namespace, function_id);
+        if cause.attempt.is_none() && host == Some(calls_record::Host::Engine) {
+            return;
+        }
+        self.calls
+            .record(calls_record::CallEvent::Made(calls_record::Made {
+                at_ms: calls_record::now_ms(),
+                namespace: namespace.to_string(),
+                function_id: function_id.to_string(),
+                host,
+                why: cause.why,
+                caller: cause.caller.clone(),
+                attempt: cause.attempt,
+            }));
+    }
+
     /// Who has a function now, for the record.
     fn host_of(&self, namespace: &str, function_id: &str) -> Option<calls_record::Host> {
         calls_record::host_of(
@@ -1363,12 +1438,7 @@ impl Engine {
                 host: self.host_of(effective_namespace(namespace), function_id),
                 payload: data.clone(),
                 invocation_id: invocation_id.map(|id| id.to_string()),
-                caller: calls_record::Caller {
-                    worker: self.worker_label(worker),
-                    proof: calls_record::proof_of(worker),
-                    function_id: caller.and_then(|caller| caller.function_id.clone()),
-                    invocation_id: caller.and_then(|caller| caller.invocation_id.clone()),
-                },
+                caller: self.recorded_caller(worker, caller),
                 observer: None,
                 observing: None,
                 attempt: None,
@@ -2571,15 +2641,9 @@ impl Engine {
             } => {
                 // First, so nothing that is looked up later takes it out of the record.
                 let attempt = activation.as_ref().and_then(|activation| {
-                    self.calls
-                        .attempt(&activation.observer_id, || calls_record::Caller {
-                            worker: self.worker_label(worker),
-                            proof: calls_record::proof_of(worker),
-                            function_id: caller.as_deref().and_then(|by| by.function_id.clone()),
-                            invocation_id: caller
-                                .as_deref()
-                                .and_then(|by| by.invocation_id.clone()),
-                        })
+                    self.calls.attempt(Some(&activation.observer_id), None, || {
+                        self.recorded_caller(worker, caller.as_deref())
+                    })
                 });
                 // A restricted child is tied to the executor of its parent, not to the
                 // target namespace requested by this frame. Never infer it from tracing.
@@ -2964,10 +3028,13 @@ impl Engine {
                         let traceparent = traceparent.clone();
                         let baggage = baggage.clone();
                         let middleware_metadata = metadata.clone();
+                        let cause =
+                            self.cause_of_message(Why::Middleware, worker, caller.as_deref());
 
                         tokio::spawn(async move {
                             let response = match engine
                                 .call_value_with_metadata_ns(
+                                    cause,
                                     &ns,
                                     &middleware_id,
                                     middleware_input,
@@ -3049,6 +3116,7 @@ impl Engine {
                         let function_id = function_id.to_string();
                         let queue = queue.to_string();
                         let message_receipt_id = Uuid::new_v4().to_string();
+                        let cause = self.cause_of_message(Why::Enqueue, &worker, caller.as_deref());
                         let data = data.clone();
                         // Capture the invoke's namespace so the queue provider
                         // enqueues (and the consumer later resolves) the target
@@ -3106,8 +3174,10 @@ impl Engine {
                                 // wrong namespace, so fail before invoking it.
                                 let result = if !has_target_provider && has_legacy_default_provider
                                 {
+                                    const CODE: &str = "queue_provider_namespace_unsupported";
+                                    engine.calls.denied(cause.attempt, CODE);
                                     Err(ErrorBody::new(
-                                        "queue_provider_namespace_unsupported",
+                                        CODE,
                                         format!(
                                             "The queue provider in `{DEFAULT_NAMESPACE}` cannot \
                                              enqueue functions in namespace `{target_namespace}`. \
@@ -3133,6 +3203,7 @@ impl Engine {
                                     }
                                     engine
                                         .call_value_with_metadata_ns(
+                                            cause,
                                             &target_namespace,
                                             ENQUEUE_PROVIDER_FUNCTION_ID,
                                             enqueue_input,
@@ -3549,6 +3620,7 @@ impl Engine {
                         }
                         match self
                             .call_value_with_metadata_ns(
+                                self.cause_of_message(Why::RegisterHook, worker, None),
                                 DEFAULT_NAMESPACE,
                                 hook_fn_id,
                                 hook_input,
@@ -4347,20 +4419,27 @@ impl Engine {
     }
 
     // Callers that already own a JSON value do not need to serialize its tree again.
+    /// Each call that the engine itself makes goes through here, and `cause` puts it in the
+    /// record. No mock answers it.
     pub(crate) async fn call_value_with_metadata_ns(
         &self,
+        cause: Cause,
         namespace: &str,
         function_id: &str,
         input: Value,
         metadata: Option<Arc<Value>>,
     ) -> Result<Option<Value>, ErrorBody> {
-        let function = self.internal_function_handler(namespace, function_id)?;
+        let made = |_: Option<&ErrorBody>| self.record_made(&cause, namespace, function_id);
+        let function = self
+            .internal_function_handler(namespace, function_id)
+            .inspect_err(|error| made(Some(error)))?;
         self.call_handler_with_metadata(
             namespace,
             function_id.to_owned(),
             function,
             input,
             metadata,
+            &made,
         )
         .await
     }
@@ -4399,6 +4478,7 @@ impl Engine {
         function: Arc<crate::function::HandlerFn>,
         input: Value,
         metadata: Option<Arc<Value>>,
+        routed: crate::invocation::Routed<'a>,
     ) -> impl Future<Output = Result<Option<Value>, ErrorBody>> + Send + 'a {
         // Use the current tracing context to preserve parent-child links.
         let ctx = tracing::Span::current().context();
@@ -4427,7 +4507,10 @@ impl Engine {
             match checked {
                 Ok(Some(path)) => invocation_ctx = invocation_ctx.with_fx_path(path, namespace),
                 Ok(None) => (),
-                Err(error) => return std::future::ready(Err(error)).left_future(),
+                Err(error) => {
+                    routed(Some(&error));
+                    return std::future::ready(Err(error)).left_future();
+                }
             }
         }
 
@@ -4443,7 +4526,7 @@ impl Engine {
             None,
             metadata,
             invocation_ctx,
-            None,
+            Some(routed),
         );
         // Adapt the existing future without an extra async frame for its arguments.
         invocation
@@ -5847,6 +5930,7 @@ impl EngineTrait for Engine {
     /// and middleware pass [`DEFAULT_NAMESPACE`] (via `call_with_metadata`).
     async fn call_with_metadata_ns(
         &self,
+        cause: Cause,
         namespace: &str,
         function_id: &str,
         input: impl Serialize + Send,
@@ -5858,8 +5942,14 @@ impl EngineTrait for Engine {
             stacktrace: None,
             details: None,
         })?;
-        self.call_value_with_metadata_ns(namespace, function_id, input, metadata.map(Arc::new))
-            .await
+        self.call_value_with_metadata_ns(
+            cause,
+            namespace,
+            function_id,
+            input,
+            metadata.map(Arc::new),
+        )
+        .await
     }
 
     fn register_function_ns(
@@ -6738,7 +6828,11 @@ mod tests {
         )
         .await;
         let result = engine
-            .call("external::lambda", serde_json::json!({ "n": 1 }))
+            .call(
+                crate::engine::Cause::unknown(),
+                "external::lambda",
+                serde_json::json!({ "n": 1 }),
+            )
             .await
             .expect("the endpoint answers");
         assert_eq!(result, Some(serde_json::json!({ "ok": true })));
@@ -7852,7 +7946,11 @@ mod tests {
             );
             assert_eq!(
                 engine
-                    .call(source, serde_json::json!({ "forged": true }))
+                    .call(
+                        crate::engine::Cause::unknown(),
+                        source,
+                        serde_json::json!({ "forged": true })
+                    )
                     .await
                     .unwrap_err()
                     .code,
@@ -7862,7 +7960,11 @@ mod tests {
         }
         assert_eq!(
             engine
-                .call("engine::functions::list", serde_json::json!({}))
+                .call(
+                    crate::engine::Cause::unknown(),
+                    "engine::functions::list",
+                    serde_json::json!({})
+                )
                 .await
                 .unwrap(),
             Some(serde_json::json!({ "from": "engine" }))
@@ -7961,6 +8063,7 @@ mod tests {
         assert_eq!(
             engine
                 .call(
+                    crate::engine::Cause::unknown(),
                     events::STREAM_ON_CHANGED,
                     serde_json::json!({ "forged": true })
                 )
@@ -8818,7 +8921,13 @@ mod tests {
                     let downstream = downstream.clone();
                     async move {
                         match downstream
-                            .call_value_with_metadata_ns("jobs", target, body, None)
+                            .call_value_with_metadata_ns(
+                                crate::engine::Cause::unknown(),
+                                "jobs",
+                                target,
+                                body,
+                                None,
+                            )
                             .await
                         {
                             Ok(value) => FunctionResult::Success(value),
@@ -9524,25 +9633,41 @@ mod tests {
         );
 
         let ok = engine
-            .call("engine::call_ok", json!({ "hello": "world" }))
+            .call(
+                crate::engine::Cause::unknown(),
+                "engine::call_ok",
+                json!({ "hello": "world" }),
+            )
             .await
             .expect("success call should succeed");
         assert_eq!(ok, Some(json!({ "payload": { "hello": "world" } })));
 
         let err = engine
-            .call("engine::call_fail", json!({ "hello": "world" }))
+            .call(
+                crate::engine::Cause::unknown(),
+                "engine::call_fail",
+                json!({ "hello": "world" }),
+            )
             .await
             .expect_err("failure call should return ErrorBody");
         assert_eq!(err.code, "call_failed");
 
         let missing = engine
-            .call("engine::does_not_exist", json!({}))
+            .call(
+                crate::engine::Cause::unknown(),
+                "engine::does_not_exist",
+                json!({}),
+            )
             .await
             .expect_err("missing function should return ErrorBody");
         assert_eq!(missing.code, "function_not_found");
 
         let serialization = engine
-            .call("engine::call_ok", FailingSerialize)
+            .call(
+                crate::engine::Cause::unknown(),
+                "engine::call_ok",
+                FailingSerialize,
+            )
             .await
             .expect_err("serialize failure should return ErrorBody");
         assert_eq!(serialization.code, "serialization_error");
@@ -11741,7 +11866,8 @@ mod tests {
                 "type":"invocationresult", "invocation_id":call, "function_id":id, "result":"replacement"
             })).unwrap()).await.unwrap();
         };
-        let call = engine.call_with_metadata_ns(ns, id, json!({}), None);
+        let call =
+            engine.call_with_metadata_ns(crate::engine::Cause::unknown(), ns, id, json!({}), None);
         let (result, ()) =
             tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(call, serve) })
                 .await
@@ -12329,7 +12455,11 @@ mod tests {
         };
 
         engine
-            .call("test::src", json!({ "big": "x".repeat(4096) }))
+            .call(
+                crate::engine::Cause::unknown(),
+                "test::src",
+                json!({ "big": "x".repeat(4096) }),
+            )
             .await
             .unwrap();
         assert!(
@@ -12347,7 +12477,11 @@ mod tests {
         .expect("a TOO_LARGE drop, not a failure");
 
         engine
-            .call("test::src", json!({ "small": 1 }))
+            .call(
+                crate::engine::Cause::unknown(),
+                "test::src",
+                json!({ "small": 1 }),
+            )
             .await
             .unwrap();
         let Some((Message::InvokeFunction { invocation_id, .. }, _)) =
@@ -12954,7 +13088,11 @@ mod tests {
         );
         assert_eq!(
             engine
-                .call("cron::on-tick", serde_json::json!({}))
+                .call(
+                    crate::engine::Cause::unknown(),
+                    "cron::on-tick",
+                    serde_json::json!({})
+                )
                 .await
                 .unwrap_err()
                 .code,

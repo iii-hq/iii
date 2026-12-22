@@ -158,7 +158,7 @@ async fn queued(size: usize, k: usize) -> (isize, isize) {
     let input = event(size);
     assert_eq!(input.to_string().len(), size);
     engine
-        .call(SOURCE, input)
+        .call(iii::engine::Cause::unknown(), SOURCE, input)
         .await
         .expect("the source answers");
     let deadline = Instant::now() + Duration::from_secs(10);

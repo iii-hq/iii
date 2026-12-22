@@ -2933,7 +2933,11 @@ async fn only_the_host_calls_a_private_function() {
     );
     let refused = t
         .engine
-        .call("http::on-request", json!({ "path": "/engine" }))
+        .call(
+            iii::engine::Cause::unknown(),
+            "http::on-request",
+            json!({ "path": "/engine" }),
+        )
         .await
         .unwrap_err();
     assert_eq!(refused.code, "FORBIDDEN", "the engine itself too");
