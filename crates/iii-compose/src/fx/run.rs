@@ -1385,7 +1385,7 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
     warnings.extend(renamed(&plan.inferred, &run.mine));
     let (owners, mut hosted) = if plan.has_source() {
         let owners = driver.registered().await?;
-        let called = called(plan, &list, &run.catalog, &owners);
+        let called = called(&list, &run.catalog, &plan.files, &owners);
         (owners, driver.hosted(&called).await?)
     } else {
         Default::default()

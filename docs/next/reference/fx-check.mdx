@@ -617,8 +617,7 @@ The items of a called function come from the first of these:
 | A function that no file has, or an entry with `effects: null`                                      | `{ "kind": "unknown", "function": "<id>", "from": { "function": "<id>", "grade": "unknown" } }`                                              |
 
 A function of the worker is one that it registered in the run. A case that runs a function of
-another worker does not make it one, and one that the worker released and another worker has is no
-more one. When more than one file has the function, the check uses the
+another worker does not make it one. When more than one file has the function, the check uses the
 file of the worker that registered it in the run. When the run does not show that worker, the check
 gives a warning and uses no file: the function gets the `unknown` item.
 
@@ -729,6 +728,7 @@ The check reports each refusal, and each function keeps at most the grade in thi
 | A call or an observer that controls the check: `engine::calls::*`, `engine::fx::*`, `sandbox::network::*`, a function of the adapter | An ERROR of each function of the worker: `unknown`. |
 | The name of another worker, another namespace, or the registration of an id of the engine, of `sandbox::*`, of the adapter or of `compose::*` | The same. |
 | A function id that another worker of the run has | When one of the two is the worker under test, an ERROR of each function, with the name of the worker that has the id. Else a warning. |
+| A function id that one worker of the run released and another one then registered | An ERROR of each function, with the names of the two workers, whichever they are: `interface.json` cannot say what a call of it does. |
 | An HTTP function, or an id `<name>::adapter::*` or `<name>::worker::*` | An ERROR of that function. |
 | Any other call or observer, such as `compose::status` | A warning. The function of the case that ran, each function that ran before it, and the one that the SDK names as the caller, are at most `declared`: a handler can go on after its answer. Outside a case, each function is. A case of a private function, whose call the engine refuses, is outside a case here. |
 | More than 1000 different refusals of one worker | An ERROR of each function. |
@@ -746,8 +746,8 @@ one of these explanations, or it lowers a grade:
 | A call | A function that the worker had at that time, an open function of the engine, or a mock. | A `call` item of the function of the case, and of the caller that the SDK names. Also when nobody has the function. |
 | A call to a function that nobody has, in no function of the worker, at its start and while the cases run | None: a loop of the worker makes it, and the case that runs then tells nothing. | A warning, and each function is at most `declared`. With the worker that has the function in the run, the call is as any other. |
 | A call of an observer that the worker made, also when the engine or another worker sends it | The same. | The same: the item is also of the observed function when the worker has it. |
-| A call of an observer that another worker made | That worker made it. | |
-| An observer that the worker makes while the cases run | The scan finds it in the code, on a line that ran until then. The report shows it, and `interface.json` does not list it. | A warning, and the functions that ran until then are at most `declared`. |
+| A call of an observer that another worker made, or one that the engine refused because the sender does not host the observed function | That worker made it, or nobody got it. | |
+| An observer that the worker makes while the cases run | The scan finds it in the code, on a line that ran until then: at the start, or in the cases until that one. The report shows it, and `interface.json` does not list it. | A warning, and the functions that ran until then are at most `declared`. |
 | A function that the worker registers, or has no more, while the cases run | None. | The same. |
 | An event of a kind that this version does not know | None. | An ERROR of each function. |
 

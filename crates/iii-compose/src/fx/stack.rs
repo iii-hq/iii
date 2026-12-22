@@ -1045,6 +1045,8 @@ pub struct CallsReader {
     during: Option<String>,
     /// The engine refused that call.
     unrouted: bool,
+    /// The function of the last case that ended ([`Act::after`]).
+    ended: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1083,6 +1085,7 @@ impl CallsReader {
             match event {
                 CallEvent::Register(registered) => match registered.proof {
                     Some(Proof::RunToken) => {
+                        self.hand_over(&registered);
                         if !self.has(&registered.worker, &registered.function_id) {
                             self.act(
                                 Did::Registered,
@@ -1147,7 +1150,9 @@ impl CallsReader {
     /// What the engine refuses from now on, and each [`Act`], is of a case of `function`.
     pub fn during(&mut self, function: Option<&str>) {
         self.started |= function.is_some();
-        self.during = function.map(str::to_string);
+        if let Some(ended) = std::mem::replace(&mut self.during, function.map(str::to_string)) {
+            self.ended = Some(ended);
+        }
         self.unrouted = false;
     }
 
@@ -1155,6 +1160,21 @@ impl CallsReader {
     /// until now say: no function got it.
     pub fn unrouted(&self) -> bool {
         self.unrouted
+    }
+
+    /// Another worker of the run had the function until now: a call of it before this is no
+    /// call of the new one, and no list can say both.
+    fn hand_over(&mut self, registered: &Registered) {
+        let owners = self.registered.get(&registered.function_id);
+        let mut owners = owners.into_iter().flat_map(|by| by.keys());
+        if let Some((_, owner)) = owners.find(|(_, owner)| *owner != registered.worker) {
+            self.refusals.add_taken(Taken {
+                function_id: registered.function_id.clone(),
+                owner: owner.clone(),
+                worker: registered.worker.clone(),
+                released: true,
+            });
+        }
     }
 
     /// `worker` has the function now.
@@ -1172,6 +1192,7 @@ impl CallsReader {
                 worker,
                 function_id,
                 during: self.during.clone(),
+                after: self.ended.clone().filter(|_| self.during.is_none()),
             });
         }
     }
@@ -1218,6 +1239,7 @@ impl CallsReader {
                     function_id: function_id.clone(),
                     owner: first.clone(),
                     worker: rejected.worker.clone(),
+                    released: false,
                 })
             });
         match owner {
@@ -1773,6 +1795,7 @@ mod tests {
             function_id: "orders::create".into(),
             owner: "stock".into(),
             worker: "orders".into(),
+            released: false,
         };
         assert_eq!(refused("orders"), (false, vec![taken]));
         assert_eq!(refused("stock"), (true, vec![]));
@@ -2044,6 +2067,75 @@ mod tests {
             id: id.map(String::from),
             ..EngineCall::default()
         }
+    }
+
+    /// The start and the cases are the same here. A worker that registers its own id again, also
+    /// from a new connection, is one owner.
+    #[test]
+    fn an_id_with_two_owners_one_after_the_other_is_kept() {
+        let event = |kind: &str, worker: &str| -> CallEvent {
+            serde_json::from_value(json!({
+                "kind": kind, "namespace": "default", "function_id": "w::f", "worker": worker,
+                "proof": "run-token",
+            }))
+            .expect("an event")
+        };
+        for (first, second) in [("w", "v"), ("v", "w")] {
+            let mut reader = CallsReader::new();
+            reader.take(vec![event("register", first), event("release", first)]);
+            reader.take(vec![event("register", first)]);
+            assert!(reader.refusals().taken.is_empty());
+            reader.take(vec![event("release", first), event("register", second)]);
+            let taken = Taken {
+                function_id: "w::f".into(),
+                owner: first.into(),
+                worker: second.into(),
+                released: true,
+            };
+            assert_eq!(reader.refusals().taken, [taken]);
+        }
+    }
+
+    #[test]
+    fn an_act_between_two_cases_has_the_case_before_it() {
+        let made = |observer: &str| -> CallEvent {
+            serde_json::from_value(json!({
+                "kind": "observe", "observer": observer, "worker": "w", "proof": "run-token",
+                "namespace": "default", "function_id": observer,
+                "target_namespace": "default", "target_function_id": "w::sink",
+            }))
+            .expect("an event")
+        };
+        let mut reader = CallsReader::new();
+        reader.take(vec![made("at::start")]);
+        reader.during(Some("w::a"));
+        reader.take(vec![made("in::a")]);
+        reader.during(None);
+        reader.take(vec![made("after::a")]);
+        reader.during(Some("w::b"));
+        reader.take(vec![made("in::b")]);
+        reader.during(None);
+        reader.take(vec![made("after::b")]);
+        let acts = &reader.refusals().acts;
+        let at: Vec<_> = acts
+            .iter()
+            .map(|act| {
+                (
+                    &*act.function_id,
+                    act.during.as_deref(),
+                    act.after.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            at,
+            [
+                ("in::a", Some("w::a"), None),
+                ("after::a", None, Some("w::a")),
+                ("in::b", Some("w::b"), None),
+                ("after::b", None, Some("w::b")),
+            ]
+        );
     }
 
     /// Only the event of the engine about the call of the check, in its case.

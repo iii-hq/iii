@@ -812,20 +812,33 @@ async fn a_call_in_the_record_is_never_silent() {
 
     let own = |run: &mut Observed| run.runs[0].step.calls = vec!["stock::refill".into()];
     assert_eq!(added_calls(own, reserve).await, [""; 0]);
+    // Another worker has it now. The call is an item, and no function has a grade: the file
+    // cannot say of which of the two workers the call was.
     let given_away = |run: &mut Observed| {
         run.runs[0].step.calls = vec!["stock::refill".into()];
         run.runs[0].step.not_own = run.runs[0].step.calls.clone();
         run.registered
             .insert("stock::refill".into(), "audit".into());
+        let taken = serde_json::json!({ "function_id": "stock::refill", "owner": "stock",
+            "worker": "audit", "released": true });
+        run.refusals
+            .taken
+            .push(serde_json::from_value(taken).expect("two owners"));
     };
     assert_eq!(added_calls(given_away, reserve).await, ["stock::refill"]);
-
-    // What it does is not what the worker did with that id.
-    let items = items_in_file(given_away, reserve).await;
-    let of_audit = items
-        .iter()
-        .filter(|item| item["kind"] == "unknown" && item["from"]["function"] == "stock::refill");
-    assert_eq!(of_audit.count(), 1, "{items:?}");
+    let (grades, result) = graded(given_away).await;
+    assert!(
+        grades.iter().all(|(_, grade)| grade == "unknown"),
+        "{grades:?}"
+    );
+    let errors = result["errors"].as_array().expect("errors");
+    let [error] = &errors[..] else {
+        panic!("one ERROR: {errors:?}")
+    };
+    let error = error.as_str().expect("a text");
+    for name in ["stock::refill", "`stock`", "`audit`"] {
+        assert!(error.contains(name), "{error}");
+    }
 
     let after_last = |run: &mut Observed| {
         run.after_last = Some(Step {

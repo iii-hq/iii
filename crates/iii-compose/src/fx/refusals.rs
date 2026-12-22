@@ -16,6 +16,7 @@
 //!  the record                                         the result
 //!  a call that controls the check, another worker's ─► ERROR, each function `unknown`
 //!  name, an id of the operator, an unknown caller
+//!  an id that two workers had, one after the other ──► ERROR, each function `unknown`
 //!  an HTTP function ─────────────────────────────────► ERROR of that function
 //!  any other closed call or observer ────────────────► warning, at most `declared`
 //!  a registration, a release, or an observer that the
@@ -33,6 +34,7 @@
 //! A sealed run refuses each of these calls too. The warning of the seal
 //! ([`super::sealed_calls`]) is not given again for a call that is here.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use iii_fx_scan::{Observer, START};
@@ -101,14 +103,16 @@ pub struct Stranger {
     pub registered: bool,
 }
 
-/// A function id that a worker of the run did not get: another worker of the run has it.
+/// A function id that two workers of the run registered.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Taken {
     pub function_id: String,
-    /// The worker that has it.
+    /// The worker that had it first.
     pub owner: String,
-    /// The worker that the engine refused.
     pub worker: String,
+    /// `owner` released it, and `worker` got it. Else the engine refused the one of `worker`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub released: bool,
 }
 
 /// What a worker did with its functions while the cases ran.
@@ -133,6 +137,9 @@ pub struct Act {
     /// As [`Refused::during`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub during: Option<String>,
+    /// Outside a case: the function of the last case before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
 }
 
 /// What a run has of each: what the engine refused, and what no call and no type explains.
@@ -272,20 +279,33 @@ impl Refusals {
     }
 }
 
+/// The bytes of an id that a text for people shows.
+const SHOWN: usize = 256;
+
+/// `id` in a text for people. The record and the comparisons have it whole.
+fn shown(id: &str) -> Cow<'_, str> {
+    if id.len() <= SHOWN {
+        return id.into();
+    }
+    let end = (0..=SHOWN).rev().find(|&end| id.is_char_boundary(end));
+    format!("{}… ({} bytes)", &id[..end.unwrap_or(0)], id.len()).into()
+}
+
 /// A registration that the engine refused, or None for another action.
 fn registration_text(caller: &str, refused: &Refused) -> Option<String> {
     let what = refused.function_id.as_deref().unwrap_or_default();
+    let shown = shown(what);
     match refused.action {
         RefusedAction::Register if !of_another_adapter(what) => Some(format!(
-            "{caller} tried to register {what}, an id of the engine, of its sandbox or of \
+            "{caller} tried to register {shown}, an id of the engine, of its sandbox or of \
              Compose. The engine refused it."
         )),
         RefusedAction::Register => Some(format!(
-            "{caller} registered {what}: `adapter::` and `worker::` are for a sandbox adapter. \
+            "{caller} registered {shown}: `adapter::` and `worker::` are for a sandbox adapter. \
              The engine refused it."
         )),
         RefusedAction::RegisterHttp => Some(format!(
-            "{caller} registered {what} as an HTTP function: the engine calls its URL from \
+            "{caller} registered {shown} as an HTTP function: the engine calls its URL from \
              outside the VM, where the check does not see it. The engine refused it."
         )),
         _ => None,
@@ -311,8 +331,9 @@ pub fn no_token_text() -> String {
 
 fn namespace_text(caller: &str, namespace: &str) -> String {
     format!(
-        "{caller} asked for the namespace `{namespace}`: the workers of a check are in \
-         `{DEFAULT_NAMESPACE}`. The engine refused it."
+        "{caller} asked for the namespace `{}`: the workers of a check are in \
+         `{DEFAULT_NAMESPACE}`. The engine refused it.",
+        shown(namespace)
     )
 }
 
@@ -413,14 +434,14 @@ impl Cases<'_> {
     }
 
     /// The code that the check reads makes the observer (the list has it), and its line ran at
-    /// the start or in a case until the end of `during`.
-    fn in_code(self, source: &str, target: &str, during: Option<&String>) -> bool {
-        let last = during.and_then(|during| self.order.iter().position(|id| id == during));
+    /// the start or in a case until the end of the ones of `last`.
+    fn in_code(self, source: &str, target: &str, last: Option<&String>) -> bool {
+        let until = last.and_then(|last| self.order.iter().position(|id| id == last));
+        let until = &self.order[..until.map_or(0, |at| at + 1)];
         let ran = |at: usize| {
             let Some(made) = self.made else {
                 return true;
             };
-            let until = &self.order[..last.map_or(self.order.len(), |last| last + 1)];
             std::iter::once(START)
                 .chain(until.iter().map(String::as_str))
                 .any(|step| made.get(step).is_some_and(|lines| lines.contains(&at)))
@@ -465,12 +486,21 @@ pub fn judge(refusals: &Refusals, target: &str, own: Own<'_>, cases: Cases<'_>) 
         ));
     }
     for taken in &refusals.taken {
-        let text = format!(
-            "two workers of this run register {}: `{}` has it, and the engine refused the one of \
-             `{}`. Each call of it goes to `{}`.",
-            taken.function_id, taken.owner, taken.worker, taken.owner
-        );
-        if [&taken.owner, &taken.worker].contains(&&target.to_string()) {
+        let text = if taken.released {
+            format!(
+                "two workers of this run had {}: `{}` released it, and `{}` registered it. The \
+                 check cannot tell what a call of it does.",
+                taken.function_id, taken.owner, taken.worker
+            )
+        } else {
+            format!(
+                "two workers of this run register {}: `{}` has it, and the engine refused the \
+                 one of `{}`. Each call of it goes to `{}`.",
+                taken.function_id, taken.owner, taken.worker, taken.owner
+            )
+        };
+        // Any function can call it, also through a third worker.
+        if taken.released || [&taken.owner, &taken.worker].contains(&&target.to_string()) {
             errors.insert(text);
         } else {
             warnings.insert(text);
@@ -487,16 +517,17 @@ pub fn judge(refusals: &Refusals, target: &str, own: Own<'_>, cases: Cases<'_>) 
             .as_ref()
             .filter(|function| mine.contains(*function));
         let caller = match (worker == target, &refused.caller_function_id) {
-            (true, Some(function)) => function.clone(),
+            (true, Some(function)) => shown(function).into_owned(),
             (true, None) => format!("{worker} (outside a function)"),
-            (false, Some(function)) => format!("the worker `{worker}` ({function})"),
+            (false, Some(function)) => format!("the worker `{worker}` ({})", shown(function)),
             (false, None) => format!("the worker `{worker}`"),
         };
         let (text, error) = match refused.action {
             RefusedAction::Name => (
                 format!(
-                    "{caller} asked for the name `{what}`, which is another worker of this \
-                     run. The engine refused it."
+                    "{caller} asked for the name `{}`, which is another worker of this run. The \
+                     engine refused it.",
+                    shown(what)
                 ),
                 true,
             ),
@@ -523,8 +554,9 @@ pub fn judge(refusals: &Refusals, target: &str, own: Own<'_>, cases: Cases<'_>) 
                     .filter(|_| what.starts_with("configuration::"));
                 let elsewhere = Some(refused.namespace.as_str())
                     .filter(|namespace| !matches!(*namespace, "" | DEFAULT_NAMESPACE));
-                let with = id.map(|id| format!(" with the id `{id}`"));
-                let within = elsewhere.map(|namespace| format!(" in the namespace `{namespace}`"));
+                let with = id.map(|id| format!(" with the id `{}`", shown(id)));
+                let within =
+                    elsewhere.map(|namespace| format!(" in the namespace `{}`", shown(namespace)));
                 let did = if action == RefusedAction::Observe {
                     "observes"
                 } else {
@@ -539,7 +571,8 @@ pub fn judge(refusals: &Refusals, target: &str, own: Own<'_>, cases: Cases<'_>) 
                 };
                 (
                     format!(
-                        "{caller} {did} {what}{}{}: {why}. The engine refused it (FORBIDDEN).",
+                        "{caller} {did} {}{}{}: {why}. The engine refused it (FORBIDDEN).",
+                        shown(what),
                         with.unwrap_or_default(),
                         within.unwrap_or_default()
                     ),
@@ -604,6 +637,7 @@ fn acts_of(
     for act in acts.iter().filter(|act| act.worker == target) {
         let function = &act.function_id;
         let during = act.during.as_ref();
+        let last = during.or(act.after.as_ref());
         let (text, what) = match &act.did {
             Did::Registered => (
                 "registered a function while the cases ran, and interface.json has only what a \
@@ -614,7 +648,7 @@ fn acts_of(
                 "released a function while the cases ran, and another worker can take its id",
                 function.clone(),
             ),
-            Did::Observed { target } if cases.in_code(function, target, during) => continue,
+            Did::Observed { target } if cases.in_code(function, target, last) => continue,
             Did::Observed { target } => (
                 "made an observer while the cases ran, and the check does not find it in the code",
                 format!("{function} -> {target}"),
@@ -696,17 +730,19 @@ mod tests {
     /// The target lost a function to its dependency, or took one of it: no function has a grade.
     #[test]
     fn an_id_that_another_worker_has_is_an_error() {
-        let judged = |owner: &str, worker: &str| {
+        let judged_as = |owner: &str, worker: &str, released: bool| {
             let refusals = Refusals {
                 taken: vec![Taken {
                     function_id: "orders::create".into(),
                     owner: owner.into(),
                     worker: worker.into(),
+                    released,
                 }],
                 ..Refusals::default()
             };
             judge(&refusals, "orders", own(&mine()), NO_CASES)
         };
+        let judged = |owner: &str, worker: &str| judged_as(owner, worker, false);
         for verdict in [judged("stock", "orders"), judged("orders", "stock")] {
             assert_eq!(verdict.errors.len(), 1);
             assert!(verdict.errors[0].functions.is_none());
@@ -717,6 +753,45 @@ mod tests {
         let others = judged("stock", "billing");
         assert!(others.errors.is_empty());
         assert_eq!(others.warnings.len(), 1);
+
+        // One after the other: each function can call it, also through a third worker.
+        for (owner, worker) in [
+            ("stock", "orders"),
+            ("orders", "stock"),
+            ("stock", "billing"),
+        ] {
+            let verdict = judged_as(owner, worker, true);
+            let [error] = &verdict.errors[..] else {
+                panic!("one ERROR: {verdict:?}")
+            };
+            assert!(error.functions.is_none());
+            for name in [owner, worker, "orders::create"] {
+                assert!(error.text.contains(name), "{}", error.text);
+            }
+        }
+    }
+
+    /// Two long ids are two refusals with a short text, and the call of one is found.
+    #[test]
+    fn a_long_id_is_cut_only_in_the_text() {
+        let long = |last: &str| format!("compose::{}{last}", "é".repeat(200));
+        let refused = |last: &str| refused(RefusedAction::Call, &long(last), None);
+        let mut refusals = Refusals::default();
+        refusals.add(refused("x"));
+        refusals.add(refused("y"));
+        assert_eq!(refusals.refused.len(), 2);
+        let call = |last: &str| EngineCall {
+            function_id: long(last),
+            ..EngineCall::default()
+        };
+        assert!(refusals.has_call("orders", &call("y")));
+        assert!(!refusals.has_call("orders", &call("z")));
+        let verdict = judge(&refusals, "orders", own(&mine()), NO_CASES);
+        let [warning] = &verdict.warnings[..] else {
+            panic!("{:?}", verdict.warnings)
+        };
+        assert!(warning.contains("… (410 bytes): "), "{warning}");
+        assert!(!warning.contains(&long("x")), "{warning}");
     }
 
     /// The id of the target's entry has its own reason for the target only.
@@ -1012,6 +1087,7 @@ mod tests {
             worker: "orders".into(),
             function_id: function_id.into(),
             during: Some(during.into()),
+            after: None,
         };
         let observed = |target: &str| Did::Observed {
             target: target.into(),
@@ -1070,14 +1146,15 @@ mod tests {
     /// The same observer on a line that did not run until then explains nothing.
     #[test]
     fn a_line_that_did_not_run_does_not_explain_an_observer() {
-        let refusals = Refusals {
+        let act = |during: Option<&str>, after: Option<&str>| Refusals {
             acts: vec![Act {
                 did: Did::Observed {
                     target: "stock::sink".into(),
                 },
                 worker: "orders".into(),
                 function_id: "orders::hook".into(),
-                during: Some("orders::create".into()),
+                during: during.map(String::from),
+                after: after.map(String::from),
             }],
             ..Refusals::default()
         };
@@ -1090,7 +1167,7 @@ mod tests {
             args: String::new(),
             functions: vec!["orders::list".into()],
         }];
-        let lowered = |step: Option<&str>| {
+        let lowered_by = |refusals: &Refusals, step: Option<&str>| {
             let made = step.map(|step| BTreeMap::from([(step.to_string(), [0].into())]));
             let cases = Cases {
                 order: &order,
@@ -1098,16 +1175,25 @@ mod tests {
                 made: made.as_ref(),
                 ..NO_CASES
             };
-            let verdict = judge(&refusals, "orders", own(&mine()), cases);
+            let verdict = judge(refusals, "orders", own(&mine()), cases);
             assert_eq!(verdict.warnings.is_empty(), verdict.lowered.is_empty());
             verdict.lowered
         };
+        let in_create = act(Some("orders::create"), None);
+        let lowered = |step| lowered_by(&in_create, step);
         let create: BTreeSet<String> = ["orders::create".into()].into();
         assert_eq!(lowered(Some("orders::list")), create);
         assert_eq!(lowered(Some("orders::create")), NONE);
         assert_eq!(lowered(Some(START)), NONE);
         // No coverage: no function is `confirmed`, and the code is all that the check has.
         assert_eq!(lowered(None), NONE);
+
+        // Between two cases: the lines of the ones before it only. It can be of any function.
+        let between = act(None, Some("orders::create"));
+        assert_eq!(lowered_by(&between, Some("orders::list")), mine());
+        assert_eq!(lowered_by(&between, Some("orders::create")), NONE);
+        let after_last = act(None, Some("orders::list"));
+        assert_eq!(lowered_by(&after_last, Some("orders::list")), NONE);
     }
 
     /// An honest worker reads `compose::status` at its start. No Compose daemon is there: the
