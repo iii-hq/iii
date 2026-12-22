@@ -1203,8 +1203,8 @@ What the check does with a table that the database saw, and with a type on a tab
   - A type of the private function on a table is shown when the case passes, the private function and the
     line of the type ran in it, and the database saw the same access. The check must explain each
     statement of the case. A case with mocks counts only in its run with them.
-  - When the private function has no type on a table that the database saw, a warning names the two. The
-    grades stay.
+  - When the private function has no type on a table that the database saw, a warning names the private
+    function and the table. The grades stay.
 - A read of `pg_catalog` or `information_schema` needs no type: a driver reads them when it connects.
 - What the worker does when it starts is an effect of the start, as a file is, and needs its type there.
 - The name in a type is the name in SQL, with its schema when it is not `public`: `orders`,

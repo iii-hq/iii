@@ -1274,17 +1274,6 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                 .chain(databases.not_told())
                 .chain(run.start.databases.not_told())
                 .collect();
-            if let Some(tables) = run
-                .untyped_tables
-                .get(function_id)
-                .filter(|t| !t.is_empty())
-            {
-                let tables: Vec<&str> = tables.iter().map(String::as_str).collect();
-                warnings.push(format!(
-                    "{function_id}: it ran in a case with the {}, and has no type for it. The check does not know which function of the case used the table. When it was {function_id}, add the type: without it, interface.json does not show the table on this function.",
-                    tables.join(", the ")
-                ));
-            }
             // Confirmed: the test called the function, it knows its lines, each one ran, and
             // it saw what the function does. An effect with no place is not one that the run can
             // confirm. What a called function does not show lowers the chain in the engine, not
@@ -1389,6 +1378,17 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                 found.text,
             ));
         }
+    }
+    // Also for a function that the list does not have.
+    for (function_id, tables) in &run.untyped_tables {
+        if tables.is_empty() {
+            continue;
+        }
+        let tables: Vec<&str> = tables.iter().map(String::as_str).collect();
+        warnings.push(format!(
+            "{function_id}: it ran in a case with the {}, and has no type for it. The check does not know which function of the case used the table. When it was {function_id}, add the type: without it, interface.json does not show the table on this function.",
+            tables.join(", the ")
+        ));
     }
     for found in types.iter().filter(|t| t.effect.is_none()) {
         let text = format!(

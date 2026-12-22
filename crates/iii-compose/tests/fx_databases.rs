@@ -964,6 +964,10 @@ fn a_private_function_with_no_type_on_the_table_gets_a_warning() {
         assert_eq!(grade(&checked, id), confirmed(), "{id}");
     }
     assert_eq!(chain(&checked), (EarnedGrade::Confirmed, true));
+    // It comes also when the private function has no case, no type and no call: no list has it.
+    let mut run = with_private(WRITE, NONE, saw(PG, both));
+    run.runs.remove(0);
+    assert_eq!(on_private(&run.check()), on_private(&checked));
     // `Write` explains the read of its table too, and a case with no table asks for nothing.
     for (private, seen) in [(WRITE, saw(PG, both)), (NONE, saw(PG, &[]))] {
         let checked = with_private(WRITE, private, seen).check();
