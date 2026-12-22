@@ -1518,10 +1518,13 @@ The seal opens only these functions to the worker:
   names, never a value. So a worker that reads its value with `raw: true` and writes it back, as
   `storage::saveBucket` does, keeps the operator's references and adds none.
   The answer of `configuration::ensure` and the `old_value` of `configuration::set` hold the value
-  that `configuration::get` gives with `raw: true`. Compose applies `config_override` when the
-  worker starts. When the stored entry changes during the run, by an edit of its file or by a
-  `configuration::set`, the worker gets the whole stored value until its next start, also at the
-  keys of `config_override`. Keep in the stored entry no value that the worker must not read.
+  that `configuration::get` gives with `raw: true`. When the stored entry changes during the run,
+  by an edit of its file or by a `configuration::set`, the worker gets the new value with the
+  `config_override` of its start merged over it, by the same rules as at the start. So the worker
+  can reload its configuration live, and a stored value that `config_override` hides stays hidden.
+  A key that the worker itself writes, and that `config_override` holds, keeps the value of
+  `config_override` for the worker. When the merged value does not match the schema of the entry,
+  the call fails with `SCHEMA_INVALID`, with no value in the message.
   A `configuration::ensure` or `configuration::set` of the entry through a queue (`Enqueue`) is
   refused: the queue runs it later, with no caller to check. `configuration::register` and
   `configuration::migrate` stay closed: a worker seeds its entry with `configuration::ensure`, and

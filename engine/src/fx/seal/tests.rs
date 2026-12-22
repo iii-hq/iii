@@ -738,6 +738,7 @@ async fn a_sealed_write_is_checked_again_by_the_configuration_worker() {
             id: id.into(),
             value,
             flush: true,
+            sealed_start: None,
             caller_worker_id: caller.map(|id| id.to_string()),
         })
     };
@@ -1670,6 +1671,7 @@ async fn a_sealed_run_never_writes_an_entry_that_another_namespace_reads_by_defa
             id: id.into(),
             value,
             flush: true,
+            sealed_start: None,
             caller_worker_id: caller.map(|id| id.to_string()),
         })
     };
@@ -1947,6 +1949,7 @@ async fn write(
             id: id.into(),
             value,
             flush,
+            sealed_start: None,
             caller_worker_id: None,
         })
         .await;

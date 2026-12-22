@@ -3319,7 +3319,11 @@ async fn resolve_config(
         .map_err(|refusal| sealed_refusal(key, refusal))?;
     }
     if let Some(value) = &value {
-        ctx.engine.set_config(&name, value.clone()).await?;
+        let config_override = container.config_override.clone().unwrap_or_default();
+        let sealed_override = container.fx.sealed.then_some(config_override);
+        ctx.engine
+            .set_config(&name, value.clone(), sealed_override)
+            .await?;
     }
     Ok(ResolvedConfig {
         name,
@@ -5298,6 +5302,57 @@ containers:
         let (resolved, sets) = start(true, None, Some("token: ${GH_TOKEN}"), operator).await;
         resolved.expect("the operator passes the package's reference");
         assert_eq!(sets, [serde_json::json!({ "token": "${GH_TOKEN}" })]);
+    }
+
+    /// iii fx: the engine gets the `config_override` of a sealed start, or null for none, to merge
+    /// it again when the stored entry changes during the run. No other start sends it.
+    #[tokio::test]
+    async fn a_sealed_start_gives_its_override_to_the_engine() {
+        use crate::sandbox::tests::{answered, not_found};
+        async fn sent(fx: &str, config_override: &str) -> serde_json::Value {
+            let sets = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = sets.clone();
+            let mut parts = SealedParts::with_engine(move |function, data| match function {
+                "configuration::get" => {
+                    answered(serde_json::json!({ "value": { "port": 1, "token": "stored" } }))
+                }
+                "configuration::set" => {
+                    seen.lock().unwrap().push(data.clone());
+                    answered(serde_json::json!({}))
+                }
+                _ => not_found(),
+            })
+            .await;
+            let control = crate::managed_engine::SealControl::for_tests(parts.dir.path());
+            let secret = control.secret().as_str().to_owned();
+            parts.engine.set_seal_control(control);
+            let text = format!(
+                "containers:\n  api: {{worker: path://./api, config_name: api{fx}{config_override}}}\n"
+            );
+            let path = parts.dir.path().join("worker-compose.yaml");
+            parts.file = ComposeFile::parse(&text, path).unwrap();
+            let container = parts.file.containers["api"].clone();
+            resolve_config(&parts.ctx(), &container, "api", None)
+                .await
+                .expect("resolved");
+            let mut sets = sets.lock().unwrap().clone();
+            assert_eq!(sets.len(), 1);
+            let start = sets.remove(0)["sealed_start"].take();
+            if !start.is_null() {
+                assert_eq!(start["control_token"], serde_json::json!(secret));
+            }
+            start
+        }
+        let sealed = ", fx: {sealed: true}";
+        let config_override = ", config_override: {token: mine}";
+        let start = sent(sealed, config_override).await;
+        assert_eq!(
+            start["config_override"],
+            serde_json::json!({ "token": "mine" })
+        );
+        let start = sent(sealed, "").await;
+        assert!(start.is_object() && start["config_override"].is_null());
+        assert!(sent("", config_override).await.is_null());
     }
 
     /// iii fx: a sealed worker may write its own entry, so the value a grant of its seal may

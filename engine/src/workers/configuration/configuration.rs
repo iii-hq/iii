@@ -481,11 +481,11 @@ impl ConfigurationWorker {
         }
 
         if reads_active {
-            outcome.entry.value = self
-                .store
-                .get_active(&outcome.entry.id)
-                .await
-                .map_or(Value::Null, |active| active.value);
+            let caller = input.caller_worker_id.as_deref();
+            outcome.entry.value = match self.sealed_entry(caller, &outcome.entry.id).await {
+                Ok(active) => active.map_or(Value::Null, |active| active.value),
+                Err(refused) => return FunctionResult::Failure(refused),
+            };
         }
         FunctionResult::Success(ConfigurationEnsureResult {
             action: outcome.action,
@@ -520,6 +520,12 @@ impl ConfigurationWorker {
         {
             return FunctionResult::Failure(refused);
         }
+        // Before the value: a run never reads the entry under the override of an older start.
+        if let Some(start) = &input.sealed_start
+            && let Err(refused) = self.engine.fx_seal.hold_override(&input.id, &start.0)
+        {
+            return FunctionResult::Failure(refused);
+        }
         // A write of the claims waits for a claim in flight, and needs the entry's schema.
         let _claiming = if input.id == super::SEALED_ENTRIES {
             let claiming = self.claiming.clone().lock_owned().await;
@@ -535,14 +541,32 @@ impl ConfigurationWorker {
         } else {
             self.store.set_memory(&input.id, input.value).await
         };
-        let outcome = match result {
+        let mut outcome = match result {
             Ok(o) => o,
+            // The schema error shows the value, and so the override in it.
+            Err(StoreError::SchemaInvalid(_))
+                if input.sealed_start.is_some()
+                    && self.engine.fx_seal.override_of(&input.id).is_some() =>
+            {
+                return FunctionResult::Failure(super::sealed_entries::override_mismatch());
+            }
             Err(err) => return FunctionResult::Failure(store_error_to_failure(err)),
         };
 
         let event = entry_to_event(&outcome.entry, ConfigurationEventType::Updated);
         self.fan_out(event).await;
 
+        if self.reads_active_value_only(input.caller_worker_id.as_deref()) {
+            let covered = |value| self.with_override(&input.id, value);
+            let old_value = outcome.old_value.map(covered).transpose();
+            match (old_value, covered(outcome.entry.value)) {
+                (Ok(old_value), Ok(new_value)) => {
+                    outcome.old_value = old_value;
+                    outcome.entry.value = new_value;
+                }
+                (Err(refused), _) | (_, Err(refused)) => return FunctionResult::Failure(refused),
+            }
+        }
         FunctionResult::Success(ConfigurationSetResult {
             old_value: outcome.old_value,
             new_value: outcome.entry.value,
@@ -568,7 +592,17 @@ impl ConfigurationWorker {
         {
             return FunctionResult::Failure(refused);
         }
-        match self.store.get_active(&input.id).await {
+        let caller = input.caller_worker_id.as_deref();
+        let sealed = self.reads_active_value_only(caller);
+        let active = if sealed {
+            match self.sealed_entry(caller, &input.id).await {
+                Ok(active) => active,
+                Err(refused) => return FunctionResult::Failure(refused),
+            }
+        } else {
+            self.store.get_active(&input.id).await
+        };
+        match active {
             Some(entry) => {
                 if input.raw {
                     return FunctionResult::Success(ConfigurationGetResult {
@@ -611,6 +645,9 @@ impl ConfigurationWorker {
                 if !entry.schema.is_null()
                     && let Err(errs) = validate_against_schema(&applied, &entry.schema)
                 {
+                    if sealed && self.engine.fx_seal.override_of(&entry.id).is_some() {
+                        return FunctionResult::Failure(super::sealed_entries::override_mismatch());
+                    }
                     tracing::error!(
                         id = %entry.id,
                         errors = %errs.join("; "),
@@ -780,6 +817,7 @@ mod tests {
                 id: "iii-stream".into(),
                 value: json!({ "port": 2 }),
                 flush: true,
+                sealed_start: None,
                 caller_worker_id: None,
             })
             .await;
@@ -814,6 +852,7 @@ mod tests {
                 id: "iii-stream".into(),
                 value: json!({ "port": 4242 }),
                 flush: true,
+                sealed_start: None,
                 caller_worker_id: None,
             })
             .await;
@@ -1053,6 +1092,7 @@ mod tests {
                 flush: true,
                 id: "iii-stream".into(),
                 value: json!({ "port": "wrong" }),
+                sealed_start: None,
                 caller_worker_id: None,
             })
             .await;
@@ -1066,6 +1106,7 @@ mod tests {
                 flush: true,
                 id: "iii-stream".into(),
                 value: json!({ "port": 4242 }),
+                sealed_start: None,
                 caller_worker_id: None,
             })
             .await;
@@ -1086,6 +1127,7 @@ mod tests {
                 flush: true,
                 id: "missing".into(),
                 value: json!({}),
+                sealed_start: None,
                 caller_worker_id: None,
             })
             .await;
@@ -1116,6 +1158,7 @@ mod tests {
                 flush: true,
                 id: "iii-stream".into(),
                 value: json!({ "port": 4242 }),
+                sealed_start: None,
                 caller_worker_id: None,
             })
             .await;

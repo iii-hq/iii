@@ -30,7 +30,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::configuration::ConfigurationWorker;
-use super::store::StoreError;
+use super::store::{StoreError, expand_value, holds_placeholder, validate_against_schema};
+use super::structs::ConfigurationEntry;
 use crate::protocol::{ErrorBody, FORBIDDEN};
 
 /// The entry that holds the claims: `{ "<config name>": { "namespace", "worker" } }`.
@@ -58,6 +59,15 @@ pub(crate) fn claims_of(value: &Value) -> Claims {
             Some((name.clone(), serde_json::from_value(owner.clone()).ok()?))
         })
         .collect()
+}
+
+/// The refusal of a value under a `config_override`, which can hold a secret: no value, no key.
+pub(crate) fn override_mismatch() -> ErrorBody {
+    ErrorBody::new(
+        "SCHEMA_INVALID",
+        "the configuration entry with the config_override of this sealed worker over it does not \
+         match the schema of the entry; correct the entry or the config_override",
+    )
 }
 
 impl ConfigurationWorker {
@@ -178,15 +188,63 @@ impl ConfigurationWorker {
         ))
     }
 
-    /// Whether the caller gets the value of `configuration::get` in every answer: a sealed run, or
-    /// a connection that is gone and may have been one. While an override is injected, it hides
-    /// the stored value.
+    /// Whether the caller gets the value of `configuration::get` in every answer, with the
+    /// `config_override` of its start: a sealed run, or a connection that is gone and may have
+    /// been one.
     pub(crate) fn reads_active_value_only(&self, caller_worker_id: Option<&str>) -> bool {
         caller_worker_id.is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
             && self
                 .engine
                 .configuration_caller(caller_worker_id)
                 .is_none_or(|caller| caller.bond.is_some())
+    }
+
+    /// `value` of the entry `id` as a sealed run gets it: with the `config_override` of its start
+    /// merged over it, by the function that Compose uses at the start.
+    pub(crate) fn with_override(&self, id: &str, value: Value) -> Result<Value, ErrorBody> {
+        let Some(config_override) = self.engine.fx_seal.override_of(id) else {
+            return Ok(value);
+        };
+        let yaml = |value: Value| serde_yaml::to_value(value).ok();
+        yaml(value)
+            .zip(yaml(config_override))
+            .map(|(base, over)| iii_compose::configuration::merge(base, over))
+            .and_then(|merged| serde_json::to_value(merged).ok())
+            .ok_or_else(override_mismatch)
+    }
+
+    /// The active entry `id` as the sealed run of `caller_worker_id` reads it. A stored value that
+    /// changed during the run is an error when the schema refuses its merge with the override.
+    pub(crate) async fn sealed_entry(
+        &self,
+        caller_worker_id: Option<&str>,
+        id: &str,
+    ) -> Result<Option<ConfigurationEntry>, ErrorBody> {
+        let Some(mut entry) = self.store.get_active(id).await else {
+            return Ok(None);
+        };
+        let merged = self.with_override(id, entry.value.clone())?;
+        if merged != entry.value {
+            // Only the references of the operator expand for the run, also in this check.
+            let caller = self.engine.configuration_caller(caller_worker_id);
+            let foreign = match caller.and_then(|caller| caller.bond) {
+                Some(bond) => {
+                    let listed = &bond.config_references;
+                    iii_sandbox_contract::first_unlisted_reference(&merged, listed).is_some()
+                }
+                None => holds_placeholder(&merged),
+            };
+            let (applied, missing) = expand_value(&merged);
+            if !foreign
+                && missing.is_empty()
+                && !entry.schema.is_null()
+                && validate_against_schema(&applied, &entry.schema).is_err()
+            {
+                return Err(override_mismatch());
+            }
+            entry.value = merged;
+        }
+        Ok(Some(entry))
     }
 
     /// The (namespace, worker) of a connection once it registered its name; `None` when it
@@ -343,6 +401,7 @@ mod tests {
                     id: OWN.into(),
                     value,
                     flush,
+                    sealed_start: None,
                     caller_worker_id: caller,
                 })
                 .await,
