@@ -44,7 +44,8 @@
 //!
 //! In JavaScript and Python, the request can also be a name with one value that
 //! no code changes, or a parameter of a helper whose callers pass a request. A
-//! call whose request the scan does not know is a call with no target.
+//! call whose request the scan does not know is a call with no target. An
+//! imported name is the constant at the top of the file that the import names.
 //!
 //! A local function is found by how the code calls it. In JavaScript, Python
 //! and Go, a bare name (`save(x)`) finds a free function; a member call
@@ -191,7 +192,7 @@ impl<const N: usize> From<[(Vec<String>, String); N]> for Bindings {
 }
 
 /// An engine call, or a call through a binding.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Call {
     pub file: String,
     pub line: usize,

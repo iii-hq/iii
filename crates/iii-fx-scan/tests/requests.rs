@@ -10,6 +10,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::time::{Duration, Instant};
 
 use iii_fx_scan::scan;
 
@@ -18,7 +19,9 @@ use iii_fx_scan::scan;
 fn called(files: &[(&str, &str)]) -> String {
     let folder = tempfile::tempdir().expect("a temp folder");
     for (file, text) in files {
-        fs::write(folder.path().join(file), text).expect("write the file");
+        let file = folder.path().join(file);
+        fs::create_dir_all(file.parent().expect("a folder")).expect("make the folder");
+        fs::write(file, text).expect("write the file");
     }
     let found = scan(folder.path(), None).expect("the scan reads the worker");
     assert!(
@@ -651,6 +654,174 @@ fn python_call_of_a_module_is_no_call_of_the_client() {
             "",
         ),
     ]);
+}
+
+/// The client can be a module that is not `iii`. Only the `call` of a module of Python
+/// is another function.
+#[test]
+fn python_client_can_be_a_module() {
+    python(&[
+        (
+            "import iii_client as iii\ndef run(p):\n    return iii.call({\"function_id\": \"db::a\"})",
+            "db::a",
+        ),
+        (
+            "import app.client\ndef run(p):\n    return app.client.call({\"function_id\": \"db::a\"})",
+            "db::a",
+        ),
+        (
+            "import iii_client as iii\ndef run(p):\n    return iii.call(p.request)",
+            "?",
+        ),
+        (
+            "from subprocess import call\ndef run(p):\n    return call(p.command)",
+            "",
+        ),
+        (
+            "from unittest import mock\ndef run(p):\n    return mock.call(p.name)",
+            "",
+        ),
+        // The parameter is not the module.
+        (
+            "import subprocess\ndef run(subprocess):\n    return subprocess.call(subprocess.r)",
+            "?",
+        ),
+    ]);
+}
+
+/// `ref.current = () => ..` is a member: a variable `current` is another thing.
+#[test]
+fn javascript_function_of_a_member_is_no_variable() {
+    javascript(&[
+        (
+            "const ref = {}\nref.current = (r) => iii.call(r)\nref.current({ function_id: 'db::page' })\n\
+             async function run(p) { const current = p.read; return current(p) }",
+            "",
+        ),
+        (
+            "const db = {}\ndb.send = (r) => iii.call(r)\n\
+             async function run(p) { return db.send({ function_id: 'db::write' }) }",
+            "db::write",
+        ),
+        // The code can take the function from the object.
+        (
+            "const db = {}\ndb.send = (r) => iii.call(r)\n\
+             async function run(p) { const { send } = db; await db.send({ function_id: 'db::a' }); return send({ function_id: 'db::b' }) }",
+            "db::a db::b",
+        ),
+        (
+            "const db = {}\ndb.send = (r) => iii.call(r)\n\
+             async function run(p) { const { send: s } = db; await db.send({ function_id: 'db::a' }); return s({ function_id: 'db::b' }) }",
+            "db::a db::b",
+        ),
+        (
+            "const db = {}\ndb.send = (r) => iii.call(r)\n\
+             async function run(p) { const s = db.send.bind(db); await db.send({ function_id: 'db::a' }); return s({ function_id: 'db::b' }) }",
+            "db::a db::b",
+        ),
+    ]);
+}
+
+/// An imported name is the constant of the file of its import, also when another file
+/// has a constant with the same name.
+#[test]
+fn an_imported_id_is_the_one_of_its_file() {
+    // The file with the function | its import | the file of the ids | its text | the file with
+    // another `SAVE` | what `w::run` calls.
+    let cases = [
+        "src/run.js | import { SAVE } from './ids.js' | src/ids.js | export const SAVE = 'db::a' | src/z.js | db::a",
+        "src/run.ts | import { SAVE } from './ids.js' | src/ids.ts | export const SAVE = 'db::a' | src/z.ts | db::a",
+        "src/run.ts | import { SAVE } from '../ids' | ids/index.ts | export const SAVE = 'db::a' | src/ids.ts | db::a",
+        "src/run.ts | import { SAVE } from '@/lib/ids' | src/lib/ids.ts | export const SAVE = 'db::a' | src/ids.ts | db::a",
+        "run.ts | import { A as SAVE } from './ids' | ids.ts | export const A = 'db::a' | z.ts | db::a",
+        "run.js | const { SAVE } = require('./ids') | ids.js | const SAVE = 'db::a' | z.js | db::a",
+        "run.js | const { A: SAVE } = require('./ids') | ids.js | const A = 'db::a' | z.js | db::a",
+        "run.py | from ids import SAVE | ids.py | SAVE = 'db::a' | z.py | db::a",
+        "run.py | from ids import * | ids.py | SAVE = 'db::a' | z.py | db::a",
+        "app/run.py | from .ids import SAVE | app/ids.py | SAVE = 'db::a' | ids.py | db::a",
+        "app/run.py | from ..ids import SAVE | ids/__init__.py | SAVE = 'db::a' | app/ids.py | db::a",
+        "app/run.py | from app.ids import A as SAVE | app/ids.py | A = 'db::a' | z.py | db::a",
+        "app/run.py | try:\n    from .ids import SAVE\nexcept ImportError:\n    from ids import SAVE | app/ids.py | SAVE = 'db::a' | z.py | db::a",
+        // The scan does not know the value.
+        "run.ts | import { SAVE } from './ids' | ids.ts | export const SAVE = make('a') | z.ts | ?",
+        "run.ts | import { SAVE } from './ids' | ids.ts | export let SAVE = 'db::a'; SAVE = make('a') | z.ts | ?",
+        "run.ts | import SAVE from './ids' | ids.ts | export default 'db::a' | z.ts | ?",
+        "run.ts | import { SAVE } from './all' | all.ts | export * from './z' | z.ts | ?",
+        "run.py | from ids import SAVE | ids.py | SAVE = make('a') | z.py | ?",
+        // It does not know the file.
+        "run.ts | import { SAVE } from 'ids' | ids.ts | export const SAVE = 'db::a' | z.ts | ?",
+        "run.ts | import { SAVE } from '@acme/ids' | ids.ts | export const SAVE = 'db::a' | z.ts | ?",
+        "run.ts | import { SAVE } from '@/ids' | a/ids.ts | export const SAVE = 'db::a' | b/ids.ts | ?",
+        "run.py | from acme.ids import SAVE | ids.py | SAVE = 'db::a' | z.py | ?",
+        "run.py | try:\n    from acme import SAVE\nexcept ImportError:\n    from ids import SAVE | ids.py | SAVE = 'db::a' | z.py | ?",
+    ];
+    let mut wrong = Vec::new();
+    for case in cases {
+        let parts: Vec<&str> = case.split(" | ").collect();
+        let [run, import, ids, text, other, expected] = parts[..] else {
+            panic!("not six parts: {case}");
+        };
+        let (code, other_text) = if run.ends_with(".py") {
+            (
+                "def run(p):\n    return iii.call({'function_id': SAVE})\n\
+                 iii.register_function('w::run', run)\n",
+                "SAVE = 'db::other'\n",
+            )
+        } else {
+            (
+                "async function run(p) { return iii.call({ function_id: SAVE }) }\n\
+                 iii.registerFunction('w::run', run)\n",
+                "export const SAVE = 'db::other'\n",
+            )
+        };
+        let code = format!("{import}\n{code}");
+        let found = called(&[(run, &code), (ids, text), (other, other_text)]);
+        if found != expected {
+            wrong.push(format!("`{found}`: {case}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The scan reads each file a fixed number of times. One time for each call takes minutes here.
+#[test]
+fn many_calls_in_a_file_take_a_short_time() {
+    let lines = |line: &dyn Fn(usize) -> String| (0..2_000).map(line).collect::<String>();
+    let script = |body: String| {
+        format!("async function run(p) {{\n{body}}}\niii.registerFunction('w::run', run)\n")
+    };
+    let module =
+        |body: String| format!("def run(p):\n{body}\niii.register_function('w::run', run)\n");
+    let files = [
+        (
+            "a.js",
+            script(lines(&|_| "  iii.call({ function_id: 'db::a' })\n".into())),
+        ),
+        (
+            "a.js",
+            script(lines(&|i| {
+                format!("  const r{i} = {{ function_id: 'db::a' }}\n  iii.call(r{i})\n")
+            })),
+        ),
+        (
+            "a.py",
+            module(lines(&|_| {
+                "    iii.call({'function_id': 'db::a'})\n".into()
+            })),
+        ),
+        (
+            "a.py",
+            module(lines(&|i| {
+                format!("    r{i} = {{'function_id': 'db::a'}}\n    iii.call(r{i})\n")
+            })),
+        ),
+    ];
+    for (file, text) in files {
+        let start = Instant::now();
+        assert_eq!(called(&[(file, &text)]), "db::a");
+        let time = start.elapsed();
+        assert!(time < Duration::from_secs(30), "{file}: {time:?}");
+    }
 }
 
 /// A Go function and a function of a page can have one name: a call in Go is

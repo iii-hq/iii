@@ -268,6 +268,9 @@ function: its types, its calls, and its grade.
   item to the call of that id.
 - JavaScript, TypeScript, and Python: the name of an id is its nearest declaration. A constant with
   the same name in another function is not the id.
+  An imported name is the constant at the top of the file that the import names: `./ids.js`,
+  `@/lib/ids`, `.ids`, `app.ids`. When that file does not declare it as a fixed text (it exports the
+  name of another file), or the import is of a package, the call is an `unknown` item.
 - The id of a Rust registration can also be a `format!` of fixed texts, constants, and one
   parameter of its function, as a helper's id: `format!("{worker}::configuration-id")`, with
   `{name}`, `{}`, `{0}`, or `name = value`, and no spec (`{w:?}`). The caller's call is the handler

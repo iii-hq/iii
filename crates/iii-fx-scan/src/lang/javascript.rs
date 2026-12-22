@@ -12,6 +12,7 @@ use std::sync::LazyLock;
 use anyhow::Result;
 use regex::Regex;
 
+use super::scopes::{Declared, Scopes, Uses};
 use super::{
     Asked, Bound, Lang, REQUEST_STEPS, Site, TypeDefinition, bound, fn_id, is_field, walk_down,
 };
@@ -31,9 +32,9 @@ static WORKERS_MODULE: LazyLock<Regex> =
 /// The methods of the client that call a function.
 const CALLS: [&str; 2] = ["call", "trigger"];
 
-pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Vec<Asked<'a>>)> {
+pub(super) fn engine_calls<'a>(scopes: &Scopes<'a>) -> Vec<(N<'a>, Vec<Asked<'a>>)> {
     let mut out = Vec::new();
-    for node in root.walk() {
+    for node in scopes.root.walk() {
         if node.kind() != "call_expression" {
             continue;
         }
@@ -41,13 +42,13 @@ pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Vec<Asked<'a>>)> {
         let (Some(function), Some(&first)) = (called(node), args.first()) else {
             continue;
         };
-        if !is_client_call(function) {
+        if !is_client_call(scopes, function) {
             continue;
         }
-        let mut asked = asked(first, REQUEST_STEPS);
+        let mut asked = asked(scopes, first, REQUEST_STEPS);
         // The client takes one argument. With more, it is `save.call(self, x)`, or
         // `host.iii.call("a::b", x)` of a page: only a request that the scan reads counts.
-        let one = args.len() == 1 || object_of(first).is_some() || on_client(function);
+        let one = args.len() == 1 || object_of(first).is_some() || on_client(scopes, function);
         if !one {
             asked.retain(|part| matches!(part, Asked::Id(_)));
         }
@@ -59,23 +60,20 @@ pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Vec<Asked<'a>>)> {
 /// The function of a call is `call` or `trigger` of an object: `iii.call`,
 /// `iii['call']`, or a name for it (`const { call: send } = iii`,
 /// `const send = iii.call.bind(iii)`). Not `save.call`, with a function `save`.
-fn is_client_call(function: N) -> bool {
+fn is_client_call<'a>(scopes: &Scopes<'a>, function: N<'a>) -> bool {
     match function.kind() {
         "member_expression" | "subscript_expression" => {
             member(function).is_some_and(|name| CALLS.contains(&name.as_str()))
-                && function.field("object").is_some_and(|o| !is_function(o))
+                && function
+                    .field("object")
+                    .is_some_and(|o| !is_function(scopes, o))
         }
-        "identifier" => match bound_to(function, &function.text()) {
+        "identifier" => match bound_to(scopes, function, &function.text()) {
             Bound::Field(key) => key_name(key).is_some_and(|name| CALLS.contains(&name.as_str())),
             Bound::Value(value, _) => {
-                let value = inside(value);
-                let bind = (value.kind() == "call_expression")
-                    .then(|| value.field("function"))
-                    .flatten()
-                    .filter(|f| member(*f).as_deref() == Some("bind"))
-                    .and_then(|f| f.field("object"));
-                let value = bind.unwrap_or(value);
-                value.is(&["member_expression", "subscript_expression"]) && is_client_call(value)
+                let value = unbound(value);
+                value.is(&["member_expression", "subscript_expression"])
+                    && is_client_call(scopes, value)
             }
             // `call` that a caller or another file gives.
             Bound::Parameter(_) | Bound::Outside => CALLS.contains(&function.text().as_str()),
@@ -85,15 +83,36 @@ fn is_client_call(function: N) -> bool {
     }
 }
 
+/// The member that a name is, taken from an object: `save` for `s` in
+/// `const { save: s } = store` and `const s = store.save`.
+pub(super) fn taken_member<'a>(scopes: &Scopes<'a>, name: N<'a>) -> Option<String> {
+    match bound_to(scopes, name, &name.text()) {
+        Bound::Field(key) => key_name(key),
+        Bound::Value(value, _) => member(unbound(value)),
+        _ => None,
+    }
+}
+
+/// `x.f` of `x.f.bind(x)`, and any other value itself.
+fn unbound(value: N) -> N {
+    let value = inside(value);
+    (value.kind() == "call_expression")
+        .then(|| value.field("function"))
+        .flatten()
+        .filter(|f| member(*f).as_deref() == Some("bind"))
+        .and_then(|f| f.field("object"))
+        .unwrap_or(value)
+}
+
 /// The object is a function, so its `call` is the one of JavaScript:
 /// `(function () {})`, a function of the file, `[].slice`, `Array.prototype.slice`.
-fn is_function(object: N) -> bool {
+fn is_function<'a>(scopes: &Scopes<'a>, object: N<'a>) -> bool {
     let object = inside(object);
     if object.is(&FUNCTIONS) {
         return true;
     }
     if object.kind() == "identifier" {
-        return function_named(object, &object.text()).is_some();
+        return function_named(scopes, object, &object.text()).is_some();
     }
     let (start, names) = chain(Some(object));
     !names.is_empty()
@@ -102,13 +121,13 @@ fn is_function(object: N) -> bool {
 }
 
 /// The call is on a client that the file makes: `const iii = registerWorker(..)`.
-fn on_client(function: N) -> bool {
+fn on_client<'a>(scopes: &Scopes<'a>, function: N<'a>) -> bool {
     let Some(object) = function.field("object").map(inside) else {
         return false;
     };
     object.kind() == "identifier"
         && matches!(
-            bound_to(object, &object.text()),
+            bound_to(scopes, object, &object.text()),
             Bound::Value(value, _)
                 if Lang::JavaScript.callee_name(inside(value)).as_deref() == Some("registerWorker")
         )
@@ -157,21 +176,23 @@ fn key_name(key: N) -> Option<String> {
 
 /// What `expression` gives as a request: an object, or a name with one value
 /// that no code changes. `steps`: the names and the values that it can go through.
-pub(super) fn asked(expression: N, steps: usize) -> Vec<Asked> {
+pub(super) fn asked<'a>(scopes: &Scopes<'a>, expression: N<'a>, steps: usize) -> Vec<Asked<'a>> {
     let unread = vec![Asked::Unread(expression)];
     let Some(steps) = steps.checked_sub(1) else {
         return unread;
     };
     let node = inside(expression);
     match node.kind() {
-        "object" => id_of(node, steps),
-        "identifier" => match bound_to(node, &node.text()) {
-            Bound::Value(value, scope) if !changed(scope, node) => asked(value, steps),
+        "object" => id_of(scopes, node, steps),
+        "identifier" => match bound_to(scopes, node, &node.text()) {
+            Bound::Value(value, scope) if !changed(scopes, scope, node) => {
+                asked(scopes, value, steps)
+            }
             Bound::Parameter(parameter) => {
                 let written = text(parameter.field("type"));
                 if strip_chars(&written, &[':', ' ']) == "string" {
                     vec![Asked::Text]
-                } else if changed(declaring(node, &node.text()), node) {
+                } else if changed(scopes, declaring(scopes, node, &node.text()), node) {
                     unread
                 } else {
                     vec![Asked::Passed(node)]
@@ -183,7 +204,7 @@ pub(super) fn asked(expression: N, steps: usize) -> Vec<Asked> {
         "ternary_expression" => ["consequence", "alternative"]
             .into_iter()
             .filter_map(|part| node.field(part))
-            .flat_map(|part| asked(part, steps))
+            .flat_map(|part| asked(scopes, part, steps))
             .collect(),
         "binary_expression" => {
             let parts: &[&str] = match text(node.field("operator")).as_str() {
@@ -194,12 +215,12 @@ pub(super) fn asked(expression: N, steps: usize) -> Vec<Asked> {
             parts
                 .iter()
                 .filter_map(|part| node.field(part))
-                .flat_map(|part| asked(part, steps))
+                .flat_map(|part| asked(scopes, part, steps))
                 .collect()
         }
         "call_expression" if text(node.field("function")) == "Object.freeze" => {
             match Lang::JavaScript.call_args(node).as_slice() {
-                [value] => asked(*value, steps),
+                [value] => asked(scopes, *value, steps),
                 _ => unread,
             }
         }
@@ -213,7 +234,7 @@ pub(super) fn asked(expression: N, steps: usize) -> Vec<Asked> {
 
 /// The ids that an object gives: the last `function_id` of its fields, in their
 /// order. A spread after it can give another one.
-fn id_of(object: N, steps: usize) -> Vec<Asked> {
+fn id_of<'a>(scopes: &Scopes<'a>, object: N<'a>, steps: usize) -> Vec<Asked<'a>> {
     let mut found = vec![Asked::Nothing];
     for field in object.named_without(&["comment"]) {
         match field.kind() {
@@ -232,7 +253,7 @@ fn id_of(object: N, steps: usize) -> Vec<Asked> {
             }
             "spread_element" => {
                 let more = match field.named_without(&["comment"]).first() {
-                    Some(value) => asked(*value, steps),
+                    Some(value) => asked(scopes, *value, steps),
                     None => vec![Asked::Unread(field)],
                 };
                 if more.iter().all(|part| matches!(part, Asked::Id(_))) {
@@ -249,15 +270,100 @@ fn id_of(object: N, steps: usize) -> Vec<Asked> {
 /// Code in `scope` can change the object that a name holds: it writes
 /// `function_id` or a computed field, or gives the object to other code. Not
 /// the use `at`, which the scan follows.
-fn changed(scope: N, at: N) -> bool {
+fn changed<'a>(scopes: &Scopes<'a>, scope: N<'a>, at: N<'a>) -> bool {
     let name = at.text();
-    scope.walk().any(|node| {
-        node.is(&["identifier", "shorthand_property_identifier"])
-            && node.text() == name
-            && !node.same(at)
-            && !only_read(node)
-            && declaring(node, &name).same(scope)
+    scopes.changed(scope, &name, at, || {
+        let mut uses = scopes.uses(uses).named(&name, scope);
+        uses.retain(|node| {
+            !only_read(scopes, *node) && declaring(scopes, *node, &name).same(scope)
+        });
+        uses
     })
+}
+
+/// The uses of each name of a file, and the code that writes it: `name = ..`,
+/// `[name] = ..`, `name += ..`, `for (name of ..)`.
+fn uses(root: N) -> Uses {
+    let mut out = Uses::default();
+    for node in root.walk() {
+        let left = match node.kind() {
+            "identifier" | "shorthand_property_identifier" => {
+                out.names.entry(node.text()).or_default().push(node);
+                continue;
+            }
+            "assignment_expression" | "augmented_assignment_expression" => node.field("left"),
+            "for_in_statement" if node.field("kind").is_none() => node.field("left"),
+            "import_statement" | "variable_declarator" => {
+                for (name, module, original) in imports(node) {
+                    let from = out.imports.entry(name).or_default();
+                    from.push((module, original));
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        let mut names = Vec::new();
+        pattern_names(left, &mut names);
+        for name in names {
+            out.writes.entry(name).or_default().push(node);
+        }
+    }
+    out
+}
+
+/// The modules that give `name` to a file, and the name there (see [`Uses::imports`]).
+pub(super) fn imported<'s>(scopes: &'s Scopes, name: &str) -> Option<&'s [(String, String)]> {
+    scopes.uses(uses).imports.get(name).map(Vec::as_slice)
+}
+
+/// The names that `import { A as a } from './x'` or `const { A: a } = require('./x')`
+/// gives, each with its module and its name there: (`a`, `./x`, `A`).
+fn imports(node: N) -> Vec<(String, String, String)> {
+    if node.kind() == "import_statement" {
+        let module = string_value(node.field("source")).unwrap_or_default();
+        let clause = node.walk().filter_map(|part| match part.kind() {
+            "import_specifier" => {
+                let name = part.field("name");
+                Some((text(part.field("alias").or(name)), text(name)))
+            }
+            "import_clause" | "namespace_import" => {
+                let local = part
+                    .named()
+                    .into_iter()
+                    .find(|n| n.kind() == "identifier")?;
+                Some((local.text(), "*".to_string()))
+            }
+            _ => None,
+        });
+        return clause
+            .map(|(local, name)| (local, module.clone(), name))
+            .collect();
+    }
+    let (Some(target), Some(call)) = (node.field("name"), required(node.field("value"))) else {
+        return vec![];
+    };
+    let module = Lang::JavaScript.call_args(call).first().copied();
+    let module = string_value(module).unwrap_or_default();
+    let mut names = Vec::new();
+    pattern_names(Some(target), &mut names);
+    let original = |name: &str| match taken(target, name) {
+        Bound::Field(key) => key_name(key),
+        _ => None,
+    };
+    names
+        .into_iter()
+        .map(|name| {
+            let original = original(&name).unwrap_or_else(|| "*".to_string());
+            (name, module.clone(), original)
+        })
+        .collect()
+}
+
+/// The call `require('./x')` or `import('./x')` that a value is.
+fn required(value: Option<N>) -> Option<N> {
+    let call = inside(value?);
+    let function = call.field("function")?;
+    (function.kind() == "import" || function.text() == "require").then_some(call)
 }
 
 /// The largest expression around `node` whose value can be the one of `node`, as
@@ -278,7 +384,7 @@ fn whole_value(mut node: N) -> (N, Option<N>) {
 }
 
 /// The use of a name reads the object, or writes a field that is not `function_id`.
-fn only_read(name: N) -> bool {
+fn only_read<'a>(scopes: &Scopes<'a>, name: N<'a>) -> bool {
     let (node, parent) = whole_value(name);
     let Some(parent) = parent else {
         return false;
@@ -314,7 +420,7 @@ fn only_read(name: N) -> bool {
         "arguments" => parent.parent().is_some_and(|call| {
             called(call).is_some_and(|function| {
                 let name = function.text();
-                is_client_call(function)
+                is_client_call(scopes, function)
                     || name.starts_with("console.")
                     || ["JSON.stringify", "Object.keys", "structuredClone"].contains(&name.as_str())
             })
@@ -369,6 +475,21 @@ pub(super) fn function_name(node: N) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// The function has its name only from a member: `client.save = (x) => ..`.
+pub(super) fn of_member(node: N) -> bool {
+    if node.field("name").is_some() {
+        return false;
+    }
+    let mut parent = node.parent();
+    while let Some(p) = parent.filter(|p| p.is(&WRAPPERS)) {
+        parent = p.parent();
+    }
+    parent.is_some_and(|p| {
+        p.kind() == "assignment_expression"
+            && p.field("left").is_some_and(|left| member(left).is_some())
+    })
 }
 
 /// A function declaration, or the value of a `const`, `let` or `var`: a free
@@ -462,6 +583,7 @@ pub(super) fn omissible(node: N) -> Vec<bool> {
 }
 
 pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>, String)> {
+    let scopes = &Scopes::new(root);
     // A call through a binding, with each form of import, of the library or of the demo module:
     //   import { state } from 'worker-clients'          state.set(input)
     //   import { state as s } from 'worker-clients'     s.set(input)
@@ -510,7 +632,7 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
                 let path: Vec<String> = known.iter().chain(&made).cloned().collect();
                 if path == ["withClient"]
                     && let Some(id) = bound(bindings, &members)
-                    && !shadowed(m, &m.text())
+                    && !shadowed(scopes, m, &m.text())
                 {
                     out.push((node, id));
                 }
@@ -529,7 +651,7 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
         let path: Vec<String> = prefix.iter().chain(&members).cloned().collect();
         // The scopes are read for a call of the library only.
         if let Some(id) = bound(bindings, &path)
-            && !shadowed(start, &start.text())
+            && !shadowed(scopes, start, &start.text())
         {
             out.push((node, id));
         }
@@ -549,6 +671,7 @@ pub(super) fn binding_calls<'a>(root: N<'a>, bindings: &Bindings) -> Vec<(N<'a>,
 /// `Function.name` gives it: the name of a function expression, or of the
 /// function that a name in scope declares. An arrow has none.
 pub(super) fn fn_sites<'a>(root: N<'a>) -> Vec<Site<'a>> {
+    let scopes = &Scopes::new(root);
     let mut names = Vec::new(); // the names of `fn` in the file
     let mut spaces = Vec::new(); // the names of the SDK module
     for node in root.walk() {
@@ -597,7 +720,7 @@ pub(super) fn fn_sites<'a>(root: N<'a>) -> Vec<Site<'a>> {
             _ => continue,
         };
         // A local name hides the import.
-        if shadowed(head, &head.text()) {
+        if shadowed(scopes, head, &head.text()) {
             continue;
         }
         let args = Lang::JavaScript.call_args(call);
@@ -608,7 +731,7 @@ pub(super) fn fn_sites<'a>(root: N<'a>) -> Vec<Site<'a>> {
         // starts at the name, as in a registration.
         let (handler, name) = match argument.kind() {
             "function_expression" | "function" => (argument, argument.field("name").map(N::text)),
-            "identifier" => match function_named(argument, &argument.text()) {
+            "identifier" => match function_named(scopes, argument, &argument.text()) {
                 Some((handler, name)) => (handler, Some(name)),
                 None => (argument, None),
             },
@@ -629,8 +752,8 @@ pub(super) fn fn_sites<'a>(root: N<'a>) -> Vec<Site<'a>> {
 /// when that scope binds the name to another value (a parameter, a pattern, a
 /// call), binds it more than once, or the code writes the name again: then
 /// the value at the call is not known.
-fn function_named<'a>(node: N<'a>, name: &str) -> Option<(N<'a>, String)> {
-    let Bound::Value(value, _) = bound_to(node, name) else {
+fn function_named<'a>(scopes: &Scopes<'a>, node: N<'a>, name: &str) -> Option<(N<'a>, String)> {
+    let Bound::Value(value, _) = bound_to(scopes, node, name) else {
         return None;
     };
     value
@@ -647,28 +770,19 @@ fn function_named<'a>(node: N<'a>, name: &str) -> Option<(N<'a>, String)> {
 }
 
 /// The innermost scope around `node` that declares `name`, or the program.
-fn declaring<'a>(node: N<'a>, name: &str) -> N<'a> {
+fn declaring<'a>(scopes: &Scopes<'a>, node: N<'a>, name: &str) -> N<'a> {
     let mut scope = node;
     while let Some(part) = scope.parent() {
         scope = part;
         // An `export` is no scope, and the cases of a switch are one block.
         let none = scope.is(&["export_statement", "switch_case", "switch_default"]);
-        if scope.kind() == "program" || !none && declares(scope, node, name) {
+        if scope.kind() == "program" || !none && declares(scopes, scope, node, name) {
             break;
         }
     }
     // A `var` in a block belongs to the function or the program around it,
     // with each other `var` of the name there.
-    if scope.kind() != "program"
-        && function_of(scope).is_none()
-        && statements(scope).into_iter().any(|s| {
-            let mut names = Vec::new();
-            if s.kind() == "variable_declaration" {
-                declared(s, &mut names);
-            }
-            names.iter().any(|bound| bound == name)
-        })
-    {
+    if scopes.of(scope, declared_in).block_vars.contains(name) {
         while let Some(owner) = scope.parent() {
             scope = owner;
             if owner.kind() == "program" || owner.is(&FUNCTIONS) {
@@ -680,13 +794,38 @@ fn declaring<'a>(node: N<'a>, name: &str) -> N<'a> {
 }
 
 /// What `name` is at `node`, in the innermost scope that declares it.
-pub(super) fn bound_to<'a>(node: N<'a>, name: &str) -> Bound<'a> {
-    let scope = declaring(node, name);
-    if assigned(scope, name) {
+pub(super) fn bound_to<'a>(scopes: &Scopes<'a>, node: N<'a>, name: &str) -> Bound<'a> {
+    let scope = declaring(scopes, node, name);
+    // A binding of the same name in an inner scope counts too.
+    if scopes.uses(uses).written(name, scope) {
         return Bound::Other;
     }
-    // Each binding of the name in the scope.
-    let mut found = Vec::new();
+    let declared = scopes.of(scope, declared_in);
+    let mut found = declared.bindings.get(name).cloned().unwrap_or_default();
+    if let Some(parameters) = declared.parameters.get(name) {
+        // A parameter of the function: its value comes from the caller.
+        let owner = function_of(scope).unwrap_or(scope);
+        let around = Lang::JavaScript.function_types();
+        let mut part = node.parent();
+        while let Some(p) = part.filter(|p| !p.is(around)) {
+            part = p.parent();
+        }
+        let direct = part.is_some_and(|p| p.same(owner));
+        found.extend(parameters.iter().map(|parameter| match parameter {
+            Bound::Parameter(_) if !direct => Bound::Other,
+            parameter => *parameter,
+        }));
+    }
+    match found.as_slice() {
+        [one] => *one,
+        [] if scope.kind() == "program" => Bound::Outside,
+        _ => Bound::Other,
+    }
+}
+
+/// The names that the node `scope` declares, and each binding of them in it.
+fn declared_in(scope: N) -> Declared {
+    let mut out = Declared::default();
     let function = function_of(scope);
     // The block whose `var`s are the scope's, in any block in it.
     let hoisting = match function {
@@ -694,33 +833,41 @@ pub(super) fn bound_to<'a>(node: N<'a>, name: &str) -> Bound<'a> {
         None => (scope.kind() == "program").then_some(scope),
     };
     for child in statements(scope) {
+        declared(child, &mut out.names);
+        if hoisting.is_none() && child.kind() == "variable_declaration" {
+            declared(child, &mut out.block_vars);
+        }
         let child = match child.field("declaration") {
             Some(declaration) if child.kind() == "export_statement" => declaration,
             _ => child,
         };
         if !(hoisting.is_some() && child.kind() == "variable_declaration") {
-            bindings_named(child, name, scope, &mut found);
+            bindings(child, scope, &mut out.bindings);
         }
     }
-    if let Some(block) = hoisting {
-        let mut todo = vec![block];
-        while let Some(n) = todo.pop() {
-            if n.kind() == "variable_declaration" {
-                bindings_named(n, name, scope, &mut found);
-            }
-            if !n.is(&FUNCTIONS) && n.kind() != "class_body" {
-                todo.extend(n.named());
+    let mut todo: Vec<N> = hoisting.into_iter().collect();
+    while let Some(n) = todo.pop() {
+        if n.kind() == "variable_declaration" {
+            declared(n, &mut out.vars);
+            bindings(n, scope, &mut out.bindings);
+        }
+        // `for (var state of all)`
+        if n.kind() == "for_in_statement" && n.field("kind").is_some_and(|k| k.text() == "var") {
+            let mut names = Vec::new();
+            pattern_names(n.field("left"), &mut names);
+            for name in names {
+                out.bindings
+                    .entry(name.clone())
+                    .or_default()
+                    .push(Bound::Other);
+                out.vars.insert(name);
             }
         }
+        if !n.is(&FUNCTIONS) && n.kind() != "class_body" {
+            todo.extend(n.named());
+        }
     }
-    // A parameter of the function: its value comes from the caller.
     let owner = function.unwrap_or(scope);
-    let around = Lang::JavaScript.function_types();
-    let mut part = node.parent();
-    while let Some(p) = part.filter(|p| !p.is(around)) {
-        part = p.parent();
-    }
-    let direct = part.is_some_and(|p| p.same(owner));
     let parameters = match owner.field("parameters") {
         Some(all) => all.named(),
         None => owner.field("parameter").into_iter().collect(),
@@ -728,21 +875,35 @@ pub(super) fn bound_to<'a>(node: N<'a>, name: &str) -> Bound<'a> {
     for parameter in parameters {
         let mut names = Vec::new();
         pattern_names(Some(parameter), &mut names);
-        if names.iter().any(|bound| bound == name) {
-            let pattern = parameter.field("left").or(parameter.field("pattern"));
-            let pattern = pattern.unwrap_or(parameter);
-            found.push(if direct && pattern.kind() == "identifier" {
-                Bound::Parameter(parameter)
-            } else {
-                taken(pattern, name)
-            });
+        let pattern = parameter.field("left").or(parameter.field("pattern"));
+        let pattern = pattern.unwrap_or(parameter);
+        for name in names.into_iter().collect::<HashSet<_>>() {
+            let bound = match pattern.kind() {
+                "identifier" => Bound::Parameter(parameter),
+                _ => taken(pattern, &name),
+            };
+            out.parameters.entry(name).or_default().push(bound);
         }
     }
-    match found.as_slice() {
-        [one] => *one,
-        [] if scope.kind() == "program" => Bound::Outside,
-        _ => Bound::Other,
+    // The name of a function or class expression is its own, inside it.
+    if scope.is(&[
+        "function_expression",
+        "function",
+        "generator_function",
+        "class",
+    ]) {
+        out.names.insert(text(scope.field("name")));
     }
+    let mut names = Vec::new();
+    match scope.kind() {
+        "catch_clause" => pattern_names(scope.field("parameter"), &mut names),
+        "for_in_statement" if scope.field("kind").is_some() => {
+            pattern_names(scope.field("left"), &mut names);
+        }
+        _ => {}
+    }
+    out.names.extend(names);
+    out
 }
 
 /// The key that a pattern takes `name` from: `call` of `{ call: name }`, `{ name }`.
@@ -783,60 +944,48 @@ fn statements(scope: N) -> Vec<N> {
     scope.named()
 }
 
-/// The bindings of `name` that a statement of `scope` makes.
-fn bindings_named<'a>(statement: N<'a>, name: &str, scope: N<'a>, found: &mut Vec<Bound<'a>>) {
+/// The bindings that a statement of `scope` makes, into `out`.
+fn bindings<'a>(statement: N<'a>, scope: N<'a>, out: &mut HashMap<String, Vec<Bound<'a>>>) {
+    let mut add = |name: String, bound| out.entry(name).or_default().push(bound);
     match statement.kind() {
-        "function_declaration" if text(statement.field("name")) == name => {
-            found.push(Bound::Value(statement, scope));
+        "function_declaration" => {
+            add(
+                text(statement.field("name")),
+                Bound::Value(statement, scope),
+            );
         }
         "lexical_declaration" | "variable_declaration" => {
             for declarator in statement.named() {
                 if declarator.kind() != "variable_declarator" {
                     continue;
                 }
-                let target = declarator.field("name");
+                let Some(target) = declarator.field("name") else {
+                    continue;
+                };
                 let value = declarator.field("value");
-                if target.is_some_and(|t| t.kind() == "identifier" && t.text() == name) {
-                    found.push(value.map_or(Bound::Other, |value| Bound::Value(value, scope)));
-                } else {
-                    let mut names = Vec::new();
-                    pattern_names(target, &mut names);
-                    if names.iter().any(|bound| bound == name) {
-                        // `const { SAVE } = require('./ids')` is an import.
-                        let import = value
-                            .and_then(|v| inside(v).field("function"))
-                            .is_some_and(|f| f.kind() == "import" || f.text() == "require");
-                        found.push(match target {
-                            Some(pattern) if !import => taken(pattern, name),
-                            _ => Bound::Outside,
-                        });
-                    }
+                if target.kind() == "identifier" {
+                    let bound = value.map_or(Bound::Other, |value| Bound::Value(value, scope));
+                    add(target.text(), bound);
+                    continue;
+                }
+                // `const { SAVE } = require('./ids')` is an import.
+                let import = required(value).is_some();
+                let mut names = Vec::new();
+                pattern_names(Some(target), &mut names);
+                for name in names.into_iter().collect::<HashSet<_>>() {
+                    let bound = match import {
+                        true => Bound::Outside,
+                        false => taken(target, &name),
+                    };
+                    add(name, bound);
                 }
             }
         }
-        "generator_function_declaration" | "class_declaration"
-            if text(statement.field("name")) == name =>
-        {
-            found.push(Bound::Other);
+        "generator_function_declaration" | "class_declaration" => {
+            add(text(statement.field("name")), Bound::Other);
         }
         _ => {}
     }
-}
-
-/// The code in `scope` writes the name `name`: `name = ..`, `[name] = ..`,
-/// `name += ..`, `for (name of ..)`. A binding of the same name in an inner
-/// scope counts too.
-fn assigned(scope: N, name: &str) -> bool {
-    scope.walk().any(|n| {
-        let left = match n.kind() {
-            "assignment_expression" | "augmented_assignment_expression" => n.field("left"),
-            "for_in_statement" if n.field("kind").is_none() => n.field("left"),
-            _ => None,
-        };
-        let mut names = Vec::new();
-        pattern_names(left, &mut names);
-        names.iter().any(|bound| bound == name)
-    })
 }
 
 /// The nodes of a function: their parameters and their `var` names are theirs.
@@ -855,10 +1004,10 @@ const FUNCTIONS: [&str; 8] = [
 /// A scope around `node` declares `name` again: a parameter, a `let`,
 /// `const`, `var`, function or class, a `catch` parameter, a variable of
 /// `for`. The top level is the import's own scope.
-fn shadowed(node: N, name: &str) -> bool {
+fn shadowed<'a>(scopes: &Scopes<'a>, node: N<'a>, name: &str) -> bool {
     let mut part = node.parent();
     while let Some(scope) = part.filter(|p| p.kind() != "program") {
-        if declares(scope, node, name) {
+        if declares(scopes, scope, node, name) {
             return true;
         }
         part = scope.parent();
@@ -867,75 +1016,38 @@ fn shadowed(node: N, name: &str) -> bool {
 }
 
 /// The scope `scope` around `node` declares `name` (see [`shadowed`]).
-fn declares(scope: N, node: N, name: &str) -> bool {
-    let mut local = Vec::new();
-    for child in scope.named() {
-        declared(child, &mut local);
+fn declares<'a>(scopes: &Scopes<'a>, scope: N<'a>, node: N<'a>, name: &str) -> bool {
+    let declared = scopes.of(scope, declared_in);
+    if declared.names.contains(name) {
+        return true;
     }
-    // The cases of a switch are one block: a case falls through to the next.
-    if scope.kind() == "switch_body" {
-        for case in scope.named() {
-            for child in case.named() {
-                declared(child, &mut local);
-            }
-        }
-    }
-    // The name of a function or class expression is its own, inside it.
-    if scope.is(&[
-        "function_expression",
-        "function",
-        "generator_function",
-        "class",
-    ]) {
-        local.push(text(scope.field("name")));
-    }
+    let (parameter, var) = (
+        declared.parameters.contains_key(name),
+        declared.vars.contains(name),
+    );
     // A computed key of a method (`[state.set({})](state) {}`) is outside
-    // the scope of its parameters.
-    let in_key = scope.field("name").is_some_and(|key| within(node, key));
-    if scope.is(&FUNCTIONS) && !in_key {
-        pattern_names(scope.field("parameters"), &mut local);
-        pattern_names(scope.field("parameter"), &mut local);
-        // `var` belongs to the function, in any block of its body. A default
-        // value of a parameter does not see it.
-        let body = scope.field("body").filter(|body| within(node, *body));
-        let mut todo: Vec<N> = body.into_iter().collect();
-        while let Some(n) = todo.pop() {
-            if n.kind() == "variable_declaration" {
-                declared(n, &mut local);
-            }
-            // `for (var state of all)`
-            if n.kind() == "for_in_statement"
-                && n.field("kind").is_some_and(|kind| kind.text() == "var")
-            {
-                pattern_names(n.field("left"), &mut local);
-            }
-            if !n.is(&FUNCTIONS) && n.kind() != "class_body" {
-                todo.extend(n.named());
-            }
-        }
-    }
-    match scope.kind() {
-        "catch_clause" => pattern_names(scope.field("parameter"), &mut local),
-        "for_in_statement" if scope.field("kind").is_some() => {
-            pattern_names(scope.field("left"), &mut local);
-        }
-        _ => {}
-    }
-    local.iter().any(|declared| declared == name)
+    // the scope of its parameters. A default value of a parameter does not
+    // see the `var`s of the body.
+    scope.is(&FUNCTIONS)
+        && (parameter || var)
+        && !scope.field("name").is_some_and(|key| within(node, key))
+        && (parameter || scope.field("body").is_some_and(|body| within(node, body)))
 }
 
 /// The names that a statement declares in its block.
-fn declared(node: N, out: &mut Vec<String>) {
+fn declared(node: N, out: &mut HashSet<String>) {
     match node.kind() {
         "lexical_declaration" | "variable_declaration" => {
+            let mut names = Vec::new();
             for declarator in node.named() {
                 if declarator.kind() == "variable_declarator" {
-                    pattern_names(declarator.field("name"), out);
+                    pattern_names(declarator.field("name"), &mut names);
                 }
             }
+            out.extend(names);
         }
         "function_declaration" | "generator_function_declaration" | "class_declaration" => {
-            out.push(text(node.field("name")));
+            out.insert(text(node.field("name")));
         }
         _ => {}
     }

@@ -11,6 +11,7 @@ mod javascript;
 mod library;
 mod names;
 mod python;
+mod scopes;
 
 pub(crate) use javascript::string_value;
 pub(crate) use python::imports as python_imports;
@@ -22,8 +23,9 @@ pub(crate) use rust::{
     Piece, field_of_type, format_pieces, impl_of, impl_trait_path, impl_type, in_use,
     is_value_name, named_type, shorthand, type_name, typed_field, varied_constants,
 };
+pub(crate) use scopes::{Scopes, module_name, module_path};
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 
@@ -98,6 +100,9 @@ pub(crate) struct Shapes {
     pub(crate) members: HashSet<Span>,
     /// Python: each name in a class body, and in no function of it.
     pub(crate) class_body: HashSet<Span>,
+    /// JavaScript: each call by a name that the code takes from an object, and the member:
+    /// `send(x)` after `const { send } = client` or `const send = client.send`.
+    pub(crate) taken: HashMap<Span, String>,
     /// Rust: what each `use .. as ..` gives a new name to.
     pub(crate) renames: Renames,
 }
@@ -215,12 +220,12 @@ impl Lang {
     }
 
     /// (call node, what its request can be) for each engine call.
-    pub(crate) fn engine_calls<'a>(self, root: N<'a>) -> Vec<(N<'a>, Vec<Asked<'a>>)> {
+    pub(crate) fn engine_calls<'a>(self, scopes: &Scopes<'a>) -> Vec<(N<'a>, Vec<Asked<'a>>)> {
         let calls = match self {
-            Lang::JavaScript => return javascript::engine_calls(root),
-            Lang::Python => return python::engine_calls(root),
-            Lang::Go => go::engine_calls(root),
-            Lang::Rust => rust::engine_calls(root),
+            Lang::JavaScript => return javascript::engine_calls(scopes),
+            Lang::Python => return python::engine_calls(scopes),
+            Lang::Go => go::engine_calls(scopes.root),
+            Lang::Rust => rust::engine_calls(scopes.root),
         };
         calls
             .into_iter()
@@ -229,23 +234,48 @@ impl Lang {
     }
 
     /// What `expression` gives as a request. JavaScript and Python only.
-    pub(crate) fn asked(self, expression: N) -> Vec<Asked> {
+    pub(crate) fn asked<'a>(self, scopes: &Scopes<'a>, expression: N<'a>) -> Vec<Asked<'a>> {
         match self {
-            Lang::JavaScript => javascript::asked(expression, REQUEST_STEPS),
-            Lang::Python => python::asked(expression, REQUEST_STEPS),
+            Lang::JavaScript => javascript::asked(scopes, expression, REQUEST_STEPS),
+            Lang::Python => python::asked(scopes, expression, REQUEST_STEPS),
             Lang::Go | Lang::Rust => vec![Asked::Unread(expression)],
         }
     }
 
     /// What the nearest declaration of a name gives it. None for another
     /// expression, and in Go and Rust.
-    pub(crate) fn bound(self, name: N) -> Option<Bound> {
+    pub(crate) fn bound<'a>(self, scopes: &Scopes<'a>, name: N<'a>) -> Option<Bound<'a>> {
         match self {
             Lang::JavaScript if name.is(&["identifier", "shorthand_property_identifier"]) => {
-                Some(javascript::bound_to(name, &name.text()))
+                Some(javascript::bound_to(scopes, name, &name.text()))
             }
-            Lang::Python if name.kind() == "identifier" => Some(python::bound_to(name)),
+            Lang::Python if name.kind() == "identifier" => {
+                Some(python::bound_to(scopes, name, &name.text()))
+            }
             _ => None,
+        }
+    }
+
+    /// What the top of a file declares `name` as. JavaScript and Python only.
+    pub(crate) fn at_top<'a>(self, scopes: &Scopes<'a>, name: &str) -> Bound<'a> {
+        match self {
+            Lang::JavaScript => javascript::bound_to(scopes, scopes.root, name),
+            Lang::Python => python::bound_to(scopes, scopes.root, name),
+            Lang::Go | Lang::Rust => Bound::Other,
+        }
+    }
+
+    /// The modules that give a file the name `name`, and the name there. None for a name
+    /// that no import of the file gives.
+    pub(crate) fn imported<'s>(
+        self,
+        scopes: &'s Scopes,
+        name: &str,
+    ) -> Option<&'s [(String, String)]> {
+        match self {
+            Lang::JavaScript => javascript::imported(scopes, name),
+            Lang::Python => python::imported(scopes, name),
+            Lang::Go | Lang::Rust => None,
         }
     }
 
@@ -412,9 +442,12 @@ impl Lang {
             ),
         };
         if method {
-            // A method of JavaScript can be a bare name: `const { save } = store`.
+            // A method of JavaScript can be a bare name: `const { save } = store`. The function
+            // of `ref.current = () => ..` is only a member: `current` is a common name.
             return match self {
-                Lang::JavaScript => vec![Key::Name(name.clone()), Key::Member(self, name)],
+                Lang::JavaScript if !javascript::of_member(node) => {
+                    vec![Key::Name(name.clone()), Key::Member(self, name)]
+                }
                 _ => vec![Key::Member(self, name)],
             };
         }
@@ -447,6 +480,8 @@ impl Lang {
                 } else if shapes.class_body.contains(&at) {
                     // A class body reads the functions of the class by their bare names.
                     vec![Key::Name(name.clone()), Key::Member(self, name)]
+                } else if let Some(member) = shapes.taken.get(&at) {
+                    vec![Key::Name(name), Key::Member(self, member.clone())]
                 } else {
                     vec![Key::Name(name)]
                 }
@@ -456,22 +491,29 @@ impl Lang {
     }
 
     /// The member names and the class-body names of a file, into `out` (see [`Shapes`]).
-    pub(crate) fn shapes(self, root: N, file: usize, out: &mut Shapes) {
+    pub(crate) fn shapes(self, scopes: &Scopes, file: usize, out: &mut Shapes) {
         let (access, field) = match self {
             Lang::JavaScript => ("member_expression", "property"),
             Lang::Python => ("attribute", "attribute"),
             Lang::Go => ("selector_expression", "field"),
             Lang::Rust => return,
         };
-        for node in root.walk() {
+        for node in scopes.root.walk() {
             if node.kind() == access
                 && let Some(member) = node.field(field)
             {
                 out.members.insert((file, member.start(), member.end()));
             }
+            if self == Lang::JavaScript
+                && node.kind() == "call_expression"
+                && let Some(name) = called(node).filter(|name| name.kind() == "identifier")
+                && let Some(member) = javascript::taken_member(scopes, name)
+            {
+                out.taken.insert((file, name.start(), name.end()), member);
+            }
         }
         if self == Lang::Python {
-            python::class_body_names(root, file, &mut out.class_body);
+            python::class_body_names(scopes.root, file, &mut out.class_body);
         }
     }
 

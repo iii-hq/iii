@@ -21,8 +21,8 @@ use regex::Regex;
 use crate::access::{Access, Places, access, parameters};
 use crate::deps::{Found, path_dependencies};
 use crate::lang::{
-    Asked, Bound, Held, Id, Key, Lang, Library, Piece, Renames, Shapes, Site, Span,
-    varied_constants,
+    Asked, Bound, Held, Id, Key, Lang, Library, Piece, Renames, Scopes, Shapes, Site, Span,
+    module_name, module_path, varied_constants,
 };
 use crate::schema::Modules;
 use crate::source::{
@@ -174,6 +174,8 @@ struct Scanner<'a> {
     files: &'a [Source],
     langs: Vec<Lang>,
     roots: Vec<N<'a>>,
+    /// The names of each JavaScript and Python file.
+    scopes: Vec<Scopes<'a>>,
     /// The constants of each crate: the worker first, then each path dependency.
     constants: Vec<HashMap<String, String>>,
     /// The Rust constants with another value in another build, with their crate:
@@ -224,6 +226,10 @@ impl<'a> Scanner<'a> {
                 .iter()
                 .map(|src| N::new(src.root(), &src.code))
                 .collect(),
+            scopes: files
+                .iter()
+                .map(|src| Scopes::new(N::new(src.root(), &src.code)))
+                .collect(),
             constants: vec![HashMap::new()],
             varied: HashSet::new(),
             crate_of: vec![0; files.len()],
@@ -254,21 +260,27 @@ impl<'a> Scanner<'a> {
     }
 
     /// (target, how) for an id expression, or (None, "not known").
-    fn resolve(&self, file: usize, expression: Option<N>) -> (Option<String>, &'static str) {
+    fn resolve(&self, file: usize, expression: Option<N<'a>>) -> (Option<String>, &'static str) {
         let value = self.langs[file].unwrap(expression);
         if let Some(literal) = unquote(value) {
             return (Some(literal), "fixed text");
         }
         // The nearest declaration of the name gives its value: a constant of the same
         // name in another function does not.
-        match value.and_then(|value| self.langs[file].bound(value)) {
+        match value.and_then(|value| self.langs[file].bound(&self.scopes[file], value)) {
             Some(Bound::Value(value, _)) => {
                 return match unquote(Some(value)) {
                     Some(constant) => (Some(constant), "constant"),
                     None => (None, "not known"),
                 };
             }
-            None | Some(Bound::Outside) => {}
+            None => {}
+            Some(Bound::Outside) => {
+                if let Some(constant) = self.imported(file, &text(value)) {
+                    let how = constant.as_ref().map_or("not known", |_| "constant");
+                    return (constant, how);
+                }
+            }
             Some(_) => return (None, "not known"),
         }
         let written = text(value);
@@ -277,6 +289,36 @@ impl<'a> Scanner<'a> {
             return (Some(constant), "constant");
         }
         (None, "not known")
+    }
+
+    /// The constant that an import gives the name `name` in `file`: the one at the top of
+    /// the file that the import names. None for a name that no import gives, and
+    /// `Some(None)` when the scan does not find one text for it.
+    fn imported(&self, file: usize, name: &str) -> Option<Option<String>> {
+        let lang = self.langs[file];
+        let mut values = BTreeSet::new();
+        for (module, original) in lang.imported(&self.scopes[file], name)? {
+            let Some((path, whole)) = module_path(self.name(file), module) else {
+                return Some(None);
+            };
+            let original = if original == "*" { name } else { original };
+            let mut read = false;
+            for to in (0..self.files.len()).filter(|to| self.langs[*to] == lang) {
+                let rest = module_name(self.name(to)).strip_suffix(path.as_str());
+                if rest.is_some_and(|rest| rest.is_empty() || !whole && rest.ends_with('/')) {
+                    read = true;
+                    values.insert(match lang.at_top(&self.scopes[to], original) {
+                        Bound::Value(value, _) => unquote(Some(value)),
+                        _ => None,
+                    });
+                }
+            }
+            if !read {
+                return Some(None);
+            }
+        }
+        let constant = values.pop_first().flatten();
+        Some(constant.filter(|_| values.is_empty()))
     }
 
     /// Whether `x.f(..)` in `file`, with this number of arguments (None: not
@@ -527,7 +569,7 @@ impl<'a> Scanner<'a> {
                 let changed = argument.is_some_and(|a| {
                     let lang = self.langs[caller_file];
                     let a = lang.unwrap(Some(a)).unwrap_or(a);
-                    if let Some(bound) = lang.bound(a) {
+                    if let Some(bound) = lang.bound(&self.scopes[caller_file], a) {
                         return !matches!(bound, Bound::Parameter(_));
                     }
                     a.kind() == "identifier"
@@ -733,7 +775,7 @@ impl<'a> Scanner<'a> {
                 if self.one_function(file, name, call) && depth <= HELPER_STEPS {
                     for (file, caller, argument, _) in self.one_step(file, call, Some(name)) {
                         let asked = match argument {
-                            Some(argument) => self.langs[file].asked(argument),
+                            Some(argument) => self.langs[file].asked(&self.scopes[file], argument),
                             None => vec![Asked::Unread(caller)],
                         };
                         // `response.send("text")` says nothing of a wrapper `send(request)`.
@@ -764,19 +806,19 @@ impl<'a> Scanner<'a> {
         }
         // `expression` can be in a request of another function than the call.
         let lang = self.langs[file];
-        let parameter = match lang.bound(expression) {
+        let parameter = match lang.bound(&self.scopes[file], expression) {
             Some(bound) => matches!(bound, Bound::Parameter(_)),
             None => true,
         };
         let mut read = false;
         if parameter && self.one_function(file, expression, call) {
             for (file, caller, argument, weak) in self.helper_steps(file, call, Some(expression)) {
-                let lang = self.langs[file];
+                let (lang, scopes) = (self.langs[file], &self.scopes[file]);
                 // `iii.call({ .. })` is no call of a wrapper `call(id, input)`: it is read by itself.
                 let request = argument.is_some_and(|a| {
                     let id = |part: &Asked| matches!(part, Asked::Id(_));
                     matches!(lang, Lang::JavaScript | Lang::Python)
-                        && (object_of(a).is_some() || lang.asked(a).iter().any(id))
+                        && (object_of(a).is_some() || lang.asked(scopes, a).iter().any(id))
                 });
                 if weak && request {
                     continue;
@@ -1110,7 +1152,7 @@ pub(crate) fn scan(
     for (file, &root) in s.roots.iter().enumerate() {
         let lang = s.langs[file];
         lang.values(root, file, &s.held.registered, &mut s.held.values);
-        lang.shapes(root, file, &mut s.shapes);
+        lang.shapes(&s.scopes[file], file, &mut s.shapes);
         if lang == Lang::Python {
             s.held.dynamic |= crate::lang::python_imports(root, &mut s.held.imported);
         }
@@ -1502,9 +1544,10 @@ pub(crate) fn scan(
     unread.dedup();
 
     let mut found = Vec::new();
-    for (file, &root) in s.roots.iter().enumerate() {
+    let mut seen = HashSet::new();
+    for file in 0..s.roots.len() {
         let lang = s.langs[file];
-        for (call, asked) in lang.engine_calls(root) {
+        for (call, asked) in lang.engine_calls(&s.scopes[file]) {
             if in_test_code(call) {
                 continue;
             }
@@ -1512,7 +1555,7 @@ pub(crate) fn scan(
             // `client.call(r)` can be a call of the client and of a wrapper `call`: one entry.
             let twice = matches!(lang, Lang::JavaScript | Lang::Python);
             for call in calls {
-                if !(twice && found.contains(&call)) {
+                if !twice || seen.insert(call.clone()) {
                     found.push(call);
                 }
             }
