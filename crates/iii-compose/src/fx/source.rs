@@ -127,11 +127,13 @@ pub fn source_of(folder: &Path) -> Result<(Obj, Vec<String>), FxError> {
     }
     // The local dependencies of Go, JavaScript and Python: their code and manifests.
     let (local, warnings) = iii_fx_scan::local_dependency_files(folder).map_err(|error| {
+        let error = unquoted(&format!("{error:#}"));
         bad(format!(
-            "the local dependencies of {}: {error:#}",
+            "the local dependencies of {}: {error}",
             folder.display()
         ))
     })?;
+    let warnings = warnings.iter().map(|text| unquoted(text)).collect();
     files.extend(local);
     files.sort_by(|(a, _), (b, _)| a.split('/').cmp(b.split('/')));
     files.dedup_by(|(a, _), (b, _)| a == b);
@@ -173,8 +175,10 @@ struct PackageCode {
 }
 
 fn package_code(dir: &Path, upload: bool) -> Result<PackageCode, FxError> {
-    let failed =
-        |error: &dyn std::fmt::Display| bad(format!("the source of {}: {error:#}", dir.display()));
+    let failed = |error: &dyn std::fmt::Display| {
+        let error = unquoted(&format!("{error:#}"));
+        bad(format!("the source of {}: {error}", dir.display()))
+    };
     let package = fs::canonicalize(dir).map_err(|error| failed(&error))?;
     let mut listed = iii_fx_scan::source_files(dir).map_err(|error| failed(&error))?;
     let roots = crate_roots(dir)?;
@@ -345,6 +349,12 @@ fn prefix_of(folder: &Path, dir: &Path) -> String {
 pub(crate) fn read_toml(path: &Path) -> Result<toml::Table, FxError> {
     let text = read_text(path).map_err(|e| bad(format!("cannot read {}: {e}", path.display())))?;
     toml_table(path, &text).map_err(bad)
+}
+
+/// The message `text` of the scan, with no line of the file: a TOML error quotes the line, and
+/// the file can be a link to one that did not pass the gate.
+pub(crate) fn unquoted(text: &str) -> String {
+    text.lines().next().unwrap_or_default().to_string()
 }
 
 /// The table in `text`, of the file `path`. The error does not quote the text.
@@ -1631,6 +1641,25 @@ mod tests {
 
     /// A local dependency that the scan cannot read is a warning: here the
     /// worker is in no repository, or the folder is not there.
+    /// The parser of the scan quotes the line. A manifest can link to a file that did not pass
+    /// the gate, and a warning goes in a report.
+    #[cfg(unix)]
+    #[test]
+    fn a_warning_of_the_scan_does_not_quote_the_manifest() {
+        let tree = Tree::repository();
+        tree.write("w/main.py", "print(1)\n")
+            .write("secret", "TOKEN: TOP-SECRET\n");
+        std::os::unix::fs::symlink("../secret", tree.path("w/pyproject.toml")).expect("link");
+        let (_, warnings) = source_of(&tree.path("w")).expect("source");
+        let [warning] = &warnings[..] else {
+            panic!("{warnings:?}");
+        };
+        assert!(
+            warning.ends_with("the scan cannot parse it: TOML parse error at line 1, column 8"),
+            "{warning}"
+        );
+    }
+
     #[test]
     fn local_dependencies_that_the_scan_cannot_read_are_warnings() {
         let tree = Tree::new();

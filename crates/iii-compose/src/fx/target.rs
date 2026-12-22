@@ -34,6 +34,7 @@ use super::json::{Json, Obj, py_str};
 use super::mocks::{Destination, Kind, check_mock, destinations};
 use super::places::{Given, yaml_to_json};
 use super::run::{Case, Plan, Read};
+use super::source::unquoted;
 use super::verify::Stale;
 use crate::config::{ComposeFile, Container, WorkerSource};
 use crate::registry::{Payload, Platform};
@@ -1170,9 +1171,15 @@ impl Target {
             };
             let is_target = index == self.at;
             let worker = read_manifest(folder)?.and_then(|manifest| manifest.name);
-            let scan =
+            let mut scan =
                 iii_fx_scan::scan_worker(folder, is_target.then_some(&bindings), worker.as_deref())
-                    .map_err(|error| bad(format!("the scan of `{}`: {error:#}", member.name)))?;
+                    .map_err(|error| {
+                        let error = unquoted(&format!("{error:#}"));
+                        bad(format!("the scan of `{}`: {error}", member.name))
+                    })?;
+            for unread in &mut scan.unread {
+                unread.why = unquoted(&unread.why);
+            }
             out.push(Read {
                 name: member.name.clone(),
                 no_code: super::run::no_code_lines(folder, &scan.functions),
@@ -2335,6 +2342,34 @@ mod tests {
         assert_eq!(plan.tool, Some(Tool::V8));
         assert_eq!(plan.cases.len(), 1);
         assert!(plan.has_source());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plan_does_not_quote_a_manifest_that_the_scan_cannot_parse() {
+        let tree = demo_project(STATE_PACKAGE);
+        tree.write("secret", "TOKEN: TOP-SECRET\n").write(
+            "orders/worker.ts",
+            "iii.registerFunction('orders::get', async () => 1)\n",
+        );
+        std::os::unix::fs::symlink("../secret", tree.path("orders/pyproject.toml")).expect("link");
+        let compose = ComposeFile::load(tree.path("worker-compose.yaml")).expect("compose");
+        let target = read_target("orders", &compose.base_dir, Some(&compose)).expect("orders");
+        let interfaces = target.interfaces(&HashMap::new()).expect("interfaces");
+        let reads = target.reads(&interfaces).expect("reads");
+        let plan = target.plan(&reads, &interfaces).expect("plan");
+        let why: Vec<&str> = plan
+            .unread
+            .iter()
+            .map(|unread| unread.why.as_str())
+            .collect();
+        assert!(
+            why.iter().any(|why| why.contains("cannot parse it")),
+            "{why:?}"
+        );
+        assert!(!plan.warnings.is_empty());
+        let text = format!("{why:?} {:?}", plan.warnings);
+        assert!(!text.contains("TOP-SECRET"), "{text}");
     }
 
     // ---- the library worker-clients
