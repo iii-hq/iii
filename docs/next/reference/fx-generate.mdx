@@ -389,10 +389,12 @@ A call of the library needs the current client of the SDK: `iii_sdk::current_cli
 | `javascript` | None: the library imports no package, and npm does not check what the package of a linked folder asks for. The worker gives its own `iii-sdk`. npm saves an alpha as `^0.28.0-alpha.4`, which installs `0.28.1`: use `npm install --save-exact`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 
 With an SDK that has no current client, a Rust or Go library does not build, and each call of a
-JavaScript library rejects. The result has a warning when a Rust, Go, or JavaScript worker can take
-such an SDK: `0.28` in `Cargo.toml`, `v0.28.1` in `go.mod`, `^0.28.0-alpha.4` in the `dependencies`
-of `package.json`. A folder, a repository, a `replace` in `go.mod`, a pseudo-version of Go, and the
-npm tag `alpha` give no warning: they do not say a version.
+JavaScript library that needs the current client rejects. A call through `withClient(client)` does
+not need it. The result has a warning when a Rust, Go, or JavaScript worker can take such an SDK:
+`0.28` in `Cargo.toml`, `v0.28.1` in `go.mod`, `^0.28.0-alpha.4` in the `dependencies` of
+`package.json`. These forms give no warning, because `fx::generate` does not read which version they
+give: a folder, a repository, a `replace` in `go.mod`, a pseudo-version of Go, the npm tag `alpha`,
+an npm alias (`npm:iii-sdk@^0.28.0`), and `catalog:` of pnpm.
 
 ## The header
 

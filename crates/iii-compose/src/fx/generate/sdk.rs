@@ -124,11 +124,11 @@ pub(super) fn published_since(version: &str, release: Option<&str>) -> Published
 }
 
 /// The warning for a library whose SDK can have no current client. `taken`:
-/// who takes which version.
-fn no_client(taken: &str, language: &str, requirement: &str) -> String {
-    let take = match published(&tree_version()) {
+/// who takes which version. `ours`: how to take the SDK of the version `tree`.
+fn no_client(taken: &str, language: &str, ours: &str, tree: &str) -> String {
+    let take = match published(tree) {
         Published::Nowhere => "the SDK of the source of this iii, by its path".into(),
-        _ => format!("the SDK of this iii, `{requirement}`"),
+        _ => format!("the SDK of this iii, `{ours}`"),
     };
     format!(
         "{taken}, which can be a version with no current client: the {language} library does not \
@@ -211,7 +211,7 @@ pub fn rust_requirement(
     let text = |table: &toml::Table| toml::Value::Table(table.clone()).to_string();
     let tree = tree_version();
     let ours = match published(&tree) {
-        Published::From => tree,
+        Published::From => tree.clone(),
         _ => format!("={tree}"),
     };
     let key = |table: &toml::Table| text(&exact_table(table.clone()));
@@ -224,7 +224,12 @@ pub fn rust_requirement(
     if let Some(version) = registry_version(&requirement)
         && !has_client(&version, FIRST_RELEASE)
     {
-        warnings.push(no_client(&format!("{taken} `{version}`"), "Rust", &ours));
+        warnings.push(no_client(
+            &format!("{taken} `{version}`"),
+            "Rust",
+            &ours,
+            &tree,
+        ));
     }
     Ok((library_value(requirement, library), warnings))
 }
@@ -395,7 +400,13 @@ fn library_value(mut requirement: toml::Table, library: &Path) -> toml::Value {
 /// A warning for each JavaScript worker whose `package.json` can take an
 /// `iii-sdk` with no current client.
 pub fn node_warnings(compose: &ComposeFile) -> Vec<String> {
-    let ours = tree_version();
+    node_warnings_at(compose, &tree_version())
+}
+
+/// [`node_warnings`] of the iii of the version `tree`. Without `--save-exact`,
+/// npm saves `^` and the warning comes again.
+fn node_warnings_at(compose: &ComposeFile, tree: &str) -> Vec<String> {
+    let ours = format!("npm install --save-exact iii-sdk@{tree}");
     let mut out = Vec::new();
     for language in ["javascript", "typescript"] {
         let (workers, _) = workers_of(compose, language);
@@ -407,7 +418,7 @@ pub fn node_warnings(compose: &ComposeFile) -> Vec<String> {
             };
             if !npm_has_client(range, FIRST_RELEASE) {
                 let taken = format!("`{worker}` takes iii-sdk `{range}`");
-                out.push(no_client(&taken, "JavaScript", &ours));
+                out.push(no_client(&taken, "JavaScript", &ours, tree));
             }
         }
     }
@@ -415,8 +426,9 @@ pub fn node_warnings(compose: &ComposeFile) -> Vec<String> {
 }
 
 /// [`has_client`] of a range of npm: a bare version is that version only, a
-/// space is an "and", and `||` an "or". A folder, a URL, `workspace:*` and the
-/// tag `alpha` do not say a version, and count as yes.
+/// space is an "and", and `||` an "or". A folder, a URL, `workspace:*`,
+/// `catalog:`, an alias (`npm:`) and the tag `alpha` count as yes: they do not
+/// say a version, or say it in another place or form.
 fn npm_has_client(range: &str, release: Option<&str>) -> bool {
     range.contains([':', '/'])
         || range.trim() == "alpha"
@@ -465,7 +477,8 @@ pub fn go_requirement(compose: &ComposeFile) -> Result<(String, Vec<String>), Fx
         replaced |= go_replaced(&text, GO_MODULE);
         found.push((format!("`{worker}`"), version));
     }
-    let ours = format!("v{}", tree_version());
+    let tree = tree_version();
+    let ours = format!("v{tree}");
     let taken = match found.first() {
         Some((worker, _)) => format!("{worker} takes {GO_MODULE}"),
         None => format!("no Go worker takes {GO_MODULE}, and the library takes"),
@@ -477,7 +490,12 @@ pub fn go_requirement(compose: &ComposeFile) -> Result<(String, Vec<String>), Fx
     }
     let known = !replaced && !GO_COMMIT.is_match(&version);
     if known && published(&version[1..]) == Published::Nowhere {
-        warnings.push(no_client(&format!("{taken} `{version}`"), "Go", &ours));
+        warnings.push(no_client(
+            &format!("{taken} `{version}`"),
+            "Go",
+            &ours,
+            &tree,
+        ));
     }
     Ok((version, warnings))
 }
@@ -605,6 +623,32 @@ mod tests {
     }
 
     #[test]
+    fn the_warning_of_a_javascript_worker_gives_the_command_that_ends_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("worker-compose.yaml");
+        fs::write(&file, "containers:\n  a:\n    worker: path://./a\n").expect("compose");
+        fs::create_dir(dir.path().join("a")).expect("folder");
+        let manifest = "name: a\nlanguage: typescript\n";
+        fs::write(dir.path().join("a/iii.worker.yaml"), manifest).expect("manifest");
+        let compose = ComposeFile::load(&file).expect("compose");
+        let warned = |range: &str| {
+            let package = serde_json::json!({ "dependencies": { "iii-sdk": range } }).to_string();
+            fs::write(dir.path().join("a/package.json"), package).expect("package");
+            node_warnings_at(&compose, "0.28.0-alpha.4")
+        };
+        assert_eq!(
+            warned("^0.28.0-alpha.4"),
+            [
+                "`a` takes iii-sdk `^0.28.0-alpha.4`, which can be a version with no current client: \
+              the JavaScript library does not work with one. Give the JavaScript workers the SDK of \
+              this iii, `npm install --save-exact iii-sdk@0.28.0-alpha.4`, and call again."
+            ]
+        );
+        // What the command saves.
+        assert!(warned("0.28.0-alpha.4").is_empty());
+    }
+
+    #[test]
     fn a_range_of_npm_that_takes_a_stable_with_no_current_client_is_known() {
         let first = Some("0.29.0");
         // npm installs 0.28.1 for each of these, or can.
@@ -628,6 +672,8 @@ mod tests {
             "alpha",
             "file:../../sdk",
             "workspace:*",
+            "catalog:",
+            "npm:iii-sdk@^0.28.0",
             "github:iii-hq/iii",
         ] {
             assert!(npm_has_client(range, None), "{range}");
