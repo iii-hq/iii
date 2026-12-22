@@ -26,15 +26,6 @@ pub struct Given {
     pub config: Json,
 }
 
-impl Given {
-    fn part(&self, what: &str) -> &Json {
-        match what {
-            "env" => &self.env,
-            _ => &self.config,
-        }
-    }
-}
-
 /// A configuration with another one over it, as compose merges a
 /// `config_override` (see [`crate::configuration::merge`]).
 pub fn over(base: &Json, top: &Json) -> Json {
@@ -449,17 +440,23 @@ fn split_url(url: &str) -> Option<(String, Option<String>, Option<u16>)> {
     Some((scheme, host, port))
 }
 
+/// What the entries of a key with `*` give: their places, and the keys of those with no place.
+struct Entries {
+    places: Vec<Json>,
+    unset: Vec<Json>,
+}
+
 /// The places of a type whose configuration key has `*`: what the key of each entry gives, else
 /// the default of the type. The entries are those of the configuration that the worker under
 /// test gets: `test` over `real`. None when it has no entry. An entry with no value, of a type
-/// with no default, has no place: its key is in the second list. `read` makes the place of a
+/// with no default, has no place ([`Entries::unset`]). `read` makes the place of a
 /// value, or says why the value of a key gives none.
 fn entry_places(
     effect: &Obj,
     real: &Given,
     test: &Given,
     read: impl Fn(&str, &Json) -> Result<Json, String>,
-) -> Result<Option<(Vec<Json>, Vec<Json>)>, String> {
+) -> Result<Option<Entries>, String> {
     let Some(key) = effect
         .get("config")
         .and_then(Json::as_str)
@@ -509,11 +506,11 @@ fn entry_places(
             places.push(place);
         }
     }
-    Ok(Some((places, unset)))
+    Ok(Some(Entries { places, unset }))
 }
 
 /// Gives an effect the places of the entries of its key, and the keys of the entries with none.
-fn insert_entries(effect: &mut Obj, (places, unset): (Vec<Json>, Vec<Json>)) {
+fn insert_entries(effect: &mut Obj, Entries { places, unset }: Entries) {
     effect.insert("test_places".into(), Json::Array(places));
     if !unset.is_empty() {
         effect.insert("test_unset".into(), Json::Array(unset));
