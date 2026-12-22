@@ -35,6 +35,7 @@
 //! Cancel: drop the future of [`build`]. The step that runs is killed with
 //! its process group; a blocking step (the Go copy) ends alone.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -44,6 +45,9 @@ use std::process::Stdio;
 use iii_fx_coverage::{BuildAdditions, BuildFile, Tool, build_additions};
 
 use super::builder::{GUEST_BUILD, GUEST_TARGET, guest_join, guest_path};
+use super::includes::Refused;
+use super::source::links_not_uploaded;
+use super::upload::{copy, files_of};
 use crate::process::{Outcome, Supervised, spawn_supervised};
 use crate::vm_call::WORKER_CLIENTS_DIR as LIBRARY;
 
@@ -269,6 +273,10 @@ pub struct Built {
     pub image: Option<String>,
     /// Rust: the paths of the project that rustc read, as its `.d` files have them.
     pub reads: Vec<PathBuf>,
+    /// The real file of each one of `files` with a link in its path: the VM gets that one.
+    pub real: BTreeMap<PathBuf, PathBuf>,
+    /// Source and Go: the links of the worker folder that the upload leaves out.
+    pub refused: Vec<Refused>,
 }
 
 /// What the read of the coverage needs ([`iii_fx_coverage::HostCoverage::new`]).
@@ -611,7 +619,7 @@ pub async fn build(host: Host, request: &Request, temp: &Path) -> Result<Built, 
         return Err(log.error(BuildErrorKind::Worker, message));
     }
     preflight(&plan, &request.name).map_err(|m| log.error(BuildErrorKind::Tools, m))?;
-    prepare(&plan, &request.folder)
+    let mut refused = prepare(&plan, &request.folder)
         .await
         .map_err(|m| log.error(BuildErrorKind::Failed, m))?;
     for step in &plan.steps {
@@ -619,6 +627,9 @@ pub async fn build(host: Host, request: &Request, temp: &Path) -> Result<Built, 
             let mut message = lock_message(step, &tail(&log.path)).unwrap_or(message);
             if let Some(lost) = &plan.lost_place {
                 message = format!("{message} {lost}");
+            }
+            if let Some(links) = links_not_uploaded(&request.folder, &refused) {
+                message = format!("{message} {links}");
             }
             return Err(log.error(BuildErrorKind::Failed, message));
         }
@@ -629,18 +640,24 @@ pub async fn build(host: Host, request: &Request, temp: &Path) -> Result<Built, 
         }
         _ => plan.binary.clone(),
     };
-    let (root, files) = match &binary {
+    let (root, files, real) = match &binary {
         Some(binary) => {
             if plan.kind != Kind::Binary {
                 is_program_for(binary, host.guest)
                     .map_err(|m| log.error(BuildErrorKind::Failed, m))?;
             }
             let root = binary.parent().unwrap_or(Path::new("/")).to_path_buf();
-            (root, vec![binary.clone()])
+            let real = fs::canonicalize(binary).unwrap_or_else(|_| binary.clone());
+            let real = BTreeMap::from([(binary.clone(), real)]);
+            (root, vec![binary.clone()], real)
         }
         None => {
             let folder = request.folder.clone();
-            let files = tokio::task::spawn_blocking(move || source_files(&folder))
+            let library = request
+                .library
+                .as_ref()
+                .map(|library| library.folder.clone());
+            let files = tokio::task::spawn_blocking(move || files_of(&folder, library.as_deref()))
                 .await
                 .map_err(|e| e.to_string())
                 .and_then(|files| files.map_err(|e| e.to_string()))
@@ -650,7 +667,8 @@ pub async fn build(host: Host, request: &Request, temp: &Path) -> Result<Built, 
                         format!("cannot list {}: {e}", request.folder.display()),
                     )
                 })?;
-            (request.folder.clone(), files)
+            refused = files.refused;
+            (request.folder.clone(), files.files, files.real)
         }
     };
     let coverage = plan.tool.map(|tool| Coverage {
@@ -669,6 +687,8 @@ pub async fn build(host: Host, request: &Request, temp: &Path) -> Result<Built, 
         log: log.path,
         image: None,
         reads: Vec::new(),
+        real,
+        refused,
     })
 }
 
@@ -753,11 +773,11 @@ fn is_executable(file: &Path) -> bool {
     file.is_file()
 }
 
-/// Makes the folders, the Go copy and the added files.
-async fn prepare(plan: &Plan, folder: &Path) -> Result<(), String> {
+/// Makes the folders, the Go copy and the added files. Gives the links that the copy leaves out.
+async fn prepare(plan: &Plan, folder: &Path) -> Result<Vec<Refused>, String> {
     let plan = plan.clone();
     let folder = folder.to_path_buf();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
+    tokio::task::spawn_blocking(move || -> Result<Vec<Refused>, String> {
         for dir in &plan.dirs {
             fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
         }
@@ -773,32 +793,49 @@ async fn prepare(plan: &Plan, folder: &Path) -> Result<(), String> {
                 .filter(|(from, _)| from.is_dir())
                 .map(|(from, to)| (from.as_path(), to.as_path())),
         );
+        let mut refused = Vec::new();
+        let library = plan.library.as_ref().and_then(|(from, _)| from.parent());
         for (from, to) in copies {
-            copy_source(from, to)
+            let left_out = copy_source(from, to, library)
                 .map_err(|e| format!("cannot copy {} to {}: {e}", from.display(), to.display()))?;
+            refused.extend(left_out);
         }
         for (dir, file) in &plan.files {
             file.write(dir)
                 .map_err(|e| format!("cannot write {} in {}: {e}", file.name, dir.display()))?;
         }
-        Ok(())
+        Ok(refused)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// The copy of the Go worker of `request` that its build reads, and the links that it leaves out.
+#[cfg(test)]
+pub(crate) async fn go_copy(host: Host, request: &Request, temp: &Path) -> (PathBuf, Vec<Refused>) {
+    let plan = plan(host, request, temp).expect("a plan");
+    let refused = prepare(&plan, &request.folder).await.expect("a copy");
+    (plan.copy.expect("a copy for the coverage"), refused)
 }
 
 /// The files of a worker to upload, as validate.py: each file under `folder`
 /// with no part of its path in [`NOT_SOURCE`], sorted. A link to a file is a
 /// file; a link to a folder is not entered.
 pub fn source_files(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    walk(folder, &mut files)?;
-    // Path orders by parts, as Python's sorted() of paths.
-    files.sort();
-    Ok(files)
+    Ok(source_entries(folder)?.0)
 }
 
-fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
+/// The [`source_files`] of `folder`, and its links to a folder, sorted.
+pub(crate) fn source_entries(folder: &Path) -> std::io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let (mut files, mut links) = (Vec::new(), Vec::new());
+    walk(folder, &mut files, &mut links)?;
+    // Path orders by parts, as Python's sorted() of paths.
+    files.sort();
+    links.sort();
+    Ok((files, links))
+}
+
+fn walk(dir: &Path, files: &mut Vec<PathBuf>, links: &mut Vec<PathBuf>) -> std::io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         if NOT_SOURCE.iter().any(|name| entry.file_name() == **name) {
@@ -807,21 +844,24 @@ fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
         let path = entry.path();
         let kind = entry.file_type()?;
         if kind.is_dir() {
-            walk(&path, files)?;
+            walk(&path, files, links)?;
         } else if kind.is_file() || (kind.is_symlink() && path.is_file()) {
             files.push(path);
+        } else if kind.is_symlink() && path.is_dir() {
+            links.push(path);
         }
     }
     Ok(())
 }
 
-/// Copies the [`source_files`] of `from` into `to`, made new.
-fn copy_source(from: &Path, to: &Path) -> std::io::Result<()> {
+/// Copies the [`files_of`] of `from` into `to`, made new. Gives the links that it leaves out.
+fn copy_source(from: &Path, to: &Path, library: Option<&Path>) -> std::io::Result<Vec<Refused>> {
     if to.exists() {
         fs::remove_dir_all(to)?;
     }
     fs::create_dir_all(to)?;
-    for file in source_files(from)? {
+    let found = files_of(from, library)?;
+    for file in &found.files {
         let Ok(relative) = file.strip_prefix(from) else {
             continue;
         };
@@ -829,9 +869,9 @@ fn copy_source(from: &Path, to: &Path) -> std::io::Result<()> {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(&file, &target)?;
+        copy(found.real.get(file).unwrap_or(file), &target)?;
     }
-    Ok(())
+    Ok(found.refused)
 }
 
 /// The arch of an ELF file of 64 bits, little endian, from its first 20 bytes.
@@ -1808,7 +1848,7 @@ not json: a line of a tool
         fs::write(from.join("cases.json"), "{}").unwrap();
         fs::create_dir_all(&to).unwrap();
         fs::write(to.join("old.go"), "").unwrap();
-        copy_source(&from, &to).unwrap();
+        copy_source(&from, &to, None).unwrap();
         let copied: Vec<PathBuf> = source_files(&to)
             .unwrap()
             .iter()

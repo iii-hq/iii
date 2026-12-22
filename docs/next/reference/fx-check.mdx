@@ -142,6 +142,15 @@ The check writes nothing else in the folder. Builds, coverage files, and logs go
 `cases.json`, `effects.json`, `interface.json`, `node_modules`, `target`, `.git`, `.venv`,
 `__pycache__`.
 
+A link to a file is in the upload as a copy of the file, and the coverage build of a Go worker
+gets the same copy. The file must be of the project: in the worker folder, or in the repository
+(the nearest folder with a `.git`) with no hidden name on its path, not ignored by git, and at most
+64 MiB. Another link is not in the upload, and it is an ERROR of each function of the worker under
+test. The upload does not enter a link to a folder. It is the same ERROR when the folder is not of
+the project, but not when git ignores the link itself. A link in the `bin` folder of a Python venv (a
+folder with a `pyvenv.cfg`) is left out with no ERROR. The check reads the file that it saw: a path
+that becomes a link after that stops the check. For a Rust worker, see [Rust builds](#rust-builds).
+
 ## The functions of the source
 
 The scan finds each function of the worker by its registration call or by its `fn` definition. The

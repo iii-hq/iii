@@ -393,6 +393,8 @@ pub struct BuildClosure {
     /// Each host file that the build reads, in its canonical folder, sorted.
     /// A link to a file is a file.
     pub files: Vec<PathBuf>,
+    /// The real file of each one of them that is a link.
+    pub real: BTreeMap<PathBuf, PathBuf>,
     /// The links of the host on the way to them.
     pub links: Vec<Symlink>,
     /// The files that the project names, and that it leaves out.
@@ -691,7 +693,8 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
             packages.push(member.clone());
         }
     }
-    let mut found = BTreeSet::new();
+    // Each file, and the real one that the rule saw.
+    let mut found = BTreeMap::new();
     // The folders that a link of a package reaches.
     let mut linked = BTreeSet::new();
     for dir in &packages {
@@ -702,7 +705,7 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
         let package = fs::canonicalize(dir).map_err(|error| failed(&error))?;
         // Where rustc opens it: the links on the way go into the upload, and
         // a module folder through a link is uploaded whole (`include_str!`).
-        for (declared, _) in code.modules {
+        for (declared, module) in code.modules {
             let mut on_the_way = BTreeSet::new();
             let parent = declared.parent().unwrap_or(dir);
             let real = follow(parent, &mut on_the_way).map_err(|error| failed(&error))?;
@@ -713,9 +716,10 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
                 links.extend(on_the_way);
                 linked.insert((package.clone(), real));
             }
-            found.insert(declared);
+            found.insert(declared, module);
         }
-        found.extend(code.included.files);
+        let files = code.included.files.into_iter();
+        found.extend(files.map(|file| (file.clone(), file)));
         refused.extend(code.included.refused);
     }
     // A target folder through a link (`src -> ../shared-src`): the link, and
@@ -754,7 +758,7 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
                 None => of_project(dir, &real, true, &mut refused),
             };
             if kept {
-                found.insert(file);
+                found.insert(file, real);
             }
         }
     }
@@ -766,24 +770,24 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
             if walked.iter().any(|dir| file.starts_with(dir))
                 || project_rule(package, &real, true).is_none()
             {
-                found.insert(file);
+                found.insert(file, real);
             }
         }
     }
-    found.extend(roots.iter().map(|root| root.join("Cargo.toml")));
-    for file in config_files(folder) {
+    let manifests = roots.iter().map(|root| root.join("Cargo.toml"));
+    for file in manifests.chain(config_files(folder)) {
         let real = fs::canonicalize(&file)
             .map_err(|e| bad(format!("the build file {}: {e}", file.display())))?;
         // One above the repository is of the user.
         let own = repository(folder).is_some_and(|root| file.starts_with(root));
         if real == file || !own || of_project(folder, &real, true, &mut refused) {
-            found.insert(file);
+            found.insert(file, real);
         }
     }
     // The config of the host's cargo home, wherever the walks found it.
     let home = cargo_home.map(|home| fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf()));
-    let mut files = BTreeSet::new();
-    for file in found {
+    let mut files = BTreeMap::new();
+    for (file, real) in found {
         let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
             continue;
         };
@@ -795,8 +799,8 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
             continue;
         }
         let file = dir.join(name);
-        if file.is_file() {
-            files.insert(file);
+        if real.is_file() {
+            files.insert(file, real);
             links.extend(on_the_way);
         }
     }
@@ -808,12 +812,9 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
         .filter(|one| one.error)
         .map(|one| one.path.as_path())
         .collect();
-    files.retain(|file| {
-        errors.is_empty()
-            || fs::canonicalize(file).is_ok_and(|real| !errors.contains(real.as_path()))
-    });
+    files.retain(|_, real| !errors.contains(real.as_path()));
     let names = files
-        .iter()
+        .keys()
         .chain(links.iter().flat_map(|link| [&link.path, &link.target]));
     if let Some(path) = names.into_iter().find(|path| path.to_str().is_none()) {
         return Err(bad(format!(
@@ -822,7 +823,11 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
         )));
     }
     Ok(BuildClosure {
-        files: files.into_iter().collect(),
+        files: files.keys().cloned().collect(),
+        real: files
+            .into_iter()
+            .filter(|(file, real)| file != real)
+            .collect(),
         links: links.into_iter().collect(),
         refused,
     })
@@ -959,6 +964,19 @@ pub(crate) fn not_uploaded(folder: &Path, refused: &[Refused]) -> Option<String>
              out: {}.",
             named(found)
         )
+    })
+}
+
+/// The ERROR of the links of the worker in `folder` that its upload leaves out.
+pub(crate) fn links_not_uploaded(folder: &Path, refused: &[Refused]) -> Option<String> {
+    let link = |one: &Refused| {
+        let target = relative(folder, &one.path);
+        format!("{} -> {target} ({})", one.literal, one.why)
+    };
+    let found: BTreeSet<String> = refused.iter().map(link).collect();
+    (!found.is_empty()).then(|| {
+        let found = named(found);
+        format!("a link goes to a place that the upload leaves out: {found}.")
     })
 }
 

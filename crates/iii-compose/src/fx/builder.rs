@@ -27,7 +27,7 @@
 //! open: cargo downloads the crates, rustup a toolchain or a component. The
 //! record of the check does not see the builder: it is not a worker of the run.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
@@ -444,6 +444,8 @@ pub struct Job {
     /// The links of the host on the way to them: the name in the archive,
     /// then the target ([`link_target`]).
     pub links: Vec<(String, String)>,
+    /// The real file of each one of `closure` that is a link.
+    pub real: BTreeMap<PathBuf, PathBuf>,
     /// The included files that the closure leaves out.
     pub refused: Vec<Refused>,
 }
@@ -480,6 +482,7 @@ impl Job {
             plan,
             image,
             closure: closure.files,
+            real: closure.real,
             links,
             refused: closure.refused,
         })
@@ -615,10 +618,17 @@ async fn build_group(
 type Upload = (Vec<(PathBuf, String)>, Vec<(String, String)>);
 
 fn upload_of(jobs: &[&Job]) -> Upload {
-    let files: BTreeSet<&PathBuf> = jobs.iter().flat_map(|job| &job.closure).collect();
+    let files: BTreeMap<&PathBuf, &PathBuf> = jobs
+        .iter()
+        .flat_map(|job| {
+            job.closure
+                .iter()
+                .map(|file| (file, job.real.get(file).unwrap_or(file)))
+        })
+        .collect();
     let names = files
         .into_iter()
-        .map(|file| (file.clone(), archive_name(file)))
+        .map(|(file, real)| (real.clone(), archive_name(file)))
         .collect();
     let links: BTreeSet<(String, String)> = jobs
         .iter()
@@ -755,8 +765,11 @@ async fn build_one(
             .cloned()
             .collect(),
     });
+    let real = std::fs::canonicalize(&binary).unwrap_or_else(|_| binary.clone());
     Ok(Built {
         kind: Kind::Rust,
+        real: BTreeMap::from([(binary.clone(), real)]),
+        refused: Vec::new(),
         root: plan.build.clone(),
         files: vec![binary.clone()],
         binary: Some(binary),
@@ -1761,6 +1774,7 @@ Symbol table '.dynsym' contains 8 entries:
             plan: plan_of(&request(name, false)),
             image: RustImage::of(Some(tag)),
             closure: Vec::new(),
+            real: BTreeMap::new(),
             links: Vec::new(),
             refused: Vec::new(),
         };

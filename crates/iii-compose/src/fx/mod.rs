@@ -25,6 +25,7 @@
 //! list    the list of the worker, and its interface (with `from` items)
 //! source  the files that the interface depends on (`source`), with their hashes
 //! json    an ordered JSON value, and the text of Python's json module
+//! upload  the files of a worker folder for its VM, and the rule for its links
 //! vm      one worker in its VM: upload, install, start, the disk, the coverage
 //! live    the live Driver: the build, the stack and a VM for each worker
 //! report  the progress rows and the end report of the demo
@@ -65,6 +66,7 @@ pub mod start;
 pub mod target;
 pub mod tiers;
 pub mod trust;
+pub mod upload;
 pub mod verify;
 pub mod vm;
 

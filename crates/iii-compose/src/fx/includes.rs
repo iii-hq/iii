@@ -192,6 +192,11 @@ fn ignored(root: &Path, path: &Path) -> bool {
     false
 }
 
+/// Whether git ignores `path`, which is of the folder `package`, and does not track it.
+pub(crate) fn git_ignores(package: &Path, path: &Path) -> bool {
+    repository(package).is_some_and(|root| ignored(root, path) && !tracked(root, path))
+}
+
 /// Whether the index of git has `path`: a pattern does not ignore a tracked file. With no
 /// `git` on the host, no file is tracked.
 fn tracked(root: &Path, path: &Path) -> bool {

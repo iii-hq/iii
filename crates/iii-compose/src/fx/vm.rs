@@ -921,8 +921,9 @@ pub fn start_script(env: &[(String, String)], command: &str) -> String {
     )
 }
 
-/// The files of a worker as one tar.gz: `(file on the host, name in /work)`.
-/// It follows a link to a file and keeps the mode, as Python's `tarfile`.
+/// The files of a worker as one tar.gz: `(real file on the host, name in /work)`.
+/// It keeps the mode, as Python's `tarfile`. A link in the path of a file is an
+/// error ([`super::upload::open`]).
 pub fn archive(files: &[(PathBuf, String)]) -> std::io::Result<Vec<u8>> {
     archive_with_links(files, &[])
 }
@@ -934,9 +935,8 @@ pub fn archive_with_links(
 ) -> std::io::Result<Vec<u8>> {
     let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     let mut tar = tar::Builder::new(encoder);
-    tar.follow_symlinks(true);
     for (path, name) in files {
-        tar.append_path_with_name(path, name)?;
+        tar.append_file(name, &mut super::upload::open(path)?)?;
     }
     for (name, target) in links {
         let mut header = tar::Header::new_gnu();

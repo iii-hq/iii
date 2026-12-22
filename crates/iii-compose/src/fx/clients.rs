@@ -385,9 +385,15 @@ pub fn holds(library: &Library, file: &Path) -> bool {
 }
 
 /// The files of the library for a VM: each file, and its name under the
-/// place of the library. The names of [`super::build::source_files`] stay out.
+/// place of the library. The names of [`super::build::source_files`] stay out,
+/// and a link that leaves the project is an error.
 pub fn files(library: &Library) -> std::io::Result<Vec<(PathBuf, String)>> {
-    Ok(super::build::source_files(&library.folder)?
+    let mut found = super::upload::files_of(&library.folder, None)?;
+    if let Some(error) = super::source::links_not_uploaded(&library.folder, &found.refused) {
+        return Err(std::io::Error::other(error));
+    }
+    Ok(found
+        .files
         .into_iter()
         .filter_map(|file| {
             let name = file
@@ -397,7 +403,7 @@ pub fn files(library: &Library) -> std::io::Result<Vec<(PathBuf, String)>> {
                 .map(|part| part.as_os_str().to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
                 .join("/");
-            Some((file, name))
+            Some((found.real.remove(&file).unwrap_or(file), name))
         })
         .collect())
 }
