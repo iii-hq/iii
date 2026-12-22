@@ -2381,6 +2381,31 @@ mod tests {
         assert!(plan.has_source());
     }
 
+    /// The scan of a run opens the `#[path]` files that `source` has, and no other one.
+    #[test]
+    fn a_scan_of_the_run_reads_the_path_modules_of_the_source() {
+        let main = "#[path = \"../../shared/init.rs\"]\nmod shared;\n\
+             struct R { f: Box<dyn Fn(In) -> Out> }\n\
+             impl R { fn run(&self, x: In) -> Out { (self.f)(x) } }\n\
+             fn save(x: In) -> Out { iii.trigger(\"state::set\", x) }\n\
+             fn main() { let r = R { f: Box::new(save) }; \
+             iii.register_function(\"notes::run\", RegisterFunction::new(move |x: In| r.run(x))); }\n";
+        for (ignored, whole) in [("", true), ("shared/\n", false)] {
+            let tree = demo_project(STATE_PACKAGE);
+            tree.write(".git/HEAD", "")
+                .write(".gitignore", ignored)
+                .write("notes/Cargo.toml", "[package]\nname = \"notes\"\n")
+                .write("notes/src/main.rs", main)
+                .write("shared/init.rs", "fn init() {}\n");
+            let compose = ComposeFile::load(tree.path("worker-compose.yaml")).expect("compose");
+            let target = read_target("notes", &compose.base_dir, Some(&compose)).expect("notes");
+            let reads = target.reads(&IndexMap::new()).expect("reads");
+            let notes = reads.iter().find(|read| read.name == "notes");
+            let unread = &notes.expect("the read of notes").scan.unread;
+            assert_eq!(unread.is_empty(), whole, "{ignored}: {unread:?}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_plan_does_not_quote_a_manifest_that_the_scan_cannot_parse() {
