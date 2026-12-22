@@ -203,7 +203,7 @@ The engine removes Unicode control characters (U+0000–U+001F and U+007F–U+00
 
 The list applies in every namespace the session may declare. The namespace is checked first: a register outside the session's `namespaces` is refused with `NAMESPACE_FORBIDDEN`, whatever its name. `function_registration_prefix` applies only to function IDs.
 
-A worker that reconnects (`Reattach`) keeps its previous name only if the new session may hold it. Otherwise the engine releases the name when the old connection retires. When reattach is applied, the engine disposes the remaining observers under that name with `FORBIDDEN`, even before registration. If a restart under the same name, namespace and principal already replaced a suspended observer, its disposal reason stays `OBSERVER_DISCONNECTED`. The replacement starts with fresh counters and expiry.
+A worker that reconnects (`Reattach`) keeps its previous name only if the new session may hold it. Otherwise the engine releases the name when the old connection retires. When reattach is applied, the engine disposes any of the previous connection's remaining observers under that name with `FORBIDDEN`, even before registration. If a restart under the same name, namespace and principal already replaced a suspended observer, the old observer keeps its `OBSERVER_DISCONNECTED` reason. The replacement starts with fresh counters and expiry. Reattaching the previous connection leaves the replacement unaffected.
 
 If the new session may hold the previous name, its observers keep that name even when the worker registers under another permitted name.
 
