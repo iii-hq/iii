@@ -39,7 +39,7 @@ use super::judge::{
     Found, Handlers, Project, Ran as RanLines, Scanned, Thing, does, judge, kind_of, project_of,
     seen_of,
 };
-use super::list::{Checked, Fault, build_list, called, interface_of};
+use super::list::{Checked, Fault, build_list, called, interface_of, own_items};
 use super::places::{Given, resolve_addresses, resolve_paths};
 use super::refusals::{self, Refusals};
 use super::sealed_calls::{self, EngineCall, Own};
@@ -1661,60 +1661,86 @@ fn failed_cases(
     list: &mut Obj,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    let unproved = plan.handlers.iter().flatten().filter_map(|(id, parts)| {
-        let (file, line, case) = parts.iter().find_map(|(file, first, last)| {
+    let unproved = unproved_of(plan, run, list);
+    let mut note = |id: &str, keeps: bool, why: &str| {
+        if !refusals::is_confirmed(list, id) {
+            return;
+        }
+        if !keeps {
+            refusals::lower(list, &BTreeSet::from([id.to_string()]));
+        }
+        if !errors.iter().any(|fault| fault.names(id)) {
+            let end = match keeps {
+                true => {
+                    "What it ran counts as run: `confirmed` does not show what the function does after the error."
+                }
+                false => "At most declared.",
+            };
+            out.push(format!("{id}: {why} {end}"));
+        }
+    };
+    for (id, why) in events {
+        let why =
+            format!("{why}. A call that fails can stop before the function does what it does.");
+        note(id, false, &why);
+    }
+    for (id, first) in &run.failed {
+        if run.passed.contains(id) {
+            note(id, true, &format!("{first}."));
+        } else {
+            let why = format!(
+                "each of its cases failed: {first}. A case that fails can stop before the function does what it does. Add a case that passes."
+            );
+            note(id, false, &why);
+        }
+    }
+    for (id, function) in &run.functions {
+        // The other ones have their reason: see `no_case_ran`.
+        let is_judged = [&run.passed, &run.not_run].iter().any(|of| of.contains(id));
+        if function.cases > 0 && !is_judged {
+            let why = "no case calls it or a function that its observer watches.";
+            note(id, false, why);
+        }
+    }
+    for (id, (has_item, why)) in &unproved {
+        note(id, *has_item, why);
+    }
+    for (id, ended) in &run.no_answer {
+        let has_it = |w: &String| w.starts_with(&format!("{id}: ")) && w.contains(ended);
+        if !out.iter().any(has_it) {
+            out.push(format!("{id}: {ended}"));
+        }
+    }
+    out
+}
+
+/// The functions with a line of `run.unproved`: if the list says something of its own code, as for
+/// a line that did not run, and the text.
+fn unproved_of(plan: &Plan, run: &RunResult, list: &Obj) -> BTreeMap<String, (bool, String)> {
+    let functions = list.get("functions").and_then(Json::as_obj);
+    let has_item = |id: &str| {
+        let entry = functions.and_then(|f| f.get(id)).and_then(Json::as_obj);
+        entry.is_some_and(|entry| !own_items(entry).is_empty())
+    };
+    let mut out = BTreeMap::new();
+    for (id, parts) in plan.handlers.iter().flatten() {
+        let first = parts.iter().find_map(|(file, first, last)| {
             let no_code = plan.no_code.get(file);
             let mut lines = run.unproved.get(file)?.iter();
             let (line, case) = lines.find(|(line, _)| {
                 (*first..=*last).contains(&(**line as usize))
                     && !no_code.is_some_and(|lines| lines.contains(line))
             })?;
-            Some((file, line, case))
-        })?;
-        let why = format!("{file}:{line} ran only in the case `{case}` without its mocks, and that run failed. Add a case that runs it and passes");
-        Some((id.clone(), why))
-    });
-    let events = events.iter().map(|(id, why)| (id.clone(), why.clone()));
-    for (id, why) in events.chain(unproved) {
-        let is_confirmed = refusals::is_confirmed(list, &id);
-        refusals::lower(list, &BTreeSet::from([id.clone()]));
-        if is_confirmed && !errors.iter().any(|fault| fault.names(&id)) {
-            out.push(format!("{id}: {why}. A call that fails can stop before the function does what it does. At most declared."));
-        }
-    }
-    for (id, first) in &run.failed {
-        let is_confirmed = refusals::is_confirmed(list, id);
-        let passed = run.passed.contains(id);
-        if !passed {
-            refusals::lower(list, &BTreeSet::from([id.clone()]));
-        }
-        if !is_confirmed || errors.iter().any(|fault| fault.names(id)) {
-            continue;
-        }
-        out.push(match passed {
-            true => format!(
-                "{id}: {first}. The lines that it ran count as run: `confirmed` does not show what the function does after the error."
-            ),
-            false => format!(
-                "{id}: each of its cases failed: {first}. A case that fails can stop before the function does what it does. Add a case that passes. At most declared."
-            ),
+            Some(format!(
+                "{file}:{line} ran only in the case `{case}` without its mocks, and that run failed."
+            ))
         });
-    }
-    for (id, function) in &run.functions {
-        // The other ones have their reason: see `no_case_ran`.
-        let is_judged = [&run.passed, &run.not_run].iter().any(|of| of.contains(id))
-            || run.failed.contains_key(id);
-        if function.cases > 0 && !is_judged && refusals::is_confirmed(list, id) {
-            refusals::lower(list, &BTreeSet::from([id.clone()]));
-            if !errors.iter().any(|fault| fault.names(id)) {
-                out.push(format!("{id}: no case calls it or a function that its observer watches. At most declared."));
+        if let Some(mut why) = first {
+            let has_item = has_item(id);
+            if !has_item {
+                why += " No effect type and no call says what the function does.";
             }
-        }
-    }
-    for (id, ended) in &run.no_answer {
-        let has_it = |w: &String| w.starts_with(&format!("{id}: ")) && w.contains(ended);
-        if !out.iter().any(has_it) {
-            out.push(format!("{id}: {ended}"));
+            out.insert(id.clone(), (has_item, why));
         }
     }
     out
@@ -2390,7 +2416,9 @@ mod tests {
     }
 
     const ALL_FAILED: &str = "A case that fails can stop before the function does what it does. Add a case that passes. At most declared.";
-    const SOME_FAILED: &str = "The lines that it ran count as run: `confirmed` does not show what the function does after the error.";
+    const NO_EFFECT: &str =
+        "No effect type and no call says what the function does. At most declared.";
+    const SOME_FAILED: &str = "What it ran counts as run: `confirmed` does not show what the function does after the error.";
 
     /// A function whose cases all fail did not show what it does, nor did the private function
     /// that it calls. With one that passes, a warning names the one that failed.
@@ -2485,24 +2513,38 @@ mod tests {
     fn a_line_that_only_a_failed_run_ran_is_no_proof() {
         const ERROR: Option<&str> = Some("the error `E`");
         type Change = fn(&mut Plan, &mut Observed);
-        let table: [(&str, &str, Change); 5] = [
-            ("nothing else runs it", "declared", |_, _| {}),
-            ("the run passes", "confirmed", |_, run| {
+        let table: [(&str, &str, Option<&str>, Change); 6] = [
+            // It calls `w::c`: the list says something of its code.
+            (
+                "nothing else runs it",
+                "confirmed",
+                Some(SOME_FAILED),
+                |_, _| {},
+            ),
+            (
+                "and it has no effect",
+                "declared",
+                Some(NO_EFFECT),
+                |plan, _| {
+                    plan.sites.clear();
+                },
+            ),
+            ("the run passes", "confirmed", None, |_, run| {
                 run.runs[0].step.ok = true;
             }),
-            ("another case runs it", "confirmed", |_, run| {
+            ("another case runs it", "confirmed", None, |_, run| {
                 let snapshot = run.runs[2].step.snapshot.as_mut().expect("lines");
                 snapshot.last.get_mut("w.ts").expect("w.ts").push(13);
             }),
-            ("the start ran it", "confirmed", |_, run| {
+            ("the start ran it", "confirmed", None, |_, run| {
                 let snapshot = run.start.step.snapshot.as_mut().expect("lines");
                 snapshot.last.get_mut("w.ts").expect("w.ts").push(13);
             }),
-            ("a line with no code", "confirmed", |plan, _| {
+            ("a line with no code", "confirmed", None, |plan, _| {
                 plan.no_code = [("w.ts".to_string(), [13].into())].into();
             }),
         ];
-        for (name, grade, change) in table {
+        for (name, grade, end, change) in table {
             let checked = with_ends(&[(false, ERROR), (true, None)], |plan, run| {
                 let snapshot = run.runs[1].step.snapshot.as_mut().expect("lines");
                 let last = snapshot.last.get_mut("w.ts").expect("w.ts");
@@ -2510,16 +2552,10 @@ mod tests {
                 change(plan, run);
             });
             assert_eq!(entry_of(&checked, "w::a").0, grade, "{name}");
-            assert_eq!(entry_of(&checked, "w::c").0, "confirmed", "{name}");
-            let text =
-                "w::a: w.ts:13 ran only in the case `w::a` without its mocks, and that run failed.";
-            let has_it = checked.warnings.iter().any(|w| w.starts_with(text));
-            assert_eq!(
-                has_it,
-                grade == "declared",
-                "{name}: {:?}",
-                checked.warnings
-            );
+            let text = "w::a: w.ts:13 ran only in the case `w::a` without its mocks, and that run failed. ";
+            let warnings = checked.warnings.iter();
+            let ends: Vec<_> = warnings.filter_map(|w| w.strip_prefix(text)).collect();
+            assert_eq!(ends, end.into_iter().collect::<Vec<_>>(), "{name}");
         }
     }
 
