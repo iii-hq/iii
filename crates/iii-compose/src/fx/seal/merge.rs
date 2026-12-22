@@ -23,7 +23,8 @@ use iii_sandbox_contract::{SealDestination, SealMount, SealMountKind, WorkerMoun
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::diagnostic::{DiagnosticCode, KeyRef, SealDiagnostic};
+use super::PathFrom;
+use super::diagnostic::{DiagnosticCode, SealDiagnostic};
 use super::interface::At;
 use super::path::{at_or_under, fold, overlap, parts};
 
@@ -36,8 +37,9 @@ pub(super) struct MountWant {
     pub kind: SealMountKind,
     pub writable: bool,
     pub at: At,
-    /// The key that gave the path, if any.
-    pub key: Option<KeyRef>,
+    pub from: PathFrom,
+    /// The entry of the map that the key is in, for a key with `*`.
+    pub entry: Option<String>,
 }
 
 struct Grant<'a> {
@@ -140,7 +142,7 @@ fn report<'a>(
     wants: impl Iterator<Item = &'a MountWant>,
     code: DiagnosticCode,
 ) {
-    problems.extend(wants.map(|want| want.at.diagnostic(code.clone(), want.key.as_ref())));
+    problems.extend(wants.map(|want| want.at.diagnostic(code.clone(), want.from.key.as_ref())));
 }
 
 /// `sha256:<hex>` of the tag and the JSON of `{network, mounts}`, both in their sorted order.

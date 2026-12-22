@@ -222,6 +222,13 @@ pub fn up_to_each(key: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// The entry of the last `*` of `key` that `name`, one of its [`entry_keys`], is in:
+/// `buckets.photos` for `buckets.photos.url`. None when `key` has no `*`.
+pub fn entry_of<'a>(key: &str, name: &'a str) -> Option<&'a str> {
+    let each = up_to_each(key).last()?;
+    name.strip_suffix(&key[each.len()..])
+}
+
 /// The keys that `key` stands for in `config`, sorted: one for each entry of the map at each
 /// `*`. A key with no `*` is itself. No map, a null in its place, or a map with no entry gives
 /// no key, and an entry that is null is none. A value that is not a map, at a `*` or on the way

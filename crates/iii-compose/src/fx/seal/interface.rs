@@ -118,6 +118,10 @@ impl Want {
 pub(super) struct Claim {
     pub at: At,
     pub want: Want,
+    /// Whether the worker can put data there: the kind is `write`, `post` or `connect`.
+    pub takes_data: bool,
+    /// The entry of the map that its key is in, for a key with `*`.
+    pub entry: Option<String>,
 }
 
 /// The claims of the own items of `bytes`. A file that is not JSON, or has no `functions`
@@ -170,7 +174,15 @@ pub(super) fn parse(
                 effect: None,
             };
             match claim(item, &mut at) {
-                Ok(Some(want)) => claims.push(Claim { at, want }),
+                Ok(Some(want)) => claims.push(Claim {
+                    at,
+                    want,
+                    takes_data: matches!(
+                        item.get("kind").and_then(Value::as_str),
+                        Some("write" | "post" | "connect")
+                    ),
+                    entry: None,
+                }),
                 Ok(None) => {}
                 Err(code) => problems.push(at.diagnostic(code, None)),
             }

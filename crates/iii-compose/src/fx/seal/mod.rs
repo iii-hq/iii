@@ -35,7 +35,8 @@
 //! A place that the operator did not choose and that gives no grant is left out
 //! ([`left_out`]). So is an address of the operator plane (the engine, or the host's loopback)
 //! that only defaults give; the same address from the operator, or written in the type, stays,
-//! and [`checks::operator_plane`] refuses the start.
+//! and [`checks::operator_plane`] refuses the start. A file that does not exist and that only
+//! defaults give is left out too ([`compile_without`]), when no data of the worker needs it.
 
 mod address;
 pub mod checks;
@@ -72,7 +73,7 @@ pub const ENGINE_SEALED_LISTENER_LINE: &str = "iii-fx-sealed-listener:";
 
 use self::address::{Origin, Values};
 use self::interface::{Claim, Want};
-use self::left_out::{Asks, GivenBy, Places, Problem, leaves_out};
+use self::left_out::{Absent, Asks, GivenBy, Places, Problem, leaves_out};
 use self::merge::MountWant;
 use self::path::Base;
 use crate::fx::places;
@@ -247,6 +248,13 @@ pub struct PathFrom {
     pub written: Option<String>,
 }
 
+impl PathFrom {
+    /// The key and its default path, when only the default gives the path.
+    fn default(&self) -> Option<(&KeyRef, &str)> {
+        Some((self.key.as_ref()?, self.written.as_deref()?))
+    }
+}
+
 /// Where each file or folder of a seal comes from, by host path. A library mount has no source.
 pub type PathSources = BTreeMap<String, BTreeSet<PathFrom>>;
 
@@ -308,6 +316,16 @@ impl CompiledSeal {
 
 /// The seal of a worker, or every reason why it cannot have one, sorted.
 pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic>> {
+    compile_without(input, &BTreeSet::new())
+}
+
+/// [`compile`], where the files `absent` (host paths of its mounts) do not exist: one that only a
+/// default gives, and that the worker does not need for its data, is left out ([`left_out`]).
+/// The others stay in the seal.
+pub fn compile_without(
+    input: &SealInput<'_>,
+    absent: &BTreeSet<String>,
+) -> Result<CompiledSeal, Vec<SealDiagnostic>> {
     let Some(base) = Base::new(input.paths.compose_dir, input.paths.home) else {
         return Err(vec![SealDiagnostic::new(DiagnosticCode::ComposeDirInvalid)]);
     };
@@ -352,7 +370,6 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
     let mut network = engine_only(input.engine);
     let mut sources = AddressSources::new();
     let mut wants = Vec::new();
-    let mut paths = PathSources::new();
     // The addresses that a default gives, and the places the seal leaves out.
     let mut defaults = Vec::new();
     let mut left_out = Places::default();
@@ -360,7 +377,23 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
     let trusted = input.ceiling == Ceiling::Confirmed;
     let claims = at_each_entry(claims, &values, &mut left_out, &mut problems)
         .map_err(|problem| vec![problem])?;
-    for Claim { at, want } in claims {
+    let absent = Absent {
+        files: absent,
+        chosen: claims
+            .iter()
+            .filter(|_| !absent.is_empty())
+            .filter(|claim| claim.takes_data && by_operator(claim.want.key()))
+            .filter(|claim| match &claim.want {
+                Want::Address(source) => matches!(values.destination(source), Ok(Some(_))),
+                Want::Mount { .. } => true,
+            })
+            .filter_map(|claim| Some((claim.at.function.clone(), claim.entry.clone()?)))
+            .collect(),
+    };
+    for claim in claims {
+        let Claim {
+            at, want, entry, ..
+        } = claim;
         match want {
             Want::Address(source) => match values.destination(&source) {
                 Ok(None) => {}
@@ -414,28 +447,23 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
                     // A relative path is reserved only because the compose folder is.
                     in_operator_folder = !(value.starts_with('/') || path::in_home(&value));
                     let host_path = grant_path(&base, &value, origin, input.ceiling, &protected)?;
-                    let written = (origin != Origin::Operator).then_some(value);
+                    let written = (!by_operator(path.key())).then_some(value);
                     Ok(Some((host_path, written)))
                 });
                 match resolved {
                     Ok(None) => {}
-                    Ok(Some((host_path, written))) => {
-                        paths
-                            .entry(host_path.clone())
-                            .or_default()
-                            .insert(PathFrom {
-                                effect: at.effect.clone().unwrap_or_default(),
-                                key: path.key().cloned(),
-                                written,
-                            });
-                        wants.push(MountWant {
-                            path: host_path,
-                            kind,
-                            writable,
-                            at,
+                    Ok(Some((host_path, written))) => wants.push(MountWant {
+                        path: host_path,
+                        kind,
+                        writable,
+                        from: PathFrom {
+                            effect: at.effect.clone().unwrap_or_default(),
                             key: path.key().cloned(),
-                        });
-                    }
+                            written,
+                        },
+                        at,
+                        entry,
+                    }),
                     Err(code)
                         if leaves_out(&code)
                             && !by_operator(path.key())
@@ -458,6 +486,7 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
             }
         }
     }
+    let (wants, paths) = absent.leave_out(wants, &mut left_out);
     let mounts = merge::mounts(wants, input.library, &base.compose_dir, &mut problems);
     if !problems.is_empty() {
         problems.sort();
@@ -532,6 +561,13 @@ fn at_each_entry(
                 None => out.push(Claim {
                     at: claim.at.clone(),
                     want: claim.want.at_key(&entry),
+                    takes_data: claim.takes_data,
+                    entry: match (key, &entry) {
+                        (KeyRef::Config(key), KeyRef::Config(name)) => {
+                            places::entry_of(key, name).map(str::to_string)
+                        }
+                        _ => None,
+                    },
                 }),
                 Some(code) if leaves_out(&code) && !values.set_by_operator(&entry) => {
                     left_out.problem(

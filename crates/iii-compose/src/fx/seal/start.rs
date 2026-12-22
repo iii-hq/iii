@@ -16,7 +16,10 @@ use std::path::Path;
 use iii_sandbox_contract::{ContentDigest, SealLimits, WorkerMount, sealed_engine_destination};
 
 use super::checks::{self, LIBRARY, MAX_LISTED, NEEDS_VM, NOT_COMPILED, Refusal};
-use super::{CompiledSeal, InterfaceSource, PathBase, Provenance, SealInput, compile, protect};
+use super::{
+    CompiledSeal, InterfaceSource, PathBase, Provenance, SealInput, compile, compile_without,
+    protect,
+};
 use crate::config::{ComposeFile, Container, FxStale, WorkerSource};
 use crate::fx::start::{Compared, compare_bytes};
 use crate::fx::target::INTERFACE_FILE;
@@ -106,7 +109,7 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
         .map(|path| path.to_string_lossy().into_owned())
         .collect();
     let library: &[WorkerMount] = if binary { &[] } else { input.library };
-    let seal = compile(&SealInput {
+    let source = SealInput {
         interface,
         provenance,
         ceiling: crate::fx::trust::ceiling(container, &file.fx.trusted_authors),
@@ -122,8 +125,12 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
         listener_ports: input.listener_ports,
         library,
         protected: &protected_text,
-    })
-    .map_err(compile_refusal)?;
+    };
+    let mut seal = compile(&source).map_err(compile_refusal)?;
+    let absent = protect::absent_files(&seal.mounts);
+    if !absent.is_empty() {
+        seal = compile_without(&source, &absent).map_err(compile_refusal)?;
+    }
     checks::mount_set(&seal.mounts, &input.limits)?;
     checks::network_limits(&seal.network)?;
     checks::operator_plane(&seal.network, &seal.sources, &engine, input.listener_ports)?;
@@ -262,7 +269,7 @@ mod tests {
             key: "api",
             container,
             user_env: &env,
-            home: None,
+            home: env.get("HOME").map(String::as_str),
             config: &config,
             grant_config: &config,
             package: &Err("no package".into()),
@@ -599,6 +606,401 @@ mod tests {
         let dir = project.file.path.parent().unwrap();
         std::fs::create_dir_all(dir.join("data/storage")).unwrap();
         seal_with(&project, &[], &[], open).unwrap();
+    }
+
+    fn item(kind: &str, name: &str, place: serde_json::Value) -> serde_json::Value {
+        json!({"kind": kind, "name": name, "place": place})
+    }
+
+    fn on(config: &str) -> String {
+        format!(
+            "{{worker: path://./api, fx: {{sealed: true, stale: ignore}}, \
+             config_override: {config}}}"
+        )
+    }
+
+    const OPEN: SealLimits = SealLimits {
+        files: None,
+        folders: None,
+        mixed: true,
+        writable_folders: true,
+    };
+
+    /// A file that is only read, by a default alone, is left out when it does not exist: the seal
+    /// is the one with no such item, and the line says how to open it.
+    #[test]
+    fn a_default_file_that_does_not_exist_is_left_out() {
+        let adc = |kind: &str| {
+            item(
+                kind,
+                "api:adc",
+                json!({"file": "x", "env": "ADC", "default": "keys/adc.json"}),
+            )
+        };
+        let ca = |kind: &str| {
+            item(
+                kind,
+                "api:ca",
+                json!({"file": "x", "config": "tls.ca", "default": "/srv/none/ca.pem"}),
+            )
+        };
+        let notes = item("read", "api:notes", json!({"folder": "data/notes"}));
+        let start = |items: &[&serde_json::Value], entry: &str, env: &[(&str, &str)]| {
+            let project = setup(Some(effects(json!(items))), entry);
+            let dir = project.file.path.parent().unwrap().to_path_buf();
+            let sealed = seal_with(&project, env, &[], OPEN);
+            let sealed = sealed.map(|sealed| {
+                let host = |mount: &iii_sandbox_contract::SealMount| {
+                    let path = Path::new(&mount.host_path).strip_prefix(&dir);
+                    path.unwrap().to_str().unwrap().to_string()
+                };
+                let mounts: Vec<_> = sealed.mounts.iter().map(host).collect();
+                (mounts, sealed)
+            });
+            (project, sealed)
+        };
+        let items = [&adc("read"), &ca("read"), &notes];
+        let sealed = start(&items, TYPED, &[]).1;
+        let (mounts, compiled) = sealed.unwrap();
+        assert_eq!(mounts, ["data/notes"]);
+        let place = |effect: &str, key: KeyRef, path: &str, to_open: &str| LeftOut {
+            effect: effect.into(),
+            functions: vec!["api::f".into()],
+            host: None,
+            port: None,
+            path: Some(path.into()),
+            reason: format!(
+                "the compose file does not set {key}, and its default, the file {path:?}, does \
+                 not exist; the worker finds no file there, and a write there fails"
+            ),
+            key: Some(key),
+            to_open: Some(to_open.into()),
+        };
+        assert_eq!(
+            compiled.left_out,
+            [
+                place(
+                    "api:adc",
+                    KeyRef::Env("ADC".into()),
+                    "keys/adc.json",
+                    "create it in the compose folder, or set the key in environment to a file \
+                     that exists"
+                ),
+                place(
+                    "api:ca",
+                    KeyRef::Config("tls.ca".into()),
+                    "/srv/none/ca.pem",
+                    "create it, or set the key in config_override to a file that exists"
+                ),
+            ]
+        );
+        assert_eq!(
+            left_out::notices(&compiled.left_out, 0)[0],
+            "left out of the seal: api:adc (api::f): the compose file does not set env ADC, and \
+             its default, the file \"keys/adc.json\", does not exist; the worker finds no file \
+             there, and a write there fails. To open it, create it in the compose folder, or set \
+             the key in environment to a file that exists"
+        );
+        // In the guest `~` is another folder: to make the file is no help.
+        let place = json!({"file": "x", "env": "ADC", "default": "~/.app/adc.json"});
+        let project = setup(
+            Some(effects(json!([item("read", "api:adc", place)]))),
+            TYPED,
+        );
+        let compiled = seal_with(&project, &[("HOME", "/srv/op")], &[], OPEN).unwrap();
+        assert_eq!(
+            left_out::notices(&compiled.left_out, 0),
+            [
+                "left out of the seal: api:adc (api::f): the compose file does not set env ADC, and \
+              its default, the file \"~/.app/adc.json\", does not exist; the worker finds no file \
+              there. To open it, set the key in environment to a file that exists"
+            ]
+        );
+
+        // Once it exists, it is granted and no line names it.
+        let project = start(&items, TYPED, &[]).0;
+        let dir = project.file.path.parent().unwrap();
+        std::fs::create_dir(dir.join("keys")).unwrap();
+        std::fs::write(dir.join("keys/adc.json"), "{}").unwrap();
+        let compiled = seal_with(&project, &[], &[], OPEN).unwrap();
+        assert_eq!(compiled.mounts.len(), 2);
+        assert_eq!(compiled.left_out.len(), 1);
+
+        // The seal is the one of the same interface without the item.
+        std::fs::remove_file(dir.join("keys/adc.json")).unwrap();
+        let with = seal_with(&project, &[], &[], OPEN).unwrap().digest;
+        let only = serde_json::to_vec(&effects(json!([notes]))).unwrap();
+        std::fs::write(dir.join("api/interface.json"), only).unwrap();
+        assert_eq!(seal_with(&project, &[], &[], OPEN).unwrap().digest, with);
+
+        // A value of the operator, also one equal to the default; a folder; a path in the type;
+        // a file that the worker writes, where the default is the only place for its data.
+        let folder = json!({"folder": "x", "env": "ADC", "default": "keys"});
+        for (items, entry, env) in [
+            (vec![adc("read")], TYPED, vec![("ADC", "keys/other.json")]),
+            (vec![adc("read")], TYPED, vec![("ADC", "keys/adc.json")]),
+            (
+                vec![ca("read")],
+                &on("{tls: {ca: /srv/none/ca.pem}}"),
+                vec![],
+            ),
+            (vec![item("read", "api:adc", folder)], TYPED, vec![]),
+            (
+                vec![item("read", "api:adc", json!({"file": "keys/adc.json"}))],
+                TYPED,
+                vec![],
+            ),
+            (vec![adc("write")], TYPED, vec![]),
+            (vec![adc("delete")], TYPED, vec![]),
+            (vec![adc("read"), adc("write")], TYPED, vec![]),
+            // Another place with the same path: of the operator, or written in the type.
+            (
+                vec![
+                    adc("read"),
+                    item("read", "api:own", json!({"file": "x", "env": "OWN"})),
+                ],
+                TYPED,
+                vec![("OWN", "./keys//adc.json")],
+            ),
+            (
+                vec![
+                    adc("read"),
+                    item("read", "api:own", json!({"file": "keys/adc.json"})),
+                ],
+                TYPED,
+                vec![],
+            ),
+        ] {
+            let items: Vec<_> = items.iter().collect();
+            let refused = start(&items, entry, &env).1.map(|(mounts, _)| mounts);
+            let refused = refused.expect_err(&format!("{items:?} {entry} {env:?}"));
+            assert_eq!(refused.code, crate::fx::seal::checks::PROTECTED);
+            assert!(refused.reason.contains("does not exist"), "{refused:?}");
+        }
+    }
+
+    /// `database` with a server: the default file of an entry is not the place of its data. The
+    /// operator gave the entry another one, that the same functions write or connect to. With no
+    /// such place, the default is the live file: the start is refused as before.
+    #[test]
+    fn a_default_file_that_the_worker_writes_is_left_out_when_the_entry_has_another_place() {
+        let file = |kind: &str| {
+            item(
+                kind,
+                "api:File",
+                json!({"file": "x", "config": "dbs.*.file", "default": "./data/iii.db"}),
+            )
+        };
+        let url_file = |kind: &str| {
+            item(
+                kind,
+                "api:UrlFile",
+                json!({"file": null, "config": "dbs.*.url"}),
+            )
+        };
+        let server = connect(json!({"config": "dbs.*.url", "default": "postgres://localhost"}));
+        let ca = item(
+            "read",
+            "api:Ca",
+            json!({"file": null, "config": "dbs.*.ca"}),
+        );
+        let write = json!([
+            file("read"),
+            file("write"),
+            url_file("read"),
+            url_file("write"),
+            server,
+            ca
+        ]);
+        let read = json!([file("read"), url_file("read"), server]);
+        let interface = |write: &serde_json::Value, more: &serde_json::Value| {
+            json!({"worker": "api", "functions": [
+                {"id": "api::execute", "effects": write},
+                {"id": "api::query", "effects": more}
+            ]})
+        };
+        let start = |interface: serde_json::Value, config: &str| {
+            let project = setup(Some(interface), &on(config));
+            seal_with(&project, &[], &[], OPEN)
+        };
+        let files = |sealed: &CompiledSeal| {
+            let name = |path: &str| path.rsplit('/').next().unwrap().to_string();
+            let mounts = sealed.mounts.iter();
+            mounts.map(|m| name(&m.host_path)).collect::<Vec<_>>()
+        };
+        let not_there = |sealed: &CompiledSeal| {
+            let places = sealed.left_out.iter();
+            let default = places.filter(|place| place.reason.contains("does not exist"));
+            default
+                .map(|place| {
+                    (
+                        place.key.clone().unwrap().to_string(),
+                        place.functions.len(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let typed = interface(&write, &read);
+        for (config, mounts, entries) in [
+            (
+                "{dbs: {live: {url: 'postgres://pg.example/shop'}}}",
+                vec![],
+                vec!["live"],
+            ),
+            (
+                "{dbs: {a.b: {url: 'postgres://pg.example/shop'}, mem: {url: 'sqlite::memory:'}}}",
+                vec![],
+                vec!["a.b", "mem"],
+            ),
+            (
+                "{dbs: {lite: {url: 'sqlite:data/export.csv'}}}",
+                vec!["export.csv"],
+                vec!["lite"],
+            ),
+            // The operator's own file, and no default to leave out.
+            (
+                "{dbs: {lite: {file: data/export.csv}}}",
+                vec!["export.csv"],
+                vec![],
+            ),
+        ] {
+            let sealed = start(typed.clone(), config).unwrap_or_else(|e| panic!("{config}: {e:?}"));
+            assert_eq!(files(&sealed), mounts, "{config}");
+            let want: Vec<_> = entries
+                .iter()
+                .map(|entry| (format!("configuration key `dbs.{entry}.file`"), 2))
+                .collect();
+            assert_eq!(not_there(&sealed), want, "{config}");
+        }
+
+        // Each `*` is one entry: the place is for the inner entry alone.
+        let inner = |field: &str, place: serde_json::Value| {
+            let mut place = place;
+            place["config"] = json!(format!("teams.*.dbs.*.{field}"));
+            place
+        };
+        let nested = interface(
+            &json!([
+                item(
+                    "write",
+                    "api:File",
+                    inner("file", json!({"file": "x", "default": "./data/iii.db"}))
+                ),
+                connect(inner("url", json!({"default": "postgres://localhost"})))
+            ]),
+            &json!([]),
+        );
+        let config = "{teams: {a: {dbs: {live: {url: 'postgres://pg.example/shop'}}}}}";
+        let sealed = start(nested.clone(), config).unwrap();
+        let key = "configuration key `teams.a.dbs.live.file`".to_string();
+        assert_eq!(not_there(&sealed), [(key, 1)]);
+
+        let live = "{dbs: {live: {url: 'postgres://pg.example/shop'}}}";
+        // Another place that takes no data: the worker only reads it, or deletes there.
+        let source = |kind: &str| {
+            let place = json!({"config": "dbs.*.url", "table": "t"});
+            let place = match kind {
+                "get" => json!({"config": "dbs.*.url"}),
+                _ => place,
+            };
+            interface(
+                &json!([file("write"), item(kind, "api:Source", place)]),
+                &json!([]),
+            )
+        };
+        // The key of the server alone.
+        let no_url_file = interface(&json!([file("write"), server]), &json!([]));
+        // The server is in another function than the one that writes the file.
+        let apart = interface(&json!([file("write")]), &json!([server]));
+        // Keys with no `*`: one entry has no other place that the seal can tell.
+        let plain = json!([
+            item(
+                "write",
+                "api:File",
+                json!({"file": "x", "config": "file", "default": "./data/iii.db"})
+            ),
+            connect(json!({"config": "url"}))
+        ]);
+        for (interface, config) in [
+            (&typed, "{dbs: {main: {}}}"),
+            (&typed, "{dbs: {main: {pool: 5}}}"),
+            (&typed, "{dbs: {main: {url: null}}}"),
+            // A file that the entry only reads is no place for its data.
+            (&typed, "{dbs: {main: {ca: data/export.csv}}}"),
+            // One entry uses the default, and another does not.
+            (
+                &typed,
+                "{dbs: {live: {url: 'postgres://pg.example/shop'}, main: {}}}",
+            ),
+            (
+                &typed,
+                "{dbs: {a.b: {url: 'postgres://pg.example/shop'}, a: {}}}",
+            ),
+            // The operator names the default file.
+            (&typed, "{dbs: {live: {url: 'sqlite:./data/iii.db'}}}"),
+            (&typed, "{dbs: {live: {file: ./data/iii.db}}}"),
+            (
+                &typed,
+                "{dbs: {live: {url: 'postgres://pg.example/shop'}, \
+                 lite: {url: 'sqlite:data/iii.db'}}}",
+            ),
+            (&apart, live),
+            // The URL of a file in the key of an address opens no server.
+            (&no_url_file, "{dbs: {live: {url: 'sqlite:/tmp/live.db'}}}"),
+            (&source("get"), live),
+            (&source("read"), live),
+            (&source("delete"), live),
+            (
+                &nested,
+                "{teams: {a: {dbs: {live: {url: 'postgres://pg.example/shop'}}}, \
+                 b: {dbs: {live: {}}}}}",
+            ),
+            (
+                &interface(&plain, &json!([])),
+                "{url: 'postgres://pg.example/shop'}",
+            ),
+        ] {
+            let refused = start(interface.clone(), config).map(|sealed| files(&sealed));
+            let refused = refused.expect_err(config);
+            assert_eq!(
+                refused.code,
+                crate::fx::seal::checks::PROTECTED,
+                "{refused:?}"
+            );
+            assert!(refused.reason.contains("does not exist"), "{refused:?}");
+        }
+
+        // A default that the worker can read as another path, which the guest can write.
+        for default in [
+            "~/.app/iii.db",
+            "sqlite:%7E/.app/iii.db",
+            "$HOME/.app/iii.db",
+            "duckdb:/tmp/iii.db",
+        ] {
+            let place = json!({"file": "x", "config": "dbs.*.file", "default": default});
+            let items = json!([item("write", "api:File", place), server]);
+            let project = setup(Some(effects(items)), &on(live));
+            let refused = seal_with(&project, &[("HOME", "/srv/op")], &[], OPEN);
+            let refused = refused.expect_err(default);
+            assert_eq!(refused.code, crate::fx::seal::checks::PROTECTED);
+            if default.starts_with('~') {
+                let reason = "\"~/.app/iii.db\", the default of configuration key `dbs.live.file`, \
+                              does not exist: set the key in config_override to a file that exists";
+                assert!(refused.reason.ends_with(reason), "{refused:?}");
+            }
+        }
+
+        // The refusal names the entry that needs the file, not the one with another place.
+        let both = "{dbs: {live: {url: 'postgres://pg.example/shop'}, main: {}}}";
+        let refused = start(typed.clone(), both).unwrap_err().reason;
+        assert!(refused.contains("`dbs.main.file`"), "{refused}");
+        assert!(!refused.contains("`dbs.live.file`"), "{refused}");
+
+        // The entry of the package, which the operator did not change.
+        let project = setup(Some(typed), TYPED);
+        let shipped = json!({"dbs": {"live": {"url": "postgres://pg.example/shop"}}});
+        let refused = seal_of_config(&project, shipped.clone(), shipped).unwrap_err();
+        assert_eq!(refused.code, crate::fx::seal::checks::PROTECTED);
     }
 
     /// A `*` in a configuration key is each entry of the map, and each rule holds for one entry:
