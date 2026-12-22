@@ -1020,13 +1020,13 @@ impl ObserverRegistry {
     /// replay unless the worker already created another observer under the id.
     fn tombstones_in_effect(&self, connection: Uuid) -> Vec<(Arc<str>, Arc<ErrorBody>)> {
         self.tombstones
-            .take(connection)
+            .save_at_close(connection)
             .into_iter()
-            .filter_map(|(id, record)| {
+            .filter_map(|(id, reason)| {
                 let observed_again = self
                     .get(&id)
                     .is_some_and(|observer| observer.observing_connection() == connection);
-                (!observed_again).then_some((id, record.reason))
+                (!observed_again).then_some((id, reason))
             })
             .collect()
     }
@@ -1979,6 +1979,61 @@ mod tests {
                 other => panic!("{id}: answered out of order: {other:?}"),
             }
         }
+    }
+
+    /// The drain has dequeued a replay, but teardown saves its disposal
+    /// before the drain looks it up. The next connection needs the same
+    /// answer even if the old connection never received it.
+    #[tokio::test]
+    async fn a_buffered_replay_after_close_does_not_recreate_an_expired_observer() {
+        use crate::protocol::Message;
+
+        let engine = engine_with_functions();
+        let registry = &engine.observers;
+        let (first, _socket) = test_support::worker(&engine);
+        let request = test_support::request("watch", "test::src", "test::dst", None);
+        test_support::observe_request(&engine, &first, request.clone()).await;
+        registry.connection_closed(first.id, first.reattach_token);
+        registry.dispose(
+            &registry.get("watch").unwrap(),
+            observe_codes::EXPIRED,
+            "expired",
+        );
+
+        let (second, _second_socket) = test_support::worker(&engine);
+        let token = first.reattach_token.to_string();
+        assert!(
+            registry
+                .reattach(&engine, first.id, Some(&token), &second)
+                .await
+        );
+        second.cleanup_claimed.store(true, Ordering::SeqCst);
+        registry.connection_closed(second.id, second.reattach_token);
+        registry.observe(&engine, &second, request.clone()).await;
+        assert!(
+            registry.get("watch").is_none(),
+            "the drain recreated the observer"
+        );
+
+        let (third, mut socket) = test_support::worker(&engine);
+        let token = second.reattach_token.to_string();
+        assert!(
+            registry
+                .reattach(&engine, second.id, Some(&token), &third)
+                .await
+        );
+        registry.observe(&engine, &third, request).await;
+        match received(&mut socket).as_slice() {
+            [
+                Message::ObserveResult {
+                    state: ObserverState::Disposed,
+                    error: Some(reason),
+                    ..
+                },
+            ] => assert_eq!(reason.code, observe_codes::EXPIRED),
+            other => panic!("expected the expiry on replay, got {other:?}"),
+        }
+        assert!(registry.get("watch").is_none());
     }
 
     /// An `observe` handled while its connection is being torn down joins

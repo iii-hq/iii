@@ -27,6 +27,9 @@ pub(super) struct Tombstone {
     /// Once answered, the connection can reuse this id (decision 56).
     /// Reattach clears this flag in case the last answer was lost.
     pub heard: bool,
+    /// The grace record already holds the answer. A buffered replay can
+    /// still read it here until reattach or the end of grace.
+    saved_at_close: bool,
 }
 
 type Expiry = (Instant, Uuid, Arc<str>);
@@ -56,6 +59,7 @@ impl Tombstones {
                 reason,
                 until,
                 heard,
+                saved_at_close: false,
             },
         );
         if let Some(old) = old {
@@ -96,9 +100,25 @@ impl Tombstones {
         });
     }
 
-    /// Move the connection's unexpired records out together. At disconnect
-    /// they go into its grace record. Disposals during grace follow them on
-    /// reattach or when grace ends.
+    /// Save each answer at most once across repeated closes. A buffered
+    /// observe can still be draining on another task after close begins.
+    pub fn save_at_close(&self, connection: Uuid) -> Vec<(Arc<str>, Arc<ErrorBody>)> {
+        let Some(mut records) = self.by_connection.get_mut(&connection) else {
+            return Vec::new();
+        };
+        let now = Instant::now();
+        let mut saved = Vec::new();
+        for (id, record) in records.iter_mut() {
+            if !record.saved_at_close && record.until > now {
+                record.saved_at_close = true;
+                saved.push((id.clone(), record.reason.clone()));
+            }
+        }
+        saved
+    }
+
+    /// Drain the old connection when reattaching or ending grace. Only
+    /// disposals during grace still need to join the answers saved at close.
     pub fn take(&self, connection: Uuid) -> HashMap<Arc<str>, Tombstone> {
         let mut expiry = lock(&self.expiry);
         let Some((_, mut records)) = self.by_connection.remove(&connection) else {
@@ -107,7 +127,7 @@ impl Tombstones {
         let now = Instant::now();
         records.retain(|id, record| {
             expiry.remove(&(record.until, connection, id.clone()));
-            record.until > now
+            !record.saved_at_close && record.until > now
         });
         records
     }
