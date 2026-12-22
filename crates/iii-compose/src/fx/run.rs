@@ -701,24 +701,22 @@ pub struct Absent {
 }
 
 /// Takes from `absent` the calls of the background: with no caller function, and the worker makes
-/// the same at its start. The function of a case is there by chance. Gives their ids.
+/// the same at its start and while the cases run, or in the step of a case that the engine
+/// refused, which ran no function. The step that has the call is there by chance. Gives their ids.
 fn take_background(absent: &mut Vec<Absent>) -> BTreeSet<String> {
-    let of_no_function: Vec<&Absent> = absent
-        .iter()
-        .filter(|absent| absent.call.caller_function.is_none())
-        .collect();
-    let ids = |of_start: bool| -> BTreeSet<String> {
-        of_no_function
+    let ids = |which: fn(&Absent) -> bool| -> BTreeSet<String> {
+        absent
             .iter()
-            .filter(|absent| (absent.function == START) == of_start)
+            .filter(|absent| absent.call.caller_function.is_none() && which(absent))
             .map(|absent| absent.call.function_id.clone())
             .collect()
     };
-    let background = &ids(true) & &ids(false);
+    let at_start = ids(|absent| absent.function == START && absent.in_refused.is_none());
+    let in_refused = ids(|absent| absent.in_refused.is_some());
+    let in_cases = ids(|absent| absent.function != START);
+    let background = &(&at_start & &in_cases) | &in_refused;
     absent.retain(|absent| {
-        absent.function == START
-            || absent.call.caller_function.is_some()
-            || !background.contains(&absent.call.function_id)
+        absent.call.caller_function.is_some() || !background.contains(&absent.call.function_id)
     });
     background
 }
@@ -1358,7 +1356,7 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
     if !background.is_empty() {
         let ids: Vec<&str> = background.iter().map(String::as_str).collect();
         warnings.push(format!(
-            "`{}` calls {} at its start and while the cases run, in no function, and no worker of the run has it: give the run the worker that has it. Each function is at most declared.",
+            "`{}` calls {} while the cases run, in no function, and no worker of the run has it: give the run the worker that has it. Each function is at most declared.",
             plan.name,
             ids.join(", ")
         ));

@@ -252,6 +252,8 @@ function: its types, its calls, and its grade.
   helper, up to 8 helpers: `register(ctx, "kanban::ticket::update", update)` calls
   `register_with(ctx, id, None, handler)`, which calls `register_function(id, ..)`. The call with
   the fixed text is then the handler: the lines of the function start there.
+  In Rust, one name with two values can give the id of one of them: see
+  [Limits of the detection](./fx-known-limits#limits-of-the-detection).
 - The id of a Rust registration can also be a `format!` of fixed texts, constants, and one
   parameter of its function, as a helper's id: `format!("{worker}::configuration-id")`, with
   `{name}`, `{}`, `{0}`, or `name = value`, and no spec (`{w:?}`). The caller's call is the handler
@@ -743,7 +745,7 @@ one of these explanations, or it lowers a grade:
 | Event | Explanation | With no explanation |
 | --- | --- | --- |
 | A call | A function that the worker had at that time, an open function of the engine, or a mock. | A `call` item of the function of the case, and of the caller that the SDK names. Also when nobody has the function. |
-| A call to a function that nobody has, in no function of the worker, at its start and while the cases run | None: a loop of the worker makes it, and the case that runs then tells nothing. | A warning, and each function is at most `declared`. With the worker that has the function in the run, the call is as any other. |
+| A call to a function that nobody has, in no function of the worker, at its start and while the cases run, or in a step whose case the engine refused | None: a loop of the worker makes it, and the case that runs then tells nothing. | A warning, and each function is at most `declared`. With the worker that has the function in the run, the call is as any other. |
 | The call of `engine::queue::enqueue` that the engine makes when the worker calls a function with the `enqueue` action | The worker has `engine::queue::enqueue` itself. | A `call` item for `engine::queue::enqueue`, as when the worker calls it. Also with no queue provider in the run. The function that the worker names is a call of its own. |
 | Any other call that the engine itself makes to a function of a worker | None: the engine does not know which worker asked for it, or when. | A warning, and each function is at most `declared`. |
 | A call of an observer that the worker made, also when the engine or another worker sends it | The same. | The same: the item is also of the observed function when the worker has it. |
