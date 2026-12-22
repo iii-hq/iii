@@ -1077,6 +1077,8 @@ pub async fn set_mocks(client: &IIIClient, mocks: &FunctionMocks) -> Result<(), 
 pub struct CallParts {
     /// The functions it called, not through an observer, in order.
     pub calls: Vec<String>,
+    /// Of `calls`, the ones with a known caller function.
+    pub called_by: Vec<Delivered>,
     /// Its calls through an observer of one of its functions.
     pub delivered: Vec<Delivered>,
     /// The functions whose call a mock answered, once each.
@@ -1123,6 +1125,12 @@ pub fn calls_of(
             continue;
         }
         parts.calls.push(call.function_id.clone());
+        if call.caller.function_id.is_some() {
+            parts.called_by.push(Delivered {
+                function_id: call.function_id.clone(),
+                caller_function: call.caller.function_id.clone(),
+            });
+        }
         if let Some(mock) = call.mock {
             if !parts.mocked.contains(&call.function_id) {
                 parts.mocked.push(call.function_id.clone());
@@ -1327,6 +1335,12 @@ mod tests {
             CallParts {
                 calls: ["notes::save", "stock::reserve", "stock::reserve"]
                     .map(String::from)
+                    .into(),
+                called_by: ["notes::save", "stock::reserve"]
+                    .map(|id| Delivered {
+                        function_id: id.into(),
+                        caller_function: Some("orders::create".into()),
+                    })
                     .into(),
                 delivered: vec![Delivered {
                     function_id: "audit::record".into(),
