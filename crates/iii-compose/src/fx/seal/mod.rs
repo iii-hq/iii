@@ -588,7 +588,7 @@ fn no_interface(input: &SealInput<'_>, base: &Base) -> CompiledSeal {
         if address::reserved(name) {
             continue;
         }
-        let Ok((host, port)) = places::address_parts(value) else {
+        let Ok(Some((host, port))) = places::address_in(value, None) else {
             continue;
         };
         if let Ok(destination) = address::sealable(host, port) {

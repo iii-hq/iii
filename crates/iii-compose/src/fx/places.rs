@@ -377,14 +377,10 @@ pub fn address_in(
     value: &str,
     default: Option<&str>,
 ) -> Result<Option<(String, u16)>, AddressProblem> {
-    let address = address_parts(value);
-    // `sqlite:7000` is a host and a port; `sqlite://data:7000/x.db` is a file.
-    if (address.is_err() || value.contains("//"))
-        && split_url(value).is_some_and(|(scheme, ..)| FILE_SCHEMES.contains(&scheme.as_str()))
-    {
+    if is_file_url(value) {
         return Ok(None);
     }
-    let problem = match address {
+    let problem = match address_parts(value) {
         Ok(address) => return Ok(Some(address)),
         Err(problem) => problem,
     };
@@ -392,6 +388,12 @@ pub fn address_in(
         (Some(host), Some(port)) => Ok(Some((host, port))),
         _ => Err(problem),
     }
+}
+
+/// `sqlite:7000` is a host and a port; `sqlite://data:7000/x.db` is a file.
+fn is_file_url(text: &str) -> bool {
+    (text.contains("//") || address_parts(text).is_err())
+        && split_url(text).is_some_and(|(scheme, ..)| FILE_SCHEMES.contains(&scheme.as_str()))
 }
 
 /// The host in a text that has nothing else: a name or an IP address.
@@ -414,8 +416,12 @@ fn host_alone(text: &str) -> Option<String> {
 }
 
 /// The port that an address writes. The port of its scheme does not count: a key with the default
-/// `https://s3.example` holds a URL, and a host alone in it is a typing error.
+/// `https://s3.example` holds a URL, and a host alone in it is a typing error. The URL of a file
+/// has no port.
 fn written_port(address: &str) -> Option<u16> {
+    if is_file_url(address) {
+        return None;
+    }
     let (_, host, port) = split_address(address)?;
     host.and(port).filter(|port| *port != 0)
 }
@@ -1369,6 +1375,7 @@ mod tests {
             ("ssh.example", "localhost", Error),
             ("ssh.example", "https://s3.example", Error),
             ("ssh.example", "sqlite:/x.db", Error),
+            ("ssh.example", "sqlite://data:7000/x.db", Error),
             // More than a host, or a typing error.
             ("ssh.example:", ssh, Error),
             ("ssh.example:0", ssh, Error),
