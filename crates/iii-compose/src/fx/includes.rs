@@ -351,28 +351,16 @@ pub(crate) fn git_ignores(package: &Path, path: &Path) -> bool {
 ///
 /// The check reads the index itself and runs no `git`: nobody trusts the config of the
 /// repository, and it can name programs that git runs on this host (`core.fsmonitor`,
-/// `core.sshCommand`). A split index has only a part of the files.
+/// `core.sshCommand`). A split index has only a part of the files, and a sparse index has a
+/// folder in place of its files, which does not say what is in it: the others are not tracked.
 fn tracked(root: &Path, path: &Path) -> bool {
     let parts = path.strip_prefix(root).unwrap_or(path).iter();
     let parts: Vec<&[u8]> = parts.map(|part| part.as_encoded_bytes()).collect();
-    index_of(root).is_some_and(|index| index.has(&parts))
+    index_of(root).is_some_and(|index| index.contains(&parts.join(&b'/')))
 }
 
-/// The names in an index of git.
-#[derive(Default)]
-struct Index {
-    files: HashSet<Vec<u8>>,
-    /// `folder/`: a sparse index.
-    folders: HashSet<Vec<u8>>,
-}
-
-impl Index {
-    fn has(&self, parts: &[&[u8]]) -> bool {
-        let above = |count| self.folders.contains(&parts[..count].join(&b'/'));
-        self.files.contains(&parts.join(&b'/'))
-            || !self.folders.is_empty() && (1..parts.len()).any(above)
-    }
-}
+/// The names of the files in an index of git.
+type Index = HashSet<Vec<u8>>;
 
 /// The index of the repository in `root`. The gate asks for each file that a pattern ignores, so
 /// an index is read once, and again when its file is another one.
@@ -451,10 +439,9 @@ fn read_index(index: &[u8], hash: usize, out: &mut Index) -> Option<()> {
         if name.len() > NAME {
             return None;
         }
-        match name.strip_suffix(b"/") {
-            Some(folder) => out.folders.insert(folder.to_vec()),
-            None => out.files.insert(name.clone()),
-        };
+        if !name.ends_with(b"/") {
+            out.insert(name.clone());
+        }
     }
     Some(())
 }
@@ -959,6 +946,42 @@ mod tests {
         assert_eq!(refused, [b]);
         assert!(source(&repo).contains(&"data/a.md".to_string()));
         assert!(!mark.exists(), "the check ran a program of the repository");
+    }
+
+    /// A sparse index has a folder in place of its files: it does not say which files git has.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_of_a_sparse_index_tracks_no_file() {
+        let temp = tempfile::tempdir().expect("a temp folder");
+        let repo = fs::canonicalize(temp.path()).expect("canonical");
+        let run = |args: &[&str]| {
+            let user = ["-c", "user.name=t", "-c", "user.email=t@t.invalid"];
+            let done = git(&repo, &[&user, args].concat());
+            assert!(done.status.success(), "{args:?}: {done:?}");
+            String::from_utf8(done.stdout).expect("text")
+        };
+        run(&["init", "-q"]);
+        for file in ["w/kept/a.env", "w/out/b.env", "w/out/c.txt"] {
+            fs::create_dir_all(repo.join(file).parent().expect("a parent")).expect("mkdir");
+            fs::write(repo.join(file), "").expect("write");
+        }
+        fs::write(repo.join(".gitignore"), "*.env\n").expect("write");
+        run(&["add", "-f", "."]);
+        run(&["commit", "-q", "--no-gpg-sign", "-m", "all"]);
+        run(&[
+            "sparse-checkout",
+            "set",
+            "--cone",
+            "--sparse-index",
+            "w/kept",
+        ]);
+        assert!(run(&["ls-files", "--sparse"]).contains("w/out/\n"));
+        fs::create_dir_all(repo.join("w/out")).expect("mkdir");
+        fs::write(repo.join("w/out/secret.env"), "").expect("write");
+        let ask = |file: &str| git_ignores(&repo.join("w"), &repo.join(file));
+        assert!(!ask("w/kept/a.env"));
+        assert!(!ask("w/out/c.txt"));
+        assert!(ask("w/out/secret.env"));
     }
 
     /// The versions and the hashes of the index, and the `.git` file of a worktree.

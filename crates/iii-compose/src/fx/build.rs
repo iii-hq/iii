@@ -857,6 +857,11 @@ fn copy_go(plan: &Plan, folder: &Path) -> std::io::Result<Vec<Refused>> {
             if work && one.is_use() {
                 if let Err(why) = gate.member(&real) {
                     refused.push(named(&folder, &at, why));
+                    // A `replace` can bring its files: go must not take it as a module of the
+                    // workspace.
+                    let start = copy[..one.at.start].rfind('\n').map_or(0, |at| at + 1);
+                    let end = copy[start..].find('\n').map_or(copy.len(), |at| start + at);
+                    copy.replace_range(start..end, "");
                     continue;
                 }
                 if !manifests.contains(&at.join("go.mod")) {
@@ -2015,6 +2020,11 @@ not json: a line of a tool
                 ]
             );
             assert!(!root.join("repo/used/.git").exists());
+            // `w` names `far` as a dependency: that does not make it a module of the workspace.
+            assert_eq!(
+                fs::read_to_string(root.join("repo/go.work")).unwrap(),
+                "go 1.22\nuse (\n\t./w // the worker\n\t\"./used\"\n\n)\nreplace a => `./a`\n"
+            );
             let work = path_text(&root.join("repo/go.work"));
             assert_eq!(plan.steps[0].env, step_env(&work, "amd64"));
             let manifest = fs::read_to_string(root.join("repo/w/go.mod")).unwrap();
@@ -2040,6 +2050,42 @@ not json: a line of a tool
                 ]
             );
         }
+    }
+
+    /// The copy of the `go.work` has only the modules that the gate takes, in each form of `use`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_go_copy_has_no_refused_module_in_its_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = fs::canonicalize(dir.path()).unwrap();
+        let far = top.join("far");
+        let up = format!("{}{}", "../".repeat(64), &path_text(&far)[1..]);
+        let work = format!(
+            "go 1.22\nuse ./w\nuse ../far // use\n use\t\"../far\"\nuse (\n\t{} // far\n\t{up}\n)\n\
+             replace x.dev/far => ../far\nuse ../far",
+            far.display()
+        );
+        for (file, text) in [
+            ("repo/.git/HEAD", ""),
+            ("repo/go.work", &work),
+            ("repo/w/go.mod", "module w\n"),
+            ("far/go.mod", "module x.dev/far\n"),
+        ] {
+            let path = top.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let mut req = request("w", "go", Some("binary"), false);
+        req.folder = top.join("repo/w");
+        let plan = plan(LINUX_X86, &req, &top.join("check")).unwrap();
+        let refused = prepare(&plan, &req.folder).await.unwrap();
+        assert!(refused.iter().any(|one| one.error && one.path == far));
+        let root = go_place(&plan.build, &top);
+        assert!(root.join("far/go.mod").is_file());
+        assert_eq!(
+            fs::read_to_string(root.join("repo/go.work")).unwrap(),
+            "go 1.22\nuse ./w\n\n\nuse (\n\n\n)\nreplace x.dev/far => ../far\n"
+        );
     }
 
     /// `go mod vendor` made it, and the project does not commit it.
