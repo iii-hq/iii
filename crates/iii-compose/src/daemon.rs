@@ -6939,7 +6939,8 @@ containers:
                 let typo = daemon.restart(Some(&path), Some("typo"), "typo".into());
                 let typo = registry.scope(server.uri(), typo).await;
                 assert!(typo.is_err() || typo.as_ref().unwrap().status == OpStatus::Failed);
-                assert!(project.held_file().await.fx.trusted_authors.contains("acme"));
+                let held = project.held_file().await;
+                assert!(held.fx.trusted_authors.contains("acme"));
 
                 let web = daemon.restart(Some(&path), Some("web"), "restart".into());
                 let web = registry.scope(server.uri(), web);
