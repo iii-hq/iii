@@ -179,6 +179,9 @@ pub struct Refusals {
     /// The record has an event of a kind that this check does not know.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unread: bool,
+    /// At the end, the engine has no function of the target: it stopped.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gone: bool,
     /// The workers with more than [`MAX_REFUSALS`].
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub too_many: BTreeSet<String>,
@@ -729,17 +732,20 @@ fn acts_of(
 }
 
 /// `confirmed` is `declared` for each function of `lowered` in the list of a run.
-pub fn lower(list: &mut Obj, lowered: &BTreeSet<String>) {
+pub fn lower(list: &mut Obj, lowered: &BTreeSet<String>) -> bool {
+    let mut changed = false;
     let Some(Json::Object(functions)) = list.get_mut("functions") else {
-        return;
+        return changed;
     };
     for function in lowered {
         if let Some(Json::Object(entry)) = functions.get_mut(function)
             && entry.get("grade").and_then(Json::as_str) == Some("confirmed")
         {
             entry.insert("grade".into(), "declared".into());
+            changed = true;
         }
     }
+    changed
 }
 
 #[cfg(test)]

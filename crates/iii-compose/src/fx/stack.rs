@@ -1470,6 +1470,13 @@ impl CallsReader {
             .collect()
     }
 
+    /// `worker` registered functions, and has none of them now.
+    pub fn is_gone(&self, worker: &str) -> bool {
+        let all = self.registered.values().flatten();
+        let mut own = all.filter(|((_, owner), _)| owner == worker).peekable();
+        own.peek().is_some() && own.all(|(_, publication)| publication.released)
+    }
+
     /// A worker registered the function: the engine does not host it.
     pub fn is_worker_function(&self, function_id: &str) -> bool {
         self.registered.contains_key(function_id)
@@ -2411,8 +2418,11 @@ mod tests {
         };
         for (first, second) in [("w", "v"), ("v", "w")] {
             let mut reader = CallsReader::new();
+            assert!(!reader.is_gone(first), "it has no function");
             reader.take(vec![event("register", first), event("release", first)]);
+            assert!(reader.is_gone(first) && !reader.is_gone(second));
             reader.take(vec![event("register", first)]);
+            assert!(!reader.is_gone(first), "it came back");
             assert!(reader.refusals().taken.is_empty());
             reader.take(vec![event("release", first), event("register", second)]);
             let taken = Taken {

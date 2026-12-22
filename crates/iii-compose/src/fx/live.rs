@@ -48,7 +48,8 @@ use super::places::{Given, over};
 use super::refusals::Refusals;
 use super::report::Progress;
 use super::run::{
-    self, Driver, Run as CaseRun, RunError, Started, Step, publication_detail, recorded_identity,
+    self, Driver, NO_ANSWER, Run as CaseRun, RunError, Started, Step, publication_detail,
+    recorded_identity,
 };
 use super::source::{links_not_uploaded, not_uploaded, unlisted};
 use super::stack::{
@@ -1132,7 +1133,11 @@ impl Live {
         // What an earlier function still did is not of this case.
         self.pending.extend(self.calls.read(stack.client()).await?);
         self.calls.during(Some(run.function));
-        let ok = stack.call(run.function, payload, CALL).await.is_ok();
+        let answer = stack.call(run.function, payload, CALL).await;
+        let (ok, error) = (
+            answer.is_ok(),
+            answer.err().map(|e| stack.hide(code_of(&e))),
+        );
         self.pending.extend(self.calls.read(stack.client()).await?);
         // Not from the answer: a worker can answer `FORBIDDEN` too.
         let refused = self.calls.unrouted();
@@ -1168,6 +1173,7 @@ impl Live {
         let used: BTreeSet<usize> = taken.used.into_iter().chain(parts.used).collect();
         Ok(Step {
             ok,
+            error,
             found: flows.found,
             dns_only: flows.dns_only,
             files,
@@ -1377,7 +1383,23 @@ impl Driver for Live {
 
     fn refusals(&mut self) -> Refusals {
         self.calls.undecided();
-        self.calls.refusals().clone()
+        Refusals {
+            gone: self.calls.is_gone(&self.target),
+            ..self.calls.refusals().clone()
+        }
+    }
+}
+
+/// How a case failed: the code of the error only.
+fn code_of(error: &iii_sdk::Error) -> String {
+    let is_code = |code: &&str| {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "_-.:".contains(c);
+        (1..=40).contains(&code.len()) && code.chars().all(plain)
+    };
+    match error.code().filter(is_code) {
+        Some("TIMEOUT") => NO_ANSWER.into(),
+        Some(code) => format!("the error `{code}`"),
+        None => "an error".into(),
     }
 }
 
@@ -1418,6 +1440,23 @@ mod tests {
         let done = finished(checked, vec!["left out".into()], Some(boundary.clone()));
         assert_eq!(done.warnings, ["of the run", "left out"]);
         assert_eq!(done.boundary, Some(boundary));
+    }
+
+    /// The text of an error can have a secret, and a worker can put any text in its code.
+    #[test]
+    fn a_failed_case_shows_only_the_code_of_its_error() {
+        let remote = |code: &str| iii_sdk::Error::Remote {
+            code: code.into(),
+            message: "TOP-SECRET".into(),
+            stacktrace: None,
+            details: None,
+        };
+        assert_eq!(code_of(&remote("NOT_FOUND")), "the error `NOT_FOUND`");
+        for code in ["TOP SECRET", "", &"a".repeat(41)] {
+            assert_eq!(code_of(&remote(code)), "an error");
+        }
+        assert_eq!(code_of(&iii_sdk::Error::Timeout), NO_ANSWER);
+        assert_eq!(NO_ANSWER, format!("no answer in {} s", CALL.as_secs()));
     }
 
     #[test]

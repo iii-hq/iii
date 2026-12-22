@@ -107,6 +107,9 @@ pub struct Delivered {
 pub struct Step {
     /// The call (or the command of the case) ended with no error.
     pub ok: bool,
+    /// How it failed: the code of the error, not its text, which can have a secret.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     pub found: Vec<Flow>,
     /// The names that were resolved and never connected to.
     pub dns_only: Vec<String>,
@@ -161,6 +164,9 @@ pub struct Case {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vm_command: Option<Vec<String>>,
 }
+
+/// [`Step::error`] of a case that ran out of time.
+pub const NO_ANSWER: &str = "no answer in 20 s";
 
 /// One run of a case.
 #[derive(Clone, Copy, Debug)]
@@ -674,6 +680,10 @@ pub struct RunResult {
     /// The functions of the target with cases, when the engine refused each of these and no case
     /// of another function proves them (see [`Private`]), each with the reason.
     pub no_case_ran: BTreeMap<String, &'static str>,
+    /// The functions whose cases all failed, each with its first one.
+    pub failed: BTreeMap<String, String>,
+    /// Of the other ones, each case with no answer.
+    pub no_answer: Vec<String>,
     pub functions: IndexMap<String, Function>,
     pub coverage: Option<Coverage>,
     pub mine: BTreeSet<String>,
@@ -880,7 +890,8 @@ impl<'a> Private<'a> {
             } else if !clear && parts.iter().any(|part| part.own && is_in(part)) {
                 self.doubt.entry(id).or_insert(NOT_CLEAR);
             }
-            for part in parts.iter_mut().filter(|_| ran) {
+            // A case that fails can stop before the function does what it does.
+            for part in parts.iter_mut().filter(|_| ran && step.ok) {
                 part.ran |= if part.own {
                     part.ran_in(snapshot, self.start)
                 } else {
@@ -916,7 +927,8 @@ const NOT_CALLED: &str = "it ran in the step of a function that does not call it
 const NOT_CLEAR: &str = "it ran in a step with a thing that has no type or no caller.";
 const SHARED: &str = "another function has the same lines.";
 const AT_START: &str = "the lines of its handler in the registration, or of a local function that it names, also ran at the start, so no case shows that it ran. When the registration has the whole handler, a line between its first and its last one can show it.";
-const NO_RUN: &str = "no case shows that it ran. Add a case of a public function that calls it.";
+const NO_RUN: &str =
+    "no case that passes shows that it ran. Add a case of a public function that calls it.";
 
 /// The places in `observers` whose line ran.
 fn made_by(observers: &[Observer], ran: &RanLines) -> BTreeSet<usize> {
@@ -1026,6 +1038,9 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
     let mut engine = started.step.engine.clone();
     let mut refused_warnings: Vec<String> = Vec::new();
     let mut not_run: BTreeSet<String> = BTreeSet::new();
+    let mut passed: BTreeSet<String> = BTreeSet::new();
+    let mut failed: BTreeMap<String, String> = BTreeMap::new();
+    let mut no_answer: Vec<(&str, String)> = Vec::new();
     let [mut with_case, mut case_ran] = [BTreeSet::new(), BTreeSet::new()];
 
     let mut functions: IndexMap<String, Function> = IndexMap::new();
@@ -1076,6 +1091,18 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                     .await?;
                 if !step.refused {
                     case_ran.extend(keys.iter().cloned());
+                    // Without its mocks, a case can fail as planned.
+                    let is_last = with_mocks != given.is_empty();
+                    if step.ok {
+                        passed.insert(function_id.to_string());
+                    } else if is_last {
+                        let error = step.error.as_deref().unwrap_or("an error");
+                        let ended = format!("the case `{}` ended with {error}", case.name);
+                        if error == NO_ANSWER {
+                            no_answer.push((function_id, format!("{function_id}: {ended}")));
+                        }
+                        failed.entry(function_id.to_string()).or_insert(ended);
+                    }
                 }
                 // The engine refused the call: what the step saw is not of the function. It
                 // stays on one that the list has as public.
@@ -1313,6 +1340,15 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             .into_iter()
             .filter_map(|id| private.no_proof(&id).map(|why| (id, why)))
             .collect(),
+        failed: failed
+            .into_iter()
+            .filter(|(id, _)| !passed.contains(id))
+            .collect(),
+        no_answer: no_answer
+            .into_iter()
+            .filter(|(id, _)| passed.contains(*id))
+            .map(|(_, ended)| ended)
+            .collect(),
         mine,
         catalog,
         engine,
@@ -1501,6 +1537,22 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
     let background = take_background(&mut run.absent);
     let run = run;
     let (mut list, mut errors, mut warnings) = build_list(plan, &run);
+    warnings.extend(run.no_answer.iter().cloned());
+    if refusals.gone {
+        errors.push(Fault::all(format!(
+            "`{}` stopped while the check ran: at the end the engine has none of its functions.",
+            plan.name
+        )));
+    }
+    for (id, first) in &run.failed {
+        // Many workers have a case that fails as planned. A function that is `declared` has its
+        // reason: the lines that did not run.
+        if refusals::lower(&mut list, &BTreeSet::from([id.clone()])) && !refusals.gone {
+            warnings.push(format!(
+                "{id}: each of its cases failed: {first}. A case that fails can stop before the function does what it does. Add a case that passes. At most declared."
+            ));
+        }
+    }
     for absent in run.absent.iter().filter(|absent| absent.function == START) {
         if let Some((function_id, case)) = &absent.in_refused {
             let call = Thing::Call(absent.call.function_id.clone());
@@ -2055,6 +2107,80 @@ mod tests {
         assert!(run.refused_warnings[0].contains("state::claim"));
     }
 
+    /// The checked run of `w::a` with a case for each of `ends`, which runs each line of it.
+    /// `None` passes, `Some` is the error. The bool: the run with the mocks of the case.
+    fn with_ends(ends: &[(bool, Option<&str>)], gone: bool) -> Checked {
+        with_private(&[20, 21, 22], |plan, run| {
+            let runs = ends.iter().map(|(with_mocks, error)| {
+                let mut run = run.runs[0].clone();
+                run.with_mocks = *with_mocks;
+                run.step.ok = error.is_none();
+                run.step.error = error.map(String::from);
+                run
+            });
+            let runs: Vec<Recorded> = runs.collect();
+            let mocks = ends.iter().any(|(with_mocks, _)| *with_mocks);
+            let mut case = plan.cases[0].clone();
+            case.mocks
+                .extend(mocks.then(|| obj(r#"{"type": "file", "path": "/x"}"#)));
+            let cases = vec![case; if mocks { 1 } else { ends.len() }];
+            plan.cases.splice(..1, cases);
+            run.runs.splice(..1, runs);
+            run.refusals.gone = gone;
+        })
+    }
+
+    /// A function whose cases all fail did not show what it does.
+    #[test]
+    fn a_function_whose_cases_all_fail_is_declared() {
+        let late = "w::a: the case `w::a` ended with no answer in 20 s";
+        let failed = |how: &str| {
+            format!(
+                "w::a: each of its cases failed: the case `w::a` ended with {how}. A case that fails can stop before the function does what it does. Add a case that passes. At most declared."
+            )
+        };
+        let bad = Some("the error `E`");
+        let slow = Some(NO_ANSWER);
+        type Ends<'a> = &'a [(bool, Option<&'a str>)];
+        let table: [(Ends, &str, Vec<String>); 7] = [
+            (&[(false, None)], "confirmed", vec![]),
+            (&[(false, bad)], "declared", vec![failed("the error `E`")]),
+            (&[(false, bad), (false, None)], "confirmed", vec![]),
+            (&[(false, slow)], "declared", vec![failed(NO_ANSWER)]),
+            (
+                &[(false, slow), (false, None)],
+                "confirmed",
+                vec![late.into()],
+            ),
+            (&[(false, slow), (true, None)], "confirmed", vec![]),
+            (
+                &[(false, slow), (true, bad)],
+                "declared",
+                vec![failed("the error `E`")],
+            ),
+        ];
+        for (ends, grade, wanted) in table {
+            let checked = with_ends(ends, false);
+            assert_eq!(entry_of(&checked, "w::a").0, grade, "{ends:?}");
+            let of_a = checked.warnings.iter().filter(|w| w.contains("the case `"));
+            let of_a = of_a.filter(|w| !w.contains("mock")).cloned();
+            assert_eq!(of_a.collect::<Vec<_>>(), wanted, "{ends:?}");
+            assert_eq!(checked.error_texts(), [""; 0]);
+        }
+    }
+
+    /// Each function is `unknown` when the worker stopped, with one ERROR and no more warnings.
+    #[test]
+    fn a_worker_that_stopped_is_an_error() {
+        let checked = with_ends(&[(false, Some("the error `function_not_found`"))], true);
+        let wanted =
+            "`w` stopped while the check ran: at the end the engine has none of its functions.";
+        assert_eq!(checked.error_texts(), [wanted]);
+        assert_eq!(entry_of(&checked, "w::b").0, "unknown");
+        let of_a = checked.warnings.iter().find(|w| w.starts_with("w::a: "));
+        assert_eq!(of_a, None);
+    }
+
     /// `w::a` (the lines 10-14) and `w::b` (15) are public, and `w::a` calls `w::c`, a private
     /// function (20-22) with the type of a write on 21. The engine refuses the case of `w::c`.
     /// The step of `w::a` ran `ran` too, and the start registered the three.
@@ -2220,7 +2346,7 @@ mod tests {
             let handlers = plan.handlers.as_mut().expect("handlers");
             handlers.insert("w::c".into(), parts);
         }
-        let cases: [(&str, &str, &[u32], Change); 13] = [
+        let cases: [(&str, &str, &[u32], Change); 14] = [
             ("its handler is also of `w::d`", SHARED, ALL, |plan, _| {
                 let handlers = plan.handlers.as_mut().expect("handlers");
                 handlers.insert("w::d".into(), handlers["w::c"].clone());
@@ -2300,6 +2426,9 @@ mod tests {
                     also_ran(run, 0, &[20, 21], true);
                 },
             ),
+            ("the case that calls it fails", NO_RUN, ALL, |_, run| {
+                run.runs[0].step.ok = false;
+            }),
             ("a write with no type", NOT_CLEAR, ALL, |_, run| {
                 run.runs[0].step.files = vec![FileChange {
                     access: "write".into(),
