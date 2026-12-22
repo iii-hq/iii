@@ -1461,31 +1461,26 @@ fn nothing_covers_a_statement_with_no_plan() {
     });
 }
 
-/// A dump of `pg_dump` names the role `postgres`, and has the rows in it. The settings that the file
-/// gives to its database are of the worker, and not of the check.
+/// A file of `pg_dump` 17.12, with a text that has the two `restrict` lines of the dump. It names the
+/// role `postgres`. The settings that the file gives to its database are of the worker, and not of
+/// the check.
 #[test]
 #[ignore = "boots a microVM: needs /dev/kvm or HVF, and III_FX_SANDBOX_ADAPTER"]
 fn a_dump_is_a_setup_file() {
-    let sql = r#"
-\restrict Zz9
-SELECT pg_catalog.set_config('search_path', '', false);
-CREATE EXTENSION IF NOT EXISTS citext WITH SCHEMA public;
-COMMENT ON EXTENSION citext IS 'data type for case-insensitive character strings';
-CREATE TABLE public.orders (id integer NOT NULL, name public.citext);
-ALTER TABLE public.orders OWNER TO postgres;
-COPY public.orders (id, name) FROM stdin;
-1	tea
-2	\N
-\.
-ALTER TABLE ONLY public.orders ADD CONSTRAINT orders_pkey PRIMARY KEY (id);
-\unrestrict Zz9
+    let dump = include_str!("../../crates/iii-compose/tests/fx/postgres-e2e/dump.sql");
+    let sql = format!(
+        "CREATE ROLE app PASSWORD 'it''s --';\n{dump}
 ALTER ROLE postgres PASSWORD 'secret';
-CREATE ROLE app;
+CREATE FUNCTION public.mine() RETURNS text LANGUAGE sql AS $$ SELECT '
+--
+\\restrict a
+' $$;
 ALTER DATABASE shop SET search_path = nowhere;
 ALTER DATABASE shop SET default_transaction_read_only = on;
 ALTER DATABASE shop SET role = 'app';
-"#;
-    with_databases(&[fixture("pg", "shop", sql)], |databases, _| async move {
+"
+    );
+    with_databases(&[fixture("pg", "shop", &sql)], |databases, _| async move {
         let mut databases = databases.unwrap_or_else(|error| panic!("{error}"));
         let port = port_of(&databases, "pg");
         // The role of the file is one for the worker too. It is no superuser, and makes no role.
@@ -1497,6 +1492,19 @@ ALTER DATABASE shop SET role = 'app';
             "SET ROLE none; SET default_transaction_read_only = off; SELECT * FROM public.orders";
         client.batch_execute(rows).await.expect("a query");
         assert_eq!(told(&step(&mut databases).await), "read orders 2");
+        // The texts have each line.
+        let texts = client
+            .query_one("SELECT public.help(), public.mine()", &[])
+            .await
+            .expect("the texts");
+        assert_eq!(
+            [texts.get::<_, &str>(0), texts.get(1)],
+            [
+                "\n--\n\\restrict fixed\nit's text\n\\unrestrict fixed\n",
+                "\n--\n\\restrict a\n"
+            ]
+        );
+        step(&mut databases).await;
         for refused in ["CREATE ROLE other", "COPY (SELECT 1) TO PROGRAM 'id'"] {
             let error = client.batch_execute(refused).await.expect_err("refused");
             let error = message(error);

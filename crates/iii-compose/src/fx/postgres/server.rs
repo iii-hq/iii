@@ -33,7 +33,7 @@ use super::ledger::{self, Ledger, Page};
 use super::proxy::Proxy;
 use super::relay::{self, Relay};
 use super::wire::Counts;
-use super::{Fixture, TYPE};
+use super::{Fixture, TYPE, sql};
 use crate::fx::boundary::Boundary;
 use crate::fx::error::FxError;
 use crate::fx::gate::Payload;
@@ -462,35 +462,48 @@ fn head(dir: &str, port: u16, fixture: &Fixture) -> String {
 }
 
 /// The setup file with no `\\restrict` of a dump. `pg_dump` writes these two lines so that psql
-/// takes no command from the text between them, and the check does the same for each file. The
-/// first one is after the comment at the top of the dump: at any other place, a line like it can be
-/// in a string.
+/// takes no command from the text between them, and the check does the same for each file.
+///
+/// ```text
+/// \restrict <key>      goes when no text, name or comment is open before it, as psql reads it
+/// \unrestrict <key>    goes when it is the first one after the comment at the end of a dump
+/// ```
+///
+/// One without the other stays, and psql refuses it. So does the real line of a dump when a text
+/// in the file took its place.
 pub(in crate::fx) fn plain_sql(sql: &str) -> String {
-    let word = |line: &'_ str, command: &str| -> Option<String> {
-        let word = line.trim_end().strip_prefix(command)?.trim_start();
-        let is_word = !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_alphanumeric());
-        is_word.then(|| word.to_string())
-    };
-    let mut key: Option<String> = None;
-    let mut top = true;
-    let lines = sql.split('\n').map(|line| match &key {
-        None => {
-            if top {
-                key = word(line, "\\restrict ");
-            }
-            if !line.trim().is_empty() {
-                top = line.starts_with("--");
-            }
-            if key.is_some() { "" } else { line }
+    let mut lines: Vec<&str> = sql.split('\n').collect();
+    let ends: BTreeSet<(&str, usize)> = (4..lines.len())
+        .filter(|&at| {
+            let above = [lines[at - 3], lines[at - 2], lines[at - 1]].map(str::trim_end);
+            above == ["-- PostgreSQL database dump complete", "--", ""]
+        })
+        .filter_map(|at| Some((key_of(lines[at], "\\unrestrict ")?, at)))
+        .collect();
+    let mut start = 0;
+    // A dump goes on to its end: the text of the next one starts there.
+    while let Some((first, last)) = (start..lines.len()).find_map(|first| {
+        let key = key_of(lines[first], "\\restrict ")?;
+        let (_, last) = ends
+            .range((key, first)..)
+            .next()
+            .filter(|end| end.0 == key)?;
+        Some((first, *last))
+    }) {
+        if !sql::is_closed(&lines[start..first].join("\n")) {
+            break;
         }
-        Some(open) if word(line, "\\unrestrict ").as_ref() == Some(open) => {
-            key = None;
-            top = true;
-            ""
-        }
-        Some(_) => line,
-    });
-    lines.collect::<Vec<_>>().join("\n")
+        (lines[first], lines[last]) = ("", "");
+        start = last + 1;
+    }
+    lines.join("\n")
+}
+
+/// The key of a line `\\restrict <key>`.
+fn key_of<'a>(line: &'a str, command: &str) -> Option<&'a str> {
+    let key = line.trim_end().strip_prefix(command)?.trim_start();
+    let is_key = !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    is_key.then_some(key)
 }
 
 /// psql names its own copy of the file: `psql:setup.sql:12: ERROR: ...`.
@@ -955,22 +968,64 @@ mod tests {
     /// The two lines of a dump go, each error keeps its line, and no other command does.
     #[test]
     fn a_dump_is_plain_sql() {
-        let dump = "-- a dump\n\\restrict aB1\nCOPY t FROM stdin;\n\\restrict x\n\\unrestrict x\n\\.\n\\unrestrict aB1\nEND";
-        assert_eq!(
-            plain_sql(dump),
-            "-- a dump\n\nCOPY t FROM stdin;\n\\restrict x\n\\unrestrict x\n\\.\n\nEND"
+        // The lines that went, by their number. Each other line stays at its place.
+        let gone = |sql: &str| -> Vec<usize> {
+            let plain = plain_sql(sql);
+            let (old, new): (Vec<_>, Vec<_>) =
+                (sql.split('\n').collect(), plain.split('\n').collect());
+            assert_eq!(old.len(), new.len(), "{sql}");
+            let changed = old
+                .iter()
+                .zip(&new)
+                .enumerate()
+                .filter(|(_, (old, new))| old != new);
+            let changed = changed.map(|(at, (old, new))| {
+                assert!(old.contains("restrict ") && new.is_empty(), "{sql}");
+                at + 1
+            });
+            changed.collect()
+        };
+        let end = "--\n-- PostgreSQL database dump complete\n--\n\n\\unrestrict";
+        // A file of `pg_dump` 17.12 with `--restrict-key=fixed`. A text in it has the key too.
+        let real = include_str!("../../../tests/fx/postgres-e2e/dump.sql");
+        let last = real.trim_end().lines().count();
+        assert_eq!(gone(real), [5, last]);
+        assert_eq!(gone(&real.replace('\n', "\r\n")), [5, last]);
+        // After the roles, with no comment at the top, and two dumps in one file.
+        let two = format!(
+            "CREATE ROLE a PASSWORD '--';\n\\restrict a\nA;\n{end} a\n-- it's b\n\n\\restrict b\nB;\n{end} b\nC;"
         );
-        // Two dumps in one file.
-        assert_eq!(
-            plain_sql(
-                "\n\\restrict a\nA;\n\\unrestrict a\n\n--\n\n\\restrict b\nB;\n\\unrestrict b"
-            ),
-            "\n\nA;\n\n\n--\n\n\nB;\n"
-        );
+        assert_eq!(gone(&two), [2, 8, 11, 17]);
+        let same = format!("{real}{real}");
+        assert_eq!(gone(&same).len(), 4);
+        // A text before the dump has the line.
+        let before = format!("SELECT $$\n--\n\\restrict x\n$$;\n{real}");
+        assert_eq!(gone(&before), [9, last + 4]);
+
+        // A line that is not in the place of a dump stays: psql refuses it when it is no text.
+        for (open, close) in [
+            ("'", "'"),
+            ("E'\\'", "'"),
+            ("$$", "$$"),
+            ("$a$", "$a$"),
+            ("\"", "\""),
+            ("/*", "*/"),
+        ] {
+            for text in [
+                "\n\\restrict a\nb\n\\unrestrict a\n".to_string(),
+                "\n--\n\n\\restrict a\nb\n\\unrestrict a\n".into(),
+                format!("\n--\n\n\\restrict a\nb\n{end} a\n"),
+            ] {
+                let sql = format!("SELECT {open}{text}{close};");
+                assert_eq!(gone(&sql), [0; 0], "{sql}");
+            }
+        }
         for kept in [
+            "\\restrict a\nSELECT 1;\n\\unrestrict a",
+            "--\n\\restrict a\nSELECT 1;",
+            &format!("\\restrict a\nSELECT 1;\n{end} b"),
+            &format!("{end} a\n\\restrict a"),
             "\\unrestrict a\n\\! id",
-            // In a string.
-            "SELECT $$\n\\restrict a\nb\n\\unrestrict a\n$$;",
             "\\restrict `id`",
             "\\restrict",
             "SELECT 1;\r\n",

@@ -145,6 +145,8 @@ one time with postgres.js (`src/js.ts`): each of these functions is `confirmed`.
   `fx::check` of this worker and of `usual-pg` in microVMs, with their Postgres, and checks each grade. It also checks what
   a step says about each kind of statement, and a client that tries to hide its work. It needs KVM or
   HVF, the network and `III_FX_SANDBOX_ADAPTER`.
+- `postgres-e2e/dump.sql` is a file of `pg_dump --restrict-key=fixed` 17.12, not changed by hand. A text in it has the
+  key of the dump: the unit tests and the live test check that this text stays.
 - `node --test postgres-e2e/attacks.test.mjs` (Node 22.18 or later) runs the code of the worker (`src/orders.ts`) with the
   setup of its cases on a real Postgres, with no engine: what each function does, the crafted id of
   `get-injectable`, and what a login and a read-only transaction stop. It starts the server in a

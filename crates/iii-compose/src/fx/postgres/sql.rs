@@ -429,6 +429,12 @@ fn cut(name: &str) -> &str {
     &name[..end]
 }
 
+/// Whether each text, name in quotes and comment of `text` has its end in it. False also when a
+/// setting says where one ends.
+pub fn is_closed(text: &str) -> bool {
+    tokens(text).is_some()
+}
+
 /// The tokens of a text. None: it has a part whose end depends on a setting, or no end.
 fn tokens(text: &str) -> Option<Vec<Token>> {
     let bytes = text.as_bytes();

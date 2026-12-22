@@ -1062,8 +1062,9 @@ A file has at most 4 fixtures. Each key is required.
   `SUPERUSER`, `BYPASSRLS`, `REPLICATION`, or `CREATEDB`. An extension in the schema `pg_catalog` is an
   ERROR too.
 - `ALTER TABLE ... OWNER TO app` needs `GRANT CREATE ON SCHEMA public TO app` before it.
-- `setup` can be a dump in SQL of `pg_dump`, after the roles that it names. Another command of psql
-  (`\connect`, `\i`) is an ERROR.
+- `setup` can be a dump in SQL of `pg_dump`, after the roles that it names. Keep the comment at its end
+  (`-- PostgreSQL database dump complete`): it shows the check the `\restrict` lines of the dump. Another
+  command of psql (`\connect`, `\i`) is an ERROR.
 - The worker logs in with a role that `setup` gives a password to: a new one, or `postgres`. After
   `setup`, `postgres` makes no more roles.
 - A call that changes a role, a setting of a role or of the database, or the extensions stops the check
