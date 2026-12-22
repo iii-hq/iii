@@ -591,6 +591,9 @@ impl Plan {
 #[derive(Clone, Debug, Default)]
 pub struct Start {
     pub seen: IndexMap<Thing, Vec<usize>>,
+    /// What no type explained in the start step or in a refused step, each step by
+    /// itself: the type that explains it in another step is no proof.
+    pub unexplained: Vec<Thing>,
     /// The types of `start` whose line ran.
     pub ran: BTreeSet<usize>,
     /// The lines that ran at the start, or None without coverage.
@@ -700,6 +703,14 @@ fn by_caller(
     out
 }
 
+/// The things that no type explains.
+fn unexplained_of(judged: &IndexMap<Thing, Vec<usize>>) -> impl Iterator<Item = &Thing> {
+    judged
+        .iter()
+        .filter(|(_, by)| by.is_empty())
+        .map(|(thing, _)| thing)
+}
+
 /// Runs the cases of the target. A case with mocks runs two times: without
 /// them, then with them; the difference is what the mocks made run.
 pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResult, RunError> {
@@ -713,13 +724,8 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
     let ran = started.step.snapshot.as_ref().map(|s| &s.last);
     let (judged, active) = judge(types, &start_types, &seen_of(&started.step, &is_mine), ran);
     let mut copies: Vec<Moved> = vec![(by_caller(&started.step, &[], &is_mine), ran.cloned())];
-    // What no type explains at the start: a later step does not change that.
-    let unexplained: std::collections::HashSet<Thing> = judged
-        .iter()
-        .filter(|(_, by)| by.is_empty())
-        .map(|(thing, _)| thing.clone())
-        .collect();
     let mut start = Start {
+        unexplained: unexplained_of(&judged).cloned().collect(),
         seen: judged,
         ran: active.into_iter().collect(),
         lines: ran.cloned(),
@@ -792,8 +798,8 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                     by_caller(&step, &own_keys, &is_mine),
                     step.snapshot.as_ref().map(|s| s.last.clone()),
                 ));
-                let ended = !refused
-                    && !step.ok
+                // Also of a refused step: the answer does not say `false` then.
+                let ended = !step.ok
                     && (step.found.iter().any(|f| f.action == "refused")
                         || step.requests.iter().any(|r| r.mock.is_none()));
                 data.stopped |= ended;
@@ -824,8 +830,11 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                         by.retain(|t| start_types.contains(t));
                         !explained || !by.is_empty()
                     });
-                    // Nor may a type of the start that ran only here.
-                    judged.retain(|thing, _| !unexplained.contains(thing));
+                    for thing in unexplained_of(&judged) {
+                        if !start.unexplained.contains(thing) {
+                            start.unexplained.push(thing.clone());
+                        }
+                    }
                     add_seen(&mut start.seen, &judged, types);
                     start.ran.extend(active);
                     for thing in &seen {
@@ -854,6 +863,11 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                     add_seen(&mut data.seen, &judged, types);
                     data.ran.extend(active);
                     used = step.used.clone();
+                    // The two runs of a case with mocks are compared also when refused.
+                    if !with_mocks {
+                        before = ran.clone();
+                    }
+                    after = ran;
                     continue;
                 }
                 let (judged, active) = judge(types, &own, &seen, ran.as_ref());
@@ -1660,6 +1674,93 @@ mod tests {
         );
         let (errors, _) = checked(flow(), refused);
         assert!(errors.iter().any(|e| e.starts_with("start:")), "{errors:?}");
+    }
+
+    fn ran(lines: &[u32]) -> Option<Snapshot> {
+        Some(Snapshot {
+            last: BTreeMap::from([("w.ts".to_string(), lines.to_vec())]),
+            ..Snapshot::default()
+        })
+    }
+
+    /// Two refused steps see one flow, and the line of the type of the start ran in only
+    /// one: the other has no explanation.
+    #[test]
+    fn each_refused_step_is_judged_by_itself() {
+        let seen = |lines| Step {
+            found: db(),
+            snapshot: ran(lines),
+            ..failed(&[], true)
+        };
+        for steps in [[&[28][..], &[]], [&[], &[28]]] {
+            let steps = vec![seen(steps[0]), seen(steps[1]), step(&[])];
+            let (mut plan, observed) = recorded(&["w::a", "w::b"], Step::default(), steps);
+            plan.types = vec![Found {
+                file: "w.ts".into(),
+                line: 28,
+                lines: (28, 28),
+                text: "Write<X>".into(),
+                effect: Some(obj(
+                    r#"{"kind": "write", "table": "x", "host": "db", "port": 5432}"#,
+                )),
+                why: String::new(),
+                functions: vec![START.into()],
+            }];
+            let checked =
+                futures::executor::block_on(check(&plan, &mut Replay::new(observed))).expect("run");
+            let errors = checked.error_texts();
+            assert!(errors.iter().any(|e| e.starts_with("start:")), "{errors:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_step_with_a_refused_connection_is_stopped() {
+        let mut flows = db();
+        flows[0].action = "refused".into();
+        let refused = Step {
+            found: flows,
+            ..failed(&[], true)
+        };
+        let run = replayed(&["w::a"], vec![refused, step(&[]), step(&[])]);
+        assert!(run.functions["w::a"].stopped);
+    }
+
+    #[test]
+    fn a_refused_case_with_mocks_compares_its_two_runs() {
+        let steps = |second: &[u32]| {
+            let run = |lines: &[u32]| Step {
+                snapshot: ran(lines),
+                used: vec![0],
+                ..failed(&[], true)
+            };
+            vec![run(&[24]), run(second), step(&[]), step(&[])]
+        };
+        for (second, lines, warnings) in [(&[24, 25][..], 1, 0), (&[24], 0, 1)] {
+            let (mut plan, mut observed) = recorded(&["w::a"], Step::default(), vec![]);
+            plan.cases[0].mocks = vec![obj(r#"{"type": "tcp", "host": "db", "port": 1}"#)];
+            observed.cases = plan.cases.clone();
+            observed.runs = [
+                ("w::a", false),
+                ("w::a", true),
+                ("w::b", false),
+                ("w::c", false),
+            ]
+            .into_iter()
+            .zip(steps(second))
+            .map(|((id, with_mocks), step)| Recorded {
+                function: id.into(),
+                case: id.into(),
+                with_mocks,
+                step,
+            })
+            .collect();
+            let run = futures::executor::block_on(run_cases(&plan, &mut Replay::new(observed)))
+                .expect("run");
+            let function = &run.functions["w::a"];
+            let mocks = function.mocks.as_ref().expect("mocks");
+            assert_eq!(mocks.new_lines.len(), lines);
+            assert_eq!(function.warnings.len(), warnings, "{:?}", function.warnings);
+        }
     }
 
     #[test]

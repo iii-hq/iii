@@ -405,7 +405,7 @@ What a step sees belongs to the function of its case, with these rules:
 
 | Step                                                                                                    | Where it goes                                                                                      |
 | ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| The engine refused the call of the case: `FORBIDDEN` for a private function, so its handler did not run | The start of the worker, not the function. `interface.json` does not list the start. A type of the start or of the function can explain what it saw. A warning names each thing. |
+| The engine refused the call of the case: `FORBIDDEN` for a private function, so its handler did not run | The start of the worker, not the function. `interface.json` does not list the start. A type of the start or of the function can explain what it saw, each step by itself. A warning names each thing. |
 | A call that has another function of the worker as its `caller.function_id`                              | Also that function. The function of the case keeps the call. The copy does not stop the ERROR of a line that did not run. |
 | A call with no `caller.function_id`                                                                     | The function of the case, or the start.                                                            |
 

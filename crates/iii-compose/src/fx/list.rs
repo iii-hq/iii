@@ -1101,6 +1101,13 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             .filter(|(thing, by)| by.is_empty() && !matches!(thing, Thing::Call(_)))
             .map(|(thing, _)| thing)
             .collect();
+        if is_start {
+            for thing in &run.start.unexplained {
+                if !matches!(thing, Thing::Call(_)) && !unexplained.contains(&thing) {
+                    unexplained.push(thing);
+                }
+            }
+        }
         unexplained.sort_by_cached_key(|thing| thing.repr());
         for thing in unexplained {
             let mut item = match thing {
