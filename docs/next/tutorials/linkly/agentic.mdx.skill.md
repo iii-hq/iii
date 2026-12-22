@@ -220,7 +220,7 @@ Add two functions:
 
 Then expose them over HTTP through the http worker. A route is an observer of http::on-request:
 worker.observe({ function_id: "http::on-request", args: { method, path } }, <handler id>). Call
-other functions with worker.call.
+link::create and link::resolve with worker.call.
 - an http::create function and a POST /links route. When the body has no url it answers 400
   with { error } without calling link::create. Otherwise it calls link::create and returns 201
   with { code, url }. When link::create throws, take its message: the SDK rejects with an
@@ -230,6 +230,13 @@ other functions with worker.call.
   { error }.
 - an http::redirect function and a GET /s/:code route that reads the code from req.path_params.code,
   resolves it, and returns a 302 to the url, or 404 when it is unknown.
+
+Use these forms here and in every later chapter:
+- Define each function with fn from iii-sdk. The id is the `name` in iii.worker.yaml, `::`, and the
+  name of the handler. Give function_id when those names do not make the id.
+- Call the state worker through the worker-clients library (`import { state } from "worker-clients"`).
+  Run `iii call fx::generate target=javascript worker=state` to write it, then run
+  `npm install ../worker-clients/javascript` in link/. The calls of link::* stay worker.call.
 
 Use two subagents to write these in parallel, then integrate their work yourself:
 - Subagent A: the link core, link::create and link::resolve, backed by the state worker.
@@ -277,8 +284,8 @@ Send the same `POST /links` again and it answers `409` with
 ``{"error":"code `docs` is already taken"}``: only `link::create`'s stable `is already taken`
 message decides `409`, a body without `url` answers `400`, and any other failure answers `500`.
 
-The exploratory version of [Ch. 1: Foundations](./foundations) explains `registerWorker`,
-`registerFunction`, and `observe` in depth.
+The exploratory version of [Ch. 1: Foundations](./foundations) explains `registerWorker`, `fn`,
+`worker-clients`, and `observe` in depth.
 
 ## Ch. 2: Observe everything
 
@@ -330,6 +337,10 @@ their link performance over time.
 ```text Prompt
 Add a database, then configure it for SQLite, call it "primary". Keep state in front as a read cache for
 recent requests and new links.
+
+When the database worker runs, add it to the library with
+`iii call fx::generate target=javascript worker=database`, and call database::execute and
+database::query through worker-clients.
 
 In link/src/index.ts:
 - at startup, create a links table and a clicks table if they do not exist. The database worker may
@@ -413,6 +424,12 @@ Make redirects fast and add analytics.
   link_events GROUP BY day). Add the worker with compose.
 - Add link::update and a PUT /links/:code route, publish link.updated durably, and refresh the cache
   from a subscriber that observes queue::on-message with args { topic: "link.updated" } under a stable observer id.
+- Call queue and database through worker-clients. When the queue worker runs, add it with
+  `iii call fx::generate target=javascript worker=queue`. The enqueue call of link::record_click stays
+  worker.call, because a library call takes no action.
+- In the Python analytics worker, define functions with @fn and call database through worker_clients:
+  run `iii call fx::generate target=python worker=database` and add the line
+  `../worker-clients/python` to analytics/requirements.txt.
 
 Add the second database yourself first, then split the rest across two subagents that work on
 separate files at the same time:
@@ -472,7 +489,7 @@ Push every click to listeners in real time.
   new row id (database::execute returns it as last_insert_id), after it inserts the click row (the
   clicks table from Chapter 3, one row per click). Do not create a second clicks table.
 - Create a click-streamer worker that hosts the live feed, click-streamer::on-click: a function
-  registered with private: true whose handler returns { id, code, clicked_at } built from those
+  defined with fn and private: true whose handler returns { id, code, clicked_at } built from those
   three fields. Its observers receive that value. Cap its listeners at 256 with an onObserverAdded
   hook on the function that throws an ObserveRejection (exported by iii-sdk) when
   observers().length is already 256. Add click-streamer::announce, which calls
@@ -603,9 +620,8 @@ Turn a browser tab into a worker.
   own `browser-<session>` namespace so two tabs never collide on the functions they register: return
   `namespaces: { "browser-<session>": ["ui::on_click", "user::confirm_destructive_op"] }` with
   `allow_function_registration: true` (rbac-proxy refuses registrations in any namespace that is not
-  a key there). Pin the same iii-sdk version as link/package.json and call its API the
-  way link/src/index.ts does: that SDK takes the function id as the first argument and the handler
-  as the second, and has no object form. Give it
+  a key there). Pin the same iii-sdk version as link/package.json and define the function with fn,
+  as link/src/index.ts does: the handler is `browser` and the manifest name is `auth`. Give it
   the standard node worker manifest (base_image `docker.io/iiidev/node:latest`, npm install and start
   scripts) and set `LINKLY_BROWSER_TOKEN: dev-token` in a .env.browser file at the root where
   worker-compose.yaml is. Add it with compose and set env_file on this worker to open .env.browser.
@@ -614,9 +630,11 @@ Turn a browser tab into a worker.
   the session id the caller passes.
 - Create a Vite React app in frontend/ with `npm create vite@latest frontend -- --template
   react-ts --no-interactive`, install iii-browser-sdk@0.27.0, and write frontend/src/iii.ts and
-  frontend/src/App.tsx that connect in a per-tab `browser-<session>` namespace, call link::create
-  in the default namespace, and register user::confirm_destructive_op. For a live click counter,
-  observe click-streamer::on-click (namespace "default", deliver "output") with ui::on_click as the
+  frontend/src/App.tsx (the browser SDK has no fn: use registerFunction(id, handler), which has no
+  object form, and call({ function_id, namespace, payload })) that connect in a per-tab
+  `browser-<session>` namespace, call link::create in the default namespace, and register
+  user::confirm_destructive_op. For a live click counter,
+  observe click-streamer::on-click (namespace "default", capture ["output"]) with ui::on_click as the
   target, wait for the observer's ready(), then read the starting count with link::click_summary
   (default namespace); skip clicks whose id is at or below the last_id that read returned, count every
   later click id once (clicks can arrive out of order, so remember the ids counted rather than only

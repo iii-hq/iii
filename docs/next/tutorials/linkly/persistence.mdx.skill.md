@@ -73,16 +73,29 @@ The links you created in Chapters 1 and 2 lived only in the in-memory `state`: t
 them, and the new `links` table starts empty. Once this chapter's code is in, create again with
 `POST /links` any link you still need.
 
+`link` calls `database` through `worker-clients`, as it calls `state`. When the `database` worker
+runs, add its functions to the library:
+
+```bash
+iii call fx::generate target=javascript worker=database
+```
+
+The call writes the files of `database` in `worker-clients/javascript/`, and the files of `state`
+stay. `link` has the library installed already.
+
 The worker will be in charge of defining its own schema. We'll build up the necessary changes to
 `link/src/index.ts` in pieces.
 
 ### Define the database
 
-First add the `DB` constant **near the top of `link/src/index.ts`**:
+First add `database` to the import from `worker-clients`, and add the `DB` constant, **near the top
+of `link/src/index.ts`**:
 
-```typescript {4} src/index.ts
-import { InvocationError, registerWorker } from "iii-sdk";
+```typescript {4,6} src/index.ts
+import { fn, InvocationError, registerWorker } from "iii-sdk";
+import type { HttpRequest } from "@iii-dev/helpers/http";
 import { Logger } from "@iii-dev/helpers/observability";
+import { database, state } from "worker-clients";
 
 const DB = "primary"; // Matches the database name in worker-compose.yaml
 ```
@@ -95,8 +108,9 @@ write and read from our new database while using our state worker as a hot cache
 #### Create a schema
 
 Add an `ensureSchema()` function to `link/src/index.ts` that creates both tables on startup. The
-database worker accepts SQL through its `database::execute` function. The database worker can
-register a moment after `link`, so add a few retries:
+database worker accepts SQL through its `database::execute` function, which `database.execute` from
+`worker-clients` calls. The database worker can register a moment after `link`, so add a few
+retries:
 
 <Note>
   `start_after` in `worker-compose.yaml` controls worker start order. In this case we are having the
@@ -108,19 +122,13 @@ register a moment after `link`, so add a few retries:
 async function ensureSchema(): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     try {
-      await worker.call({
-        function_id: "database::execute",
-        payload: {
-          db: DB,
-          sql: "CREATE TABLE IF NOT EXISTS links (code TEXT PRIMARY KEY, url TEXT NOT NULL, created_at TEXT NOT NULL)",
-        },
+      await database.execute({
+        db: DB,
+        sql: "CREATE TABLE IF NOT EXISTS links (code TEXT PRIMARY KEY, url TEXT NOT NULL, created_at TEXT NOT NULL)",
       });
-      await worker.call({
-        function_id: "database::execute",
-        payload: {
-          db: DB,
-          sql: "CREATE TABLE IF NOT EXISTS clicks (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL, clicked_at TEXT NOT NULL)",
-        },
+      await database.execute({
+        db: DB,
+        sql: "CREATE TABLE IF NOT EXISTS clicks (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL, clicked_at TEXT NOT NULL)",
       });
       logger.info("database: ready");
       return;
@@ -136,104 +144,87 @@ ensureSchema().catch((err) => logger.error("database: schema init failed", { err
 
 #### Setup database writing
 
-**Modify `link::create`** to write to both the database (durable record) and `state` (hot cache).
-The `code` column is the table's primary key, so the database itself refuses a second link with the
-same code. `ON CONFLICT(code) DO NOTHING` turns that refusal into an insert of zero rows instead of
-a database error, and `database::execute` reports the count as `affected_rows`. Zero means the code
-is taken: `link::create` throws the same error as in Chapter 1, so `POST /links` keeps answering
-`409` with `link::create`'s own message rather than the database's.
+**Replace `create`** so that `link::create` writes to both the database (durable record) and `state`
+(hot cache). The `code` column is the table's primary key, so the database itself refuses a second
+link with the same code. `ON CONFLICT(code) DO NOTHING` turns that refusal into an insert of zero
+rows instead of a database error, and `database::execute` reports the count as `affected_rows`. Zero
+means the code is taken: `link::create` throws the same error as in Chapter 1, so `POST /links`
+keeps answering `409` with `link::create`'s own message rather than the database's. Keep the
+`fn(create);` line.
 
-```typescript src/index.ts {4-17}
-worker.registerFunction("link::create", async (payload: { url: string; code?: string }) => {
+```typescript src/index.ts {4-12}
+async function create(payload: { url: string; code?: string }) {
   const code = payload.code ?? makeCode();
   const url = /^https?:\/\//i.test(payload.url) ? payload.url : `https://${payload.url}`;
   // ON CONFLICT DO NOTHING turns a taken code into zero inserted rows instead
   // of a database error, so link::create can say so in its own words.
-  const { affected_rows } = await worker.call<
-    { db: string; sql: string; params: string[] },
-    { affected_rows: number }
-  >({
-    function_id: "database::execute",
-    payload: {
-      db: DB,
-      sql: "INSERT INTO links (code, url, created_at) VALUES (?, ?, ?) ON CONFLICT(code) DO NOTHING",
-      params: [code, url, new Date().toISOString()],
-    },
+  const { affected_rows } = await database.execute({
+    db: DB,
+    sql: "INSERT INTO links (code, url, created_at) VALUES (?, ?, ?) ON CONFLICT(code) DO NOTHING",
+    params: [code, url, new Date().toISOString()],
   });
   if (affected_rows === 0) throw new Error(`code \`${code}\` is already taken`);
-  await worker.call({
-    function_id: "state::set",
-    payload: { scope: "links", key: code, value: { url } },
-  });
+  await state.set({ scope: "links", key: code, value: { url } });
   logger.info("link created", { code, url });
   return { code, url };
-});
+}
 ```
 
 #### Setup database retrieval
 
 **Modify `link::resolve` to check the cache first**; on a miss, fall back to the database and warm
-the cache for the next read. It's easiest to replace the existing `link::resolve` function with our
-new version:
+the cache for the next read. It's easiest to replace the existing `resolve` function with our new
+version, and to keep the `fn(resolve);` line:
 
 ```typescript src/index.ts
-worker.registerFunction("link::resolve", async (payload: { code: string }) => {
-  const cached = await worker.call<{ scope: string; key: string }, { url: string } | null>({
-    function_id: "state::get",
-    payload: { scope: "links", key: payload.code },
-  });
+async function resolve(payload: { code: string }) {
+  const cached = (await state.get({ scope: "links", key: payload.code })) as { url: string } | null;
   if (cached) {
     logger.info("link resolved", { code: payload.code, found: true });
     return { url: cached.url };
   }
-  const { rows } = await worker.call<
-    { db: string; sql: string; params: string[] },
-    { rows: Array<{ url: string }> }
-  >({
-    function_id: "database::query",
-    payload: { db: DB, sql: "SELECT url FROM links WHERE code = ?", params: [payload.code] },
+  const { rows } = await database.query({
+    db: DB,
+    sql: "SELECT url FROM links WHERE code = ?",
+    params: [payload.code],
   });
-  const url = rows[0]?.url ?? null;
+  const url = (rows[0] as { url: string } | undefined)?.url ?? null;
   if (url) {
-    await worker.call({
-      function_id: "state::set",
-      payload: { scope: "links", key: payload.code, value: { url } },
-    });
+    await state.set({ scope: "links", key: payload.code, value: { url } });
   }
   logger.info("link resolved", { code: payload.code, found: !!url });
   return { url };
-});
+}
 ```
 
 ## Add click tracking
 
 Since we have a database now, you can start click tracking. Make a new function
 (`link::record_click`) to do that and save it to the database. The next chapter will move this work
-onto a queue so that it can run without touching the redirect's logic. Add it below `link::resolve`:
+onto a queue so that it can run without touching the redirect's logic. The name `recordClick` does
+not make the id `link::record_click`, so `fn` takes it as `function_id`. Add it below `resolve`:
 
 ```typescript src/index.ts
-worker.registerFunction(
-  "link::record_click",
-  async (payload: { code: string; clicked_at: string }) => {
-    await worker.call({
-      function_id: "database::execute",
-      payload: {
-        db: DB,
-        sql: "INSERT INTO clicks (code, clicked_at) VALUES (?, ?)",
-        params: [payload.code, payload.clicked_at],
-      },
-    });
-    return { recorded: true };
-  },
-);
+async function recordClick(payload: { code: string; clicked_at: string }) {
+  await database.execute({
+    db: DB,
+    sql: "INSERT INTO clicks (code, clicked_at) VALUES (?, ?)",
+    params: [payload.code, payload.clicked_at],
+  });
+  return { recorded: true };
+}
+
+fn(recordClick, { function_id: "link::record_click" });
 ```
 
 ### Update `http::redirect` to call `link::record_click`
 
-**Now update `http::redirect` to call it directly**, right before returning the redirect:
+**Now update `http::redirect` to call it directly**, right before returning the redirect. Replace
+`httpRedirect` and keep its `fn` line. The calls to `link::resolve` and `link::record_click` stay
+`worker.call`: they are functions of the same worker, and the project has no library for `link`.
 
 ```typescript src/index.ts {14-18}
-worker.registerFunction("http::redirect", async (req) => {
+async function httpRedirect(req: HttpRequest) {
   const code = req.path_params.code;
   const { url } = await worker.call<{ code: string }, { url: string | null }>({
     function_id: "link::resolve",
@@ -252,7 +243,7 @@ worker.registerFunction("http::redirect", async (req) => {
     payload: { code, clicked_at: new Date().toISOString() },
   });
   return { status_code: 302, headers: { Location: url } };
-});
+}
 ```
 
 <Note>

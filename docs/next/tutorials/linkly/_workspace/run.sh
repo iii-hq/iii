@@ -65,6 +65,51 @@ wait_for_containers() {
   return 1
 }
 
+stop_compose() {
+  local pid=$1 waited=0 rc=0
+  kill -TERM "$pid" 2>/dev/null
+  while kill -0 "$pid" 2>/dev/null && ((waited < 60)); do
+    sleep 1
+    ((waited++))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "  FAIL: compose daemon $pid still alive after SIGTERM" >&2
+    kill -KILL "$pid" 2>/dev/null
+    rc=1
+  fi
+  wait "$pid" 2>/dev/null
+  return $rc
+}
+
+# The scaffold ships worker-clients with the calls of `state` only. Chapters 3
+# and 4 add the calls of `database` and `queue` with fx::generate, which reads
+# the interface.json of the installed packages.
+generate_clients() {
+  local project=$1 chapter=$2 log=$3
+  local rc=1
+  local -a workers=(worker=database)
+  ((chapter >= 4)) && workers+=(worker=queue)
+
+  python3 "$HERE/clients.py" "$project" || return 1
+  (cd "$project" && exec env -u III_URL "$III_BIN" compose --up -n "$NAMESPACE" --file clients-compose.yaml) >"$log" 2>&1 &
+  local pid=$!
+  if wait_for_port "$ENGINE_PORT" && wait_for_containers "$log"; then
+    rc=0
+    generate javascript "${workers[@]}" >>"$log" 2>&1 || rc=1
+    if ((chapter >= 4)); then
+      generate python worker=database >>"$log" 2>&1 || rc=1
+    fi
+  fi
+  stop_compose "$pid" || rc=1
+  return $rc
+}
+
+generate() {
+  local target=$1
+  shift
+  "$III_BIN" call -n "$NAMESPACE" --engine "ws://127.0.0.1:$ENGINE_PORT" fx::generate "target=$target" "$@"
+}
+
 run_chapter() {
   local chapter=$1
   local work
@@ -102,6 +147,22 @@ run_chapter() {
 
   if ((chapter >= 7)); then
     cp -R "$HERE/browser-stand-in" "$project/"
+    # The browser SDK has the version of the scaffold's iii-sdk, as in the chapter.
+    (cd "$project/browser-stand-in" &&
+      npm pkg set "dependencies.iii-browser-sdk=$(node -p 'require("../link/package.json").dependencies["iii-sdk"]')") || {
+      echo "  FAIL: no iii-sdk version for browser-stand-in" >&2
+      rm -rf "$work"
+      return 1
+    }
+  fi
+
+  if ((chapter >= 3)); then
+    generate_clients "$project" "$chapter" "$work/clients.log" || {
+      echo "  FAIL: fx::generate for worker-clients" >&2
+      tail -30 "$work/clients.log" >&2
+      rm -rf "$work"
+      return 1
+    }
   fi
 
   if grep -q "^[^#[:space:]]" "$project/analytics/src/main.py"; then
@@ -155,19 +216,7 @@ run_chapter() {
     rc=$?
   fi
 
-  kill -TERM "$compose_pid" 2>/dev/null
-  local waited=0
-  while kill -0 "$compose_pid" 2>/dev/null && ((waited < 60)); do
-    sleep 1
-    ((waited++))
-  done
-
-  if kill -0 "$compose_pid" 2>/dev/null; then
-    echo "  FAIL: compose daemon $compose_pid still alive after SIGTERM" >&2
-    kill -KILL "$compose_pid" 2>/dev/null
-    rc=1
-  fi
-  wait "$compose_pid" 2>/dev/null
+  stop_compose "$compose_pid" || rc=1
 
   local port
   for port in "$ENGINE_PORT" "$HTTP_PORT" "$BROWSER_PORT"; do

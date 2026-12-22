@@ -720,18 +720,27 @@ The other fields arrive as usual, and filters operate as usual. For the reason t
 receives a `StreamInfo`, see
 [Streams and observers](../understanding-iii/streaming#streams-and-observers).
 
+The target in this example is in the worker `audit`:
+
+```yaml iii.worker.yaml
+iii: v1
+name: audit
+```
+
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
-    import type { Observed, StreamInfo } from "iii-sdk";
+    import { fn, type Observed, type StreamInfo } from "iii-sdk";
 
     type UploadSeen = { filename: string; body: StreamInfo };
 
-    worker.registerFunction("audit::uploads", async ({ input }: Observed<UploadSeen>) => {
+    async function uploads({ input }: Observed<UploadSeen>) {
       // body says a stream was passed; it holds no bytes
       console.log(`upload of ${input?.filename}`, { stream: input?.body.id });
       return null;
-    });
+    }
+
+    fn(uploads);
 
     worker.observe({ function_id: "files::process", capture: ["input"] }, "audit::uploads");
     ```
@@ -739,19 +748,22 @@ receives a `StreamInfo`, see
   </Tab>
   <Tab title="Python">
     ```python
-    def audit_upload(observed: dict) -> None:
+    from iii import fn
+
+    @fn
+    def uploads(observed: dict) -> None:
         upload = observed["input"]
         # body is a StreamInfo: it says a stream was passed, and holds no bytes
         print(f"upload of {upload['filename']}", {"stream": upload["body"].id})
 
-    worker.register_function("audit::uploads", audit_upload)
+
     worker.observe({"function_id": "files::process", "capture": ["input"]}, "audit::uploads")
     ```
 
   </Tab>
   <Tab title="Rust">
     ```rust
-    use iii_sdk::{Capture, Error, Observed, RegisterFunction, Source, StreamInfo};
+    use iii_sdk::{Capture, Error, Observed, Source, StreamInfo};
     use schemars::JsonSchema;
     use serde::Deserialize;
 
@@ -761,16 +773,14 @@ receives a `StreamInfo`, see
         body: StreamInfo,
     }
 
-    worker.register_function(
-        "audit::uploads",
-        RegisterFunction::new(|event: Observed<UploadSeen>| {
-            // body is a StreamInfo: it says a stream was passed, and holds no bytes
-            if let Some(upload) = &event.input {
-                println!("upload of {} ({})", upload.filename, upload.body.id);
-            }
-            Ok::<_, Error>(())
-        }),
-    );
+    #[iii_sdk::function]
+    fn uploads(event: Observed<UploadSeen>) -> Result<(), Error> {
+        // body is a StreamInfo: it says a stream was passed, and holds no bytes
+        if let Some(upload) = &event.input {
+            println!("upload of {} ({})", upload.filename, upload.body.id);
+        }
+        Ok(())
+    }
 
     worker.observe(
         Source::function("files::process").capture([Capture::Input]),
@@ -786,11 +796,7 @@ receives a `StreamInfo`, see
     	Body     iii.StreamInfo `json:"body"`
     }
 
-    worker.RegisterFunction("audit::uploads", func(ctx context.Context, data json.RawMessage) (any, error) {
-    	var event iii.Observed
-    	if err := json.Unmarshal(data, &event); err != nil {
-    		return nil, err
-    	}
+    func uploads(ctx context.Context, event iii.Observed) (any, error) {
     	var upload uploadSeen
     	if err := json.Unmarshal(event.Input, &upload); err != nil {
     		return nil, err
@@ -798,7 +804,9 @@ receives a `StreamInfo`, see
     	// Body is a StreamInfo: it says a stream was passed, and holds no bytes
     	log.Printf("upload of %s (stream %s)", upload.Filename, upload.Body.ID)
     	return nil, nil
-    })
+    }
+
+    var _ = iii.Fn(uploads)
 
     worker.Observe(iii.Source{FunctionID: "files::process", Capture: []iii.Capture{iii.CaptureInput}}, "audit::uploads")
     ```

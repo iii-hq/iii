@@ -39,26 +39,32 @@ type: "how-to"
 An observer connects two functions in one direction. After each successful call of the observed
 function (`a`), iii runs the target (`b`) with the call's input, its result and its caller.
 
-The examples on this page react to `orders::create`, a function that another worker registers.
+The examples on this page react to `orders::create`, a function that another worker registers. The
+first target is in the worker `alerts` (`name: alerts` in its `iii.worker.yaml`). It is defined with
+`fn` (see [Functions](../creating-workers/functions#register-a-function)). Its id has a `-`, so the
+definition gives it as `function_id` (`FunctionID` in Go).
 
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
-    import { registerWorker, type Observed } from "iii-sdk";
+    import { fn, registerWorker, type Observed } from "iii-sdk";
     import { Logger } from "@iii-dev/helpers/observability";
 
-    const url = process.env.III_URL;
-    if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url);
     const logger = new Logger();
 
     type Order = { id: string; email: string; total: number };
 
     // The target: a regular function. It receives the Observed payload of each call.
-    worker.registerFunction("alerts::new-order", async (event: Observed<Order>) => {
+    async function newOrder(event: Observed<Order>) {
       logger.info(`order ${event.input?.id} totals ${event.input?.total}`);
       return null;
-    });
+    }
+
+    fn(newOrder, { function_id: "alerts::new-order" });
+
+    const url = process.env.III_URL;
+    if (!url) throw new Error("III_URL must be set");
+    const worker = registerWorker(url);
 
     // When orders::create runs, run alerts::new-order.
     const newOrders = worker.observe("orders::create", "alerts::new-order");
@@ -69,18 +75,18 @@ The examples on this page react to `orders::create`, a function that another wor
   <Tab title="Python">
     ```python
     import os
-    from iii import InitOptions, register_worker
+    from iii import InitOptions, fn, register_worker
     from iii_helpers.observability import Logger
 
-    worker = register_worker(os.environ.get("III_URL"), InitOptions(worker_name="alerts"))
     logger = Logger()
 
     # The target: a regular function. It receives the Observed payload of each call.
+    @fn(function_id="alerts::new-order")
     def new_order(event: dict) -> None:
         order = event.get("input", {})
         logger.info(f"order {order.get('id')} totals {order.get('total')}")
 
-    worker.register_function("alerts::new-order", new_order)
+    worker = register_worker(os.environ.get("III_URL"), InitOptions(worker_name="alerts"))
 
     # When orders::create runs, run alerts::new-order.
     new_orders = worker.observe("orders::create", "alerts::new-order")
@@ -91,7 +97,7 @@ The examples on this page react to `orders::create`, a function that another wor
   <Tab title="Rust">
     ```rust
     use iii_helpers::observability::Logger;
-    use iii_sdk::{Error, InitOptions, Observed, RegisterFunction, register_worker};
+    use iii_sdk::{Error, InitOptions, Observed, register_worker};
     use schemars::JsonSchema; // schemars 0.8, the version iii-sdk uses
     use serde::{Deserialize, Serialize};
 
@@ -102,19 +108,17 @@ The examples on this page react to `orders::create`, a function that another wor
         total: f64,
     }
 
+    // The target: a regular function. It receives the Observed payload of each call.
+    #[iii_sdk::function(function_id = "alerts::new-order")]
+    fn new_order(event: Observed<Order>) -> Result<(), Error> {
+        if let Some(order) = &event.input {
+            Logger::new().info(&format!("order {} totals {}", order.id, order.total), None);
+        }
+        Ok(())
+    }
+
     let url = std::env::var("III_URL").expect("III_URL must be set");
     let worker = register_worker(&url, InitOptions::default());
-
-    // The target: a regular function. It receives the Observed payload of each call.
-    worker.register_function(
-        "alerts::new-order",
-        RegisterFunction::new(|event: Observed<Order>| {
-            if let Some(order) = &event.input {
-                Logger::new().info(&format!("order {} totals {}", order.id, order.total), None);
-            }
-            Ok::<_, Error>(())
-        }),
-    );
 
     // When orders::create runs, run alerts::new-order.
     let new_orders = worker.observe("orders::create", "alerts::new-order");
@@ -134,17 +138,15 @@ The examples on this page react to `orders::create`, a function that another wor
 
     var logger observability.Logger
 
-    worker := iii.RegisterWorker(os.Getenv("III_URL"))
-
     // The target: a regular function. It receives the Observed payload of each call.
-    worker.RegisterFunction("alerts::new-order", func(ctx context.Context, data json.RawMessage) (any, error) {
-        var event iii.Observed
-        if err := json.Unmarshal(data, &event); err != nil {
-            return nil, err
-        }
+    func newOrder(ctx context.Context, event iii.Observed) (any, error) {
         logger.Info(ctx, "new order", event.Input)
         return nil, nil
-    })
+    }
+
+    var _ = iii.Fn(newOrder, iii.RegisterFunctionOptions{FunctionID: "alerts::new-order"})
+
+    worker := iii.RegisterWorker(os.Getenv("III_URL"))
 
     // When orders::create runs, run alerts::new-order.
     newOrders, err := worker.ObserveFunction("orders::create", "alerts::new-order")
@@ -185,9 +187,8 @@ documentation.
 - The observer stays `pending` until both functions are registered, in any order. The
   [handle](#observer-handle) that `observe` returns reports this in its `state` property, and its
   `ready()` resolves once the observer is `active`. Calls that happen before then can be missed.
-- You call `observe` once at startup, like `registerFunction`. It returns immediately, even before
-  the connection is up: the SDK sends the observer when it connects and replays it with the same id
-  after every reconnect.
+- You call `observe` once at startup. It returns immediately, even before the connection is up: the
+  SDK sends the observer when it connects and replays it with the same id after every reconnect.
 
 <Info title="Observing functions, not hosting them">
   This page is about running your function when another one runs. To decide what happens when the
@@ -279,12 +280,14 @@ A literal value such as `"EUR"` is not allowed.
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
-    worker.registerFunction("alerts::big-order", async (event: Observed<Order>) => {
+    async function bigOrder(event: Observed<Order>) {
       logger.info(
         `order ${event.input?.id} totals ${event.input?.total}, placed by ${event.caller?.worker_name}`,
       );
       return null;
-    });
+    }
+
+    fn(bigOrder, { function_id: "alerts::big-order" });
 
     // After each successful call of orders::create with total >= 500, run alerts::big-order.
     await worker
@@ -298,12 +301,11 @@ A literal value such as `"EUR"` is not allowed.
   </Tab>
   <Tab title="Python">
     ```python
+    @fn(function_id="alerts::big-order")
     def big_order(event: dict) -> None:
         order = event.get("input", {})
         caller = event.get("caller", {})
         logger.info(f"order {order.get('id')} totals {order.get('total')}, placed by {caller.get('worker_name')}")
-
-    worker.register_function("alerts::big-order", big_order)
 
     # After each successful call of orders::create with total >= 500, run alerts::big-order.
     worker.observe(
@@ -318,15 +320,13 @@ A literal value such as `"EUR"` is not allowed.
     use iii_sdk::Source;
     use serde_json::json;
 
-    worker.register_function(
-        "alerts::big-order",
-        RegisterFunction::new(|event: Observed<Order>| {
-            if let Some(order) = &event.input {
-                Logger::new().info(&format!("order {} totals {}", order.id, order.total), None);
-            }
-            Ok::<_, Error>(())
-        }),
-    );
+    #[iii_sdk::function(function_id = "alerts::big-order")]
+    fn big_order(event: Observed<Order>) -> Result<(), Error> {
+        if let Some(order) = &event.input {
+            Logger::new().info(&format!("order {} totals {}", order.id, order.total), None);
+        }
+        Ok(())
+    }
 
     // After each successful call of orders::create with total >= 500, run alerts::big-order.
     worker
@@ -341,14 +341,12 @@ A literal value such as `"EUR"` is not allowed.
   </Tab>
   <Tab title="Go">
     ```go
-    worker.RegisterFunction("alerts::big-order", func(ctx context.Context, data json.RawMessage) (any, error) {
-        var event iii.Observed
-        if err := json.Unmarshal(data, &event); err != nil {
-            return nil, err
-        }
+    func bigOrder(ctx context.Context, event iii.Observed) (any, error) {
         logger.Info(ctx, "big order", event.Input)
         return nil, nil
-    })
+    }
+
+    var _ = iii.Fn(bigOrder, iii.RegisterFunctionOptions{FunctionID: "alerts::big-order"})
 
     // After each successful call of orders::create with total >= 500, run alerts::big-order.
     bigOrders, err := worker.Observe(iii.Source{
@@ -476,13 +474,17 @@ successful call reported no output.
 | `metadata`                     | The metadata of the observed call.                                               |
 | `started_at_ms`, `duration_ms` | When the observed invocation started, and how long it ran.                       |
 
+In the worker `emails`, this target reads the order from the payload's `input`:
+
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
-    worker.registerFunction("emails::send-receipt", async ({ input }: Observed<Order>) => {
-      await sendReceipt(input.email, input);
+    async function sendReceipt({ input }: Observed<Order>) {
+      await mailer.sendReceipt(input!.email, input!);
       return null;
-    });
+    }
+
+    fn(sendReceipt, { function_id: "emails::send-receipt" });
 
     // After each successful call of orders::create, run emails::send-receipt with the order.
     worker.observe({ function_id: "orders::create", capture: ["input"] }, "emails::send-receipt");
@@ -491,11 +493,10 @@ successful call reported no output.
   </Tab>
   <Tab title="Python">
     ```python
+    @fn(function_id="emails::send-receipt")
     def send_receipt(observed: dict) -> None:
         order = observed["input"]
         mailer.send_receipt(order["email"], order)
-
-    worker.register_function("emails::send-receipt", send_receipt)
 
     # After each successful call of orders::create, run emails::send-receipt with the order.
     worker.observe({"function_id": "orders::create", "capture": ["input"]}, "emails::send-receipt")
@@ -504,16 +505,14 @@ successful call reported no output.
   </Tab>
   <Tab title="Rust">
     ```rust
-    use iii_sdk::{Capture, Observed, Source};
+    use iii_sdk::{Capture, Error, Observed, Source};
 
-    worker.register_function(
-        "emails::send-receipt",
-        RegisterFunction::new(|observed: Observed<Order>| {
-            let order = observed.input.expect("captured");
-            send_receipt(&order.email, &order);
-            Ok::<_, Error>(())
-        }),
-    );
+    #[iii_sdk::function(function_id = "emails::send-receipt")]
+    fn send_receipt(observed: Observed<Order>) -> Result<(), Error> {
+        let order = observed.input.expect("captured");
+        mailer::send_receipt(&order.email, &order);
+        Ok(())
+    }
 
     // After each successful call of orders::create, run emails::send-receipt with the order.
     worker.observe(
@@ -525,17 +524,15 @@ successful call reported no output.
   </Tab>
   <Tab title="Go">
     ```go
-    worker.RegisterFunction("emails::send-receipt", func(ctx context.Context, data json.RawMessage) (any, error) {
-        var observed iii.Observed
-        if err := json.Unmarshal(data, &observed); err != nil {
-            return nil, err
-        }
+    func sendReceipt(ctx context.Context, observed iii.Observed) (any, error) {
         var order Order
         if err := json.Unmarshal(observed.Input, &order); err != nil {
             return nil, err
         }
-        return nil, sendReceipt(ctx, order.Email, order)
-    })
+        return nil, mailer.SendReceipt(ctx, order.Email, order)
+    }
+
+    var _ = iii.Fn(sendReceipt, iii.RegisterFunctionOptions{FunctionID: "emails::send-receipt"})
 
     // After each successful call of orders::create, run emails::send-receipt with the order.
     worker.Observe(iii.Source{
@@ -1075,52 +1072,79 @@ A call of a target is a normal call, so another observer can observe the target.
 observer observes the target of the observer before it, and `capture: ["output"]` hands it the
 previous step's return value as the payload's `output`.
 
+Here the chain has two workers, `inventory` and `shipping`. Each one defines its target and adds its
+observer with its own client, `worker`.
+
 <Tabs>
   <Tab title="Node / TypeScript">
-    ```typescript
+    ```typescript inventory/src/index.ts
     // Inventory worker: after each successful call of orders::create, reserve the items.
-    inventoryWorker.registerFunction("inventory::reserve", async ({ input }: Observed<Order>) =>
-      reserveItems(input),
-    );
-    inventoryWorker.observe({ function_id: "orders::create", capture: ["input"] }, "inventory::reserve");
+    async function reserve({ input }: Observed<Order>) {
+      return reserveItems(input);
+    }
 
+    fn(reserve);
+    worker.observe({ function_id: "orders::create", capture: ["input"] }, "inventory::reserve");
+    ```
+
+    ```typescript shipping/src/index.ts
     // Shipping worker: after each successful call of inventory::reserve, schedule the shipment.
-    shippingWorker.registerFunction("shipping::schedule", async ({ output }: Observed<unknown, Reservation>) =>
-      scheduleShipment(output),
-    );
-    shippingWorker.observe(
-      { function_id: "inventory::reserve", capture: ["output"] },
-      "shipping::schedule",
-    );
+    async function schedule({ output }: Observed<unknown, Reservation>) {
+      return scheduleShipment(output);
+    }
+
+    fn(schedule);
+    worker.observe({ function_id: "inventory::reserve", capture: ["output"] }, "shipping::schedule");
     ```
 
   </Tab>
   <Tab title="Python">
-    ```python
+    ```python inventory/main.py
     # Inventory worker: after each successful call of orders::create, reserve the items.
-    inventory_worker.register_function("inventory::reserve", lambda observed: reserve_items(observed["input"]))
-    inventory_worker.observe({"function_id": "orders::create", "capture": ["input"]}, "inventory::reserve")
+    @fn
+    def reserve(observed: dict):
+        return reserve_items(observed["input"])
 
+    worker.observe({"function_id": "orders::create", "capture": ["input"]}, "inventory::reserve")
+    ```
+
+    ```python shipping/main.py
     # Shipping worker: after each successful call of inventory::reserve, schedule the shipment.
-    shipping_worker.register_function("shipping::schedule", lambda observed: schedule_shipment(observed["output"]))
-    shipping_worker.observe({"function_id": "inventory::reserve", "capture": ["output"]}, "shipping::schedule")
+    @fn
+    def schedule(observed: dict):
+        return schedule_shipment(observed["output"])
+
+    worker.observe({"function_id": "inventory::reserve", "capture": ["output"]}, "shipping::schedule")
     ```
 
   </Tab>
   <Tab title="Rust">
-    ```rust
-    use iii_sdk::{Capture, Source};
+    ```rust inventory/src/main.rs
+    use iii_sdk::{Capture, Error, Observed, Source};
 
     // Inventory worker: after each successful call of orders::create, reserve the items.
-    inventory_worker.register_function("inventory::reserve", RegisterFunction::new(reserve_items));
-    inventory_worker.observe(
+    #[iii_sdk::function]
+    fn reserve(observed: Observed<Order>) -> Result<Reservation, Error> {
+        reserve_items(observed)
+    }
+
+    worker.observe(
         Source::function("orders::create").capture([Capture::Input]),
         "inventory::reserve",
     );
+    ```
+
+    ```rust shipping/src/main.rs
+    use iii_sdk::{Capture, Error, Observed, Source};
+    use serde_json::Value;
 
     // Shipping worker: after each successful call of inventory::reserve, schedule the shipment.
-    shipping_worker.register_function("shipping::schedule", RegisterFunction::new(schedule_shipment));
-    shipping_worker.observe(
+    #[iii_sdk::function]
+    fn schedule(observed: Observed<Value, Reservation>) -> Result<Shipment, Error> {
+        schedule_shipment(observed)
+    }
+
+    worker.observe(
         Source::function("inventory::reserve").capture([Capture::Output]),
         "shipping::schedule",
     );
@@ -1128,17 +1152,29 @@ previous step's return value as the payload's `output`.
 
   </Tab>
   <Tab title="Go">
-    ```go
+    ```go inventory/main.go
     // Inventory worker: after each successful call of orders::create, reserve the items.
-    inventoryWorker.RegisterFunction("inventory::reserve", reserveItems)
-    inventoryWorker.Observe(iii.Source{
+    func reserve(ctx context.Context, observed iii.Observed) (Reservation, error) {
+        return reserveItems(ctx, observed)
+    }
+
+    var _ = iii.Fn(reserve)
+
+    worker.Observe(iii.Source{
         FunctionID: "orders::create",
         Capture:    []iii.Capture{iii.CaptureInput},
     }, "inventory::reserve")
+    ```
 
+    ```go shipping/main.go
     // Shipping worker: after each successful call of inventory::reserve, schedule the shipment.
-    shippingWorker.RegisterFunction("shipping::schedule", scheduleShipment)
-    shippingWorker.Observe(iii.Source{
+    func schedule(ctx context.Context, observed iii.Observed) (Shipment, error) {
+        return scheduleShipment(ctx, observed)
+    }
+
+    var _ = iii.Fn(schedule)
+
+    worker.Observe(iii.Source{
         FunctionID: "inventory::reserve",
         Capture:    []iii.Capture{iii.CaptureOutput},
     }, "shipping::schedule")
@@ -1299,13 +1335,17 @@ A call runs locally when all of these hold:
 
 A local call returns the same result, error shape, and timeout as a remote one. The differences are
 in [Upgrading from 0.24.x](../upgrading/from-0-24-x#local-dispatch). To keep a function on the
-engine path:
+engine path, here `reports::build` in the worker `reports`:
 
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
     // per function
-    worker.registerFunction("reports::build", buildReport, { localDispatch: false });
+    async function build(request: ReportRequest) {
+      return buildReport(request);
+    }
+
+    fn(build, { localDispatch: false });
 
     // per call
     await worker.call({ function_id: "reports::build", payload, dispatch: "remote" });
@@ -1315,7 +1355,9 @@ engine path:
   <Tab title="Python">
     ```python
     # per function
-    worker.register_function("reports::build", build_report, local_dispatch=False)
+    @fn(local_dispatch=False)
+    def build(request: dict):
+        return build_report(request)
 
     # per call
     worker.call({"function_id": "reports::build", "payload": payload, "dispatch": "remote"})
@@ -1325,13 +1367,13 @@ engine path:
   <Tab title="Rust">
     ```rust
     use iii_sdk::protocol::CallRequest;
-    use iii_sdk::{Dispatch, RegisterFunction};
+    use iii_sdk::{Dispatch, Error};
 
     // per function
-    worker.register_function(
-        "reports::build",
-        RegisterFunction::new_async(build_report).local_dispatch(false),
-    );
+    #[iii_sdk::function(local_dispatch = false)]
+    async fn build(request: ReportRequest) -> Result<Report, Error> {
+        build_report(request).await
+    }
 
     // per call
     worker
@@ -1343,8 +1385,12 @@ engine path:
   <Tab title="Go">
     ```go
     // per function
-    off := false
-    worker.RegisterFunction("reports::build", buildReport, iii.FunctionOptions{LocalDispatch: &off})
+    func build(ctx context.Context, request ReportRequest) (Report, error) {
+        return buildReport(ctx, request)
+    }
+
+    var off = false
+    var _ = iii.Fn(build, iii.RegisterFunctionOptions{LocalDispatch: &off})
 
     // per call
     worker.Call(ctx, iii.CallRequest{FunctionID: "reports::build", Payload: payload, Dispatch: iii.DispatchRemote})
