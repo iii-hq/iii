@@ -634,6 +634,10 @@ pub struct Coverage {
 #[derive(Clone, Debug, Default)]
 pub struct RunResult {
     pub start: Start,
+    /// The lines of the steps whose call the engine refused.
+    pub refused_lines: BTreeMap<String, BTreeSet<u32>>,
+    /// A warning for each call of such a step.
+    pub refused_warnings: Vec<String>,
     pub functions: IndexMap<String, Function>,
     pub coverage: Option<Coverage>,
     pub mine: BTreeSet<String>,
@@ -668,57 +672,31 @@ fn add_seen(
     }
 }
 
-/// The calls of a step that are of other functions, by function, with the lines of
-/// that step.
+/// The calls of a step that are also of other functions, by function, with the lines
+/// of that step.
 type Moved = (IndexMap<String, Vec<String>>, Option<RanLines>);
 
-/// The calls of a step by their function. A call of the handler of another function of
-/// the worker is of that function. It also stays in the step when the step ran that
-/// function: `own` are the functions of the case, and a call to a function of the worker
-/// with no such caller starts the chain too.
+/// The calls of a step that are also of another function: the one of the worker whose
+/// handler made them. A step loses no call: the SDKs run a call to an own function in
+/// the process, so the record does not show whether the function of the case made the
+/// caller run.
 fn by_caller(
     step: &Step,
     own: &[String],
     mine: &impl Fn(&str) -> bool,
-) -> (Vec<String>, IndexMap<String, Vec<String>>) {
-    let by: Vec<(&str, &str)> = step
-        .called_by
-        .iter()
-        .filter_map(|c| Some((c.function_id.as_str(), c.caller_function.as_deref()?)))
-        .filter(|(_, caller)| mine(caller))
-        .collect();
-    let mut ran: BTreeSet<&str> = own.iter().map(String::as_str).collect();
-    for called in step.calls.iter().filter(|called| mine(called)) {
-        let all = step.calls.iter().filter(|c| *c == called).count();
-        if all > by.iter().filter(|(c, _)| c == called).count() {
-            ran.insert(called);
-        }
-    }
-    loop {
-        let before = ran.len();
-        for &(called, caller) in &by {
-            if mine(called) && ran.contains(caller) {
-                ran.insert(called);
-            }
-        }
-        if ran.len() == before {
-            break;
-        }
-    }
-    let mut stay = step.calls.clone();
-    let mut moved: IndexMap<String, Vec<String>> = IndexMap::new();
-    for (called, caller) in by {
-        if own.iter().any(|f| f == caller) {
-            continue;
-        }
-        moved.entry(caller.into()).or_default().push(called.into());
-        if !ran.contains(caller)
-            && let Some(at) = stay.iter().position(|c| c == called)
+) -> IndexMap<String, Vec<String>> {
+    let mut out: IndexMap<String, Vec<String>> = IndexMap::new();
+    for call in &step.called_by {
+        if let Some(caller) = call.caller_function.as_deref()
+            && mine(caller)
+            && !own.iter().any(|f| f == caller)
         {
-            stay.remove(at);
+            out.entry(caller.into())
+                .or_default()
+                .push(call.function_id.clone());
         }
     }
-    (stay, moved)
+    out
 }
 
 /// Runs the cases of the target. A case with mocks runs two times: without
@@ -732,14 +710,8 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
         .filter(|&t| types[t].functions.iter().any(|f| f == START))
         .collect();
     let ran = started.step.snapshot.as_ref().map(|s| &s.last);
-    let (calls, moved) = by_caller(&started.step, &[], &is_mine);
-    let first = Step {
-        calls,
-        ..started.step.clone()
-    };
-    let (judged, active) = judge(types, &start_types, &seen_of(&first, &is_mine), ran);
-    // The calls that left their step, by function, with the lines of that step.
-    let mut left: Vec<Moved> = vec![(moved, ran.cloned())];
+    let (judged, active) = judge(types, &start_types, &seen_of(&started.step, &is_mine), ran);
+    let mut copied: Vec<Moved> = vec![(by_caller(&started.step, &[], &is_mine), ran.cloned())];
     let mut start = Start {
         seen: judged,
         ran: active.into_iter().collect(),
@@ -748,6 +720,8 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
     };
     let catalog = driver.catalog(&mine).await?;
     let mut engine = started.step.engine.clone();
+    let mut refused_lines: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+    let mut refused_warnings: Vec<String> = Vec::new();
 
     let mut functions: IndexMap<String, Function> = IndexMap::new();
     let mut lines_of: BTreeMap<String, BTreeMap<String, BTreeSet<u32>>> = BTreeMap::new();
@@ -801,13 +775,16 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                         .and_then(Json::as_obj)
                         .and_then(|detail| detail.get("private"))
                         == Some(&Json::Bool(true));
-                let here: &[String] = if refused { &[] } else { &keys };
-                let mut own_keys = here.to_vec();
-                if !refused {
-                    own_keys.push(function_id.to_string());
-                }
-                let (calls, by) = by_caller(&step, &own_keys, &is_mine);
-                left.push((by, step.snapshot.as_ref().map(|s| s.last.clone())));
+                let own_keys: Vec<String> = if refused {
+                    Vec::new()
+                } else {
+                    let case_of = std::iter::once(function_id.to_string());
+                    keys.iter().cloned().chain(case_of).collect()
+                };
+                copied.push((
+                    by_caller(&step, &own_keys, &is_mine),
+                    step.snapshot.as_ref().map(|s| s.last.clone()),
+                ));
                 let ended = !refused
                     && !step.ok
                     && (step.found.iter().any(|f| f.action == "refused")
@@ -818,13 +795,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                         engine.push(call.clone());
                     }
                 }
-                let seen = seen_of(
-                    &Step {
-                        calls,
-                        ..step.clone()
-                    },
-                    &is_mine,
-                );
+                let seen = seen_of(&step, &is_mine);
                 let ran = step.snapshot.as_ref().map(|s| s.last.clone());
                 if let Some(snapshot) = &step.snapshot {
                     total = Some(snapshot.total.clone());
@@ -833,11 +804,19 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                     let (judged, active) = judge(types, &start_types, &seen, ran.as_ref());
                     add_seen(&mut start.seen, &judged, types);
                     start.ran.extend(active);
+                    // Not lines of the start: a function whose line ran only here did
+                    // not run it.
                     for (file, numbers) in ran.into_iter().flatten() {
-                        let lines = start.lines.get_or_insert_default().entry(file).or_default();
-                        lines.extend(numbers);
-                        lines.sort_unstable();
-                        lines.dedup();
+                        refused_lines.entry(file).or_default().extend(numbers);
+                    }
+                    for called in step.calls.iter().filter(|called| !is_mine(called)) {
+                        let warning = format!(
+                            "{function_id}, case `{}`: the engine refused the call, and the step called {called}: it counts for the start of the worker, which interface.json does not list",
+                            case.name
+                        );
+                        if !refused_warnings.contains(&warning) {
+                            refused_warnings.push(warning);
+                        }
                     }
                     used = step.used.clone();
                     continue;
@@ -902,7 +881,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             add_seen(&mut into.seen, &data.seen, types);
         }
     }
-    for (by, ran) in left {
+    for (by, ran) in copied {
         for (function_id, calls) in by {
             let own: Vec<usize> = (0..types.len())
                 .filter(|&t| types[t].functions.contains(&function_id))
@@ -938,6 +917,8 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
         mine,
         catalog,
         engine,
+        refused_lines,
+        refused_warnings,
     })
 }
 
@@ -1545,35 +1526,49 @@ mod tests {
     }
 
     #[test]
-    fn a_call_of_another_handler_goes_to_its_function() {
+    fn a_call_of_another_handler_is_also_of_its_function() {
         let by_b = ("state::claim", Some("w::b"));
         for steps in [
             vec![step(&[by_b]), step(&[]), step(&[])],
             vec![step(&[]), step(&[]), step(&[by_b])],
             vec![failed(&[by_b], true), step(&[]), step(&[])],
         ] {
-            assert_eq!(claimers(&replayed(&["w::a"], steps)), ["w::b"]);
+            assert!(claimers(&replayed(&["w::a"], steps)).contains(&"w::b".into()));
         }
+        // The case keeps the call.
+        let run = replayed(&[], vec![step(&[by_b]), step(&[]), step(&[])]);
+        assert_eq!(claimers(&run), ["w::a", "w::b"]);
         // A caller that is not a function of the worker moves nothing.
         let other = ("state::claim", Some("x::y"));
         let run = replayed(&[], vec![step(&[other]), step(&[]), step(&[])]);
         assert_eq!(claimers(&run), ["w::a"]);
-        // The call of the case stays, when another handler makes the same one.
-        let own = ("state::claim", Some("w::a"));
-        let run = replayed(&[], vec![step(&[own, by_b]), step(&[]), step(&[])]);
-        assert_eq!(claimers(&run), ["w::a", "w::b"]);
     }
 
-    /// `w::a` calls `w::c`, which calls `w::b`, which calls `state::claim`: the case
-    /// of `w::a` did it too, so no effect leaves it.
+    /// `w::a` calls `w::c`, which calls `state::claim`. The SDK runs `w::c` in the
+    /// process: the record has only the call of `w::c`.
     #[test]
-    fn a_function_that_the_case_calls_leaves_its_effects_on_the_case() {
-        let chain = [
-            ("state::claim", Some("w::b")),
-            ("w::b", Some("w::c")),
-            ("w::c", Some("w::a")),
-        ];
-        let run = replayed(&[], vec![step(&chain), step(&[]), step(&[])]);
-        assert_eq!(claimers(&run), ["w::a", "w::b"]);
+    fn a_call_through_an_own_function_stays_on_the_case() {
+        let by_c = ("state::claim", Some("w::c"));
+        let run = replayed(&[], vec![step(&[by_c]), step(&[]), step(&[])]);
+        assert_eq!(claimers(&run), ["w::a", "w::c"]);
+    }
+
+    /// The lines and the calls of a refused step are not the start's lines, and each
+    /// call has a warning.
+    #[test]
+    fn a_refused_step_gives_no_line_to_the_start_and_a_warning() {
+        let mut late = failed(&[CLAIM], true);
+        late.snapshot = Some(Snapshot {
+            last: BTreeMap::from([("w.ts".to_string(), vec![24])]),
+            ..Snapshot::default()
+        });
+        let run = replayed(&["w::a"], vec![late, step(&[]), step(&[])]);
+        assert_eq!(run.start.lines, None);
+        assert_eq!(
+            run.refused_lines,
+            BTreeMap::from([("w.ts".to_string(), BTreeSet::from([24]))])
+        );
+        assert_eq!(run.refused_warnings.len(), 1);
+        assert!(run.refused_warnings[0].contains("state::claim"));
     }
 }

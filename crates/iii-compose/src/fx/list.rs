@@ -753,6 +753,10 @@ fn unread_faults(plan: &Plan, run: &RunResult, listed: &Obj, errors: &[Fault]) -
             ran_all.entry(file).or_default().extend(numbers);
         }
     }
+    // Lines of a refused step ran too, but in no case and not at the start.
+    for (file, numbers) in &run.refused_lines {
+        ran_all.entry(file).or_default().extend(numbers);
+    }
     let mut out = Vec::new();
     for function_id in run.catalog.keys() {
         if !errors_of(errors, function_id).is_empty() {
@@ -919,7 +923,7 @@ fn some_of(texts: &[String]) -> String {
 pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>) {
     let types = &plan.types;
     let mut errors = Vec::new();
-    let mut warnings = Vec::new();
+    let mut warnings = run.refused_warnings.clone();
     let mut out = Obj::new();
 
     let in_source: BTreeSet<&String> = types
@@ -1756,6 +1760,56 @@ mod tests {
             !warnings
                 .iter()
                 .any(|w| w.contains("a::h has no request schema"))
+        );
+    }
+
+    /// A line that ran only in a refused step did not run for its function.
+    #[test]
+    fn a_line_of_a_refused_step_did_not_run_for_the_function() {
+        use iii_fx_coverage::{FileTotal, Tool};
+        let total = FileTotal {
+            lines: 3,
+            ran: 3,
+            partly: vec![],
+            not_run: vec![],
+        };
+        let plan = Plan {
+            name: "w".into(),
+            handlers: Some(
+                [("w::c".to_string(), vec![("src/a.rs".to_string(), 1, 3)])]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..Plan::default()
+        };
+        let run = RunResult {
+            functions: [(
+                "w::c".to_string(),
+                super::super::run::Function {
+                    cases: 1,
+                    lines: [("src/a.rs".to_string(), "1,3".to_string())].into(),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            refused_lines: [("src/a.rs".to_string(), [2].into())].into(),
+            coverage: Some(Coverage {
+                tool: Tool::Llvm,
+                files: [("src/a.rs".to_string(), total)].into(),
+            }),
+            catalog: [("w::c".to_string(), Json::Object(Obj::new()))]
+                .into_iter()
+                .collect(),
+            ..RunResult::default()
+        };
+        let (list, errors, _) = build_list(&plan, &run);
+        assert!(list.contains_key("functions"));
+        assert!(
+            errors
+                .iter()
+                .any(|e| format!("{e:?}").contains("src/a.rs:2 did not run")),
+            "{errors:?}"
         );
     }
 
