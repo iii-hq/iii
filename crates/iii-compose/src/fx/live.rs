@@ -247,10 +247,12 @@ async fn check_in(
     };
     let mut live = Live::new(stack, &target, workers, measure, mocks, progress.clone());
     let result = match run::check(&plan, &mut live).await {
-        Ok(checked) => Ok(Checked {
-            boundary: chosen,
-            ..checked
-        }),
+        Ok(mut checked) => {
+            let left_out = live.measure.iter().flat_map(|measure| &measure.warnings);
+            checked.warnings.extend(left_out.cloned());
+            checked.boundary = chosen;
+            Ok(checked)
+        }
         Err(error) => {
             save_logs(&live.stack, &live.vms, &scratch.logs()).await;
             Err(noted(error.into(), &scratch.logs()))

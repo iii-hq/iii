@@ -698,6 +698,8 @@ pub struct Measure {
     toolchain: Option<String>,
     /// None only while a snapshot runs on its blocking thread.
     host: Option<HostCoverage>,
+    /// What the good snapshots left out: a warning of the check for each.
+    pub warnings: Vec<String>,
 }
 
 impl Measure {
@@ -716,6 +718,7 @@ impl Measure {
             program: program_in_vm(coverage),
             toolchain: coverage.toolchain.clone(),
             host: Some(host),
+            warnings: Vec::new(),
         })
     }
 
@@ -842,10 +845,26 @@ impl Measure {
             // An archive it did not remove is in the next manifest, and skipped.
             let _ = vm.exec(stack, &confirm_command(STATE, taken), SHORT).await;
         }
-        Ok(match without_fx(snapshot) {
-            Some(snapshot) => Ok(snapshot),
+        Ok(self.outcome(snapshot, note))
+    }
+
+    /// The snapshot that the host made, or its note, which says why it made none. The note of a
+    /// good snapshot says what it left out: it goes in [`Measure::warnings`].
+    fn outcome(
+        &mut self,
+        snapshot: Option<Snapshot>,
+        note: Option<String>,
+    ) -> Result<Snapshot, String> {
+        match without_fx(snapshot) {
+            Some(snapshot) => {
+                let warning = note.map(|note| format!("the coverage is not whole: {note}"));
+                if let Some(warning) = warning.filter(|warning| !self.warnings.contains(warning)) {
+                    self.warnings.push(warning);
+                }
+                Ok(snapshot)
+            }
             None => Err(note.unwrap_or_else(|| "no snapshot".into())),
-        })
+        }
     }
 }
 
@@ -1417,6 +1436,69 @@ mod tests {
             "export PATH='/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'\n\
              export HOME='/root'\nexport RUSTUP_HOME='/usr/local/rustup'\nexport CARGO_HOME='/usr/local/cargo'\n\
              export RUSTC_WRAPPER=''\nexport RUSTC_WORKSPACE_WRAPPER=''\n"
+        );
+    }
+
+    /// A good snapshot with a source that the host does not read (here a FIFO) says so, once.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_good_snapshot_keeps_the_note_of_a_source_that_is_not_readable() {
+        use sha2::Digest as _;
+        let dir = tempfile::tempdir().expect("dir");
+        let worker = dir.path().join("w");
+        std::fs::create_dir_all(worker.join("src")).expect("src");
+        std::fs::write(worker.join("src/main.rs"), "fn main() {\n}\n").expect("main.rs");
+        nix::unistd::mkfifo(
+            &worker.join("src/pipe.rs"),
+            nix::sys::stat::Mode::from_bits_truncate(0o600),
+        )
+        .expect("mkfifo");
+        let coverage = build::Coverage {
+            tool: Tool::Llvm,
+            folder: worker.clone(),
+            binary: None,
+            toolchain: None,
+            build_files: Vec::new(),
+        };
+        let mut measure = Measure::new(&coverage, &dir.path().join("coverage"))
+            .await
+            .expect("measure");
+        let file = |name: &str| {
+            json!({
+                "filename": worker.join(name),
+                "segments": [[1, 1, 1, true, true, false], [2, 2, 0, false, false, false]],
+            })
+        };
+        let export = json!({ "data": [{ "files": [file("src/main.rs"), file("src/pipe.rs")] }] });
+        for seq in 1..=2 {
+            let mut tar = tar::Builder::new(Vec::new());
+            for name in ["last.json", "total.json"] {
+                let text = export.to_string();
+                let mut header = tar::Header::new_gnu();
+                header.set_size(text.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                tar.append_data(&mut header, name, text.as_bytes())
+                    .expect("entry");
+            }
+            let bytes = tar.into_inner().expect("tar");
+            let archive = iii_fx_coverage::Archive {
+                seq,
+                path: format!("{seq}.tar.gz"),
+                size: bytes.len() as u64,
+                sha256: format!("{:x}", sha2::Sha256::digest(&bytes)),
+            };
+            let host = measure.host.as_mut().expect("host");
+            let snapshot = host.add(&[(archive, bytes)]);
+            let note = host.note().map(str::to_string);
+            let snapshot = measure.outcome(snapshot, note).expect("a good snapshot");
+            assert_eq!(snapshot.last["src/main.rs"], [1]);
+        }
+        assert_eq!(
+            measure.warnings,
+            [
+                "the coverage is not whole: src/pipe.rs is not a regular file: the host does not read it"
+            ]
         );
     }
 
