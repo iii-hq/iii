@@ -279,9 +279,7 @@ mod tests {
     use crate::engine::Engine;
     use crate::function::FunctionResult;
     use crate::fx::seal::testing;
-    use crate::workers::configuration::adapters::{
-        ConfigurationAdapter, ExternalChange, fs::FsAdapter,
-    };
+    use crate::workers::configuration::adapters::{ExternalChange, fs::FsAdapter};
     use crate::workers::configuration::structs::{
         ConfigurationEnsureInput, ConfigurationEnsureResult, ConfigurationGetInput,
         ConfigurationSetInput, ConfigurationSetResult, EnsureAction,
