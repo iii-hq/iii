@@ -105,6 +105,14 @@ fields you choose, for example `{ public: true }`, `{ tier: "premium" }`, or `{ 
   `iii-worker-manager` and is not part of a payload sent by the worker.
 </Warning>
 
+<Warning>
+  Do not expose `auth::*` to a session. The middleware calls with full trust, so a session that can
+  call it can call any function. A wide rule, such as `match: "*"` with `namespace: browser`,
+  exposes `auth::middleware` there. To keep it closed, return `forbidden_functions:
+  ["auth::middleware", "auth::browser"]` from the auth function. The list takes exact ids, so
+  `auth::*` in it denies nothing.
+</Warning>
+
 <Note>
   `auth_function_id` is connection authorization, and it is not deprecated. The deprecated
   `auth_function` setting belongs to `iii-stream`, which is a separate worker.
@@ -349,7 +357,7 @@ acts as a proxy: forward the (optionally rewritten) call and return its result, 
 
 The engine looks for the middleware in the namespace of the call. Here the calls go to `browser`, so
 the worker `auth` also needs a client in that namespace. Keep the client in `default` for
-`auth::browser`.
+`auth::browser`. Add `middleware` to the source of `auth`, next to `browser`.
 
 <Tabs>
   <Tab title="Node / TypeScript">
