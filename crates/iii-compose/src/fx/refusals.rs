@@ -179,6 +179,13 @@ pub struct Refusals {
     /// The record has an event of a kind that this check does not know.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unread: bool,
+    /// At the end, the engine has no function of the target: it stopped.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gone: bool,
+    /// The functions that an observer called, when the call failed or the check cannot see how it
+    /// ended, each with the reason.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub events: BTreeMap<String, String>,
     /// The workers with more than [`MAX_REFUSALS`].
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub too_many: BTreeSet<String>,
@@ -726,6 +733,14 @@ fn acts_of(
             (format!("`{target}` {text}: {}.", ids.join(", ")), names)
         })
         .collect()
+}
+
+/// The grade of the function in the list of a run.
+pub fn is_confirmed(list: &Obj, function: &str) -> bool {
+    let functions = list.get("functions").and_then(Json::as_obj);
+    let entry = functions.and_then(|functions| functions.get(function));
+    let grade = entry.and_then(Json::as_obj).and_then(|e| e.get("grade"));
+    grade.and_then(Json::as_str) == Some("confirmed")
 }
 
 /// `confirmed` is `declared` for each function of `lowered` in the list of a run.

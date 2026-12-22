@@ -27,5 +27,7 @@
     }
   ],
   "errors": [],
-  "warnings": []
+  "warnings": [
+    "stock::refill: main.go:115 ran only in the case `the supplier takes the order` without its mocks, and that run failed. What it ran counts as run: `confirmed` does not show what the function does after the error."
+  ]
 }
