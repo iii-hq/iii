@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use iii_fx_coverage::Tool;
 use iii_sandbox_contract::NetworkMode;
 use indexmap::IndexMap;
 use serde_json::{Value, json};
@@ -693,6 +694,9 @@ impl Live {
         let target = &mut self.vms[self.at];
         target.flows(stack).await?;
         target.files(stack).await?;
+        if self.measure.as_ref().map(|measure| measure.tool) == Some(Tool::CoveragePy) {
+            target.leave_out_python_caches(stack).await?;
+        }
 
         progress
             .phase("starting the workers: from here each connection is recorded")

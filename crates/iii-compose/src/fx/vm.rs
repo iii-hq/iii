@@ -29,6 +29,7 @@
 use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use iii_fx_coverage::{
@@ -38,6 +39,7 @@ use iii_fx_coverage::{
 use iii_sandbox_contract::{NetworkForward, NetworkMode, NetworkPolicy, NetworkSetRequest};
 use iii_sdk::InputStream;
 use iii_sdk::protocol::StreamChannelRef;
+use regex::Regex;
 use serde_json::{Value, json};
 
 use super::build;
@@ -119,6 +121,45 @@ fn listing(state: &str) -> String {
     )
 }
 
+/// Writes the `.py` files of the last listing, links too, in `{state}/sources`.
+fn python_sources(state: &str) -> String {
+    format!(
+        "awk -F '\\t' '$2 != \"d\" && $1 ~ /\\.py$/ {{ print $1 }}' {old} > {sources}",
+        old = quote(&format!("{state}/old")),
+        sources = quote(&format!("{state}/sources")),
+    )
+}
+
+/// The source of a cache that Python makes when it imports: `/a/m.py` for
+/// `/a/__pycache__/m.cpython-312.pyc`, also with `.opt-1`. None for any other path.
+fn source_of_cache(path: &str) -> Option<String> {
+    static CACHE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(.*/)__pycache__/([^/]+)\.(?:cpython-|pypy)[0-9]+t?(?:\.opt-[0-9]+)?\.pyc$")
+            .expect("a regex")
+    });
+    let parts = CACHE.captures(path)?;
+    Some(format!("{}{}.py", &parts[1], &parts[2]))
+}
+
+/// `changes` without the writes that Python itself makes: the cache of a file of `sources`, and
+/// the new `__pycache__` folder of such a cache. Any other file with such a name stays.
+pub fn without_python_caches(
+    mut changes: Vec<FileChange>,
+    sources: &BTreeSet<String>,
+) -> Vec<FileChange> {
+    let mut folders = BTreeSet::new();
+    changes.retain(|change| {
+        let made = change.access == "write"
+            && source_of_cache(&change.path).is_some_and(|source| sources.contains(&source));
+        if made && let Some((folder, _)) = change.path.rsplit_once('/') {
+            folders.insert(folder.to_string());
+        }
+        !made
+    });
+    changes.retain(|change| change.detail != "created" || !folders.contains(&change.path));
+    changes
+}
+
 /// The guest tools that the listing, the upload and the coverage scripts use.
 /// GNU `find`: the listing prints with `-printf`.
 pub const TOOLS: &str = r#"missing=''
@@ -170,6 +211,8 @@ pub struct Vm {
     /// The host, as the guest sees it: its nameserver.
     gateway: String,
     network: NetworkReader,
+    /// Python: the `.py` files on its disk before its start.
+    python_sources: BTreeSet<String>,
 }
 
 fn sandbox_error(what: String) -> FxError {
@@ -214,6 +257,7 @@ impl Vm {
                         id: id.to_string(),
                         gateway: String::new(),
                         network: NetworkReader::new(id),
+                        python_sources: BTreeSet::new(),
                     });
                 }
                 Err(error) => last = error.to_string(),
@@ -413,8 +457,30 @@ impl Vm {
         self.files(stack).await.map(drop)
     }
 
+    /// From here [`Vm::files`] leaves out the caches that Python makes of the `.py` files of the
+    /// last listing: the worker's own, and those of its install and its image.
+    pub async fn leave_out_python_caches(&mut self, stack: &Stack) -> Result<(), FxError> {
+        self.must(
+            stack,
+            &python_sources(STATE),
+            "the listing of the Python files",
+        )
+        .await?;
+        let sources = self.read(stack, &format!("{STATE}/sources")).await?;
+        self.python_sources = String::from_utf8_lossy(&sources)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        Ok(())
+    }
+
     /// What changed on the disk since the last listing.
     pub async fn files(&self, stack: &Stack) -> Result<Vec<FileChange>, FxError> {
+        let changes = self.changes(stack).await?;
+        Ok(without_python_caches(changes, &self.python_sources))
+    }
+
+    async fn changes(&self, stack: &Stack) -> Result<Vec<FileChange>, FxError> {
         let changes = format!("{STATE}/changes");
         let done = self
             .must(stack, &listing(STATE), "the listing of the disk")
@@ -1413,6 +1479,75 @@ mod tests {
         std::fs::write(state.join("scan.sh"), script).expect("scan.sh");
         let command = listing(&state.display().to_string());
         (state, root, command)
+    }
+
+    /// Only the caches of the `.py` files that were on the disk before the start are Python's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_caches_of_the_files_before_the_start_are_left_out() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (state, root, command) = scan_in(dir.path());
+        let sh = |script: &str| {
+            let out = std::process::Command::new("sh")
+                .args(["-c", script])
+                .output()
+                .expect("sh");
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let write = |name: &str| {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
+            std::fs::write(path, "1").expect("write");
+        };
+        for name in ["worker.py", "lib/__init__.py", "lib/data.json"] {
+            write(name);
+        }
+        std::os::unix::fs::symlink("worker.py", root.join("alias.py")).expect("link");
+        sh(&command);
+        sh(&python_sources(&state.display().to_string()));
+        let listed = std::fs::read_to_string(state.join("sources")).expect("sources");
+        let sources: BTreeSet<String> = listed.lines().map(str::to_string).collect();
+        assert_eq!(sources.len(), 3, "{sources:?}");
+
+        for name in [
+            "__pycache__/worker.cpython-312.pyc",
+            "__pycache__/alias.cpython-313t.opt-1.pyc",
+            "lib/__pycache__/__init__.cpython-312.pyc",
+        ] {
+            write(name);
+        }
+        let hidden = [
+            // No source, a source of the run, and names that Python does not write.
+            "__pycache__/dump.cpython-312.pyc",
+            "__pycache__/dump.json",
+            "__pycache__/later.cpython-312.pyc",
+            "__pycache__/worker.pyc",
+            "data.pyc",
+            "later.py",
+            "lib/__pycache__/sub/worker.cpython-312.pyc",
+            "other/__pycache__",
+            "other/__pycache__/worker.cpython-312.pyc",
+        ];
+        for name in hidden.iter().filter(|name| **name != "other/__pycache__") {
+            write(name);
+        }
+        let left = without_python_caches(changes_of(&sh(&command)), &sources);
+        let left: Vec<String> = left
+            .iter()
+            .map(|change| {
+                let path = Path::new(&change.path).strip_prefix(&root).expect("root");
+                path.display().to_string()
+            })
+            .filter(|path| !["other", "lib/__pycache__/sub"].contains(&path.as_str()))
+            .collect();
+        assert_eq!(left, hidden);
+
+        // Python deletes no cache.
+        std::fs::remove_file(root.join("__pycache__/worker.cpython-312.pyc")).expect("rm");
+        let left = without_python_caches(changes_of(&sh(&command)), &sources);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].access, "delete");
     }
 
     /// A listing that cannot write fails, and keeps the last one as its base.

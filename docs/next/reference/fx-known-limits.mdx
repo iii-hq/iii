@@ -257,6 +257,7 @@ The door runs only a payload that a trusted key signed for its role (`jail`: `ii
 | The HTTP method of a request with no `http` mock, or over `https` | `fx::check` sees the connection to the host and the port, and not the method: a function that sends `DELETE` and has the type `Get<Api>` is `confirmed`. A function that uses a database and has the type `Get` or `Post` of its host is `confirmed` too. Tiers still count each of them as `io`: `read-only` refuses it. |
 | Data in memory | `fx::check` sees no read, write, or delete of data in memory, and gives no warning: a function that deletes the data and has the type `Read<...>` of it is `confirmed`. |
 | Reads of a file | `fx::check` sees no read of a file, in the scan or in the run. A sealed run refuses a read outside its grants. |
+| The cache of a `.py` file of a Python worker (`__pycache__/<name>.<tag>.pyc`) | `fx::check` takes a write of it as one of Python, and does not read its bytes: a worker can hide data there. A sealed run refuses a write outside its grants. |
 | Listeners | `fx::check` records no listening socket: a worker that binds a port has no effect for it. |
 
 <Note>
