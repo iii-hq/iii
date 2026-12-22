@@ -10,10 +10,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use iii_fx_scan::{Derived, START};
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 
+use super::databases::Databases;
 use super::json::{Json, Obj, dumps_sorted};
-use super::judge::{Found, Thing, calls_of, does, kind_of, named, reads_of, visible};
+use super::judge::{
+    Found, Thing, calls_of, does, flat, kind_of, named, not_seen, reads_of, visible,
+};
 use super::run::{Coverage, Plan, RunResult, spans};
 use crate::fx_obj;
 
@@ -24,6 +27,10 @@ pub const NOTE: &str = "Written by the boundary test. Each effect comes from a t
     grade of a function: confirmed (the cases ran each line of it), declared (a line did not run). \
     laws: what the author states on the registration; no test proves a law. \
     not_reached: the lines of the function that no case ran.";
+
+/// After [`NOTE`] in a list with a `not_seen`.
+pub const NOT_SEEN_NOTE: &str = " not_seen: what the check did not see; the function is at most declared, \
+    also when the cases ran each line of it.";
 
 /// The grades of an effect, the strongest first.
 pub const EFFECT_GRADES: [&str; 3] = ["seen", "ran", "in code"];
@@ -242,6 +249,17 @@ fn own_items(data: &Obj) -> Vec<Obj> {
 /// (`from`, or `by` in the format before `from`).
 fn is_own(item: &Obj) -> bool {
     !item.contains_key("from") && !item.contains_key("by")
+}
+
+/// What the check cannot see of an entry of an `interface.json`: the texts of
+/// [`not_seen`] for its own items, each one once.
+pub(super) fn not_seen_of(entry: &Obj) -> IndexSet<String> {
+    effects_of(entry)
+        .iter()
+        .filter_map(Json::as_obj)
+        .filter(|item| is_own(item))
+        .filter_map(|item| not_seen(&flat(item)))
+        .collect()
 }
 
 /// The functions of the worker: each one of the catalog (it registered them),
@@ -594,21 +612,31 @@ pub fn interface_of(
 
 /// The interface `committed` with each `from` item made again from `files`,
 /// the `interface.json` of the other workers. The own items, the grades and
-/// each other key stay as `committed` has them: no case runs. Returns the
-/// interface and its warnings.
+/// each other key stay as `committed` has them: no case runs. One grade goes
+/// down: an old `confirmed` of a function with a `not_seen` is `declared`, as
+/// in a run. With `fixtures` (the `source` has the `setup` of a fixture) no
+/// older iii wrote the file, and its cases can show a table: each grade stays.
+/// Returns the interface and its warnings.
 ///
 /// The functions that the engine hosts are not known with no run: a call to
 /// a function that no file has, and that has no `from` item in `committed`,
 /// is to one of them, and gets no item. None when two files have a called
 /// function: only the run says which worker registered it.
-pub fn relink(committed: &Obj, files: &IndexMap<String, Obj>) -> Option<(Obj, Vec<String>)> {
+pub fn relink(
+    committed: &Obj,
+    files: &IndexMap<String, Obj>,
+    fixtures: bool,
+) -> Option<(Obj, Vec<String>)> {
     let own: IndexMap<String, (Json, Vec<Obj>)> = entries_of(committed)
         .filter_map(|entry| {
             let id = entry.get("id")?.as_str()?;
-            let grade = entry
+            let mut grade = entry
                 .get("grade")
                 .cloned()
                 .unwrap_or_else(|| "unknown".into());
+            if !fixtures && grade.as_str() == Some("confirmed") && !not_seen_of(entry).is_empty() {
+                grade = "declared".into();
+            }
             let items = effects_of(entry)
                 .iter()
                 .filter_map(Json::as_obj)
@@ -664,6 +692,9 @@ pub fn relink(committed: &Obj, files: &IndexMap<String, Obj>) -> Option<(Obj, Ve
                 }
             }
             let mut entry = entry.clone();
+            if let Some(grade) = entry.get_mut("grade") {
+                *grade = own[id].0.clone();
+            }
             let effects = merged(effects).into_iter().map(Json::Object).collect();
             entry.insert("effects".into(), Json::Array(effects));
             Json::Object(entry)
@@ -912,14 +943,18 @@ fn some_of(texts: &[String]) -> String {
 /// A connection or a write that the test saw with no type is an error. A call
 /// needs no type: the function gets what the called function does (`by`). An
 /// observer reads the event of its source (see [`reads_of`]). A function is
-/// `confirmed` when the cases ran each line of it, else `declared`; `laws` are
-/// stated by the author, and no test proves them. A function whose code the
-/// check could not read has an error (see [`unread_faults`]).
+/// `confirmed` when the cases ran each line of it and the check can see what
+/// each of its own types says (see [`not_seen`]): on a test database, a case
+/// showed each table effect, and the database told of each step (see
+/// [`super::databases`]). Else it is `declared`; `laws` are stated by the
+/// author, and no test proves them. A function whose code the check could not
+/// read has an error (see [`unread_faults`]).
 pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>) {
     let types = &plan.types;
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
     let mut out = Obj::new();
+    let mut note = NOTE.to_string();
 
     let in_source: BTreeSet<&String> = types
         .iter()
@@ -936,14 +971,19 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             .cloned(),
     );
     let empty = super::run::Function::default();
+    let mut tested = Databases::default();
+    for databases in run.functions.values().map(|f| &f.databases) {
+        tested.merge(databases);
+    }
+    tested.merge(&run.start.databases);
     for function_id in &names {
         let is_start = function_id == START;
         let function = run.functions.get(function_id);
-        let (seen, ran) = if is_start {
-            (&run.start.seen, &run.start.ran)
+        let (seen, ran, databases) = if is_start {
+            (&run.start.seen, &run.start.ran, &run.start.databases)
         } else {
             let data = function.unwrap_or(&empty);
-            (&data.seen, &data.ran)
+            (&data.seen, &data.ran, &data.databases)
         };
         let own: Vec<usize> = (0..types.len())
             .filter(|&t| {
@@ -955,10 +995,16 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             })
             .collect();
         let seen_by: HashSet<usize> = seen.values().flatten().copied().collect();
+        // A test database sees the table: there, the connection does not show the effect.
+        let shows = |t: usize| {
+            databases
+                .shows(&tested, types, t)
+                .unwrap_or_else(|| seen_by.contains(&t))
+        };
         let mut effects: Vec<Json> = Vec::new();
         for &t in &own {
             let found = &types[t];
-            let grade = if seen_by.contains(&t) {
+            let grade = if shows(t) {
                 "seen"
             } else if ran.contains(&t) {
                 "ran"
@@ -1065,6 +1111,15 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                     "kind" => "connection", "protocol" => "http", "host" => host.as_str(), "port" => *port,
                     "method" => method.as_str(),
                 },
+                Thing::Table {
+                    access,
+                    table,
+                    host,
+                    port,
+                } => fx_obj! {
+                    "kind" => access.as_str(), "table" => table.as_str(), "host" => host.as_str(),
+                    "port" => *port,
+                },
                 Thing::File { access, path } => {
                     fx_obj! { "kind" => access.as_str(), "file" => path.as_str() }
                 }
@@ -1123,7 +1178,23 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
         if is_start {
             entry.insert("effects".into(), Json::Array(effects));
         } else if let Some(handlers) = &plan.handlers {
-            // Confirmed: the test called the function, it knows its lines, and each one ran.
+            // What the types of the function say, and the check did not see: each text once.
+            let blind: IndexSet<String> = own
+                .iter()
+                .filter_map(|&t| {
+                    let effect = types[t].effect.as_ref()?;
+                    match databases.shows(&tested, types, t) {
+                        Some(true) => None,
+                        Some(false) => databases.not_shown(effect),
+                        None => not_seen(effect),
+                    }
+                })
+                .chain(databases.not_told())
+                .chain(run.start.databases.not_told())
+                .collect();
+            // Confirmed: the test called the function, it knows its lines, each one ran, and
+            // it saw what the function does. What a called function does not show lowers
+            // the chain in the engine, not the grade here.
             let lines = handlers
                 .get(function_id)
                 .map(Vec::as_slice)
@@ -1131,11 +1202,17 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             let whole = function.is_some()
                 && run.coverage.is_some()
                 && !lines.is_empty()
-                && not_reached(lines, run.coverage.as_ref()).is_empty();
+                && not_reached(lines, run.coverage.as_ref()).is_empty()
+                && blind.is_empty();
             entry.insert(
                 "grade".into(),
                 if whole { "confirmed" } else { "declared" }.into(),
             );
+            if !blind.is_empty() {
+                note = [NOTE, NOT_SEEN_NOTE].concat();
+                let blind = blind.into_iter().map(Json::from).collect();
+                entry.insert("not_seen".into(), Json::Array(blind));
+            }
             let laws = plan.laws.get(function_id).cloned().unwrap_or_default();
             entry.insert(
                 "laws".into(),
@@ -1232,7 +1309,7 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
 
     let list = fx_obj! {
         "worker" => plan.name.as_str(),
-        "note" => NOTE,
+        "note" => note,
         "functions" => out,
         "coverage" => coverage_json(run.coverage.as_ref()),
     };

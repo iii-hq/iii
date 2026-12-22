@@ -3,8 +3,9 @@
 Recorded runs of the boundary test of the demo (`validate.py check <worker>`).
 `tests/fx_replay.rs` gives each run to the `Replay` driver and checks that
 `fx::check` writes the same `effects.json` and `interface.json`, byte for byte.
-`effects.json` has the bytes of the demo. `interface.json` is in the plan
-format (`from` items, `build`, the wider `source`): see "The plan format" below.
+`effects.json` has the bytes of the demo, with the later `not_seen` of `orders`.
+`interface.json` is in the plan format (`from` items, `build`, the wider
+`source`): see "The plan format" below.
 
 ## Files
 
@@ -59,6 +60,17 @@ runs as they were:
 - `project.json`: the interface of each other fixture, as above.
 - `effects.json`, `check.json`, `scan.json`: no change.
 
+Later the grade got a rule that the demo did not have: a function with an own
+effect on a table of a host is at most `declared`, and the list says why in
+`not_seen`. Only `orders` has such functions:
+
+- `orders/effects.json`: `orders::get` and `orders::fulfil` went from
+  `confirmed` to `declared`; `orders::create` was `declared` already. The three
+  have `not_seen`, and the `note` of the list explains the key.
+- `orders/interface.json` and `typed/interface.json`: the two grades.
+- `generate/`: the grade in the comments of the two functions, and the hash of
+  `orders/interface.json`.
+
 The live check of `state` writes the bytes of `state/interface.json`.
 
 ## How to make them again
@@ -105,6 +117,31 @@ the test puts a link to the Node SDK of this tree there. The test runs
 `fx::check` on a copy with the worker on the host, then the worker on an
 engine of this build, with and without the `interface.json` that the check
 wrote.
+
+## `postgres-e2e`: tables on a test Postgres
+
+`postgres-e2e/orders-pg/` is a worker with one function per answer of `fx::check` about a table. Its
+`cases.json` has a `postgres` fixture, and `cases/orders.sql` makes the table, the rows and the login.
+
+| Function | Its type | What its case does | Grade |
+|----------|----------|--------------------|-------|
+| `get-that-deletes` | `Read` | Deletes the order. | `unknown`, with an ERROR |
+| `get-injectable` | `Read` | Reads the order. The id is in the text of the SQL, and no case has a crafted one. | `confirmed`: the documented limit |
+| `put` | `Write` | Adds an order. | `confirmed` |
+| `delete` | `Delete` | Deletes an order. | `confirmed` |
+| `delete-nothing` | `Delete` | Finds no order. | `declared` |
+| `purge` | None | Deletes an order, on the connection that the start opened. | `unknown`, with an ERROR |
+| `ping` | None | `SELECT 1`: a statement with no table. | `confirmed`, with no effect |
+
+- `tests/fx_databases.rs` scans this source and checks each grade on runs that carry what the database
+  saw (`databases` of a step), and the other cases of the rule.
+- `node --test postgres-e2e/attacks.test.mjs` runs the code of the worker (`src/orders.ts`) with the
+  setup of its cases on a real Postgres, with no engine: what each function does, the crafted id of
+  `get-injectable`, and what a login and a read-only transaction stop. It starts the server in a
+  container (`docker` or `podman`, an image pinned by its digest) and installs `pg` in a copy of the
+  worker. With no container tool it skips each test and says so. `PG_ADDRESS=<host:port>` and
+  `PGPASSWORD` give it an empty server in place of the container. The ignored test of
+  `fx_databases.rs` runs it too.
 
 ## `fx::generate`
 

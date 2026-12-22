@@ -578,13 +578,14 @@ impl Drop for PublicationRequest<'_> {
     }
 }
 
-/// One-shot scheduling point for the real SDK publication handoff test.
+/// One-shot scheduling point between the permission check of a call and its handler: for the
+/// real SDK publication handoff test, and for the ownership check of a sealed listing.
 #[cfg(test)]
-struct AdmittedCallPause {
-    function_id: String,
-    used: std::sync::atomic::AtomicBool,
-    admitted: tokio::sync::Notify,
-    release: tokio::sync::Notify,
+pub(crate) struct AdmittedCallPause {
+    pub(crate) function_id: String,
+    pub(crate) used: std::sync::atomic::AtomicBool,
+    pub(crate) admitted: tokio::sync::Notify,
+    pub(crate) release: tokio::sync::Notify,
 }
 
 #[derive(Clone)]
@@ -632,7 +633,7 @@ pub struct Engine {
     #[cfg(test)]
     pause_prepared_http: Option<(Uuid, Arc<tokio::sync::Notify>)>,
     #[cfg(test)]
-    pause_admitted_call: Option<Arc<AdmittedCallPause>>,
+    pub(crate) pause_admitted_call: Option<Arc<AdmittedCallPause>>,
     #[cfg(test)]
     pause_after_claim: Option<(Uuid, Arc<tokio::sync::Notify>)>,
     /// Records the current owning WS connection for each live worker name,
@@ -1608,8 +1609,11 @@ impl Engine {
     ) -> Result<(), ErrorBody> {
         let queues_own_write = crate::fx::seal::queues_own_write(function_id, queued);
         if session.fx_seal.as_ref().is_some_and(|bond| {
-            !queues_own_write
-                && self.sealed_calls_own_configuration(bond, namespace, function_id, data)
+            (!queues_own_write
+                && self.sealed_calls_own_configuration(bond, namespace, function_id, data))
+                // The consumer of a queue has no sealed session to hold the answer to.
+                || (!queued
+                    && self.sealed_calls_about_own_function(bond, namespace, function_id, data))
         }) || self.is_function_allowed(session, namespace, function_id)
         {
             return Ok(());

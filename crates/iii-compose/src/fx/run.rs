@@ -32,6 +32,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::databases::Databases;
 use super::error::FxError;
 use super::json::{Json, Obj, py_str};
 use super::judge::{
@@ -39,7 +40,7 @@ use super::judge::{
 };
 use super::list::{Checked, Fault, build_list, called, interface_of};
 use super::places::{Given, resolve_addresses, resolve_paths};
-use super::sealed_calls::{self, EngineCall};
+use super::sealed_calls::{self, EngineCall, Own};
 use super::stack::{CallsReader, Registered};
 use super::tiers::bound::Bound;
 
@@ -628,6 +629,8 @@ pub struct Start {
     pub lines: Option<RanLines>,
     /// The engine refused a second client of the target.
     pub refused: bool,
+    /// What the test databases saw.
+    pub databases: Databases,
 }
 
 /// What the mocks of the cases of a function did.
@@ -652,6 +655,8 @@ pub struct Function {
     pub ran: BTreeSet<usize>,
     pub warnings: Vec<String>,
     pub mocks: Option<MockSums>,
+    /// What the test databases saw.
+    pub databases: Databases,
 }
 
 /// The coverage of the target since its start.
@@ -711,11 +716,14 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
         .collect();
     let ran = started.step.snapshot.as_ref().map(|s| &s.last);
     let (judged, active) = judge(types, &start_types, &seen_of(&started.step, &is_mine), ran);
+    let mut databases = Databases::default();
+    databases.add(types, &started.step.databases, &judged);
     let mut start = Start {
         seen: judged,
         ran: active.into_iter().collect(),
         lines: ran.cloned(),
         refused: false,
+        databases,
     };
     let catalog = driver.catalog(&mine).await?;
     let mut engine = started.step.engine.clone();
@@ -784,6 +792,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                     }
                 }
                 let (judged, active) = judge(types, &own, &seen, ran.as_ref());
+                data.databases.add(types, &step.databases, &judged);
                 add_seen(&mut data.seen, &judged, types);
                 data.ran.extend(active);
                 if with_mocks {
@@ -825,6 +834,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             }
             into.lines = lines.iter().map(|(f, n)| (f.clone(), spans(n))).collect();
             into.warnings.extend(data.warnings.iter().cloned());
+            into.databases.merge(&data.databases);
             if let Some(mocks) = &data.mocks {
                 let sums = into.mocks.get_or_insert_with(MockSums::default);
                 sums.given += mocks.given;
@@ -1047,7 +1057,11 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
     warnings.extend(more);
     // The seal warning asks the engine about the refused calls of the run too. An error
     // there loses only that warning.
-    let extra: BTreeSet<String> = sealed_calls::refused_functions(&run.engine, &plan.config_name)
+    let own = Own {
+        entry: &plan.config_name,
+        functions: &run.mine,
+    };
+    let extra: BTreeSet<String> = sealed_calls::refused_functions(&run.engine, own)
         .difference(&hosted)
         .cloned()
         .collect();
@@ -1070,7 +1084,7 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
         &interface,
         &hosted,
         &run.engine,
-        &plan.config_name,
+        own,
     ));
     Ok(Checked {
         run,

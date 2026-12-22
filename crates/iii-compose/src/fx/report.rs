@@ -247,7 +247,8 @@ pub fn grade_lines(list: &Obj, errors: &[Fault]) -> Vec<String> {
     let worker = list.get("worker").map(py_str).unwrap_or_default();
     let mut out = vec![
         format!("== the grade of each function of `{worker}`"),
-        "   confirmed: the cases ran each line of the function. declared: a line did not run."
+        "   confirmed: the cases ran each line of the function. declared: a line did not run, \
+         or the check did not see what the function does to a table."
             .into(),
     ];
     for (function_id, data) in functions(list) {
@@ -290,6 +291,8 @@ pub fn grade_lines(list: &Obj, errors: &[Fault]) -> Vec<String> {
         if grade == "declared" && !data.contains_key("cases") {
             notes.push("no case calls it".into());
         }
+        let blind = data.get("not_seen").and_then(Json::as_array);
+        notes.extend(blind.unwrap_or_default().iter().map(py_str));
         let line = format!("   {grade:<10} {function_id:<24} {}", notes.join(" · "));
         out.push(line.trim_end().to_string());
     }
@@ -380,6 +383,8 @@ mod tests {
                     ],
                     "not_reached": {"main.go": "50,53-54"}},
                 "stock::count": {"grade": "declared", "laws": [], "effects": []},
+                "stock::list": {"grade": "declared", "laws": [], "cases": 1, "effects": [],
+                    "not_seen": ["its table t is on pg:5432: x"]},
                 "stock::other": {"grade": "unknown", "laws": [], "effects": []}
             }}"#);
         let errors = [Fault {
@@ -395,9 +400,10 @@ mod tests {
             "            no case ran: main.go:50,53-54",
             "",
             "== the grade of each function of `stock`",
-            "   confirmed: the cases ran each line of the function. declared: a line did not run.",
+            "   confirmed: the cases ran each line of the function. declared: a line did not run, or the check did not see what the function does to a table.",
             "   declared   stock::reserve           states idempotent: not tested · no case ran main.go:50,53-54",
             "   unknown    stock::count             an ERROR in the check below: interface.json says unknown",
+            "   declared   stock::list              its table t is on pg:5432: x",
             "   unknown    stock::other             no source: the test reads no type",
             "",
             "== check: what the test saw has a type on a line that ran",
