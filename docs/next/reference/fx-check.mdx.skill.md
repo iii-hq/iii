@@ -252,6 +252,8 @@ function: its types, its calls, and its grade.
   helper, up to 8 helpers: `register(ctx, "kanban::ticket::update", update)` calls
   `register_with(ctx, id, None, handler)`, which calls `register_function(id, ..)`. The call with
   the fixed text is then the handler: the lines of the function start there.
+  In Rust, one name with two values can give the id of one of them: see
+  [Limits of the detection](./fx-known-limits#limits-of-the-detection).
 - The id of a Rust registration can also be a `format!` of fixed texts, constants, and one
   parameter of its function, as a helper's id: `format!("{worker}::configuration-id")`, with
   `{name}`, `{}`, `{0}`, or `name = value`, and no spec (`{w:?}`). The caller's call is the handler
