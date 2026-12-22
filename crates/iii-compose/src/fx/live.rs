@@ -43,7 +43,8 @@ use super::places::{Given, over};
 use super::postgres::server::{self, Databases};
 use super::report::Progress;
 use super::run::{
-    self, Driver, Run as CaseRun, RunError, Started, Step, publication_detail, recorded_identity,
+    self, DbSeen, Driver, Run as CaseRun, RunError, Started, Step, publication_detail,
+    recorded_identity,
 };
 use super::sealed_calls::EngineCall;
 use super::stack::{
@@ -65,6 +66,8 @@ const CALL: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_millis(600);
 /// An observer runs after the call, and nobody waits for it.
 const OBSERVER: Duration = Duration::from_millis(500);
+/// How long the work of a function after its answer has, when no case comes any more.
+const AFTER: Duration = Duration::from_secs(1);
 const SHORT: Duration = Duration::from_secs(10);
 /// The most time the copy of the logs of a failed check takes.
 const SAVE_LOGS: Duration = Duration::from_secs(60);
@@ -958,6 +961,16 @@ impl Live {
         })
     }
 
+    /// After the last case: the statements that waited since its end, and what comes soon after.
+    async fn databases_left(&mut self) -> Result<Vec<DbSeen>, FxError> {
+        if self.databases.forwards().is_empty() {
+            return Ok(Vec::new());
+        }
+        self.databases.open();
+        tokio::time::sleep(AFTER).await;
+        self.databases.step().await
+    }
+
     async fn clear(&mut self) -> Result<(), FxError> {
         let stack = &self.stack;
         self.mocks.give(&[]);
@@ -1099,6 +1112,10 @@ impl Driver for Live {
 
     async fn clear_mocks(&mut self) -> Result<(), RunError> {
         Ok(self.clear().await?)
+    }
+
+    async fn databases_left(&mut self) -> Result<Vec<DbSeen>, RunError> {
+        Ok(Live::databases_left(self).await?)
     }
 
     async fn refused(&mut self) -> Result<bool, RunError> {

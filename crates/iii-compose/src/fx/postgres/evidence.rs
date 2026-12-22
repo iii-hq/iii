@@ -7,13 +7,13 @@
 //! What a step did to the tables of a test database.
 //!
 //! ```text
-//! write, delete  two snapshots: the counters of each table (they miss TRUNCATE and
-//!                DDL), its catalog rows, and a hash of its rows (it misses an insert
-//!                and a delete in one step). No statement of a snapshot runs code of
-//!                the worker as a superuser
-//! read           the plan of each statement, from the log (auto_explain): the
-//!                counters do not tell a read from the scan of a DELETE, or from
-//!                the check of a foreign key
+//! two snapshots   the counters of each table (they miss TRUNCATE and DDL), its catalog rows,
+//!                 and a hash of its rows (it misses an insert and a delete in one step). No
+//!                 statement of a snapshot runs code of the worker as a superuser
+//! the plans       of each statement, from the log (auto_explain): the tables that it reads, and
+//!                 the ones that it changes, also when it finds no row
+//! the ledger      each statement that ran (see `ledger`): one that neither of these explains
+//!                 makes the step not complete
 //! ```
 //!
 //! The counters also count a change that the worker rolled back: the list has it,
@@ -28,6 +28,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::admin::{Copied, Row, identifier};
+use super::sql::{Name, called};
 use crate::fx::run::DbTable;
 
 /// Each relation that is not of the server itself and not temporary, and the
@@ -61,13 +62,6 @@ WHERE c.relkind IN ('r', 'p', 'm', 'f', 'v', 'S') AND c.relpersistence <> 't'
   AND (n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
     OR c.oid = 'pg_catalog.pg_largeobject'::pg_catalog.regclass)
 ORDER BY c.oid";
-
-/// The functions that the server runs by itself, for a change of a table. They have
-/// no arguments.
-pub const TRIGGERS: &str = r"
-SELECT DISTINCT pg_catalog.format('%I()', p.proname) FROM pg_catalog.pg_proc p
-WHERE p.prorettype IN ('pg_catalog.trigger'::pg_catalog.regtype, 'pg_catalog.event_trigger'::pg_catalog.regtype)
-  AND p.pronamespace <> 'pg_catalog'::pg_catalog.regnamespace";
 
 /// A table, view or sequence at one time.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -204,6 +198,7 @@ impl Snapshot {
         Some(whole.unwrap_or(relation).shown())
     }
 
+    /// The name in the list of the table `schema`.`name`.
     fn named(&self, schema: &str, name: &str) -> Option<String> {
         let (oid, _) = self
             .0
@@ -211,11 +206,29 @@ impl Snapshot {
             .find(|(_, relation)| relation.schema == schema && relation.name == name)?;
         self.name(*oid)
     }
+
+    /// The names in the list that `name` of a statement can be.
+    pub fn candidates(&self, name: &Name) -> BTreeSet<String> {
+        self.0
+            .iter()
+            .filter(|(_, relation)| {
+                relation.name == name.name
+                    && name
+                        .schema
+                        .as_ref()
+                        .is_none_or(|schema| *schema == relation.schema)
+            })
+            .filter_map(|(oid, _)| self.name(*oid))
+            .collect()
+    }
 }
 
 /// `read`, `write` or `delete` of a table, and its rows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Tables(BTreeMap<(Access, String), u64>);
+pub struct Tables(BTreeMap<(Access, String), Rows>);
+
+/// None: a statement that can change the table ran, and it found no row.
+type Rows = Option<u64>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Access {
@@ -225,8 +238,14 @@ pub enum Access {
 }
 
 impl Tables {
-    fn add(&mut self, access: Access, table: String, rows: u64) {
-        *self.0.entry((access, table)).or_default() += rows;
+    pub fn add(&mut self, access: Access, table: String, rows: u64) {
+        let all = self.0.entry((access, table)).or_default();
+        *all = Some(all.unwrap_or_default() + rows);
+    }
+
+    /// A statement that can change `table` ran. The counters say if it found a row.
+    pub fn tried(&mut self, access: Access, table: String) {
+        self.0.entry((access, table)).or_default();
     }
 
     pub fn into_list(self) -> Vec<DbTable> {
@@ -240,7 +259,8 @@ impl Tables {
                 }
                 .into(),
                 table,
-                rows,
+                rows: rows.unwrap_or_default(),
+                no_row: rows.is_none(),
             })
             .collect()
     }
@@ -264,7 +284,13 @@ impl Tables {
                 add(Access::Write, 0);
             }
             if now.kind == 'S' {
-                if !same_rows && !altered {
+                // `TRUNCATE ... RESTART IDENTITY` is a delete of its table, and no write.
+                let restarted = old.file != now.file
+                    && now.content.ends_with(" f")
+                    && now
+                        .whole
+                        .is_some_and(|table| new_files(before, after, table));
+                if !same_rows && !altered && !restarted {
                     add(Access::Write, 0);
                 }
                 continue;
@@ -317,68 +343,123 @@ impl Tables {
         out
     }
 
-    /// Adds the reads of `plans`, and with `copied_out` the tables that a `COPY ... TO`
-    /// scanned: it has no plan.
-    pub fn read(&mut self, before: &Snapshot, after: &Snapshot, plans: &Plans, copied_out: bool) {
-        let shown = |schema: &str, name: &str| {
+    /// Adds the tables of `plans`. `merges` says if a `MERGE` can write, and if it can delete.
+    pub fn planned(
+        &mut self,
+        before: &Snapshot,
+        after: &Snapshot,
+        plans: &Plans,
+        merges: impl Fn(i64) -> [bool; 2],
+    ) {
+        // None: a table of the server, or a temporary one.
+        let shown = |(schema, name): &Table| {
             before
                 .named(schema, name)
                 .or_else(|| after.named(schema, name))
         };
-        let mut with_plan = BTreeSet::new();
-        for ((schema, name), rows) in &plans.reads {
-            // None: a table of the server, or a temporary one.
-            if let Some(shown) = shown(schema, name) {
-                with_plan.insert((schema.as_str(), name.as_str()));
+        for (table, rows) in &plans.reads {
+            if let Some(shown) = shown(table) {
                 self.add(Access::Read, shown, *rows);
             }
         }
-        if !copied_out {
-            return;
+        for (access, table) in &plans.changes {
+            if let Some(shown) = shown(table) {
+                self.tried(*access, shown);
+            }
         }
-        for (oid, now) in &after.0 {
-            let old = before.0.get(oid);
-            let scans = now.scans.saturating_sub(old.map_or(0, |old| old.scans));
-            if scans > 0 && !with_plan.contains(&(now.schema.as_str(), now.name.as_str())) {
-                let rows = now.scanned.saturating_sub(old.map_or(0, |old| old.scanned));
-                let name = after.name(*oid).unwrap_or_else(|| now.shown());
-                self.add(Access::Read, name, rows);
+        for (id, table) in &plans.merges {
+            let [writes, deletes] = merges(*id);
+            for (access, does) in [(Access::Write, writes), (Access::Delete, deletes)] {
+                if does && let Some(shown) = shown(table) {
+                    self.tried(access, shown);
+                }
             }
         }
     }
+
+    /// Adds a delete for each table with a new file: a `TRUNCATE ... CASCADE` ran. False: none.
+    pub fn truncated(&mut self, before: &Snapshot, after: &Snapshot) -> bool {
+        let mut any = false;
+        for (oid, now) in &after.0 {
+            let Some(old) = before.0.get(oid) else {
+                continue;
+            };
+            if now.kind == 'r'
+                && old.file != now.file
+                && let Some(name) = before.name(*oid)
+            {
+                self.add(Access::Delete, name, 0);
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// The tables that a `COPY ... TO` scanned have no plan: the rows that it read of `name`.
+    pub fn scanned(before: &Snapshot, after: &Snapshot, name: &str) -> u64 {
+        let rows = |all: &Snapshot| -> u64 {
+            let same = all
+                .0
+                .iter()
+                .filter(|(_, relation)| relation.shown() == name);
+            same.map(|(_, relation)| relation.scanned).sum()
+        };
+        rows(after).saturating_sub(rows(before))
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.0.keys().any(|(_, table)| table == name)
+    }
 }
 
-/// True when a table was scanned and no plan says why: a function of the server
-/// that reads by itself, or a statement that `failed`, which has no plan. A
-/// change of the table itself can scan it, as `CREATE INDEX` does.
-pub fn scanned_unseen(
-    before: &Snapshot,
-    after: &Snapshot,
-    plans: &Plans,
-    copied_out: bool,
-    failed: bool,
-) -> bool {
-    // With `copied_out`, `Tables::read` lists the scans of the table.
-    let scans = |table: &Relation| table.index_scans + if copied_out { 0 } else { table.scans };
+/// True when the table with this oid, or a partition of it, has a new file.
+fn new_files(before: &Snapshot, after: &Snapshot, table: u32) -> bool {
     after.0.iter().any(|(oid, now)| {
-        let old = before.0.get(oid);
-        let table = (now.schema.clone(), now.name.clone());
-        let altered = old.is_none_or(|old| (&old.class, &old.parts) != (&now.class, &now.parts));
-        scans(now) > old.map_or(0, scans)
-            && !plans.reads.contains_key(&table)
-            && (failed || !(altered || plans.named.contains(&table)))
+        (*oid == table || now.whole == Some(table))
+            && now.kind == 'r'
+            && before.0.get(oid).is_some_and(|old| old.file != now.file)
     })
 }
+
+/// True when a table was scanned, and no plan and nothing in `tables` says why: a function of
+/// the server that reads by itself. A change of the table itself can scan it, as `CREATE INDEX`
+/// does.
+pub fn scanned_unseen(before: &Snapshot, after: &Snapshot, plans: &Plans, tables: &Tables) -> bool {
+    let scans = |table: &Relation| table.index_scans + table.scans;
+    after.0.iter().any(|(oid, now)| {
+        let old = before.0.get(oid);
+        let altered = old.is_none_or(|old| (&old.class, &old.parts) != (&now.class, &now.parts));
+        scans(now) > old.map_or(0, scans)
+            && !altered
+            && !plans
+                .named
+                .contains(&(now.schema.clone(), now.name.clone()))
+            && !after.name(*oid).is_some_and(|name| tables.has(&name))
+    })
+}
+
+/// A table of a plan: its schema and its name.
+type Table = (String, String);
 
 /// The plans of the statements of a step.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Plans {
-    /// The rows that the statements read of each table: `(schema, table)`.
-    reads: BTreeMap<(String, String), u64>,
+    /// The rows that the statements read of each table.
+    reads: BTreeMap<Table, u64>,
+    /// The tables that they change, also with no row.
+    changes: BTreeSet<(Access, Table)>,
+    /// The tables of each `MERGE`, with the id of its statement.
+    merges: BTreeSet<(i64, Table)>,
     /// Each table in a plan, also one that is not read.
-    pub named: BTreeSet<(String, String)>,
-    /// The statements that ran on the top level, by the process of the server.
-    pub by_process: BTreeMap<u32, u64>,
+    pub named: BTreeSet<Table>,
+    /// How many plans each statement has, by its id in the ledger.
+    pub by_id: BTreeMap<i64, u64>,
+    /// The plans of cursors and of `CREATE TABLE ... AS`: the server gives them no id.
+    pub without_id: u64,
+    /// A function ran a statement.
+    pub nested: bool,
+    /// The functions that they call, of the ones that the check looks for.
+    pub functions: BTreeSet<String>,
     /// A record of the log that cannot be read.
     pub broken: bool,
 }
@@ -387,24 +468,38 @@ pub struct Plans {
 #[derive(Deserialize)]
 struct Record {
     #[serde(default)]
-    pid: u32,
-    #[serde(default)]
     dbname: String,
     #[serde(default)]
     message: String,
     #[serde(default)]
     context: String,
+    /// The function of the server that wrote it: a `RAISE LOG` of the worker has another one.
+    #[serde(default)]
+    func_name: String,
 }
+
+/// The function of `auto_explain` that writes a plan.
+const WRITES_PLANS: &str = "explain_ExecutorEnd";
+
+/// The keys of a plan that have a name as it is, and no expression.
+const NAMES: &[&str] = &[
+    "Alias",
+    "CTE Name",
+    "Function Name",
+    "Index Name",
+    "Relation Name",
+    "Schema",
+];
 
 impl Plans {
     /// Reads the lines of the log from the last step to `mark`, the message of the
     /// check that ends this one, and says how many bytes that is. None: `mark` is
-    /// not there yet. `triggers` has the rows of [`TRIGGERS`].
+    /// not there yet. `watched`: the functions that the check looks for.
     pub fn of(
         log: &[u8],
         mark: &str,
         database: &str,
-        triggers: &BTreeSet<String>,
+        watched: &BTreeSet<String>,
     ) -> Option<(Plans, usize)> {
         let mut out = Plans::default();
         let mut at = 0;
@@ -417,47 +512,43 @@ impl Plans {
             if record.message == mark {
                 return Some((out, at));
             }
-            if record.dbname != database {
+            if record.dbname != database || record.func_name != WRITES_PLANS {
                 continue;
             }
-            let Some((_, plan)) = record
-                .message
-                .split_once(" plan:\n")
-                .filter(|(head, _)| head.starts_with("duration: "))
-            else {
-                continue;
-            };
-            let Ok(plan) = serde_json::from_str::<Value>(plan) else {
-                out.broken = true;
-                continue;
-            };
-            out.add(&plan, &record, triggers);
+            let plan = record.message.split_once(" plan:\n");
+            match plan.and_then(|(_, plan)| serde_json::from_str::<Value>(plan).ok()) {
+                Some(plan) => out.add(&plan, &record, watched),
+                None => out.broken = true,
+            }
         }
         None
     }
 
-    fn add(&mut self, plan: &Value, record: &Record, triggers: &BTreeSet<String>) {
+    fn add(&mut self, plan: &Value, record: &Record, watched: &BTreeSet<String>) {
         let top = &plan["Plan"];
         // EXPLAIN with no ANALYZE ran nothing.
         if top.get("Actual Loops").is_none() {
             return;
         }
-        let nested = record.context.lines().any(|line| {
-            ["SQL statement ", "PL/pgSQL ", "SQL function "]
-                .iter()
-                .any(|start| line.starts_with(start))
-        });
-        if !nested {
-            *self.by_process.entry(record.pid).or_default() += 1;
+        let id = plan["Query Identifier"].as_i64();
+        match id {
+            Some(id) => *self.by_id.entry(id).or_default() += 1,
+            // The body of a function in standard SQL (`BEGIN ATOMIC`) has no id too.
+            None if record.context.starts_with("SQL function ") => {}
+            None => self.without_id += 1,
         }
+        self.nested |= !record.context.is_empty();
         let text = plan["Query Text"].as_str().unwrap_or_default();
-        let of_server = nested && (is_key_check(text) || in_trigger(&record.context, triggers));
-        self.walk(top, of_server, &mut Vec::new());
+        let step = Walk {
+            id,
+            key_check: is_key_check(text, &record.context),
+            watched,
+        };
+        self.walk(top, &step, &mut Vec::new());
     }
 
-    /// `of_server`: the server runs the statement by itself, for a change of a table.
     /// `targets`: the tables that a node above changes, each with its alias.
-    fn walk<'a>(&mut self, node: &'a Value, of_server: bool, targets: &mut Vec<[&'a str; 3]>) {
+    fn walk<'a>(&mut self, node: &'a Value, step: &Walk<'_>, targets: &mut Vec<[&'a str; 3]>) {
         let table = |node: &'a Value| {
             Some([
                 node.get("Schema")?.as_str()?,
@@ -471,45 +562,91 @@ impl Plans {
                 .into_iter()
                 .flatten()
         };
+        let pair = |at: [&str; 3]| (at[0].to_string(), at[1].to_string());
         let above = targets.len();
-        let changes = node["Node Type"] == "ModifyTable";
-        // An INSERT scans its target for no row: a scan of that table is a read.
-        if changes && node["Operation"] != "Insert" {
-            targets.extend(table(node));
-            targets.extend(list("Target Tables").filter_map(table));
-        }
-        if let Some(at) = table(node) {
-            let name = (at[0].to_string(), at[1].to_string());
-            let number = |key: &str| node[key].as_f64().unwrap_or_default();
-            let loops = number("Actual Loops");
-            if loops > 0.0 && !of_server && !changes && !targets.contains(&at) {
-                *self.reads.entry(name.clone()).or_default() +=
-                    (number("Actual Rows") * loops).round() as u64;
+        if node["Node Type"] == "ModifyTable" {
+            let changed = table(node)
+                .into_iter()
+                .chain(list("Target Tables").filter_map(table));
+            for at in changed {
+                let table = pair(at);
+                self.named.insert(table.clone());
+                let operation = node["Operation"].as_str().unwrap_or_default();
+                match (operation, step.id) {
+                    ("Insert" | "Update", _) => {
+                        self.changes.insert((Access::Write, table));
+                    }
+                    ("Delete", _) => {
+                        self.changes.insert((Access::Delete, table));
+                    }
+                    ("Merge", Some(id)) => {
+                        self.merges.insert((id, table));
+                    }
+                    _ => self.broken = true,
+                }
+                // An INSERT scans its target for no row: a scan of that table is a read.
+                if operation != "Insert" {
+                    targets.push(at);
+                }
             }
-            self.named.insert(name);
+        } else if let Some(at) = table(node) {
+            let number = |key: &str| node[key].as_f64().unwrap_or_default();
+            // A part of the plan that did not run (0 loops) reads its table with other rows.
+            if !step.key_check && !targets.contains(&at) {
+                *self.reads.entry(pair(at)).or_default() +=
+                    (number("Actual Rows") * number("Actual Loops")).round() as u64;
+            }
+            self.named.insert(pair(at));
+        }
+        for (key, value) in node.as_object().into_iter().flatten() {
+            if key != "Plans" && !NAMES.contains(&key.as_str()) {
+                self.calls(value, step.watched);
+            }
         }
         for child in list("Plans") {
-            self.walk(child, of_server, targets);
+            self.walk(child, step, targets);
         }
         targets.truncate(above);
     }
+
+    /// The functions in the expressions of a node.
+    fn calls(&mut self, value: &Value, watched: &BTreeSet<String>) {
+        match value {
+            Value::String(text) => self.functions.extend(
+                called(text)
+                    .filter(|name| watched.contains(*name))
+                    .map(str::to_string),
+            ),
+            Value::Array(values) => values.iter().for_each(|value| self.calls(value, watched)),
+            _ => {}
+        }
+    }
 }
 
-/// The statement of the server for a foreign key. The caller knows that it is
-/// nested: a worker cannot send it as its own.
-fn is_key_check(text: &str) -> bool {
-    text.starts_with("SELECT 1 FROM ONLY ") && text.ends_with(" FOR KEY SHARE OF x")
+/// What is the same for each node of a plan.
+struct Walk<'a> {
+    id: Option<i64>,
+    /// The server runs the statement by itself, for a foreign key.
+    key_check: bool,
+    watched: &'a BTreeSet<String>,
 }
 
-/// A function of a trigger ran the statement, or called the function that did.
-fn in_trigger(context: &str, triggers: &BTreeSet<String>) -> bool {
-    context
-        .lines()
-        .filter_map(|line| line.strip_prefix("PL/pgSQL function "))
-        .any(|call| {
-            triggers
-                .iter()
-                .any(|name| call.starts_with(name.as_str()) || call.contains(&format!(".{name}")))
+/// The statement of the server for a foreign key. A worker can send the same text: then a
+/// function called it, or it has no parameter.
+fn is_key_check(text: &str, context: &str) -> bool {
+    let caller = context
+        .strip_prefix("SQL statement \"")
+        .and_then(|rest| rest.strip_prefix(text))
+        .and_then(|rest| rest.strip_prefix('"'));
+    text.starts_with("SELECT 1 FROM ")
+        && text.ends_with(" FOR KEY SHARE OF x")
+        && text.contains(" OPERATOR(")
+        && text.contains("$1")
+        && !text.contains('\'')
+        && caller.is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with("\nSQL statement \"")
+                || rest.starts_with("\nSQL function \"")
         })
 }
 
@@ -555,7 +692,10 @@ mod tests {
     fn shown(tables: Tables) -> Vec<String> {
         let list = tables.into_list();
         list.iter()
-            .map(|t| format!("{} {} {}", t.access, t.table, t.rows))
+            .map(|t| match t.no_row {
+                true => format!("{} {} none", t.access, t.table),
+                false => format!("{} {} {}", t.access, t.table, t.rows),
+            })
             .collect()
     }
 
@@ -660,6 +800,19 @@ mod tests {
             shown(Tables::changed(&before, &after)),
             ["write days 2", "write tickets 0", "delete shop.Stock 1"]
         );
+        // TRUNCATE ... RESTART IDENTITY, and the same with a new value after it.
+        for (value, expected) in [
+            ("1 f", &["delete days 0"][..]),
+            ("1 t", &["write days 0", "delete days 0"]),
+        ] {
+            let mut after = before.clone();
+            for (oid, value) in [(2, ""), (3, value)] {
+                let relation = after.0.get_mut(&oid).expect("a relation");
+                relation.file = "new".into();
+                relation.content = value.into();
+            }
+            assert_eq!(shown(Tables::changed(&before, &after)), expected);
+        }
         // DROP COLUMN takes the sequence: the table stays.
         after = before.clone();
         after.0.remove(&3);
@@ -710,15 +863,24 @@ mod tests {
         assert_eq!(x.shown(), "shop.orders");
     }
 
-    fn line(pid: u32, context: &str, query: &str, plan: Value) -> String {
-        let plan = json!({ "Query Text": query, "Plan": plan });
+    /// A record of `auto_explain`.
+    fn line(id: Option<i64>, context: &str, query: &str, plan: Value) -> String {
+        let mut text = json!({ "Query Text": query, "Plan": plan });
+        if let Some(id) = id {
+            text["Query Identifier"] = id.into();
+        }
         json!({
-            "pid": pid,
             "dbname": "shop",
-            "message": format!("duration: 0.010 ms  plan:\n{plan}"),
+            "message": format!("duration: 0.010 ms  plan:\n{text}"),
             "context": context,
+            "func_name": "explain_ExecutorEnd",
         })
         .to_string()
+    }
+
+    /// The plan of a statement of the top level.
+    fn top(plan: Value) -> Plans {
+        plans(&[line(Some(7), "", "...", plan)])
     }
 
     fn scan(name: &str, alias: &str, rows: u64, loops: u64) -> Value {
@@ -736,16 +898,16 @@ mod tests {
     }
 
     fn plans(lines: &[String]) -> Plans {
-        let mark = json!({ "pid": 1, "dbname": "shop", "message": "iii-fx 1" }).to_string();
+        let mark = json!({ "dbname": "shop", "message": "iii-fx 1" }).to_string();
         let head = format!("{}\n{mark}\n", lines.join("\n"));
         let log = format!("{head}after the mark");
-        let triggers = BTreeSet::from(["log_stock()".to_string()]);
+        let watched = BTreeSet::from(["pg_notify".to_string()]);
         assert_eq!(
-            Plans::of(log.as_bytes(), "iii-fx 2", "shop", &triggers),
+            Plans::of(log.as_bytes(), "iii-fx 2", "shop", &watched),
             None
         );
         let (plans, read) =
-            Plans::of(log.as_bytes(), "iii-fx 1", "shop", &triggers).expect("the mark");
+            Plans::of(log.as_bytes(), "iii-fx 1", "shop", &watched).expect("the mark");
         assert_eq!(read, head.len(), "the next step reads on after the mark");
         plans
     }
@@ -760,32 +922,36 @@ mod tests {
 
     #[test]
     fn a_plan_says_what_a_statement_read() {
+        // The last scan did not run: with other rows it does.
         let join = json!({
             "Node Type": "Nested Loop", "Actual Rows": 4, "Actual Loops": 1,
             "Plans": [scan("orders", "o", 2, 1), scan("items", "i", 2, 2), scan("never", "n", 0, 0)],
         });
+        let result = || json!({ "Node Type": "Result", "Actual Loops": 1 });
+        let in_function = "SQL function \"atom\" statement 1";
         let seen = plans(&[
-            line(7, "", "SELECT ...", join),
-            line(
-                8,
-                "",
-                "SELECT 1",
-                json!({ "Node Type": "Result", "Actual Loops": 1 }),
-            ),
+            line(Some(-7), "", "SELECT ...", join),
+            line(Some(8), "", "SELECT 1", result()),
+            line(Some(8), "", "SELECT 1", result()),
+            // The query of a cursor has no id, as the body of a function in standard SQL.
+            line(None, "", "DECLARE ...", result()),
+            line(None, in_function, "SELECT 1", result()),
         ]);
-        assert_eq!(reads(&seen), [("items", 4), ("orders", 2)]);
-        assert_eq!(seen.by_process, BTreeMap::from([(7, 1), (8, 1)]));
-        assert!(!seen.broken);
+        assert_eq!(reads(&seen), [("items", 4), ("never", 0), ("orders", 2)]);
+        assert_eq!(seen.by_id, BTreeMap::from([(-7, 1), (8, 2)]));
+        assert_eq!(
+            (seen.without_id, seen.nested, seen.broken),
+            (1, true, false)
+        );
         // EXPLAIN with no ANALYZE ran nothing.
         let explained = json!({ "Node Type": "Seq Scan", "Schema": "public", "Relation Name": "orders", "Alias": "orders" });
-        assert_eq!(
-            plans(&[line(7, "", "SELECT ...", explained)]),
-            Plans::default()
-        );
-        // Another database, and a line that cannot be read.
-        let other =
-            line(7, "", "SELECT", scan("orders", "orders", 1, 1)).replace("\"shop\"", "\"other\"");
-        let seen = plans(&[other, "{\"pid\":".into()]);
+        assert_eq!(top(explained), Plans::default());
+        // Another database, a message of the worker, and a line that cannot be read.
+        let plan = line(Some(7), "", "SELECT", scan("orders", "orders", 1, 1));
+        let other = plan.replace("\"shop\"", "\"other\"");
+        let raised = plan.replace("explain_ExecutorEnd", "exec_stmt_raise");
+        assert_eq!(plans(&[other, raised]), Plans::default());
+        let seen = plans(&["{\"pid\":".into()]);
         assert_eq!((reads(&seen), seen.broken), (vec![], true));
     }
 
@@ -826,85 +992,128 @@ mod tests {
             ),
         ];
         for (plan, expected) in cases {
-            assert_eq!(
-                reads(&plans(&[line(7, "", "...", plan.clone())])),
-                expected,
-                "{plan}"
-            );
+            assert_eq!(reads(&top(plan.clone())), expected, "{plan}");
         }
         // The partitions of a target.
         let mut plan = modify("Delete", "days", vec![scan("days_low", "days_1", 2, 1)]);
         plan["Target Tables"] =
             json!([{ "Schema": "public", "Relation Name": "days_low", "Alias": "days_1" }]);
-        assert_eq!(reads(&plans(&[line(7, "", "...", plan)])), []);
+        assert_eq!(reads(&top(plan)), []);
     }
 
+    /// Also when it finds no row: the counters say nothing then.
     #[test]
-    fn what_the_server_runs_by_itself_is_no_read() {
-        let key = r#"SELECT 1 FROM ONLY "public"."orders" x WHERE "id" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x"#;
-        let nested = |context: &str, query: &str| {
-            plans(&[line(7, context, query, scan("orders", "x", 1, 1))])
+    fn a_plan_says_what_a_statement_can_change() {
+        let before = snapshot(&[(1, table(1, "orders")), (2, table(2, "items"))]);
+        let of = |plans: &Plans, merges| {
+            let mut tables = Tables::default();
+            tables.planned(&before, &before, plans, |_| merges);
+            shown(tables)
         };
-        let check = nested(&format!("SQL statement \"{key}\""), key);
-        assert_eq!((reads(&check), check.by_process.len()), (vec![], 0));
-        assert_eq!(check.named.len(), 1);
-        // The worker sends the same text: it is on the top level.
-        assert_eq!(reads(&nested("", key)), [("orders", 1)]);
-        let by_function = |name: &str| {
-            nested(
-                &format!(
-                    "SQL statement \"SELECT ...\"\nPL/pgSQL function {name} line 2 at SQL statement"
-                ),
-                "SELECT ...",
-            )
-        };
-        assert_eq!(reads(&by_function("log_stock()")), []);
-        assert_eq!(reads(&by_function("shop.log_stock()")), []);
+        let none = [false, false];
+        for (operation, expected) in [
+            ("Insert", "write orders none"),
+            ("Update", "write orders none"),
+            ("Delete", "delete orders none"),
+        ] {
+            let plan = top(modify(operation, "orders", vec![]));
+            assert_eq!(of(&plan, none), [expected]);
+        }
+        let merge = top(modify("Merge", "orders", vec![scan("items", "i", 1, 1)]));
+        assert_eq!(of(&merge, none), ["read items 1"]);
         assert_eq!(
-            reads(&by_function("count_orders(integer)")),
-            [("orders", 1)]
+            of(&merge, [true, true]),
+            ["read items 1", "write orders none", "delete orders none"]
         );
-        assert_eq!(by_function("count_orders(integer)").by_process.len(), 0);
+        assert!(top(modify("Another", "orders", vec![])).broken);
+        // A table of the server, or a temporary one, is not in the list.
+        assert_eq!(of(&top(scan("pg_class", "c", 1, 1)), none), [""; 0]);
     }
 
     #[test]
-    fn the_reads_of_a_step() {
-        let view = Relation {
-            kind: 'v',
-            ..table(3, "view")
+    fn a_plan_says_which_functions_it_calls() {
+        let mut plan = scan("pg_notify(x", "orders", 1, 1);
+        assert_eq!(top(plan.clone()).functions, BTreeSet::new());
+        plan["Output"] = json!(["id", "pg_notify('c'::text, lower(name))"]);
+        let nested = json!({ "Node Type": "Limit", "Actual Loops": 1, "Plans": [plan] });
+        assert_eq!(top(nested).functions, BTreeSet::from(["pg_notify".into()]));
+    }
+
+    #[test]
+    fn the_check_of_a_foreign_key_is_no_read() {
+        let key = r#"SELECT 1 FROM ONLY "public"."orders" x WHERE "id" OPERATOR(pg_catalog.=) $1 FOR KEY SHARE OF x"#;
+        let read = |context: &str, query: &str| {
+            let seen = plans(&[line(Some(7), context, query, scan("orders", "x", 1, 1))]);
+            assert_eq!(seen.named.len(), 1);
+            !reads(&seen).is_empty()
         };
-        let before = snapshot(&[(1, table(1, "orders")), (2, table(2, "items")), (3, view)]);
+        let own = format!("SQL statement \"{key}\"");
+        assert!(!read(&own, key));
+        assert!(!read(&key_of_partitions(&own), &key_of_partitions(key)));
+        // The INSERT is in a function.
+        let insert =
+            "\nSQL statement \"INSERT ...\"\nPL/pgSQL function add() line 1 at SQL statement";
+        assert!(!read(&format!("{own}{insert}"), key));
+        assert!(!read(
+            &format!("{own}\nSQL function \"add\" statement 1"),
+            key
+        ));
+        // The worker sends the same text: from the top level, or from a function.
+        assert!(read("", key));
+        let execute = "\nPL/pgSQL function inline_code_block line 1 at EXECUTE";
+        assert!(read(&format!("{own}{execute}"), key));
+        let other = "SELECT 1 FROM ONLY orders x WHERE name = 'a' FOR KEY SHARE OF x";
+        assert!(read(&format!("SQL statement \"{other}\""), other));
+        // The statement of a trigger reads as the others.
+        let trigger =
+            "SQL statement \"SELECT ...\"\nPL/pgSQL function log() line 2 at SQL statement";
+        assert!(read(trigger, "SELECT ..."));
+    }
+
+    /// The key of a table with partitions.
+    fn key_of_partitions(text: &str) -> String {
+        text.replace("FROM ONLY", "FROM")
+    }
+
+    #[test]
+    fn a_scan_that_nothing_explains() {
+        let before = snapshot(&[(1, table(1, "orders")), (2, table(2, "items"))]);
         let mut after = before.clone();
         after.0.get_mut(&2).expect("items").scans = 1;
         after.0.get_mut(&2).expect("items").scanned = 3;
+        assert_eq!(Tables::scanned(&before, &after, "items"), 3);
         let none = Plans::default();
-        let read = |plans: &Plans, copied_out| {
-            let mut tables = Tables::default();
-            tables.read(&before, &after, plans, copied_out);
-            shown(tables)
-        };
-        let seen = plans(&[
-            line(7, "", "...", scan("orders", "orders", 1, 1)),
-            line(7, "", "...", scan("pg_class", "c", 1, 1)),
-        ]);
-        assert_eq!(read(&seen, false), ["read orders 1"]);
-        // COPY has no plan.
-        assert_eq!(read(&seen, true), ["read items 3", "read orders 1"]);
-        assert_eq!(read(&none, false), Vec::<String>::new());
-
-        // A scan with no plan: the reads are not complete.
-        assert!(scanned_unseen(&before, &after, &none, false, false));
-        assert!(!scanned_unseen(&before, &after, &none, true, false));
-        assert!(!scanned_unseen(&before, &before, &none, false, true));
-        let read_items = plans(&[line(7, "", "...", scan("items", "items", 3, 1))]);
-        assert!(!scanned_unseen(&before, &after, &read_items, false, true));
-        // The target of a DELETE says why it was scanned, unless another statement failed.
-        let deleted = plans(&[line(7, "", "...", modify("Delete", "items", vec![]))]);
-        assert!(!scanned_unseen(&before, &after, &deleted, false, false));
-        assert!(scanned_unseen(&before, &after, &deleted, false, true));
-        // CREATE INDEX scans the table that it changes.
+        let no_table = Tables::default();
+        assert!(scanned_unseen(&before, &after, &none, &no_table));
+        assert!(!scanned_unseen(&before, &before, &none, &no_table));
+        // A plan has the table, a rule gave it (`COPY`), or CREATE INDEX changed it.
+        let read = top(scan("items", "items", 3, 1));
+        assert!(!scanned_unseen(&before, &after, &read, &no_table));
+        let mut copied = Tables::default();
+        copied.add(Access::Read, "items".into(), 3);
+        assert!(!scanned_unseen(&before, &after, &none, &copied));
         let mut indexed = after.clone();
         indexed.0.get_mut(&2).expect("items").parts = "more".into();
-        assert!(!scanned_unseen(&before, &indexed, &none, false, false));
+        assert!(!scanned_unseen(&before, &indexed, &none, &no_table));
+    }
+
+    #[test]
+    fn a_name_in_a_text_is_each_table_that_it_can_be() {
+        let shop = Relation {
+            schema: "shop".into(),
+            ..table(2, "orders")
+        };
+        let all = snapshot(&[(1, table(1, "orders")), (2, shop), (3, table(3, "items"))]);
+        let of = |schema: Option<&str>, name: &str| {
+            let name = Name {
+                schema: schema.map(str::to_string),
+                name: name.into(),
+            };
+            all.candidates(&name).into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(of(None, "orders"), ["orders", "shop.orders"]);
+        assert_eq!(of(Some("shop"), "orders"), ["shop.orders"]);
+        assert_eq!(of(None, "items"), ["items"]);
+        assert_eq!(of(None, "Items"), [""; 0]);
     }
 }

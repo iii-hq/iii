@@ -87,9 +87,10 @@ ran. The report and `list` have the same text; `interface.json` has only the gra
 - The database has a fixture, and no case showed the effect: `no case showed the delete of its table
   orders on pg:5432: add a case that deletes a row`.
 
-One more text is not of a table of the function: `the test database on pg:5432 did not tell of each
-read: one with no type can be missing`. The database of a [fixture](#fixtures) did not tell of all that
-a case, or the start, did. No other case lifts it.
+One more text is not of a table of the function: `the check cannot say what each statement did on the
+test database pg:5432 (DROP INDEX): a table with no type can be missing`. A case, the start, or the work
+after the last case ran a statement that the check cannot explain (see [Fixtures](#fixtures)); the text
+names its kind, and never its SQL. No other case lifts it.
 
 When `relinked`, no case ran: with a fixture in `cases.json`, `not_seen` is `[]`.
 
@@ -849,15 +850,18 @@ A file has at most 4 fixtures. Each key is required.
   with `mocks` runs two times, in this file first with them and then without them. Both runs are on
   the same rows: an `INSERT` with a fixed key fails the second time.
 - Between two runs the server answers nothing: a statement that the worker sends then waits for the
-  next run, and that run shows it. After the last run it gets no answer. A connection stays open.
+  next run, and that run shows it. A connection stays open.
+- After the last run the server answers for 1 s more. A table that the worker uses then needs a type on
+  a line of any function that ran, or of the start. With no such type, it is an ERROR of the start, and
+  each function is `unknown`.
 - There is no TLS: a client that requires it (`sslmode=require`) fails.
 - The login of the worker is one that `setup` makes, and no superuser. A call that changes a role, or
   a setting of a role or of the database, stops the check with an error.
 - The check trusts `setup`, as it trusts the cases: it runs as the administrator, and what it gives to
-  the login of the worker can hide what the worker does. Examples are a `SECURITY DEFINER` function
-  that turns the log off, and the right to `pg_read_file`. The check refuses an extension that Postgres
+  the login of the worker can hide what the worker does. An example is the right to `pg_read_file`. The check refuses an extension that Postgres
   does not mark as trusted (`dblink`, `postgres_fdw`, `file_fdw`, `moddatetime`), a function in C or
-  another language that is not trusted, and a setting that hides statements.
+  another language that is not trusted, and a setting that hides statements: of a role, of the database, of the
+  server (`ALTER SYSTEM`), or in the text of a `SECURITY DEFINER` function of a superuser.
 - The role `iii_fx_reader` of the server is the one of the check.
 - As for a mock, a process of the host can connect to the test server while the check runs. It needs a
   login of `setup`.
@@ -868,24 +872,52 @@ What the check does with a table that the database saw, and with a type on a tab
 | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
 | The database saw a table with no type of the function of the same kind, table, and address on a line that ran | An ERROR: `unknown`                                     |
 | Each line ran, and a case showed each of its own types on a table                                             | `confirmed`                                             |
-| No case showed one of its own types on a table: a `DELETE` that finds no row shows nothing                    | At most `declared`: see `not_seen` in [Result](#result) |
+| No case showed one of its own types on a table: a `DELETE` that finds no row does not show the delete         | At most `declared`: see `not_seen` in [Result](#result) |
+| The server ran a statement that the check cannot explain                                                      | At most `declared`: see `not_seen` in [Result](#result) |
 
 - A type that writes or deletes also explains a read of its table: `UPDATE ... WHERE` reads the rows
   that it changes. The read of a function that states `Read` and `Write` needs its own evidence.
 - A write is an insert, an update, a new or changed table, or a new value of a sequence. A delete is a
-  delete, a `TRUNCATE`, or a `DROP`.
+  delete, a `TRUNCATE`, or a `DROP TABLE`.
+- An `INSERT`, `UPDATE`, `DELETE`, or `MERGE` that finds no row needs its type, as one that finds a row
+  does: `DELETE FROM sessions WHERE expires < now()` with no type is an ERROR, also when no session is
+  expired.
 - A function with no type needs one too, also when it uses a connection that the start opened and the
   case shows no new one.
-- A statement with no table (`SELECT 1`, `SET`) needs no type. What a statement does out of the tables
-  is not seen: `NOTIFY`, a call to another server. A change of a large object is one of the table
-  `pg_catalog.pg_largeobject`, and its function gets at most `declared`.
-- What a trigger, a rule, or `ON DELETE CASCADE` changes counts as the statement that started it.
+- A statement with no table (`SELECT 1`, `SET`) needs no type.
+- What a trigger or a rule reads and changes, and what `ON DELETE CASCADE` changes, counts as the
+  statement that started it. The read of a foreign key check needs no type.
 - A write or a delete that the function rolls back counts as done: the function ran it.
 - A case that ends with an error counts as the others.
 - A read of `pg_catalog` or `information_schema` needs no type: a driver reads them when it connects.
 - What the worker does when it starts is an effect of the start, as a file is, and needs its type there.
 - The name in a type is the name in SQL, with its schema when it is not `public`: `orders`,
   `shop.orders`. `Orders` is the table `orders` or `Orders`; `"Orders"` is only `Orders`.
+
+The server lists each statement that it runs, also the ones in a function or a trigger. The login of the
+worker cannot turn the list off. The check must explain each one:
+
+| Statement                                                                                                                          | What explains it                                          |
+| ---------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, also by `EXECUTE`, a cursor, or `COPY (<query>) TO`                               | Its plan, which the server writes when the statement ends |
+| `COPY <table>`, `TRUNCATE`, `CREATE TABLE`, `CREATE TABLE AS`, `SELECT INTO`, `CREATE INDEX`, `DROP TABLE`                         | The tables in its text                                    |
+| `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `SET`, `SHOW`, `LOCK`, `LISTEN`, `DISCARD`, `DEALLOCATE`, and the others with no table | It reads and changes no table                             |
+| `CALL`                                                                                                                             | The statements of the procedure                           |
+| An `INSERT`, `UPDATE`, or `DELETE` that a constraint refuses                                                                       | The table that the error names                            |
+| A name that the server does not find, or an error of the syntax                                                                    | It did not run                                            |
+
+Nothing explains these, and the function is at most `declared`:
+
+- All other statements: `ALTER`, `DROP INDEX`, `CREATE FUNCTION`, `CREATE VIEW`, `GRANT`, `DO`, `EXPLAIN`,
+  `NOTIFY`, `VACUUM`, `REFRESH`, and so on. A worker that changes its tables when it starts gets this for
+  each function: `setup` is the place for its migrations.
+- A statement that ended with another error, or that still runs or has an open transaction when the case
+  ends: its plan is not there.
+- A cursor that a `ROLLBACK` ends before a `CLOSE`: the server writes no plan.
+- `DROP TABLE ... CASCADE`, and a `TRUNCATE`, `COPY`, `CREATE INDEX`, or `DROP TABLE` that names a table
+  with no schema when two schemas have one with that name.
+- A function of the server that changes more than a table, or reads one by itself: `setval`, `pg_notify`,
+  the `lo_` functions. `nextval`, `random`, `set_config`, `pg_sleep`, and the advisory locks are explained.
 
 `confirmed` means what the cases showed: a function that puts a parameter in the text of its SQL can
 still delete with a parameter that no case uses, and in production only the database prevents it (see

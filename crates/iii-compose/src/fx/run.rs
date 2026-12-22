@@ -115,9 +115,12 @@ pub struct DbSeen {
     pub tables: Vec<DbTable>,
     /// The statements of the worker in this step.
     pub statements: u64,
-    /// The server gave the plan of each statement that can read. False: a read can
-    /// be missing in `tables`, and no read there is not a fact.
-    pub reads_complete: bool,
+    /// `tables` explains each statement that the server ran in this step. False: a table
+    /// can be missing, and what is not there is not a fact.
+    pub complete: bool,
+    /// The statements that `tables` does not explain, for the author: `DROP INDEX`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unexplained: Vec<String>,
 }
 
 /// A table that a step read or changed.
@@ -125,12 +128,15 @@ pub struct DbSeen {
 #[serde(default)]
 pub struct DbTable {
     /// `read`, `write` (insert, update, create, alter) or `delete` (delete, truncate, drop).
-    /// An UPDATE or a DELETE that matched no row gives none; a TRUNCATE or a DDL always does.
+    /// Also of a statement that matched no row, or that was rolled back.
     pub access: String,
     /// `orders`, or `schema.table` outside `public`: the names of the catalog, with
     /// no quotes. A sequence that a column owns is the table of the column.
     pub table: String,
     pub rows: u64,
+    /// The statement that writes or deletes ran, and found no row.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_row: bool,
 }
 
 /// What the worker under test did in one step: its start, or one run of a case.
@@ -229,6 +235,11 @@ pub trait Driver {
     /// After the cases of a function: no mock stays.
     fn clear_mocks(&mut self) -> impl Future<Output = Result<(), RunError>> + Send;
 
+    /// What the test databases saw after the last case.
+    fn databases_left(&mut self) -> impl Future<Output = Result<Vec<DbSeen>, RunError>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
     /// True when the engine refused a second client of the target.
     fn refused(&mut self) -> impl Future<Output = Result<bool, RunError>> + Send;
 
@@ -282,6 +293,9 @@ pub struct Observed {
     pub start: Started,
     pub catalog: IndexMap<String, Json>,
     pub runs: Vec<Recorded>,
+    /// See [`Driver::databases_left`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub databases_left: Vec<DbSeen>,
     pub refused: bool,
     /// The engine calls of the target that no step took (see [`Driver::engine_left`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -378,6 +392,10 @@ impl Driver for Replay {
 
     async fn clear_mocks(&mut self) -> Result<(), RunError> {
         Ok(())
+    }
+
+    async fn databases_left(&mut self) -> Result<Vec<DbSeen>, RunError> {
+        Ok(std::mem::take(&mut self.observed.databases_left))
     }
 
     async fn refused(&mut self) -> Result<bool, RunError> {
@@ -849,6 +867,26 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             add_seen(&mut into.seen, &data.seen, types);
         }
     }
+    // What the worker did after the last case can be of any function: a type on a line that ran
+    // explains it, else it is an ERROR of all of them, as at the start.
+    let left = Step {
+        databases: driver.databases_left().await?,
+        ..Step::default()
+    };
+    let ran: BTreeSet<usize> = functions
+        .values()
+        .flat_map(|function| &function.ran)
+        .chain(&start.ran)
+        .copied()
+        .collect();
+    let ran: Vec<usize> = ran.into_iter().collect();
+    let (judged, _) = judge(types, &ran, &seen_of(&left, &is_mine), None);
+    start.databases.add(types, &left.databases, &judged);
+    for (thing, by) in judged {
+        if by.is_empty() {
+            start.seen.entry(thing).or_default();
+        }
+    }
     // At the end, so a client that the worker made at a call counts too.
     start.refused = driver.refused().await?;
     for call in driver.engine_left() {
@@ -1236,9 +1274,11 @@ mod tests {
                 access: "delete".into(),
                 table: "orders".into(),
                 rows: 1,
+                no_row: false,
             }],
             statements: 3,
-            reads_complete: true,
+            complete: true,
+            unexplained: Vec::new(),
         };
         let step = Step {
             databases: vec![seen],
@@ -1247,7 +1287,7 @@ mod tests {
         let text = serde_json::to_string(&step).expect("JSON");
         assert_eq!(serde_json::from_str::<Step>(&text).expect("a step"), step);
         let old: DbSeen = serde_json::from_str("{}").expect("a recorded run");
-        assert!(!old.reads_complete);
+        assert!(!old.complete);
     }
 
     #[test]

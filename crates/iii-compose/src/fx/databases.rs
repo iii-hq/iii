@@ -8,17 +8,18 @@
 //!
 //! ```text
 //! a table that was read or changed   a type of the function explains it, else an ERROR (judge.rs)
-//! a table effect of the function     a case shows it: the database saw the same access. Else the
-//!                                    function is at most `declared`
-//! a step that is not complete        something with no type can be missing: the function is at most
-//!                                    `declared`, also with no table effect
+//! a table effect of the function     a case shows it: the database saw the same access, and a
+//!                                    write or a delete found a row. Else the function is at most
+//!                                    `declared`
+//! a step that is not complete        a statement ran, and the check cannot say what it did: the
+//!                                    function is at most `declared`, also with no table effect
 //! a statement with no table          `SELECT 1` touches no data: nothing to explain
 //! ```
 //!
 //! Only what the database saw counts. The check does not say what the function can do with
 //! another parameter, and it reads no SQL.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use indexmap::IndexMap;
 
@@ -34,29 +35,37 @@ type Address = (String, u16);
 pub struct Databases {
     /// The databases of the steps: a step has each one of the file.
     at: BTreeSet<Address>,
-    /// The ones that did not tell of each read of a step.
-    unsure: BTreeSet<Address>,
+    /// The ones with a step that is not complete, and the statements that nothing explains.
+    unsure: BTreeMap<Address, BTreeSet<String>>,
     /// The types whose access a database saw.
     shown: BTreeSet<usize>,
 }
+
+/// The most statements in one text for the author.
+const SHOWN: usize = 5;
 
 impl Databases {
     /// Adds a step: what each database saw, and its things with the types that explain them.
     pub fn add(&mut self, types: &[Found], seen: &[DbSeen], judged: &IndexMap<Thing, Vec<usize>>) {
         let address = |db: &DbSeen| (db.host.clone(), db.port);
-        let unsure: BTreeSet<Address> = seen
-            .iter()
-            .filter(|db| !db.reads_complete)
-            .map(address)
-            .collect();
+        let unsure: BTreeSet<Address> =
+            seen.iter().filter(|db| !db.complete).map(address).collect();
         for (thing, by) in judged {
             let Thing::Table {
-                access, host, port, ..
+                access,
+                table,
+                host,
+                port,
             } = thing
             else {
                 continue;
             };
-            if access == "read" && unsure.contains(&(host.clone(), *port)) {
+            let at = (host.clone(), *port);
+            let no_row = seen.iter().filter(|db| address(db) == at).any(|db| {
+                let mut tables = db.tables.iter();
+                tables.any(|t| t.no_row && (&t.access, &t.table) == (access, table))
+            });
+            if no_row || (access == "read" && unsure.contains(&at)) {
                 continue;
             }
             // A write explains the read of its own `WHERE`, and that read is not the write.
@@ -65,12 +74,18 @@ impl Databases {
             self.shown.extend(by.iter().copied().filter(same));
         }
         self.at.extend(seen.iter().map(address));
-        self.unsure.extend(unsure);
+        for db in seen.iter().filter(|db| !db.complete) {
+            let statements = self.unsure.entry(address(db)).or_default();
+            statements.extend(db.unexplained.iter().cloned());
+        }
     }
 
     pub fn merge(&mut self, other: &Databases) {
         self.at.extend(other.at.iter().cloned());
-        self.unsure.extend(other.unsure.iter().cloned());
+        for (at, statements) in &other.unsure {
+            let into = self.unsure.entry(at.clone()).or_default();
+            into.extend(statements.iter().cloned());
+        }
         self.shown.extend(&other.shown);
     }
 
@@ -82,12 +97,21 @@ impl Databases {
         tested.then(|| self.shown.contains(&t))
     }
 
-    /// Each database that did not tell of all that a step did, for the author. Such a step keeps
-    /// its function `declared`, whatever its types are.
+    /// Each database with a statement that nothing explains, for the author. It keeps the
+    /// function `declared`, whatever its types are.
     pub fn not_told(&self) -> impl Iterator<Item = String> {
-        self.unsure.iter().map(|(host, port)| {
+        self.unsure.iter().map(|((host, port), statements)| {
+            let mut list: Vec<&str> = statements.iter().map(String::as_str).collect();
+            let more = list.len().saturating_sub(SHOWN);
+            list.truncate(SHOWN);
+            let list = match (list.join(", "), more) {
+                (list, _) if list.is_empty() => String::new(),
+                (list, 0) => format!(" ({list})"),
+                (list, more) => format!(" ({list}, and {more} more)"),
+            };
             format!(
-                "the test database on {host}:{port} did not tell of each read: one with no type can be missing"
+                "the check cannot say what each statement did on the test database {host}:{port}{list}: \
+                 a table with no type can be missing"
             )
         })
     }
@@ -97,7 +121,7 @@ impl Databases {
     pub fn not_shown(&self, effect: &Obj) -> Option<String> {
         let at = address(effect).unwrap_or_default();
         let kind = kind_of(effect).unwrap_or_default();
-        if kind == "read" && self.unsure.contains(&at) {
+        if kind == "read" && self.unsure.contains_key(&at) {
             return None;
         }
         let table = effect.get("table").map(py_str).unwrap_or_default();

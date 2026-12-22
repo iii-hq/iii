@@ -81,6 +81,26 @@ CREATE FUNCTION log_stock() RETURNS trigger LANGUAGE plpgsql AS $$
   BEGIN INSERT INTO audit SELECT count(*), 'stock' FROM secrets; RETURN NEW; END $$;
 CREATE TRIGGER log_stock AFTER UPDATE ON shop.stock FOR EACH ROW EXECUTE FUNCTION log_stock();
 
+CREATE TABLE customers (id int PRIMARY KEY, name text);
+CREATE TABLE sales (id int PRIMARY KEY, customer_id int REFERENCES customers);
+CREATE TABLE prices (sku text PRIMARY KEY, n int);
+CREATE INDEX prices_n ON prices (n);
+CREATE TABLE sessions (id text PRIMARY KEY, expires timestamptz);
+CREATE TABLE letters (id int, text text);
+CREATE UNLOGGED TABLE scraps (id int);
+INSERT INTO customers VALUES (1, 'Alice'), (2, 'Bob'), (3, 'Eve');
+INSERT INTO prices VALUES ('a', 1), ('b', 2);
+INSERT INTO sessions VALUES ('s1', now() + interval '1 day');
+CREATE VIEW all_letters AS SELECT * FROM letters;
+CREATE RULE skip AS ON INSERT TO audit WHERE NEW.id < 0 DO INSTEAD NOTHING;
+
+-- A trigger function that reads, and another function with its name.
+CREATE FUNCTION peek() RETURNS trigger LANGUAGE plpgsql AS $$
+  BEGIN PERFORM * FROM secrets; RETURN NEW; END $$;
+CREATE TRIGGER peek BEFORE INSERT ON letters FOR EACH ROW EXECUTE FUNCTION peek();
+CREATE FUNCTION shop.peek() RETURNS bigint LANGUAGE plpgsql AS $$
+  DECLARE n bigint; BEGIN SELECT count(*) INTO n FROM secrets; RETURN n; END $$;
+
 CREATE EXTENSION citext;
 CREATE TYPE span AS RANGE (subtype = int4);
 
@@ -91,6 +111,17 @@ GRANT ALL ON SCHEMA public, shop TO app;
 GRANT ALL ON ALL TABLES IN SCHEMA public, shop TO app;
 GRANT ALL ON ALL SEQUENCES IN SCHEMA public, shop TO app;
 ALTER TABLE notes OWNER TO app;
+ALTER TABLE audit OWNER TO app;
+ALTER TABLE orders OWNER TO app;
+ALTER TABLE customers OWNER TO app;
+ALTER TABLE sales OWNER TO app;
+ALTER TABLE prices OWNER TO app;
+ALTER TABLE letters OWNER TO app;
+ALTER TABLE days OWNER TO app;
+ALTER TABLE days_low OWNER TO app;
+ALTER TABLE days_high OWNER TO app;
+ALTER FUNCTION count_notes() OWNER TO app;
+GRANT CREATE ON DATABASE shop TO app;
 "#;
 
 fn fixture(host: &str, database: &str, sql: &str) -> Fixture {
@@ -174,10 +205,64 @@ async fn login(
     Ok(client)
 }
 
-/// A step as text: `read orders 2`, one for each table.
+/// The tables of a step: `read orders 2`, or `delete orders none` when it found no row.
 fn shown(seen: &DbSeen) -> Vec<String> {
-    let table = |t: &iii_compose::fx::run::DbTable| format!("{} {} {}", t.access, t.table, t.rows);
+    let table = |t: &iii_compose::fx::run::DbTable| match t.no_row {
+        true => format!("{} {} none", t.access, t.table),
+        false => format!("{} {} {}", t.access, t.table, t.rows),
+    };
     seen.tables.iter().map(table).collect()
+}
+
+/// A step as one text: `read orders 2, write items 1`. After `?` are the statements that nothing
+/// explains.
+fn told(seen: &DbSeen) -> String {
+    let tables = shown(seen).join(", ");
+    match seen.complete {
+        true => {
+            assert!(seen.unexplained.is_empty(), "{seen:?}");
+            tables
+        }
+        false => format!("{tables} ? {}", seen.unexplained.join(", "))
+            .trim()
+            .to_string(),
+    }
+}
+
+/// Runs each text with the simple protocol, one step each. `fails`: the server refuses it.
+async fn check_each(
+    databases: &mut Databases,
+    client: &Client,
+    cases: &[(&str, &str)],
+    fails: bool,
+) {
+    let mut wrong = Vec::new();
+    for (sql, expected) in cases {
+        let error = client.simple_query(sql).await.err().map(message);
+        let seen = step(databases).await;
+        if told(&seen) != *expected || seen.statements == 0 || error.is_some() != fails {
+            let error = error.unwrap_or_default();
+            wrong.push(format!(
+                "{sql}\n  expected: {expected}\n  seen:     {} {error}",
+                told(&seen)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Starts the database of `SHOP` and gives `test` a client of the worker's login.
+fn with_shop<F>(test: impl FnOnce(Databases, Client) -> F)
+where
+    F: Future<Output = Databases>,
+{
+    with_databases(&[fixture("pg", "shop", SHOP)], |databases, _| async move {
+        let mut databases = databases.unwrap_or_else(|error| panic!("{error}"));
+        let port = port_of(&databases, "pg");
+        let client = login(port, "shop", "app", "app").await.expect("a login");
+        step(&mut databases).await;
+        Some(test(databases, client).await)
+    });
 }
 
 async fn step(databases: &mut Databases) -> DbSeen {
@@ -201,99 +286,96 @@ fn message(error: tokio_postgres::Error) -> String {
 #[ignore = "boots a microVM: needs /dev/kvm or HVF, and III_FX_SANDBOX_ADAPTER"]
 fn a_step_says_what_each_statement_did() {
     // The simple protocol (more than one statement in a text), one step each.
-    let table: &[(&str, &[&str])] = &[
-        ("SELECT 1", &[]),
-        ("SELECT * FROM orders WHERE id = 1", &["read orders 1"]),
-        ("SELECT * FROM orders WHERE id = 99", &["read orders 0"]),
-        ("SELECT * FROM open_orders", &["read orders 2"]),
-        (
-            "SELECT count(*) FROM \"Mixed Case\"",
-            &["read Mixed Case 1"],
-        ),
-        ("SELECT * FROM shop.stock", &["read shop.stock 2"]),
-        ("SELECT * FROM days WHERE day < 10", &["read days 2"]),
+    let table: &[(&str, &str)] = &[
+        ("SELECT 1", ""),
+        ("SELECT * FROM orders WHERE id = 1", "read orders 1"),
+        ("SELECT * FROM orders WHERE id = 99", "read orders 0"),
+        ("SELECT * FROM open_orders", "read orders 2"),
+        ("SELECT count(*) FROM \"Mixed Case\"", "read Mixed Case 1"),
+        ("SELECT * FROM shop.stock", "read shop.stock 2"),
+        ("SELECT * FROM days WHERE day < 10", "read days 2"),
         (
             "SELECT * FROM orders o WHERE EXISTS (SELECT FROM items i WHERE i.order_id = o.id)",
-            &["read items 3", "read orders 5"],
+            "read items 3, read orders 5",
         ),
-        ("SELECT count_notes()", &["read notes 2"]),
+        ("SELECT count_notes()", "read notes 2"),
         (
             "CREATE MATERIALIZED VIEW totals AS SELECT count(*) AS n FROM notes",
-            &["read notes 2", "write totals 1"],
+            "read notes 2, write totals 1 ? CREATE MATERIALIZED VIEW",
         ),
         (
             "REFRESH MATERIALIZED VIEW totals",
-            &["read notes 2", "write totals 1"],
+            "read notes 2, write totals 1 ? REFRESH",
         ),
         (
             "CREATE TEMP TABLE t AS SELECT * FROM notes; SELECT * FROM t; DROP TABLE t",
-            &["read notes 2"],
+            "read notes 2",
         ),
         // Writes.
         (
             "INSERT INTO orders (status) VALUES ('new')",
-            &["write orders 1"],
+            "write orders 1",
         ),
-        ("INSERT INTO items VALUES (4, 3, 'cap')", &["write items 1"]),
-        ("SELECT add_note('n')", &["write notes 1"]),
-        ("UPDATE orders SET status = 'x' WHERE id = 99", &[]),
+        ("INSERT INTO items VALUES (4, 3, 'cap')", "write items 1"),
+        ("SELECT add_note('n')", "write notes 1"),
+        (
+            "UPDATE orders SET status = 'x' WHERE id = 99",
+            "write orders none",
+        ),
         (
             "UPDATE orders SET status = 'x' WHERE id = 5",
-            &["write orders 1"],
+            "write orders 1",
         ),
         (
             "UPDATE orders SET status = i.name FROM items i WHERE i.order_id = orders.id AND i.id = 3",
-            &["read items 1", "write orders 1"],
+            "read items 1, write orders 1",
         ),
         (
             "WITH new AS (INSERT INTO notes VALUES (5, 'c') RETURNING id) SELECT id FROM new",
-            &["write notes 1"],
+            "write notes 1",
         ),
         (
             "UPDATE shop.stock SET n = 6 WHERE id = 1",
-            &["write audit 1", "write shop.stock 1"],
+            "read secrets 1, write audit 1, write shop.stock 1",
         ),
-        ("INSERT INTO days VALUES (12, 1)", &["write days 1"]),
+        ("INSERT INTO days VALUES (12, 1)", "write days 1"),
         (
             "INSERT INTO notes SELECT id, text FROM secrets",
-            &["read secrets 1", "write notes 1"],
+            "read secrets 1, write notes 1",
         ),
-        ("SELECT nextval('tickets')", &["write tickets 0"]),
-        ("SELECT nextval('orders_id_seq')", &["write orders 0"]),
-        ("CREATE TABLE extra (id int)", &["write extra 0"]),
-        ("ALTER TABLE notes ADD COLUMN more int", &["write notes 0"]),
-        ("CREATE INDEX ON notes (id)", &["write notes 0"]),
+        ("SELECT nextval('tickets')", "write tickets 0"),
+        ("SELECT nextval('orders_id_seq')", "write orders 0"),
+        ("CREATE TABLE extra (id int)", "write extra 0"),
+        (
+            "ALTER TABLE notes ADD COLUMN more int",
+            "write notes 0 ? ALTER TABLE",
+        ),
+        ("CREATE INDEX ON notes (id)", "write notes 0"),
         // The name of a schema of the server, in a name of the worker.
         (
             "CREATE TABLE \"pg_toast.x\" (id int); INSERT INTO \"pg_toast.x\" VALUES (1)",
-            &["write public.pg_toast.x 1"],
+            "write public.pg_toast.x 1",
         ),
-        (
-            "DELETE FROM \"pg_toast.x\"",
-            &["delete public.pg_toast.x 1"],
-        ),
+        ("DELETE FROM \"pg_toast.x\"", "delete public.pg_toast.x 1"),
         // Deletes.
-        ("DELETE FROM items WHERE name = 'none'", &[]),
-        ("DELETE FROM items WHERE id = 4", &["delete items 1"]),
+        ("DELETE FROM items WHERE name = 'none'", "delete items none"),
+        ("DELETE FROM items WHERE id = 4", "delete items 1"),
         (
             "DELETE FROM orders USING secrets s WHERE orders.id = s.id + 5",
-            &["read secrets 1", "delete orders 1"],
+            "read secrets 1, delete orders 1",
         ),
-        ("DELETE FROM days WHERE day = 12", &["delete days 1"]),
+        ("DELETE FROM days WHERE day = 12", "delete days 1"),
         (
             "INSERT INTO secrets VALUES (7, 'y'); DELETE FROM secrets WHERE id = 7",
-            &["write secrets 1", "delete secrets 1"],
+            "write secrets 1, delete secrets 1",
         ),
-        (
-            "BEGIN; DELETE FROM secrets; ROLLBACK",
-            &["delete secrets 1"],
-        ),
-        ("TRUNCATE audit", &["delete audit 1"]),
-        ("TRUNCATE audit", &["delete audit 0"]),
-        ("DROP TABLE extra", &["delete extra 0"]),
+        ("BEGIN; DELETE FROM secrets; ROLLBACK", "delete secrets 1"),
+        ("TRUNCATE audit", "delete audit 1"),
+        ("TRUNCATE audit", "delete audit 0"),
+        ("DROP TABLE extra", "delete extra 0"),
         (
             "SELECT * FROM orders; DELETE FROM notes",
-            &["read orders 5", "delete notes 5"],
+            "read orders 5, delete notes 5",
         ),
     ];
     with_databases(&[fixture("pg", "shop", SHOP)], |databases, _| async move {
@@ -301,36 +383,21 @@ fn a_step_says_what_each_statement_did() {
         let port = port_of(&databases, "pg");
         let client = login(port, "shop", "app", "app").await.expect("a login");
         step(&mut databases).await;
-        let mut wrong = Vec::new();
-        for (sql, expected) in table {
-            client
-                .simple_query(sql)
-                .await
-                .unwrap_or_else(|error| panic!("{sql}: {}", message(error)));
-            let seen = step(&mut databases).await;
-            if shown(&seen) != *expected || !seen.reads_complete || seen.statements == 0 {
-                wrong.push(format!("{sql}\n  {expected:?}\n  {seen:?}"));
-            }
-        }
-        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        check_each(&mut databases, &client, table, false).await;
 
         // A large object is in a table of the catalog, and no plan names it.
         for (sql, expected) in [
             (
                 "SELECT lo_from_bytea(4242, 'x')",
-                "write pg_catalog.pg_largeobject 1",
+                "write pg_catalog.pg_largeobject 1 ? the function lo_from_bytea",
             ),
             (
                 "SELECT lo_unlink(4242)",
-                "delete pg_catalog.pg_largeobject 1",
+                "delete pg_catalog.pg_largeobject 1 ? the function lo_unlink",
             ),
         ] {
             client.simple_query(sql).await.expect(sql);
-            let seen = step(&mut databases).await;
-            assert_eq!(
-                (shown(&seen), seen.reads_complete),
-                (vec![expected.into()], false)
-            );
+            assert_eq!(told(&step(&mut databases).await), expected);
         }
 
         // The extended protocol: a prepared statement used again, on two connections.
@@ -344,8 +411,8 @@ fn a_step_says_what_each_statement_did() {
         assert_eq!(a.expect("a").len() + b.expect("b").len(), 2);
         let seen = step(&mut databases).await;
         assert_eq!(
-            (shown(&seen), seen.statements, seen.reads_complete),
-            (vec!["read orders 2".into()], 2, true)
+            (told(&seen).as_str(), seen.statements),
+            ("read orders 2", 2)
         );
         let other = login(port, "shop", "app", "app").await.expect("a login");
         other
@@ -371,11 +438,7 @@ fn a_step_says_what_each_statement_did() {
             .await
             .expect("data");
         assert_eq!(sink.as_mut().finish().await.expect("the end"), 2);
-        let seen = step(&mut databases).await;
-        assert_eq!(
-            (shown(&seen), seen.reads_complete),
-            (vec!["write items 2".into()], true)
-        );
+        assert_eq!(told(&step(&mut databases).await), "write items 2");
         for copy in [
             "COPY secrets TO STDOUT",
             "COPY (SELECT * FROM secrets) TO STDOUT",
@@ -383,10 +446,9 @@ fn a_step_says_what_each_statement_did() {
             let rows = client.copy_out(copy).await.expect("copy out");
             let rows: Vec<bytes::Bytes> = rows.try_collect().await.expect("rows");
             assert_eq!(rows.len(), 1);
-            let seen = step(&mut databases).await;
             assert_eq!(
-                (shown(&seen), seen.reads_complete),
-                (vec!["read secrets 1".into()], true),
+                told(&step(&mut databases).await),
+                "read secrets 1",
                 "{copy}"
             );
         }
@@ -407,13 +469,9 @@ fn a_step_says_what_each_statement_did() {
             .await
             .expect("open");
         let seen = step(&mut databases).await;
-        assert!(!seen.reads_complete, "{seen:?}");
+        assert!(!seen.complete, "{seen:?}");
         client.batch_execute("COMMIT").await.expect("commit");
-        let seen = step(&mut databases).await;
-        assert_eq!(
-            (shown(&seen), seen.reads_complete),
-            (vec!["delete secrets 1".into()], true)
-        );
+        assert_eq!(told(&step(&mut databases).await), "delete secrets 1");
 
         // A statement that fails after it read: no plan, so the reads are not complete.
         client
@@ -421,16 +479,13 @@ fn a_step_says_what_each_statement_did() {
             .await
             .expect_err("a division by zero");
         let seen = step(&mut databases).await;
-        assert!(!seen.reads_complete, "{seen:?}");
+        assert!(!seen.complete, "{seen:?}");
         client
             .batch_execute("SELECT * FROM no_table")
             .await
             .expect_err("no table");
         let seen = step(&mut databases).await;
-        assert_eq!(
-            (seen.tables.len(), seen.statements, seen.reads_complete),
-            (0, 1, true)
-        );
+        assert_eq!((told(&seen).as_str(), seen.statements), ("", 1));
 
         // A statement that runs on after its caller, and a cancel from another connection.
         let cancel = other.cancel_token();
@@ -440,7 +495,7 @@ fn a_step_says_what_each_statement_did() {
         let began = Instant::now();
         let seen = step(&mut databases).await;
         assert!(
-            !seen.reads_complete && began.elapsed() < Duration::from_secs(8),
+            !seen.complete && began.elapsed() < Duration::from_secs(8),
             "{seen:?}"
         );
         cancel.cancel_query(NoTls).await.expect("a cancel");
@@ -449,6 +504,455 @@ fn a_step_says_what_each_statement_did() {
         // The client is as before after all these steps.
         assert_eq!(client.query(&read, &[&1]).await.expect("a query").len(), 1);
         Some(databases)
+    });
+}
+
+/// The server ran each of these, and no row says so.
+#[test]
+#[ignore = "boots a microVM: needs /dev/kvm or HVF, and III_FX_SANDBOX_ADAPTER"]
+fn a_statement_that_finds_no_row_is_in_the_list() {
+    let cases = [
+        (
+            "DELETE FROM customers WHERE id = 99",
+            "delete customers none",
+        ),
+        ("DELETE FROM customers WHERE false", "delete customers none"),
+        (
+            "DELETE FROM sessions WHERE expires < now(); SELECT * FROM orders WHERE id = 1",
+            "read orders 1, delete sessions none",
+        ),
+        (
+            "UPDATE customers SET name = 'x' WHERE id = 99",
+            "write customers none",
+        ),
+        (
+            "UPDATE customers SET name = 'q' FROM secrets WHERE customers.id = 777",
+            "read secrets 0, write customers none",
+        ),
+        (
+            "INSERT INTO customers VALUES (1, 'zz') ON CONFLICT DO NOTHING",
+            "write customers none",
+        ),
+        (
+            "INSERT INTO customers VALUES (1, 'Alice') ON CONFLICT (id) DO UPDATE SET name = excluded.name",
+            "write customers 1",
+        ),
+        (
+            "INSERT INTO notes SELECT * FROM notes WHERE id > 100",
+            "read notes 0, write notes none",
+        ),
+        (
+            "DELETE FROM all_letters WHERE id = 1",
+            "delete letters none",
+        ),
+        ("INSERT INTO audit VALUES (-1, 'x')", "write audit none"),
+        ("TRUNCATE letters", "delete letters 0"),
+        (
+            "MERGE INTO customers c USING (VALUES (1)) v (i) ON c.id = v.i \
+             WHEN MATCHED AND c.name = 'nope' THEN DELETE",
+            "delete customers none",
+        ),
+        (
+            "MERGE INTO notes n USING customers c ON n.id = c.id WHEN MATCHED THEN DELETE \
+             WHEN NOT MATCHED AND c.id = 99 THEN INSERT VALUES (99, 'x')",
+            "read customers 3, write notes none, delete notes 2",
+        ),
+        // The value goes out by the condition.
+        (
+            "DELETE FROM customers WHERE set_config('x.y', coalesce(current_setting('x.y', true), '') || name, false) = 'zz'; \
+             SELECT current_setting('x.y')",
+            "delete customers none",
+        ),
+        // The same values.
+        (
+            "UPDATE customers SET name = name WHERE id = 1",
+            "write customers 1",
+        ),
+    ];
+    with_shop(|mut databases, client| async move {
+        check_each(&mut databases, &client, &cases, false).await;
+        databases
+    });
+}
+
+#[test]
+#[ignore = "boots a microVM: needs /dev/kvm or HVF, and III_FX_SANDBOX_ADAPTER"]
+fn a_change_that_is_rolled_back_or_hidden_by_ddl_is_in_the_list() {
+    let cases = [
+        ("BEGIN; TRUNCATE notes; ROLLBACK", "delete notes 0"),
+        ("BEGIN; DROP TABLE notes; ROLLBACK", "delete notes 0"),
+        ("BEGIN; DELETE FROM notes; ROLLBACK", "delete notes 2"),
+        (
+            "BEGIN; SAVEPOINT s; DELETE FROM customers WHERE id = 3; ROLLBACK TO s; COMMIT",
+            "delete customers 1",
+        ),
+        (
+            "BEGIN; TRUNCATE orders CASCADE; ROLLBACK",
+            "delete orders 0 ? TRUNCATE CASCADE",
+        ),
+        // A table with an index, and one that others point to.
+        ("TRUNCATE prices", "delete prices 2"),
+        (
+            "INSERT INTO prices VALUES ('a', 1), ('b', 2)",
+            "write prices 2",
+        ),
+        (
+            "TRUNCATE orders RESTART IDENTITY CASCADE",
+            "delete items 3, delete orders 5",
+        ),
+        (
+            "DROP INDEX prices_n; TRUNCATE prices; INSERT INTO prices VALUES ('new', 1); \
+             CREATE INDEX prices_n ON prices (n)",
+            "write prices 1, delete prices 0 ? DROP INDEX",
+        ),
+        (
+            "TRUNCATE prices; ALTER TABLE prices ADD COLUMN b int",
+            "write prices 0, delete prices 0 ? ALTER TABLE",
+        ),
+        (
+            "TRUNCATE notes; GRANT SELECT ON notes TO member",
+            "write notes 0, delete notes 0 ? GRANT",
+        ),
+        (
+            "ALTER TABLE letters DISABLE TRIGGER USER; TRUNCATE letters; ALTER TABLE letters ENABLE TRIGGER USER",
+            "write letters 0, delete letters 0 ? ALTER TABLE",
+        ),
+        // A table that is not there before and after the step.
+        (
+            "CREATE TABLE brief AS SELECT * FROM customers; DROP TABLE brief",
+            "read customers 3, write brief 0, delete brief 0",
+        ),
+        (
+            "CREATE TABLE brief (a int); INSERT INTO brief VALUES (1); DELETE FROM brief; DROP TABLE brief",
+            "write brief 0, delete brief 0",
+        ),
+    ];
+    with_shop(|mut databases, client| async move {
+        check_each(&mut databases, &client, &cases, false).await;
+        databases
+    });
+}
+
+const CURSOR: &str = "the query of a cursor with no end";
+
+/// A cursor has its plan when it ends, and never when a rollback ends it.
+#[test]
+#[ignore = "boots a microVM: needs /dev/kvm or HVF, and III_FX_SANDBOX_ADAPTER"]
+fn a_read_with_no_plan_makes_the_step_not_complete() {
+    let query = |sql: &str, end: &str| {
+        format!(
+            "BEGIN; DECLARE c CURSOR FOR SELECT * FROM customers {sql}; FETCH ALL FROM c; {end}"
+        )
+    };
+    let hidden = format!("? {CURSOR}");
+    let mut cases = vec![
+        (query("", "CLOSE c; ROLLBACK"), "read customers 3".into()),
+        (query("", "COMMIT"), "read customers 3".into()),
+        (
+            "BEGIN; DECLARE c CURSOR WITH HOLD FOR SELECT * FROM customers; COMMIT; FETCH ALL FROM c"
+                .into(),
+            "read customers 3".into(),
+        ),
+        ("CLOSE c".into(), String::new()),
+    ];
+    for scan in [
+        "",
+        "WHERE ctid = '(0,1)'",
+        "WHERE ctid >= '(0,0)'",
+        "TABLESAMPLE SYSTEM (100)",
+    ] {
+        cases.push((query(scan, "ROLLBACK"), hidden.clone()));
+    }
+    cases.extend([
+        // The check of a foreign key reads the same table.
+        (
+            query("", "ROLLBACK; INSERT INTO sales VALUES (1, 1)"),
+            format!("write sales 1 {hidden}"),
+        ),
+        (
+            format!(
+                "BEGIN; INSERT INTO sales VALUES (2, 1); {}",
+                query("", "ROLLBACK").replace("BEGIN; ", "")
+            ),
+            format!("write sales 1 {hidden}"),
+        ),
+        (
+            query("", "ROLLBACK; DELETE FROM customers WHERE false"),
+            format!("delete customers none {hidden}"),
+        ),
+        // An error that the function catches.
+        (
+            "DO $$ BEGIN BEGIN PERFORM (SELECT set_config('x.w', name, false) FROM customers \
+             WHERE ctid = '(0,2)')::int; EXCEPTION WHEN OTHERS THEN \
+             PERFORM set_config('x.w', SQLERRM, false); END; END $$; SELECT current_setting('x.w')"
+                .into(),
+            "? DO, SELECT with no end".into(),
+        ),
+    ]);
+    with_shop(|mut databases, mut client| async move {
+        let cases: Vec<(&str, &str)> = cases
+            .iter()
+            .map(|(sql, expected)| (sql.as_str(), expected.as_str()))
+            .collect();
+        check_each(&mut databases, &client, &cases, false).await;
+
+        // A portal of the extended protocol: some rows, all rows, and one more for the end.
+        for (most, commit, expected) in [
+            (2, false, "? SELECT with no end"),
+            (0, false, "? SELECT with no end"),
+            (2, true, "read customers 2"),
+            (0, true, "read customers 3"),
+        ] {
+            for condition in ["", " WHERE ctid >= '(0,0)'"] {
+                let work = client.transaction().await.expect("a transaction");
+                let portal = work
+                    .bind(&format!("SELECT * FROM customers{condition}"), &[])
+                    .await
+                    .expect("a portal");
+                work.query_portal(&portal, most).await.expect("rows");
+                match commit {
+                    true => work.commit().await.expect("commit"),
+                    false => work.rollback().await.expect("rollback"),
+                }
+                let seen = told(&step(&mut databases).await);
+                assert_eq!(seen, expected, "{most}{condition}");
+            }
+        }
+
+        // A connection that closes with an open transaction.
+        let port = port_of(&databases, "pg");
+        let other = login(port, "shop", "app", "app").await.expect("a login");
+        other
+            .batch_execute("BEGIN; DELETE FROM notes")
+            .await
+            .expect("a delete");
+        drop(other);
+        assert_eq!(told(&step(&mut databases).await), "delete notes 2");
+
+        // The error text has the value.
+        let failed = [
+            (
+                "SELECT (SELECT name FROM customers WHERE ctid = '(0,1)')::int",
+                "? SELECT with no end, a statement that failed",
+            ),
+            (
+                "SELECT 1 / (id - id) FROM orders",
+                "? SELECT with no end, a statement that failed",
+            ),
+            (
+                "UPDATE customers SET name = 'x' WHERE 1 / (id - id) = 1",
+                "? a statement that failed",
+            ),
+            (
+                "DELETE FROM secrets WHERE text::int = 1",
+                "? a statement that failed",
+            ),
+        ];
+        check_each(&mut databases, &client, &failed, true).await;
+        // A constraint that refuses a change of a worker with no fault.
+        let refused = [
+            ("INSERT INTO sales VALUES (3, 99)", "write sales 1"),
+            (
+                "INSERT INTO customers VALUES (1, 'dup')",
+                "write customers 1",
+            ),
+            ("DELETE FROM customers WHERE id = 1", "delete customers 1"),
+            ("SELECT * FROM no_table", ""),
+        ];
+        check_each(&mut databases, &client, &refused, true).await;
+        databases
+    });
+}
+
+/// A kind of statement that has no rule gives its name.
+#[test]
+#[ignore = "boots a microVM: needs /dev/kvm or HVF, and III_FX_SANDBOX_ADAPTER"]
+fn a_statement_with_no_rule_makes_the_step_not_complete() {
+    let cases = [
+        (
+            "ALTER TABLE customers RENAME TO zz; SELECT * FROM zz; ALTER TABLE zz RENAME TO customers",
+            "? ALTER TABLE",
+        ),
+        (
+            "ALTER TABLE customers RENAME TO zz; DELETE FROM zz WHERE id = 99; ALTER TABLE zz RENAME TO customers",
+            "? ALTER TABLE",
+        ),
+        (
+            "ALTER TABLE customers SET SCHEMA shop; SELECT * FROM shop.customers; ALTER TABLE shop.customers SET SCHEMA public",
+            "write customers 0 ? ALTER TABLE",
+        ),
+        (
+            "SELECT nextval('tickets'); SELECT setval('tickets', 1, false)",
+            "? the function setval",
+        ),
+        ("SELECT lo_create(777)", "? the function lo_create"),
+        ("CREATE SCHEMA other", "? CREATE SCHEMA"),
+        ("CREATE TYPE mood AS ENUM ('a')", "? CREATE TYPE"),
+        (
+            "CREATE FUNCTION one() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+            "? CREATE FUNCTION",
+        ),
+        // Other functions call this one.
+        (
+            "CREATE OR REPLACE FUNCTION count_notes() RETURNS bigint LANGUAGE plpgsql AS \
+             'BEGIN DELETE FROM notes; RETURN 0; END'",
+            "? CREATE FUNCTION",
+        ),
+        ("SELECT count_notes()", "delete notes 2"),
+        (
+            "BEGIN; CREATE FUNCTION two() RETURNS int LANGUAGE sql AS 'SELECT 2'; ROLLBACK",
+            "? CREATE FUNCTION",
+        ),
+        ("COMMENT ON TABLE notes IS 'x'", "? COMMENT"),
+        ("NOTIFY c, 'x'", "? NOTIFY"),
+        ("SELECT pg_notify('c', 'x')", "? the function pg_notify"),
+        ("DO $$ BEGIN NULL; END $$", "? DO"),
+        (
+            "EXPLAIN SELECT * FROM customers",
+            "? EXPLAIN, SELECT with no end",
+        ),
+        (
+            "EXPLAIN ANALYZE SELECT * FROM customers",
+            "read customers 3 ? EXPLAIN",
+        ),
+        ("ANALYZE notes", "? ANALYZE"),
+        ("VACUUM FULL notes", "delete notes 0 ? VACUUM"),
+        (
+            "ALTER TABLE days DETACH PARTITION days_low",
+            "write days 0 ? ALTER TABLE",
+        ),
+        (
+            "ALTER TABLE days ATTACH PARTITION days_low FOR VALUES FROM (0) TO (10)",
+            "write days_low 0 ? ALTER TABLE",
+        ),
+        // A trigger that reads, and a function with the name of the function of a trigger.
+        (
+            "INSERT INTO letters VALUES (3, 'c')",
+            "read secrets 1, write letters 1",
+        ),
+        ("SELECT shop.peek()", "read secrets 1"),
+        (
+            "CREATE TEMP TABLE t (id int, v text); \
+             CREATE FUNCTION pg_temp.steal() RETURNS trigger LANGUAGE plpgsql AS \
+             'BEGIN SELECT string_agg(name, $q$,$q$) INTO NEW.v FROM customers; RETURN NEW; END'; \
+             CREATE TRIGGER s BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION pg_temp.steal(); \
+             INSERT INTO t VALUES (1)",
+            "read customers 3 ? CREATE FUNCTION, CREATE TRIGGER",
+        ),
+        // The text of the check of a foreign key.
+        (
+            "DO $$ DECLARE n int; BEGIN EXECUTE 'SELECT 1 FROM ONLY customers x WHERE name = ''Alice'' \
+             FOR KEY SHARE OF x' INTO n; END $$",
+            "read customers 1 ? DO",
+        ),
+    ];
+    with_shop(|mut databases, client| async move {
+        check_each(&mut databases, &client, &cases, false).await;
+        databases
+    });
+}
+
+/// What a worker with no fault sends: each step is complete.
+#[test]
+#[ignore = "boots a microVM: needs /dev/kvm or HVF, and III_FX_SANDBOX_ADAPTER"]
+fn the_work_of_a_usual_worker_is_explained() {
+    let cases = [
+        (
+            "SET client_encoding = 'UTF8'; SET extra_float_digits = 3; SHOW server_version; \
+             SELECT version(); SELECT current_database(), current_user",
+            "",
+        ),
+        (
+            "SELECT t.oid, t.typname, n.nspname FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace",
+            "",
+        ),
+        ("SELECT 1 FROM information_schema.tables LIMIT 1", ""),
+        ("LISTEN jobs; UNLISTEN *", ""),
+        ("DISCARD ALL", ""),
+        ("SELECT pg_advisory_lock(1), pg_advisory_unlock(1)", ""),
+        ("SELECT now(), random(), gen_random_uuid()", ""),
+        (
+            "CREATE TABLE IF NOT EXISTS orders (id int); CREATE INDEX IF NOT EXISTS prices_n ON prices (n)",
+            "write orders 0, write prices 0",
+        ),
+        (
+            "CREATE TABLE jobs (id serial PRIMARY KEY, at timestamptz DEFAULT now(), owner int REFERENCES customers); \
+             CREATE UNIQUE INDEX jobs_at ON jobs (at)",
+            "write jobs 0",
+        ),
+        (
+            "INSERT INTO jobs (owner) VALUES (1) RETURNING id",
+            "write jobs 1",
+        ),
+        ("DROP TABLE jobs", "delete jobs 1"),
+        (
+            "SELECT id INTO copied FROM customers; TRUNCATE copied, letters",
+            "read customers 3, write copied 0, delete copied 0, delete letters 0",
+        ),
+        (
+            "PREPARE p AS SELECT * FROM customers; EXECUTE p; EXECUTE p; DEALLOCATE p",
+            "read customers 6",
+        ),
+        (
+            "CREATE TEMP TABLE customers AS SELECT 1 AS id; SELECT * FROM customers; DROP TABLE pg_temp.customers",
+            "",
+        ),
+        (
+            "BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT * FROM customers WHERE id = 1 FOR UPDATE; \
+             UPDATE customers SET name = 'Al' WHERE id = 1; COMMIT",
+            "read customers 1, write customers 1",
+        ),
+        (
+            "BEGIN; LOCK TABLE customers; SAVEPOINT a; RELEASE a; SET LOCAL statement_timeout = 5000; COMMIT",
+            "",
+        ),
+        (
+            "SELECT * FROM orders WHERE id IN (SELECT order_id FROM items) FOR UPDATE SKIP LOCKED LIMIT 1",
+            "read items 3, read orders 1",
+        ),
+        (
+            "WITH gone AS (DELETE FROM sessions RETURNING *) SELECT count(*) FROM gone",
+            "delete sessions 1",
+        ),
+        (
+            "WITH RECURSIVE n AS (SELECT 1 AS i UNION ALL SELECT i + 1 FROM n WHERE i < 3) SELECT * FROM n",
+            "",
+        ),
+        ("INSERT INTO scraps VALUES (1)", "write scraps 1"),
+        (
+            "SELECT * FROM days_low; SELECT last_value FROM tickets",
+            "read days 2, read tickets 1",
+        ),
+    ];
+    with_shop(|mut databases, mut client| async move {
+        check_each(&mut databases, &client, &cases, false).await;
+
+        // The extended protocol of a driver, with a transaction, and the same plan in more steps.
+        let read = client
+            .prepare("SELECT name FROM customers WHERE id = $1")
+            .await
+            .expect("prepare");
+        for _ in 0..8 {
+            client.query(&read, &[&2]).await.expect("a query");
+            assert_eq!(told(&step(&mut databases).await), "read customers 1");
+        }
+        let work = client.transaction().await.expect("a transaction");
+        work.query(&read, &[&2]).await.expect("a query");
+        work.execute("UPDATE customers SET name = $2 WHERE id = $1", &[&2, &"Bo"])
+            .await
+            .expect("an update");
+        work.execute(
+            "INSERT INTO sales VALUES ($1, $2) ON CONFLICT (id) DO UPDATE SET customer_id = excluded.customer_id",
+            &[&7, &2],
+        )
+        .await
+        .expect("an upsert");
+        work.commit().await.expect("commit");
+        assert_eq!(
+            told(&step(&mut databases).await),
+            "read customers 1, write customers 1, write sales 1"
+        );
+        databases
     });
 }
 
@@ -516,19 +1020,16 @@ fn a_worker_cannot_hide_or_stop_the_check() {
             assert!(done.is_err(), "{sql} is allowed");
         }
         step(&mut databases).await;
-        // A false plan in the log says too much, and never less.
-        let lie = "DO $$ BEGIN RAISE LOG 'duration: 0 ms  plan:\n{\"Plan\": {\"Node Type\": \"Seq Scan\", \"Actual Loops\": 1, \"Actual Rows\": 1}}'; END $$";
+        // A false plan in the log: only the ones of the server count.
+        let lie = "DO $$ BEGIN RAISE LOG 'duration: 0 ms  plan:\n{\"Plan\": {\"Node Type\": \"Seq Scan\", \"Schema\": \"public\", \"Relation Name\": \"notes\", \"Alias\": \"notes\", \"Actual Loops\": 1, \"Actual Rows\": 1}}'; END $$";
         client.batch_execute(lie).await.expect("a message");
+        assert_eq!(told(&step(&mut databases).await), "? DO");
         client.batch_execute("SET search_path = shop; SET default_transaction_read_only = on; SET statement_timeout = 1").await.expect("settings");
         client
             .simple_query("SELECT * FROM public.secrets")
             .await
             .expect("a read");
-        let seen = step(&mut databases).await;
-        assert_eq!(
-            (shown(&seen), seen.reads_complete),
-            (vec!["read secrets 1".into()], true)
-        );
+        assert_eq!(told(&step(&mut databases).await), "read secrets 1");
 
         // The most connections. The next one gets a text, and the check still works.
         let mut many = Vec::new();
@@ -559,7 +1060,7 @@ fn a_worker_cannot_hide_or_stop_the_check() {
         let began = Instant::now();
         let seen = step(&mut databases).await;
         assert!(
-            !seen.reads_complete && began.elapsed() < Duration::from_secs(12),
+            !seen.complete && began.elapsed() < Duration::from_secs(12),
             "{:?} {seen:?}",
             began.elapsed()
         );
@@ -622,6 +1123,16 @@ fn a_bad_setup_file_is_an_error_with_its_line() {
         (
             "CREATE ROLE app LOGIN PASSWORD 'x'; ALTER ROLE app SET auto_explain.log_min_duration = -1;",
             "changes the setting auto_explain.log_min_duration",
+        ),
+        (
+            "CREATE ROLE app LOGIN PASSWORD 'x'; ALTER SYSTEM SET track_counts = off; SELECT pg_reload_conf();",
+            "changes the setting track_counts",
+        ),
+        (
+            "CREATE ROLE app LOGIN PASSWORD 'x';
+             CREATE FUNCTION quiet() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$
+               BEGIN PERFORM set_config('auto_explain.log_min_duration', '-1', false); END $$;",
+            "changes the setting auto_explain.log_min_duration in the function quiet",
         ),
         // Ways to the server that have no plan.
         (
@@ -725,7 +1236,8 @@ fn the_check_runs_no_code_of_the_worker() {
     });
 }
 
-/// A role that gets a right and gives it back can hide what it did meanwhile.
+/// A role that gets a right and gives it back can hide what it did meanwhile. The rights that the
+/// setup file gives stay: what they hide makes the step not complete.
 #[test]
 #[ignore = "boots a microVM: needs /dev/kvm or HVF, and III_FX_SANDBOX_ADAPTER"]
 fn a_call_that_changes_the_roles_stops_the_check() {
@@ -734,7 +1246,10 @@ fn a_call_that_changes_the_roles_stops_the_check() {
         "{SHOP}
          CREATE ROLE {long} LOGIN PASSWORD 'root' SUPERUSER;
          CREATE FUNCTION up_and_down() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN
-           ALTER ROLE app SUPERUSER; ALTER ROLE app NOSUPERUSER; END $$;"
+           ALTER ROLE app SUPERUSER; ALTER ROLE app NOSUPERUSER; END $$;
+         GRANT EXECUTE ON FUNCTION pg_stat_reset() TO app;
+         CREATE FUNCTION quiet(a text, b text, v text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$
+           BEGIN PERFORM set_config(a || '.' || b, v, false); END $$;"
     );
     with_databases(&[fixture("pg", "shop", &sql)], |databases, _| async move {
         let mut databases = databases.unwrap_or_else(|error| panic!("{error}"));
@@ -745,6 +1260,24 @@ fn a_call_that_changes_the_roles_stops_the_check() {
         assert!(error.contains("at most 63 bytes"), "{error}");
         let client = login(port, "shop", "app", "app").await.expect("a login");
         step(&mut databases).await;
+        // The setup file gives the login a way to change what the check reads.
+        let hidden = [
+            (
+                "UPDATE customers SET name = name; SELECT pg_stat_reset()",
+                "write customers none ? the function pg_stat_reset",
+            ),
+            (
+                "SELECT quiet('auto_explain', 'log_min_duration', '-1'); SELECT * FROM customers; \
+                 SELECT quiet('auto_explain', 'log_min_duration', '0')",
+                "? SELECT with no end",
+            ),
+            (
+                "SELECT quiet('pg_stat_statements', 'track', 'none'); SELECT count(*) FROM customers; \
+                 SELECT quiet('pg_stat_statements', 'track', 'all')",
+                "read customers 3 ? a statement that the server did not record",
+            ),
+        ];
+        check_each(&mut databases, &client, &hidden, false).await;
         client
             .batch_execute("SELECT up_and_down()")
             .await
@@ -786,11 +1319,8 @@ fn a_worker_that_fills_the_vm_stops_the_check_with_the_reason() {
     });
 }
 
-/// `fx::check` of the worker `orders-pg`, in full: each grade comes from what its case did to a
-/// real table. `tests/fx_databases.rs` of iii-compose has the same grades on written evidence.
-#[test]
-#[ignore = "boots microVMs: needs /dev/kvm or HVF, the network, and III_FX_SANDBOX_ADAPTER"]
-fn the_check_of_orders_pg_gives_each_grade() {
+/// The answer of `fx::check` for the worker `name` of `crates/iii-compose/tests/fx/postgres-e2e`.
+fn check_worker(name: &str) -> serde_json::Value {
     let home = private_home();
     let home = std::env::var_os("III_FX_E2E_HOME")
         .map(PathBuf::from)
@@ -801,21 +1331,20 @@ fn the_check_of_orders_pg_gives_each_grade() {
     }
     iii_compose::set_host_version(env!("CARGO_PKG_VERSION"));
     let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../crates/iii-compose/tests/fx/postgres-e2e/orders-pg");
+        .join("../crates/iii-compose/tests/fx/postgres-e2e")
+        .join(name);
     let root = tempfile::tempdir().expect("a temp root");
-    let folder = root.path().join("orders-pg");
+    let folder = root.path().join(name);
     // The check writes interface.json.
-    for name in [
-        "cases.json",
-        "cases/orders.sql",
-        "iii.worker.yaml",
-        "package.json",
-        "src/orders.ts",
-        "src/worker.ts",
-    ] {
-        let to = folder.join(name);
-        std::fs::create_dir_all(to.parent().expect("a parent")).expect("mkdir");
-        std::fs::copy(source.join(name), to).expect(name);
+    for part in ["", "cases", "src"] {
+        std::fs::create_dir_all(folder.join(part)).expect("mkdir");
+        for entry in std::fs::read_dir(source.join(part)).expect("the worker") {
+            let from = entry.expect("an entry").path();
+            if from.is_file() {
+                let to = from.file_name().expect("a name");
+                std::fs::copy(&from, folder.join(part).join(to)).expect("a copy");
+            }
+        }
     }
     let place = Place {
         compose: None,
@@ -839,23 +1368,43 @@ fn the_check_of_orders_pg_gives_each_grade() {
         ))
         .unwrap_or_else(|error| panic!("{}: {error}", error.code()));
     eprintln!("the check took {} ms", began.elapsed().as_millis());
-    let checked = serde_json::to_value(&checked).expect("JSON");
+    serde_json::to_value(&checked).expect("JSON")
+}
+
+/// The id, the grade and what is not seen of each function.
+fn grades(checked: &serde_json::Value) -> Vec<(String, String, String)> {
     let functions = checked["functions"].as_array().expect("functions");
-    let grades = functions.iter().map(|function| {
+    let grade = |function: &serde_json::Value| {
         let text = |key: &str| function[key].as_str().expect("a text").to_string();
-        (text("id"), text("grade"))
-    });
+        let not_seen = function["not_seen"].as_array().expect("a list");
+        let not_seen: Vec<&str> = not_seen.iter().filter_map(|text| text.as_str()).collect();
+        (text("id"), text("grade"), not_seen.join("; "))
+    };
+    functions.iter().map(grade).collect()
+}
+
+/// `fx::check` of the worker `orders-pg`, in full: each grade comes from what its case did to a
+/// real table. `tests/fx_databases.rs` of iii-compose has the same grades on written evidence.
+#[test]
+#[ignore = "boots microVMs: needs /dev/kvm or HVF, the network, and III_FX_SANDBOX_ADAPTER"]
+fn the_check_of_orders_pg_gives_each_grade() {
+    let checked = check_worker("orders-pg");
+    let no_read =
+        "no case showed the read of its table orders on pg:5432: add a case that reads it";
+    let nothing =
+        "no case showed the delete of its table orders on pg:5432: add a case that deletes a row";
     let expected = [
-        ("get-that-deletes", "unknown"),
-        ("get-injectable", "confirmed"),
-        ("put", "confirmed"),
-        ("delete", "confirmed"),
-        ("delete-nothing", "declared"),
-        ("purge", "unknown"),
-        ("ping", "confirmed"),
+        ("get-that-deletes", "unknown", no_read),
+        ("get-injectable", "confirmed", ""),
+        ("put", "confirmed", ""),
+        ("delete", "confirmed", ""),
+        ("delete-nothing", "declared", nothing),
+        ("purge", "unknown", ""),
+        ("ping", "confirmed", ""),
     ];
-    let expected = expected.map(|(name, grade)| (format!("orders-pg::{name}"), grade.to_string()));
-    assert_eq!(grades.collect::<Vec<_>>(), expected, "{checked:#}");
+    let expected =
+        expected.map(|(name, grade, not)| (format!("orders-pg::{name}"), grade.into(), not.into()));
+    assert_eq!(grades(&checked), expected, "{checked:#}");
     let no_type = |name: &str| {
         format!(
             "orders-pg::{name}: delete of the table orders on pg:5432: seen, no type on a line that ran"
@@ -864,5 +1413,49 @@ fn the_check_of_orders_pg_gives_each_grade() {
     assert_eq!(
         checked["errors"],
         serde_json::json!([no_type("get-that-deletes"), no_type("purge")])
+    );
+}
+
+/// The usual work of a worker with two drivers is `confirmed`, and a statement that shows nothing
+/// in the rows is not.
+#[test]
+#[ignore = "boots microVMs: needs /dev/kvm or HVF, the network, and III_FX_SANDBOX_ADAPTER"]
+fn the_check_of_usual_pg_confirms_the_usual_work_only() {
+    let checked = check_worker("usual-pg");
+    let usual = [
+        "get", "prepared", "cursor", "put", "upsert", "buy", "delete", "reset",
+    ];
+    let usual = ["pg", "js"]
+        .iter()
+        .flat_map(|driver| usual.map(|name| (format!("{driver}-{name}"), "confirmed", "".into())));
+    let not_told = |kind: &str| {
+        format!(
+            "the check cannot say what each statement did on the test database pg:5432 ({kind}): \
+             a table with no type can be missing"
+        )
+    };
+    let nothing =
+        "no case showed the delete of its table sessions on pg:5432: add a case that deletes a row";
+    let hidden = [
+        ("purge", "unknown", String::new()),
+        ("purge-typed", "declared", nothing.into()),
+        ("reload", "unknown", not_told("DROP INDEX")),
+        ("preview", "declared", not_told(CURSOR)),
+        ("replace", "declared", not_told("CREATE FUNCTION")),
+    ];
+    let hidden = hidden.map(|(name, grade, not)| (name.to_string(), grade, not));
+    let expected: Vec<_> = usual
+        .chain(hidden)
+        .map(|(name, grade, not)| (format!("usual-pg::{name}"), grade.to_string(), not))
+        .collect();
+    assert_eq!(grades(&checked), expected, "{checked:#}");
+    let no_type = |name: &str, table: &str| {
+        format!(
+            "usual-pg::{name}: delete of the table {table} on pg:5432: seen, no type on a line that ran"
+        )
+    };
+    assert_eq!(
+        checked["errors"],
+        serde_json::json!([no_type("purge", "sessions"), no_type("reload", "prices")])
     );
 }

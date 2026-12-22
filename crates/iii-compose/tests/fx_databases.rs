@@ -24,14 +24,18 @@ use indexmap::IndexMap;
 
 const PG: (&str, u16) = ("pg", 5432);
 
-/// What the database at `at` saw: `read orders`.
+/// What the database at `at` saw: `read orders`, or `delete orders none` when it found no row.
 fn saw(at: (&str, u16), tables: &[&str]) -> DbSeen {
     let tables = tables.iter().map(|text| {
-        let (access, table) = text.split_once(' ').expect("two words");
+        let mut words = text.split(' ');
+        let mut word = || words.next().map(str::to_string);
+        let (access, table) = (word().expect("an access"), word().expect("a table"));
+        let no_row = word().is_some();
         DbTable {
-            access: access.into(),
-            table: table.into(),
-            rows: 1,
+            access,
+            table,
+            rows: if no_row { 0 } else { 1 },
+            no_row,
         }
     });
     DbSeen {
@@ -41,7 +45,8 @@ fn saw(at: (&str, u16), tables: &[&str]) -> DbSeen {
         database: "shop".into(),
         tables: tables.collect(),
         statements: 1,
-        reads_complete: true,
+        complete: true,
+        unexplained: Vec::new(),
     }
 }
 
@@ -83,6 +88,8 @@ struct Run {
     test: Given,
     start: Step,
     runs: Vec<(&'static str, Vec<Step>)>,
+    /// What the databases saw after the last case.
+    left: Vec<DbSeen>,
 }
 
 /// A run of this body of `src/worker.ts`, after types for `orders` and `users` on `pg:5432`
@@ -104,6 +111,7 @@ fn worker(body: &str, runs: Vec<(&'static str, Vec<Step>)>) -> Run {
         test: Given::default(),
         start: step(vec![]),
         runs,
+        left: Vec::new(),
     }
 }
 
@@ -183,6 +191,7 @@ impl Run {
             catalog: ids.map(|id| (id.clone(), Json::default())).collect(),
             cases,
             runs,
+            databases_left: self.left,
             ..Observed::default()
         };
         let read = Read {
@@ -263,8 +272,8 @@ const NO_DELETE: &str =
     "no case showed the delete of its table orders on pg:5432: add a case that deletes a row";
 const CANNOT_SEE: &str = "its table stock is on db2:5432: the check cannot see if the function \
     reads or writes there. For Postgres, add a `postgres` entry to `fixtures` in cases.json";
-const NOT_TOLD: &str = "the test database on pg:5432 did not tell of each read: one with no type \
-    can be missing";
+const NOT_TOLD: &str = "the check cannot say what each statement did on the test database pg:5432 \
+    (DROP INDEX, TRUNCATE CASCADE): a table with no type can be missing";
 
 fn no_type(function: &str, what: &str) -> String {
     format!("{function}: {what}: seen, no type on a line that ran")
@@ -278,7 +287,11 @@ const ORDERS_PG: [(&str, &[&str], &str); 7] = [
     ("orders-pg::get-injectable", &["read orders"], "confirmed"),
     ("orders-pg::put", &["write orders"], "confirmed"),
     ("orders-pg::delete", &["delete orders"], "confirmed"),
-    ("orders-pg::delete-nothing", &[], "declared"),
+    (
+        "orders-pg::delete-nothing",
+        &["delete orders none", "read orders"],
+        "declared",
+    ),
     ("orders-pg::purge", &["delete orders"], "unknown"),
     ("orders-pg::ping", &[], "confirmed"),
 ];
@@ -297,6 +310,7 @@ fn orders_pg(function: &str, tables: &[&str]) -> Checked {
         test: Given::default(),
         start: step(vec![saw(PG, &[])]),
         runs: runs.into(),
+        left: Vec::new(),
     };
     run.check()
 }
@@ -368,14 +382,21 @@ fn a_delete_that_a_case_shows_is_confirmed() {
     assert_eq!(grade(&checked, id), confirmed());
 }
 
-/// The database saw only the read of the `WHERE`: that shows no delete.
+/// The statement ran and found no row: that shows no delete, but it needs a type.
 #[test]
 fn a_delete_that_no_case_shows_is_declared() {
     let id = "orders-pg::delete-nothing";
-    let checked = orders_pg(id, &["read orders"]);
-    assert_eq!(items(&checked, id), ["Delete<Orders> ran"]);
-    assert_eq!(grade(&checked, id), declared(NO_DELETE));
-    assert_eq!(errors_of(&checked, id), [""; 0]);
+    for tables in [&["read orders"][..], &["read orders", "delete orders none"]] {
+        let checked = orders_pg(id, tables);
+        assert_eq!(items(&checked, id), ["Delete<Orders> ran"]);
+        assert_eq!(grade(&checked, id), declared(NO_DELETE));
+        assert_eq!(errors_of(&checked, id), [""; 0]);
+    }
+    let id = "orders-pg::purge";
+    let checked = orders_pg(id, &["delete orders none"]);
+    let error = no_type(id, "delete of the table orders on pg:5432");
+    assert_eq!(errors_of(&checked, id), [error]);
+    assert_eq!(grade(&checked, id).0, "unknown");
 }
 
 /// The step shows no connection: without the database, this is a function with no effect.
@@ -517,7 +538,8 @@ fn a_case_that_fails_counts_as_the_others() {
 fn a_step_that_is_not_complete_confirms_nothing() {
     let unsure = |tables: &[&str]| {
         on_the_open_pool(DbSeen {
-            reads_complete: false,
+            complete: false,
+            unexplained: vec!["DROP INDEX".into(), "TRUNCATE CASCADE".into()],
             ..saw(PG, tables)
         })
     };
@@ -554,6 +576,49 @@ fn a_step_that_is_not_complete_confirms_nothing() {
         ..function(READ, vec![sure(&["read orders"])])
     };
     assert_eq!(grade(&start.check(), "w::f"), declared(NOT_TOLD));
+}
+
+/// A timer of a function that runs after the last answer: nobody can say of which function.
+#[test]
+fn what_comes_after_the_last_case_is_of_each_function() {
+    let body = format!(
+        "iii.registerFunction('w::f', async ({{ id }}) => {{\n{READ}\n}})\n\
+         iii.registerFunction('w::g', async ({{ id }}) => {{\n{DELETE}\n}})\n"
+    );
+    let run = |left: DbSeen| {
+        let steps = |tables: &[&str]| vec![step(vec![saw(PG, tables)])];
+        Run {
+            left: vec![left],
+            ..worker(
+                &body,
+                vec![
+                    ("w::f", steps(&["read orders"])),
+                    ("w::g", steps(&["delete orders"])),
+                ],
+            )
+        }
+        .check()
+    };
+    // The type of one of them explains it.
+    let checked = run(saw(PG, &["delete orders"]));
+    assert_eq!(checked.error_texts(), [""; 0]);
+    for id in ["w::f", "w::g"] {
+        assert_eq!(grade(&checked, id), confirmed());
+    }
+    let checked = run(saw(PG, &["delete users"]));
+    let error = no_type("start", "delete of the table users on pg:5432");
+    assert_eq!(checked.error_texts(), [error]);
+    for id in ["w::f", "w::g"] {
+        assert_eq!(grade(&checked, id).0, "unknown");
+    }
+    let checked = run(DbSeen {
+        complete: false,
+        unexplained: vec!["DROP INDEX".into(), "TRUNCATE CASCADE".into()],
+        ..saw(PG, &[])
+    });
+    for id in ["w::f", "w::g"] {
+        assert_eq!(grade(&checked, id), declared(NOT_TOLD));
+    }
 }
 
 /// The file has the database, and no case calls the function: a case is what it needs.

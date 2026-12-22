@@ -24,13 +24,17 @@
 //! wire      the protocol of Postgres
 //! admin     the session of the check
 //! evidence  what a step read, wrote and deleted
+//! ledger    each statement of a step, and what explains it
+//! sql       what a statement with no plan does
 //! ```
 
 mod admin;
 mod evidence;
+mod ledger;
 mod proxy;
 mod relay;
 pub mod server;
+mod sql;
 mod wire;
 
 use std::io::Read as _;

@@ -133,10 +133,14 @@ wrote.
 | `purge` | None | Deletes an order, on the connection that the start opened. | `unknown`, with an ERROR |
 | `ping` | None | `SELECT 1`: a statement with no table. | `confirmed`, with no effect |
 
-- `tests/fx_databases.rs` scans this source and checks each grade on runs that carry what the database
+`postgres-e2e/usual-pg/` does the usual work of a worker, one time with node-postgres (`src/pg.ts`) and
+one time with postgres.js (`src/js.ts`): each of these functions is `confirmed`. The functions of
+`src/hidden.ts` show nothing in the rows, or less than they do, and none is `confirmed`.
+
+- `tests/fx_databases.rs` scans the source of `orders-pg` and checks each grade on runs that carry what the database
   saw (`databases` of a step), and the other cases of the rule.
 - `cargo test -p iii --test fx_check_postgres -- --ignored --nocapture --test-threads 1` runs
-  `fx::check` of this worker in microVMs, with its Postgres, and checks each grade. It also checks what
+  `fx::check` of this worker and of `usual-pg` in microVMs, with their Postgres, and checks each grade. It also checks what
   a step says about each kind of statement, and a client that tries to hide its work. It needs KVM or
   HVF, the network and `III_FX_SANDBOX_ADAPTER`.
 - `node --test postgres-e2e/attacks.test.mjs` runs the code of the worker (`src/orders.ts`) with the

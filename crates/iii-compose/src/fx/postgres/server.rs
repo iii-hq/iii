@@ -13,19 +13,22 @@
 //! ```
 //!
 //! [`Databases::step`] ends a step: it waits for the statements that still run,
-//! takes a snapshot, reads the plans in the log, and says what changed since
-//! the last step (see `evidence`).
+//! takes a snapshot, reads the plans in the log and the ledger of the statements,
+//! and says what changed since the last step (see `evidence`), and which statement
+//! nothing explains (see `ledger`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use iii_sandbox_contract::{NetworkForward, NetworkMode};
 
 use super::admin::{ADMIN, Admin, Failure, READER, Row, identifier};
-use super::evidence::{Plans, RELATIONS, Snapshot, TRIGGERS, Tables, scanned_unseen};
+use super::evidence::{Plans, RELATIONS, Snapshot, Tables};
+use super::ledger::{self, Ledger, Page};
 use super::proxy::Proxy;
 use super::relay::{self, Relay};
+use super::wire::Counts;
 use super::{Fixture, TYPE};
 use crate::fx::boundary::Boundary;
 use crate::fx::error::FxError;
@@ -69,11 +72,15 @@ const LOG_POLL: Duration = Duration::from_millis(10);
 /// A table that goes between two statements of a snapshot: again.
 const SNAPSHOT_TRIES: u32 = 3;
 
-/// The settings of the superuser's session. Its scans do not count, and its statements
-/// have no plan in the log. No name of the worker comes before one of the server, and no
-/// view of the worker runs. The reader has its settings from `server.sh`.
+/// The most bytes of the text of a statement that the check reads.
+const TEXT_MAX: usize = 1 << 20;
+
+/// The settings of the superuser's session. Its scans do not count, and its statements are
+/// neither in the log nor in the ledger. No name of the worker comes before one of the server,
+/// and no view of the worker runs. The reader has its settings from `server.sh`.
 const SESSION: &str = "SET search_path = pg_catalog, pg_temp; SET track_counts = off; \
-SET auto_explain.log_min_duration = -1; SET lock_timeout = '3s'; SET statement_timeout = '30s'; \
+SET auto_explain.log_min_duration = -1; SET pg_stat_statements.track = 'none'; \
+SET lock_timeout = '3s'; SET statement_timeout = '30s'; \
 SET restrict_nonsystem_relation_kind = 'view, foreign-table'";
 
 /// What the setup file made that the check cannot watch: it can open a connection, or
@@ -99,7 +106,7 @@ SELECT r.rolname FROM pg_catalog.pg_roles r WHERE r.rolcanlogin AND (
         'pg_read_server_files', 'pg_create_subscription'))
       AND pg_catalog.pg_has_role(r.oid, s.oid, 'MEMBER'))
   OR EXISTS (SELECT FROM pg_catalog.pg_parameter_acl p
-    WHERE p.parname ~* '^(auto_explain|session_preload_libraries|track_counts|log_)'
+    WHERE p.parname ~* '^(auto_explain|pg_stat_statements|session_preload_libraries|track_|compute_query_id|log_)'
       AND pg_catalog.has_parameter_privilege(r.oid, p.parname, 'SET')))";
 
 /// The login roles with a password.
@@ -115,15 +122,89 @@ SELECT pg_catalog.md5(pg_catalog.concat_ws('/',
   (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', xmin, ctid), ',' ORDER BY oid) FROM pg_catalog.pg_parameter_acl),
   (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', xmin, ctid), ',' ORDER BY setdatabase, setrole) FROM pg_catalog.pg_db_role_setting)))";
 
-/// The settings that the setup file gives to a role, a database or a function, and
-/// that hide statements.
+/// The settings that hide statements, and that the setup file gives to a role, a database, a
+/// function or the server, or that a function of it can change with the rights of a superuser.
+/// That function can also hide the name of the setting: the check trusts the file, and this
+/// finds a mistake.
 const HIDING: &str = r"
 SELECT DISTINCT pg_catalog.split_part(s, '=', 1)
 FROM (SELECT setconfig FROM pg_catalog.pg_db_role_setting
     WHERE setrole NOT IN (SELECT oid FROM pg_catalog.pg_authid WHERE rolname = 'iii_fx_reader')
-  UNION ALL SELECT proconfig FROM pg_catalog.pg_proc) c (config),
+  UNION ALL SELECT proconfig FROM pg_catalog.pg_proc
+  UNION ALL SELECT ARRAY[name] FROM pg_catalog.pg_file_settings WHERE sourcefile ~ 'postgresql\.auto\.conf$') c (config),
   pg_catalog.unnest(config) s
-WHERE s ~* '^(auto_explain|session_preload_libraries|track_counts|log_)'";
+WHERE s ~* '^(auto_explain|pg_stat_statements|session_preload_libraries|shared_preload_libraries|track_|compute_query_id|logging_collector|log_)'
+UNION SELECT DISTINCT m[1] || ' in the function ' || p.proname
+FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_authid o ON o.oid = p.proowner,
+  pg_catalog.regexp_matches(coalesce(pg_catalog.pg_get_function_sqlbody(p.oid), p.prosrc),
+    '\m(auto_explain\.\w+|pg_stat_statements\.\w+|session_preload_libraries|track_(?:activities|counts|functions)|compute_query_id|log_(?:destination|min_messages|min_error_statement|statement|error_verbosity))\M', 'gi') m
+WHERE p.prosecdef AND o.rolsuper AND p.oid >= 16384";
+
+/// The functions of the server that can do more than give a value, by the server itself.
+const VOLATILE: &str = "SELECT DISTINCT proname FROM pg_catalog.pg_proc \
+WHERE provolatile = 'v' AND oid < 16384 AND pronamespace = 'pg_catalog'::pg_catalog.regnamespace";
+
+/// The ones of [`VOLATILE`] that change nothing out of their session, or whose work the check
+/// sees: `nextval` gives a sequence a new value, and `query_to_xml` runs a statement.
+const HARMLESS: &[&str] = &[
+    "array_sample",
+    "array_shuffle",
+    "bernoulli",
+    "clock_timestamp",
+    "current_query",
+    "currval",
+    "cursor_to_xml",
+    "cursor_to_xmlschema",
+    "gen_random_uuid",
+    "lastval",
+    "nextval",
+    "pg_advisory_lock",
+    "pg_advisory_lock_shared",
+    "pg_advisory_unlock",
+    "pg_advisory_unlock_all",
+    "pg_advisory_unlock_shared",
+    "pg_advisory_xact_lock",
+    "pg_advisory_xact_lock_shared",
+    "pg_blocking_pids",
+    "pg_database_size",
+    "pg_indexes_size",
+    "pg_is_in_recovery",
+    "pg_partition_ancestors",
+    "pg_partition_tree",
+    "pg_relation_size",
+    "pg_sleep",
+    "pg_sleep_for",
+    "pg_sleep_until",
+    "pg_stat_force_next_flush",
+    "pg_table_size",
+    "pg_total_relation_size",
+    "pg_try_advisory_lock",
+    "pg_try_advisory_lock_shared",
+    "pg_try_advisory_xact_lock",
+    "pg_try_advisory_xact_lock_shared",
+    "query_to_xml",
+    "query_to_xml_and_xmlschema",
+    "query_to_xmlschema",
+    "random",
+    "random_normal",
+    // A login cannot change a setting that hides a statement.
+    "set_config",
+    "setseed",
+    "system",
+    "timeofday",
+    "ts_rewrite",
+    "ts_stat",
+];
+
+/// The rows of the catalog that changed since the start of the server, also in a transaction
+/// that was rolled back.
+const CATALOG: &str = "SELECT coalesce(pg_catalog.sum(pg_catalog.pg_stat_get_tuples_inserted(oid) \
++ pg_catalog.pg_stat_get_tuples_updated(oid) + pg_catalog.pg_stat_get_tuples_deleted(oid)), 0) \
+FROM pg_catalog.pg_class WHERE relkind = 'r' AND relnamespace = 'pg_catalog'::pg_catalog.regnamespace";
+
+/// It changes nothing. The server then makes each plan that a session keeps again, as for each
+/// change of a schema: so the ledger has each statement that starts in a step.
+const NEW_PLANS: &str = "GRANT USAGE ON SCHEMA pg_toast TO postgres";
 
 /// The test databases of a check. With no fixture it has no VM and does nothing.
 #[derive(Default)]
@@ -139,6 +220,16 @@ struct Database {
     admin: Admin,
     /// The rows of the tables.
     reader: Admin,
+    /// The superuser in the database `postgres`, which has the functions of the ledger: the one
+    /// of the worker has no part of the check.
+    clerk: Admin,
+    /// The id of the database in the ledger.
+    id: String,
+    ledger: Ledger,
+    /// The functions of [`VOLATILE`], without the [`HARMLESS`] ones.
+    watched: BTreeSet<String>,
+    /// The number of [`CATALOG`] at the end of the last step.
+    catalog: BTreeSet<String>,
     /// The hash of [`ROLES`] at the start.
     roles: BTreeSet<String>,
     /// At the end of the last step.
@@ -146,8 +237,6 @@ struct Database {
     /// The file of the log in the VM, and the bytes of it that were read.
     log: String,
     log_at: usize,
-    /// The statements of each process whose plan is not in the log yet.
-    owed: BTreeMap<u32, u64>,
     /// The tables in the plans of the steps with an open transaction: their
     /// counters come later.
     named: BTreeSet<(String, String)>,
@@ -388,6 +477,15 @@ impl Database {
         let reader = Admin::connect(&relay, port, READER, &fixture.database)
             .await
             .map_err(lost)?;
+        let mut clerk = Admin::connect(&relay, port, ADMIN, ADMIN)
+            .await
+            .map_err(lost)?;
+        clerk.query(SESSION).await.map_err(lost)?;
+        let id =
+            "SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database()";
+        let id = names(admin.query(id).await.map_err(lost)?).pop_first();
+        let mut watched = names(admin.query(VOLATILE).await.map_err(lost)?);
+        watched.retain(|name| !HARMLESS.contains(&name.as_str()));
         let roles = names(admin.query(ROLES).await.map_err(lost)?);
         let proxy = Proxy::start(relay, port, fixture.database.clone(), powerful)
             .await
@@ -397,11 +495,15 @@ impl Database {
             proxy,
             admin,
             reader,
+            clerk,
+            id: id.unwrap_or_default(),
+            ledger: Ledger::default(),
+            watched,
+            catalog: BTreeSet::new(),
             roles,
             last: Snapshot::default(),
             log: format!("{}/log/server.json", folder(number)),
             log_at: 0,
-            owed: BTreeMap::new(),
             named: BTreeSet::new(),
         };
         database.last = database.snapshot().await.map_err(|none| match none {
@@ -409,8 +511,10 @@ impl Database {
             NoSnapshot::Again(error) => lost(error),
             NoSnapshot::Failed(error) => error,
         })?;
-        // The log of the setup is not of a step.
+        // What the setup did is not of a step.
         database.log_at = database.log_size().await?;
+        database.catalog = names(database.ask(CATALOG).await?);
+        database.page().await?;
         Ok(database)
     }
 }
@@ -464,48 +568,44 @@ impl Database {
             Err(NoSnapshot::Again(error)) => return Err(lost(&self.fixture, error)),
             Err(NoSnapshot::Failed(error)) => return Err(error),
         };
+        let catalog = names(self.ask(CATALOG).await?);
+        // The log first: a statement that still runs can end between the two, and then the
+        // ledger has the one that has no plan yet.
         let mut plans = self.plans().await?;
+        let page = self.page().await?;
+        self.ask(NEW_PLANS).await?;
         plans.named.append(&mut self.named);
 
-        for seen in &sessions {
-            if let Some(pid) = seen.pid {
-                *self.owed.entry(pid).or_default() += seen.counts.plans;
-            }
-        }
-        for (pid, got) in &plans.by_process {
-            if let Some(owed) = self.owed.get_mut(pid) {
-                *owed = owed.saturating_sub(*got);
-            }
-        }
-        self.owed.retain(|_, owed| *owed > 0);
-        let now = after.as_ref().unwrap_or(&self.last);
-        let copied_out = sessions.iter().any(|seen| seen.counts.copied_out);
-        let failed = sessions.iter().any(|seen| seen.counts.failed > 0);
         let settled = sessions.iter().all(|seen| seen.settled);
-        let reads_complete = after.is_some()
-            && !plans.broken
-            && self.owed.is_empty()
-            && settled
-            && !scanned_unseen(&self.last, now, &plans, copied_out, failed);
-        // The plans of a session with no transaction are all there: one that is not
-        // does not come later.
-        for seen in sessions.iter().filter(|seen| seen.settled) {
-            if let Some(pid) = seen.pid {
-                self.owed.remove(&pid);
-            }
+        let mut counts = Counts::default();
+        for seen in sessions {
+            counts.add(seen.counts);
         }
-
+        let now = after.as_ref().unwrap_or(&self.last);
         let mut tables = Tables::changed(&self.last, now);
-        tables.read(&self.last, now, &plans, copied_out);
+        let step = ledger::Step {
+            before: &self.last,
+            after: now,
+            plans: &plans,
+            counts: &counts,
+            catalog: catalog != self.catalog,
+            watched: &self.watched,
+        };
+        let mut unexplained = ledger::explain(&self.ledger, &page, &step, &mut tables);
+        if !settled || after.is_none() {
+            unexplained.insert("a statement or a transaction that did not end".into());
+        }
         let seen = DbSeen {
             engine: TYPE.into(),
             host: self.fixture.destination.host.clone(),
             port: self.fixture.destination.port,
             database: self.fixture.database.clone(),
             tables: tables.into_list(),
-            statements: sessions.iter().map(|seen| seen.counts.statements).sum(),
-            reads_complete,
+            statements: counts.statements,
+            complete: unexplained.is_empty(),
+            unexplained: unexplained.into_iter().collect(),
         };
+        self.catalog = catalog;
         if !settled {
             self.named = plans.named;
         }
@@ -513,6 +613,24 @@ impl Database {
             self.last = after;
         }
         Ok(seen)
+    }
+
+    /// What the ledger has since the last step.
+    async fn page(&mut self) -> Result<Page, FxError> {
+        let rows = self.clerk.query(&ledger::times_sql(&self.id)).await;
+        let rows = rows.map_err(|error| lost(&self.fixture, error))?;
+        let page = self.ledger.turn(&rows).ok_or_else(|| {
+            let why = "the list of its statements cannot be read".to_string();
+            lost(&self.fixture, Failure::Gone(why))
+        })?;
+        let new = page.unknown(&self.ledger);
+        if !new.is_empty() {
+            let sql = ledger::texts_sql(&self.id, &new, TEXT_MAX);
+            let rows = self.clerk.query(&sql).await;
+            self.ledger
+                .learn(&rows.map_err(|error| lost(&self.fixture, error))?);
+        }
+        Ok(page)
     }
 
     async fn snapshot(&mut self) -> Result<Snapshot, NoSnapshot> {
@@ -579,7 +697,6 @@ impl Database {
         let mark = format!("iii-fx {}", uuid::Uuid::new_v4());
         self.ask(&format!("DO $$ BEGIN RAISE LOG '{mark}'; END $$"))
             .await?;
-        let triggers = names(self.ask(TRIGGERS).await?);
         let mut text = Vec::new();
         let until = tokio::time::Instant::now() + LOG_WAIT;
         loop {
@@ -601,8 +718,8 @@ impl Database {
                     shown(&self.fixture)
                 )));
             }
-            if let Some((plans, read)) = Plans::of(&text, &mark, &self.fixture.database, &triggers)
-            {
+            let database = &self.fixture.database;
+            if let Some((plans, read)) = Plans::of(&text, &mark, database, &self.watched) {
                 self.log_at += read;
                 return Ok(plans);
             }

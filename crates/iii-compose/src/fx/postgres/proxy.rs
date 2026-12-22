@@ -58,10 +58,8 @@ const FLUSH_NAME: &str = "iii-fx-flush";
 const TERMINATE: [u8; 5] = [b'X', 0, 0, 0, 4];
 
 /// What one session did in a step.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Seen {
-    /// The process of the server.
-    pub pid: Option<u32>,
     pub counts: Counts,
     /// It answered all, and gave its counters. False: a statement still ran, or a
     /// transaction was open.
@@ -198,13 +196,9 @@ impl Link {
         self.held.send_replace(true);
         let mut state = lock(&self.state);
         let mut counts = state.session.take();
-        // The statement of the check has a plan too.
-        counts.plans += u64::from(flushed);
-        Seen {
-            pid: state.session.pid,
-            counts,
-            settled,
-        }
+        // The ledger has the statement of the check too.
+        counts.recorded += u64::from(flushed);
+        Seen { counts, settled }
     }
 
     /// Runs [`FLUSH_SQL`] in the session. False: it is in a transaction, or it did not answer.
@@ -634,13 +628,11 @@ mod tests {
         };
         let (seen, ()) = tokio::join!(proxy.settle(), work);
         let expected = Seen {
-            pid: Some(7),
-            // One plan is the one of the check.
+            // One is the statement of the check.
             counts: Counts {
                 statements: 1,
-                plans: 2,
-                failed: 0,
-                copied_out: false,
+                recorded: 2,
+                ..Counts::default()
             },
             settled: true,
         };

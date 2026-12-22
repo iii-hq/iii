@@ -23,8 +23,9 @@ local all postgres peer
 host all postgres,$reader 127.0.0.2/32 trust
 host $hba_database all 127.0.0.1/32 md5
 HBA
-# auto_explain is loaded for the server and not for a session: a login can give a
-# setting of a library that comes later, and it stays.
+# auto_explain and pg_stat_statements are loaded for the server and not for a session: a
+# login can give a setting of a library that comes later, and it stays. The ledger counts
+# each plan: so a statement with parameters has a new one each time.
 cat >> data/postgresql.conf <<CONF
 listen_addresses = '127.0.0.1'
 port = $port
@@ -52,7 +53,14 @@ log_min_messages = log
 log_min_error_statement = panic
 log_parameter_max_length = 0
 log_parameter_max_length_on_error = 0
-shared_preload_libraries = 'auto_explain'
+log_error_verbosity = verbose
+shared_preload_libraries = 'auto_explain,pg_stat_statements'
+compute_query_id = on
+plan_cache_mode = force_custom_plan
+pg_stat_statements.track = all
+pg_stat_statements.track_utility = on
+pg_stat_statements.track_planning = on
+pg_stat_statements.save = off
 auto_explain.log_min_duration = 0
 auto_explain.log_analyze = on
 auto_explain.log_timing = off
@@ -71,6 +79,7 @@ as createdb -h "$dir" -p "$port" -- "$database" >&2 || exit 3
 # The reader is no superuser: what it reads can have code of the worker. A policy does
 # not hide a row from it, its scans do not count, and it has no plan in the log.
 as psql -h "$dir" -p "$port" -d postgres -X -q -v ON_ERROR_STOP=1 -v reader="$reader" >&2 << 'SQL' || exit 3
+CREATE EXTENSION pg_stat_statements;
 CREATE ROLE :"reader" LOGIN BYPASSRLS IN ROLE pg_read_all_data;
 ALTER ROLE :"reader" SET default_transaction_read_only = on;
 ALTER ROLE :"reader" SET search_path = pg_catalog, pg_temp;
@@ -78,6 +87,7 @@ ALTER ROLE :"reader" SET row_security = off;
 ALTER ROLE :"reader" SET restrict_nonsystem_relation_kind = 'view, foreign-table';
 ALTER ROLE :"reader" SET track_counts = off;
 ALTER ROLE :"reader" SET auto_explain.log_min_duration = -1;
+ALTER ROLE :"reader" SET pg_stat_statements.track = 'none';
 ALTER ROLE :"reader" SET lock_timeout = '3s';
 ALTER ROLE :"reader" SET statement_timeout = '30s';
 SQL

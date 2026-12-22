@@ -5,13 +5,17 @@
 // See LICENSE and PATENTS files for details.
 
 //! The wire protocol of Postgres (version 3), as the check needs it: where each
-//! message ends, how many statements the server ended, and if a session waits
-//! for the worker. It keeps no text of a statement and no value of a row.
+//! message ends, how many statements the server ended, which errors it gave, and if a
+//! session waits for the worker. It keeps no text of a statement and no value of a row.
 
 use std::collections::VecDeque;
 
 /// The most bytes of a message that a [`Reader`] keeps: a tag, a process id.
 const KEPT: usize = 64;
+/// The same for an error: its text and its details come before the table.
+const ERROR_KEPT: usize = 8 << 10;
+/// The most errors of a session that a step keeps.
+const REFUSED_MAX: usize = 1_000;
 /// The most bytes of the first packet of a client, as the server's own limit.
 pub const START_MAX: usize = 10_000;
 /// The most turns that a client sends before the server answers.
@@ -134,7 +138,7 @@ impl Reader {
         self.have == 0
     }
 
-    /// Gives `each` the tag and the first [`KEPT`] bytes of each message that ends in `bytes`.
+    /// Gives `each` the tag and the first bytes of each message that ends in `bytes`.
     pub fn feed(
         &mut self,
         mut bytes: &[u8],
@@ -155,7 +159,12 @@ impl Reader {
                 self.kept.clear();
             }
             let n = bytes.len().min(self.left);
-            let keep = n.min(KEPT - self.kept.len().min(KEPT));
+            let most = if self.head[0] == b'E' {
+                ERROR_KEPT
+            } else {
+                KEPT
+            };
+            let keep = n.min(most.saturating_sub(self.kept.len()));
             self.kept.extend(&bytes[..keep]);
             self.left -= n;
             bytes = &bytes[n..];
@@ -217,22 +226,43 @@ impl Turns {
 enum Turn {
     /// `Query` or `FunctionCall`.
     Simple,
-    Sync,
+    Sync {
+        /// It goes on with a statement of an earlier turn: an `Execute` with no `Bind`.
+        again: bool,
+    },
     /// The end of the data of a `COPY ... FROM STDIN`: no answer of its own.
     CopyEnd,
 }
 
+/// An error that a statement ended with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Refused {
+    pub code: String,
+    /// The schema and the table that the server names, for the error of a constraint.
+    pub table: Option<(String, String)>,
+}
+
 /// What the statements of a session did since the last [`Session::take`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
     /// The statements that the server ended, with a result or an error.
     pub statements: u64,
-    /// The ones of them that the executor ran to the end: each has a plan in the log.
-    pub plans: u64,
-    /// The ones of them that ended with an error: they have no plan.
-    pub failed: u64,
-    /// The server sent the data of a `COPY`.
-    pub copied_out: bool,
+    /// The ones of them with a result that the ledger of the server has: all but `PREPARE`.
+    pub recorded: u64,
+    /// The errors of the ones that the server can have run. An error before that (the text or a
+    /// parameter that cannot be read) is not here.
+    pub refused: Vec<Refused>,
+    /// The client called a function with a message of the protocol, and no statement.
+    pub function_calls: bool,
+}
+
+impl Counts {
+    pub fn add(&mut self, other: Counts) {
+        self.statements += other.statements;
+        self.recorded += other.recorded;
+        self.refused.extend(other.refused);
+        self.function_calls |= other.function_calls;
+    }
 }
 
 /// One session between the worker and the server.
@@ -244,10 +274,13 @@ pub struct Session {
     /// The client sent a part of a turn that has no `Sync` yet.
     open: bool,
     copying: bool,
+    /// The client sent a `Bind` since its last `Sync`, and an `Execute` with none.
+    binds: bool,
+    again: bool,
+    /// The server has a statement with its parameters, since the last `ReadyForQuery`.
+    bound: bool,
     /// The state that the last `ReadyForQuery` gave: `I`, `T` or `E`; 0 before the first.
     status: u8,
-    /// The process of the server for this session.
-    pub pid: Option<u32>,
     counts: Counts,
 }
 
@@ -259,6 +292,8 @@ impl Session {
             turns,
             open,
             copying,
+            binds,
+            again,
             ..
         } = self;
         client.feed(bytes, |tag, _| match tag {
@@ -268,15 +303,19 @@ impl Session {
             }
             b'S' => {
                 *open = false;
+                *binds = false;
+                let again = std::mem::take(again);
                 // The server ignores a Sync between the data of a COPY.
                 if !*copying || turns.ends > 0 {
-                    turns.push(Turn::Sync);
+                    turns.push(Turn::Sync { again });
                 }
             }
             b'c' | b'f' => turns.push(Turn::CopyEnd),
             b'P' | b'B' | b'E' | b'D' | b'C' | b'H' => {
                 turns.forget_ends();
                 *open = true;
+                *binds |= tag == b'B';
+                *again |= tag == b'E' && !*binds;
             }
             _ => {}
         })?;
@@ -292,9 +331,11 @@ impl Session {
         let Session {
             server,
             turns,
+            open,
             copying,
+            again,
+            bound,
             status,
-            pid,
             counts,
             ..
         } = self;
@@ -305,37 +346,45 @@ impl Session {
                 }
                 *status = body.first().copied().unwrap_or(b'I');
                 *copying = false;
+                *bound = false;
             }
-            b'K' => {
-                *pid = body
-                    .get(..4)
-                    .and_then(|id| Some(u32::from_be_bytes(id.try_into().ok()?)))
-            }
+            b'2' => *bound = true,
             b'C' => {
                 counts.statements += 1;
-                counts.plans += u64::from(planned(body));
+                counts.recorded += u64::from(body != b"PREPARE\0");
                 if std::mem::take(copying) {
                     turns.end_copy();
                 }
             }
-            b'E' if *status != 0 && !turns.list.is_empty() => {
+            b'E' if *status != 0 && (*open || !turns.list.is_empty()) => {
                 counts.statements += 1;
-                counts.failed += 1;
+                // `Query` gives the text and runs it in one turn: the error does not say when.
+                let ran = match turns.list.front() {
+                    Some(Turn::Sync { again }) => *again,
+                    Some(_) => true,
+                    None => *again,
+                };
+                if ran || *bound {
+                    counts.refused.truncate(REFUSED_MAX);
+                    counts.refused.push(refused(body));
+                }
                 if std::mem::take(copying) {
                     turns.end_copy();
                 }
             }
-            b'V' => counts.statements += 1,
+            b'V' => {
+                counts.statements += 1;
+                counts.function_calls = true;
+            }
             b'G' => {
                 *copying = true;
                 // A Sync that came before the data: the server reads it in the COPY and ignores it.
                 while turns
                     .list
-                    .pop_front_if(|turn| *turn == Turn::Sync)
+                    .pop_front_if(|turn| matches!(turn, Turn::Sync { .. }))
                     .is_some()
                 {}
             }
-            b'H' => counts.copied_out = true,
             _ => {}
         })
     }
@@ -365,16 +414,12 @@ impl Session {
     }
 }
 
-/// True for the tag of a statement that runs through the executor.
-fn planned(tag: &[u8]) -> bool {
-    let word = tag
-        .split(|&byte| byte == b' ' || byte == 0)
-        .next()
-        .unwrap_or_default();
-    matches!(
-        word,
-        b"SELECT" | b"INSERT" | b"UPDATE" | b"DELETE" | b"MERGE"
-    )
+fn refused(body: &[u8]) -> Refused {
+    let table = error_field(body, b's').zip(error_field(body, b't'));
+    Refused {
+        code: error_field(body, b'C').unwrap_or_default(),
+        table,
+    }
 }
 
 #[cfg(test)]
@@ -462,7 +507,6 @@ mod tests {
         ];
         session.answered(&login.concat()).expect("answered");
         assert!(session.idle());
-        assert_eq!(session.pid, Some(77));
         session
     }
 
@@ -474,13 +518,15 @@ mod tests {
         message(b'E', b"SERROR\0C22012\0Mdivision by zero\0\0")
     }
 
-    fn counts(statements: u64, plans: u64, failed: u64) -> Counts {
-        Counts {
-            statements,
-            plans,
-            failed,
-            copied_out: false,
-        }
+    /// The statements, the ones that the ledger has, and the codes of the errors.
+    fn counts(session: &mut Session) -> (u64, u64, Vec<String>) {
+        let counts = session.take();
+        let codes = counts.refused.into_iter().map(|refused| refused.code);
+        (counts.statements, counts.recorded, codes.collect())
+    }
+
+    fn division() -> Vec<String> {
+        vec!["22012".into()]
     }
 
     #[test]
@@ -488,13 +534,13 @@ mod tests {
         let mut session = ready();
         session.sent(&message(b'Q', b"...\0")).expect("sent");
         assert!(!session.quiet());
-        for tag in ["BEGIN", "SELECT 3", "INSERT 0 1", "CREATE TABLE"] {
+        for tag in ["BEGIN", "SELECT 3", "INSERT 0 1", "PREPARE"] {
             session.answered(&done(tag)).expect("answered");
         }
         assert!(!session.quiet());
         session.answered(&message(b'Z', b"T")).expect("answered");
         assert!(session.quiet() && !session.idle());
-        assert_eq!(session.take(), counts(4, 2, 0));
+        assert_eq!(counts(&mut session), (4, 3, vec![]));
         assert_eq!(session.take(), Counts::default());
     }
 
@@ -515,14 +561,15 @@ mod tests {
         session.sent(&turn).expect("sent");
         session.sent(&message(b'S', b"")).expect("sent");
         // An error skips to the next Sync.
-        for (answer, status) in [(done("SELECT 1"), b"I"), (error(), b"I")] {
+        let failed = [message(b'2', b""), error()].concat();
+        for (answer, status) in [(done("SELECT 1"), b"I"), (failed, b"I")] {
             session.answered(&answer).expect("answered");
             session.answered(&message(b'Z', status)).expect("answered");
             assert!(!session.quiet());
         }
         session.answered(&message(b'Z', b"I")).expect("answered");
         assert!(session.idle());
-        assert_eq!(session.take(), counts(2, 1, 1));
+        assert_eq!(counts(&mut session), (2, 1, division()));
     }
 
     /// A prepared statement used again: no Parse, the same count.
@@ -540,7 +587,7 @@ mod tests {
             session.answered(&answer.concat()).expect("answered");
         }
         assert!(session.idle());
-        assert_eq!(session.take(), counts(3, 3, 0));
+        assert_eq!(counts(&mut session), (3, 3, vec![]));
     }
 
     #[test]
@@ -550,7 +597,7 @@ mod tests {
         session.answered(&error()).expect("answered");
         session.answered(&message(b'Z', b"E")).expect("answered");
         assert!(session.quiet() && !session.idle());
-        assert_eq!(session.take(), counts(1, 0, 1));
+        assert_eq!(counts(&mut session), (1, 0, division()));
     }
 
     #[test]
@@ -560,7 +607,38 @@ mod tests {
         assert!(!session.quiet());
         session.answered(&message(b'V', &[0; 4])).expect("answered");
         session.answered(&message(b'Z', b"I")).expect("answered");
-        assert_eq!(session.take(), counts(1, 0, 0));
+        let seen = session.take();
+        assert_eq!((seen.statements, seen.recorded), (1, 0));
+        assert!(seen.function_calls);
+    }
+
+    /// The error of a parameter comes before the statement runs.
+    #[test]
+    fn an_error_before_the_statement_runs_is_not_one_of_it() {
+        let mut session = ready();
+        let turn =
+            |tags: &[u8]| -> Vec<u8> { tags.iter().flat_map(|tag| message(*tag, b"")).collect() };
+        let mut run = |ask: &[u8], answer: &[Vec<u8>]| {
+            session.sent(&turn(ask)).expect("sent");
+            session.answered(&answer.concat()).expect("answered");
+            session.answered(&message(b'Z', b"T")).expect("answered");
+            counts(&mut session)
+        };
+        let [parsed, bound] = [message(b'1', b""), message(b'2', b"")];
+        let never = (1, 0, vec![]);
+        assert_eq!(run(b"PBES", &[error()]), never);
+        assert_eq!(run(b"PBES", &[parsed.clone(), error()]), never);
+        let ran = (1, 0, division());
+        assert_eq!(run(b"PBES", &[parsed, bound, error()]), ran);
+        // The next rows of an open portal: no Bind.
+        assert_eq!(run(b"ES", &[error()]), ran);
+        // With a Flush, the error comes before the client sends its Sync.
+        session.sent(&turn(b"EH")).expect("sent");
+        session.answered(&error()).expect("answered");
+        assert_eq!(counts(&mut session), ran);
+        session.sent(&turn(b"S")).expect("sent");
+        session.answered(&message(b'Z', b"I")).expect("answered");
+        assert!(session.idle());
     }
 
     #[test]
@@ -577,7 +655,7 @@ mod tests {
         assert!(!session.quiet());
         session.answered(&message(b'Z', b"I")).expect("answered");
         assert!(session.idle());
-        assert_eq!(session.take(), counts(1, 0, 0));
+        assert_eq!(counts(&mut session), (1, 1, vec![]));
 
         // By the extended protocol: the server ignores the Sync before the data.
         session
@@ -597,7 +675,7 @@ mod tests {
             .answered(&[done("SELECT 1"), message(b'Z', b"I")].concat())
             .expect("answered");
         assert!(session.idle());
-        assert_eq!(session.take(), counts(2, 1, 0));
+        assert_eq!(counts(&mut session), (2, 2, vec![]));
     }
 
     /// The server ends the COPY, and the client still sends its data.
@@ -611,7 +689,7 @@ mod tests {
         let data = [message(b'd', b"1\n"), message(b'c', b"")];
         session.sent(&data.concat()).expect("sent");
         assert!(session.idle());
-        assert_eq!(session.take(), counts(1, 0, 1));
+        assert_eq!(counts(&mut session), (1, 0, division()));
         // The next COPY, by the extended protocol.
         let ask = [message(b'E', b"\0\0\0\0\0"), message(b'S', b"")];
         session.sent(&ask.concat()).expect("sent");
@@ -625,7 +703,7 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_to_the_client_is_seen() {
+    fn a_copy_to_the_client() {
         let mut session = ready();
         session.sent(&message(b'Q', b"COPY\0")).expect("sent");
         let answer = [
@@ -637,7 +715,7 @@ mod tests {
         ];
         session.answered(&answer.concat()).expect("answered");
         assert!(session.idle());
-        assert!(session.take().copied_out);
+        assert_eq!(counts(&mut session), (1, 1, vec![]));
     }
 
     #[test]
@@ -673,5 +751,31 @@ mod tests {
         assert_eq!(error_field(&refused[5..], b'C').as_deref(), Some("28000"));
         assert_eq!(error_field(&refused[5..], b'M').as_deref(), Some("no"));
         assert_eq!(error_field(&refused[5..], b'H'), None);
+        // The table of a constraint comes after the text and the values of the row.
+        let long = format!("Failing row contains ({}).", "x".repeat(2_000));
+        let mut body = Vec::new();
+        for (field, value) in [
+            (b'S', "ERROR"),
+            (b'C', "23502"),
+            (b'M', "null value"),
+            (b'D', &long),
+            (b's', "shop"),
+            (b't', "orders"),
+        ] {
+            body.push(field);
+            body.extend(value.as_bytes());
+            body.push(0);
+        }
+        body.push(0);
+        let mut session = ready();
+        session.sent(&message(b'Q', b"INSERT\0")).expect("sent");
+        for part in message(b'E', &body).chunks(100) {
+            session.answered(part).expect("answered");
+        }
+        let expected = Refused {
+            code: "23502".into(),
+            table: Some(("shop".into(), "orders".into())),
+        };
+        assert_eq!(session.take().refused, [expected]);
     }
 }
