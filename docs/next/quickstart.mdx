@@ -83,8 +83,8 @@ up: 2 of 2 changed in 10.8s
   accessible`, see [Troubleshooting](./troubleshooting#kvm-not-accessible).
 </Warning>
 
-This worker registered the function `math::add` with the engine. You could call this function right
-now using the command below.
+This worker defines the function `math::add` with `fn`, in `workers/math-worker/src/math_worker.py`,
+and registered it with the engine. You could call this function right now using the command below.
 
 ```bash
 iii call math::add a=2 b=3
@@ -117,7 +117,8 @@ The Compose daemon reports:
 up: 1 of 3 changed in 10.3s
 ```
 
-This worker registered the function `math::add_two_numbers` with the engine.
+This worker defines the function `math::add_two_numbers` with `fn`, in
+`workers/caller-worker/src/worker.ts`, and registered it with the engine.
 
 ## 5. Call across languages
 
@@ -151,12 +152,13 @@ does not write the ids of those functions. [`fx::generate`](./reference/fx-gener
 the worker installed it when its image was built.
 
 Now open `workers/math-worker/src/math_worker.py` in your code editor. Uncomment the import of
-`state` and the state block so that the import and the handler look like this:
+`state` and the state block so that the import and the function look like this:
 
 ```python
 from worker_clients import state
 
-def add_handler(payload: dict) -> dict:
+@fn(function_id="math::add")
+def add(payload: dict) -> dict:
     a = payload.get("a", 0)
     b = payload.get("b", 0)
     logger.info(f"math::add called in Python with a={a}, b={b}")
@@ -169,6 +171,9 @@ def add_handler(payload: dict) -> dict:
 
     return result
 ```
+
+`@fn` defines the function. Without `function_id`, the id is the name of the worker, `::`, and the
+name of the handler: `math-worker::add`. Here `function_id` gives the id `math::add`.
 
 Save the file and call the function a few times:
 
@@ -202,12 +207,9 @@ iii call compose::add worker=http
 ```
 
 Open `workers/caller-worker/src/worker.ts` and uncomment the HTTP block at the bottom of the file.
-It defines the function with `fn`. The id of the function does not come from the names of the worker
-and the handler, so `fn` takes it as `function_id`:
+It defines one more function with `fn`:
 
 ```typescript
-import { fn } from "iii-sdk";
-
 async function httpAddTwoNumbers(payload: { body: { a: number; b: number } }) {
   const result = await worker.call<{ a: number; b: number }, { c: number; running_total: number }>({
     function_id: "math::add_two_numbers",
