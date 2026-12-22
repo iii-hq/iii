@@ -16,6 +16,22 @@
 //! The check makes `database` empty and runs `setup` in it, one time, before
 //! the workers start. The SQL file makes the tables, the rows and the login
 //! roles: the check invents none.
+//!
+//! ```text
+//! server    the VM, one server for each fixture, the end of a step
+//! relay     connections from the host to the VM, which dials out
+//! proxy     what the worker dials: it passes the bytes, and counts the statements
+//! wire      the protocol of Postgres
+//! admin     the session of the check
+//! evidence  what a step read, wrote and deleted
+//! ```
+
+mod admin;
+mod evidence;
+mod proxy;
+mod relay;
+pub mod server;
+mod wire;
 
 use std::io::Read as _;
 use std::path::{Component, Path};

@@ -16,7 +16,8 @@
 //!             │
 //!             ├─ start ─────────► Started { mine, step }
 //!             ├─ catalog ───────► engine::functions::info of each function
-//!             ├─ call × each case (two runs with mocks: without, with)
+//!             ├─ call × each case (two runs with mocks: without, with;
+//!             │    with a test database: with, without)
 //!             ├─ clear_mocks after the cases of a function
 //!             └─ refused
 //! ```
@@ -503,6 +504,8 @@ pub struct Plan {
     pub name: String,
     pub tool: Option<Tool>,
     pub cases: Vec<Case>,
+    /// The cases have a test database (`fixtures`).
+    pub databases: bool,
     pub types: Vec<Found>,
     pub sites: Vec<Call>,
     pub observing: Vec<Observer>,
@@ -747,10 +750,12 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             let mut before: Option<RanLines> = None;
             let mut after: Option<RanLines> = None;
             let mut used: Vec<usize> = Vec::new();
-            let runs: &[bool] = if given.is_empty() {
-                &[false]
-            } else {
-                &[false, true]
+            let runs: &[bool] = match (given.is_empty(), plan.databases) {
+                (true, _) => &[false],
+                (false, false) => &[false, true],
+                // Both runs change the same rows. The case is written for the rows
+                // that its first run finds: that run has the mocks, to go to its end.
+                (false, true) => &[true, false],
             };
             for &with_mocks in runs {
                 let step = driver
@@ -781,11 +786,12 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                 let (judged, active) = judge(types, &own, &seen, ran.as_ref());
                 add_seen(&mut data.seen, &judged, types);
                 data.ran.extend(active);
-                used = step.used.clone();
-                if !with_mocks {
-                    before = ran.clone();
+                if with_mocks {
+                    used = step.used;
+                    after = ran;
+                } else {
+                    before = ran;
                 }
-                after = ran;
             }
             if !given.is_empty() {
                 let (warned, new) = gain_of(given, &used, before.as_ref(), after.as_ref());
@@ -1355,19 +1361,30 @@ mod tests {
             }],
             ..Plan::default()
         };
-        let mut driver = Lines(vec![vec![1], vec![1, 2], vec![5], vec![5, 6]]);
-        let run = futures::executor::block_on(run_cases(&plan, &mut driver)).expect("run");
-        let function = &run.functions["w::a"];
-        assert_eq!(function.cases, 2);
-        assert_eq!(
-            function.lines,
-            IndexMap::from([("w.ts".to_string(), "1-2,5-6".to_string())])
-        );
-        let mocks = function.mocks.as_ref().expect("mocks");
-        assert_eq!((mocks.given, mocks.used), (2, 2));
-        assert_eq!(
-            mocks.new_lines,
-            BTreeMap::from([("w.ts".to_string(), BTreeSet::from([2, 6]))])
-        );
+        // With a test database, the run with the mocks is the first one of a case.
+        let first = [
+            (false, [vec![1], vec![1, 2], vec![5], vec![5, 6]]),
+            (true, [vec![1, 2], vec![1], vec![5, 6], vec![5]]),
+        ];
+        for (databases, lines) in first {
+            let plan = Plan {
+                databases,
+                ..plan.clone()
+            };
+            let mut driver = Lines(lines.to_vec());
+            let run = futures::executor::block_on(run_cases(&plan, &mut driver)).expect("run");
+            let function = &run.functions["w::a"];
+            assert_eq!(function.cases, 2);
+            assert_eq!(
+                function.lines,
+                IndexMap::from([("w.ts".to_string(), "1-2,5-6".to_string())])
+            );
+            let mocks = function.mocks.as_ref().expect("mocks");
+            assert_eq!((mocks.given, mocks.used), (2, 2));
+            assert_eq!(
+                mocks.new_lines,
+                BTreeMap::from([("w.ts".to_string(), BTreeSet::from([2, 6]))])
+            );
+        }
     }
 }

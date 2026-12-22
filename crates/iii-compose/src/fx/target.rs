@@ -1216,6 +1216,7 @@ impl Target {
         plan.warnings.extend(self.stale_library(reads));
         let manifest = read_manifest(&self.folder)?.unwrap_or_default();
         plan.build = Some(manifest.build.written);
+        plan.databases = !self.cases.fixtures.is_empty();
         Ok(plan)
     }
 

@@ -13,7 +13,8 @@
 //!           each Rust worker); the boundary of the VMs, from its adapter::info
 //!           and the host: a VM, or a jail on Linux without KVM (boundary.rs)
 //! build     each path:// worker, the target with its coverage: Rust in the
-//!           builder VM, the others on the host at the same time; the mocks
+//!           builder VM, the others on the host at the same time; the mocks.
+//!           With `fixtures`, the VM of the test databases starts meanwhile
 //! VMs       create each; upload (and worker-clients/ at /worker-clients), then
 //!           install, all at once (network open)
 //! start     one at a time, in the order of the run (network observed);
@@ -39,6 +40,7 @@ use super::json::{Json, py_str};
 use super::list::Checked;
 use super::mocks::{FunctionMocks, Mocks, file_mocks};
 use super::places::{Given, over};
+use super::postgres::server::{self, Databases};
 use super::report::Progress;
 use super::run::{
     self, Driver, Run as CaseRun, RunError, Started, Step, publication_detail, recorded_identity,
@@ -203,10 +205,14 @@ async fn check_in(
             on_host.push(request);
         }
     }
-    let images: BTreeMap<String, String> = builder::images(&jobs)
+    let mut images: BTreeMap<String, String> = builder::images(&jobs)
         .iter()
         .map(|image| (image.key(), image.reference()))
         .collect();
+    let fixtures = &target.cases.fixtures;
+    if !fixtures.is_empty() {
+        images.insert(server::IMAGE_KEY.into(), server::IMAGE.into());
+    }
 
     progress.phase("starting the engine of the check").await;
     let mut options = match &settings.iii {
@@ -227,15 +233,18 @@ async fn check_in(
                 ))
                 .await;
             chosen = Some(boundary);
-            let built = build_all(&stack, host, &on_host, &jobs, scratch.dir(), progress).await;
-            match built {
-                Ok(built) => ready(&target, &binaries, built, aliases, scratch.dir()).await,
+            let built = build_all(&stack, host, &on_host, &jobs, scratch.dir(), progress);
+            let databases = Databases::start(&stack, fixtures, progress);
+            match tokio::try_join!(built, databases) {
+                Ok((built, databases)) => ready(&target, &binaries, built, aliases, scratch.dir())
+                    .await
+                    .map(|ready| (ready, databases)),
                 Err(error) => Err(error),
             }
         }
         Err(error) => Err(error),
     };
-    let (workers, measure, mocks) = match ready {
+    let ((workers, measure, mocks), databases) = match ready {
         Ok(ready) => ready,
         Err(error) => {
             save_logs(&stack, &[], &scratch.logs()).await;
@@ -245,6 +254,7 @@ async fn check_in(
         }
     };
     let mut live = Live::new(stack, &target, workers, measure, mocks, progress.clone());
+    live.databases = databases;
     let result = match run::check(&plan, &mut live).await {
         Ok(checked) => Ok(Checked {
             boundary: chosen,
@@ -571,6 +581,7 @@ pub struct Live {
     vms: Vec<Vm>,
     measure: Option<Measure>,
     mocks: Mocks,
+    databases: Databases,
     calls: CallsReader,
     /// Calls read and not yet given to a step.
     pending: Vec<RecordedCall>,
@@ -611,6 +622,7 @@ impl Live {
             vms: Vec::new(),
             measure,
             mocks,
+            databases: Databases::default(),
             calls: CallsReader::new(),
             pending: Vec::new(),
             function_mocks: FunctionMocks::default(),
@@ -704,7 +716,13 @@ impl Live {
             let is_target = index == self.at;
             let vm = &self.vms[index];
             progress.working(&worker.name, "starting").await;
-            vm.policy(stack, NetworkMode::Observe, vec![port], Vec::new())
+            // Only the worker under test reaches its test databases.
+            let forwards = if is_target {
+                self.databases.forwards()
+            } else {
+                Vec::new()
+            };
+            vm.policy(stack, NetworkMode::Observe, vec![port], forwards)
                 .await?;
             let measure = match (&self.measure, is_target) {
                 (Some(measure), true) => measure.env(),
@@ -795,6 +813,7 @@ impl Live {
                 Some(measure) => Some(measure.snapshot(vm, stack, "the start").await?),
                 None => None,
             };
+            let databases = self.databases.step().await?;
             started = Some(Started {
                 mine: self.calls.functions_of(&self.target),
                 step: Step {
@@ -805,6 +824,7 @@ impl Live {
                     delivered: parts.delivered,
                     engine: parts.engine,
                     snapshot,
+                    databases,
                     ..Step::default()
                 },
             });
@@ -863,14 +883,12 @@ impl Live {
             .await;
         let given: &[_] = if run.with_mocks { &run.case.mocks } else { &[] };
         self.mocks.give(given);
+        // A test database is not a mock: it is there in both runs of a case.
+        let mut forwards = self.mocks.forwards();
+        forwards.extend(self.databases.forwards());
         let vm = &mut self.vms[self.at];
-        vm.policy(
-            stack,
-            NetworkMode::Observe,
-            vec![stack.port()],
-            self.mocks.forwards(),
-        )
-        .await?;
+        vm.policy(stack, NetworkMode::Observe, vec![stack.port()], forwards)
+            .await?;
         self.function_mocks = self.mocks.function_mocks();
         set_mocks(stack.client(), &self.function_mocks).await?;
         let files_of_test = file_mocks(&run.case.mocks);
@@ -904,6 +922,7 @@ impl Live {
         );
         let flows = vm.flows(stack).await?;
         let taken = self.mocks.taken();
+        let databases = self.databases.step().await?;
         let files = vm.files(stack).await?;
         let snapshot = match &mut self.measure {
             Some(measure) => {
@@ -932,7 +951,7 @@ impl Live {
             used: used.into_iter().collect(),
             snapshot,
             engine: parts.engine,
-            databases: Vec::new(),
+            databases,
         })
     }
 
@@ -940,7 +959,12 @@ impl Live {
         let stack = &self.stack;
         self.mocks.give(&[]);
         self.vms[self.at]
-            .policy(stack, NetworkMode::Observe, vec![stack.port()], Vec::new())
+            .policy(
+                stack,
+                NetworkMode::Observe,
+                vec![stack.port()],
+                self.databases.forwards(),
+            )
             .await?;
         self.function_mocks = FunctionMocks::default();
         set_mocks(stack.client(), &self.function_mocks).await
@@ -949,7 +973,8 @@ impl Live {
     async fn stop(&mut self) {
         self.progress.phase("stopping the VMs").await;
         let stack = &self.stack;
-        futures::future::join_all(self.vms.iter().map(|vm| vm.stop(stack))).await;
+        let workers = futures::future::join_all(self.vms.iter().map(|vm| vm.stop(stack)));
+        tokio::join!(workers, self.databases.stop(stack));
     }
 }
 
