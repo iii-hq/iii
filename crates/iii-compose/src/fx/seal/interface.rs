@@ -9,6 +9,8 @@
 //! so none of them asks for one. The parse is strict: an item it cannot read is a diagnostic,
 //! never a grant and never the seal of a worker with no interface.
 
+use std::collections::HashSet;
+
 use iii_sandbox_contract::SealMountKind;
 use serde_json::{Map, Value};
 
@@ -98,11 +100,18 @@ pub(super) fn parse(
         .and_then(Value::as_array)
         .ok_or_else(|| SealDiagnostic::new(DiagnosticCode::InterfaceShape))?;
     let mut claims = Vec::new();
+    let mut ids = HashSet::new();
     for entry in functions {
         let Some(function) = entry.as_object().and_then(|entry| text(entry.get("id"))) else {
             problems.push(SealDiagnostic::new(DiagnosticCode::InterfaceShape));
             continue;
         };
+        if !ids.insert(function) {
+            problems.push(SealDiagnostic {
+                function: Some(function.to_string()),
+                ..SealDiagnostic::new(DiagnosticCode::InterfaceShape)
+            });
+        }
         let items = match entry.get("effects") {
             // A function with no source: nothing is known, nothing is granted.
             Some(Value::Null) => continue,

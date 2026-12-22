@@ -98,6 +98,10 @@ function parse(text: string): Map<string, Entry> {
     if (typeof fields.id !== 'string' || fields.id === '') {
       throw new Error(`functions[${index}] has no \`id\``)
     }
+    // A bad git merge can leave two entries of one function.
+    if (functions.has(fields.id)) {
+      throw new Error(`functions[${index}] repeats the id \`${fields.id}\``)
+    }
     functions.set(fields.id, {
       effects: {
         list: fields.effects ?? null,

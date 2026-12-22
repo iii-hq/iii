@@ -14,7 +14,7 @@ type Case = {
   env?: string
   after_start?: Record<string, unknown>
   register: string[]
-  expect: { start_warning: boolean; effects: Record<string, unknown>; warned: string[] }
+  expect: { start_warning: boolean; reason?: string; effects: Record<string, unknown>; warned: string[] }
 }
 
 const { cases } = JSON.parse(readFileSync(CASES, 'utf8')) as { cases: Case[] }
@@ -45,12 +45,14 @@ describe('interface.json (shared cases)', () => {
 
       const { iface, warning } = Interface.load(locate(env, program))
       expect(warning !== undefined).toBe(c.expect.start_warning)
+      if (c.expect.reason) expect(warning).toContain(c.expect.reason)
       if (c.after_start) write(c.after_start)
 
       const effects: Record<string, unknown> = {}
       const warned: string[] = []
       for (const id of c.register) {
         const sent = iface.effects(id)
+        if (warning) expect(iface.schemas(id)).toEqual({})
         effects[id] = sent.effects ?? null
         if (sent.warning) warned.push(id)
       }

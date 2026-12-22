@@ -328,6 +328,9 @@ tables below.
 | `build`     | object | The `build` block of `iii.worker.yaml` as written; `{}` when there is none. Absent with no source. |
 | `functions` | array  | One entry per function that the worker registered, in the order of the ids.                        |
 
+A file where an `id` comes twice is not valid, the same as a file with an entry with no `id`. A bad
+git merge can make such a file.
+
 ### `source`
 
 - The files that the scan reads: the code of the worker, without tests and without a generated file:

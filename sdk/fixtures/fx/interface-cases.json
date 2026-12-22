@@ -1,5 +1,5 @@
 {
-  "description": "iii fx: how an SDK finds and reads the interface.json of its worker. Each SDK runs every case: write `files` under a new folder (a string is written as it is, any other value as JSON), make the folder `program`, and find the file with `env` as III_INTERFACE (absent: not set; empty: empty; else a path under the folder). Read it once. Then apply `after_start` (null deletes the file), and look up each id of `register` in order. `expect.effects` is the last effects of each id (null: none); `expect.warned` lists the ids that warned, in order; `expect.start_warning` says if reading the file warned.",
+  "description": "iii fx: how an SDK finds and reads the interface.json of its worker. Each SDK runs every case: write `files` under a new folder (a string is written as it is, any other value as JSON), make the folder `program`, and find the file with `env` as III_INTERFACE (absent: not set; empty: empty; else a path under the folder). Read it once. Then apply `after_start` (null deletes the file), and look up each id of `register` in order. `expect.effects` is the last effects of each id (null: none); `expect.warned` lists the ids that warned, in order; `expect.start_warning` says if reading the file warned. A file that warns gives no schema to any id. `expect.reason`, when there, is in that warning.",
   "cases": [
     {
       "name": "a registered function gets the whole list of its entry; a function of the file that is not registered is ignored",
@@ -1601,6 +1601,201 @@
         "start_warning": false,
         "effects": {
           "notes::save": null
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "a repeated id makes the file invalid (a read and then a write): one warning, and no effects and no schemas of the file",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": {
+          "worker": "notes",
+          "functions": [
+            {
+              "id": "notes::save",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "declared",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "read",
+                  "name": "notes:Notes"
+                }
+              ]
+            },
+            {
+              "id": "notes::list",
+              "grade": "declared",
+              "laws": [],
+              "effects": []
+            },
+            {
+              "id": "notes::save",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "declared",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "write",
+                  "name": "notes:Notes"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "program": "notes",
+      "register": [
+        "notes::save",
+        "notes::list"
+      ],
+      "expect": {
+        "start_warning": true,
+        "reason": "functions[2] repeats the id `notes::save`",
+        "effects": {
+          "notes::save": null,
+          "notes::list": null
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "a repeated id makes the file invalid (a write and then a read): one warning, and no effects and no schemas of the file",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": {
+          "worker": "notes",
+          "functions": [
+            {
+              "id": "notes::save",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "declared",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "write",
+                  "name": "notes:Notes"
+                }
+              ]
+            },
+            {
+              "id": "notes::list",
+              "grade": "declared",
+              "laws": [],
+              "effects": []
+            },
+            {
+              "id": "notes::save",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "declared",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "read",
+                  "name": "notes:Notes"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "program": "notes",
+      "register": [
+        "notes::save",
+        "notes::list"
+      ],
+      "expect": {
+        "start_warning": true,
+        "reason": "functions[2] repeats the id `notes::save`",
+        "effects": {
+          "notes::save": null,
+          "notes::list": null
+        },
+        "warned": []
+      }
+    },
+    {
+      "name": "a repeated id makes the file invalid (two equal entries): one warning, and no effects and no schemas of the file",
+      "files": {
+        "notes/iii.worker.yaml": "name: notes\n",
+        "notes/interface.json": {
+          "worker": "notes",
+          "functions": [
+            {
+              "id": "notes::save",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "declared",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "read",
+                  "name": "notes:Notes"
+                }
+              ]
+            },
+            {
+              "id": "notes::list",
+              "grade": "declared",
+              "laws": [],
+              "effects": []
+            },
+            {
+              "id": "notes::save",
+              "request": {
+                "type": "object"
+              },
+              "response": {
+                "type": "object"
+              },
+              "grade": "declared",
+              "laws": [],
+              "effects": [
+                {
+                  "kind": "read",
+                  "name": "notes:Notes"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "program": "notes",
+      "register": [
+        "notes::save",
+        "notes::list"
+      ],
+      "expect": {
+        "start_warning": true,
+        "reason": "functions[2] repeats the id `notes::save`",
+        "effects": {
+          "notes::save": null,
+          "notes::list": null
         },
         "warned": []
       }

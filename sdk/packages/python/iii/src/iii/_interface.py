@@ -121,6 +121,9 @@ def _parse(text: str) -> tuple[dict[str, dict[str, Any]], dict[str, Schemas]]:
         function_id = fields.get("id")
         if not isinstance(function_id, str) or not function_id:
             raise ValueError(f"functions[{index}] has no `id`")
+        # A bad git merge can leave two entries of one function.
+        if function_id in functions:
+            raise ValueError(f"functions[{index}] repeats the id `{function_id}`")
         functions[function_id] = {
             "list": fields.get("effects"),
             "grade": fields.get("grade"),
