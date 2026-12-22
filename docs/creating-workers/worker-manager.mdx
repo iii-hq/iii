@@ -317,6 +317,35 @@ and reaches only what `expose_functions` exposes.
 Return an empty `namespaces` (or omit it) to leave the session unscoped: it declares any namespace,
 and only `allowed_functions` and `expose_functions` apply.
 
+## Admit browser pages
+
+A browser attaches `Origin` to every WebSocket upgrade, and any page the user opens can try to
+connect to any address the browser reaches, `localhost` included. Native SDKs send no `Origin`, and
+an upgrade without one is always admitted. An upgrade that carries one is admitted as follows:
+
+- A listener without `rbac`, such as the main `49134` one, refuses every origin with `403` unless
+  `allowed_origins` lists it.
+- A listener with `rbac` admits any origin, since its auth function decides who connects. Set
+  `allowed_origins` to narrow it to your app's pages.
+
+```yaml config.yaml
+- name: iii-worker-manager
+  config:
+    port: 3110
+    allowed_origins:
+      - https://app.example.com
+      - http://localhost:5173
+    rbac:
+      auth_function_id: auth::browser
+```
+
+Each entry is an `http` or `https` origin (scheme, host and port, with no path and no wildcard),
+`"null"` for the opaque origin browsers send from sandboxed frames and most `file:` pages, or `"*"`
+for every origin. Quote those two in YAML, where a bare `null` is no value and a bare `*` is an
+error. An empty list refuses every origin. The check covers the worker socket, `/otel` and
+channel sockets. A development server that proxies a page's socket to the engine forwards the
+page's `Origin` too: list that origin, or have the proxy drop the header.
+
 ## Drop silent sessions and hand names over
 
 Every listener, trusted or RBAC, accepts two more keys:

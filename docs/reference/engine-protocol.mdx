@@ -575,6 +575,13 @@ in-flight call and surfaces this code to the caller), `function_not_found`,
 to a private function from a connection that does not host it). A call through an observer can also
 fail with the codes in [Calls through an observer](#calls-through-an-observer).
 
+A handler can answer with a code of its own. An `InvocationError` with a string code and message
+thrown in Node or Python, one returned in Go, or an `Error::Remote` or stream error returned in
+Rust, answers with that error's code instead of `invocation_failed`. That includes the error of a
+failed call the handler rethrows, so a caller can see `function_not_found` or `FORBIDDEN` from a
+handler too. A rethrown timeout answers `TIMEOUT` from Node and Python, and `invocation_failed` from
+Go and Rust. The browser SDK answers `invocation_failed` for every error a handler throws.
+
 A `function_not_found` message names the namespace the lookup ran in, and lists the namespaces where
 the id does exist:
 `Function state::get not found in namespace default. It is registered in namespace(s): orders, analytics.`

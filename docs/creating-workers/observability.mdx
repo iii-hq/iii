@@ -234,6 +234,14 @@ The engine prints each line in its own output, labeled with the worker's OpenTel
 `logs_console_output: false`. It also stores each line: `iii call engine::logs::list` returns it,
 and the [console](../using-iii/ade) shows it next to the trace it was logged in.
 
+The engine keeps the last `logs_max_count` lines it received (1000 by default) in memory and drops
+lines older than `logs_retention_seconds`. Each `engine::logs::list` answer reports what the store
+has dropped since the engine started: `evicted` counts the lines those limits and
+`engine::logs::clear` removed, and `newest_evicted_unix_nano` is the newest timestamp among them
+(`null` when none had one). An answer with `start_time * 1_000_000 > newest_evicted_unix_nano` lost
+nothing the engine stored; one that reaches back to it may be missing lines. A restart empties the
+store and starts both again from zero.
+
 Under `iii compose --up`, the engine's output goes to `engine.log` in the compose state directory,
 `.iii/compose/<namespace>/` by default (see [Compose logs](../using-iii/compose#compose-logs)).
 
@@ -250,10 +258,43 @@ iii call engine::log::info --json '{"message":"processing link"}'
 iii call engine::logs::list | grep -C 10 "processing link"
 ```
 
+To find a record by what it holds, filter on its attributes: each `[key, value]` pair must match
+exactly, and an attribute that is not a string matches its JSON text (`"200"`, `"true"`).
+`engine::log::*` stores the keys of its `data` as attributes. `Logger` stores its data in one
+`log.data` attribute. A key that names no attribute exactly is a path, written as in [filter
+paths](../reference/filters#paths): segments split at `.`, and `\.` is a dot inside a segment. So
+`log\.data.slug` is `slug` inside `log.data` (in JSON, `"log\\.data.slug"`). `exclude_attributes`
+leaves out records that match any of its pairs.
+
+`service_name` matches a case-insensitive part of the record's service name: the worker's
+OpenTelemetry service name (`OTEL_SERVICE_NAME`) for `Logger`, and the `service_name` argument for
+`engine::log::*` (`unknown` when it is left out). A service name given to `Logger` itself is stored
+as the `service.name` attribute: find it with `attributes`.
+
+```bash
+# emit a log line with data
+iii call engine::log::info --json '{"message":"processing link","data":{"slug":"abc"}}'
+
+# find it by its data
+iii call engine::logs::list --json '{"attributes":[["slug","abc"]]}'
+
+# find what Logger logged with { slug: "abc" }
+iii call engine::logs::list --json '{"attributes":[["log\\.data.slug","abc"]]}'
+```
+
 <Note>
   `Logger` does not write to your worker's own output. To print a line in the worker's terminal, use
   the print function of the language.
 </Note>
+
+Under `iii compose --up`, a stdout line that starts with `[stdout]` is also shown on the terminal
+that runs Compose, as `[namespace/worker] message`. Use it for the few lines a person starting the
+project should see, such as a URL. See
+[Worker lines on the terminal](../using-iii/compose#worker-lines-on-the-terminal).
+
+```typescript
+console.log('[stdout] Dashboard: http://localhost:3000')
+```
 
 ## Traces
 
