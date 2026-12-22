@@ -133,6 +133,7 @@ fn make(database: &Path) -> Result<(), &'static str> {
 /// the database, and the programs of the host open both. Only root can give a file to another
 /// user, and a user gives it only to a group of its own. When the group stays another one, it gets
 /// nothing. The group of the database is then one of the others, so these get no more than it has.
+/// An ACL of the database is not copied.
 #[cfg(unix)]
 fn share_as(file: &std::os::fd::OwnedFd, database: &nix::libc::stat) -> nix::Result<()> {
     use nix::sys::stat::{Mode, fchmod, fstat};
@@ -150,6 +151,33 @@ fn share_as(file: &std::os::fd::OwnedFd, database: &nix::libc::stat) -> nix::Res
 /// Renames `from` to `to` in `folder`, and never over a file that is there (`EEXIST`).
 #[cfg(unix)]
 fn name_new(
+    folder: &std::os::fd::OwnedFd,
+    from: &std::ffi::OsStr,
+    to: &std::ffi::OsStr,
+) -> nix::Result<()> {
+    match rename_new(folder, from, to) {
+        // NFS, and ZFS before 2.2, have no such rename.
+        Err(nix::errno::Errno::EINVAL) => link_new(folder, from, to),
+        done => done,
+    }
+}
+
+/// The same with a second name. Only when there is no such rename: a stop between the two calls
+/// leaves both names, and the checks of the grants refuse a file with two.
+#[cfg(unix)]
+fn link_new(
+    folder: &std::os::fd::OwnedFd,
+    from: &std::ffi::OsStr,
+    to: &std::ffi::OsStr,
+) -> nix::Result<()> {
+    use nix::unistd::{UnlinkatFlags, linkat, unlinkat};
+
+    linkat(folder, from, folder, to, nix::fcntl::AtFlags::empty())?;
+    unlinkat(folder, from, UnlinkatFlags::NoRemoveDir)
+}
+
+#[cfg(unix)]
+fn rename_new(
     folder: &std::os::fd::OwnedFd,
     from: &std::ffi::OsStr,
     to: &std::ffi::OsStr,
@@ -323,6 +351,22 @@ mod tests {
         assert!(!root.join("elsewhere").exists());
         // The file that `make` wrote has gone.
         assert_eq!(names(&root), ["a.db", "a.db-journal"]);
+    }
+
+    /// The way of a file system with no rename that keeps a file.
+    #[test]
+    fn a_second_name_gives_the_journal_its_name_too() {
+        let (_root, root) = root();
+        let folder: std::os::fd::OwnedFd = fs::File::open(&root).unwrap().into();
+        let link = || link_new(&folder, "new".as_ref(), "a.db-journal".as_ref());
+        fs::write(root.join("new"), "").unwrap();
+        link().unwrap();
+        assert_eq!(names(&root), ["a.db-journal"]);
+
+        fs::write(root.join("a.db-journal"), "rows").unwrap();
+        fs::write(root.join("new"), "").unwrap();
+        assert_eq!(link(), Err(nix::errno::Errno::EEXIST));
+        assert_eq!(fs::read(root.join("a.db-journal")).unwrap(), b"rows");
     }
 
     /// The journal has its mode when its name appears: another start, or a program of the host,
