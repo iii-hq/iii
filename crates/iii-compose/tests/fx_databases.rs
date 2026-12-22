@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use iii_compose::fx::json::{Json, Obj};
+use iii_compose::fx::json::{Json, Obj, dumps};
 use iii_compose::fx::list::Checked;
 use iii_compose::fx::places::Given;
 use iii_compose::fx::report::report;
@@ -19,6 +19,8 @@ use iii_compose::fx::run::{
     Case, DbSeen, DbTable, Flow, Observed, Plan, Read, Recorded, Replay, Started, Step, check,
 };
 use iii_fx_coverage::{FileTotal, Snapshot, Tool};
+use iii_fx_policy::graph::{Namespace, NamespaceGraph, project_registration};
+use iii_fx_policy::{EarnedGrade, FunctionId, ScopeLimit};
 use iii_fx_scan::{Scan, scan};
 use indexmap::IndexMap;
 
@@ -90,6 +92,8 @@ struct Run {
     runs: Vec<(&'static str, Vec<Step>)>,
     /// What the databases saw after the last case.
     left: Vec<DbSeen>,
+    /// Each case has a mock, and two steps: without the mock, then with it.
+    mocks: bool,
 }
 
 /// A run of this body of `src/worker.ts`, after types for `orders` and `users` on `pg:5432`
@@ -112,6 +116,7 @@ fn worker(body: &str, runs: Vec<(&'static str, Vec<Step>)>) -> Run {
         start: step(vec![]),
         runs,
         left: Vec::new(),
+        mocks: false,
     }
 }
 
@@ -134,11 +139,11 @@ const WRITE: &str = "  await db.query(q) satisfies Fx<Write<Orders>>";
 const DELETE: &str = "  await db.query(q) satisfies Fx<Delete<Orders>>";
 
 impl Run {
-    /// The check of the run. Each step with no coverage ran each line.
-    fn check(self) -> Checked {
-        let spans = || self.scan.functions.values().flatten();
+    /// The coverage of a step that ran each line.
+    fn lines(&self) -> Snapshot {
+        let spans = self.scan.functions.values().flatten();
         let mut last: BTreeMap<String, Vec<u32>> = BTreeMap::new();
-        for (file, first, end) in spans() {
+        for (file, first, end) in spans {
             let lines = last.entry(file.clone()).or_default();
             lines.extend(*first as u32..=*end as u32);
         }
@@ -159,10 +164,15 @@ impl Run {
             };
             (file.clone(), total)
         });
-        let snapshot = Snapshot {
+        Snapshot {
             total: total.collect(),
             last,
-        };
+        }
+    }
+
+    /// The check of the run. Each step with no coverage ran each line.
+    fn check(self) -> Checked {
+        let snapshot = self.lines();
         let ran = |step: Step| Step {
             snapshot: step.snapshot.or_else(|| Some(snapshot.clone())),
             ..step
@@ -171,16 +181,29 @@ impl Run {
         let mut runs = Vec::new();
         for (function, steps) in self.runs {
             for (at, step) in steps.into_iter().enumerate() {
+                let (at, with_mocks) = match self.mocks {
+                    true => (at / 2, at % 2 == 1),
+                    false => (at, false),
+                };
                 let name = format!("case {at}");
-                cases.push(Case {
-                    function: function.into(),
-                    name: name.clone(),
-                    ..Case::default()
-                });
+                if !with_mocks {
+                    let mock = Json::Object(Obj::from_iter([("type".into(), "http".into())]));
+                    cases.push(Case {
+                        function: function.into(),
+                        name: name.clone(),
+                        mocks: mock
+                            .as_obj()
+                            .filter(|_| self.mocks)
+                            .cloned()
+                            .into_iter()
+                            .collect(),
+                        ..Case::default()
+                    });
+                }
                 runs.push(Recorded {
                     function: function.into(),
                     case: name,
-                    with_mocks: false,
+                    with_mocks,
                     step: ran(step),
                 });
             }
@@ -276,10 +299,6 @@ const NO_WRITE: &str =
     "no case showed the write of its table orders on pg:5432: add a case that writes a row";
 const NO_DELETE: &str =
     "no case showed the delete of its table orders on pg:5432: add a case that deletes a row";
-/// The engine refuses each case of a private function.
-const NO_CASE: &str = "no case can show the read of its table orders on pg:5432: a private \
-    function runs in the case of another function, and the check does not know which of them used \
-    the table";
 const EMPTY_DELETE: &str = "the delete of its table orders on pg:5432 ran and found no row: `setup`, \
     or a case before this one, must make a row that it deletes";
 const EMPTY_WRITE: &str = "the write of its table orders on pg:5432 ran and found no row: `setup`, \
@@ -325,6 +344,7 @@ fn orders_pg(function: &str, tables: &[&str]) -> Checked {
         start: step(vec![saw(PG, &[])]),
         runs: runs.into(),
         left: Vec::new(),
+        mocks: false,
     };
     run.check()
 }
@@ -668,8 +688,10 @@ fn a_refused_step_is_of_each_function() {
     };
     // It is no evidence for a type of the function.
     let checked = run(saw(PG, &["delete orders"]));
-    let no_delete = NO_CASE.replace("the read", "the delete");
-    assert_eq!(grade(&checked, "w::private"), declared(&no_delete));
+    assert_eq!(
+        grade(&checked, "w::private"),
+        declared(&of_a_caller(NO_DELETE))
+    );
     let checked = run(saw(PG, &["delete users"]));
     for id in ["w::f", "w::private"] {
         assert_eq!(grade(&checked, id).0, "unknown", "{id}");
@@ -682,33 +704,252 @@ fn a_refused_step_is_of_each_function() {
     assert_eq!(grade(&checked, "w::f"), declared(NOT_TOLD));
 }
 
-/// A case of `w::f` proves `w::private`, which it calls, but the check does not know which of the
-/// two used the table. A type on the table keeps `w::private` at `declared`. With no type, nothing
-/// says that a table can be missing (a known limit): the type of `w::f` explains it.
+/// The text for a private function: the case of another one shows its table.
+fn of_a_caller(text: &str) -> String {
+    let case = "add a case that passes, of a public function that calls it, and that ";
+    text.replace("add a case that ", case)
+}
+
+/// `w::f` with the line `caller`, which calls `w::private` with the line `private`. The engine
+/// refuses the case of `w::private`, and that step ran no line.
+fn with_private(caller: &str, private: &str, seen: DbSeen) -> Run {
+    // A local function that the two can share.
+    let save = [caller, private].contains(&SAVE).then_some(SAVES);
+    let body = format!(
+        "{}iii.registerFunction('w::f', async ({{ id }}) => {{\n{caller}\n  \
+         await iii.trigger({{ function_id: 'w::private', payload: {{ id }} }})\n}})\n\
+         iii.registerFunction('w::private', async ({{ id }}) => {{\n  const q = id\n{private}\n}})\n",
+        save.unwrap_or_default()
+    );
+    let refused = Step {
+        ok: false,
+        refused: true,
+        snapshot: Some(Snapshot::default()),
+        ..Step::default()
+    };
+    let runs = vec![
+        ("w::private", vec![refused]),
+        ("w::f", vec![step(vec![seen])]),
+    ];
+    worker(&body, runs)
+}
+
+const SAVE: &str = "  await save(id)";
+const SAVES: &str =
+    "async function save(q) {\n  await db.query(q) satisfies Fx<Write<Orders>>\n}\n";
+
+/// The grade of the chain of `w::f` in the graph of the engine, from the `interface.json` of the
+/// check, and whether a tier that requires `confirmed` lets a call of it through.
+fn chain(checked: &Checked) -> (EarnedGrade, bool) {
+    let file = dumps(&Json::Object(checked.interface.clone()));
+    let file: serde_json::Value = serde_json::from_str(&file).expect("JSON");
+    let id =
+        |text: &serde_json::Value| FunctionId::new(text.as_str().expect("an id")).expect("an id");
+    let mut graph = NamespaceGraph::new(Namespace::new("default").expect("a name"));
+    for entry in file["functions"].as_array().expect("functions") {
+        let grade = serde_json::from_value(entry["grade"].clone()).expect("a grade");
+        let list = entry["effects"].as_array().map(Vec::as_slice);
+        let ceiling = EarnedGrade::Confirmed;
+        let entry = project_registration(id(&entry["id"]), "w".into(), ceiling, grade, list);
+        graph.register(entry).expect("registered");
+    }
+    let tier = serde_json::json!({"origin": {"worker": "agent"}, "tiers": [{
+        "name": "tested", "grade": "confirmed",
+        "effects": {"read": "all", "write": "all", "delete": "all", "connects": "all"},
+    }]});
+    let tier: ScopeLimit = serde_json::from_value(tier).expect("a tier");
+    let snapshot = graph.snapshot();
+    let view = snapshot.function(&id(&"w::f".into())).expect("w::f");
+    let passes = view.evaluate_entry(&[tier]).is_ok();
+    (view.entry.effective_grade(), passes)
+}
+
+/// The case of its caller shows the table of a private function, so it does not hold the caller at
+/// `declared` in the chain.
 #[test]
-fn the_check_does_not_know_which_function_of_a_case_used_the_table() {
-    for (line, expected) in [
-        (READ, declared(NO_CASE)),
-        ("  await db.query(q)", confirmed()),
+fn the_case_of_its_caller_shows_the_table_of_a_private_function() {
+    for (line, seen, item) in [
+        (READ, "read orders", "Read<Orders> seen"),
+        (WRITE, "write orders", "Write<Orders> seen"),
+        (DELETE, "delete orders", "Delete<Orders> seen"),
     ] {
-        let body = format!(
-            "iii.registerFunction('w::f', async ({{ id }}) => {{\n{READ}\n  \
-             await iii.trigger({{ function_id: 'w::private', payload: {{ id }} }})\n}})\n\
-             iii.registerFunction('w::private', async ({{ id }}) => {{\n{line}\n}})\n"
-        );
-        let refused = Step {
-            ok: false,
-            refused: true,
-            // It ran no line.
-            snapshot: Some(Snapshot::default()),
-            ..Step::default()
-        };
-        let read = step(vec![saw(PG, &["read orders"])]);
-        let runs = vec![("w::private", vec![refused]), ("w::f", vec![read])];
-        let checked = worker(&body, runs).check();
+        let checked = with_private(line, line, saw(PG, &[seen])).check();
         assert_eq!(checked.error_texts(), [""; 0]);
-        assert_eq!(grade(&checked, "w::f"), confirmed());
-        assert_eq!(grade(&checked, "w::private"), expected, "{line}");
+        assert_eq!(checked.warnings, [""; 0]);
+        for id in ["w::f", "w::private"] {
+            assert_eq!(grade(&checked, id), confirmed(), "{id} {seen}");
+        }
+        assert_eq!(items(&checked, "w::private"), [item]);
+        assert_eq!(chain(&checked), (EarnedGrade::Confirmed, true), "{seen}");
+    }
+}
+
+/// Else it stays `declared`, and the chain of its caller too.
+#[test]
+fn what_does_not_show_the_table_of_a_private_function() {
+    const USERS: &str = "  await db.query(q) satisfies Fx<Write<Users>>";
+    type Change = fn(&mut Run);
+    /// The name, the lines of `w::f` and of `w::private`, what the database saw, what is
+    /// different, and the reason.
+    type Kept<'a> = (&'a str, &'a str, &'a str, &'a [&'a str], Change, &'a str);
+    /// The step of `w::f` without these lines of `w::private`.
+    fn without(run: &mut Run, gone: impl Fn(&(usize, usize)) -> (usize, usize)) {
+        let of = |id: &str| run.scan.functions[id].clone();
+        let mut own = of("w::private");
+        own.retain(|part| !of("w::f").contains(part));
+        let (file, first, last) = own[0].clone();
+        let (from, to) = gone(&(first, last));
+        let mut lines = run.lines();
+        let last = lines.last.get_mut(&file).expect("the file");
+        last.retain(|n| !(from..=to).contains(&(*n as usize)));
+        run.runs[1].1[0].snapshot = Some(lines);
+    }
+    /// One more case, which passes and in which `w::private` did not run.
+    fn one_that_passes(run: &mut Run) {
+        let first = run.runs[1].1[0].clone();
+        without(run, |lines| *lines);
+        run.runs[1].1.insert(0, first);
+    }
+    let no_write = of_a_caller(NO_WRITE);
+    let of_users = no_write.replace("orders", "users");
+    let cases: [Kept; 10] = [
+        (
+            "only the caller ran the line that the two share",
+            SAVE,
+            SAVE,
+            &["write orders"],
+            |run| without(run, |lines| *lines),
+            &no_write,
+        ),
+        (
+            "its lines did not run",
+            WRITE,
+            WRITE,
+            &["write orders"],
+            |run| without(run, |lines| *lines),
+            &no_write,
+        ),
+        (
+            "the line of the type did not run",
+            WRITE,
+            WRITE,
+            &["write orders"],
+            |run| without(run, |(first, _)| (first + 2, first + 2)),
+            &no_write,
+        ),
+        (
+            "another table",
+            WRITE,
+            USERS,
+            &["write orders"],
+            |_| (),
+            &of_users,
+        ),
+        (
+            "a read, and it writes",
+            READ,
+            WRITE,
+            &["read orders"],
+            |_| (),
+            &no_write,
+        ),
+        (
+            "a write, and it reads",
+            WRITE,
+            READ,
+            &["write orders"],
+            |_| (),
+            &of_a_caller(NO_READ),
+        ),
+        (
+            "no row",
+            DELETE,
+            DELETE,
+            &["delete orders none"],
+            |_| (),
+            EMPTY_DELETE,
+        ),
+        (
+            "a statement that nothing explains",
+            WRITE,
+            WRITE,
+            &["write orders"],
+            |run| {
+                let seen = &mut run.runs[1].1[0].databases[0];
+                seen.complete = false;
+                seen.unexplained = vec!["DROP INDEX".into()];
+            },
+            &no_write,
+        ),
+        (
+            "the case failed",
+            WRITE,
+            WRITE,
+            &["write orders"],
+            |run| {
+                one_that_passes(run);
+                run.runs[1].1[0].ok = false;
+            },
+            &no_write,
+        ),
+        (
+            "only the run without the mocks",
+            WRITE,
+            WRITE,
+            &["write orders"],
+            |run| {
+                run.mocks = true;
+                let refused = run.runs[0].1[0].clone();
+                run.runs[0].1.push(refused);
+                run.runs[1].1.push(Step {
+                    ok: true,
+                    ..Step::default()
+                });
+            },
+            &no_write,
+        ),
+    ];
+    for (name, caller, private, seen, change, reason) in cases {
+        let mut run = with_private(caller, private, saw(PG, seen));
+        change(&mut run);
+        let checked = run.check();
+        assert_eq!(checked.error_texts(), [""; 0], "{name}");
+        assert_eq!(grade(&checked, "w::private"), declared(reason), "{name}");
+        assert_eq!(chain(&checked), (EarnedGrade::Declared, false), "{name}");
+    }
+}
+
+/// A private function with no type on a table that the case used: the check does not know which
+/// function used it, so a warning asks for the type, and the grades stay.
+#[test]
+fn a_private_function_with_no_type_on_the_table_gets_a_warning() {
+    const NONE: &str = "  await db.query(q)";
+    let both = &["read orders", "write orders"];
+    let on_private = |checked: &Checked| -> Vec<String> {
+        let warnings = checked.warnings.iter();
+        warnings
+            .filter(|w| w.starts_with("w::private: it ran"))
+            .cloned()
+            .collect()
+    };
+    let checked = with_private(WRITE, NONE, saw(PG, both)).check();
+    assert_eq!(
+        on_private(&checked),
+        [
+            "w::private: it ran in a case with the read of the table orders on pg:5432, the write of the \
+          table orders on pg:5432, and has no type for it. The check does not know which function of \
+          the case used the table. When it was w::private, add the type: without it, interface.json \
+          does not show the table on this function."
+        ]
+    );
+    for id in ["w::f", "w::private"] {
+        assert_eq!(grade(&checked, id), confirmed(), "{id}");
+    }
+    assert_eq!(chain(&checked), (EarnedGrade::Confirmed, true));
+    // `Write` explains the read of its table too, and a case with no table asks for nothing.
+    for (private, seen) in [(WRITE, saw(PG, both)), (NONE, saw(PG, &[]))] {
+        let checked = with_private(WRITE, private, seen).check();
+        assert_eq!(on_private(&checked), [""; 0]);
     }
 }
 

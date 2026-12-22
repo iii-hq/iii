@@ -128,7 +128,7 @@ impl Databases {
 
     /// Why the table effect of the type `t`, which no case showed, keeps its function `declared`,
     /// for the author. None: [`Databases::not_told`] says it. `private`: the engine refuses each
-    /// case of the function, so no case can show it.
+    /// case of the function, so the case of another one shows it.
     pub fn not_shown(&self, types: &[Found], t: usize, private: bool) -> Option<String> {
         let effect = types[t].effect.as_ref()?;
         let at = addresses(effect).unwrap_or_default();
@@ -142,13 +142,6 @@ impl Databases {
             (None, None) => return None,
         };
         let table = effect.get("table").map(py_str).unwrap_or_default();
-        if private {
-            return Some(format!(
-                "no case can show the {kind} of its table {table} on {on}: a private function runs \
-                 in the case of another function, and the check does not know which of them used \
-                 the table"
-            ));
-        }
         if self.no_row.contains(&t) {
             let row = if kind == "delete" {
                 "deletes"
@@ -165,8 +158,13 @@ impl Databases {
             "write" => "writes a row",
             _ => "deletes a row",
         };
+        let case = if private {
+            "that passes, of a public function that calls it, and that"
+        } else {
+            "that"
+        };
         Some(format!(
-            "no case showed the {kind} of its table {table} on {on}: add a case that {add}"
+            "no case showed the {kind} of its table {table} on {on}: add a case {case} {add}"
         ))
     }
 }
