@@ -48,19 +48,26 @@ fn path_of(written: N) -> Vec<String> {
         .collect()
 }
 
-/// The methods that change a text.
-const CHANGES: [&str; 12] = [
+/// The methods that change a text: the ones of `String` with a `&mut self`. The
+/// ones with `mut` in the name are not here.
+const CHANGES: [&str; 18] = [
     "clear",
     "clone_from",
+    "drain",
     "extend",
+    "extend_from_within",
     "insert",
     "insert_str",
+    "make_ascii_lowercase",
+    "make_ascii_uppercase",
     "pop",
     "push",
     "push_str",
     "remove",
+    "remove_matches",
     "replace_range",
     "retain",
+    "split_off",
     "truncate",
 ];
 

@@ -276,6 +276,128 @@ fn the_code_says_that_rust_code_is_a_test() {
     }
 }
 
+/// Cargo builds the roots that the manifest names: a `#[cfg(test)] mod` of
+/// another root does not make one a test.
+#[test]
+fn a_root_of_the_manifest_is_no_test() {
+    let toml = |more: &str| format!("[package]\nname = \"w\"\n{more}");
+    let main = "#[cfg(test)]\nmod runtime;\nfn main() {}\n";
+    let lib = toml("[lib]\npath = \"src/runtime.rs\"\n");
+    let dotted = toml("[lib]\npath = \"./src/../src/runtime.rs\"\n");
+    let bin = toml("[[bin]]\nname = \"runtime\"\npath = \"src/runtime.rs\"\n");
+    let example = toml("[[bin]]\nname = \"x\"\npath = \"examples/server.rs\"\n");
+    let for_tests = toml(
+        "[[bin]]\nname = \"x\"\npath = \"tests/fixtures/fake.rs\"\nrequired-features = [\"fake\"]\n",
+    );
+    let inner = "[package]\nname = \"inner\"\n[lib]\npath = \"src/runtime.rs\"\n";
+    let support = "#[cfg(test)]\nmod support;\nfn main() {}\n";
+    type Files<'a> = Vec<(&'a str, &'a str)>;
+    let cases: Vec<(&str, bool, Files)> = vec![
+        (
+            "a lib",
+            true,
+            vec![
+                ("w/Cargo.toml", &lib),
+                ("w/src/main.rs", main),
+                ("w/src/runtime.rs", HANDLER),
+            ],
+        ),
+        (
+            "a lib with dots",
+            true,
+            vec![
+                ("w/Cargo.toml", &dotted),
+                ("w/src/main.rs", main),
+                ("w/src/runtime.rs", HANDLER),
+            ],
+        ),
+        (
+            "a bin",
+            true,
+            vec![
+                ("w/Cargo.toml", &bin),
+                ("w/src/main.rs", main),
+                ("w/src/runtime.rs", HANDLER),
+            ],
+        ),
+        (
+            "no root",
+            false,
+            vec![("w/src/main.rs", main), ("w/src/runtime.rs", HANDLER)],
+        ),
+        (
+            "a bin in a folder of examples",
+            true,
+            vec![
+                ("w/Cargo.toml", &example),
+                ("w/examples/server.rs", "mod ping;\nfn main() {}\n"),
+                ("w/examples/ping.rs", HANDLER),
+            ],
+        ),
+        (
+            "a bin for the tests",
+            false,
+            vec![
+                ("w/Cargo.toml", &for_tests),
+                ("w/src/main.rs", "fn main() {}\n"),
+                ("w/tests/fixtures/fake.rs", HANDLER),
+            ],
+        ),
+        (
+            "a package in the worker",
+            true,
+            vec![
+                ("w/src/main.rs", "fn main() {}\n"),
+                ("w/crates/inner/Cargo.toml", inner),
+                ("w/crates/inner/src/main.rs", main),
+                ("w/crates/inner/src/runtime.rs", HANDLER),
+            ],
+        ),
+        (
+            "a file of src/bin",
+            true,
+            vec![
+                ("w/src/bin/server.rs", HANDLER),
+                (
+                    "w/src/bin/other.rs",
+                    "#[cfg(test)]\n#[path = \"server.rs\"]\nmod server;\nfn main() {}\n",
+                ),
+            ],
+        ),
+        (
+            "a module of a bin",
+            false,
+            vec![
+                ("w/src/bin/server/main.rs", support),
+                ("w/src/bin/server/support.rs", HANDLER),
+            ],
+        ),
+        (
+            "a test of a package in src",
+            false,
+            vec![
+                ("w/src/main.rs", "fn main() {}\n"),
+                ("w/src/helper/Cargo.toml", "[package]\nname = \"helper\"\n"),
+                ("w/src/helper/src/lib.rs", ""),
+                ("w/src/helper/tests/probe.rs", HANDLER),
+            ],
+        ),
+        (
+            "a module of a package in src",
+            true,
+            vec![
+                ("w/src/main.rs", "fn main() {}\n"),
+                ("w/src/helper/Cargo.toml", "[package]\nname = \"helper\"\n"),
+                ("w/src/helper/src/lib.rs", "mod tests;\n"),
+                ("w/src/helper/src/tests/mod.rs", HANDLER),
+            ],
+        ),
+    ];
+    for (name, found, files) in cases {
+        assert_eq!(finds(&files), found, "{name}");
+    }
+}
+
 /// The library `crates/helper`, a path dependency of the worker.
 fn with_library<'a>(files: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
     let mut all = vec![
@@ -299,6 +421,14 @@ fn a_path_dependency_has_the_same_rule() {
     assert!(finds(&with_library(&[
         ("crates/helper/src/lib.rs", "mod examples;\n"),
         ("crates/helper/src/examples/mod.rs", HANDLER),
+    ])));
+    assert!(finds(&with_library(&[
+        (
+            "crates/helper/Cargo.toml",
+            "[package]\nname = \"helper\"\n[lib]\npath = \"src/ping.rs\"\n"
+        ),
+        ("crates/helper/src/other.rs", "#[cfg(test)]\nmod ping;\n"),
+        ("crates/helper/src/ping.rs", HANDLER),
     ])));
     assert!(!finds(&with_library(&[
         ("crates/helper/src/lib.rs", "#[cfg(test)]\nmod support;\n"),

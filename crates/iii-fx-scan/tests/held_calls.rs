@@ -358,6 +358,10 @@ fn a_name_that_an_expression_gives() {
             "fn run(x: In) -> Out { fn inner(x: In) -> Out { save(x) } let f = [inner]; f[0](x) }",
         ),
         (
+            "a loop",
+            "fn run(x: In) -> Out { let f = loop { break save; }; f(x) }",
+        ),
+        (
             "a closure",
             "fn run(x: In) -> Out { let pick = |n: u8| save; pick(1)(x) }",
         ),
@@ -410,6 +414,44 @@ fn a_pattern_with_another_name_of_the_struct() {
         ("a type alias", Unread, &main("type S = inner::Spec;")),
         ("a use as", Unread, &main("use inner::Spec as S;")),
     ]);
+}
+
+/// `use Actual as R`, and another struct with the name `R`.
+#[test]
+fn a_type_with_the_name_of_another_one() {
+    let main = |other: &str, handler: &str| {
+        format!(
+            "struct R {{ f: Held }}\nstruct Actual {{ f: Held }}\n\
+             fn both() {{ R {{ f: Arc::new(nothing) }}; Actual {{ f: Arc::new(save) }}; }}\n\
+             mod inner {{ {other}\n\
+             \x20   fn go(r: &R, x: In) -> Out {{ (r.f)(x) }}\n\
+             \x20   pub fn start(r: R) {{ iii.register_function(\"w::run\", RegisterFunction::new({handler})); }}\n\
+             }}\nfn main() {{ both(); inner::start(actual()); }}\n"
+        )
+    };
+    let read = "move |x: In| go(&r, x)";
+    let called = "move |x: In| (r.f)(x)";
+    check(&[
+        (
+            "another use as",
+            Unread,
+            &main("use crate::Actual as R;", read),
+        ),
+        (
+            "another use as, called",
+            Unread,
+            &main("use crate::Actual as R;", called),
+        ),
+        (
+            "another type",
+            Unread,
+            &main("type R = crate::Actual;", read),
+        ),
+    ]);
+    // `R` has no effect.
+    let own = main("use crate::{Actual, R};", read);
+    let found = scan_of("the-same-name", &own, &[]);
+    assert_eq!(says(&found), Says::Lost, "{:?}", found.unread);
 }
 
 /// A type of another crate gets its function far from the field.

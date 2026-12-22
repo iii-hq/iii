@@ -353,6 +353,14 @@ impl<'a> Search<'_, 'a> {
     /// The name of the type of the value `value`, through references and
     /// `Arc`, `Rc` and `Box`, when the scan is sure of it.
     pub(super) fn owner(&self, file: usize, value: N<'a>, depth: usize) -> Option<String> {
+        let owner = self.written_owner(file, value, depth)?;
+        // `use Actual as R;`, and another struct `R`.
+        let two = !self.types.structs_named(&owner).is_empty()
+            && (self.types.has_alias(&owner) || self.scanner.shapes.renames.gives(&owner));
+        (!two).then_some(owner)
+    }
+
+    fn written_owner(&self, file: usize, value: N<'a>, depth: usize) -> Option<String> {
         let depth = depth.checked_sub(1)?;
         let of = |value: Option<N<'a>>| self.owner(file, value?, depth);
         // What each of these functions of the worker gives, when it is one type.

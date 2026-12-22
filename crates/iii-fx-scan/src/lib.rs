@@ -120,6 +120,7 @@ mod access;
 mod deps;
 mod lang;
 mod local;
+mod roots;
 mod scan;
 mod schema;
 mod source;

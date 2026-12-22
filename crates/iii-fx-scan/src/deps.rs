@@ -36,6 +36,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::lang::Lang;
+use crate::roots::{not_lib, plain};
 use crate::source::{skipped_for_rust, skipped_name, third_party};
 
 /// The most path dependencies that the scan reads for one worker.
@@ -146,7 +147,7 @@ fn join(from: &Path, declared: &str) -> PathBuf {
 
 /// `path` with no `.`, and each `..` taken out with the name before it, as
 /// cargo joins the path of a dependency.
-fn lexical(path: &Path) -> PathBuf {
+pub(crate) fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {
@@ -459,7 +460,7 @@ fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Found> {
             if package.is_some_and(|name| SDK_PACKAGES.contains(&name)) {
                 continue;
             }
-            if real.starts_with(&worker) && !skipped_for_rust(prefix.split('/')) {
+            if real.starts_with(&worker) && !skipped_for_rust(&worker, prefix.split('/')) {
                 // In the worker folder: the scan reads its code with the worker's.
                 inner.push(real.clone());
                 todo.push_back(real);
@@ -473,25 +474,7 @@ fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Found> {
             names.extend(package.into_iter().chain(lib).map(crate_name));
             names.sort();
             names.dedup();
-            let build = table
-                .get("package")
-                .and_then(|p| p.get("build"))
-                .and_then(toml::Value::as_str);
-            let bins = table
-                .get("bin")
-                .and_then(toml::Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|bin| bin.get("path").and_then(toml::Value::as_str));
-            let not_lib = build
-                .into_iter()
-                .chain(bins)
-                .map(|path| {
-                    lexical(Path::new(path))
-                        .to_string_lossy()
-                        .replace('\\', "/")
-                })
-                .collect();
+            let not_lib = not_lib(&table).map(|path| plain("", path)).collect();
             out.push(Dependency {
                 lang: Lang::Rust,
                 prefix,

@@ -51,12 +51,12 @@ impl Scope {
             items: HashSet::new(),
         };
         for child in scope.named() {
+            // A `use` for the tests is not of the worker.
+            if in_test_code(child) && !in_test_code(scope) {
+                continue;
+            }
             match child.kind() {
                 "use_declaration" | "extern_crate_declaration" => {
-                    // A `use` for the tests is not of the worker.
-                    if in_test_code(child) && !in_test_code(scope) {
-                        continue;
-                    }
                     let mut names = HashMap::new();
                     imports(child, &mut names, &mut out.globs);
                     let sure = !conditional(child);
@@ -252,7 +252,7 @@ impl Renames {
     }
 
     /// Whether a `use .. as ..` of any file gives the name `name`.
-    pub(super) fn gives(&self, name: &str) -> bool {
+    pub(crate) fn gives(&self, name: &str) -> bool {
         self.by_name.contains_key(name)
     }
 

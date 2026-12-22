@@ -15,9 +15,10 @@ use anyhow::{Context, Result, anyhow};
 use sha2::{Digest, Sha256};
 use tree_sitter::{Language, Node, Parser, Tree};
 
-use crate::access::{Named, ends_with_path, is_root};
+use crate::access::{Named, ends_with_path};
 use crate::deps::Dependency;
 use crate::lang::Lang;
+use crate::roots::Roots;
 use crate::tree::{N, text};
 
 /// The suffixes that the scan reads, and the language of each one. TypeScript
@@ -69,14 +70,26 @@ pub(crate) fn skipped_name(name: &str) -> bool {
     third_party(name) || TESTS.contains(&name)
 }
 
-/// The folder with these parts, from the root of the worker, has no Rust code
-/// of the worker that the walk finds: a folder of tests counts out of `src`.
-pub(crate) fn skipped_for_rust<'a>(parts: impl IntoIterator<Item = &'a str>) -> bool {
+/// The folder with these parts, from the root `worker` of the worker, has no Rust
+/// code of the worker that the walk finds: a folder of tests counts out of `src`.
+pub(crate) fn skipped_for_rust<'a>(
+    worker: &Path,
+    parts: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    let mut folder = worker.to_path_buf();
     let mut in_src = false;
     parts.into_iter().any(|part| {
-        in_src |= part == "src";
-        third_party(part) || !in_src && TESTS.contains(&part)
+        folder.push(part);
+        let skipped = third_party(part) || !in_src && TESTS.contains(&part);
+        in_src = still_in_src(&folder, part, in_src);
+        skipped
     })
+}
+
+/// Whether the folders in `folder`, of the name `name`, are in the `src` of a
+/// package. Another package in it (`src/helper/Cargo.toml`) starts again.
+fn still_in_src(folder: &Path, name: &str, in_src: bool) -> bool {
+    (in_src || name == "src") && !folder.join("Cargo.toml").is_file()
 }
 
 /// A file of tests by its name: the names that the test tools of the language
@@ -104,6 +117,8 @@ pub struct Source {
     pub code: Vec<u8>,
     /// The parse tree of the file.
     pub tree: Tree,
+    /// Cargo builds it with no `mod` (see [`Roots`]).
+    pub(crate) root: bool,
 }
 
 impl Source {
@@ -192,7 +207,7 @@ fn files_under(
                 && !name.starts_with('.')
                 && !packages.iter().any(|file| path.join(file).exists())
             {
-                files_under(&path, in_src || name == "src", packages, out)?;
+                files_under(&path, still_in_src(&path, &name, in_src), packages, out)?;
             }
         } else {
             out.push(path);
@@ -257,6 +272,9 @@ fn read_sources(
     }
     let mut paths = Vec::new();
     files_under(folder, false, packages, &mut paths)?;
+    let manifests = paths.iter().filter(|path| path.ends_with("Cargo.toml"));
+    let manifests = manifests.filter_map(|path| path.strip_prefix(folder).ok());
+    let roots = Roots::new(folder, manifests.map(|path| parts_of(path).join("/")));
     let mut out = Vec::new();
     for path in paths {
         let relative = path.strip_prefix(folder).unwrap_or(&path);
@@ -269,7 +287,7 @@ fn read_sources(
         };
         let folders = || folders.iter().map(String::as_str);
         let skipped = match language {
-            "rust" => skipped_for_rust(folders()),
+            "rust" => false, // see `files_under`
             _ => folders().any(skipped_name) || name.starts_with("zz_iii_fx_"),
         };
         if skipped || test_file(language, name) || !path.is_file() {
@@ -282,7 +300,7 @@ fn read_sources(
             out.extend(parsed(path, parts.join("/"))?);
         }
     }
-    follow_modules(folder, keep, &mut out)?;
+    follow_modules(folder, keep, &roots, &mut out)?;
     // Python sorts the paths by their parts, as `Path` does.
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
@@ -316,6 +334,7 @@ fn parsed(path: PathBuf, name: String) -> Result<Option<Source>> {
         language,
         code,
         tree,
+        root: false,
     }))
 }
 
@@ -331,9 +350,10 @@ fn parsed(path: PathBuf, name: String) -> Result<Option<Source>> {
 fn follow_modules(
     folder: &Path,
     keep: &dyn Fn(&[String], &Path) -> bool,
+    roots: &Roots,
     out: &mut Vec<Source>,
 ) -> Result<()> {
-    if !out.iter().any(|src| src.language == "rust") {
+    if roots.to_read().next().is_none() && !out.iter().any(|src| src.language == "rust") {
         return Ok(());
     }
     let real =
@@ -344,13 +364,35 @@ fn follow_modules(
     for src in out.iter().filter(|src| src.language == "rust") {
         read.insert(real(&src.path)?);
     }
+    // The real file `to` of the folder, which the walk did not read.
+    let more = |to: &Path| -> Result<Option<Source>> {
+        let Ok(relative) = to.strip_prefix(&root) else {
+            return Ok(None); // behind a link
+        };
+        let parts = parts_of(relative);
+        let folders = parts.iter().rev().skip(1).rev().map(String::as_str);
+        if !skipped_for_rust(&root, folders)
+            || parts.iter().any(|part| part.starts_with('.'))
+            || !keep(&parts, to)
+        {
+            return Ok(None);
+        }
+        parsed(folder.join(relative), parts.join("/"))
+    };
+    for name in roots.to_read() {
+        let path = folder.join(name);
+        if path.is_file() && read.insert(real(&path)?) {
+            out.extend(more(&real(&path)?)?);
+        }
+    }
     let mut at = 0;
     while at < out.len() {
-        let src = &out[at];
+        let src = &mut out[at];
         at += 1;
         if src.language != "rust" {
             continue;
         }
+        src.root = roots.has(&src.name);
         let top = N::new(src.root(), &src.code);
         let mut named = Named::default();
         named.read(top);
@@ -359,7 +401,7 @@ fn follow_modules(
                 .children()
                 .iter()
                 .any(|item| item.kind() == "inner_attribute_item" && test_item(&item.named())),
-            root: is_root(&src.name)
+            root: src.root
                 || (top.named().iter()).any(|item| {
                     item.kind() == "function_item" && text(item.field("name")) == "main"
                 }),
@@ -371,18 +413,7 @@ fn follow_modules(
             for path in module.on_disk(&here) {
                 let to = real(&path)?;
                 if module.paths.is_empty() && !read.contains(&to) {
-                    let Ok(relative) = to.strip_prefix(&root) else {
-                        continue; // behind a link
-                    };
-                    let parts = parts_of(relative);
-                    let folders = parts.iter().rev().skip(1).rev().map(String::as_str);
-                    if !skipped_for_rust(folders)
-                        || parts.iter().any(|part| part.starts_with('.'))
-                        || !keep(&parts, &to)
-                    {
-                        continue;
-                    }
-                    let Some(src) = parsed(folder.join(relative), parts.join("/"))? else {
+                    let Some(src) = more(&to)? else {
                         continue;
                     };
                     out.push(src);
@@ -600,7 +631,9 @@ pub(crate) fn in_test_code(node: N) -> bool {
     let mut up = Some(node);
     while let Some(item) = up {
         let kind = item.kind();
-        if (kind.ends_with("_item") || kind.ends_with("_declaration"))
+        let is_item = kind.ends_with("_item") || kind.ends_with("_declaration");
+        // `#[cfg(test)] cfg_if! { .. }`
+        if (is_item || item.is(&["macro_invocation", "expression_statement"]))
             && test_item(&attributes(item))
         {
             return true;
@@ -612,7 +645,7 @@ pub(crate) fn in_test_code(node: N) -> bool {
 
 /// The text of a Rust string literal, as rustc reads it: `"a\x62"` is `ab`,
 /// `r#"a"#` is `a`. None for another kind or a bad escape.
-fn rust_string(node: N) -> Option<String> {
+pub(crate) fn rust_string(node: N) -> Option<String> {
     let literal = node.text();
     match node.kind() {
         "raw_string_literal" => {

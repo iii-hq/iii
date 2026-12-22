@@ -35,8 +35,8 @@ const UNREAD: &str = "unread";
 /// The tests run at the same time: each scan has its own folder.
 static SCANS: AtomicUsize = AtomicUsize::new(0);
 
-/// The ids that `w::run` calls, and [`UNREAD`]. `main`: `src/main.rs` with no
-/// `fn main`.
+/// The ids that `w::run` calls, and [`UNREAD`]. `main`: `src/main.rs`; with no
+/// `fn main`, the function `run` is the handler.
 fn run(name: &str, main: &str, more: &[(&str, &str)]) -> Vec<String> {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("iii-fx-scan-library-use")
@@ -44,7 +44,12 @@ fn run(name: &str, main: &str, more: &[(&str, &str)]) -> Vec<String> {
     if folder.exists() {
         fs::remove_dir_all(&folder).expect("remove the old folder");
     }
-    let main = format!("{main}{START}");
+    let start = if main.contains("fn main()") {
+        ""
+    } else {
+        START
+    };
+    let main = format!("{main}{start}");
     let files = [("src/main.rs", main.as_str()), ("src/state.rs", STATE)];
     for (file, text) in files.iter().chain(more) {
         let path = folder.join(file);
@@ -513,12 +518,31 @@ fn a_name_far_away() {
     }
     let far = run("chain-far", &chain(200, "*"), &[]);
     assert_eq!(far, [UNREAD]);
+    // The mark stays when another build gives the library.
+    let main = chain(200, "state").replace(
+        "mod m { use crate::p1::state;",
+        "mod m { #[cfg(windows)] use crate::p1::state; #[cfg(unix)] use worker_clients::state;",
+    );
+    assert_eq!(run("chain-far-and-near", &main, &[]), [LIBRARY, UNREAD]);
     // Globs that the scan cannot follow: it stops, and the function has the mark.
     let globs: String = (0..12).map(|at| format!("use other_{at}::*;\n")).collect();
     let main =
         format!("{globs}use worker_clients::queue;\nfn run(x: In) -> Out {{ state::set(x) }}\n");
     let many = run("many-globs", &main, &[]);
     assert!(many.is_empty() || many == [UNREAD], "{many:?}");
+}
+
+/// The tests have another `use`, also in a macro.
+#[test]
+fn a_macro_of_the_tests() {
+    let main = "mod state;\nmod own { pub use crate::state; }\nuse own::*;\n\
+         #[cfg(test)]\ncfg_if! { if #[cfg(unix)] { use worker_clients::state; } }\n\
+         fn run(x: In) -> Out { state::set(x) }\n";
+    assert_eq!(run("test-macro", main, &[]), [OWN]);
+    let renamed = "mod state;\nmod own { pub use crate::state as store; }\nuse own::*;\n\
+         #[cfg(test)]\ncfg_if! { if #[cfg(unix)] { use worker_clients::state as store; } }\n\
+         fn run(x: In) -> Out { store::set(x) }\n";
+    assert_eq!(run("test-macro-renamed", renamed, &[]), [OWN]);
 }
 
 /// A function of the library that the code does not call by its name.
@@ -574,6 +598,151 @@ fn the_library_as_a_value() {
             &[OWN],
         ),
     ]);
+}
+
+/// `main` makes a client of the library, and the handler uses it.
+#[test]
+fn a_client_that_the_code_keeps() {
+    let handler = |code: &str, handler: &str| {
+        format!(
+            "use worker_clients::with_client;\n\
+             fn main() {{ {code}\n\
+             \x20   iii.register_function(\"w::run\", RegisterFunction::new({handler})); }}\n"
+        )
+    };
+    let svc = |field: &str, call: &str| {
+        let main = handler(
+            &format!("let svc = Svc {{ c: {field} }};"),
+            "move |x| svc.go(x)",
+        );
+        format!(
+            "struct Svc {{ c: C }}\nimpl Svc {{ fn go(&self, x: In) -> Out {{ {call} }} }}\n{main}"
+        )
+    };
+    let go = |code: &str| {
+        let main = handler("let c = with_client(&o);", "move |x| go(&c, x)");
+        format!("fn go(c: &With, x: In) -> Out {{ {code} }}\n{main}")
+    };
+    let c = "let c = with_client(&o);";
+    let s = "let s = with_client(&o).state();";
+    let followed = [
+        ("a variable", handler(c, "move |x| c.state().set(x)")),
+        ("a module in a variable", handler(s, "move |x| s.set(x)")),
+        (
+            "a clone",
+            handler(
+                "let c = Arc::new(with_client(&o));",
+                "move |x| { let c = c.clone(); async move { c.state().set(x).await } }",
+            ),
+        ),
+        (
+            "a clone of a module",
+            handler(
+                s,
+                "move |x| { let s = s.clone(); async move { s.set(x).await } }",
+            ),
+        ),
+        ("a field", svc("with_client(&o)", "self.c.state().set(x)")),
+        (
+            "a field, in two steps",
+            svc("with_client(&o)", "let s = self.c.state(); s.set(x)"),
+        ),
+        ("a parameter", go("c.state().set(x)")),
+        ("a macro", go("tokio::join!(c.state().set(x), other(x))")),
+        (
+            "a module in a macro",
+            go("let s = c.state(); tokio::join!(s.set(x))"),
+        ),
+        (
+            "a macro in a macro",
+            "fn run(x: In) -> Out { join!(worker_clients::with_client(&o).state().set(x)) }\n"
+                .into(),
+        ),
+        (
+            "a function that gives it",
+            "fn client() -> With { worker_clients::with_client(&o) }\n\
+             fn run(x: In) -> Out { client().state().set(x) }\n"
+                .into(),
+        ),
+        (
+            "a static",
+            "static C: LazyLock<With> = LazyLock::new(|| worker_clients::with_client(&o));\n\
+             fn run(x: In) -> Out { C.state().set(x) }\n"
+                .into(),
+        ),
+        (
+            "a path of the type",
+            handler(
+                c,
+                "move |x| worker_clients::state::With::set(&c.state(), x)",
+            ),
+        ),
+        (
+            "a use of the type",
+            handler(
+                c,
+                "move |x| { use worker_clients::state::With; With::set(&c.state(), x) }",
+            ),
+        ),
+        (
+            "a variable of some builds",
+            handler(&format!("#[cfg(unix)]\n{c}"), "move |x| c.state().set(x)"),
+        ),
+        (
+            "type arguments in a macro",
+            go("join!(c.state().set::<Order>(x))"),
+        ),
+        (
+            "a file with two readings",
+            "use worker_clients::*;\n#[cfg(windows)]\nfn with_client(o: O) -> With { With }\n\
+             fn client() -> With { with_client(&o) }\n\
+             fn run(x: In) -> Out { client().state().set(x) }\n"
+                .into(),
+        ),
+    ];
+    for (name, main) in &followed {
+        assert_eq!(
+            run(&name.replace([' ', ','], "-"), main, &[]),
+            [LIBRARY],
+            "{name}"
+        );
+    }
+    let kept = [
+        (
+            "a module in a field",
+            svc("with_client(&o).state()", "self.c.set(x)"),
+        ),
+        (
+            "a module in a pair",
+            handler(
+                "let (s, n) = (with_client(&o).state(), 1);",
+                "move |x| s.set(x)",
+            ),
+        ),
+    ];
+    for (name, main) in &kept {
+        let found = run(&name.replace(' ', "-"), main, &[]);
+        assert!(
+            found == [LIBRARY] || found.contains(&UNREAD.to_string()),
+            "{name}: {found:?}"
+        );
+    }
+    // Code that has no client of the library.
+    let none: [&str; 0] = [];
+    let other = "worker_clients::queue::push(1);";
+    for (name, main) in [
+        (
+            "an own method",
+            handler(c, "move |x| { c.queue(); names.set(x) }"),
+        ),
+        (
+            "a method with its variable",
+            handler(s, "move |x| { names.get(x) }"),
+        ),
+        ("no client", handler(other, "move |x| other.state().set(x)")),
+    ] {
+        assert_eq!(run(&name.replace(' ', "-"), &main, &[]), none, "{name}");
+    }
 }
 
 #[test]

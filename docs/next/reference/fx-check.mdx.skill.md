@@ -182,7 +182,11 @@ function: its types, its calls, and its grade.
   `../crates/console-ui/src/lib.rs`.
 - Rust code is test code only when the code says so: a function with `#[test]`; an item, a `mod` or
   a file under `#[cfg(test)]`, also through the `mod` items that lead to the file; and the folders
-  `tests/`, `benches/` and `examples/` beside `src/`. The name of a file or of a module says
+  `tests/`, `benches/` and `examples/` beside `src/`. A crate root is no test code: a file that a
+  `Cargo.toml` names (`[lib]` `path`, `[[bin]]` `path`, `package.build`), or that Cargo finds by
+  itself. A `[[bin]]` with `required-features` in one of those folders is a program for the tests:
+  the scan does not read it. A folder in the worker with its own `Cargo.toml` is a package with its own `src/` and
+  `tests/`. The name of a file or of a module says
   nothing: `src/handlers/test_connection.rs`, `src/foo_test.rs`, `mod tests;` with no
   `#[cfg(test)]`, and `src/examples/` are code of the worker. In the other languages, the names are
   the ones that the test tools read: `*.test.ts`, `*.spec.ts` (and `.js`), `test_*.py`, `*_test.py`,
@@ -268,9 +272,9 @@ function: its types, its calls, and its grade.
   the type of `x` in `(x.f)(..)`, for a part of an enum and a `static` that the code can change, or
   when it finds code that can set the field in another way: `&mut x.f`, `addr_of_mut!(x.f)`,
   `x.f.method(..)` with a method that is not a known read (`clone`, `as_ref`), a macro that gets the
-  field or the type (not one that only reads, as `info!`), a derive that writes a constructor, or a
+  field or the type (not one that only reads, as `info!`), a derive that writes a constructor, a
   module with a file that the scan does not read (`#[path]` out of the worker) that names the type
-  or the field.
+  or the field, or a module that the scan does not find.
 - A field of a type of another crate, as `client: Client`, holds a function when the scan sees one
   go in it: `Client::new(|x| save(x))`. A function that reads the field reaches that one. When the
   scan goes back through 64 values and is not at the first one, the function is `unknown`.
@@ -289,7 +293,7 @@ function: its types, its calls, and its grade.
 | The scan found no registration and no `fn` definition of its id: code that the scan does not read or the SDK registers it (`createStream`), its id is made at run time, or a build tool renamed it | `<id>: the check found no registration of it in the code that the scan reads`, then `(the scan cannot read the id at src/questions.rs:686, ...)`, or ``: a build tool renamed the function of `fn` at worker.ts:81`` |
 | Its handler is no function that the scan finds: a name of another crate or package, or a default export under another name                                                          | ``<id>: <file>:<line>: the check cannot read its code: its handler `other_crate::handle` is no function that the scan finds in the worker``                                                                          |
 | Rust code that calls or reads a place that holds a function, when the scan does not follow it: `(ctx.save)(x)` with a `ctx` whose type it does not know, or a field with a value that it cannot read | ``<id>: <file>:<line>: the check cannot read its code: it calls the function that `ctx.save` holds, which the scan does not follow``                                                                                 |
-| Rust code that uses the library `worker_clients`, when the scan cannot tell which function it calls (see [Calls through the library](#calls-through-the-library)) | ``<id>: <file>:<line>: the check cannot read its code: it uses `with_client` of the library `worker_clients`, which the scan does not follow`` |
+| Rust code that uses the library `worker_clients`, when the scan cannot tell which function it calls (see [Calls through the library](#calls-through-the-library)) | ``<id>: <file>:<line>: the check cannot read its code: it uses `state::set` of the library `worker_clients`, which the scan does not follow`` |
 | A Rust handler that takes a function from the code around it, when the scan does not follow it: a parameter whose callers it does not know, or a value that it cannot read | ``<id>: <file>:<line>: the check cannot read its code: its handler can call a function of the code around it that the scan does not follow`` |
 | The worker has a local dependency that the scan cannot read (see [The functions of the source](#the-functions-of-the-source))                                                       | ``<id>: <manifest>:<line>: the check cannot read its code: the worker has the local dependency `lib` (`file:../../lib`) that the scan does not read: <why>``                                                         |
 | A line of the function did not run, no case calls it, or the run measured no coverage of it; and the worker states no effect type                                                   | `<id>: <why>, and the worker states no effect type: the check cannot read what its code does`                                                                                                                        |
@@ -718,8 +722,13 @@ file. The check uses it when the worker under test has a compose entry and the f
   builds only have a `use`, a `mod` or an item under `#[cfg(..)]` or in a macro (`cfg_if!`). One
   under `#[cfg(test)]` is not read.
 - Rust: when a name can be of the library and the scan cannot tell which function it is, the function
-  of the worker is `unknown`: a client in a variable (`let c = with_client(&other);`), a name behind
-  more than 64 `use`, or an item that a macro makes with that name.
+  of the worker is `unknown`: a name behind more than 64 `use`, or an item that a macro makes with
+  that name.
+- Rust: the scan follows a client in a variable (`let c = with_client(&other);`). For a client that
+  the code keeps in a field, an argument or a result, each `x.state().set(..)` of the worker can be a
+  call of the library. When the code keeps one worker module of it
+  (`Svc { s: with_client(&other).state() }`), a function that calls a method with the name of a
+  function of that module (`x.set(..)`) is `unknown`.
 - A local name hides the library in its scope: the call is not read there. A call outside that scope
   is read. See the table below.
 

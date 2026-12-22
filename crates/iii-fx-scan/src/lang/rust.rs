@@ -299,6 +299,7 @@ fn written_keys(node: N) -> Vec<Key> {
                 | "tuple_expression"
                 | "parenthesized_expression"
                 | "return_expression"
+                | "break_expression"
                 | "block" => true,
                 "field_initializer"
                 | "let_declaration"
@@ -635,15 +636,19 @@ pub(super) fn shadowed(function: N) -> Option<N> {
                 }
             }
             "block" => {
-                let sure = scope.named().into_iter().filter(|s| !conditional(*s));
-                for statement in sure {
+                for statement in scope.named() {
+                    let mut names = Vec::new();
                     match statement.kind() {
                         "let_declaration" if !items_only && statement.end() <= at => {
-                            pattern_names(statement.field("pattern"), &mut local);
+                            pattern_names(statement.field("pattern"), &mut names);
                         }
                         // A function of a block is its name in all of the block.
-                        "function_item" => local.push(text(statement.field("name"))),
+                        "function_item" => names.push(text(statement.field("name"))),
                         _ => {}
+                    }
+                    // `conditional` is slow: only for the statement with the name.
+                    if names.contains(&name) && !conditional(statement) {
+                        return Some(scope);
                     }
                 }
             }

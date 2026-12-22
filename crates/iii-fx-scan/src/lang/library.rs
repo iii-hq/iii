@@ -28,7 +28,12 @@
 //!
 //! A name of the library that is not called is a call too: `map(state::set)`,
 //! `join!(state::set(x))`. The code around a name that the scan cannot follow
-//! is unread: `let c = with_client(&other)`, and a name behind too many `use`.
+//! is unread: a name behind too many `use`.
+//!
+//! The code can keep a client, and call it in another function:
+//! `let c = with_client(&other); move |x| c.state().set(x)`. The scan follows a
+//! variable; for a field, an argument or a result, each `x.state().set(..)` of the
+//! worker can be a call of the client.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -37,7 +42,7 @@ use std::rc::Rc;
 use super::bound;
 use super::rust::{in_use, is_macro, is_value_name, joined, parts, shadowed, uses, uses_in_macro};
 use crate::Bindings;
-use crate::access::{Access, Places, is_root};
+use crate::access::{Access, Places};
 use crate::source::{Source, attributes, conditional, in_test_code};
 use crate::tree::{N, starts_upper, text};
 
@@ -48,6 +53,16 @@ const MOST_PATHS: usize = 1024;
 
 /// The function of the library that gives a client.
 const CLIENT: &str = "with_client";
+/// The type of a client, and of each module of it.
+const TYPE: &str = "With";
+
+/// The code around a value that gives the same value.
+const TRANSPARENT: [&str; 4] = [
+    "parenthesized_expression",
+    "reference_expression",
+    "unary_expression",
+    "try_expression",
+];
 
 /// The library crate, and the module of a demo.
 const ROOTS: [&str; 2] = ["worker_clients", "workers"];
@@ -164,6 +179,20 @@ pub(crate) struct LibraryCalls<'a> {
     pub(crate) calls: Vec<(usize, LibraryCall<'a>)>,
     /// The names that can be of the library, and that the scan does not follow.
     pub(crate) unread: Vec<At<'a>>,
+    /// The nodes of `calls`, with their ids.
+    known: HashSet<(usize, String)>,
+    /// The clients that the code keeps: the modules that it took of each one.
+    clients: BTreeSet<Vec<String>>,
+    /// The variables that the search followed.
+    read: HashSet<(usize, Vec<String>)>,
+}
+
+impl<'a> LibraryCalls<'a> {
+    fn add(&mut self, file: usize, call: LibraryCall<'a>) {
+        if self.known.insert((call.call.node.id(), call.id.clone())) {
+            self.calls.push((file, call));
+        }
+    }
 }
 
 type At<'a> = (usize, N<'a>);
@@ -225,12 +254,13 @@ impl<'a, 'b> Library<'a, 'b> {
                 // `Store::set` is of a type.
                 let of_type = path.len() > 1 && starts_upper(&path[0]);
                 if (names.contains(last) || others.contains(last))
-                    && (!of_type || others.contains(&path[0]))
+                    && (!of_type || path[0] == TYPE || others.contains(&path[0]))
                 {
                     self.name((file, node), &path, &mut out);
                 }
             }
         }
+        self.kept(&mut out);
         out
     }
 
@@ -251,43 +281,110 @@ impl<'a, 'b> Library<'a, 'b> {
             return;
         }
         let sure = !out.other;
-        let mut unread = out.of_macro || out.stopped && out.library.is_empty();
+        let unread = out.of_macro || out.stopped;
         for path in &out.library {
-            let call = called(node);
-            let given = match bound(self.bindings, path) {
-                Some(id) => Some((call, id)),
-                None if path == &[CLIENT] => {
-                    let given = self.of_client(call);
-                    unread |= given.is_none();
-                    given
+            match bound(self.bindings, path) {
+                Some(id) => {
+                    let call = called(node);
+                    found.add(file, LibraryCall { call, id, sure });
                 }
-                None => None,
-            };
-            let given = given.map(|(call, id)| LibraryCall { call, id, sure });
-            found.calls.extend(given.map(|call| (file, call)));
+                None if path == &[CLIENT] => {
+                    self.client((file, value_of(node)), &[], sure, found);
+                }
+                None => {}
+            }
         }
         if unread {
             found.unread.push(at);
+            found.clients.insert(Vec::new());
         }
     }
 
-    /// The function that a chain of methods on `call`, a call of `with_client`,
-    /// calls: `with_client(&other).state().set(x)`.
-    fn of_client(&self, call: N<'a>) -> Option<(N<'a>, String)> {
-        let mut methods = Vec::new();
-        let mut value = call;
+    /// Follows a client, or a module of one, through the methods that the code
+    /// calls on it and the variable that has it: `let s = with_client(&other).state();`.
+    /// `names`: the methods before `value`. Else the code keeps it (see [`Self::kept`]).
+    fn client(&self, at: At<'a>, names: &[String], sure: bool, found: &mut LibraryCalls<'a>) {
+        let (file, mut value) = at;
+        let mut names = names.to_vec();
         loop {
-            let field = value.parent().filter(|p| p.kind() == "field_expression")?;
-            if !field.field("value")?.same(value) {
-                return None;
+            if let Some((name, call, next)) = method_of(value).and_then(method) {
+                value = next;
+                names.push(name);
+                if let Some(id) = bound(self.bindings, &names) {
+                    found.add(file, LibraryCall { call, id, sure });
+                    return;
+                }
+                if !self.is_module(&names) {
+                    names.pop(); // `.clone()`
+                }
+                continue;
             }
-            methods.push(text(field.field("field")));
-            value = called(field);
-            if value.same(field) {
-                return None;
+            match value.parent() {
+                Some(out) if out.is(&TRANSPARENT) => value = out,
+                _ => break,
             }
-            if let Some(id) = bound(self.bindings, &methods) {
-                return Some((value, id));
+        }
+        let declared = value.parent().filter(|p| p.kind() == "let_declaration");
+        let declared = declared.filter(|p| !conditional(*p));
+        let variable = declared.and_then(|d| d.field("pattern").zip(d.parent()));
+        let Some((variable, block)) = variable.filter(|(v, _)| v.kind() == "identifier") else {
+            found.clients.insert(names);
+            return;
+        };
+        if !found.read.insert((variable.node.id(), names.clone())) {
+            return;
+        }
+        for node in block.walk() {
+            let uses_it = node.kind() == "identifier"
+                && node.start() > value.end()
+                && node.text() == variable.text()
+                && is_value_name(node)
+                && shadowed(node).is_some_and(|scope| scope.same(block));
+            if uses_it {
+                self.client((file, node), &names, false, found);
+            }
+        }
+    }
+
+    /// The names of a module of the library, as `with_client(&other)` has them.
+    fn is_module(&self, names: &[String]) -> bool {
+        let mut all = self.bindings.names.keys();
+        all.any(|name| name.len() > names.len() && name.starts_with(names))
+    }
+
+    /// The calls of the clients that the code keeps out of a variable: in a field, an
+    /// argument or a result. `x.state().set(..)` can be of each one. `x.set(..)`
+    /// with a kept `with_client(&other).state()` is unread: a name alone says too little.
+    fn kept(&self, found: &mut LibraryCalls<'a>) {
+        if found.clients.is_empty() {
+            return;
+        }
+        let mut methods = Vec::new();
+        for &(file, root) in self.roots {
+            let all = root.walk().filter_map(|node| Some((node, method(node)?)));
+            methods.extend(all.map(|(node, method)| (file, node, method)));
+        }
+        let mut read = 0;
+        while read < found.clients.len() {
+            read = found.clients.len();
+            for client in found.clients.clone() {
+                for (file, _, (name, _, value)) in &methods {
+                    let names = joined(&client, [name.clone()]);
+                    if self.is_module(&names) {
+                        self.client((*file, *value), &names, false, found);
+                    }
+                }
+            }
+        }
+        for (file, node, (name, call, _)) in methods {
+            let known = || found.known.iter().any(|(id, _)| *id == call.node.id());
+            let of_one = |client: &Vec<String>| {
+                let names = joined(client, [name.clone()]);
+                bound(self.bindings, &names).is_some()
+            };
+            if found.clients.iter().any(of_one) && !known() {
+                let place = node.parent().filter(|p| p.kind() == "field_expression");
+                found.unread.push((file, place.unwrap_or(node)));
             }
         }
     }
@@ -378,18 +475,20 @@ impl<'a, 'b> Library<'a, 'b> {
     }
 
     fn library(&self, path: &[String], out: &mut Readings) -> Answer {
+        // `state::With::set(&client, x)`
+        let path: Vec<String> = path.iter().filter(|p| *p != TYPE).cloned().collect();
         let known = path == [CLIENT]
             || path.is_empty()
             || self
                 .bindings
                 .names
                 .keys()
-                .any(|name| name.starts_with(path));
+                .any(|name| name.starts_with(&path));
         if !known {
             // As a function that the bindings do not have.
             return self.unknown(out);
         }
-        out.library.insert(path.to_vec());
+        out.library.insert(path);
         Answer::Found
     }
 
@@ -606,10 +705,10 @@ impl<'a, 'b> Library<'a, 'b> {
         let mut out = Vec::new();
         while let Some(current) = todo.pop() {
             let parents = self.places.parents(current);
-            if parents.is_empty() && !is_root(&self.files[current].name) {
+            if parents.is_empty() && !self.files[current].root {
                 return vec![];
             }
-            if is_root(&self.files[current].name) {
+            if self.files[current].root {
                 out.extend(self.roots.iter().filter(|(root, _)| *root == current));
             }
             todo.extend(parents.iter().filter(|&&parent| seen.insert(parent)));
@@ -636,12 +735,12 @@ impl<'a> Scope<'a> {
             items: Vec::new(),
         };
         for child in scope.named() {
-            if is_macro(child) {
-                out.of_macro(child);
-            }
             // A `use` for the tests is not of the worker.
             if in_test_code(child) && !in_test_code(scope) {
                 continue;
+            }
+            if is_macro(child) {
+                out.of_macro(child);
             }
             match child.kind() {
                 "use_declaration" => out.import(child, !conditional(child)),
@@ -759,6 +858,49 @@ fn called(name: N) -> N {
         }
     }
     name
+}
+
+/// The value of the call of `name`: in a macro, its arguments.
+fn value_of(name: N) -> N {
+    let arguments = name.next_sibling().filter(|_| in_macro(name));
+    let arguments = arguments.filter(|n| n.kind() == "token_tree");
+    arguments.unwrap_or_else(|| called(name))
+}
+
+fn in_macro(node: N) -> bool {
+    node.parent().is_some_and(|p| p.kind() == "token_tree")
+}
+
+/// The name of the method that the code calls on `value`, or of its field.
+fn method_of(value: N) -> Option<N> {
+    if in_macro(value) {
+        let dot = value.next_sibling().filter(|dot| dot.text() == ".");
+        return dot.and_then(N::next_sibling);
+    }
+    let field = value.parent().filter(|p| p.kind() == "field_expression");
+    let field = field.filter(|p| p.field("value").is_some_and(|v| v.same(value)));
+    field.and_then(|p| p.field("field"))
+}
+
+/// The method that `name` is: its name, the call, and the value of the call.
+fn method(name: N) -> Option<(String, N, N)> {
+    if name.kind() == "field_identifier" {
+        let field = name.parent().filter(|p| p.kind() == "field_expression")?;
+        let call = called(field);
+        return (!call.same(field)).then(|| (name.text(), call, call));
+    }
+    let after_dot = |n: N| n.prev_sibling().is_some_and(|dot| dot.text() == ".");
+    if name.kind() != "identifier" || !in_macro(name) || !after_dot(name) {
+        return None;
+    }
+    let mut arguments = name.next_sibling()?;
+    if arguments.text() == "::" {
+        // `.set::<Order>(x)`
+        while arguments.kind() != "token_tree" {
+            arguments = arguments.next_sibling()?;
+        }
+    }
+    (arguments.kind() == "token_tree").then(|| (name.text(), name, arguments))
 }
 
 fn is_module(node: N) -> bool {

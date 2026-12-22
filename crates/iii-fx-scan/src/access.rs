@@ -29,8 +29,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::lang::Lang;
-use crate::source::{Source, attributes, in_test_code, parse_rust};
-use crate::tree::{N, text, unquote};
+use crate::source::{Source, attributes, in_test_code, parse_rust, rust_string};
+use crate::tree::{N, text};
 
 /// The attributes that change neither who can call a function nor its parameters.
 const INERT: [&str; 20] = [
@@ -261,7 +261,7 @@ impl Places {
                 let mut seen = HashSet::from([file]);
                 let mut todo = vec![file];
                 while let Some(current) = todo.pop() {
-                    if parents[current].is_empty() && !is_root(&files[current].name) {
+                    if parents[current].is_empty() && !files[current].root {
                         return None;
                     }
                     todo.extend(parents[current].iter().filter(|&&p| seen.insert(p)));
@@ -306,15 +306,6 @@ impl Places {
             Access::Crate => !self.crates[from].is_disjoint(&self.crates[to]),
         }
     }
-}
-
-/// A crate root that Cargo finds by itself, in the worker or in a crate of it.
-pub(crate) fn is_root(name: &str) -> bool {
-    let name = format!("/{name}");
-    ["/src/main.rs", "/src/lib.rs", "/build.rs"]
-        .iter()
-        .any(|root| name.ends_with(root))
-        || name.contains("/src/bin/")
 }
 
 /// The `build.rs` of a package: its modules are not in the worker.
@@ -388,7 +379,8 @@ impl Module {
         let mut found = false;
         for path in self.on_disk(file) {
             found = true;
-            if read.contains(&fs::canonicalize(&path).ok()?) {
+            let real = fs::canonicalize(&path).ok()?;
+            if read.contains(&real) {
                 continue;
             }
             let code = fs::read(&path).ok()?;
@@ -511,14 +503,5 @@ fn plain(name: &str) -> String {
 
 /// The text of a string that is the path of a Rust file.
 fn rust_path(node: N) -> Option<String> {
-    let path = match node.kind() {
-        "raw_string_literal" => node
-            .text()
-            .trim_start_matches('r')
-            .trim_matches('#')
-            .trim_matches('"')
-            .to_string(),
-        _ => unquote(Some(node))?,
-    };
-    path.ends_with(".rs").then_some(path)
+    rust_string(node).filter(|path| path.ends_with(".rs"))
 }

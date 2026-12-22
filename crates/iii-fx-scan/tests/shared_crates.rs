@@ -525,6 +525,26 @@ fn an_id_through_a_struct_keeps_each_value() {
         "fn main() { my_ui::NativeUi::new(\"w\").renamed().register(&iii); }\n",
     );
     assert_eq!(found["unread"][0]["id"], Value::Null, "{found:#}");
+
+    // A method changes it.
+    for method in [
+        "push_str(\"x\")",
+        "make_ascii_uppercase()",
+        "drain(..1)",
+        "split_off(3)",
+    ] {
+        let more =
+            format!("pub fn renamed(mut self) -> Self {{ self.function_id.{method}; self }}");
+        let found = scan_with(
+            &more,
+            "fn main() { my_ui::NativeUi::new(\"w\").renamed().register(&iii); }\n",
+        );
+        let unread = &found["unread"][0];
+        assert!(
+            unread["why"].is_string() && unread["id"].is_null(),
+            "{method}: {found:#}"
+        );
+    }
 }
 
 /// The type of the parameter is its written type: a name that the function
@@ -1327,9 +1347,18 @@ impl Reload {{
             with(case("#[path = \"../../more/build.rs\"]\nmod more;", &format!("{first} let reload = more::build();"), ""), "more/build.rs", build),
         ),
         (
-            "a file out of the worker that does not name the type",
+            "a file that the scan skips and that does not name the type",
             Says::Found,
-            with(case("#[path = \"../../more/build.rs\"]\nmod more;", "let reload = my_ui::Reload::new(Arc::new(save));", ""), "more/build.rs", "// Reload { f }\npub fn log() { info!(\"Reload f\"); }\n#[cfg(test)] mod tests { use super::*; fn f() -> Reload { Reload::new(x) } }\n"),
+            with(case("#[path = \"../vendor/build.rs\"]\nmod more;", "let reload = my_ui::Reload::new(Arc::new(save));", ""), "w/vendor/build.rs", "// Reload { f }\npub fn log() { info!(\"Reload f\"); }\n#[cfg(test)] mod tests { use super::*; fn f() -> Reload { Reload::new(x) } }\n"),
+        ),
+        (
+            "a path with an escape",
+            Says::Unread,
+            with(
+                with(case("#[path = \"../vendor/bu\\x69ld.rs\"]\nmod more;", &format!("{first} let reload = more::build();"), ""), "w/vendor/build.rs", build),
+                "w/src/more.rs",
+                "",
+            ),
         ),
         (
             "tests in their own file",
