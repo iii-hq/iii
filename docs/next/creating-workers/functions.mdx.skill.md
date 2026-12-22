@@ -46,7 +46,7 @@ as a `function_id`.
 
     const url = process.env.III_URL;
     if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, { namespace: "orders" });
+    const worker = registerWorker(url);
     ```
 
   </Tab>
@@ -62,12 +62,15 @@ as a `function_id`.
 
     worker = register_worker(
         os.environ["III_URL"],
-        InitOptions(worker_name="math", namespace="orders"),
+        InitOptions(worker_name="math"),
     )
     ```
 
   </Tab>
   <Tab title="Rust">
+    Add the crates of the example: `cargo add schemars@0.8 serde_json` and
+    `cargo add serde --features derive`.
+
     ```rust
     use iii_sdk::{register_worker, Error, InitOptions};
     use schemars::JsonSchema;
@@ -89,10 +92,7 @@ as a `function_id`.
         let url = std::env::var("III_URL").expect("III_URL must be set");
         let worker = register_worker(
             &url,
-            InitOptions {
-                namespace: Some("orders".into()),
-                ..Default::default()
-            },
+            InitOptions::default(),
         );
 
         // the connection runs on a thread of its own: park so the process stays up
@@ -127,7 +127,7 @@ as a `function_id`.
     var _ = iii.Fn(add)
 
     func main() {
-    	client := iii.RegisterWorker(os.Getenv("III_URL"), iii.WithNamespace("orders"))
+    	client := iii.RegisterWorker(os.Getenv("III_URL"))
     	defer client.Close()
 
     	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -478,7 +478,7 @@ security controls.
 
     const url = process.env.III_URL;
     if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, { namespace: "orders" });
+    const worker = registerWorker(url);
 
     worker.registerFunction(
       "math::multiply",
@@ -503,7 +503,7 @@ security controls.
 
     worker = register_worker(
         os.environ["III_URL"],
-        InitOptions(worker_name="math", namespace="orders"),
+        InitOptions(worker_name="math"),
     )
 
     worker.register_function(
@@ -530,10 +530,7 @@ security controls.
         let url = std::env::var("III_URL").expect("III_URL must be set");
         let worker = register_worker(
             &url,
-            InitOptions {
-                namespace: Some("orders".into()),
-                ..Default::default()
-            },
+            InitOptions::default(),
         );
 
         let mut headers = HashMap::new();
@@ -569,7 +566,7 @@ security controls.
     )
 
     func main() {
-    	client := iii.RegisterWorker(os.Getenv("III_URL"), iii.WithNamespace("orders"))
+    	client := iii.RegisterWorker(os.Getenv("III_URL"))
 
     	timeoutMs := uint64(5000)
     	_, err := client.RegisterHTTPFunction(
@@ -654,7 +651,7 @@ error out.
 
     const url = process.env.III_URL;
     if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, { namespace: "orders" });
+    const worker = registerWorker(url);
 
     const add = worker.registerFunction("math::add", async (payload: { a: number; b: number }) => {
       return { c: payload.a + payload.b };
@@ -672,7 +669,7 @@ error out.
 
     worker = register_worker(
         os.environ["III_URL"],
-        InitOptions(worker_name="math", namespace="orders"),
+        InitOptions(worker_name="math"),
     )
 
     def add_handler(payload: dict) -> dict:
@@ -700,10 +697,7 @@ error out.
         let url = std::env::var("III_URL").expect("III_URL must be set");
         let worker = register_worker(
             &url,
-            InitOptions {
-                namespace: Some("orders".into()),
-                ..Default::default()
-            },
+            InitOptions::default(),
         );
 
         let add = worker.register_function(
@@ -732,7 +726,7 @@ error out.
     )
 
     func main() {
-    	client := iii.RegisterWorker(os.Getenv("III_URL"), iii.WithNamespace("orders"))
+    	client := iii.RegisterWorker(os.Getenv("III_URL"))
 
     	add, err := client.RegisterFunction("math::add", func(ctx context.Context, data json.RawMessage) (any, error) {
     		var payload struct {

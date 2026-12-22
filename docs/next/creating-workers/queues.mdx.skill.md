@@ -62,6 +62,8 @@ iii call -n dev queue::define --json '{"queue":"email-jobs","config":{}}'
 
 ### Enqueue a function
 
+The examples call `email::send`, the function that [Consume messages](#consume-messages) creates.
+
 An enqueue call is a function call with the enqueue action. The queue runs the function later, and
 the caller gets a receipt before the function starts:
 
@@ -603,9 +605,9 @@ group share one consumer, which handles each message once.
 
 `engine::queue::list_topics` lists every topic. `engine::queue::topic_stats` reports the counters of
 one topic: `depth` is the messages waiting for the consumer and `dlq_depth` is the dead-lettered
-messages. A topic with no waiting messages reports `depth: 0`. For a named queue, `consumer_count`
-reports its active delivery slots. A topic that no observer subscribes to does not register, so
-there is nothing to inspect.
+messages. A topic with no waiting messages reports `depth: 0`. The `queue` worker reports
+`subscriber_count` and `consumer_count` as 0, so do not use them to count consumers. A topic that no
+observer subscribes to does not register, so there is nothing to inspect.
 
 List every topic:
 
@@ -614,8 +616,14 @@ iii call -n dev engine::queue::list_topics
 ```
 
 ```json
-[{ "name": "emails", "broker_type": "builtin", "subscriber_count": 1 }]
+[
+  { "name": "email:signup", "broker_type": "builtin", "subscriber_count": 0 },
+  { "name": "emails", "broker_type": "builtin", "subscriber_count": 0 },
+  { "name": "harness:usage", "broker_type": "builtin", "subscriber_count": 0 }
+]
 ```
+
+The engine observes `email:signup` and `harness:usage` for its telemetry, so they are in the list.
 
 Get the counters of the `emails` topic:
 
@@ -624,12 +632,13 @@ iii call -n dev engine::queue::topic_stats topic=emails
 ```
 
 ```json
-{ "depth": 0, "consumer_count": 1, "dlq_depth": 0, "config": null }
+{ "depth": 0, "consumer_count": 0, "dlq_depth": 0, "delivered": 1, "failed": 0, "config": null }
 ```
 
 <Note>
-  The list holds two kinds of queue. A pub/sub topic appears once an observer subscribes to it and
-  shows `broker_type: "builtin"`. A configured named queue shows `broker_type: "function_queue"`.
+  The list holds two kinds of queue: pub/sub topics, which appear once an observer subscribes to them,
+  and configured named queues. `broker_type` is the adapter of the queue worker for both, `builtin`
+  by default.
 </Note>
 
 ## Inspecting Dead Letter Queue Messages
@@ -769,7 +778,7 @@ iii call -n dev engine::queue::dlq_messages topic=emails
   {
     "id": "0b9c…",
     "payload": { "to": "a@b.com", "subject": "hi" },
-    "error": "ErrorBody { code: \"invocation_failed\", message: \"forced failure\"...",
+    "error": "function call failed",
     "failed_at": 1718900000,
     "retries": 3,
     "size_bytes": 64
@@ -800,6 +809,24 @@ iii call -n dev engine::queue::dlq_messages topic=emails
 ### Redriving or discarding a single message
 
 To handle one message instead of the whole topic, pass the `id` from `engine::queue::dlq_messages`.
+
+The redrive above leaves the dead-letter queue empty, so make two new failures first. Set the handler
+that throws again, restart the worker, and publish two messages:
+
+```bash
+iii call -n dev compose::restart container=email
+iii call -n dev iii::durable::publish --json '{"topic":"emails","data":{"to":"a@b.com","subject":"hi"}}'
+iii call -n dev iii::durable::publish --json '{"topic":"emails","data":{"to":"a@b.com","subject":"hi"}}'
+```
+
+After a few seconds, both messages are in the dead-letter queue. Restore the handler, restart the
+worker, and get the two ids:
+
+```bash
+iii call -n dev compose::restart container=email
+iii call -n dev engine::queue::dlq_messages topic=emails
+```
+
 Redrive one message back to the main queue:
 
 ```bash
@@ -810,12 +837,12 @@ iii call -n dev iii::queue::redrive_message topic=emails message_id=0b9c…
 { "queue": "emails", "message_id": "0b9c…", "redriven": 1 }
 ```
 
-Or discard it, deleting it from the DLQ permanently:
+Discard the other one, which deletes it from the DLQ permanently:
 
 ```bash
-iii call -n dev iii::queue::discard_message topic=emails message_id=0b9c…
+iii call -n dev iii::queue::discard_message topic=emails message_id=7f3a…
 ```
 
 ```json
-{ "queue": "emails", "message_id": "0b9c…", "redriven": 1 }
+{ "queue": "emails", "message_id": "7f3a…", "redriven": 1 }
 ```

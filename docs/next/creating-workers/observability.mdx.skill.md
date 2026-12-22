@@ -293,11 +293,12 @@ A trace captures the spans of a call as it moves across workers, the headline vi
 request end to end. Traces come from worker function invocations: a worker records a span each time
 it handles a call. Built-in `engine::*` functions are not traced by default (set
 `III_OTEL_TRACE_BUILTINS=true` to include them), so call a worker function to produce a trace. The
-Logging examples define `links::process`, a worker function:
+Logging examples define `links::process`, a worker function. `-n dev` is the namespace of the Compose
+daemon in [Create a new worker](./workers#create-a-new-worker):
 
 ```bash
 # call the worker function to produce a trace
-iii call links::process slug=iii-intro url=https://iii.dev
+iii call -n dev links::process slug=iii-intro url=https://iii.dev
 
 # count the recorded traces
 iii call engine::traces::list | jq '.total'
