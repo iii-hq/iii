@@ -930,6 +930,134 @@ mod tests {
         }
     }
 
+    /// A worker for SQL databases: the URL of a file has no address, so its entry opens nothing
+    /// and does not stop the start. A host alone has the port of the default of the type.
+    #[test]
+    fn a_file_url_opens_nothing_and_a_host_alone_has_the_default_port() {
+        let url = |default: &str| json!({"config": "dbs.*.url", "default": default});
+        let items = json!([
+            connect(url("postgres://pg.fallback.example:5432")),
+            connect(url("mysql://my.fallback.example:3306")),
+            connect(json!({"config": "dbs.*.ssh.host", "default": "localhost:22"})),
+            connect(json!({"config": "cache", "default": "redis://localhost:6379"})),
+            connect(json!({"env": "DB_URL"})),
+        ]);
+        let start = |config: serde_json::Value, env: &[(&str, &str)]| {
+            let entry = format!(
+                "{{worker: path://./api, fx: {{sealed: true, stale: ignore}}, \
+                 config_override: {config}}}"
+            );
+            seal(&setup(Some(effects(items.clone())), &entry), env, &[])
+        };
+        let named = |seal: &CompiledSeal, key: &str| {
+            let key = Some(KeyRef::Config(key.into()));
+            seal.left_out.iter().any(|place| place.key == key)
+        };
+
+        // One SQLite entry and one Postgres entry: only the address of Postgres.
+        let compiled = start(
+            json!({"dbs": {
+                "lite": {"url": "sqlite:/tmp/x.db"},
+                "pg": {"url": "postgres://u@pg.example:5433/x"},
+            }}),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            hosts(&compiled),
+            [engine_grant(), ("pg.example".to_string(), 5433)]
+        );
+        // There is nothing to say about the file.
+        assert!(!named(&compiled, "dbs.lite.url"), "{:?}", compiled.left_out);
+
+        // A URL with no port has the one of its scheme, whatever the default of the type is.
+        let compiled = start(
+            json!({"dbs": {
+                "pg": {"url": "postgres://u@pg.example/x"},
+                "my": {"url": "mysql://my.example"},
+            }, "cache": "rediss://cache.example/0"}),
+            &[("DB_URL", "postgresql://env.example/x")],
+        )
+        .unwrap();
+        assert_eq!(
+            hosts(&compiled),
+            [
+                engine_grant(),
+                ("cache.example".to_string(), 6379),
+                ("env.example".to_string(), 5432),
+                ("my.example".to_string(), 3306),
+                ("pg.example".to_string(), 5432),
+            ]
+        );
+
+        // Files only, with a key that has no `*` and with an env: the seal of no address.
+        let compiled = start(
+            json!({"dbs": {"lite": {"url": "sqlite::memory:"}}, "cache": "file:///tmp/cache"}),
+            &[("DB_URL", "sqlite:///tmp/x.db")],
+        )
+        .unwrap();
+        assert_eq!(hosts(&compiled), [engine_grant()]);
+        assert!(!named(&compiled, "cache"), "{:?}", compiled.left_out);
+
+        // Hosts alone.
+        let compiled = start(
+            json!({"dbs": {
+                "a": {"url": "sqlite:/x", "ssh": {"host": "ssh.example"}},
+                "b": {"url": "sqlite:/x", "ssh": {"host": "10.1.2.3"}},
+            }, "cache": "cache.example"}),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            hosts(&compiled),
+            [
+                ("10.1.2.3".to_string(), 22),
+                engine_grant(),
+                ("cache.example".to_string(), 6379),
+                ("ssh.example".to_string(), 22),
+            ]
+        );
+
+        // Each other value of the operator refuses the start, by its key and without the value.
+        let entry = |field: &str, value: &str| {
+            let (name, rest) = field.split_once('.').unwrap_or((field, ""));
+            let value = json!(value);
+            let value = if rest.is_empty() {
+                value
+            } else {
+                json!({rest: value})
+            };
+            json!({"dbs": {"lite": {"url": "sqlite:/x"}, "bad": {name: value}}})
+        };
+        for (field, value) in [
+            ("url", "postgres:///CANARY"),
+            ("url", "postgres:CANARY"),
+            ("url", "amqp://CANARY.example"),
+            ("url", "sqlite://x:CANARY/y"),
+            ("ssh.host", "CANARY.example:"),
+            ("ssh.host", "CANARY.example:0"),
+            ("ssh.host", "CANARY.example:ssh"),
+            ("ssh.host", "me@CANARY.example"),
+            ("ssh.host", "CANARY example"),
+        ] {
+            let refused = start(entry(field, value), &[]).unwrap_err();
+            assert_eq!(refused.code, NOT_COMPILED, "{value}");
+            let key = format!("configuration key `dbs.bad.{field}`");
+            assert!(refused.reason.contains(&key), "{value}: {refused:?}");
+            assert!(!refused.reason.contains("CANARY"), "{refused:?}");
+        }
+        // The port of the default does not open the loopback of the host.
+        let refused = start(entry("ssh.host", "localhost"), &[]).unwrap_err();
+        assert_eq!(refused.code, OPERATOR_PLANE);
+        // No default: a host alone stays an error.
+        let refused = start(json!({}), &[("DB_URL", "pg.example")]).unwrap_err();
+        assert_eq!(refused.code, NOT_COMPILED);
+        assert!(
+            refused.reason.contains("env DB_URL names no port"),
+            "{refused:?}"
+        );
+    }
+
     /// The text for an entry that only the stored value has: null takes it away, and the key of
     /// its field would grant it again.
     #[test]
@@ -1107,7 +1235,7 @@ mod tests {
                 "api:s3",
                 json!({"config": "s3.url", "default": "https://*.example.com"}),
             ),
-            connect(json!({"env": "CACHE", "default": "redis://localhost"})),
+            connect(json!({"env": "CACHE", "default": "amqp://localhost"})),
         ];
         let interface = |items: &[serde_json::Value]| Some(effects(json!(items)));
         let all: Vec<_> = kept.iter().chain(&unused).cloned().collect();
@@ -1165,8 +1293,7 @@ mod tests {
                 ),
                 (
                     "api:upstream",
-                    "env CACHE names no port, and only http and https have a default port; write \
-                     the port",
+                    "env CACHE names no port, and a seal knows no default port for it; write the port",
                     true
                 ),
             ]
@@ -1177,7 +1304,7 @@ mod tests {
             ("ADC", "~/adc.json", "starts with `~`"),
             ("ADC", "/etc/adc.json", "is at or under /etc"),
             ("ADC", "../adc.json", "has a `..` part"),
-            ("CACHE", "redis://localhost", "names no port"),
+            ("CACHE", "amqp://localhost", "names no port"),
             ("CACHE", "", "is empty"),
             (
                 "CACHE",

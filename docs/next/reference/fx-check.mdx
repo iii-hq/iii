@@ -545,7 +545,7 @@ worker.ts:33: orders::summary has no response schema: `Page<Order>` is a generic
 | `name`     | The worker and the type, `state:Entry`, for a kind with a resource or a host.                                                                                 |
 | `function` | The function, for `call` and `unknown`.                                                                                                                       |
 | `place`    | Where the effect is: `table`, `folder`, `file`, `memory`, `env`, `config`, `default`, `host`, `port`.                                                         |
-| `grade`    | On an own item: `seen` (the test saw it), `ran` (its line ran), `in code` (its line did not run, or its key has no value in the check). Not on a `from` item. |
+| `grade`    | On an own item: `seen` (the test saw it), `ran` (its line ran), `in code` (its line did not run, or its key has no place in the check). Not on a `from` item. |
 | `from`     | `{ "function", "grade" }`: the item is of the called function `function`, whose grade in its own file is `grade`.                                             |
 
 After each `call` item come the items of the called function: its own items (the items with no
@@ -869,6 +869,27 @@ check does not know the place. This is a WARNING, not an ERROR:
 A value that is not an address or a path is an ERROR, also when the type has a default. This
 includes a map, a list, a number, or a boolean at the key, and a list that has the key in it. A key
 under a text, a number, or a boolean has no value: with `tls: false`, `tls.ca` has none.
+
+What the value of a key gives to a type with an address:
+
+| Value                                                                                                                            | Address                                                                               |
+| -------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| A URL or `host:port` with a port                                                                                                 | The host and the port.                                                                |
+| A URL with no port: `http`, `https`, `postgres`, `postgresql`, `mysql`, `redis`, `rediss`                                        | The host, with the default port of the scheme: 80, 443, 5432, 5432, 3306, 6379, 6379. |
+| A host alone: `ssh.example`, `10.0.0.5`                                                                                          | The host, with the port that the default of the type writes (`localhost:22`).         |
+| A host alone, when the type has no default, or a default with no port in its text (`https://s3.example`)                         | ERROR                                                                                 |
+| The URL of a file: `sqlite:/tmp/x.db`, `sqlite::memory:`, `file:///tmp/x`                                                        | None. It is not an ERROR.                                                             |
+| A URL with no host in another scheme, such as `postgres:///db`, or with a path as its host (`postgres://%2Frun%2Fpostgresql/db`) | ERROR. It is a connection to a local socket, which has no address to declare.         |
+| A URL with no port in another scheme, such as `amqp://mq.example`, a bad port (`0`, `abc`), or another text                      | ERROR                                                                                 |
+
+When all the values of a key are the URL of a file, the check does not know the place, as for a key
+with no value: it gives a WARNING, the grade of the effect is `in code`, and the function is not
+`confirmed`. With a `*` in the key, an entry with the URL of a file has no place, and the other
+entries have theirs.
+
+When `config` or `env` of `cases.json` gives the key a value, the check reads that value: a value
+that is no address is an ERROR, also when the compose file has a good one. When the compose file has
+the URL of a file, the list has no address, also when `cases.json` gives one.
 
 A part of a configuration key that is `*` is each entry of a map: `buckets.*.endpoint_url` is the
 `endpoint_url` of each entry of `buckets`. The check compares the run with the place of each entry of

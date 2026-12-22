@@ -1825,6 +1825,12 @@ A map, a list, a number, or a boolean where the text of a key must be is not a k
 value of the operator like this refuses the start, also when the type has a default. A key under a
 text, a number, or a boolean is not set: with `tls: false`, the key `tls.ca` has no value.
 
+For an address, a URL with no port such as `postgres://pg.example/db` has the default port of its
+scheme, and a host alone such as `ssh.example` has the port that the default of the type writes.
+The URL of a file (`sqlite:/data/x.db`, `file:///data/x`) has no address: it opens nothing, it does
+not stop the start, and Compose prints no line for it. See
+[the table of values](../reference/fx-check#casesjson).
+
 A configuration key of an effect can have `*` as one of its parts, for each entry of a map:
 `buckets.*.endpoint_url`. The seal has one place for each entry of `buckets`: the value of the entry,
 else the default of the type. Each rule here is for one entry, so one bucket can have a grant while

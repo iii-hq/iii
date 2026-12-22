@@ -16,7 +16,7 @@ use super::json::{Json, Obj, dumps_sorted};
 use super::judge::{
     Found, Thing, calls_of, does, flat, kind_of, named, not_seen, reads_of, visible,
 };
-use super::places::{resolved, unset_key};
+use super::places::{file_key, resolved, unset_key};
 use super::run::{Coverage, Plan, RunResult, spans};
 use crate::fx_obj;
 
@@ -1286,15 +1286,23 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
     }
 
     for found in types {
-        if let Some((what, key)) = found.effect.as_ref().and_then(unset_key) {
+        let effect = found.effect.as_ref();
+        let unset = effect.and_then(unset_key).map(|key| {
+            let why = "no value in the compose file or in the test, and the type has no default";
+            (key, why)
+        });
+        let no_place = unset.or_else(|| {
+            let why = "no network address, only the URL of a file";
+            effect.and_then(file_key).map(|key| (key, why))
+        });
+        if let Some(((what, key), why)) = no_place {
             let what = if what == "env" {
                 "env"
             } else {
                 "configuration key"
             };
             warnings.push(format!(
-                "{}: {}: the {what} {key} has no value in the compose file or in the test, and the type has \
-                 no default: the test does not know its place",
+                "{}: {}: the {what} {key} has {why}: the test does not know its place",
                 found.place(),
                 found.text,
             ));
@@ -2317,6 +2325,16 @@ mod tests {
         [&entry["grade"], &effect["grade"]].map(super::super::json::py_str)
     }
 
+    /// The host and the port of the first effect of a function, as JSON.
+    fn address_of(list: &Obj, id: &str) -> String {
+        let entry = list["functions"].as_obj().expect("functions")[id]
+            .as_obj()
+            .expect("an entry");
+        let effect = effects_of(entry)[0].as_obj().expect("an effect");
+        let address = [&effect["host"], &effect["port"]].map(Json::clone);
+        super::super::json::dumps(&Json::Array(address.into()))
+    }
+
     /// The warnings of a list for the places that the test does not know.
     fn places_not_known(warnings: &[String]) -> Vec<&str> {
         let not_known = |warning: &&str| warning.contains("does not know its place");
@@ -2368,6 +2386,94 @@ mod tests {
 
     /// An effect whose key has no value is no ERROR, and no run confirms it: its line ran, and
     /// it is `in code`, in a `declared` function. What the test sees there has no type.
+    /// The entries of a worker for SQL databases: the URL of a file has no address, so it is no
+    /// error, it is not in the list, and it proves nothing. A host alone has the default port.
+    #[test]
+    fn a_file_url_gives_no_address_and_no_better_grade() {
+        let pg =
+            r#"{"kind": "connect", "config": "dbs.*.url", "default": "postgres://localhost:5432"}"#;
+        let ssh = r#"{"kind": "connect", "config": "dbs.*.ssh.host", "default": "localhost:22"}"#;
+        let one =
+            r#"{"kind": "connect", "config": "db.url", "default": "postgres://localhost:5432"}"#;
+        let effects = [("w::pg", pg), ("w::ssh", ssh), ("w::one", one)];
+        let lite = r#""lite": {"url": "sqlite:/tmp/x.db"}"#;
+        let on = |entries: &str, url: &str| {
+            let config = format!(r#"{{"dbs": {{{lite}{entries}}}, "db": {{"url": "{url}"}}}}"#);
+            let (plan, run) = each_line_ran(&effects, &config);
+            build_list(&plan, &run)
+        };
+
+        let entries =
+            r#", "pg": {"url": "postgres://pg.example:5432", "ssh": {"host": "ssh.example"}}"#;
+        let (list, errors, warnings) = on(entries, "postgres://pg.example:5432/x");
+        assert_eq!((errors, places_not_known(&warnings)), (vec![], vec![]));
+        for (id, _) in effects {
+            assert_eq!(grades(&list, id), ["confirmed", "ran"], "{id}");
+        }
+        // The list has the default of a key with `*`, never the place of an entry.
+        assert_eq!(address_of(&list, "w::pg"), r#"["localhost", 5432]"#);
+        assert_eq!(address_of(&list, "w::ssh"), r#"["localhost", 22]"#);
+
+        // Files only: the run knows no address of these two types.
+        let (list, errors, warnings) = on("", "sqlite:/tmp/x.db");
+        assert_eq!(errors, []);
+        for id in ["w::pg", "w::one"] {
+            assert_eq!(grades(&list, id), ["declared", "in code"], "{id}");
+        }
+        assert_eq!(address_of(&list, "w::one"), "[null, null]");
+        let text = |line: usize, key: &str| {
+            format!(
+                "src/a.rs:{line}: Post<Api>: the configuration key {key} has no network address, \
+                 only the URL of a file: the test does not know its place"
+            )
+        };
+        assert_eq!(
+            places_not_known(&warnings),
+            [text(1, "dbs.*.url"), text(3, "db.url")]
+        );
+    }
+
+    /// A URL with no port has the port of its scheme, in the list and in the check.
+    #[test]
+    fn a_url_with_no_port_has_the_one_of_its_scheme() {
+        let effects = [
+            (
+                "w::pg",
+                r#"{"kind": "connect", "config": "pg.url", "default": "mysql://localhost:3306"}"#,
+            ),
+            ("w::my", r#"{"kind": "connect", "config": "my.url"}"#),
+            ("w::each", r#"{"kind": "connect", "config": "dbs.*.url"}"#),
+        ];
+        let config = r#"{"pg": {"url": "postgres://u@pg.example/x"}, "my": {"url": "mysql://my.example"},
+            "dbs": {"a": {"url": "postgres://pg.example/x"}, "b": {"url": "mysql://my.example"}}}"#;
+        let (plan, run) = each_line_ran(&effects, config);
+        let (list, errors, warnings) = build_list(&plan, &run);
+        assert_eq!((errors, places_not_known(&warnings)), (vec![], vec![]));
+        for (id, address) in [
+            ("w::pg", r#"["pg.example", 5432]"#),
+            ("w::my", r#"["my.example", 3306]"#),
+            ("w::each", "[null, null]"),
+        ] {
+            assert_eq!(grades(&list, id), ["confirmed", "ran"], "{id}");
+            assert_eq!(address_of(&list, id), address, "{id}");
+        }
+        for (host, port, by) in [("pg.example", 5432, [0, 2]), ("my.example", 3306, [1, 2])] {
+            let seen = Thing::External {
+                protocol: "tcp".into(),
+                host: host.into(),
+                port,
+            };
+            for (n, found) in plan.types.iter().enumerate() {
+                let effect = found.effect.as_ref();
+                assert_eq!(
+                    super::super::judge::covers(effect, &seen),
+                    by.contains(&n),
+                    "{host} {n}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn an_effect_with_no_place_is_never_confirmed() {
         let (plan, mut run) = each_line_ran(
