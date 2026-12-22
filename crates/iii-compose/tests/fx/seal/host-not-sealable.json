@@ -1,5 +1,5 @@
 {
-  "about": "A zone id, a numeric IPv4 shorthand and a host with an underscore cannot be sealed.",
+  "about": "A zone id and a numeric IPv4 shorthand that the operator set cannot be sealed: refused. The host with an underscore is the author's: not a reason of the refusal.",
   "interface": {
     "worker": "w",
     "functions": [
@@ -60,12 +60,6 @@
         "key": {
           "env": "H2"
         }
-      },
-      {
-        "code": "host_not_sealable",
-        "function": "w::f",
-        "item": 2,
-        "effect": "w:H3"
       }
     ]
   }

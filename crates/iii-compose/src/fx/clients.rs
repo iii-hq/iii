@@ -26,6 +26,7 @@ use super::gate::Gate;
 use super::generate::text::MARK;
 use super::includes::project_rule;
 use super::json::{Json, Obj};
+use super::list::repeated_id;
 use super::source::{links_not_uploaded, relative};
 use super::target::INTERFACE_FILE;
 use super::vm::WORK;
@@ -76,6 +77,7 @@ pub fn library_of(compose: &ComposeFile) -> Option<Library> {
         let Some(value) = serde_json::from_slice::<Json>(&bytes)
             .ok()
             .and_then(|value| value.as_obj().cloned())
+            .filter(|value| repeated_id(value).is_none())
         else {
             continue;
         };
@@ -516,6 +518,18 @@ mod tests {
         // No folder: no library.
         fs::remove_dir_all(tree.path("worker-clients")).expect("remove");
         assert!(library_of(&tree.compose()).is_none());
+    }
+
+    #[test]
+    fn the_library_has_no_interface_with_an_id_twice() {
+        let tree = project();
+        tree.write(
+            "workers/state/interface.json",
+            r#"{"functions": [{"id": "state::set"}, {"id": "state::set"}]}"#,
+        );
+        let library = library_of(&tree.compose()).expect("a library");
+        let names: Vec<&str> = library.workers.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(names, ["http"]);
     }
 
     #[test]

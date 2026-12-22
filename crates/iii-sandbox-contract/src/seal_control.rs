@@ -277,6 +277,21 @@ pub struct SealArmRequest {
     /// other. Absent: no reference expands, and a value with a reference is not written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_references: Option<Vec<crate::ConfigReference>>,
+    /// The operator's `config_override`. The engine merges it over the entry in each answer to
+    /// the bound connection, as the entry can change during the run. Absent: there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_override: Option<ConfigOverride>,
+}
+
+/// A `config_override`. It can hold a password: Debug never shows the value.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct ConfigOverride(pub Value);
+
+impl fmt::Debug for ConfigOverride {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ConfigOverride(<redacted>)")
+    }
 }
 
 /// [`SEAL_READY`].

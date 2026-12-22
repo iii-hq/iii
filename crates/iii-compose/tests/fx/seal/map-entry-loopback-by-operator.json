@@ -1,0 +1,58 @@
+{
+  "about": "A loopback address that the operator set on an entry is not left out: it is in the network, and the start refuses it (checks.rs).",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "declared",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "post",
+            "name": "w:buckets.*.endpoint_url",
+            "place": {
+              "config": "buckets.*.endpoint_url",
+              "default": "https://*.amazonaws.com",
+              "host": "*.amazonaws.com",
+              "port": 443
+            },
+            "grade": "in code"
+          }
+        ]
+      }
+    ]
+  },
+  "config": {
+    "buckets": {
+      "media": {
+        "endpoint_url": "http://localhost:9000"
+      }
+    }
+  },
+  "operator_config": {
+    "buckets": {
+      "media": {
+        "endpoint_url": "http://localhost:9000"
+      }
+    }
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        },
+        {
+          "host": "localhost",
+          "port": 9000
+        }
+      ],
+      "mounts": [],
+      "digest": "sha256:cb0f99fbc393d35f1edfcfce69b28d6b1ffa3a3889bd7f7806703bb8aff4eef6",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}

@@ -173,6 +173,10 @@ fn parse(text: &str) -> Result<HashMap<String, Entry>, String> {
         let key = |name: &str| entry.get(name).cloned().unwrap_or(Value::Null);
         // A `null` schema is no schema.
         let schema = |name: &str| entry.get(name).filter(|value| !value.is_null()).cloned();
+        // A bad git merge can leave two entries of one function.
+        if functions.contains_key(id) {
+            return Err(format!("functions[{index}] repeats the id `{id}`"));
+        }
         functions.insert(
             id.to_string(),
             Entry {
@@ -259,6 +263,12 @@ mod tests {
                 case["expect"]["start_warning"].as_bool().unwrap(),
                 "{name}: {start_warning:?}"
             );
+            if let Some(reason) = case["expect"]["reason"].as_str() {
+                assert!(
+                    start_warning.as_deref().unwrap().contains(reason),
+                    "{name}: {start_warning:?}"
+                );
+            }
             if let Some(after) = case.get("after_start") {
                 write(after);
             }
@@ -267,6 +277,9 @@ mod tests {
             for id in case["register"].as_array().unwrap() {
                 let id = id.as_str().unwrap();
                 let (sent, warning) = interface.effects(id);
+                if start_warning.is_some() {
+                    assert_eq!(interface.schemas(id), (None, None), "{name}");
+                }
                 effects.insert(id.to_string(), sent.unwrap_or(Value::Null));
                 if warning.is_some() {
                     warned.push(Value::from(id));

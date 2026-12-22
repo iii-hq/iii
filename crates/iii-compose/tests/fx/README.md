@@ -57,6 +57,8 @@ runs as they were:
   `from` (the owner of the item and its grade), the `call` items of a called
   function are there too, a call to an engine function has no `from` item, and
   `source` and `build` are new.
+- `observed.json` of `audit`: without the caches that Python made at the start
+  (57 files and folders): the driver leaves them out now.
 - `project.json`: the interface of each other fixture, as above.
 - `effects.json`, `check.json`, `scan.json`: no change.
 

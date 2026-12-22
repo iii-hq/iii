@@ -153,13 +153,11 @@ impl Thing {
     }
 }
 
-/// Why a file is not an effect of the worker (the SDK's marker, a Python cache), or None.
+/// Why a file is not an effect of the worker (the SDK's marker), or None. The driver leaves out
+/// the caches that Python makes ([`super::vm::without_python_caches`]).
 pub fn not_listed(path: &str) -> Option<&'static str> {
     if path == "/.iii" || path.starts_with("/.iii/") {
         return Some("iii SDK");
-    }
-    if path.split('/').any(|part| part == "__pycache__") || path.ends_with(".pyc") {
-        return Some("Python cache");
     }
     None
 }
@@ -228,14 +226,28 @@ pub fn covers(effect: Option<&Obj>, seen: &Thing) -> bool {
         return false;
     };
     let pick = |test: &str, key: &str| effect.get(test).or_else(|| effect.get(key));
-    let at = |host: &str, port: u16| {
-        pick("test_host", "host").and_then(Json::as_str) == Some(host)
-            && pick("test_port", "port")
+    // The place of each entry of a key with `*`; no other place counts then.
+    let entries = effect.get("test_places").and_then(Json::as_array);
+    let is_at = |at_host: Option<&Json>, at_port: Option<&Json>, host: &str, port: u16| {
+        at_host.and_then(Json::as_str) == Some(host)
+            && at_port
                 .and_then(|p| match p {
                     Json::Number(n) => n.as_f64(),
                     _ => None,
                 })
                 .is_some_and(|p| p == f64::from(port))
+    };
+    let at = |host: &str, port: u16| match entries {
+        Some(places) => places
+            .iter()
+            .filter_map(Json::as_obj)
+            .any(|place| is_at(place.get("host"), place.get("port"), host, port)),
+        None => is_at(
+            pick("test_host", "host"),
+            pick("test_port", "port"),
+            host,
+            port,
+        ),
     };
     let kind = kind_of(effect);
     match seen {
@@ -247,10 +259,15 @@ pub fn covers(effect: Option<&Obj>, seen: &Thing) -> bool {
         // see `not_seen`.
         Thing::External { host, port, .. } => at(host, *port),
         Thing::File { access, path } => {
-            let folder = pick("test_folder", "folder");
-            let file = pick("test_file", "file");
-            let inside = file.and_then(Json::as_str) == Some(path.as_str())
-                || folder.and_then(Json::as_str).is_some_and(|folder| {
+            let places = |test: &str, key: &str| -> Vec<&str> {
+                let found = effect.contains_key(key);
+                match entries.filter(|_| found) {
+                    Some(places) => places.iter().filter_map(Json::as_str).collect(),
+                    None => pick(test, key).and_then(Json::as_str).into_iter().collect(),
+                }
+            };
+            let inside = places("test_file", "file").contains(&path.as_str())
+                || places("test_folder", "folder").iter().any(|folder| {
                     path == folder
                         || path.starts_with(&format!("{}/", folder.trim_end_matches('/')))
                 });
@@ -282,12 +299,16 @@ pub fn not_seen(effect: &Obj) -> Option<String> {
     if !matches!(kind_of(effect), Some("read" | "write" | "delete")) {
         return None;
     }
-    let host = py_str(effect.get("host")?);
+    let host = effect.get("host")?;
     let text = |key: &str| effect.get(key).map(py_str).unwrap_or_default();
+    // A key that gives no one address leaves a null host.
+    let on = match given_by(effect).filter(|_| host.is_null()) {
+        Some((_, key)) => format!("the host of `{}`", py_str(key)),
+        None => format!("{}:{}", py_str(host), text("port")),
+    };
     Some(format!(
-        "its table {} is on {host}:{}: the check cannot see if the function reads or writes there",
+        "its table {} is on {on}: the check cannot see if the function reads or writes there",
         text("table"),
-        text("port")
     ))
 }
 
@@ -734,6 +755,16 @@ mod tests {
                 "{kind}"
             );
         }
+        // A key with no value has a null host, and the table is still not seen.
+        assert_eq!(
+            not_seen(&obj(
+                r#"{"kind": "read", "table": "orders", "config": "dbs.*.url", "host": null, "port": null}"#
+            ))
+            .as_deref(),
+            Some(
+                "its table orders is on the host of `dbs.*.url`: the check cannot see if the function reads or writes there"
+            )
+        );
         for seen in [
             r#"{"kind": "connect", "host": "pg", "port": 5432}"#,
             r#"{"kind": "get", "host": "api", "port": 443}"#,
@@ -818,18 +849,32 @@ mod tests {
     }
 
     #[test]
-    fn the_files_of_the_sdk_and_python_caches_are_not_listed() {
+    fn the_files_of_the_sdk_are_not_listed() {
         assert_eq!(not_listed("/.iii/run/1"), Some("iii SDK"));
         assert_eq!(not_listed("/.iiix"), None);
-        assert_eq!(
-            not_listed("/work/__pycache__/a.cpython-312.pyc"),
-            Some("iii SDK").and(Some("Python cache"))
-        );
         assert_eq!(not_listed("/work/data/a"), None);
-        // A whole part of the path, not a prefix of a name.
-        assert_eq!(not_listed("/work/__pycache__backup/a.json"), None);
-        assert_eq!(not_listed("/work/x__pycache__/a.json"), None);
-        assert_eq!(not_listed("/work/__pycache__/a.json"), Some("Python cache"));
+    }
+
+    /// The name of a write hides it in no language: the driver leaves out what Python made.
+    #[test]
+    fn a_write_with_the_name_of_a_python_cache_is_seen() {
+        let paths = [
+            "/work/data.pyc",
+            "/work/__pycache__/dump.json",
+            "/work/__pycache__/worker.cpython-312.pyc",
+        ];
+        let step = Step {
+            files: paths
+                .map(|path| FileChange {
+                    access: "write".into(),
+                    path: path.into(),
+                    detail: "created".into(),
+                })
+                .into(),
+            ..Step::default()
+        };
+        let seen: Vec<String> = seen_of(&step, &|_| false).iter().map(Thing::text).collect();
+        assert_eq!(seen, paths.map(|path| format!("write of the file {path}")));
     }
 
     #[test]

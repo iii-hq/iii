@@ -1,5 +1,5 @@
 {
-  "about": "A configuration key that holds an object is not a text: its default does not apply.",
+  "about": "A configuration key that holds an object is not a text: its default does not apply. The operator set it: refused.",
   "interface": {
     "worker": "w",
     "functions": [
@@ -22,6 +22,11 @@
     ]
   },
   "config": {
+    "svc": {
+      "url": "http://CANARY.example"
+    }
+  },
+  "operator_config": {
     "svc": {
       "url": "http://CANARY.example"
     }

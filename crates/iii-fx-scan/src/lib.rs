@@ -53,7 +53,10 @@
 //! is not the handler `environ`. So
 //! `Path(p).read_text()` does not reach a local `def read_text`, and
 //! `events.register("a", f)` is not a call of a local helper `register`.
-//! Rust finds a function as rustc does.
+//! Rust finds a function as rustc does: a name of `use a as b` is `a`, and a
+//! call does not reach a function that is private to another module, or that
+//! has another number of parameters. A call `(self.f)(x)` reaches the functions
+//! that the code gives the field `f`, when the scan can follow each of them.
 //!
 //! The calls through generated code (see [`Bindings`]): the library
 //! `worker-clients` of `fx::generate`, and the demo module `workers`.
@@ -113,9 +116,11 @@
 //! reference. `scan.py` finds a local function by its bare name, also from a
 //! member call; this crate does not (see above).
 
+mod access;
 mod deps;
 mod lang;
 mod local;
+mod roots;
 mod scan;
 mod schema;
 mod source;
@@ -123,7 +128,7 @@ mod tree;
 mod value;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -284,7 +289,7 @@ pub struct Scan {
 /// the range of i64 and u64 (`0x10`), or a fixed address without exactly a host
 /// and a port. The values of another definition are not read.
 pub fn scan(folder: &Path, bindings: Option<&Bindings>) -> anyhow::Result<Scan> {
-    scan::scan(folder, bindings, None)
+    scan_worker(folder, bindings, None)
 }
 
 /// [`scan`] of a worker named `worker`: the `name` of its `iii.worker.yaml`.
@@ -296,5 +301,17 @@ pub fn scan_worker(
     bindings: Option<&Bindings>,
     worker: Option<&str>,
 ) -> anyhow::Result<Scan> {
-    scan::scan(folder, bindings, worker)
+    scan_with_modules(folder, bindings, worker, &BTreeSet::new())
+}
+
+/// [`scan_worker`], with the files that the `source` of the worker has, by their
+/// real paths: the scan opens no other file that a `#[path]` names. A module
+/// with a file that is not there is one that the scan does not find.
+pub fn scan_with_modules(
+    folder: &Path,
+    bindings: Option<&Bindings>,
+    worker: Option<&str>,
+    modules: &BTreeSet<PathBuf>,
+) -> anyhow::Result<Scan> {
+    scan::scan(folder, bindings, worker, modules)
 }

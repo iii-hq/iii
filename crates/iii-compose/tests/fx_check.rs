@@ -1208,6 +1208,56 @@ async fn a_called_file_that_changed_changes_only_the_from_items() {
     assert_eq!(error.code(), "FX_STALE");
 }
 
+/// `notes/interface.json` with its first entry a second time.
+fn notes_twice(root: &Path) -> String {
+    let file = root.join("notes/interface.json");
+    let mut interface: Obj =
+        serde_json::from_str(&std::fs::read_to_string(&file).expect("notes")).expect("JSON");
+    let Some(Json::Array(functions)) = interface.get_mut("functions") else {
+        panic!("functions");
+    };
+    functions.push(functions[0].clone());
+    text_of(&interface)
+}
+
+async fn assert_runs_the_cases(compose: &Path) {
+    let error = run(
+        &Failing(|| FxError::bad("the bench ran")),
+        &verify("./orders"),
+        &project_place(compose),
+    )
+    .await
+    .expect_err("the bench ran");
+    assert_eq!(error.to_string(), "the bench ran");
+}
+
+#[tokio::test]
+async fn a_called_file_that_does_not_read_runs_the_cases() {
+    for text in [None, Some("{ not json")] {
+        let root = tempfile::tempdir().expect("root");
+        let (compose, _, _) = relink_project(root.path(), "");
+        let text = text.map_or_else(|| notes_twice(root.path()), str::to_string);
+        std::fs::write(root.path().join("notes/interface.json"), text).expect("notes");
+        assert_runs_the_cases(&compose).await;
+    }
+}
+
+/// The file that does not read can name the same functions: the other one is
+/// not their only owner.
+#[tokio::test]
+async fn a_second_owner_that_does_not_read_runs_the_cases() {
+    let root = tempfile::tempdir().expect("root");
+    let (compose, _, _) = relink_project(root.path(), "");
+    let other = root.path().join("other");
+    std::fs::create_dir_all(&other).expect("folder");
+    std::fs::write(other.join("iii.worker.yaml"), "name: other\n").expect("yaml");
+    std::fs::write(other.join("interface.json"), notes_twice(root.path())).expect("other");
+    let mut text = std::fs::read_to_string(&compose).expect("compose");
+    text.push_str("  other:\n    worker: path://./other\n");
+    std::fs::write(&compose, text).expect("compose");
+    assert_runs_the_cases(&compose).await;
+}
+
 #[tokio::test]
 async fn full_runs_the_cases_with_equal_source_and_build() {
     let root = tempfile::tempdir().expect("root");

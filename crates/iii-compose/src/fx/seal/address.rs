@@ -15,7 +15,7 @@ use iii_sandbox_contract::{SealDestination, SealHost};
 use super::diagnostic::{DiagnosticCode, KeyRef};
 use super::interface::Source;
 use crate::fx::json::Json;
-use crate::fx::places::{self, AddressProblem};
+use crate::fx::places::{self, AddressProblem, EntryKey, Keys, WrongShape};
 
 /// Who chose a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +54,94 @@ impl<'a> Values<'a> {
             grant_config: Config::new(grant_config),
             operator_config: Config::new(operator_config),
         }
+    }
+
+    /// The keys that `key` stands for: one for each entry of the map at a `*` of a configuration
+    /// key ([`places::entry_keys`]), else `key` itself; with the problem of an entry, if any.
+    /// Each is read as it is written: a `*` in it is the name of an entry. An entry that only
+    /// the stored value adds is a [`DiagnosticCode::StoredEntry`], with the key of the entry; one
+    /// that it takes away is a [`DiagnosticCode::StoredValue`], as a value is. A list, or another
+    /// value that is not a map, that only the stored value has where a map must be is a
+    /// [`DiagnosticCode::StoredShape`], with its key.
+    pub fn entries(
+        &self,
+        key: &KeyRef,
+    ) -> Result<Vec<(KeyRef, Option<DiagnosticCode>)>, DiagnosticCode> {
+        let KeyRef::Config(dotted) = key else {
+            return Ok(vec![(key.clone(), None)]);
+        };
+        if !places::has_entries(dotted) {
+            return Ok(vec![match self.stored_list(dotted) {
+                Some(list) => (
+                    KeyRef::Config(list.to_string()),
+                    Some(DiagnosticCode::StoredShape),
+                ),
+                None => (key.clone(), None),
+            }]);
+        }
+        let keys = |config: &Config| {
+            places::entry_keys(&config.value, dotted)
+                .map_err(|places::TooManyEntries| DiagnosticCode::TooManyEntries)
+        };
+        let (read, granted) = (keys(&self.config)?, keys(&self.grant_config)?);
+        let added = if read.is_subset(&granted) {
+            Vec::new()
+        } else {
+            self.added_entries(dotted)
+        };
+        let entry = |entry: &EntryKey| {
+            // The root has no key of its own: `dotted` stands for it.
+            let (name, problem, if_stored) = match entry {
+                EntryKey::Key(name) => (name.as_str(), None, DiagnosticCode::StoredValue),
+                EntryKey::NotMap(name) if name.is_empty() => {
+                    let problem = match self.config.value {
+                        Json::Array(_) => DiagnosticCode::KeyInList,
+                        _ => DiagnosticCode::ValueNotMap,
+                    };
+                    (dotted.as_str(), Some(problem), DiagnosticCode::StoredValue)
+                }
+                EntryKey::NotMap(name) => (
+                    name.as_str(),
+                    Some(DiagnosticCode::ValueNotMap),
+                    DiagnosticCode::StoredShape,
+                ),
+            };
+            let (name, problem) = match (read.contains(entry), granted.contains(entry)) {
+                (true, true) => match self.stored_list(name) {
+                    Some(list) => (list, Some(DiagnosticCode::StoredShape)),
+                    None => (name, problem),
+                },
+                (true, false) => match entry_of(&added, name) {
+                    Some(entry) => (entry, Some(DiagnosticCode::StoredEntry)),
+                    None => (name, Some(if_stored)),
+                },
+                _ => (name, Some(DiagnosticCode::StoredValue)),
+            };
+            (KeyRef::Config(name.to_string()), problem)
+        };
+        Ok(read.union(&granted).map(entry).collect())
+    }
+
+    /// The part of `dotted` that holds a list with the key in it, when only the stored value has
+    /// this list. A root that is a list has no key.
+    fn stored_list<'k>(&self, dotted: &'k str) -> Option<&'k str> {
+        let list = |config: &Config| match config.keys.text_at(dotted) {
+            Err(WrongShape::InList(part)) => Some(part),
+            _ => None,
+        };
+        let stored = list(&self.config).filter(|part| !part.is_empty())?;
+        (list(&self.grant_config) != Some(stored)).then_some(stored)
+    }
+
+    /// At each `*` of `dotted`, the first one first: the entries that only the stored value has.
+    fn added_entries(&self, dotted: &str) -> Vec<BTreeSet<EntryKey>> {
+        places::up_to_each(dotted)
+            .map(|each| {
+                let keys =
+                    |config: &Config| places::entry_keys(&config.value, each).unwrap_or_default();
+                &keys(&self.config) - &keys(&self.grant_config)
+            })
+            .collect()
     }
 
     /// The value of `source`, and who chose it.
@@ -111,27 +199,70 @@ impl<'a> Values<'a> {
         }
     }
 
+    /// Whether the operator gives `key` a value of any type, in the container env or in the
+    /// override of the compose file. A null is no value. A key in a list of the override counts:
+    /// a seal does not read lists, and the worker can. So does an override that is not a map, for
+    /// a key with `*`.
+    pub fn set_by_operator(&self, key: &KeyRef) -> bool {
+        match key {
+            KeyRef::Env(name) => self.env.contains_key(name),
+            KeyRef::Config(dotted) => {
+                let config = &self.operator_config;
+                let is_map = matches!(config.value, Json::Object(_) | Json::Null);
+                !matches!(config.text_at(dotted), Ok(None))
+                    || places::has_entries(dotted) && !is_map
+            }
+        }
+    }
+
+    /// Whether the host of an address that is not sealable is a wildcard, such as
+    /// `*.example.com`.
+    pub fn wildcard_host(&self, source: &Source<(String, u16)>) -> bool {
+        match source {
+            Source::Fixed((host, _)) => host.contains('*'),
+            Source::Keyed { key, default } => self
+                .value(key, default.as_deref())
+                .ok()
+                .and_then(|(value, ..)| places::address_parts(&value).ok())
+                .is_some_and(|(host, _)| host.contains('*')),
+        }
+    }
+
     /// The destination of an address, and whether the type's default of its key gave it. A
-    /// fixed host is lowercased; a key's value is a URL or `host:port`, read as the check reads
-    /// it ([`places::address_parts`]).
+    /// fixed host is lowercased; a key's value is read as the check reads it
+    /// ([`places::address_in`]). None when that value is the URL of a file: it opens nothing.
     pub fn destination(
         &self,
         source: &Source<(String, u16)>,
-    ) -> Result<(SealDestination, bool), DiagnosticCode> {
+    ) -> Result<Option<(SealDestination, bool)>, DiagnosticCode> {
         let (host, port, defaulted) = match source {
             Source::Fixed((host, port)) => (host.to_ascii_lowercase(), *port, false),
             Source::Keyed { key, default } => {
                 let (value, _, defaulted) = self.value(key, default.as_deref())?;
-                let (host, port) =
-                    places::address_parts(&value).map_err(|problem| match problem {
+                let address = places::address_in(&value, default.as_deref()).map_err(
+                    |problem| match problem {
                         AddressProblem::NotAnAddress => DiagnosticCode::NotAnAddress,
                         AddressProblem::NoPort => DiagnosticCode::NoPort,
-                    })?;
+                    },
+                )?;
+                let Some((host, port)) = address else {
+                    return Ok(None);
+                };
                 (host, port, defaulted)
             }
         };
-        Ok((sealable(host, port)?, defaulted))
+        Ok(Some((sealable(host, port)?, defaulted)))
     }
+}
+
+/// The entry of `added` that has the key `name`, or is it.
+fn entry_of<'a>(added: &[BTreeSet<EntryKey>], name: &'a str) -> Option<&'a str> {
+    let dots = name.match_indices('.').map(|(dot, _)| dot);
+    let heads: Vec<&str> = dots.chain([name.len()]).map(|end| &name[..end]).collect();
+    added.iter().find_map(|entries| {
+        let is_entry = |head: &&&str| entries.contains(&EntryKey::Key((**head).to_string()));
+        heads.iter().rev().find(is_entry).copied()
+    })
 }
 
 /// What a configuration key reads, the type's default applied: an absent key reads the default.
@@ -143,47 +274,25 @@ fn effective(
         .map(|value| value.or_else(|| default.map(str::to_string)))
 }
 
-/// A configuration: its leaves, as the check reads them ([`places::leaves`]), and the dotted
-/// key of each object in it, so a key that holds an object, even an empty one, is not absent.
+/// A configuration, and its values by key as the check reads them ([`places::Keys`]).
 struct Config {
-    leaves: Vec<(String, Json)>,
-    objects: BTreeSet<String>,
+    value: Json,
+    keys: Keys,
 }
 
 impl Config {
     fn new(value: &serde_json::Value) -> Self {
         let value = Json::from(value);
-        let mut objects = BTreeSet::new();
-        collect_objects(&value, "", &mut objects);
-        Self {
-            leaves: places::leaves(&value),
-            objects,
-        }
+        let keys = Keys::new(&value);
+        Self { value, keys }
     }
 
-    /// The text at a dotted key (its last leaf; a null is no value). A key that holds an
-    /// object, a number or a list is not a text.
+    /// The text at a dotted key. A key with a value that gives no text is not an absent one.
     fn text_at(&self, dotted: &str) -> Result<Option<String>, DiagnosticCode> {
-        match self.leaves.iter().rev().find(|(path, _)| path == dotted) {
-            Some((_, Json::String(value))) => Ok(Some(value.clone())),
-            Some((_, Json::Null)) | None if self.objects.contains(dotted) => {
-                Err(DiagnosticCode::ValueNotText)
-            }
-            Some((_, Json::Null)) | None => Ok(None),
-            Some(_) => Err(DiagnosticCode::ValueNotText),
-        }
-    }
-}
-
-fn collect_objects(value: &Json, path: &str, out: &mut BTreeSet<String>) {
-    let Some(map) = value.as_obj() else {
-        return;
-    };
-    for (key, value) in map {
-        if let Json::Object(_) = value {
-            let dotted = format!("{path}{key}");
-            collect_objects(value, &format!("{dotted}."), out);
-            out.insert(dotted);
+        match self.keys.text_at(dotted) {
+            Ok(text) => Ok(text.map(str::to_string)),
+            Err(WrongShape::NotText) => Err(DiagnosticCode::ValueNotText),
+            Err(WrongShape::InList(_)) => Err(DiagnosticCode::KeyInList),
         }
     }
 }

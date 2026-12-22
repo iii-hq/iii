@@ -192,6 +192,7 @@ pub(crate) fn sealed_start() -> SealedStart {
             home: None,
         },
         engine: &engine,
+        listener_ports: &[],
         library: &[],
         protected: &[],
     })
@@ -222,6 +223,7 @@ pub(crate) fn sealed_start() -> SealedStart {
             path: vec![iii_sandbox_contract::ConfigPathStep::Key("token".into())],
             value: "${GH_TOKEN}".into(),
         }],
+        config_override: None,
         host_runs_vms: false,
     }
 }
@@ -678,6 +680,169 @@ async fn ready_logs_the_boundary_and_the_seal_digest_only() {
         lines.iter().all(|line| !line.contains("ready")),
         "{lines:?}"
     );
+}
+
+/// [`sealed_start`] of a worker whose seal leaves out `redis://localhost:6379`.
+fn start_with_a_place_left_out() -> SealedStart {
+    let mut start = sealed_start();
+    start.seal.left_out = vec![LeftOut {
+        effect: "api:Cache".into(),
+        functions: vec!["api::f".into()],
+        key: Some(crate::fx::seal::KeyRef::Config("adapter.redis_url".into())),
+        host: Some("localhost".into()),
+        port: Some(6379),
+        path: None,
+        reason: "why".into(),
+        to_open: Some("set it".into()),
+    }];
+    start
+}
+
+pub(crate) async fn started_with_a_place_left_out(fake: &Arc<Fake>) -> SealedRun {
+    // The fake answers as an adapter whose earlier run stopped, until a new one starts.
+    fake.stopped.store(false, Ordering::SeqCst);
+    SealedRun::start(fake.clone(), start_with_a_place_left_out(), same_package)
+        .await
+        .unwrap()
+}
+
+/// The operator sees at the start which places the seal leaves out, and the run gives them
+/// while its seal holds. A run with none prints no such line. The adapter gets no word of them.
+#[tokio::test]
+async fn the_start_names_each_place_that_the_seal_leaves_out() {
+    let fake = Fake::new();
+    let mut start = start_with_a_place_left_out();
+    start.seal.left_out_more = 3;
+    let left_out = start.seal.left_out.clone();
+    let (run, lines) =
+        crate::report::capture_daemon_lines(SealedRun::start(fake.clone(), start, same_package))
+            .await;
+    let run = run.unwrap();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[0].starts_with("api: sealed run ready: "), "{lines:?}");
+    assert_eq!(
+        lines[1],
+        "api: left out of the seal: api:Cache (api::f): why. To open it, set it"
+    );
+    assert_eq!(
+        lines[2],
+        "api: left out of the seal: 3 more; compose::status lists 1 and counts the others"
+    );
+    assert_eq!((run.left_out(), run.left_out_more()), (left_out, 3));
+    let sent = fake.payloads(WORKER_START_SEALED)[0].to_string();
+    assert!(!sent.contains("6379"), "{sent}");
+    run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+    assert_eq!((run.left_out(), run.left_out_more()), (vec![], 0));
+
+    let (run, lines) = crate::report::capture_daemon_lines(started(&Fake::new())).await;
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(run.left_out(), []);
+    run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+}
+
+/// A worker that uses an address its seal leaves out: the refused connection still reaches the
+/// engine as a breach, and Compose says once which place it is. A refusal of another address gets
+/// no such line.
+#[tokio::test]
+async fn a_refused_connection_to_a_place_left_out_names_it_once() {
+    let event = |sequence: u64, host: &str, port: u16| json!({"sequence": sequence, "at_ms": 5, "host": host, "port": port});
+    for (events, named) in [
+        (
+            vec![event(1, "100.96.0.1", 6379), event(2, "127.0.0.1", 6379)],
+            true,
+        ),
+        (
+            vec![event(1, "100.96.0.1", 6380), event(2, "10.0.0.2", 6379)],
+            false,
+        ),
+    ] {
+        let page = events.clone();
+        let paged = Arc::new(AtomicBool::new(false));
+        let paging = paged.clone();
+        // One event a page.
+        let fake = Fake::with(move |name, payload, _| match name {
+            WORKER_SEAL_EVENTS if paging.load(Ordering::SeqCst) => {
+                let after = payload["after"].as_u64().unwrap() as usize;
+                Some(Ok(json!({
+                    "run": payload["run"], "events": page.iter().skip(after).take(1)
+                        .collect::<Vec<_>>(),
+                    "next": (after + 1).min(2), "dropped": 0,
+                })))
+            }
+            _ => None,
+        });
+        let run = SealedRun::start(fake.clone(), start_with_a_place_left_out(), same_package)
+            .await
+            .unwrap();
+        // On this task, under the lock: no tick of the supervisor relays them first.
+        let ((), lines) = crate::report::capture_daemon_lines(async {
+            let mut live = run.inner.live.lock().await;
+            paged.store(true, Ordering::SeqCst);
+            run.inner.relay(&mut live, false).await.unwrap();
+            run.inner.relay(&mut live, false).await.unwrap();
+        })
+        .await;
+        let relayed: Vec<Value> = fake
+            .payloads(SEAL_EVENTS)
+            .iter()
+            .flat_map(|page| page["page"]["events"].as_array().unwrap().clone())
+            .collect();
+        assert_eq!(relayed, events);
+        let said: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("the sandbox refused a connection to"))
+            .collect();
+        if named {
+            assert_eq!(
+                said,
+                [
+                    "api: the sandbox refused a connection to a place left out of the seal: \
+                  api:Cache (api::f): why. To open it, set it. The engine keeps the breach after \
+                  that change: end it with engine::fx::clear-breach"
+                ]
+            );
+        } else {
+            assert_eq!(said, [""; 0]);
+        }
+        run.stop(SealRevokeReason::Stop, Duration::ZERO).await;
+    }
+}
+
+/// A worker that ends because it cannot reach an address its seal leaves out: its failure, which
+/// the operation and `compose::status` show, names the key. One that never tried it does not.
+#[tokio::test]
+async fn a_workload_that_ends_after_a_refused_place_names_it() {
+    for tried in [true, false] {
+        let fake = Fake::with(move |name, payload, seen| match name {
+            WORKER_SEAL_EVENTS if tried && payload["after"] == json!(0) => Some(Ok(json!({
+                "run": payload["run"], "next": 1, "dropped": 0,
+                "events": [{"sequence": 1, "at_ms": 5, "host": "100.96.0.1", "port": 6379}],
+            }))),
+            WORKER_STATUS if seen >= 1 => Some(Ok(json!({
+                "vm_id": payload["vm_id"], "instance": payload["instance"], "state": "exited",
+                "exit_code": 1, "signal": null, "started_at_ms": 1, "ended_at_ms": 2,
+            }))),
+            _ => None,
+        });
+        let run = SealedRun::start(fake.clone(), start_with_a_place_left_out(), same_package)
+            .await
+            .unwrap();
+        until(|| matches!(run.poll(), Outcome::Exited(_))).await;
+        let failure = run.failure().expect("a failure");
+        assert_eq!(failure.code, WORKLOAD_EXITED);
+        let exited = "the sealed workload exited with code 1";
+        if tried {
+            assert_eq!(
+                failure.reason,
+                format!(
+                    "{exited}; before that, the sandbox refused a connection to a place left out \
+                     of the seal: api:Cache (api::f): why. To open it, set it"
+                )
+            );
+        } else {
+            assert_eq!(failure.reason, exited);
+        }
+    }
 }
 
 /// The signed door's reason for role `vmm`, as `seal_vm_unavailable` gives it.

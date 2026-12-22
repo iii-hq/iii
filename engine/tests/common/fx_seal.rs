@@ -194,6 +194,8 @@ pub struct Start {
     pub cursor: u64,
     pub package_pre: String,
     pub package_post: String,
+    /// The operator's `config_override` of the arm.
+    pub config_override: Option<Value>,
 }
 
 pub fn digest(byte: char) -> String {
@@ -210,6 +212,7 @@ impl Start {
             cursor: 0,
             package_pre: digest('1'),
             package_post: digest('2'),
+            config_override: None,
         }
     }
 
@@ -251,6 +254,9 @@ impl Start {
         }
         if let Some(references) = config_references {
             request["config_references"] = references;
+        }
+        if let Some(config_override) = &self.config_override {
+            request["config_override"] = config_override.clone();
         }
         call(control, "engine::fx::seal::arm", request).await
     }

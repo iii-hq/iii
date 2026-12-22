@@ -10,10 +10,13 @@
 
 use std::fmt;
 
+use schemars::JsonSchema;
 use serde::Serialize;
 
+use super::{plain, short, shown};
+
 /// The key that gives a place its value. Its value is never kept.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum KeyRef {
     /// An env name.
@@ -22,11 +25,13 @@ pub enum KeyRef {
     Config(String),
 }
 
+/// By its name: cut when it is long, quoted and escaped when it is not plain.
 impl fmt::Display for KeyRef {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            KeyRef::Env(name) => write!(f, "env {name}"),
-            KeyRef::Config(key) => write!(f, "configuration key `{key}`"),
+            KeyRef::Env(name) => write!(f, "env {}", shown(name)),
+            KeyRef::Config(key) if plain(key) => write!(f, "configuration key `{}`", short(key)),
+            KeyRef::Config(key) => write!(f, "configuration key {}", shown(key)),
         }
     }
 }
@@ -60,9 +65,22 @@ pub enum DiagnosticCode {
     ValueEmpty,
     /// The value of the configuration key is not a text.
     ValueNotText,
+    /// The configuration key, or the part of it before a `*`, does not hold a map.
+    ValueNotMap,
+    /// The configuration key is in a list, and a seal does not read lists.
+    KeyInList,
+    /// The configuration key has a `*`, and its map has more entries than a seal takes.
+    TooManyEntries,
+    /// The keys with a `*` of the worker stand for more places than a seal takes.
+    TooManyPlaces,
     /// The stored configuration entry changes the value of the key: a value that only the
     /// entry holds (the sealed worker may write it) places no grant.
     StoredValue,
+    /// Only the stored configuration entry has this entry of a map: it places no grant.
+    StoredEntry,
+    /// Only the stored configuration entry has this list, or other value that is not a map, where
+    /// a map must be.
+    StoredShape,
     /// The value is not a URL or `host:port`.
     NotAnAddress,
     /// The value names no port, and its scheme has no default one.
@@ -124,20 +142,34 @@ impl SealDiagnostic {
 impl fmt::Display for SealDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(function) = &self.function {
-            write!(f, "{function}")?;
+            f.write_str(&short(function))?;
             if let Some(item) = self.item {
                 write!(f, " item {item}")?;
             }
             if let Some(effect) = &self.effect {
-                write!(f, " ({effect})")?;
+                write!(f, " ({})", short(effect))?;
             }
             f.write_str(": ")?;
         }
-        let key = self
+        let place = self
             .key
             .as_ref()
             .map_or_else(|| "the place".to_string(), ToString::to_string);
-        match &self.code {
+        let (code, place) = (&self.code, place.as_str());
+        write!(f, "{}", Worded { code, place })
+    }
+}
+
+/// The text of a code about `place`: a key, or what the caller may show of a place.
+pub(super) struct Worded<'a> {
+    pub code: &'a DiagnosticCode,
+    pub place: &'a str,
+}
+
+impl fmt::Display for Worded<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let key = self.place;
+        match self.code {
             DiagnosticCode::InterfaceUnreadable => f.write_str("interface.json cannot be read"),
             DiagnosticCode::InterfaceSyntax { line, column } => write!(
                 f,
@@ -168,16 +200,41 @@ impl fmt::Display for SealDiagnostic {
             }
             DiagnosticCode::ValueEmpty => write!(f, "the value of {key} is empty"),
             DiagnosticCode::ValueNotText => write!(f, "{key} does not hold a text"),
+            DiagnosticCode::ValueNotMap => write!(f, "{key} does not hold a map"),
+            DiagnosticCode::KeyInList => {
+                write!(f, "{key} is in a list, and a seal does not read lists")
+            }
+            DiagnosticCode::TooManyPlaces => f.write_str(
+                "the keys with `*` in interface.json stand for too many places in the \
+                 configuration; use maps with fewer entries",
+            ),
+            DiagnosticCode::TooManyEntries => write!(
+                f,
+                "{key} stands for more than {} entries",
+                crate::fx::places::MAX_ENTRIES
+            ),
             DiagnosticCode::StoredValue => write!(
                 f,
                 "the stored configuration entry changes {key}, and a value that only the entry \
                  holds (written at run time, or left by an earlier start) places no grant; \
                  write {key} in config_override, or set the entry without it"
             ),
+            DiagnosticCode::StoredEntry => write!(
+                f,
+                "only the stored configuration entry has {key} (written at run time, or left by \
+                 an earlier start), so it gives no grant; to remove it, set {key} to null in \
+                 config_override; to keep it, write it there"
+            ),
+            DiagnosticCode::StoredShape => write!(
+                f,
+                "the stored configuration entry gives {key} a value that is not a map (written at \
+                 run time, or left by an earlier start), so it gives no grant; to remove it, set \
+                 {key} to null in config_override"
+            ),
             DiagnosticCode::NotAnAddress => write!(f, "{key} does not hold a URL or host:port"),
             DiagnosticCode::NoPort => write!(
                 f,
-                "{key} names no port, and only http and https have a default port; write the port"
+                "{key} names no port, and a seal knows no default port for it; write the port"
             ),
             DiagnosticCode::HostNotSealable => write!(
                 f,

@@ -395,6 +395,20 @@ fn seal_control_fixture_round_trips_and_redacts_in_debug() {
     assert!(ContentDigest::try_from(format!("sha256:{}", "A".repeat(64))).is_err());
 }
 
+/// The key is there only for an override: an engine without the field refuses the arm, as it
+/// refuses any key that it does not know, and one that it can serve has none.
+#[test]
+fn an_arm_holds_the_override_only_when_there_is_one_and_never_shows_it() {
+    use iii_sandbox_contract::{ConfigOverride, SealArmRequest};
+    let mut arm = control_fixture()["arm"].clone();
+    assert_eq!(round_trip::<SealArmRequest>(&arm).config_override, None);
+    arm["config_override"] = json!({"password": "hidden", "socket": null});
+    let read = round_trip::<SealArmRequest>(&arm);
+    assert!(!format!("{read:?}").contains("hidden"), "{read:?}");
+    let ConfigOverride(value) = read.config_override.unwrap();
+    assert_eq!(value, arm["config_override"]);
+}
+
 /// R7 task 6: what a sealed guest keeps of the `III_*` names of its request env, and the address
 /// at which it reaches the host's loopback. Both sides of the wire pin these literals.
 #[test]

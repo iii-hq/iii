@@ -1,0 +1,70 @@
+{
+  "about": "A path under a reserved guest folder that the operator set: refused.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "write",
+            "name": "w:Log",
+            "place": {
+              "file": "/srv/x",
+              "env": "LOG"
+            },
+            "grade": "seen"
+          },
+          {
+            "kind": "write",
+            "name": "w:Cache",
+            "place": {
+              "folder": "/srv/x",
+              "config": "cache.dir"
+            },
+            "grade": "seen"
+          }
+        ]
+      }
+    ]
+  },
+  "env": {
+    "LOG": "/tmp/CANARY.log"
+  },
+  "config": {
+    "cache": {
+      "dir": "/workspace/CANARY"
+    }
+  },
+  "operator_config": {
+    "cache": {
+      "dir": "/workspace/CANARY"
+    }
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "code": "path_reserved",
+        "under": "/tmp",
+        "function": "w::f",
+        "item": 0,
+        "effect": "w:Log",
+        "key": {
+          "env": "LOG"
+        }
+      },
+      {
+        "code": "path_reserved",
+        "under": "/workspace",
+        "function": "w::f",
+        "item": 1,
+        "effect": "w:Cache",
+        "key": {
+          "config": "cache.dir"
+        }
+      }
+    ]
+  }
+}

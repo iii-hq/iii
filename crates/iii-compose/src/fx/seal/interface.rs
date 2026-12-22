@@ -9,6 +9,8 @@
 //! so none of them asks for one. The parse is strict: an item it cannot read is a diagnostic,
 //! never a grant and never the seal of a worker with no interface.
 
+use std::collections::HashSet;
+
 use iii_sandbox_contract::SealMountKind;
 use serde_json::{Map, Value};
 
@@ -20,6 +22,9 @@ const KINDS: [&str; 8] = [
 const TEXT_KEYS: [&str; 8] = [
     "table", "folder", "file", "memory", "env", "config", "default", "host",
 ];
+
+/// The keys of a place whose value the check writes when another key gives the place.
+const VALUE_KEYS: [&str; 4] = ["folder", "file", "host", "port"];
 
 /// Where a claim is: its function, its index in the function's `effects`, its effect name.
 #[derive(Clone, Debug)]
@@ -73,6 +78,42 @@ pub(super) enum Want {
     },
 }
 
+impl Want {
+    /// The key that gives the place, if any.
+    pub fn key(&self) -> Option<&KeyRef> {
+        match self {
+            Want::Address(source) => source.key(),
+            Want::Mount { path, .. } => path.key(),
+        }
+    }
+
+    /// The bytes of the type's default of a key.
+    pub fn default_len(&self) -> usize {
+        match self {
+            Want::Address(Source::Keyed { default, .. })
+            | Want::Mount {
+                path: Source::Keyed { default, .. },
+                ..
+            } => default.as_ref().map_or(0, String::len),
+            _ => 0,
+        }
+    }
+
+    /// The same place at another key.
+    pub fn at_key(&self, entry: &KeyRef) -> Self {
+        let mut want = self.clone();
+        match &mut want {
+            Want::Address(Source::Keyed { key, .. })
+            | Want::Mount {
+                path: Source::Keyed { key, .. },
+                ..
+            } => key.clone_from(entry),
+            _ => {}
+        }
+        want
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Claim {
     pub at: At,
@@ -98,11 +139,18 @@ pub(super) fn parse(
         .and_then(Value::as_array)
         .ok_or_else(|| SealDiagnostic::new(DiagnosticCode::InterfaceShape))?;
     let mut claims = Vec::new();
+    let mut ids = HashSet::new();
     for entry in functions {
         let Some(function) = entry.as_object().and_then(|entry| text(entry.get("id"))) else {
             problems.push(SealDiagnostic::new(DiagnosticCode::InterfaceShape));
             continue;
         };
+        if !ids.insert(function) {
+            problems.push(SealDiagnostic {
+                function: Some(function.to_string()),
+                ..SealDiagnostic::new(DiagnosticCode::InterfaceShape)
+            });
+        }
         let items = match entry.get("effects") {
             // A function with no source: nothing is known, nothing is granted.
             Some(Value::Null) => continue,
@@ -168,7 +216,10 @@ fn claim(item: &Value, at: &mut At) -> Result<Option<Want>, DiagnosticCode> {
 /// Each key of a place is one of `iii.fx/1`, with a value of its type.
 fn check_place(place: &Map<String, Value>) -> Result<(), DiagnosticCode> {
     for (key, value) in place {
-        let valid = if key == "port" {
+        let valid = if value.is_null() && VALUE_KEYS.contains(&key.as_str()) {
+            // The key gives the place, and the check has no one value of it.
+            ["env", "config"].iter().any(|key| place.contains_key(*key))
+        } else if key == "port" {
             value
                 .as_u64()
                 .is_some_and(|port| (1..=65535).contains(&port))

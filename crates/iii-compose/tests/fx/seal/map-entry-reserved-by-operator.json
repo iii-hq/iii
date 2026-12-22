@@ -1,0 +1,52 @@
+{
+  "about": "A path that the operator set on an entry, in a folder that the guest keeps, refuses the start.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "declared",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:GcsKeyFile",
+            "place": {
+              "file": null,
+              "config": "buckets.*.credentials_file"
+            },
+            "grade": "in code"
+          }
+        ]
+      }
+    ]
+  },
+  "config": {
+    "buckets": {
+      "media": {
+        "credentials_file": "/etc/gcs.json"
+      }
+    }
+  },
+  "operator_config": {
+    "buckets": {
+      "media": {
+        "credentials_file": "/etc/gcs.json"
+      }
+    }
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "function": "w::f",
+        "item": 0,
+        "code": "path_reserved",
+        "under": "/etc",
+        "effect": "w:GcsKeyFile",
+        "key": {
+          "config": "buckets.media.credentials_file"
+        }
+      }
+    ]
+  }
+}

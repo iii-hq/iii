@@ -45,6 +45,7 @@ fn compile_with(
             home: Some("/home/op"),
         },
         engine: &engine,
+        listener_ports: &[],
         library: &[],
         protected: &[],
     })
@@ -244,16 +245,196 @@ fn the_digest_names_the_configuration() {
     assert_ne!(a.digest, c.digest);
 }
 
+/// A `*` gives a place for each entry of a map that the author ships, so a small package can
+/// ask for many: the seal, its notes and a refusal stay small.
+#[test]
+fn many_places_give_a_small_seal() {
+    let compile = |types: usize, name: &str, shipped: &serde_json::Value| {
+        let items: Vec<_> = (0..types)
+            .map(|n| {
+                let place = json!({"config": format!("dbs.*.k{n}")});
+                json!({"kind": "connect", "name": format!("w:{name}{n}"), "place": place})
+            })
+            .collect();
+        let interface = json!({"worker": "w", "functions": [{"id": "w::f", "effects": items}]});
+        let (bytes, env, engine) = (interface.to_string(), BTreeMap::new(), engine());
+        compile(&SealInput {
+            interface: InterfaceSource::Bytes(bytes.as_bytes()),
+            provenance: Provenance::PathCurrent,
+            ceiling: Ceiling::SelfDeclared,
+            env: &env,
+            config: shipped,
+            grant_config: shipped,
+            operator_config: &json!({}),
+            paths: PathBase {
+                compose_dir: "/home/op/shop",
+                home: None,
+            },
+            engine: &engine,
+            listener_ports: &[],
+            library: &[],
+            protected: &[],
+        })
+    };
+    let entries: serde_json::Map<_, _> = (0..256).map(|n| (format!("e{n}"), json!({}))).collect();
+    let shipped = json!({"dbs": entries});
+    for (types, name) in [(20, String::new()), (2, "x".repeat(20_000))] {
+        let seal = compile(types, &name, &shipped).unwrap();
+        let size = serde_json::to_vec(&seal).unwrap().len();
+        assert!(size < 200 * 1024, "{size}");
+        let named = seal.left_out.len();
+        assert!(named <= left_out::MAX_PLACES, "{named}");
+        assert_eq!(named + seal.left_out_more, types * 256);
+        let last = left_out::notices(&seal.left_out, seal.left_out_more)
+            .pop()
+            .unwrap();
+        let shown = named.min(checks::MAX_LISTED);
+        let others = types * 256 - shown;
+        assert_eq!(
+            last,
+            format!(
+                "left out of the seal: {others} more; compose::status lists {named} and counts the others"
+            )
+        );
+    }
+    // 2,000 types with 256 entries each: over the limit of one worker.
+    let refused = compile(2_000, "", &shipped).unwrap_err();
+    let text = refused[0].to_string();
+    assert!(text.contains("too many places"), "{text}");
+}
+
+/// A configuration that is a list at its root has no key, and is not an empty one: the list of the
+/// operator refuses the start. The same for a text where the map of a `*` must be.
+#[test]
+fn a_configuration_that_is_a_list_is_not_an_empty_one() {
+    let in_list = "is in a list, and a seal does not read lists";
+    let list = json!([{"url": "http://localhost:9000"}]);
+    for (config, key, why) in [
+        (&list, "0.url", in_list),
+        (&list, "*.url", in_list),
+        (&list, "0.dbs.*.url", in_list),
+        (&json!("CANARY"), "*.url", "does not hold a map"),
+    ] {
+        for default in [None, Some("redis://cache.example:6379")] {
+            let mut item = json!({"kind": "connect", "name": "w:A", "place": {"config": key}});
+            if let Some(default) = default {
+                item["place"]["default"] = json!(default);
+            }
+            let bytes = serde_json::to_vec(&one_item(item)).unwrap();
+            let compiled = |operator_config: &serde_json::Value| {
+                let (env, engine) = (BTreeMap::new(), engine());
+                compile(&SealInput {
+                    interface: InterfaceSource::Bytes(&bytes),
+                    provenance: Provenance::PathCurrent,
+                    ceiling: Ceiling::Confirmed,
+                    env: &env,
+                    config,
+                    grant_config: config,
+                    operator_config,
+                    paths: PathBase {
+                        compose_dir: "/home/op/shop",
+                        home: None,
+                    },
+                    engine: &engine,
+                    listener_ports: &[],
+                    library: &[],
+                    protected: &[],
+                })
+            };
+            let want = format!("configuration key `{key}` {why}");
+            let refused = compiled(config).err().unwrap_or_default();
+            assert_eq!(refused.len(), 1, "{key} {config}");
+            assert!(refused[0].to_string().ends_with(&want), "{}", refused[0]);
+            // From the author: left out, with its reason.
+            let seal = compiled(&json!({})).unwrap();
+            assert_eq!(seal.network.len(), 1);
+            assert_eq!(seal.left_out[0].reason, want);
+        }
+    }
+}
+
+/// The operator can set `HOME` for a trusted author only: with a `HOME`, the path of an author
+/// that is not trusted refuses the start. The note says to set the key instead.
+#[test]
+fn a_home_path_with_no_home_never_leads_to_a_refusal() {
+    let keyed = json!({"kind": "read", "name": "w:A", "place": {
+        "file": "x", "env": "ADC", "default": "~/adc.json"}});
+    let fixed = json!({"kind": "read", "name": "w:A", "place": {"file": "~/adc.json"}});
+    let to_open = |item: &serde_json::Value, ceiling| {
+        let bytes = serde_json::to_vec(&one_item(item.clone())).unwrap();
+        let (config, env, engine) = (json!({}), BTreeMap::new(), engine());
+        let seal = compile(&SealInput {
+            interface: InterfaceSource::Bytes(&bytes),
+            provenance: Provenance::PathCurrent,
+            ceiling,
+            env: &env,
+            config: &config,
+            grant_config: &config,
+            operator_config: &config,
+            paths: PathBase {
+                compose_dir: "/home/op/shop",
+                home: None,
+            },
+            engine: &engine,
+            listener_ports: &[],
+            library: &[],
+            protected: &[],
+        })
+        .unwrap();
+        assert!(seal.mounts.is_empty());
+        seal.left_out[0].to_open.clone()
+    };
+    let home = Some("set HOME in environment to an absolute path".to_string());
+    assert_eq!(to_open(&keyed, Ceiling::Confirmed), home);
+    assert_eq!(to_open(&fixed, Ceiling::Confirmed), home);
+    let key = to_open(&keyed, Ceiling::SelfDeclared).unwrap();
+    assert!(
+        key.starts_with("set it in environment to the path of a file"),
+        "{key}"
+    );
+    assert_eq!(to_open(&fixed, Ceiling::SelfDeclared), None);
+}
+
 #[test]
 fn no_text_of_a_diagnostic_or_a_seal_holds_a_value() {
     let secret = "CANARY-secret";
     let interface = json!({"worker": "w", "functions": [{"id": "w::f", "effects": [
         {"kind": "get", "name": "w:A", "place": {"env": "A"}},
-        {"kind": "get", "name": "w:B", "place": {"env": "B", "default": format!("redis://{secret}")}},
+        {"kind": "get", "name": "w:B", "place": {"env": "B", "default": format!("amqp://{secret}")}},
         {"kind": "read", "name": "w:C", "place": {"folder": format!("/tmp/{secret}")}},
         {"kind": "read", "name": "w:D", "place": {"folder": format!("../{secret}")}},
     ]}]});
-    let env = BTreeMap::from([("A".to_string(), format!("http://{secret}:x"))]);
+    // The author's values: each place is left out. A note shows the path that the author wrote in
+    // the type (C, D), never the value or the default of a key.
+    let left_out = compile_with(&interface, Ceiling::Confirmed, &BTreeMap::new())
+        .unwrap()
+        .left_out;
+    assert_eq!(left_out.len(), 4);
+    for place in &left_out {
+        let shown = format!(
+            "{place} {place:?} {}",
+            serde_json::to_string(place).unwrap()
+        );
+        assert_eq!(shown.contains("CANARY"), place.path.is_some(), "{shown}");
+        assert_eq!(place.path.is_some(), place.key.is_none(), "{shown}");
+    }
+    // The operator's values: each one refuses.
+    let keyed = |kind: &str, name: &str| {
+        let mut place = json!({"env": name});
+        if kind == "read" {
+            place["folder"] = json!("/srv/x");
+        }
+        json!({"kind": kind, "name": format!("w:{name}"), "place": place})
+    };
+    let interface = json!({"worker": "w", "functions": [{"id": "w::f", "effects": [
+        keyed("get", "A"), keyed("get", "B"), keyed("read", "C"), keyed("read", "D"),
+    ]}]});
+    let env = BTreeMap::from([
+        ("A".to_string(), format!("http://{secret}:x")),
+        ("B".to_string(), format!("amqp://{secret}")),
+        ("C".to_string(), format!("/tmp/{secret}")),
+        ("D".to_string(), format!("../{secret}")),
+    ]);
     let problems = compile_with(&interface, Ceiling::Confirmed, &env).unwrap_err();
     assert_eq!(problems.len(), 4);
     for problem in &problems {
@@ -279,6 +460,7 @@ fn no_text_of_a_diagnostic_or_a_seal_holds_a_value() {
             home: None,
         },
         engine: &engine,
+        listener_ports: &[],
         library: &[],
         protected: &[],
     })
@@ -354,10 +536,29 @@ fn a_non_text_configuration_value_is_a_diagnostic() {
             home: None,
         },
         engine: &engine,
+        listener_ports: &[],
         library: &[],
         protected: &[],
     })
     .unwrap_err();
     assert_eq!(problems[0].code, DiagnosticCode::ValueNotText);
     assert_eq!(problems[0].key, Some(KeyRef::Config("a.port".into())));
+}
+
+#[test]
+fn an_id_twice_is_not_the_shape_of_an_interface() {
+    let item = json!({"kind": "call", "function": "w::g"});
+    let document = json!({"worker": "w", "functions": [
+        {"id": "w::f", "effects": [item]},
+        {"id": "w::f", "effects": []},
+    ]});
+    let mut problems = Vec::new();
+    interface::parse(document.to_string().as_bytes(), &mut problems).unwrap();
+    assert_eq!(
+        problems,
+        [SealDiagnostic {
+            function: Some("w::f".into()),
+            ..SealDiagnostic::new(DiagnosticCode::InterfaceShape)
+        }]
+    );
 }

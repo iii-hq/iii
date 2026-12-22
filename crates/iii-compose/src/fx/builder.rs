@@ -650,12 +650,8 @@ async fn build_one(
         .await?;
     }
     let script = guest_join(&build_dir, "build.sh");
-    vm.write(
-        stack,
-        &text(&script),
-        Payload::made(build_script(plan, env)),
-    )
-    .await?;
+    vm.write(stack, &text(&script), Payload::build(plan, env))
+        .await?;
     let run = format!("build-{name}");
     let done = vm
         .run_long_in(

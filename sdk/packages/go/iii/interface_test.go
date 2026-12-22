@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -21,6 +22,7 @@ type interfaceCase struct {
 	Register   []string                   `json:"register"`
 	Expect     struct {
 		StartWarning bool                       `json:"start_warning"`
+		Reason       string                     `json:"reason"`
 		Effects      map[string]json.RawMessage `json:"effects"`
 		Warned       []string                   `json:"warned"`
 	} `json:"expect"`
@@ -97,12 +99,19 @@ func TestInterfaceSharedCases(t *testing.T) {
 			if (warning != "") != c.Expect.StartWarning {
 				t.Fatalf("start warning %q, want %v", warning, c.Expect.StartWarning)
 			}
+			if !strings.Contains(warning, c.Expect.Reason) {
+				t.Fatalf("start warning %q, want the reason %q", warning, c.Expect.Reason)
+			}
 			writeCaseFiles(t, root, c.AfterStart)
+			started := warning
 
 			warned := []string{}
 			last := map[string]json.RawMessage{}
 			for _, id := range c.Register {
 				effects, warning := iface.effects(id)
+				if request, response := iface.schemas(id); started != "" && (request != nil || response != nil) {
+					t.Errorf("%s: schemas of an invalid file: %s %s", id, request, response)
+				}
 				if effects == nil {
 					effects = json.RawMessage("null")
 				}

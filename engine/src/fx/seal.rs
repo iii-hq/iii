@@ -103,6 +103,8 @@ pub struct SealBond {
     /// The references of the operator's `config_override`: the only ones a read of the entry
     /// by the connection expands. Empty: none expands.
     pub config_references: std::collections::HashSet<iii_sandbox_contract::ConfigReference>,
+    /// The operator's `config_override`, which each answer to the connection holds.
+    pub config_override: Option<iii_sandbox_contract::ConfigOverride>,
 }
 
 impl SealBond {
@@ -422,6 +424,17 @@ impl SealRegistry {
             .filter(|binding| binding.bond.config_name.as_deref() == Some(name))
             .map(|binding| (binding.bond.namespace.clone(), binding.bond.worker.clone()))
             .collect()
+    }
+
+    /// The bond of a run, of any state, whose configuration name is `name`: the one that a
+    /// caller that is gone may have had.
+    pub(crate) fn bond_of_entry(&self, name: &str) -> Option<Arc<SealBond>> {
+        self.lock()
+            .by_worker
+            .values()
+            .map(|binding| &binding.bond)
+            .find(|bond| bond.config_name.as_deref() == Some(name))
+            .cloned()
     }
 
     fn bond_of(&self, namespace: &str, worker: &str) -> Option<Arc<SealBond>> {
@@ -1222,6 +1235,7 @@ impl Engine {
                 fx,
                 config_name: request.config_name,
                 config_references: config_references.into_iter().collect(),
+                config_override: request.config_override,
             }),
             token_hash: request.token_hash,
             generation: request.generation,

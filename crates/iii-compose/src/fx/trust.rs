@@ -26,6 +26,7 @@ use serde::{Deserialize, Deserializer};
 
 use crate::config::{ComposeFile, Container, WorkerSource};
 use crate::registry::DEFAULT_REGISTRY;
+use crate::state::ChildRecord;
 
 /// The author whose packages compose always trusts: iii's own organization.
 pub const TRUSTED_AUTHOR: &str = "iii";
@@ -108,6 +109,15 @@ pub(crate) fn layer_fx_env(file: &ComposeFile, key: &str, env: &mut BTreeMap<Str
     }
 }
 
+/// Whether the child of `record`, container `key`, started with another ceiling than `file` gives
+/// it now: an author, or its trust, came or went.
+pub(crate) fn is_outdated(file: &ComposeFile, key: &str, record: &ChildRecord) -> bool {
+    let (Some(started), Some(container)) = (&record.ceiling, file.containers.get(key)) else {
+        return false;
+    };
+    started != ceiling(container, &file.fx.trusted_authors).as_str()
+}
+
 /// Warns once in `operation` (else on the daemon's output) that container `key` starts with the
 /// ceiling `self-declared` because its lock entry records no author.
 pub(crate) async fn warn_unrecorded_author(
@@ -123,10 +133,29 @@ pub(crate) async fn warn_unrecorded_author(
          self-declared at most. Run `iii call compose::update worker={key}` to record its author, \
          then `iii call compose::restart worker={key}`."
     );
+    warn(operation, "fx-author", key, detail).await;
+}
+
+/// Warns in `operation` (else on the daemon's output) that container `key` runs with an older
+/// trust than the one Compose holds.
+pub(crate) async fn warn_outdated(key: &str, operation: Option<&crate::operation::Operation>) {
+    let detail = format!(
+        "container '{key}' still runs with the trust that it started with. Run `iii compose --up` \
+         or `iii call compose::restart worker={key}` to apply the trust of the file."
+    );
+    warn(operation, "fx-trust", key, detail).await;
+}
+
+async fn warn(
+    operation: Option<&crate::operation::Operation>,
+    kind: &str,
+    key: &str,
+    detail: String,
+) {
     match operation {
         Some(operation) => {
             operation
-                .warn_once(format!("fx-author/{key}"), key, detail)
+                .warn_once(format!("{kind}/{key}"), key, detail)
                 .await
         }
         None => crate::report::daemon_line(&format!("warning: {key}: {detail}"), true),

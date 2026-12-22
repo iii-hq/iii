@@ -31,10 +31,11 @@ use super::error::FxError;
 use super::gate::read_text;
 use super::generate::text::{id_of, public_functions};
 use super::json::{Json, Obj, py_str};
+use super::list::repeated_id;
 use super::mocks::{Destination, Kind, check_mock, destinations};
 use super::places::{Given, yaml_to_json};
 use super::run::{Case, Plan, Read};
-use super::source::unquoted;
+use super::source::{admitted, unquoted};
 use super::verify::Stale;
 use crate::config::{ComposeFile, Container, WorkerSource};
 use crate::registry::{Payload, Platform};
@@ -1038,6 +1039,9 @@ impl Target {
                 .ok()
                 .and_then(|value| value.as_obj().cloned())
                 .ok_or_else(|| bad(format!("{} is not a JSON object.", file.display())))?;
+            if let Some(reason) = repeated_id(&interface) {
+                return Err(bad(format!("{}: {reason}.", file.display())));
+            }
             out.insert(member.name.clone(), interface);
         }
         Ok(out)
@@ -1069,9 +1073,15 @@ impl Target {
                 }
             };
             match serde_json::from_str::<Json>(&text) {
-                Ok(Json::Object(interface)) => {
-                    out.insert(name, interface);
-                }
+                Ok(Json::Object(interface)) => match repeated_id(&interface) {
+                    Some(reason) => warnings.push(format!(
+                        "{}: {reason}: the check reads nothing of it.",
+                        file.display()
+                    )),
+                    None => {
+                        out.insert(name, interface);
+                    }
+                },
                 _ => warnings.push(format!(
                     "{} is not a JSON object: the check reads nothing of it.",
                     file.display()
@@ -1171,12 +1181,16 @@ impl Target {
             };
             let is_target = index == self.at;
             let worker = read_manifest(folder)?.and_then(|manifest| manifest.name);
-            let mut scan =
-                iii_fx_scan::scan_worker(folder, is_target.then_some(&bindings), worker.as_deref())
-                    .map_err(|error| {
-                        let error = unquoted(&format!("{error:#}"));
-                        bad(format!("the scan of `{}`: {error}", member.name))
-                    })?;
+            let mut scan = iii_fx_scan::scan_with_modules(
+                folder,
+                is_target.then_some(&bindings),
+                worker.as_deref(),
+                &admitted(folder),
+            )
+            .map_err(|error| {
+                let error = unquoted(&format!("{error:#}"));
+                bad(format!("the scan of `{}`: {error}", member.name))
+            })?;
             for unread in &mut scan.unread {
                 unread.why = unquoted(&unread.why);
             }
@@ -2120,6 +2134,29 @@ mod tests {
                 "{} is not a JSON object: the check reads nothing of it.",
                 tree.path("stock/interface.json").display()
             )]
+        );
+    }
+
+    #[test]
+    fn an_interface_with_an_id_twice_is_a_bad_file() {
+        let tree = demo_project(STATE_PACKAGE);
+        let twice = r#"{"functions": [{"id": "audit::f"}, {"id": "audit::f"}]}"#;
+        tree.write("audit/interface.json", twice);
+        let compose = ComposeFile::load(tree.path("worker-compose.yaml")).expect("compose");
+        let target = read_target("orders", &compose.base_dir, Some(&compose)).expect("orders");
+        let reason = format!(
+            "{}: functions[1] repeats the id `audit::f`",
+            tree.path("audit/interface.json").display()
+        );
+        assert_eq!(
+            refused(target.interfaces(&HashMap::new())),
+            format!("{reason}.")
+        );
+        let (files, warnings) = target.files(&HashMap::new());
+        assert!(!files.contains_key("audit"), "{files:?}");
+        assert_eq!(
+            warnings,
+            [format!("{reason}: the check reads nothing of it.")]
         );
     }
 

@@ -10,7 +10,7 @@
 //! ```text
 //! a host file ─▶ Gate: walk, pass ─▶ Gate::open ─▶ Checked ─▶ Archive ─▶ Payload ─▶ Vm::write
 //!                      └▶ Refused                                          ▲
-//! a text of the check ─────────────────────────────── Payload::made ───────┘
+//! a text of the check ───────────── Payload::{made, token, build, mock} ────┘
 //! ```
 //!
 //! The types hold it. `Vm::write` takes a [`Payload`], an [`Archive`] takes a [`Checked`] and no
@@ -29,8 +29,14 @@
 //! `bin` of a worker with no source    build::build             pass_named
 //! `interface.json` of a dependency    live::Worker::built      pass_named
 //! `worker-clients`                    clients::files           walk, after clients::gate
-//! scripts, coverage files, mocks      vm, builder              Payload::made
+//! scripts, coverage files             vm, builder              Payload::made: a constant
+//! the script of a build               builder                  Payload::build
+//! a `file` mock of `cases.json`       vm                       Payload::mock
+//! a secret of the check               (a fixture)              Payload::token
 //! ```
+//!
+//! No constructor takes a `String` or a `Vec<u8>`, which can be the text of a host file. One host
+//! file, and not an archive, is [`Checked::payload`].
 //!
 //! Known limits: a path dependency of Rust and a local module of Go can be out of the
 //! repository, because the manifest names them as code. A hard link is a file as any other.
@@ -43,8 +49,10 @@ use std::path::{Path, PathBuf};
 use iii_fx_coverage::ARCHIVE_BUDGET;
 use iii_fx_scan::LANGUAGES;
 
-use super::build::{NOT_SOURCE, source_entries};
+use super::build::{NOT_SOURCE, Plan, source_entries};
+use super::builder::build_script;
 use super::includes::{Refused, git_ignores, output, project_rule, repository};
+use super::mocks::FileMock;
 use super::source::{FILES, relative};
 
 /// The most bytes of a file in a folder of the worker.
@@ -282,6 +290,13 @@ pub struct Checked {
 }
 
 impl Checked {
+    /// The file as one file of a VM.
+    pub fn payload(self) -> io::Result<Payload> {
+        let mut bytes = Vec::new();
+        self.exact().read_to_end(&mut bytes)?;
+        Ok(Payload(Body::Bytes(bytes)))
+    }
+
     /// Copies it to `to`, with its mode.
     pub fn copy_to(self, to: &Path) -> io::Result<()> {
         let mode = self.meta.permissions();
@@ -359,11 +374,41 @@ pub(super) enum Body {
     Bytes(Vec<u8>),
 }
 
+/// A secret that the check makes for one run. Only [`Token::new`] makes one, from random bytes.
+pub struct Token(String);
+
+impl Token {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Token {
+        Token(uuid::Uuid::new_v4().simple().to_string())
+    }
+
+    pub fn text(&self) -> &str {
+        &self.0
+    }
+}
+
 impl Payload {
-    /// A text that the check makes (a script, a file of its coverage) or that a case gives (a
-    /// mock). Not the text of a host file: that one is a [`Checked`].
-    pub fn made(text: impl Into<String>) -> Payload {
+    /// A constant of the check: a script, a file of its coverage.
+    pub fn made(text: &'static str) -> Payload {
         Payload(Body::Text(text.into()))
+    }
+
+    /// The file of a secret, with no line end.
+    pub fn token(token: &Token) -> Payload {
+        Payload(Body::Text(token.0.clone()))
+    }
+
+    /// The [`build_script`].
+    pub fn build(plan: &Plan, env: &[(String, String)]) -> Payload {
+        Payload(Body::Text(build_script(plan, env)))
+    }
+
+    /// The content that `cases.json` gives.
+    pub fn mock(mock: &FileMock) -> Payload {
+        Payload(Body::Text(
+            String::from_utf8_lossy(&mock.content).into_owned(),
+        ))
     }
 
     pub(super) fn body(self) -> Body {
@@ -418,7 +463,7 @@ fn of_this_host(package: &Path, file: &Path) -> bool {
     let name = file.file_name().unwrap_or_default().to_string_lossy();
     let code = LANGUAGES.iter().any(|(suffix, _)| name.ends_with(suffix));
     let source = code || FILES.contains(&&*name) || output(package, file);
-    !source && git_ignores(file.parent().unwrap_or(package), file)
+    !source && git_ignores(package, file)
 }
 
 fn good(meta: &fs::Metadata, most: u64) -> Result<(), String> {
@@ -966,6 +1011,49 @@ mod tests {
         }
         tree.link("w/out", "../../outside/a.txt");
         assert_eq!(gate.pass_named(&tree.at("w/out")), Err(OUT.to_string()));
+    }
+
+    /// The folders above the worker say nothing of its files; a folder in it does.
+    #[tokio::test]
+    async fn an_ignored_folder_counts_in_the_worker_and_not_above_it() {
+        for language in LANGUAGES {
+            let tree = Tree::new();
+            tree.write(".gitignore", "/w/\n");
+            tree.write("w/.gitignore", "private/\n");
+            tree.write("w/notes.txt", "KEPT");
+            tree.write("w/private/deep/notes.txt", "TOP-SECRET");
+            // A repository in the worker has its own rules.
+            tree.write("w/inner/.git/HEAD", "");
+            tree.write("w/inner/.git/info/exclude", "local.txt\n");
+            tree.write("w/inner/local.txt", "TOP-SECRET");
+            tree.write("w/inner/notes.txt", "INNER");
+            let (files, bytes, errors) = tree.upload(language).await;
+            assert!(!bytes.contains("TOP-SECRET"), "{language}: {files:?}");
+            assert!(bytes.contains("KEPT"), "{language}: {files:?}");
+            assert!(bytes.contains("INNER"), "{language}: {files:?}");
+            assert_eq!(errors, [], "{language}");
+        }
+    }
+
+    #[test]
+    fn a_file_of_a_vm_is_a_checked_one_or_a_token_of_the_check() {
+        let tree = Tree::new();
+        tree.write("w/setup.sql", "SQL");
+        tree.link("w/out.sql", "../../outside/secret.txt");
+        let mut gate = Gate::of(&tree.at("w")).expect("a gate");
+        let sql = tree.at("w/setup.sql");
+        assert!(gate.open(&sql).is_err(), "not passed yet");
+        gate.pass(&tree.at("w"), &sql).expect("passed");
+        let file = gate.open(&sql).expect("open");
+        assert_eq!(file.payload().expect("payload").bytes(), b"SQL");
+        gate.pass(&tree.at("w"), &tree.at("w/out.sql"))
+            .expect_err("out");
+        assert!(gate.open(&tree.at("w/out.sql")).is_err());
+
+        let (token, other) = (Token::new(), Token::new());
+        assert_eq!(Payload::token(&token).bytes(), token.text().as_bytes());
+        assert_eq!(token.text().len(), 32);
+        assert_ne!(token.text(), other.text());
     }
 
     /// A link that git ignores is of this host (`.env`, a hook file of nix): no ERROR.

@@ -48,6 +48,7 @@ pub(crate) struct TestSeal {
     pub config_name: Option<String>,
     /// The operator's `config_override` references of `arm`.
     pub config_references: Vec<iii_sandbox_contract::ConfigReference>,
+    pub config_override: Option<Value>,
     /// The `after` of the next page.
     pub cursor: u64,
     /// The digest character of the package before the start.
@@ -90,6 +91,7 @@ pub(crate) fn arm_unwatched(engine: &Engine, namespace: &str, worker: &str) -> T
             fx: None,
             config_name: seal.config_name.clone(),
             config_references: seal.config_references.iter().cloned().collect(),
+            config_override: None,
         }),
         token_hash: TokenHash::of(&seal.token),
         generation: ContentDigest::try_from(digest('3')).unwrap(),
@@ -119,6 +121,7 @@ pub(crate) fn new_seal(namespace: &str, worker: &str, fx: Option<Value>) -> Test
         fx,
         config_name: Some(format!("{namespace}-{worker}")),
         config_references: Vec::new(),
+        config_override: None,
         cursor: 0,
         package: '1',
     }
@@ -138,9 +141,8 @@ pub(crate) fn arm_with_package(
     seal
 }
 
-/// `arm` again with the same start, from the control connection `seal.control`: the
-/// re-established control of a run.
-pub(crate) fn rearm(engine: &Engine, seal: &TestSeal) -> Result<SealControlResponse, ErrorBody> {
+/// What Compose sends in `arm` for `seal`.
+pub(crate) fn arm_request(seal: &TestSeal) -> Value {
     let mut request = json!({
         "control_token": secret().as_str(),
         "namespace": seal.namespace,
@@ -149,7 +151,6 @@ pub(crate) fn rearm(engine: &Engine, seal: &TestSeal) -> Result<SealControlRespo
         "generation": digest('3'),
         "package": digest(seal.package),
         "token_hash": TokenHash::of(&seal.token),
-        "_caller_worker_id": seal.control.to_string(),
     });
     if let Some(fx) = &seal.fx {
         request["fx"] = fx.clone();
@@ -160,6 +161,17 @@ pub(crate) fn rearm(engine: &Engine, seal: &TestSeal) -> Result<SealControlRespo
     if !seal.config_references.is_empty() {
         request["config_references"] = json!(seal.config_references);
     }
+    if let Some(config_override) = &seal.config_override {
+        request["config_override"] = config_override.clone();
+    }
+    request
+}
+
+/// `arm` again with the same start, from the control connection `seal.control`: the
+/// re-established control of a run.
+pub(crate) fn rearm(engine: &Engine, seal: &TestSeal) -> Result<SealControlResponse, ErrorBody> {
+    let mut request = arm_request(seal);
+    request["_caller_worker_id"] = json!(seal.control.to_string());
     engine.fx_seal_arm(request)
 }
 
