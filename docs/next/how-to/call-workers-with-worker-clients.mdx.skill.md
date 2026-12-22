@@ -79,7 +79,8 @@ library exists for JavaScript and TypeScript, Python, Rust, and Go.
 
         `package.json` gets `"worker-clients": "link:../../worker-clients/javascript"`, a pnpm
         form: a VM worker must install with pnpm too. When the worker folder is below a pnpm
-        workspace that does not list it, add `--ignore-workspace`.
+        workspace that does not list it, add `--ignore-workspace`, also to each later
+        `pnpm install`: without it, pnpm installs nothing in the worker and exits with `0`.
 
         With no `scripts.install`, a VM runs `npm install`, which cannot read `link:`. Set
         the install of the VM in `iii.worker.yaml` (the `node` image has corepack, not pnpm):
@@ -103,6 +104,9 @@ library exists for JavaScript and TypeScript, Python, Rust, and Go.
         cd workers/orders
         cargo add --path ../../worker-clients/rust
         ```
+
+        Add the crates of the example: `cargo add schemars@0.8 serde_json` and
+        `cargo add serde --features derive`.
       </Tab>
       <Tab title="Go">
         ```bash
@@ -110,8 +114,8 @@ library exists for JavaScript and TypeScript, Python, Rust, and Go.
         go mod edit -require=worker-clients@v0.0.0 -replace=worker-clients=../../worker-clients/go
         ```
 
-        Run `go mod tidy` after you add the import, when `go.sum` has no line for the Go SDK at
-        the version of the library.
+        Run `go mod tidy` when `go.sum` has no line for the Go SDK at the version of the library,
+        and only after the import is in the code: before that, it removes the `require`.
       </Tab>
     </Tabs>
 
@@ -290,6 +294,8 @@ library exists for JavaScript and TypeScript, Python, Rust, and Go.
         ```bash
         pnpm exec tsc --noEmit
         ```
+
+        TypeScript 7 also needs `@types/node`, and `"types": ["node"]` in `tsconfig.json`.
 
         ```text
         worker.ts(5,72): error TS2561: Object literal may only specify known properties, but 'valeu' does not exist in type 'StateSetInput'. Did you mean to write 'value'?
