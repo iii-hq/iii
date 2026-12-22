@@ -681,11 +681,12 @@ const GET_BODY: &str = "  await pg() satisfies Fx<Read<Orders>>\n  return { id }
 
 /// What the check says of a table on a Postgres that it reaches as a TCP connection.
 const ORDERS_NOT_SEEN: &str = "its table orders is on pg.orders.internal:5432: the check cannot \
-    see if the function reads or writes there";
+    see if the function reads or writes there. \
+    For Postgres, add a `postgres` entry to `fixtures` in cases.json";
 
 /// The check of the recorded run of `orders` with this body of `orders::get` (the same number
 /// of lines): the real scan of the source, with the calls of the recorded one, whose bindings
-/// the source does not have, and with `calls` more.
+/// the source does not have, the ones of the body, and `calls` more.
 fn orders_with_get(body: &str, calls: Vec<iii_fx_scan::Call>) -> Checked {
     let source =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../iii-fx-scan/tests/fixtures/workers/orders");
@@ -703,7 +704,8 @@ fn orders_with_get(body: &str, calls: Vec<iii_fx_scan::Call>) -> Checked {
     let fixture = Fixture::new("orders");
     let observed: Observed = fixture.json("observed.json");
     let mut scan = iii_fx_scan::scan(folder.path(), None).expect("the scan");
-    scan.calls = fixture.json::<Scan>("scan.json").calls;
+    scan.calls.retain(|call| call.functions == ["orders::get"]);
+    scan.calls.extend(fixture.json::<Scan>("scan.json").calls);
     scan.calls.extend(calls);
     let plan = fixture.plan_with(&observed, Some(scan));
     let mut driver = Replay::new(observed);
@@ -799,6 +801,31 @@ fn a_connection_type_of_the_same_host_stays_confirmed() {
     assert_eq!(grade, "confirmed");
     assert_eq!(items, ["connect orders:Pg"]);
     assert_eq!(reasons, [""; 0]);
+}
+
+/// The type says the id that the request has, and not the one that `...more` can give.
+#[test]
+fn a_call_type_leaves_the_id_that_a_spread_can_give() {
+    let call = |more: &str| {
+        format!(
+            "  type Save = Fn<'notes::save'>; await pg() satisfies Fx<Connect<Pg>>; \
+             await iii.call({{ function_id: 'notes::save', payload: id{more} }}) \
+             satisfies Fx<Call<Save>>\n  return {{ id }}"
+        )
+    };
+    let unknown = "unknown an id not known";
+    for (more, wanted) in [("", false), (", ...more", true)] {
+        let checked = orders_with_get(&call(more), vec![]);
+        let (_, items, _, _) = told(&checked, "orders::get");
+        assert!(items.contains(&"call notes::save".to_string()), "{items:?}");
+        assert_eq!(
+            items.iter().any(|item| item == unknown),
+            wanted,
+            "{items:?}"
+        );
+        let warned = |warning: &String| warning.contains("write `function_id` after it");
+        assert_eq!(checked.warnings.iter().any(warned), wanted);
+    }
 }
 
 /// `orders::price` calls `orders::get`: the table is not its own effect, so it keeps its grade,

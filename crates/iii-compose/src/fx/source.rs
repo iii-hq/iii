@@ -10,6 +10,7 @@
 //! ```text
 //! the code                 the files that the scan reads (no tests, no bindings)
 //! the manifests            iii.worker.yaml, cases.json, Cargo.toml, package.json, ...
+//! the fixtures             the `setup` file of each one of cases.json
 //! the lockfile             the worker's own, at the top of its folder
 //! Rust path dependencies   their code and their Cargo.toml (not their lockfile),
 //!                          each one also of a path dependency: `../crates/x/src/lib.rs`
@@ -49,6 +50,7 @@ use super::gate::{Gate, of_the_host, read_text};
 use super::generate::text::MARK;
 use super::includes::{Included, Refused, git_ignores, included, output, project_rule};
 use super::json::{Json, Obj};
+use super::postgres::{self, Fixture};
 
 /// The files at the top of a worker folder that its interface depends on:
 /// the manifest of iii, the cases, and the manifest and the lockfile of each
@@ -115,6 +117,7 @@ fn digest(bytes: &[u8]) -> String {
 pub fn source_of(folder: &Path) -> Result<(Obj, Vec<String>), FxError> {
     let mut files = code(folder, folder)?;
     files.extend(top_files(folder, "", &FILES)?);
+    files.extend(setup_files(folder));
     let mut seen = BTreeSet::from([folder.to_path_buf()]);
     let mut roots = BTreeSet::new();
     for dependency in path_dependencies(folder, &mut seen, &mut roots)? {
@@ -299,6 +302,33 @@ fn top_files(
         out.push((format!("{prefix}{name}"), digest(&bytes)));
     }
     Ok(out)
+}
+
+/// The `setup` file of each fixture of `cases.json`: the grades depend on its tables and rows. One
+/// that the check refuses is not here, and its run says why.
+pub(super) fn setup_files(folder: &Path) -> Vec<(String, String)> {
+    let file: Json = read_text(&folder.join("cases.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let list = file.as_obj().and_then(|file| file.get("fixtures"));
+    let mut fixtures = postgres::fixtures(list, &[]).unwrap_or_default();
+    fixtures
+        .retain_mut(|fixture| postgres::read_setups(folder, std::slice::from_mut(fixture)).is_ok());
+    setups_of(&fixtures)
+}
+
+/// The names of the `setup` files in `source`, and the hashes of the texts that the check runs.
+pub(super) fn setups_of(fixtures: &[Fixture]) -> Vec<(String, String)> {
+    let of = |fixture: &Fixture| {
+        let parts = Path::new(&fixture.setup).components();
+        let name: Vec<_> = parts
+            .filter(|part| matches!(part, Component::Normal(_)))
+            .map(|part| part.as_os_str().to_string_lossy())
+            .collect();
+        (name.join("/"), digest(fixture.sql.text().as_bytes()))
+    };
+    fixtures.iter().map(of).collect()
 }
 
 /// `to` from `from`, two canonical folders: `../crates/x`. With no common
@@ -1434,6 +1464,37 @@ mod tests {
             error.to_string().contains("the path dependency `gone`"),
             "{error}"
         );
+    }
+
+    /// Without it, `verify=true` relinks a file whose grades come from other tables and rows.
+    #[test]
+    fn the_setup_file_of_a_fixture_is_in_the_source() {
+        let cases = |setup: &str| {
+            format!(
+                r#"{{"cases": [], "fixtures": [{{"type": "postgres", "host": "pg", "port": 5432,
+                    "database": "shop", "setup": "{setup}"}}]}}"#
+            )
+        };
+        let tree = Tree::new();
+        tree.write("w/index.js", "")
+            .write("w/cases.json", &cases("./cases/orders.sql"))
+            .write("w/cases/orders.sql", "create table orders ();")
+            .write("w/cases/other.sql", "")
+            .write("out.sql", "");
+        let source = || source_of(&tree.path("w")).expect("source").0;
+        let first = source();
+        assert_eq!(keys(&first), ["cases/orders.sql", "cases.json", "index.js"]);
+        assert_eq!(
+            first["cases/orders.sql"],
+            Json::String(digest(b"create table orders ();"))
+        );
+        tree.write("w/cases/orders.sql", "create table orders (id int);");
+        assert_ne!(source()["cases/orders.sql"], first["cases/orders.sql"]);
+        // The run refuses these: the folder still has a source.
+        for file in [cases("no.sql"), cases("../out.sql"), "{".to_string()] {
+            tree.write("w/cases.json", &file);
+            assert_eq!(keys(&source()), ["cases.json", "index.js"], "{file}");
+        }
     }
 
     /// The scan opens the file of a `#[path]` only when `source` has it: a file of
