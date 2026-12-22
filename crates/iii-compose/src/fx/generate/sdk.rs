@@ -449,7 +449,8 @@ fn npm_has_client(range: &str, release: Option<&str>) -> bool {
 pub fn go_requirement(compose: &ComposeFile) -> Result<(String, Vec<String>), FxError> {
     let (workers, mut warnings) = workers_of(compose, "go");
     let mut found = Vec::new();
-    let mut replaced = false;
+    // The first worker with the SDK of the version: with no `replace`.
+    let mut registry = None;
     for (worker, dir) in workers {
         let file = dir.join("go.mod");
         let text = match fs::read_to_string(&file) {
@@ -474,22 +475,28 @@ pub fn go_requirement(compose: &ComposeFile) -> Result<(String, Vec<String>), Fx
             ));
             continue;
         }
-        replaced |= go_replaced(&text, GO_MODULE);
-        found.push((format!("`{worker}`"), version));
+        let worker = format!("`{worker}`");
+        if registry.is_none() && !go_replaced(&text, GO_MODULE, &version) {
+            registry = Some(format!("{worker} takes {GO_MODULE}"));
+        }
+        found.push((worker, version));
     }
     let tree = tree_version();
     let ours = format!("v{tree}");
-    let taken = match found.first() {
-        Some((worker, _)) => format!("{worker} takes {GO_MODULE}"),
-        None => format!("no Go worker takes {GO_MODULE}, and the library takes"),
-    };
+    if found.is_empty() {
+        registry = Some(format!(
+            "no Go worker takes {GO_MODULE}, and the library takes"
+        ));
+    }
     let version = one(&found, String::clone, String::clone, "Go", GO_MODULE)?;
     let version = version.unwrap_or(ours.clone());
     if !GO_VERSION.is_match(&version) {
         return Err(bad(format!("`{version}` is not a version of a Go module.")));
     }
-    let known = !replaced && !GO_COMMIT.is_match(&version);
-    if known && published(&version[1..]) == Published::Nowhere {
+    if let Some(taken) = registry
+        && !GO_COMMIT.is_match(&version)
+        && published(&version[1..]) == Published::Nowhere
+    {
         warnings.push(no_client(
             &format!("{taken} `{version}`"),
             "Go",
@@ -500,12 +507,18 @@ pub fn go_requirement(compose: &ComposeFile) -> Result<(String, Vec<String>), Fx
     Ok((version, warnings))
 }
 
-/// Whether a `go.mod` replaces `module`: `replace <module> => ../iii`, one line
-/// or in a block. The version of its `require` is not the one of the SDK then.
-fn go_replaced(text: &str, module: &str) -> bool {
+/// Whether a `go.mod` replaces `module` at `version`: `replace <module> =>
+/// ../iii`, one line or in a block, or `<module> <version> => ../iii`, which is
+/// for that version only. The version of its `require` is not the one of the
+/// SDK then.
+fn go_replaced(text: &str, module: &str, version: &str) -> bool {
     text.lines()
         .filter_map(|line| line.split("//").next()?.split_once("=>"))
-        .any(|(from, _)| from.split_whitespace().any(|word| word == module))
+        .any(|(from, _)| {
+            let from = from.trim().trim_start_matches("replace");
+            let mut words = from.split_whitespace().map(|word| word.trim_matches('"'));
+            words.next() == Some(module) && words.next().is_none_or(|old| old == version)
+        })
 }
 
 /// The version that a `go.mod` requires of `module`: `require <module> <v>`,
@@ -695,7 +708,25 @@ mod tests {
         let line = "module w\nrequire github.com/iii-hq/iii/sdk/packages/go/iii v0.0.0\n\
                     replace github.com/iii-hq/iii/sdk/packages/go/iii => ../iii\n";
         assert_eq!(go_required(line, GO_MODULE).as_deref(), Some("v0.0.0"));
-        assert!(go_replaced(line, GO_MODULE) && !go_replaced(block, GO_MODULE));
+        assert!(go_replaced(line, GO_MODULE, "v0.0.0"));
+        assert!(!go_replaced(block, GO_MODULE, "v0.28.0-rc.4"));
+        // A `replace` with a version is for that version only.
+        for (from, replaced) in [
+            ("replace M => ../iii", true),
+            ("replace \"M\" v0.28.1 => ../iii", true),
+            (
+                "replace (\n\tx => y\n\tM v0.28.1 => ../iii // ours\n)",
+                true,
+            ),
+            ("replace(\r\n\tM => ../iii\r\n)", true),
+            ("replace M v0.28.0 => ../iii", false),
+            ("replace (\n\tM v0.28.0 => ../iii\n)", false),
+            ("replace x => M v0.28.1", false),
+            ("// replace M => ../iii", false),
+        ] {
+            let text = format!("module w\n{}\n", from.replace('M', GO_MODULE));
+            assert_eq!(go_replaced(&text, GO_MODULE, "v0.28.1"), replaced, "{text}");
+        }
         assert!(GO_COMMIT.is_match("v0.28.2-0.20261222000000-abcdef123456"));
         assert_eq!(go_required("module w\n", GO_MODULE), None);
         assert!(!GO_VERSION.is_match("v1.0.0\nrequire x v1"));

@@ -90,7 +90,8 @@ For `go`, the whole `-replace=` argument is one word, in quotes when the path ne
 - The call checks each file before it writes one: a file that does not parse, a file of a person at
   a library name, or a file at a library name that does not read stops the call before the first
   write, and nothing changes. An error of a write or a removal after the first write can leave a
-  part of the update; a new call makes the rest.
+  part of the update; a new call makes the rest. That error has the warnings of the call too: the
+  new call may not give them again.
 - More than one worker can give a first name, in JavaScript, Rust, and Python: `state` has
   `cron::state::get`, and `cron` has `cron::runs::list`. The export or the module `cron` then has
   the calls of each of these workers. In Rust and Python that module is one file: a call that writes
@@ -388,8 +389,9 @@ JavaScript library that needs the current client rejects. A call through `withCl
 not need it. The result has a warning when a Rust, Go, or JavaScript worker can take such an SDK:
 `0.28` in `Cargo.toml`, `v0.28.1` in `go.mod`, `^0.28.0-alpha.4` in the `dependencies` of
 `package.json`. These forms give no warning, because `fx::generate` does not read which version they
-give: a folder, a repository, a `replace` in `go.mod`, a pseudo-version of Go, the npm tag `alpha`,
-an npm alias (`npm:iii-sdk@^0.28.0`), and `catalog:` of pnpm.
+give: a folder, a repository, a `replace` in `go.mod` that applies to the required version, a
+pseudo-version of Go, the npm tag `alpha`, an npm alias (`npm:iii-sdk@^0.28.0`), and `catalog:` of
+pnpm.
 
 ## The header
 

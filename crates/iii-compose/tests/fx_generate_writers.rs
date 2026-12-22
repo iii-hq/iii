@@ -642,7 +642,109 @@ fn workers_one_by_one_give_the_library_of_all_at_once() {
         for name in names {
             let result = run(&project, target, &[name]);
             assert!(result.written.is_empty(), "{target} {name}: {result:?}");
+            assert_eq!(result.workers, names, "{target} {name}");
         }
+    }
+}
+
+#[test]
+fn the_last_calls_of_a_kept_worker_leave_with_its_module() {
+    for (target, manifest) in [("rust", "Cargo.toml"), ("python", "pyproject.toml")] {
+        let root = tempfile::tempdir().expect("a temp folder");
+        let state = |ids: &[&str]| {
+            small_project(
+                root.path(),
+                target,
+                &[("cron", &["cron::list"]), ("state", ids)],
+            )
+        };
+        let project = state(&["cron::state::get"]);
+        let shared = || {
+            state(&["cron::state::get"]);
+            assert_eq!(
+                run(&project, target, &["cron", "state"]).workers,
+                ["cron", "state"],
+                "{target}"
+            );
+            // The one call of `state` goes to a module that is not there.
+            state(&["state::get"]);
+        };
+        let warning = format!(
+            "{} is made again with the new workers/state/interface.json of `state`",
+            module(target, "cron")
+        );
+        shared();
+        let result = run(&project, target, &["cron"]);
+        let given = result.warnings.iter().any(|w| w.contains(&warning));
+        assert!(given, "{target}: {result:?}");
+        assert_eq!(result.workers, ["cron"], "{target}: `state` has no file");
+        // A written worker with no function has no file too.
+        state(&[]);
+        let result = run(&project, target, &["state"]);
+        assert_eq!(result.workers, ["cron"], "{target}");
+
+        // A write after the one of the module fails: the error has the
+        // warning, which the next call does not give.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            shared();
+            let folder = library(&project, target);
+            let mode = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode));
+            fs::remove_file(folder.join(manifest)).expect("remove");
+            mode(0o555).expect("chmod");
+            // Root writes anyway.
+            let error = fs::write(folder.join("probe"), "")
+                .is_err()
+                .then(|| run_err(&project, target, &["cron"]).to_string());
+            mode(0o755).expect("chmod");
+            if let Some(error) = error {
+                assert!(error.starts_with("cannot write "), "{error}");
+                assert!(error.contains(&warning), "{error}");
+                let result = run(&project, target, &["cron"]);
+                assert!(!result.warnings.iter().any(|w| w.contains(&warning)));
+            }
+        }
+        // An error before the first write changes nothing, and has no warning.
+        shared();
+        let mine = library(&project, target).join(manifest);
+        fs::write(&mine, "mine").expect("write");
+        let error = run_err(&project, target, &["cron"]).to_string();
+        assert!(error.contains("is not a file of fx::generate"), "{error}");
+        assert!(!error.contains(&warning), "{error}");
+    }
+}
+
+#[test]
+fn a_library_with_the_line_ends_of_windows_is_the_same_library() {
+    let ids: [(&str, &[&str]); 3] = [
+        ("cron", &["cron::runs::list"]),
+        ("state", &["state::get", "cron::state::get"]),
+        ("web", &["web::fetch"]),
+    ];
+    for target in ["javascript", "rust", "python", "go"] {
+        let root = tempfile::tempdir().expect("a temp folder");
+        let project = small_project(root.path(), target, &ids);
+        let folder = library(&project, target);
+        run(&project, target, &["cron", "state", "web"]);
+        let all = files(&folder);
+        fs::remove_dir_all(&folder).expect("remove");
+        run(&project, target, &["cron", "state"]);
+        for (name, text) in files(&folder) {
+            fs::write(folder.join(name), text.replace('\n', "\r\n")).expect("write");
+        }
+        let result = run(&project, target, &["web"]);
+        assert_eq!(result.workers, ["cron", "state", "web"], "{target}");
+        let made: Vec<_> = files(&folder)
+            .into_iter()
+            .map(|(name, text)| (name, text.replace("\r\n", "\n")))
+            .collect();
+        assert_eq!(made, all, "{target}");
+        let verify = GenerateRequest {
+            verify: true,
+            ..request(target, &[])
+        };
+        generate(&verify, &place(&project)).expect("no file is stale");
     }
 }
 
@@ -1079,12 +1181,20 @@ fn the_rust_and_go_library_take_the_sdk_of_their_workers() {
         warnings[0].starts_with("`a` takes github.com/iii-hq/iii/sdk/packages/go/iii `v0.28.1`, which can be a version with no current client: "),
         "{warnings:?}"
     );
-    // The SDK of a `replace` is not the one of the version.
-    let replaced = format!(
-        "{}\nreplace github.com/iii-hq/iii/sdk/packages/go/iii => ../../sdk\n",
-        go_mod("v0.28.1")
-    );
-    fs::write(project.join("workers/a/go.mod"), replaced).expect("write");
+    // The SDK of a `replace` is not the one of the version, for the worker
+    // that has the `replace`.
+    let replace = |worker: &str| {
+        let replaced = format!(
+            "{}\nreplace github.com/iii-hq/iii/sdk/packages/go/iii => ../../sdk\n",
+            go_mod("v0.28.1")
+        );
+        fs::write(project.join(format!("workers/{worker}/go.mod")), replaced).expect("write");
+    };
+    replace("a");
+    let warnings = warned();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with("`b` takes "), "{warnings:?}");
+    replace("b");
     assert!(warned().is_empty());
 }
 

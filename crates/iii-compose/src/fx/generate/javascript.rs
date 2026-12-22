@@ -439,9 +439,9 @@ fn ts_members(node: &IndexMap<String, Node>, pad: &str, out: &mut Vec<String>) {
 }
 
 /// The id of a call in a `.js`, as [`js_members`] writes it. A line of a
-/// comment starts with `*` or `/`.
+/// comment starts with `*` or `/`. Git on Windows can end a line with `\r\n`.
 static CALLED_ID: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^ *[^ */].*: async \(input\) => client\(\)\.call\(\{ function_id: '(.*)', payload: input \}\),$")
+    Regex::new(r"(?m)^ *[^ */].*: async \(input\) => client\(\)\.call\(\{ function_id: '(.*)', payload: input \}\),\r?$")
         .expect("a valid regex")
 });
 /// The export of a type in a `.d.ts`. A type name is any name of

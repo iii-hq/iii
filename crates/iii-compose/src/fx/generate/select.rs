@@ -62,20 +62,6 @@ pub struct Selection {
     pub warnings: Vec<String>,
 }
 
-impl Selection {
-    /// The workers of the library after the call, by name.
-    pub fn workers(&self) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .write
-            .iter()
-            .map(|interface| interface.worker.clone())
-            .chain(self.keep.iter().cloned())
-            .collect();
-        out.sort();
-        out
-    }
-}
-
 fn bad(message: impl Into<String>) -> FxError {
     FxError::bad(message)
 }

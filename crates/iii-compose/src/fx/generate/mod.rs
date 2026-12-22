@@ -288,7 +288,7 @@ pub fn generate(request: &GenerateRequest, place: &Place) -> Result<GenerateResu
         return Ok(GenerateResult {
             target: target_name.to_string(),
             library: folder,
-            workers: selection.workers(),
+            workers: existing,
             written: Vec::new(),
             removed: Vec::new(),
             warnings,
@@ -296,17 +296,20 @@ pub fn generate(request: &GenerateRequest, place: &Place) -> Result<GenerateResu
         });
     }
 
-    let (files, common) = files_of(writer, &compose, &folder, &selection, &found, &shown_file)?;
-    warnings.extend(common);
+    let (files, workers, more) =
+        files_of(writer, &compose, &folder, &selection, &found, &shown_file)?;
+    warnings.extend(more);
     let removed = removed_files(&found, &selection, &files);
-    let (written, removed) = write_all(&folder, &files, &removed, &shown_file)?;
+    check_files(&folder, &files, &removed, &shown_file)?;
+    let (written, removed) = change_files(&folder, &files, &removed, &shown_file, &same_file)
+        .map_err(|error| with_warnings(error, &warnings))?;
     let folder = fs::canonicalize(&folder).unwrap_or(folder);
     let (installs, unread) = installs(writer, target_name, &compose, &folder);
     warnings.extend(unread);
     Ok(GenerateResult {
         target: target_name.to_string(),
         library: folder,
-        workers: selection.workers(),
+        workers,
         written,
         removed,
         warnings,
@@ -415,9 +418,22 @@ fn compose_of(request: &GenerateRequest, place: &Place) -> Result<ComposeFile, F
     target::load_compose(&file)
 }
 
+/// The error of a change of the library with the warnings of the call: the
+/// next call finds the changed files, and may not give them again.
+fn with_warnings(error: FxError, warnings: &[String]) -> FxError {
+    match error {
+        FxError::BadRequest(message) if !warnings.is_empty() => bad(format!(
+            "{message}\nThe call can have changed other files of the library before this error. \
+             Its warnings:\n{}",
+            warnings.join("\n")
+        )),
+        error => error,
+    }
+}
+
 /// The files that the call writes: each file of a written worker, then the
-/// common files for the workers of the library after the call, and the
-/// warnings of the common files. The names that the workers give must
+/// common files; the workers with a file in the library after the call, by
+/// name; and warnings. The names that the workers give must
 /// differ, the names of the kept files included.
 ///
 /// A module of more than one worker has the calls of each one, in one file:
@@ -432,7 +448,7 @@ fn files_of(
     selection: &Selection,
     found: &Found,
     shown_file: &dyn Fn(&str) -> String,
-) -> Result<(Vec<File>, Vec<String>), FxError> {
+) -> Result<(Vec<File>, Vec<String>, Vec<String>), FxError> {
     let mut files = Vec::new();
     let mut exports: BTreeMap<&str, Exports> = BTreeMap::new();
     // {a file: the workers whose calls the call writes in it}
@@ -461,12 +477,15 @@ fn files_of(
     // The kept workers of a module that the call makes again.
     let mut kept: BTreeMap<&str, Interface> = BTreeMap::new();
     let mut warnings = Vec::new();
+    // The workers with a file that the call does not make again.
+    let mut in_library: BTreeSet<&str> = BTreeSet::new();
     for (name, workers) in on_disk {
-        let Some(module) = writer.module_of(name) else {
-            continue;
-        };
         let stays = |worker: &&&str| selection.keep.iter().any(|keep| keep == **worker);
         let staying: Vec<&str> = workers.iter().filter(stays).copied().collect();
+        let Some(module) = writer.module_of(name) else {
+            in_library.extend(staying);
+            continue;
+        };
         if staying.len() == workers.len() && !givers.contains_key(name) {
             // No worker of the module changes. Its file is one name of the
             // library: the first worker has it for the check of the names.
@@ -474,6 +493,7 @@ fn files_of(
                 let names = exports.entry(worker).or_default();
                 names.calls.retain(|names| names[0] != module);
             }
+            in_library.extend(staying);
             continue;
         }
         let text = fs::read_to_string(folder.join(name))
@@ -530,7 +550,9 @@ fn files_of(
     let (common, more) = writer.common_files(compose, folder, &exports)?;
     files.extend(common);
     warnings.extend(more);
-    Ok((files, warnings))
+    in_library.extend(givers.values().flatten());
+    let workers = in_library.into_iter().map(str::to_string).collect();
+    Ok((files, workers, warnings))
 }
 
 /// The SHA-256 (lower case) that the header of a file has for an interface.
@@ -724,28 +746,15 @@ fn line_column(text: &str, at: usize) -> (usize, usize) {
     (line, column)
 }
 
-/// Writes `files` into `folder` and removes `removed`. Before the first
-/// write, each file must parse, and each file that it writes over or removes
-/// must read and be a file of the generator: a refusal there changes nothing.
-/// An error of a write or a removal after that can leave a part of the
-/// update. Returns the files written and removed, as shown.
-fn write_all(
+/// The checks before [`change_files`]: each file must parse, and each file that
+/// the call writes over or removes must read and be a file of the generator. A
+/// refusal here changes nothing.
+fn check_files(
     folder: &Path,
     files: &[File],
     removed: &[String],
     shown_file: &dyn Fn(&str) -> String,
-) -> Result<(Vec<String>, Vec<String>), FxError> {
-    write_all_with(folder, files, removed, shown_file, &same_file)
-}
-
-/// [`write_all`] with the test of two paths that name one file given.
-fn write_all_with(
-    folder: &Path,
-    files: &[File],
-    removed: &[String],
-    shown_file: &dyn Fn(&str) -> String,
-    same: &dyn Fn(&Path, &Path) -> bool,
-) -> Result<(Vec<String>, Vec<String>), FxError> {
+) -> Result<(), FxError> {
     check_parse(files, shown_file)?;
     let names = files.iter().map(|file| file.name.as_str());
     for name in names.chain(removed.iter().map(String::as_str)) {
@@ -766,6 +775,19 @@ fn write_all_with(
             }
         }
     }
+    Ok(())
+}
+
+/// Writes `files` into `folder` and removes `removed`. An error can leave a
+/// part of the update. `same`: whether two paths name one file. Returns the
+/// files written and removed, as shown.
+fn change_files(
+    folder: &Path,
+    files: &[File],
+    removed: &[String],
+    shown_file: &dyn Fn(&str) -> String,
+    same: &dyn Fn(&Path, &Path) -> bool,
+) -> Result<(Vec<String>, Vec<String>), FxError> {
     fs::create_dir_all(folder).map_err(|error| {
         bad(format!(
             "cannot make the folder {}: {error}",
@@ -975,6 +997,16 @@ async fn handle(daemon: Arc<Daemon>, request: GenerateRequest) -> Result<Value, 
 mod tests {
     use super::*;
 
+    fn write_all(
+        folder: &Path,
+        files: &[File],
+        removed: &[String],
+        shown_file: &dyn Fn(&str) -> String,
+    ) -> Result<(Vec<String>, Vec<String>), FxError> {
+        check_files(folder, files, removed, shown_file)?;
+        change_files(folder, files, removed, shown_file, &same_file)
+    }
+
     fn file(name: &str, text: &str) -> File {
         File {
             name: name.into(),
@@ -1106,7 +1138,7 @@ mod tests {
             a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
         };
         let (written, gone) =
-            write_all_with(folder, &files, &removed, &shown, &one_file).expect("written");
+            change_files(folder, &files, &removed, &shown, &one_file).expect("written");
         assert_eq!(written, ["State.js"]);
         assert!(gone.is_empty(), "{gone:?}");
         assert_eq!(
