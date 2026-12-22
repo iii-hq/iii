@@ -150,8 +150,11 @@ has a `-`, and `orders::add` does not start with the name of this worker. See
 [Define functions with fn](../how-to/define-functions-with-fn).
 
 <Info title="fn or registerFunction">
-  `registerFunction` on the client (`register_function` in Python and Rust, `RegisterFunction` in Go)
-  sends the same registration as `fn`, and takes the id and the handler. Use it when:
+  `registerFunction` on the client (`register_function` in Python and Rust,
+  `iii.RegisterFunctionTyped` in Go) registers a function in the same way as `fn`, and takes the id
+  and the handler. In Go, `client.RegisterFunction` takes a handler of raw JSON and infers no
+  schemas. In Python, `register_function` gives the handler the payload as it is, not as a Pydantic
+  model. Use it when:
 
 - the id or the handler depends on data that the worker reads when it runs
 - only one of the clients of the process registers the function

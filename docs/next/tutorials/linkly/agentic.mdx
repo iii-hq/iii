@@ -222,15 +222,7 @@ Add two functions:
 
 Then expose them over HTTP through the http worker. A route is an observer of http::on-request:
 worker.observe({ function_id: "http::on-request", args: { method, path } }, <handler id>). Call
-other functions with worker.call.
-
-Use these forms here and in every later chapter:
-- Define each function with fn from iii-sdk. The id is the `name` in iii.worker.yaml, `::`, and the
-  name of the handler. Give function_id when those names do not make the id.
-- Call the state worker through the worker-clients library (`import { state } from "worker-clients"`).
-  Run `iii call fx::generate target=javascript worker=state` to write it, then run
-  `npm install ../worker-clients/javascript` in link/. The calls of link::* stay worker.call.
-
+link::create and link::resolve with worker.call.
 - an http::create function and a POST /links route. When the body has no url it answers 400
   with { error } without calling link::create. Otherwise it calls link::create and returns 201
   with { code, url }. When link::create throws, take its message: the SDK rejects with an
@@ -240,6 +232,13 @@ Use these forms here and in every later chapter:
   { error }.
 - an http::redirect function and a GET /s/:code route that reads the code from req.path_params.code,
   resolves it, and returns a 302 to the url, or 404 when it is unknown.
+
+Use these forms here and in every later chapter:
+- Define each function with fn from iii-sdk. The id is the `name` in iii.worker.yaml, `::`, and the
+  name of the handler. Give function_id when those names do not make the id.
+- Call the state worker through the worker-clients library (`import { state } from "worker-clients"`).
+  Run `iii call fx::generate target=javascript worker=state` to write it, then run
+  `npm install ../worker-clients/javascript` in link/. The calls of link::* stay worker.call.
 
 Use two subagents to write these in parallel, then integrate their work yourself:
 - Subagent A: the link core, link::create and link::resolve, backed by the state worker.
@@ -633,9 +632,10 @@ Turn a browser tab into a worker.
   the session id the caller passes.
 - Create a Vite React app in frontend/ with `npm create vite@latest frontend -- --template
   react-ts --no-interactive`, install iii-browser-sdk@0.27.0, and write frontend/src/iii.ts and
-  frontend/src/App.tsx (the browser SDK has no fn and no worker-clients: use registerFunction and
-  call) that connect in a per-tab `browser-<session>` namespace, call link::create
-  in the default namespace, and register user::confirm_destructive_op. For a live click counter,
+  frontend/src/App.tsx (the browser SDK has no fn: use registerFunction(id, handler), which has no
+  object form, and call({ function_id, namespace, payload })) that connect in a per-tab
+  `browser-<session>` namespace, call link::create in the default namespace, and register
+  user::confirm_destructive_op. For a live click counter,
   observe click-streamer::on-click (namespace "default", deliver "output") with ui::on_click as the
   target, wait for the observer's ready(), then read the starting count with link::click_summary
   (default namespace); skip clicks whose id is at or below the last_id that read returned, count every

@@ -224,8 +224,9 @@ VITE_LINKLY_PROXY_URL=ws://localhost:3110
 Connect the SDK to our iii instance in `frontend/src/iii.ts`. Note how we're using a different URL
 format and port, this goes back to the setup we did with `rbac-proxy` and RBAC.
 
-The browser SDK has no `fn` and no `worker-clients`. Browser code registers functions with
-`registerFunction` and calls them with `call`.
+The browser SDK has no `fn`, so browser code registers functions with `registerFunction`. It calls
+them with `call`: this tab is in its own namespace, and a call through `worker-clients` takes no
+`namespace`.
 
 ```typescript src/iii.ts
 import { registerWorker } from "iii-browser-sdk";

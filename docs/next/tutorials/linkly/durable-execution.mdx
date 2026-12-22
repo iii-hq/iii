@@ -90,7 +90,8 @@ function can run from a queue, so `link::record_click` stays as it is. What chan
 `CallAction` on the call tells iii how to run it. It stays a `worker.call`: a call through
 `worker-clients` takes a payload only, not an `action`, and the project has no library for `link`.
 
-**First import `CallAction`** into `link/src/index.ts`:
+**First import `CallAction`** from `iii-sdk`, and `iii` from `worker-clients`, into
+`link/src/index.ts`:
 
 ```typescript {1,4} src/index.ts
 import { CallAction, fn, InvocationError, registerWorker } from "iii-sdk";
@@ -155,11 +156,11 @@ functionality yet, so we'll add that and an HTTP endpoint for it too.
 ### Publish on link.created
 
 Publish an event whenever a link is created. `iii.durable.publish` from `worker-clients` calls
-`iii::durable::publish`. Replace `create` with this version and keep `fn(create);`: it keeps the
-creation time in a `created_at` variable, writes it with the row, and after `state::set` publishes
-it on the `link.created` topic along with the code and URL. A subscriber then knows when the link
-was created, even when its copy arrives later. A taken code throws before the publish, so it
-publishes nothing:
+`iii::durable::publish`. Replace `create` with this version, and keep the `fn(create);` line. The
+new version keeps the creation time in a `created_at` variable, writes it with the row, and after
+`state::set` publishes it on the `link.created` topic along with the code and URL. A subscriber then
+knows when the link was created, even when its copy arrives later. A taken code throws before the
+publish, so it publishes nothing:
 
 ```typescript {4-6,12,16} src/index.ts
 async function create(payload: { url: string; code?: string }) {

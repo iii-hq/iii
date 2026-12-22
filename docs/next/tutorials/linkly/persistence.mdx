@@ -93,9 +93,10 @@ The worker will be in charge of defining its own schema. We'll build up the nece
 
 ### Define the database
 
-First add the `DB` constant **near the top of `link/src/index.ts`**:
+First add `database` to the import from `worker-clients`, and add the `DB` constant, **near the top
+of `link/src/index.ts`**:
 
-```typescript {1,4,6} src/index.ts
+```typescript {4,6} src/index.ts
 import { fn, InvocationError, registerWorker } from "iii-sdk";
 import type { HttpRequest } from "@iii-dev/helpers/http";
 import { Logger } from "@iii-dev/helpers/observability";

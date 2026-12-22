@@ -337,9 +337,9 @@ response.
 ### Create a function to handle new links
 
 Add `http::create` to `link/src/index.ts`. It answers `400` when the request body has no `url`,
-calls `link::create` through the engine with `worker.call`, and returns the new link with `201`, or
-`409` when the requested code is already taken. `worker.call` takes the id of any function:
-`worker-clients` has only the functions of `state`.
+calls `link::create` with `worker.call`, and returns the new link with `201`, or `409` when the
+requested code is already taken. `worker.call` takes the id of any function: `worker-clients` has
+only the functions of `state`.
 
 An error thrown by `link::create` reaches `http::create` as an `InvocationError` from `iii-sdk`. Its
 `code` is `invocation_failed`, and its `message` is that code, a colon, and the message
