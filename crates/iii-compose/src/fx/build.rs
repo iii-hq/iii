@@ -805,8 +805,8 @@ fn copy_go(plan: &Plan, folder: &Path) -> std::io::Result<Vec<Refused>> {
         }
         manifests.push(dir.join("go.work"));
     }
-    // A `replace` with an absolute path: the build reads the copy.
-    let mut absolute = Vec::new();
+    // The copy of each manifest has the text that is read here.
+    let mut texts = Vec::new();
     let mut next = 0;
     while let Some(manifest) = manifests.get(next).cloned() {
         next += 1;
@@ -819,19 +819,26 @@ fn copy_go(plan: &Plan, folder: &Path) -> std::io::Result<Vec<Refused>> {
         let (Ok(text), Some(dir)) = (text, manifest.parent()) else {
             continue;
         };
-        for (word, path) in go_folders(&text) {
-            let at = lexical(&dir.join(&path));
-            let module = work && word == "use";
+        let mut copy = text.clone();
+        // From the end, so the places in the text stay.
+        for one in iii_fx_scan::go_folders(&text).into_iter().rev() {
+            let Some(path) = &one.path else {
+                let (file, line) = (manifest.display(), one.line);
+                let why = format!("{file}:{line}: the path of a module has a `\\`");
+                return Err(std::io::Error::other(why));
+            };
+            let at = lexical(&dir.join(path));
+            // An absolute path, or one with more `..` than its place has folders, is of the host.
+            if lexical(&place(dir).join(path)) != place(&at) {
+                copy.replace_range(one.at.clone(), &format!("{:?}", place(&at)));
+            }
             let Some(real) = fs::canonicalize(&at)
                 .ok()
                 .filter(|real| real.join("go.mod").is_file())
             else {
                 continue;
             };
-            if Path::new(&path).is_absolute() {
-                absolute.push((place(&manifest), path));
-            }
-            if module {
+            if work && one.is_use() {
                 if let Err(why) = gate.member(&real) {
                     refused.push(named(&folder, &at, why));
                     continue;
@@ -845,6 +852,7 @@ fn copy_go(plan: &Plan, folder: &Path) -> std::io::Result<Vec<Refused>> {
                 folders.push((real, place(&at)));
             }
         }
+        texts.push((place(&manifest), copy));
     }
     let library = plan
         .library
@@ -871,11 +879,10 @@ fn copy_go(plan: &Plan, folder: &Path) -> std::io::Result<Vec<Refused>> {
         }
         gate.open(file)?.copy_to(to)?;
     }
-    for (manifest, path) in &absolute {
-        let text = fs::read_to_string(manifest)?;
-        let copy = path_text(&place(Path::new(path)));
+    for (manifest, text) in texts.iter().filter(|(manifest, _)| manifest.exists()) {
+        // The file keeps the mode of the host, which can be read-only.
         fs::remove_file(manifest)?;
-        fs::write(manifest, text.replace(path.as_str(), &copy))?;
+        fs::write(manifest, text)?;
     }
     refused.sort();
     refused.dedup();
@@ -890,73 +897,6 @@ fn named(folder: &Path, path: &Path, why: String) -> Refused {
         why,
         error: true,
     }
-}
-
-/// The local folders of the `use` and the `replace` lines of a `go.mod` or a `go.work`:
-/// `use ./a`, `replace m => ../b`, also in a block `replace ( ... )`.
-fn go_folders(text: &str) -> Vec<(String, String)> {
-    let mut block: Option<String> = None;
-    let mut found = Vec::new();
-    for line in text.lines() {
-        let words = go_words(line);
-        let mut words = words.iter().map(String::as_str);
-        let word = match &block {
-            Some(word) => word.clone(),
-            None => words.next().unwrap_or_default().to_string(),
-        };
-        let words: Vec<&str> = words.collect();
-        match words.first() {
-            Some(&"(") => {
-                block = Some(word);
-                continue;
-            }
-            Some(&")") => {
-                block = None;
-                continue;
-            }
-            _ => {}
-        }
-        let path = match word.as_str() {
-            "use" => words.first(),
-            "replace" => words.iter().skip_while(|word| **word != "=>").nth(1),
-            _ => None,
-        };
-        let local = |path: &&&str| {
-            let first = path.split(['/', '\\']).next();
-            matches!(first, Some("." | "..")) || Path::new(path).is_absolute()
-        };
-        if let Some(path) = path.filter(|path| word == "use" || local(path)) {
-            found.push((word, path.to_string()));
-        }
-    }
-    found
-}
-
-/// The words of a line of a `go.mod`, with no quotes and no comment.
-fn go_words(line: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut rest = line.trim_start();
-    while !rest.is_empty() && !rest.starts_with("//") {
-        let quote = rest.chars().next().filter(|c| matches!(c, '"' | '`'));
-        let end = match quote {
-            Some(quote) => rest[1..].find(quote).map_or(rest.len(), |at| at + 2),
-            None if rest.starts_with(['(', ')']) => 1,
-            None => rest
-                .find(|c: char| c.is_whitespace() || matches!(c, '(' | ')'))
-                .into_iter()
-                .chain(rest.find("//").filter(|at| *at > 0))
-                .min()
-                .unwrap_or(rest.len()),
-        };
-        let word = &rest[..end];
-        words.push(
-            quote
-                .map_or(word, |quote| word.trim_matches(quote))
-                .to_string(),
-        );
-        rest = rest[end..].trim_start();
-    }
-    words
 }
 
 /// The copy of the Go worker of `request` that its build reads, and the links that it leaves out.
@@ -2046,7 +1986,10 @@ not json: a line of a tool
             assert!(!root.join("repo/used/.git").exists());
             let manifest = fs::read_to_string(root.join("repo/w/go.mod")).unwrap();
             let copy = root.join("far");
-            assert!(manifest.contains(&format!(" c => {}\n", copy.display())));
+            assert!(
+                manifest.contains(&format!(" c => {copy:?}\n")),
+                "{manifest}"
+            );
             let refused: Vec<(&str, &str, bool)> = refused
                 .iter()
                 .map(|one| (one.literal.as_str(), one.why.as_str(), one.error))
@@ -2064,6 +2007,75 @@ not json: a line of a tool
                 ]
             );
         }
+    }
+
+    /// Each path of a manifest of the copy is in the copy: go reads no folder of the host.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_go_copy_names_no_folder_of_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = fs::canonicalize(dir.path()).unwrap();
+        let write = |file: &str, text: &str| {
+            let path = top.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        write("repo/.git/HEAD", "");
+        write("repo/w/main.go", "package main\n");
+        for module in ["lib", "lib-2", "with space", "up", "used"] {
+            write(&format!("repo/{module}/go.mod"), "module m\n");
+        }
+        // More `..` than the place of the copy has folders.
+        let up = format!("{}{}", "../".repeat(64), &path_text(&top)[1..]);
+        let top_text = path_text(&top);
+        write(
+            "repo/w/go.mod",
+            &format!(
+                "module w\n\nreplace a => {top_text}/repo/lib // {top_text}/repo/lib\n\
+                 replace a2 => {top_text}/repo/lib-2\nreplace b => ../lib\n\
+                 replace c => \"{top_text}/repo/with space\"\nexclude ()\nreplace d => {up}/repo/up\n"
+            ),
+        );
+        write(
+            "repo/go.work",
+            &format!("go 1.22\n\nuse (\n\t./w\n\t{up}/repo/used\n)\n"),
+        );
+        let mut req = request("w", "go", Some("binary"), false);
+        req.folder = top.join("repo/w");
+        let plan = plan(LINUX_X86, &req, &top.join("check")).unwrap();
+        assert_eq!(prepare(&plan, &req.folder).await.unwrap(), []);
+        let root = go_place(&plan.build, &top).join("repo");
+        let read = |file: &str| fs::read_to_string(root.join(file)).unwrap();
+        assert_eq!(
+            read("w/go.mod"),
+            format!(
+                "module w\n\nreplace a => {:?} // {top_text}/repo/lib\nreplace a2 => {:?}\n\
+                 replace b => ../lib\nreplace c => {:?}\nexclude ()\nreplace d => {:?}\n",
+                root.join("lib"),
+                root.join("lib-2"),
+                root.join("with space"),
+                root.join("up"),
+            )
+        );
+        let used = root.join("used");
+        assert_eq!(
+            read("go.work"),
+            format!("go 1.22\n\nuse (\n\t./w\n\t{used:?}\n)\n")
+        );
+        for module in ["lib", "lib-2", "with space", "up", "used"] {
+            assert!(root.join(module).join("go.mod").is_file(), "{module}");
+        }
+
+        // The text is not the path that go reads.
+        write(
+            "repo/w/go.mod",
+            &format!("module w\n\nreplace a => \"\\x2f{}\"\n", &top_text[1..]),
+        );
+        let error = prepare(&plan, &req.folder).await.unwrap_err();
+        assert!(
+            error.ends_with("w/go.mod:3: the path of a module has a `\\`"),
+            "{error}"
+        );
     }
 
     /// The program of a worker with no source.

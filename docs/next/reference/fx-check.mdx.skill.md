@@ -166,7 +166,9 @@ is the same ERROR when the folder is not of the project. A link in the `bin` fol
 
 A file or a link that git ignores and does not track is of this host (`.env`, a database): it is left
 out with no ERROR, and an install or a build that fails gives the reason. These stay in the upload:
-the code that the scan reads, the manifests and the lockfiles, and the files in a `dist` folder.
+the code that the scan reads, the manifests and the lockfiles, and the files in a `dist` folder. A
+line of a `.gitignore` that ignores the worker folder itself does not count for the files in it. A
+`.gitignore` that is not a regular file, or that is larger than 16 MiB, has no rules.
 
 The same rules are for each worker that the run needs, where a link that is left out is a warning. A
 `bin` or an `interface.json` that links out of the project stops the check. The host build of a Go
@@ -849,9 +851,15 @@ has no read-only mode.
 | JavaScript, TypeScript, Python  | No host build: the install runs in the VM, with the library at its place (see [`/worker-clients` in a VM](#worker-clients-in-a-vm)).                                                                    |
 
 `<build>` is `$TMPDIR/iii-fx-check-<uuid>/build/<worker>`. The folders are the real folders:
-`worker-clients` and the worker folder can be links. A local module of Go is a folder that a `replace`
-of the `go.mod`, or a `use` or a `replace` of the nearest `go.work` in the repository, names. A
-`replace` can name a folder out of the repository. A `use` cannot: it is an ERROR as a link is.
+`worker-clients` and the worker folder can be links to a folder of the project of the compose file.
+The full worker folder goes to the VM, so another link stops the check with `FX_BAD_REQUEST`. A
+`path://` can name a folder out of the project (`path://../../workers/state`) when that folder has an
+`iii.worker.yaml`.
+
+A local module of Go is a folder that a `replace` of the `go.mod`, or a `use` or a `replace` of the
+nearest `go.work` in the repository, names. A `replace` can name a folder out of the repository. A
+`use` cannot: it is an ERROR as a link is. In the copy, an absolute path and a path with too many
+`..` name the copy of the module. A path with a `\` stops the build.
 
 ## `cases.json`
 

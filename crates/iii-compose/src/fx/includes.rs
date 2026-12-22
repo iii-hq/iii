@@ -13,8 +13,9 @@
 //! A build that reads another file of the project is an ERROR: see
 //! [`super::source::unlisted`].
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -186,6 +187,10 @@ pub(crate) fn output(package: &Path, path: &Path) -> bool {
         .is_ok_and(|inner| inner.iter().any(|name| name == OUTPUT))
 }
 
+/// The most bytes of a `.gitignore` that the check reads, and of an index of git.
+const RULES: u64 = 16 << 20;
+const INDEX: u64 = 256 << 20;
+
 /// Whether git ignores `path`, by the `.gitignore` files from `root` down to it. As in
 /// git, the deepest file with a pattern decides, and a file of an ignored folder is ignored:
 /// not of `both`, or of a folder above it.
@@ -194,7 +199,7 @@ fn ignored(root: &Path, both: &Path, path: &Path) -> bool {
     let mut rules = Vec::new();
     let mut place = root.to_path_buf();
     for name in inner {
-        rules.extend(ignore_rules(&place, place == root));
+        rules.extend(ignore_rules(&place, place == root, both));
         place.push(name);
         if both.starts_with(&place) {
             continue;
@@ -214,11 +219,13 @@ fn ignored(root: &Path, both: &Path, path: &Path) -> bool {
 }
 
 /// The rules of the `.gitignore` in `dir`, and of `.git/info/exclude` in the root of the
-/// repository. The gate asks for each file, so the rules of a text are made once.
-fn ignore_rules(dir: &Path, root: bool) -> Option<Arc<Gitignore>> {
-    type Known = HashMap<PathBuf, (String, Arc<Gitignore>)>;
+/// repository. A line that ignores `both`, or a folder between, says nothing of a file in it: it
+/// is left out (`*`, `/target/**`). The gate asks for each file, so the rules of a text are made
+/// once.
+fn ignore_rules(dir: &Path, root: bool, both: &Path) -> Option<Arc<Gitignore>> {
+    type Known = HashMap<(PathBuf, PathBuf), (String, Arc<Gitignore>)>;
     static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Default::default);
-    let read = |name: &str| fs::read(dir.join(name)).unwrap_or_default();
+    let read = |name: &str| regular(&dir.join(name), RULES).unwrap_or_default();
     let mut bytes = if root {
         read(".git/info/exclude")
     } else {
@@ -230,18 +237,52 @@ fn ignore_rules(dir: &Path, root: bool) -> Option<Arc<Gitignore>> {
     if text.trim().is_empty() {
         return None;
     }
+    let below = if both.starts_with(dir) { both } else { dir };
+    let key = (dir.to_path_buf(), below.to_path_buf());
     let mut known = KNOWN.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some((_, rules)) = known.get(dir).filter(|(old, _)| *old == text) {
+    if let Some((_, rules)) = known.get(&key).filter(|(old, _)| *old == text) {
         return Some(rules.clone());
     }
+    let shared: Vec<&Path> = below.ancestors().take_while(|at| *at != dir).collect();
     let mut builder = GitignoreBuilder::new(dir);
     for line in text.lines() {
+        let line = line.trim_start_matches('\u{feff}');
+        let mut one = GitignoreBuilder::new(dir);
         // Git leaves out a pattern that it cannot read.
-        let _ = builder.add_line(None, line.trim_start_matches('\u{feff}'));
+        if !shared.is_empty()
+            && one.add_line(None, line).is_ok()
+            && let Ok(one) = one.build()
+            && shared.iter().any(|at| one.matched(at, true).is_ignore())
+        {
+            continue;
+        }
+        let _ = builder.add_line(None, line);
     }
     let rules = Arc::new(builder.build().ok()?);
-    known.insert(dir.to_path_buf(), (text.into_owned(), rules.clone()));
+    known.insert(key, (text.into_owned(), rules.clone()));
     Some(rules)
+}
+
+/// The bytes of the file of git at `path`. None: it is not there, it is no regular file (a pipe,
+/// `/dev/zero`), or it is larger than `most`.
+fn regular(path: &Path, most: u64) -> Option<Vec<u8>> {
+    let good = |meta: fs::Metadata| meta.is_file() && meta.len() <= most;
+    if !good(fs::metadata(path).ok()?) {
+        return None;
+    }
+    let mut options = fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        nix::fcntl::OFlag::O_NONBLOCK.bits(),
+    );
+    let file = options.read(true).open(path).ok()?;
+    if !good(file.metadata().ok()?) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(most).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 /// Whether git ignores `path`, which `package` has or names, and does not track it. The folders
@@ -265,14 +306,64 @@ pub(crate) fn git_ignores(package: &Path, path: &Path) -> bool {
 fn tracked(root: &Path, path: &Path) -> bool {
     let parts = path.strip_prefix(root).unwrap_or(path).iter();
     let parts: Vec<&[u8]> = parts.map(|part| part.as_encoded_bytes()).collect();
-    let path = parts.join(&b'/');
-    let index = git_dir(root).and_then(|dir| fs::read(dir.join("index")));
-    // The size of a hash: SHA-1, SHA-256.
-    index.is_ok_and(|index| [20, 32].map(|hash| in_index(&index, hash, &path)) != [None; 2])
+    index_of(root).is_some_and(|index| index.has(&parts))
 }
 
-/// `path` in an index of git (gitformat-index), whose hashes have `hash` bytes.
-fn in_index(index: &[u8], hash: usize, path: &[u8]) -> Option<()> {
+/// The names in an index of git.
+#[derive(Default)]
+struct Index {
+    files: HashSet<Vec<u8>>,
+    /// `folder/`: a sparse index.
+    folders: HashSet<Vec<u8>>,
+}
+
+impl Index {
+    fn has(&self, parts: &[&[u8]]) -> bool {
+        let above = |count| self.folders.contains(&parts[..count].join(&b'/'));
+        self.files.contains(&parts.join(&b'/'))
+            || !self.folders.is_empty() && (1..parts.len()).any(above)
+    }
+}
+
+/// The index of the repository in `root`. The gate asks for each file that a pattern ignores, so
+/// an index is read once, and again when its file is another one.
+fn index_of(root: &Path) -> Option<Arc<Index>> {
+    type Stamp = (u64, Option<std::time::SystemTime>, u64);
+    type Known = HashMap<PathBuf, (Stamp, Arc<Index>)>;
+    static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Default::default);
+    let path = git_dir(root)?.join("index");
+    let meta = fs::metadata(&path).ok()?;
+    #[cfg(unix)]
+    let number = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let number = 0;
+    // Git makes a new file for each change.
+    let stamp = (meta.len(), meta.modified().ok(), number);
+    let mut known = KNOWN.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((_, index)) = known.get(&path).filter(|(old, _)| *old == stamp) {
+        return Some(index.clone());
+    }
+    let bytes = regular(&path, INDEX)?;
+    let mut index = Index::default();
+    // The size of a hash: SHA-1, SHA-256.
+    for hash in [20, 32] {
+        let _ = read_index(&bytes, hash, &mut index);
+    }
+    let index = Arc::new(index);
+    // A check has few repositories.
+    if known.len() > 7 {
+        known.clear();
+    }
+    known.insert(path, (stamp, index.clone()));
+    Some(index)
+}
+
+/// Adds the names of an index of git (gitformat-index), whose hashes have `hash` bytes, to `out`.
+/// None: it stopped at a part that it cannot read.
+fn read_index(index: &[u8], hash: usize, out: &mut Index) -> Option<()> {
+    /// The most bytes of a name, and of the names: version 4 writes a part of each one.
+    const NAME: usize = 4096;
+    let mut left = INDEX as usize;
     let number = |at: usize| {
         let bytes = index.get(at..at + 4)?;
         Some(bytes.iter().fold(0, |n, byte| n << 8 | usize::from(*byte)))
@@ -307,25 +398,27 @@ fn in_index(index: &[u8], hash: usize, path: &[u8]) -> Option<()> {
             4 => end + 1,
             _ => start + (end - start) / 8 * 8 + 8,
         };
-        // `folder/`: a sparse index.
-        if name == path || name.ends_with(b"/") && path.starts_with(&name) {
-            return Some(());
+        left = left.checked_sub(name.len())?;
+        if name.len() > NAME {
+            return None;
         }
+        match name.strip_suffix(b"/") {
+            Some(folder) => out.folders.insert(folder.to_vec()),
+            None => out.files.insert(name.clone()),
+        };
     }
-    None
+    Some(())
 }
 
 /// The folder of git of the repository in `root`: `.git`, or the one that the file `.git` of a
 /// submodule or of a worktree names.
-fn git_dir(root: &Path) -> std::io::Result<PathBuf> {
+fn git_dir(root: &Path) -> Option<PathBuf> {
     let git = root.join(".git");
     if git.is_dir() {
-        return Ok(git);
+        return Some(git);
     }
-    let text = fs::read_to_string(&git)?;
-    let named = text.strip_prefix("gitdir:").map(str::trim);
-    let named = named.ok_or_else(|| std::io::Error::other("`.git` names no folder"))?;
-    Ok(root.join(named))
+    let text = String::from_utf8(regular(&git, RULES)?).ok()?;
+    Some(root.join(text.strip_prefix("gitdir:")?.trim()))
 }
 
 /// An include in the code: `include_str!("../a.md")`.
@@ -499,6 +592,100 @@ mod tests {
                 assert_eq!(why.is_none(), expected, "{file:?} of {package:?}: {why:?}");
             }
         }
+    }
+
+    /// The patterns that ignore the worker itself, in each form, and one that ignores a file.
+    #[test]
+    fn a_line_that_ignores_the_worker_says_nothing_of_its_files() {
+        for line in ["/out/", "out", "/out/**", "*", "/out/*", "out/w"] {
+            let temp = tempfile::tempdir().expect("a temp folder");
+            let repo = fs::canonicalize(temp.path()).expect("canonical");
+            let w = repo.join("out/w");
+            fs::create_dir_all(w.join("private")).expect("mkdir");
+            fs::create_dir(repo.join(".git")).expect("mkdir");
+            fs::write(repo.join(".gitignore"), format!(".env\n{line}\n")).expect("write");
+            fs::write(w.join(".gitignore"), "private/*\n").expect("write");
+            for (file, expected) in [
+                ("index.html", false),
+                ("deep/data.sql", false),
+                (".env", true),
+                ("deep/.env", true),
+                ("private/key.txt", true),
+            ] {
+                assert_eq!(git_ignores(&w, &w.join(file)), expected, "{line}: {file}");
+            }
+            // For another package, the line is as in git.
+            let other = repo.join("other");
+            assert!(git_ignores(&other, &w.join("index.html")), "{line}");
+        }
+    }
+
+    /// A pipe has no end, `/dev/zero` also not.
+    #[cfg(unix)]
+    #[test]
+    fn the_files_of_git_are_regular_files_of_a_limited_size() {
+        let temp = tempfile::tempdir().expect("a temp folder");
+        let repo = fs::canonicalize(temp.path()).expect("canonical");
+        fs::create_dir_all(repo.join(".git/info")).expect("mkdir");
+        let names = [".gitignore", ".git/info/exclude", ".git/index"];
+        for name in names {
+            std::os::unix::fs::symlink("/dev/zero", repo.join(name)).expect("link");
+        }
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let ask = |file: &str| git_ignores(&repo.join("w"), &repo.join(file));
+            let mut found = vec![ask("w/a.txt")];
+            for name in names {
+                fs::remove_file(repo.join(name)).expect("remove");
+                let mode = nix::sys::stat::Mode::S_IRWXU;
+                nix::unistd::mkfifo(&repo.join(name), mode).expect("a pipe");
+            }
+            found.push(ask("w/a.txt"));
+            fs::remove_file(repo.join(".gitignore")).expect("remove");
+            let large = fs::File::create(repo.join(".gitignore")).expect("create");
+            large.set_len(1 << 40).expect("a sparse file");
+            found.push(ask("w/a.txt"));
+            fs::write(repo.join(".gitignore"), "a.txt\n").expect("write");
+            found.push(ask("w/a.txt"));
+            fs::remove_dir_all(repo.join(".git")).expect("remove");
+            nix::unistd::mkfifo(&repo.join(".git"), nix::sys::stat::Mode::S_IRWXU).expect("a pipe");
+            found.push(ask("w/a.txt"));
+            let _ = done.send(found);
+        });
+        let found = wait.recv_timeout(std::time::Duration::from_secs(20));
+        assert_eq!(found.expect("an end"), [false, false, false, true, true]);
+    }
+
+    /// The index of a large repository is read once, and again when git writes another one.
+    #[test]
+    fn many_ignored_files_read_the_index_once() {
+        let temp = tempfile::tempdir().expect("a temp folder");
+        let repo = fs::canonicalize(temp.path()).expect("canonical");
+        fs::create_dir(repo.join(".git")).expect("mkdir");
+        fs::write(repo.join(".gitignore"), "*.bin\n").expect("write");
+        let index = |names: &[String]| {
+            let mut bytes = b"DIRC\0\0\0\x02".to_vec();
+            bytes.extend((names.len() as u32).to_be_bytes());
+            for name in names {
+                let start = bytes.len();
+                bytes.extend([0; 62]);
+                bytes.extend(name.as_bytes());
+                bytes.resize(start + (bytes.len() - start) / 8 * 8 + 8, 0);
+            }
+            fs::write(repo.join(".git/index"), bytes).expect("write");
+        };
+        let mut names: Vec<String> = (0..40_000).map(|n| format!("src/{n:05}.bin")).collect();
+        index(&names);
+        let began = std::time::Instant::now();
+        for n in 0..8_000 {
+            assert!(git_ignores(&repo, &repo.join(format!("w/{n}.bin"))));
+        }
+        assert!(!git_ignores(&repo, &repo.join("src/39999.bin")));
+        let took = began.elapsed();
+        assert!(took.as_secs() < 20, "{took:?}");
+        names.push("w/7.bin".into());
+        index(&names);
+        assert!(!git_ignores(&repo, &repo.join("w/7.bin")));
     }
 
     /// The keys of the `source` of `w`, from the repository.

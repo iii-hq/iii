@@ -35,6 +35,9 @@
 //! a secret of the check               (a fixture)              Payload::token
 //! ```
 //!
+//! The folder of each worker is the one of the request, which has an `iii.worker.yaml`, or
+//! passed [`worker_folder`].
+//!
 //! No constructor takes a `String` or a `Vec<u8>`, which can be the text of a host file. One host
 //! file, and not an archive, is [`Checked::payload`].
 //!
@@ -53,7 +56,8 @@ use super::build::{NOT_SOURCE, Plan, source_entries};
 use super::builder::build_script;
 use super::includes::{Refused, git_ignores, output, project_rule, repository};
 use super::mocks::FileMock;
-use super::source::{FILES, relative};
+use super::source::{FILES, lexical, relative};
+use super::target::MANIFEST_FILE;
 
 /// The most bytes of a file in a folder of the worker.
 const FILE_BUDGET: u64 = 1 << 30;
@@ -503,6 +507,31 @@ fn config_dir(from: &Path) -> &Path {
     above.unwrap_or(dir)
 }
 
+/// The real folder of the worker that the compose file in `base` runs from `dir` (`path://./w`), or
+/// the reason why its files do not go to a VM. A link in the project must stay in it, as the one
+/// of `worker-clients`. A folder that the compose file names out of the project must be the one of
+/// a worker: it has an `iii.worker.yaml`.
+pub(crate) fn worker_folder(base: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let text = |error: io::Error| error.to_string();
+    let real = fs::canonicalize(dir).map_err(text)?;
+    let (base, dir) = (&lexical(base), &lexical(dir));
+    let root = repository(base).unwrap_or(base);
+    let top = fs::canonicalize(root).map_err(text)?;
+    let base = fs::canonicalize(base).map_err(text)?;
+    // The path as the compose file gives it, with no link above the project.
+    let inner = dir.strip_prefix(root).or_else(|_| dir.strip_prefix(&top));
+    let at = inner.map_or_else(|_| dir.to_path_buf(), |inner| top.join(inner));
+    let why = project_rule(&base, &at, &real, true).filter(|_| at != real);
+    match why {
+        None if real.starts_with(&top) => Ok(real),
+        Some(why) if at.starts_with(&top) => Err(why),
+        _ if real.join(MANIFEST_FILE).is_file() => Ok(real),
+        _ => Err(format!(
+            "it is out of the project of the compose file, and it has no {MANIFEST_FILE}"
+        )),
+    }
+}
+
 /// Whether `file` is in the `bin` folder of a Python venv: a link there goes to the Python of
 /// the host, which is not for the VM. The upload leaves it out, with no ERROR.
 fn interpreter(file: &Path) -> bool {
@@ -557,7 +586,9 @@ fn not_of_the_project(why: &str) -> io::Error {
 
 fn text_of(real: &Path) -> io::Result<String> {
     let mut text = String::new();
-    open_real(real)?.read_to_string(&mut text)?;
+    let file = open_real(real)?;
+    good(&file.metadata()?, ARCHIVE_BUDGET).map_err(io::Error::other)?;
+    file.take(ARCHIVE_BUDGET).read_to_string(&mut text)?;
     Ok(text)
 }
 

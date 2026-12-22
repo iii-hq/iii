@@ -28,7 +28,7 @@ use regex::Regex;
 
 use super::clients::{self, Library};
 use super::error::FxError;
-use super::gate::read_text;
+use super::gate::{self, read_text};
 use super::generate::text::{id_of, public_functions};
 use super::json::{Json, Obj, py_str};
 use super::list::repeated_id;
@@ -538,7 +538,12 @@ impl Member {
     }
 }
 
-fn describe(name: &str, container: &Container, is_target: bool) -> Result<Member, FxError> {
+fn describe(
+    name: &str,
+    container: &Container,
+    base: &Path,
+    is_target: bool,
+) -> Result<Member, FxError> {
     let mut environment = IndexMap::new();
     environment.insert(
         "III_CONFIG_NAME".to_string(),
@@ -574,7 +579,12 @@ fn describe(name: &str, container: &Container, is_target: bool) -> Result<Member
             };
         }
         WorkerSource::Path { dir, .. } => {
-            let folder = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+            let folder = gate::worker_folder(base, dir).map_err(|why| {
+                let dir = dir.display();
+                bad(format!(
+                    "the check does not use the folder of `{name}`, {dir}: {why}."
+                ))
+            })?;
             let manifest = read_manifest(&folder)?.unwrap_or_default();
             member.needs.extend(manifest.dependencies.iter().cloned());
             let interface = folder.join(INTERFACE_FILE);
@@ -702,7 +712,7 @@ pub fn load_project(compose: &ComposeFile, target: &str) -> Result<Vec<Member>, 
         }
         // Two workers can need each other: one calls, the other observes.
         workers.insert(name.to_string(), None);
-        let member = describe(name, container, name == target)?;
+        let member = describe(name, container, &compose.base_dir, name == target)?;
         for need in &member.needs {
             visit(need, target, compose, workers)?;
         }
@@ -2403,6 +2413,75 @@ mod tests {
             let notes = reads.iter().find(|read| read.name == "notes");
             let unread = &notes.expect("the read of notes").scan.unread;
             assert_eq!(unread.is_empty(), whole, "{ignored}: {unread:?}");
+        }
+    }
+
+    /// The full folder of each worker goes to a VM. A link must stay in the project, and a folder
+    /// out of the project must be the one of a worker.
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_of_a_worker_that_leaves_the_project_is_not_used() {
+        use std::os::unix::fs::symlink;
+        let out = "it is out of the repository";
+        let no_root = "the project has no `.git`, so its root is not known";
+        let no_worker =
+            "it is out of the project of the compose file, and it has no iii.worker.yaml";
+        for (git, link, path, why) in [
+            (true, "../../outside", "./js", Some(out)),
+            (true, "../../worker", "./js", Some(out)),
+            (true, "..", "./js/../outside", Some(out)),
+            (true, "../../outside", "./js/deep", Some(out)),
+            (true, "../../outside", "./js/../outside", Some(out)),
+            (
+                true,
+                "../.keys",
+                "./js",
+                Some("`.keys` is a name that the upload leaves out"),
+            ),
+            (true, "../shared", "./js", None),
+            (true, "../shared", "../shared", None),
+            (true, "../shared", "../.keys", None),
+            (true, "../shared", "../../outside", Some(no_worker)),
+            (true, "../shared", "../../worker", None),
+            (false, "../shared", "./js", Some(no_root)),
+            (false, "../shared", "../shared", Some(no_worker)),
+            (false, "../shared", "../../worker", None),
+            (false, "own", "./js", None),
+        ] {
+            let tree = Tree::new();
+            tree.write("outside/deep/key.txt", "TOP-SECRET")
+                .write("outside/outside/key.txt", "TOP-SECRET")
+                .write("worker/iii.worker.yaml", "name: w\n")
+                .write("repo/.keys/key.txt", "")
+                .write("repo/shared/w.js", "")
+                .write("repo/app/own/w.js", "")
+                .write("repo/app/w/cases.json", "{\"cases\": []}");
+            if git {
+                tree.write("repo/.git/HEAD", "");
+            }
+            symlink(link, tree.path("repo/app/js")).expect("link");
+            let compose = format!(
+                "containers:\n  js:\n    worker: path://{path}\n    scripts:\n      run: node w.js\n  \
+                 w:\n    worker: path://./w\n    start_after: [js]\n"
+            );
+            tree.write("repo/app/worker-compose.yaml", &compose)
+                .write(
+                    "repo/app/w/iii.worker.yaml",
+                    "name: w\nlanguage: javascript\nscripts:\n  start: node w.js\n",
+                )
+                .write(
+                    "worker/iii.worker.yaml",
+                    "name: js\nlanguage: javascript\nscripts:\n  start: node w.js\n",
+                );
+            let file = tree.path("repo/app/worker-compose.yaml");
+            let compose = ComposeFile::load(&file).expect("compose");
+            let read = read_target("w", &compose.base_dir, Some(&compose));
+            let case = format!("{git} {link} {path}");
+            let said = |error: &str| why.is_some_and(|why| error.ends_with(&format!(": {why}.")));
+            match read {
+                Ok(_) => assert_eq!(why, None, "{case}"),
+                Err(error) => assert!(said(&error.to_string()), "{case}: {error}"),
+            }
         }
     }
 
