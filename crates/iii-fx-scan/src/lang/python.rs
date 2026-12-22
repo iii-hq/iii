@@ -10,9 +10,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Result, anyhow};
 
-use super::{Id, Lang, Param, Site, TypeDefinition, bound, is_field, walk_down};
+use super::scopes::{Declared, Own, Scopes, Uses};
+use super::{
+    Asked, Bound, Id, Lang, Param, REQUEST_STEPS, Site, TypeDefinition, bound, is_field, walk_down,
+};
 use crate::Bindings;
-use crate::tree::{N, last_part, text, unquote, within};
+use crate::tree::{N, last_part, object_of, text, unquote, within};
 use crate::value::{dict_set, effect_field, effect_kind, value_of};
 
 /// The package of the library of `fx::generate`.
@@ -20,49 +23,569 @@ const LIBRARY: &str = "worker_clients";
 /// The package of the SDK, which exports `fn`.
 pub(super) const SDK: &str = "iii";
 
-pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
+/// The methods of the client that call a function.
+const CALLS: [&str; 4] = ["call", "trigger", "call_async", "trigger_async"];
+
+pub(super) fn engine_calls<'a>(scopes: &Scopes<'a>) -> Vec<(N<'a>, Vec<Asked<'a>>)> {
     let mut out = Vec::new();
-    for node in root.walk() {
+    for node in scopes.root.walk() {
         if node.kind() != "call" {
             continue;
         }
         let Some(function) = node.field("function") else {
             continue;
         };
-        if function.kind() != "attribute"
-            || !["call", "trigger", "call_async", "trigger_async"]
-                .contains(&text(function.field("attribute")).as_str())
-        {
+        if !is_client_call(scopes, function) {
             continue;
         }
         let args = Lang::Python.call_args(node);
-        let Some(first) = args
-            .first()
-            .copied()
-            .or_else(|| keyword_argument(node, "request"))
-        else {
+        let request = args.first().copied();
+        let Some(request) = request.or_else(|| keyword_argument(node, "request")) else {
             continue;
         };
-        // iii.call({"function_id": "a::b", ...}), iii.call(CallRequest(function_id="a::b", ...))
-        if first.kind() == "dictionary" {
-            for pair in first.named() {
-                if pair.kind() == "pair"
-                    && unquote(pair.field("key")).as_deref() == Some("function_id")
-                {
-                    out.push((node, pair.field("value")));
+        // The code of `bump.call` is in the file: a request that `bump.call(r)` names is one
+        // of the code there. One that the call writes counts, as with another object.
+        let written = object_of(request).is_some() || request.kind() == "call";
+        if !written && own_method(scopes, function) == Some(Own::Sure) {
+            continue;
+        }
+        // The client takes one argument: `client.call("a::b", x)` is a wrapper.
+        let mut asked = asked(scopes, request, REQUEST_STEPS);
+        if args.len() > 1 {
+            asked.retain(|part| matches!(part, Asked::Id(_)));
+        }
+        out.push((node, asked));
+    }
+    out
+}
+
+/// The modules of Python with a `call` that is not the one of a client.
+const OTHER_CALLS: [&str; 2] = ["subprocess", "unittest"];
+
+/// The function of a call is `call` or another of [`CALLS`] of an object, or a
+/// name for it (`send = iii.call`). Not of a module of [`OTHER_CALLS`]:
+/// `subprocess.call`.
+fn is_client_call<'a>(scopes: &Scopes<'a>, function: N<'a>) -> bool {
+    let of_client = |name: N<'a>| !of_other_module(scopes, name);
+    match function.kind() {
+        "attribute" => {
+            let (start, _) = attributes(Some(function));
+            CALLS.contains(&text(function.field("attribute")).as_str())
+                && start.is_none_or(|start| start.kind() != "identifier" || of_client(start))
+        }
+        "identifier" => match bound_to(scopes, function, &function.text()) {
+            Bound::Value(value, _) => value.kind() == "attribute" && is_client_call(scopes, value),
+            Bound::Parameter(_) | Bound::Outside => {
+                CALLS.contains(&function.text().as_str()) && of_client(function)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Each import that gives `name`, in the nearest scope that binds it, is of a module of
+/// [`OTHER_CALLS`]. The same name in another function can be the client.
+fn of_other_module<'a>(scopes: &Scopes<'a>, name: N<'a>) -> bool {
+    let (bound, scope) = bound_in(scopes, name, &name.text());
+    let declared = scopes.of(scope, declared_in);
+    let modules = declared.modules.get(&nfkc(&name.text()));
+    let other = |module: &String| {
+        let package = module.split('.').next().unwrap_or_default();
+        OTHER_CALLS.contains(&package)
+    };
+    matches!(bound, Bound::Outside) && modules.is_some_and(|modules| modules.iter().all(other))
+}
+
+/// The method that the file writes for the object of a call: `bump.call` after
+/// `bump = Bump()`, with a class `Bump` that has a method `call`, and `self.call`.
+fn own_method<'a>(scopes: &Scopes<'a>, function: N<'a>) -> Option<Own> {
+    let object = function.field("object")?;
+    let method = nfkc(&function.field("attribute")?.text());
+    if object.kind() != "identifier" {
+        return None;
+    }
+    let mut bodies = Vec::new();
+    if ["self", "cls"].contains(&object.text().as_str()) {
+        let mut around = object.parent();
+        while let Some(part) = around.filter(|part| part.kind() != "class_definition") {
+            around = part.parent();
+        }
+        bodies.extend(around.and_then(|class| class.field("body")));
+    } else if let Bound::Value(made, _) = bound_to(scopes, object, &object.text()) {
+        let class = nfkc(&text(made.field("function")));
+        let classes = &scopes.uses(uses).classes;
+        let found = classes.get(&class).filter(|_| made.kind() == "call");
+        bodies.extend(found.into_iter().flatten());
+    }
+    let mut own = false;
+    let mut once = true;
+    for body in bodies {
+        let mut found = 0;
+        for part in body.named() {
+            let made = part.field("definition").unwrap_or(part);
+            let name = nfkc(&text(made.field("name")));
+            if made.kind() == "function_definition" && name == method {
+                found += 1;
+                own = true;
+                once &= part.kind() != "decorated_definition";
+            }
+            once &= name != "__new__";
+        }
+        once &= found == 1;
+    }
+    own.then(|| scopes.uses(uses).own(&method, once))
+}
+
+/// The members that `target` of an assignment writes. See [`Uses::members`].
+fn written_members(target: N) -> Vec<String> {
+    let parts = walk_down(target, &[]).into_iter().map(|(part, ..)| part);
+    let attributes = parts.filter_map(|part| part.field("attribute"));
+    attributes.map(|name| nfkc(&name.text())).collect()
+}
+
+/// The names that an import gives, each with its module and its name there (`*` for all of
+/// it): (`a`, `.ids`, `A`) of `from .ids import A as a`. The name `*`: all the names there.
+fn import_names(node: N) -> Vec<(String, String, String)> {
+    let all = || "*".to_string();
+    if node.kind() == "import_statement" {
+        let names = node.named().into_iter().map(|part| {
+            let module = part.field("name").unwrap_or(part).text();
+            (import_clause(part).0, nfkc(&module), all())
+        });
+        return names.collect();
+    }
+    let module = nfkc(&text(node.field("module_name")));
+    let names = node.named().into_iter().skip(1).map(|part| {
+        let original = match part.kind() {
+            "wildcard_import" => all(),
+            _ => nfkc(&part.field("name").unwrap_or(part).text()),
+        };
+        let local = part.field("alias").map(|alias| nfkc(&alias.text()));
+        let local = local.unwrap_or_else(|| original.clone());
+        (local, module.clone(), original)
+    });
+    names.collect()
+}
+
+/// The uses of each name of a file, its imports and its classes.
+fn uses(root: N) -> Uses {
+    let mut out = Uses::default();
+    for node in root.walk() {
+        match node.kind() {
+            "identifier" => {
+                let uses = out.names.entry(nfkc(&node.text())).or_default();
+                uses.push(node);
+            }
+            "import_statement" | "import_from_statement" => {
+                for (name, module, original) in import_names(node) {
+                    let from = out.imports.entry(name).or_default();
+                    from.push((module, original));
                 }
             }
-        } else if first.kind() == "call"
-            && last_part(&text(first.field("function")), ".") == "CallRequest"
+            "class_definition" => {
+                let bodies = out.classes.entry(nfkc(&text(node.field("name"))));
+                bodies.or_default().extend(node.field("body"));
+                // `call = iii.call` in a class
+                let parts = node.field("body").map(N::named).unwrap_or_default();
+                for part in parts.iter().flat_map(|part| part.named()) {
+                    let name = part
+                        .field("left")
+                        .filter(|left| left.kind() == "identifier");
+                    out.members.extend(name.map(|name| nfkc(&name.text())));
+                }
+            }
+            "assignment" => {
+                let left = node.field("left");
+                out.members
+                    .extend(left.map(written_members).unwrap_or_default());
+            }
+            "call" if text(node.field("function")) == "setattr" => {
+                let args = node.field("arguments").map(N::named).unwrap_or_default();
+                let name = unquote(args.get(1).copied());
+                out.members.insert(name.unwrap_or_else(|| "*".to_string()));
+            }
+            "attribute" if text(node.field("attribute")) == "__dict__" => {
+                out.members.insert("*".to_string());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The modules that give `name` to a file, and the name there (see [`Uses::imports`]).
+pub(super) fn imported<'s>(scopes: &'s Scopes, name: &str) -> Option<&'s [(String, String)]> {
+    let imports = &scopes.uses(uses).imports;
+    let from = imports.get(&nfkc(name)).or_else(|| imports.get("*"));
+    from.map(Vec::as_slice)
+}
+
+/// The value in parentheses or `await`.
+fn inside(node: N) -> N {
+    let mut node = node;
+    while node.is(&["parenthesized_expression", "await"]) {
+        match node.named_without(&["comment"]).first() {
+            Some(part) => node = *part,
+            None => break,
+        }
+    }
+    node
+}
+
+/// What `expression` gives as a request: a dict, `CallRequest(..)`, or a name
+/// with one value that no code changes. `steps`: the names and the values that
+/// it can go through.
+pub(super) fn asked<'a>(scopes: &Scopes<'a>, expression: N<'a>, steps: usize) -> Vec<Asked<'a>> {
+    let unread = vec![Asked::Unread(expression)];
+    let Some(steps) = steps.checked_sub(1) else {
+        return unread;
+    };
+    let node = inside(expression);
+    match node.kind() {
+        "dictionary" => id_of(scopes, node, steps),
+        // `CallRequest(function_id="a::b", ..)`, `dict(function_id="a::b", ..)`
+        "call"
+            if ["CallRequest", "dict"].contains(&last_part(&text(node.field("function")), ".")) =>
         {
-            // `CallRequest(observer=o, ...)` runs the target of the observer: no id here.
-            let id = keyword_argument(first, "function_id").filter(|id| id.kind() != "none");
-            if id.is_some() || keyword_argument(first, "observer").is_none() {
-                out.push((node, id));
+            let none = |id: &N| id.kind() == "none";
+            let id = keyword_argument(node, "function_id").filter(|id| !none(id));
+            let parts = node
+                .field("arguments")
+                .map(|a| a.named_without(&["comment"]));
+            let named = parts
+                .unwrap_or_default()
+                .iter()
+                .all(|part| part.kind() == "keyword_argument");
+            match id {
+                Some(id) => vec![Asked::Id(id)],
+                // `CallRequest(observer=o, ..)` runs the target of the observer: no id here.
+                None if named && keyword_argument(node, "observer").is_some() => {
+                    vec![Asked::Nothing]
+                }
+                None => unread,
+            }
+        }
+        "identifier" => match bound_to(scopes, node, &node.text()) {
+            Bound::Value(value, scope) if !changed(scopes, scope, node) => {
+                asked(scopes, value, steps)
+            }
+            Bound::Parameter(parameter) => {
+                if text(parameter.field("type")) == "str" {
+                    vec![Asked::Text]
+                } else if scope_of(node).is_none_or(|scope| changed(scopes, scope, node)) {
+                    unread
+                } else {
+                    vec![Asked::Passed(node)]
+                }
+            }
+            _ => unread,
+        },
+        "conditional_expression" => match node.named_without(&["comment"]).as_slice() {
+            [yes, _, no] => [asked(scopes, *yes, steps), asked(scopes, *no, steps)].concat(),
+            _ => unread,
+        },
+        "boolean_operator" => ["left", "right"]
+            .into_iter()
+            .filter_map(|part| node.field(part))
+            .flat_map(|part| asked(scopes, part, steps))
+            .collect(),
+        "string" | "concatenated_string" => vec![Asked::Text],
+        "integer"
+        | "float"
+        | "true"
+        | "false"
+        | "none"
+        | "list"
+        | "tuple"
+        | "set"
+        | "lambda"
+        | "not_operator"
+        | "comparison_operator"
+        | "list_comprehension" => vec![Asked::Nothing],
+        _ => unread,
+    }
+}
+
+/// The ids that a dict gives: the last `function_id` of its keys, in their
+/// order. A `**` after it can give another one.
+fn id_of<'a>(scopes: &Scopes<'a>, dict: N<'a>, steps: usize) -> Vec<Asked<'a>> {
+    let mut found = vec![Asked::Nothing];
+    for part in dict.named_without(&["comment"]) {
+        if part.kind() == "pair" {
+            match (key_name(part.field("key")), part.field("value")) {
+                (Some(key), _) if key != "function_id" => {}
+                (Some(_), Some(value)) => found = vec![Asked::Id(value)],
+                _ => found.push(Asked::Unread(part)),
+            }
+        } else {
+            let more = match part.named_without(&["comment"]).first() {
+                Some(value) => asked(scopes, *value, steps),
+                None => vec![Asked::Unread(part)],
+            };
+            if more.iter().all(|part| matches!(part, Asked::Id(_))) {
+                found.clear();
+            }
+            found.extend(more);
+        }
+    }
+    found
+}
+
+/// The text of a key. None for one that the code computes, or with an escape.
+fn key_name(key: Option<N>) -> Option<String> {
+    unquote(key).filter(|name| !name.contains('\\'))
+}
+
+/// What `name` is at `node`, in the nearest scope that binds it.
+pub(super) fn bound_to<'a>(scopes: &Scopes<'a>, node: N<'a>, name: &str) -> Bound<'a> {
+    bound_in(scopes, node, name).0
+}
+
+/// [`bound_to`], and the scope that binds the name.
+fn bound_in<'a>(scopes: &Scopes<'a>, node: N<'a>, name: &str) -> (Bound<'a>, N<'a>) {
+    let name = nfkc(name);
+    let mut nested = false; // the name is in a function in the scope
+    let mut from = node;
+    loop {
+        let around = scope_of(from);
+        let scope = around.unwrap_or(scopes.root);
+        let declared = scopes.of(scope, declared_in);
+        from = scope;
+        // A default value, an annotation, and the first iterable of a comprehension
+        // run in the scope around: not known here.
+        if around.is_some() && !scope.is(&SCOPE_KINDS) {
+            if declared.names.contains(&name) {
+                return (Bound::Other, scope);
+            }
+            nested = true;
+            continue;
+        }
+        let class = scope.kind() == "class_definition";
+        let body = match around {
+            None => Some(scope),
+            Some(scope) => scope.field("body"),
+        };
+        let mut found = Vec::new();
+        if !(class && nested) && body.is_some_and(|body| within(node, body)) {
+            if declared.shared.contains(&name) {
+                return (Bound::Other, scope);
+            }
+            for parameter in declared.parameters.get(&name).into_iter().flatten() {
+                found.push(if nested { Bound::Other } else { *parameter });
+            }
+            found.extend(declared.bindings.get(&name).into_iter().flatten());
+        }
+        // `r: CallRequest` makes `r` a name of the function. A class reads the one around it.
+        let no_value = scope.kind() == "function_definition"
+            && body.is_some_and(|body| within(node, body))
+            && declared.bindings.contains_key(&name);
+        match found.as_slice() {
+            [one] => return (*one, scope),
+            [] if around.is_none() => return (Bound::Outside, scope),
+            [] if no_value => return (Bound::Other, scope),
+            [] => {}
+            // `try: from .ids import SAVE`, `except ImportError: from ids import SAVE`
+            all if all.iter().all(|bound| matches!(bound, Bound::Outside)) => {
+                return (Bound::Outside, scope);
+            }
+            _ => return (Bound::Other, scope),
+        }
+        nested |= !class;
+    }
+}
+
+/// The names that a scope binds: a module, a function, a class or a comprehension.
+fn declared_in(scope: N) -> Declared {
+    let mut out = Declared::default();
+    let body = match scope.kind() {
+        "module" => Some(scope),
+        _ if scope.is(&SCOPE_KINDS) => scope.field("body"),
+        _ => {
+            let mut names = Vec::new();
+            for clause in scope.named() {
+                if clause.kind() == "for_in_clause" {
+                    targets(clause.field("left"), &mut names);
+                }
+            }
+            out.names.extend(names);
+            return out;
+        }
+    };
+    let mut names = Vec::new();
+    parameter_names(scope.field("parameters"), &mut names);
+    let parameters = scope.field("parameters").map(|p| p.named());
+    let parameters = parameters.unwrap_or_default();
+    for name in names {
+        let parameter = parameters
+            .iter()
+            .find(|p| nfkc(&parameter_name(**p)) == name);
+        let bound = parameter.map_or(Bound::Other, |p| Bound::Parameter(*p));
+        out.parameters.insert(name, vec![bound]);
+    }
+    let names = |n: N, out: &mut HashSet<String>| {
+        let names = n.walk().filter(|i| i.kind() == "identifier");
+        out.extend(names.map(|i| nfkc(&i.text())));
+    };
+    let mut todo: Vec<N> = body.into_iter().collect();
+    while let Some(n) = todo.pop() {
+        let mut bound = Vec::new();
+        let value = match n.kind() {
+            // The name is of another scope, or another function changes it. `case r:` binds `r`.
+            "global_statement" | "nonlocal_statement" | "case_pattern" => {
+                names(n, &mut out.shared);
+                Some(Bound::Other)
+            }
+            "import_statement" | "import_from_statement" => {
+                binds(n, &mut bound);
+                bound.sort();
+                bound.dedup();
+                for (name, module, _) in import_names(n) {
+                    out.modules.entry(name).or_default().push(module);
+                }
+                Some(Bound::Outside)
+            }
+            "assignment" if n.field("left").is_some_and(|l| l.kind() == "identifier") => {
+                binds(n, &mut bound);
+                // `r: CallRequest` gives no value.
+                n.field("right").map(|value| match value.kind() {
+                    "assignment" => Bound::Other,
+                    _ => Bound::Value(value, scope),
+                })
+            }
+            _ => {
+                binds(n, &mut bound);
+                Some(Bound::Other)
+            }
+        };
+        for name in bound {
+            out.bindings.entry(name).or_default().extend(value);
+        }
+        // A nested function or class has its own scope. It can write the
+        // name with `global` and `nonlocal`.
+        if !n.is(&SCOPE_KINDS) {
+            todo.extend(n.named());
+        } else if scope.kind() != "class_definition" {
+            for statement in n.walk() {
+                if statement.is(&["global_statement", "nonlocal_statement"]) {
+                    names(statement, &mut out.shared);
+                }
             }
         }
     }
     out
+}
+
+/// The name of a parameter: `a` of `a`, `a=1`, `a: int` and `a: int = 1`.
+fn parameter_name(parameter: N) -> String {
+    let named = || (parameter.kind() == "typed_parameter").then(|| parameter.named());
+    let first = parameter
+        .field("name")
+        .or_else(|| named()?.first().copied());
+    first.unwrap_or(parameter).text()
+}
+
+/// Code in `scope` can change the object that the name `name` holds: it writes
+/// `function_id` or a computed key, or gives the object to other code. Not the
+/// use `name`, which the scan follows.
+fn changed<'a>(scopes: &Scopes<'a>, scope: N<'a>, name: N<'a>) -> bool {
+    let written = nfkc(&name.text());
+    scopes.changed(scope, &written, name, || {
+        let mut uses = scopes.uses(uses).named(&written, scope);
+        uses.retain(|node| !only_read(scopes, *node) && !bound_elsewhere(scopes, *node, scope));
+        uses
+    })
+}
+
+/// The name is of a scope in `scope`, and not of `scope`.
+fn bound_elsewhere<'a>(scopes: &Scopes<'a>, node: N<'a>, scope: N<'a>) -> bool {
+    match bound_to(scopes, node, &node.text()) {
+        Bound::Value(_, of) => !of.same(scope),
+        Bound::Parameter(_) => scope_of(node).is_some_and(|of| !of.same(scope)),
+        _ => false,
+    }
+}
+
+/// The largest expression around `node` whose value can be the one of `node`, as
+/// `(r)`, `r if p else q` and `r or q`, and its parent.
+fn whole_value(mut node: N) -> (N, Option<N>) {
+    let mut parent = node.parent();
+    while let Some(p) = parent.filter(|p| {
+        p.is(&[
+            "parenthesized_expression",
+            "await",
+            "boolean_operator",
+            "conditional_expression",
+        ])
+    }) {
+        node = p;
+        parent = p.parent();
+    }
+    (node, parent)
+}
+
+/// The use of a name reads the object, or writes a key that is not `function_id`.
+fn only_read<'a>(scopes: &Scopes<'a>, name: N<'a>) -> bool {
+    let (node, parent) = whole_value(name);
+    let Some(parent) = parent else {
+        return false;
+    };
+    let is = |field: &str| parent.field(field).is_some_and(|f| f.same(node));
+    let client = |arguments: Option<N<'a>>| {
+        let call = arguments.filter(|a| a.kind() == "argument_list");
+        call.and_then(N::parent).is_some_and(|call| {
+            call.field("function").is_some_and(|function| {
+                is_client_call(scopes, function) && own_method(scopes, function).is_none()
+                    || ["print", "len", "str", "repr", "json.dumps"]
+                        .contains(&function.text().as_str())
+            })
+        })
+    };
+    match parent.kind() {
+        "assignment" => is("left"),
+        "attribute" if is("attribute") => true, // `x.r` is another name
+        "attribute" | "subscript" => {
+            let around = parent.parent();
+            let key = match parent.kind() {
+                "attribute" => Some(nfkc(&text(parent.field("attribute")))),
+                _ => key_name(parent.field("subscript")),
+            };
+            let around_is = |field: &str| {
+                around.is_some_and(|a| a.field(field).is_some_and(|f| f.same(parent)))
+            };
+            let kind = around.map(N::kind).unwrap_or_default();
+            if parent.kind() == "subscript" && !is("value") {
+                return true;
+            }
+            match kind {
+                // `r.update(..)` changes the dict.
+                "call" => key.is_some_and(|key| {
+                    ["get", "items", "keys", "values", "copy", "model_dump"].contains(&key.as_str())
+                }),
+                "assignment" | "augmented_assignment" | "for_statement" if around_is("left") => {
+                    key.is_some_and(|key| key != "function_id")
+                }
+                "delete_statement" | "pattern_list" | "tuple_pattern" | "list_pattern"
+                | "expression_list" | "as_pattern_target" => {
+                    key.is_some_and(|key| key != "function_id")
+                }
+                _ => true,
+            }
+        }
+        "keyword_argument" => is("name") || client(parent.parent()),
+        "argument_list" => client(Some(parent)),
+        "parameters"
+        | "lambda_parameters"
+        | "typed_parameter"
+        | "dictionary_splat"
+        | "comparison_operator"
+        | "not_operator"
+        | "if_statement"
+        | "expression_statement"
+        | "interpolation" => true,
+        "default_parameter" | "typed_default_parameter" => is("name"),
+        _ => false,
+    }
 }
 
 pub(super) fn constants(root: N) -> Vec<(String, String)> {
@@ -83,8 +606,16 @@ pub(super) fn constants(root: N) -> Vec<(String, String)> {
 }
 
 pub(super) fn function_name(node: N) -> Option<String> {
-    let parent = node.parent()?;
-    (parent.kind() == "assignment").then(|| text(parent.field("left")))
+    let left = node.parent().filter(|p| p.kind() == "assignment")?;
+    let left = left.field("left")?;
+    // `self.send = lambda x: ..` is a method of the object.
+    Some(text(left.field("attribute").or(Some(left))))
+}
+
+/// The `lambda` is the value of an attribute: `self.send = lambda x: ..`.
+pub(super) fn of_attribute(node: N) -> bool {
+    let left = node.parent().and_then(|p| p.field("left"));
+    left.is_some_and(|left| left.kind() == "attribute")
 }
 
 /// The function, lambda or class around a node, or None at the top of the module.
@@ -254,12 +785,7 @@ pub(super) fn params(node: N) -> Vec<Param> {
             "dictionary_splat_pattern" | "positional_separator" | "comment" => continue,
             _ => {}
         }
-        let name = if p.kind() != "identifier" {
-            p.field("name")
-        } else {
-            Some(p)
-        };
-        let name = name.unwrap_or(p).text();
+        let name = parameter_name(p);
         if name == "self" || name == "cls" {
             continue;
         }
