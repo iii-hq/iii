@@ -150,10 +150,12 @@ collisions between unrelated Functions registered by different Workers.
 
 ### Calling a Function
 
-Registering a Function with `registerFunction()` makes it callable through `worker.call()` from any
-connected Worker and through the `iii call` CLI command. The Engine looks up the `function_id` in
-its live registry, finds a Worker that currently provides the Function, and sends the invocation to
-it. The handler sees the payload alone. It does not see where the call came from.
+A Worker defines a Function with `fn`, or registers it with `registerFunction()`
+([Register a function](../creating-workers/functions#register-a-function)). The Function is then
+callable through `worker.call()` from any connected Worker and through the `iii call` CLI command.
+The Engine looks up the `function_id` in its live registry, finds a Worker that currently provides
+the Function, and sends the invocation to it. The handler sees the payload alone. It does not see
+where the call came from.
 
 ### Call actions
 
