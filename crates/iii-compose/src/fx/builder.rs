@@ -39,7 +39,7 @@ use super::error::FxError;
 use super::gate::{Archive, Gate, Payload, has_config, read_config};
 use super::includes::Refused;
 use super::report::Progress;
-use super::source::{Symlink, toml_table};
+use super::source::{Symlink, one_line, toml_table};
 use super::stack::Stack;
 use super::vm::{STATE, Size, Vm, quote};
 
@@ -743,7 +743,10 @@ fn reads_of(lines: &str) -> Vec<PathBuf> {
 fn left_out(log: &str, refused: &[Refused]) -> String {
     let named = refused.iter().filter(|one| log.contains(&one.literal));
     let texts: BTreeSet<String> = named
-        .map(|one| format!(" The upload does not have `{}`: {}.", one.literal, one.why))
+        .map(|one| {
+            let name = one_line(&one.literal);
+            format!(" The upload does not have `{name}`: {}.", one.why)
+        })
         .collect();
     texts.into_iter().collect()
 }

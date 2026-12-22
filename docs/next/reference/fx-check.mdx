@@ -172,9 +172,9 @@ is the same ERROR when the folder is not of the project. A link in the `bin` fol
 A file or a link that git ignores and does not track is of this host (`.env`, a database): it is left
 out with no ERROR, and an install or a build that fails gives the reason. These stay in the upload:
 the code that the scan reads, the manifests and the lockfiles, the files in a `dist` folder, and, in a
-`vendor` folder, `modules.txt` and the assembly of Go (`.s`, `.h`). A line of a `.gitignore` that
-ignores the worker folder itself does not count for the files in it. A `.gitignore` that is not a
-regular file, or that is larger than 16 MiB, has no rules.
+`vendor` folder, `modules.txt` and the assembly of Go (`.s`, `.h`). When git ignores the worker
+folder itself, the line that does it does not count for the files in the folder. A `.gitignore` that
+is not a regular file, or that is larger than 16 MiB, has no rules.
 
 The same rules are for each worker that the run needs, where a link that is left out is a warning. A
 `bin` or an `interface.json` that links out of the project stops the check. The host build of a Go

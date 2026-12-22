@@ -1064,7 +1064,16 @@ fn named(found: BTreeSet<String>) -> String {
     if more > 0 {
         names.push(format!("and {more} more"));
     }
-    names.join(", ")
+    one_line(&names.join(", "))
+}
+
+/// `text` with each control character as its escape: a name can have a line break.
+pub(crate) fn one_line(text: &str) -> String {
+    let shown = |c: char| match c.is_control() {
+        true => c.escape_default().to_string(),
+        false => c.to_string(),
+    };
+    text.chars().map(shown).collect()
 }
 
 /// Whether the text of `file` starts with the mark of the generator, as the scan reads it.
@@ -2528,6 +2537,28 @@ mod tests {
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         let text = text(&many).expect("an ERROR");
         assert!(text.contains("../kits/4.md, and 2 more. Give"), "{text}");
+    }
+
+    /// The name of a file can have a line break.
+    #[test]
+    fn a_refused_file_is_on_one_line() {
+        let refused = Refused {
+            literal: "a\nb".into(),
+            path: "/w/a\nb".into(),
+            why: "it is out of the repository".into(),
+            error: true,
+        };
+        let folder = Path::new("/w");
+        for text in [
+            links_not_uploaded(folder, [&refused]),
+            not_uploaded(folder, std::slice::from_ref(&refused)),
+        ] {
+            let text = text.expect("a text");
+            assert!(
+                text.ends_with(": a\\nb (it is out of the repository)."),
+                "{text}"
+            );
+        }
     }
 
     /// As `voice` in iii-hq/workers: its code is of the project, and no registry has it.

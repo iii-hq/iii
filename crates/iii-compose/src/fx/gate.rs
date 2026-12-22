@@ -1043,6 +1043,18 @@ mod tests {
             }
             assert!(!bytes.contains("PROGRAM"), "{language}");
         }
+        // A list of the files that git takes.
+        for language in LANGUAGES {
+            let tree = Tree::new();
+            tree.write(".gitignore", "*\n!*.js\n!*/\n");
+            tree.write("w/.env", "TOP-SECRET");
+            tree.write("w/private/key.txt", "TOP-SECRET");
+            tree.write("w/kept.js", "KEPT");
+            let (files, bytes, errors) = tree.upload(language).await;
+            assert!(!bytes.contains("TOP-SECRET"), "{language}: {files:?}");
+            assert!(bytes.contains("KEPT"), "{language}: {files:?}");
+            assert_eq!(errors, [], "{language}");
+        }
         // The `bin` of the manifest, and the interface: the check names them.
         let tree = Tree::new();
         tree.write(".gitignore", "w/w\ninterface.json\n");

@@ -196,71 +196,120 @@ const INDEX: u64 = 256 << 20;
 /// not of `both`, or of a folder above it.
 fn ignored(root: &Path, both: &Path, path: &Path) -> bool {
     let inner = path.strip_prefix(root).unwrap_or(path);
-    let mut rules = Vec::new();
+    let mut rules = rules_above(root, both);
     let mut place = root.to_path_buf();
     for name in inner {
-        rules.extend(ignore_rules(&place, place == root, both));
+        if place == both || !both.starts_with(&place) {
+            rules.extend(rules_in(&place, root));
+        }
         place.push(name);
         if both.starts_with(&place) {
             continue;
         }
-        let mut found = rules
-            .iter()
-            .rev()
-            .map(|rule| rule.matched(&place, place != path || path.is_dir()));
-        if found
-            .find(|found| !found.is_none())
-            .is_some_and(|found| found.is_ignore())
-        {
+        if decided(&rules, &place, place != path || path.is_dir()) == Some(true) {
             return true;
         }
     }
     false
 }
 
-/// The rules of the `.gitignore` in `dir`, and of `.git/info/exclude` in the root of the
-/// repository. A line that ignores `both`, or a folder between, says nothing of a file in it: it
-/// is left out (`*`, `/target/**`). The gate asks for each file, so the rules of a text are made
-/// once.
-fn ignore_rules(dir: &Path, root: bool, both: &Path) -> Option<Arc<Gitignore>> {
-    type Known = HashMap<(PathBuf, PathBuf), (String, Arc<Gitignore>)>;
-    static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Default::default);
+/// Whether the last one of `rules` that has a pattern for `path` ignores it. None: no one has.
+fn decided<'a, I>(rules: I, path: &Path, is_dir: bool) -> Option<bool>
+where
+    I: IntoIterator<Item = &'a Arc<Gitignore>, IntoIter: DoubleEndedIterator>,
+{
+    let mut found = rules.into_iter().rev().map(|one| one.matched(path, is_dir));
+    let found = found.find(|found| !found.is_none())?;
+    Some(found.is_ignore())
+}
+
+/// The text of the `.gitignore` in `dir`, after `.git/info/exclude` in the `root` of the
+/// repository.
+fn ignore_text(dir: &Path, root: &Path) -> String {
     let read = |name: &str| regular(&dir.join(name), RULES).unwrap_or_default();
-    let mut bytes = if root {
-        read(".git/info/exclude")
-    } else {
-        Vec::new()
+    let mut bytes = match dir == root {
+        true => read(".git/info/exclude"),
+        false => Vec::new(),
     };
     bytes.push(b'\n');
     bytes.extend(read(".gitignore"));
-    let text = String::from_utf8_lossy(&bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// The rules of `lines` in `dir`. Git leaves out a pattern that it cannot read.
+fn parsed<'a>(dir: &Path, lines: impl IntoIterator<Item = &'a str>) -> Arc<Gitignore> {
+    let mut builder = GitignoreBuilder::new(dir);
+    for line in lines {
+        let _ = builder.add_line(None, line.trim_start_matches('\u{feff}'));
+    }
+    Arc::new(builder.build().unwrap_or_else(|_| Gitignore::empty()))
+}
+
+/// The rules in `dir`. The gate asks for each file, so the rules of a text are made once.
+fn rules_in(dir: &Path, root: &Path) -> Option<Arc<Gitignore>> {
+    type Known = HashMap<PathBuf, (String, Arc<Gitignore>)>;
+    static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Default::default);
+    let text = ignore_text(dir, root);
     if text.trim().is_empty() {
         return None;
     }
-    let below = if both.starts_with(dir) { both } else { dir };
-    let key = (dir.to_path_buf(), below.to_path_buf());
     let mut known = KNOWN.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some((_, rules)) = known.get(&key).filter(|(old, _)| *old == text) {
+    if let Some((_, rules)) = known.get(dir).filter(|(old, _)| *old == text) {
         return Some(rules.clone());
     }
-    let shared: Vec<&Path> = below.ancestors().take_while(|at| *at != dir).collect();
-    let mut builder = GitignoreBuilder::new(dir);
-    for line in text.lines() {
-        let line = line.trim_start_matches('\u{feff}');
-        let mut one = GitignoreBuilder::new(dir);
-        // Git leaves out a pattern that it cannot read.
-        if !shared.is_empty()
-            && one.add_line(None, line).is_ok()
-            && let Ok(one) = one.build()
-            && shared.iter().any(|at| one.matched(at, true).is_ignore())
-        {
-            continue;
-        }
-        let _ = builder.add_line(None, line);
-    }
-    let rules = Arc::new(builder.build().ok()?);
-    known.insert(key, (text.into_owned(), rules.clone()));
+    let rules = parsed(dir, text.lines());
+    known.insert(dir.to_path_buf(), (text, rules.clone()));
     Some(rules)
+}
+
+/// The rules in each folder from `root` down to `both`, but not in it. A line that ignores
+/// `both`, or a folder between, says nothing of a file in it: while git ignores one of them, the
+/// line that decides that is left out (`*`, `/target/**`). When git ignores none, each line
+/// counts, as the `*` of a list of the files to take (`*`, `!*/`, `!*.js`).
+fn rules_above(root: &Path, both: &Path) -> Vec<Arc<Gitignore>> {
+    type Known = HashMap<(PathBuf, PathBuf), (Vec<String>, Vec<Arc<Gitignore>>)>;
+    static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Default::default);
+    let below = |at: &&Path| at.starts_with(root) && *at != root;
+    let mut shared: Vec<&Path> = both.ancestors().take_while(below).collect();
+    shared.reverse();
+    // The folder above each one of `shared`: its rules are the first for it.
+    let dirs: Vec<&Path> = shared.iter().filter_map(|at| at.parent()).collect();
+    let texts: Vec<String> = dirs.iter().map(|dir| ignore_text(dir, root)).collect();
+    let key = (root.to_path_buf(), both.to_path_buf());
+    let mut known = KNOWN.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some((_, rules)) = known.get(&key).filter(|(old, _)| *old == texts) {
+        return rules.clone();
+    }
+    let each = || dirs.iter().zip(&texts);
+    let mut rules: Vec<_> = each()
+        .map(|(dir, text)| parsed(dir, text.lines()))
+        .collect();
+    let ignores = |(at, folder): (usize, &&Path)| decided(&rules[..=at], folder, true);
+    if shared
+        .iter()
+        .enumerate()
+        .any(|one| ignores(one) == Some(true))
+    {
+        let mut lines: Vec<(usize, &str, Arc<Gitignore>)> = Vec::new();
+        for (at, (dir, text)) in each().enumerate() {
+            lines.extend(text.lines().map(|line| (at, line, parsed(dir, [line]))));
+        }
+        for (at, folder) in shared.iter().enumerate() {
+            let ignores = |one: &Arc<Gitignore>| decided([one], folder, true);
+            let decides =
+                |(of, _, one): &(usize, &str, Arc<Gitignore>)| *of <= at && ignores(one).is_some();
+            while let Some(last) = lines.iter().rposition(decides)
+                && ignores(&lines[last].2) == Some(true)
+            {
+                lines.remove(last);
+            }
+        }
+        let kept = |at: usize| lines.iter().filter(move |one| one.0 == at).map(|one| one.1);
+        let dirs = dirs.iter().enumerate();
+        rules = dirs.map(|(at, dir)| parsed(dir, kept(at))).collect();
+    }
+    known.insert(key, (texts, rules.clone()));
+    rules
 }
 
 /// The bytes of the file of git at `path`. None: it is not there, it is no regular file (a pipe,
@@ -618,6 +667,138 @@ mod tests {
             let other = repo.join("other");
             assert!(git_ignores(&other, &w.join("index.html")), "{line}");
         }
+    }
+
+    /// A list of the files that git takes ignores the others, and not the worker.
+    #[test]
+    fn a_list_of_the_files_to_take_ignores_the_others() {
+        let list = "*\n!*.js\n!*/\n";
+        let up = "*\n!/out/\n!*.js\n";
+        for (rules, below) in [
+            (list, ""),
+            // The line that takes the worker again is in another file.
+            (up, "!w/\n"),
+            // In a folder that the repository ignores.
+            ("/out/\n", list),
+            (&format!("{list}/out/\n"), ""),
+        ] {
+            let temp = tempfile::tempdir().expect("a temp folder");
+            let repo = fs::canonicalize(temp.path()).expect("canonical");
+            let w = repo.join("out/w");
+            fs::create_dir_all(&w).expect("mkdir");
+            fs::create_dir(repo.join(".git")).expect("mkdir");
+            fs::write(repo.join(".gitignore"), rules).expect("write");
+            fs::write(repo.join("out/.gitignore"), below).expect("write");
+            for (file, expected) in [("a.js", false), (".env", true), ("key.txt", true)] {
+                let found = git_ignores(&w, &w.join(file));
+                assert_eq!(found, expected, "{rules:?} {below:?}: {file}");
+            }
+        }
+    }
+
+    /// For a worker that git does not ignore, each file of a random project has the answer of
+    /// the real git.
+    #[cfg(unix)]
+    #[test]
+    fn the_rules_of_a_project_are_those_of_git() {
+        const LINES: [&str; 36] = [
+            "*",
+            "!*/",
+            "!*.js",
+            "*.js",
+            "!*.txt",
+            "*.txt",
+            ".env",
+            "!.env",
+            "w",
+            "w/",
+            "!w/",
+            "/w/",
+            "!/w/",
+            "/w/*",
+            "w/*",
+            "!w/*",
+            "/w/**",
+            "**/w/**",
+            "out",
+            "/out/",
+            "!/out/",
+            "/out/*",
+            "!/out/*",
+            "!/out/w",
+            "out/w/",
+            "/out/**",
+            "private",
+            "private/",
+            "!private/",
+            "**/private/*",
+            "!**/private/*",
+            "key.*",
+            "!key.txt",
+            "[a-k]*.js",
+            "# w",
+            "",
+        ];
+        const FILES: [&str; 7] = [
+            "a.js",
+            "z.js",
+            ".env",
+            "key.txt",
+            "private/a.js",
+            "private/key.txt",
+            "deep/w/z.js",
+        ];
+        if std::process::Command::new("git").output().is_err() {
+            eprintln!("skipped: no git");
+            return;
+        }
+        let temp = tempfile::tempdir().expect("a temp folder");
+        let repo = fs::canonicalize(temp.path()).expect("canonical");
+        assert!(git(&repo, &["init", "-q"]).status.success());
+        let workers = ["w", "out/w"];
+        let mut names: Vec<String> = Vec::new();
+        for worker in workers {
+            for file in FILES {
+                let path = repo.join(worker).join(file);
+                fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+                fs::write(path, "").expect("write");
+                names.push(format!("{worker}/{file}"));
+            }
+        }
+        let mut seed = 7_u64;
+        let mut random = |most: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) as usize % most
+        };
+        let (mut asked, mut ignored) = (0, 0);
+        for project in 0..600 {
+            let mut texts = Vec::new();
+            for (dir, most) in [("", 6), ("out", 4), ("w", 3), ("out/w", 3)] {
+                let lines: Vec<&str> = (0..random(most + 1))
+                    .map(|_| LINES[random(LINES.len())])
+                    .collect();
+                let text = lines.join("\n");
+                fs::write(repo.join(dir).join(".gitignore"), &text).expect("write");
+                texts.push(text);
+            }
+            let ask = ["-c", "core.excludesFile=", "check-ignore", "--"];
+            let paths = workers.into_iter().chain(names.iter().map(String::as_str));
+            let done = git(&repo, &ask.into_iter().chain(paths).collect::<Vec<_>>());
+            assert!(done.status.code().is_some_and(|code| code < 2), "{done:?}");
+            let found = String::from_utf8(done.stdout).expect("text");
+            let found: BTreeSet<&str> = found.lines().collect();
+            for worker in workers.into_iter().filter(|worker| !found.contains(worker)) {
+                for file in FILES {
+                    let name = format!("{worker}/{file}");
+                    let expected = found.contains(&*name);
+                    let ours = git_ignores(&repo.join(worker), &repo.join(&name));
+                    assert_eq!(ours, expected, "{project}: {name} {texts:#?}");
+                    asked += 1;
+                    ignored += usize::from(expected);
+                }
+            }
+        }
+        assert!(asked > 2_000 && ignored > 500, "{ignored} of {asked}");
     }
 
     /// A pipe has no end, `/dev/zero` also not.
