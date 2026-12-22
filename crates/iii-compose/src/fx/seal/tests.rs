@@ -400,7 +400,7 @@ fn no_text_of_a_diagnostic_or_a_seal_holds_a_value() {
     let secret = "CANARY-secret";
     let interface = json!({"worker": "w", "functions": [{"id": "w::f", "effects": [
         {"kind": "get", "name": "w:A", "place": {"env": "A"}},
-        {"kind": "get", "name": "w:B", "place": {"env": "B", "default": format!("redis://{secret}")}},
+        {"kind": "get", "name": "w:B", "place": {"env": "B", "default": format!("amqp://{secret}")}},
         {"kind": "read", "name": "w:C", "place": {"folder": format!("/tmp/{secret}")}},
         {"kind": "read", "name": "w:D", "place": {"folder": format!("../{secret}")}},
     ]}]});
@@ -431,7 +431,7 @@ fn no_text_of_a_diagnostic_or_a_seal_holds_a_value() {
     ]}]});
     let env = BTreeMap::from([
         ("A".to_string(), format!("http://{secret}:x")),
-        ("B".to_string(), format!("redis://{secret}")),
+        ("B".to_string(), format!("amqp://{secret}")),
         ("C".to_string(), format!("/tmp/{secret}")),
         ("D".to_string(), format!("../{secret}")),
     ]);

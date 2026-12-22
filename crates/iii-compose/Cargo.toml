@@ -31,6 +31,8 @@ iii-sandbox-contract = { path = "../iii-sandbox-contract" }
 iii-registry = { path = "../iii-registry" }
 # fx::check: the scan of the source and the coverage of a call.
 iii-fx-scan = { path = "../iii-fx-scan" }
+# fx::check: a file that git ignores is not in the source of a worker.
+ignore = "0.4"
 iii-fx-coverage = { path = "../iii-fx-coverage" }
 # fx::check: the HTTP mocks answer the worker in the VM from a port of the host.
 hyper = { version = "1", features = ["http1", "server"] }

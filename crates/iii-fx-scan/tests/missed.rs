@@ -649,8 +649,8 @@ fn main() {
     assert_eq!(found["unread"], Value::Null, "{found:#}");
 }
 
-/// A Rust call through a field that holds a function: the scan does not follow
-/// it. The function that the field holds is code of the start.
+/// A Rust call through a field that holds a function: the function that calls
+/// it has the calls of each function that the code puts in the field.
 #[test]
 fn rust_a_call_through_a_field_that_holds_a_function() {
     let folder = worker(
@@ -684,13 +684,11 @@ fn main() {
         )],
     );
     let found = scan_json(&folder);
+    assert_eq!(found["unread"], Value::Null, "{found:#}");
     assert_eq!(
-        found["unread"],
-        json!([{"file": "src/main.rs", "line": 14, "id": "w::h",
-                "why": "it calls the function that `ctx.save` holds, which the scan does not follow"}]),
-        "{found:#}"
+        call(&found, "x::saved")["functions"],
+        json!(["start", "w::h"])
     );
-    assert_eq!(call(&found, "x::saved")["functions"], json!(["start"]));
 }
 
 /// Python: `call_async`, `trigger_async`, and a `CallRequest` with `function_id`;

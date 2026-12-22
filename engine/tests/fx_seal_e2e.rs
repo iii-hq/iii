@@ -255,6 +255,104 @@ async fn a_sealed_guest_boots_on_its_own_configuration_entry() {
     control.shutdown_async().await;
 }
 
+/// The operator saves the settings of `state` while a sealed `state` runs: the worker gets the
+/// event, reads its entry as at its boot, and has the new settings under the `config_override` of
+/// its start. The stored value that the override hides stays with the operator, also after a
+/// restart of the engine.
+#[tokio::test]
+async fn a_sealed_state_reloads_its_settings_live_under_its_override() {
+    const ID: &str = "iii-state";
+    let engine = SealedEngine::start().await;
+    let control = trusted(&engine.main, "compose");
+    let settings = |interval: u64, password: &str| {
+        json!({
+            "adapter": {"name": "redis", "config": {"password": password}},
+            "save_interval_ms": interval,
+        })
+    };
+    let entry = json!({
+        "id": ID,
+        "name": "State",
+        "description": "",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "adapter": {"type": "object"},
+                "save_interval_ms": {"type": "integer", "minimum": 1},
+            },
+        },
+        "initial_value": settings(5000, "stored-secret"),
+    });
+    call(&control, "configuration::ensure", entry.clone())
+        .await
+        .unwrap();
+    let boot = async |control: &iii_sdk::IIIClient| {
+        let value = settings(5000, "of-the-run");
+        let set = json!({"id": ID, "value": value, "flush": false});
+        call(control, "configuration::set", set).await.unwrap();
+        let mut start = Start::new("iii", "state");
+        start.config_override = Some(json!({"adapter": {"config": {"password": "of-the-run"}}}));
+        start.arm(control, None).await.unwrap();
+        start
+    };
+    let start = boot(&control).await;
+    let sdk = guest(&engine.sealed_url(), "state", "iii", &start.token);
+    call(&sdk, "configuration::ensure", entry.clone())
+        .await
+        .unwrap();
+
+    let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    sdk.register_function(
+        "state::on-config-change",
+        RegisterFunction::new(move |payload: Value| {
+            let _ = events_tx.send(payload);
+            Ok::<_, iii_sdk::Error>(Value::Null)
+        }),
+    );
+    let observer = sdk.observe(
+        Source::function("configuration::on-updated").capture([Capture::Input, Capture::Output]),
+        "state::on-config-change",
+    );
+    tokio::time::timeout(Duration::from_secs(5), observer.ready())
+        .await
+        .expect("the observer is ready in time")
+        .expect("the own configuration events are observable");
+
+    for interval in [1000, 2000] {
+        let saved = json!({"id": ID, "value": settings(interval, "stored-secret")});
+        call(&control, "configuration::set", saved).await.unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("the event of the save")
+            .expect("open");
+        assert!(!event.to_string().contains("secret"), "{event}");
+        let read = call(&sdk, "configuration::get", json!({ "id": ID }))
+            .await
+            .unwrap();
+        assert_eq!(read["value"], settings(interval, "of-the-run"));
+    }
+
+    // The engine alone starts again. The worker still runs, and its token opens nothing.
+    let token = start.token.clone();
+    control.shutdown_async().await;
+    sdk.shutdown_async().await;
+    let engine = SealedEngine::start_at(engine.stop().await).await;
+    assert_eq!(upgrade_status(engine.sealed, Some(&token)).await, 401);
+    let control = trusted(&engine.main, "compose");
+    let start = boot(&control).await;
+    let sdk = guest(&engine.sealed_url(), "state", "iii", &start.token);
+    call(&sdk, "configuration::ensure", entry).await.unwrap();
+    let saved = json!({"id": ID, "value": settings(3000, "stored-secret")});
+    call(&control, "configuration::set", saved).await.unwrap();
+    let read = call(&sdk, "configuration::get", json!({ "id": ID }))
+        .await
+        .unwrap();
+    assert_eq!(read["value"], settings(3000, "of-the-run"));
+    start.revoke(&control, "stop").await.unwrap();
+    sdk.shutdown_async().await;
+    control.shutdown_async().await;
+}
+
 /// A sealed guest cannot read the engine's environment through its own entry: it may not
 /// seed a `${VAR}` reference that a read would fill.
 #[tokio::test]
@@ -1021,6 +1119,7 @@ mod driver {
             fx: Some(json!({"ceiling": "confirmed"})),
             config_name: Some("shop-api".into()),
             config_references: Vec::new(),
+            config_override: None,
             host_runs_vms: false,
         }
     }

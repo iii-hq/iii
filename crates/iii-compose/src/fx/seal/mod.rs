@@ -362,7 +362,8 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
     for Claim { at, want } in claims {
         match want {
             Want::Address(source) => match values.destination(&source) {
-                Ok((destination, defaulted)) => {
+                Ok(None) => {}
+                Ok(Some((destination, defaulted))) => {
                     let from = match source.key() {
                         None => AddressFrom::Fixed {
                             function: at.function.clone(),
@@ -587,7 +588,7 @@ fn no_interface(input: &SealInput<'_>, base: &Base) -> CompiledSeal {
         if address::reserved(name) {
             continue;
         }
-        let Ok((host, port)) = places::address_parts(value) else {
+        let Ok(Some((host, port))) = places::address_in(value, None) else {
             continue;
         };
         if let Ok(destination) = address::sealable(host, port) {

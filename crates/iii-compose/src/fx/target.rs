@@ -1187,9 +1187,13 @@ impl Target {
             };
             let is_target = index == self.at;
             let worker = read_manifest(folder)?.and_then(|manifest| manifest.name);
-            let scan =
-                iii_fx_scan::scan_worker(folder, is_target.then_some(&bindings), worker.as_deref())
-                    .map_err(|error| bad(format!("the scan of `{}`: {error:#}", member.name)))?;
+            let scan = iii_fx_scan::scan_with_modules(
+                folder,
+                is_target.then_some(&bindings),
+                worker.as_deref(),
+                &super::source::admitted(folder),
+            )
+            .map_err(|error| bad(format!("the scan of `{}`: {error:#}", member.name)))?;
             out.push(Read {
                 name: member.name.clone(),
                 no_code: super::run::no_code_lines(folder, &scan.functions),

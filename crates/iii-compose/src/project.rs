@@ -456,6 +456,21 @@ impl Project {
         }
     }
 
+    /// Takes `fx.trust.authors` of `declared`, the compose file read again, for a start of `key`:
+    /// each later start gives the ceiling of this trust. Nothing when `key` is not held, as the
+    /// start then fails.
+    pub(crate) async fn adopt_trusted_authors(&self, declared: &ComposeFile, key: &str) {
+        let mut file = self.file.write().await;
+        if file.containers.contains_key(key) {
+            file.fx.trusted_authors = declared.fx.trusted_authors.clone();
+        }
+    }
+
+    /// iii fx: the running workers that keep an older trust than the held file gives.
+    pub(crate) async fn with_outdated_trust(&self) -> Vec<String> {
+        outdated_trust(&*self.inner.lock().await, &*self.file.read().await)
+    }
+
     /// Re-checks every ready container against the engine after the connection
     /// came back.
     ///
@@ -1687,12 +1702,10 @@ impl Project {
             .filter(|key| runs(inner, key))
             .cloned()
             .collect();
-        let mut edit = edit::Edit::of(
-            &*self.file.read().await,
-            declared,
-            &inner.unapplied,
-            &running,
-        );
+        let mut unapplied = inner.unapplied.clone();
+        // iii fx: whichever call read the file first, a trust that is gone ends here.
+        unapplied.extend(outdated_trust(inner, declared));
+        let mut edit = edit::Edit::of(&*self.file.read().await, declared, &unapplied, &running);
         let deferred = edit.within(declared, target);
         (edit, deferred)
     }
@@ -2241,6 +2254,17 @@ impl Project {
         let _ = self.store.save(&snapshot);
         result
     }
+}
+
+/// iii fx: the workers of `inner` that run with another ceiling than `file` gives them.
+fn outdated_trust(inner: &Inner, file: &ComposeFile) -> Vec<String> {
+    let records = inner.state.containers.iter();
+    records
+        .filter(|(key, record)| {
+            runs(inner, key) && crate::fx::trust::is_outdated(file, key, record)
+        })
+        .map(|(key, _)| key.clone())
+        .collect()
 }
 
 /// Whether container `key` has a process that has not exited.
@@ -3451,6 +3475,7 @@ mod sealed_tests {
                 last_error: None,
                 sealed_run: Some(boot.clone()),
                 last_sealed_run: None,
+                ceiling: None,
             },
         );
         StateStore::for_project(&namespace, &file.path)
@@ -3578,6 +3603,58 @@ mod sealed_tests {
                 .is_none_or(|attempt| attempt.due.is_none()),
             "a retry is due"
         );
+    }
+
+    /// iii fx: a sealed boot that may still run stays held while the supervisor waits for the
+    /// next attempt, and after an attempt that the adapter does not answer: `down` then fails.
+    #[tokio::test]
+    async fn a_boot_that_may_still_run_is_held_during_a_backoff_and_a_retry() {
+        use crate::fx::seal::checks::{ADAPTER_UNAVAILABLE, START_REFUSED, STOP_UNCONFIRMED};
+        use crate::fx::seal::run::tests::Fake;
+        for retried in [false, true] {
+            let fake = Fake::new();
+            let (dir, project) = sealed_project(", restart: always", &fake).await;
+            // Compose manages this engine, and no adapter answers on it.
+            project
+                .engine
+                .set_seal_control(crate::managed_engine::SealControl::for_tests(dir.path()));
+            {
+                // As the attempt before left it: the adapter did not answer its sealed start.
+                let mut inner = project.inner.lock().await;
+                inner.children.remove("api");
+                let record = inner.state.containers.get_mut("api").unwrap();
+                record.status = ChildStatus::Restarting;
+                record.last_error = Some(format!(
+                    "container 'api': sealed start: {START_REFUSED}: no answer; \
+                     {STOP_UNCONFIRMED}: the boot may still run"
+                ));
+                let attempt = inner.restarts.attempts.entry("api".into()).or_default();
+                attempt.spent = 1;
+                attempt.due = Some(Instant::now());
+            }
+            if retried {
+                project.drive_restarts().await;
+                let inner = project.inner.lock().await;
+                let record = &inner.state.containers["api"];
+                assert_eq!(record.status, ChildStatus::Restarting, "{record:?}");
+                let error = record.last_error.as_deref().unwrap();
+                assert!(error.contains(ADAPTER_UNAVAILABLE), "{error}");
+                assert_eq!(inner.restarts.attempts["api"].spent, 2);
+                assert!(
+                    lifecycle::holds_unconfirmed_stop(Some(record)),
+                    "{record:?}"
+                );
+            }
+
+            let down = project.down(None, "down".into()).await;
+
+            assert_eq!(down.status, OpStatus::Failed, "retried {retried}: {down:?}");
+            let error = down.primary_error.as_ref().unwrap();
+            assert_eq!(error.code, STOP_UNCONFIRMED, "{down:?}");
+            let inner = project.inner.lock().await;
+            let record = &inner.state.containers["api"];
+            assert_eq!(record.status, ChildStatus::Failed, "{record:?}");
+        }
     }
 
     /// iii fx: an adapter that does not answer `adapter::info`, down or restarting after a crash,
@@ -3849,6 +3926,7 @@ mod sealed_tests {
                 last_error: Some("did not stay up after 1 restart attempts".into()),
                 sealed_run: None,
                 last_sealed_run: None,
+                ceiling: None,
             },
         );
         until_ended(&project).await;
@@ -5560,6 +5638,33 @@ mod adapter_restart_tests {
         project.shutdown().await;
     }
 
+    /// iii fx: the VM keeps the trust of its boot. Once the file gives another, neither the policy
+    /// nor an `up` reattaches: the VM boots anew, so the record shows the trust of its guest.
+    #[tokio::test]
+    async fn a_killed_iii_sandbox_run_with_an_older_trust_boots_its_vm_anew() {
+        for policy in ["restart: always", ""] {
+            let (dir, project, vm) = own_vm_project(policy).await;
+            let up = project.up(None, "up".into()).await;
+            assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+            let older = Some("self-declared".to_string());
+            let mut inner = project.inner.lock().await;
+            inner.state.containers.get_mut("own").unwrap().ceiling = older;
+            drop(inner);
+
+            let killed = kill_own_vm_command(dir.path(), &project, &vm).await;
+            if policy.is_empty() {
+                let up = project.up(None, "up".into()).await;
+                assert_eq!(up.status, OpStatus::Ok, "{up:?}");
+            }
+
+            assert_own_vm_came_back(&project, killed).await;
+            assert_eq!(vm.lock().unwrap().stops.len(), 1, "{policy:?}");
+            let record = project.inner.lock().await.state.containers["own"].clone();
+            assert_eq!(record.ceiling.as_deref(), Some("confirmed"));
+            project.shutdown().await;
+        }
+    }
+
     /// A restart someone asked for, after an edit say, boots the VM anew even though the
     /// command that ran it is already gone.
     #[tokio::test]
@@ -5952,6 +6057,7 @@ mod adapter_restart_tests {
                 last_error: None,
                 sealed_run: None,
                 last_sealed_run: None,
+                ceiling: None,
             },
         );
         store.save(&state).unwrap();
@@ -6190,6 +6296,7 @@ mod adapter_restart_tests {
                     last_error: None,
                     sealed_run: None,
                     last_sealed_run: None,
+                    ceiling: None,
                 },
             );
             assert_eq!(
@@ -6215,6 +6322,7 @@ mod adapter_restart_tests {
                 last_error: None,
                 sealed_run: None,
                 last_sealed_run: None,
+                ceiling: None,
             },
         );
         let down = project.down(Some("own"), "down".into()).await;

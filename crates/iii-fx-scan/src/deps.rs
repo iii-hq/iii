@@ -36,7 +36,8 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::lang::Lang;
-use crate::source::SKIP;
+use crate::roots::{not_lib, plain};
+use crate::source::{skipped_for_rust, skipped_name, third_party};
 
 /// The most path dependencies that the scan reads for one worker.
 pub const MOST_DEPENDENCIES: usize = 64;
@@ -146,7 +147,7 @@ fn join(from: &Path, declared: &str) -> PathBuf {
 
 /// `path` with no `.`, and each `..` taken out with the name before it, as
 /// cargo joins the path of a dependency.
-fn lexical(path: &Path) -> PathBuf {
+pub(crate) fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {
@@ -194,7 +195,11 @@ pub(crate) fn file_in(dir: &Path, name: &str, repository: &Path) -> Option<PathB
 pub(crate) fn skipped(prefix: &str) -> bool {
     prefix
         .split('/')
-        .any(|part| SKIP.contains(&part) || (part.starts_with('.') && part != ".."))
+        .any(|part| skipped_name(part) || hidden(part))
+}
+
+fn hidden(part: &str) -> bool {
+    part.starts_with('.') && part != ".."
 }
 
 fn read_toml(path: &Path) -> Result<toml::Table> {
@@ -266,13 +271,15 @@ fn tables(manifest: &toml::Table) -> Vec<&toml::Table> {
 /// The local dependencies of the worker in `folder`: the Rust path
 /// dependencies, and theirs in turn, then the local dependencies of Go,
 /// JavaScript and Python ([`crate::local`]), each once, in the order that
-/// they are found; and the ones that the scan cannot read. A manifest that
+/// they are found; and the ones that the scan cannot read, with the packages in
+/// the worker folder that have a `Cargo.toml` that it cannot read. A manifest that
 /// the scan cannot parse is an error, as a file that the scan cannot read.
 pub(crate) fn path_dependencies(folder: &Path) -> Result<Found> {
     let mut found = walk(folder, &mut Vec::new())?;
     let local = crate::local::local_dependencies(folder)?;
     found.read.extend(local.read);
     found.refused.extend(local.refused);
+    found.refused.extend(crate::roots::broken(folder)?);
     Ok(found)
 }
 
@@ -394,7 +401,11 @@ fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Found> {
             uses.entry(dir.clone()).or_default().push(real.clone());
             let prefix = relative(&worker, &real);
             // Vendored code (`vendor/`, ...) is third-party code, as a registry crate: not read.
-            if skipped(&prefix) {
+            // A crate in `tests/` is read: `[dependencies]` says that it is in the worker.
+            if prefix
+                .split('/')
+                .any(|part| third_party(part) || hidden(part))
+            {
                 continue;
             }
             // A package of `fx::generate` is known wherever it is: its manifest only is read.
@@ -451,7 +462,7 @@ fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Found> {
             if package.is_some_and(|name| SDK_PACKAGES.contains(&name)) {
                 continue;
             }
-            if real.starts_with(&worker) {
+            if real.starts_with(&worker) && !skipped_for_rust(&worker, prefix.split('/')) {
                 // In the worker folder: the scan reads its code with the worker's.
                 inner.push(real.clone());
                 todo.push_back(real);
@@ -465,25 +476,7 @@ fn walk(folder: &Path, inner: &mut Vec<PathBuf>) -> Result<Found> {
             names.extend(package.into_iter().chain(lib).map(crate_name));
             names.sort();
             names.dedup();
-            let build = table
-                .get("package")
-                .and_then(|p| p.get("build"))
-                .and_then(toml::Value::as_str);
-            let bins = table
-                .get("bin")
-                .and_then(toml::Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|bin| bin.get("path").and_then(toml::Value::as_str));
-            let not_lib = build
-                .into_iter()
-                .chain(bins)
-                .map(|path| {
-                    lexical(Path::new(path))
-                        .to_string_lossy()
-                        .replace('\\', "/")
-                })
-                .collect();
+            let not_lib = not_lib(&table).map(|path| plain("", path)).collect();
             out.push(Dependency {
                 lang: Lang::Rust,
                 prefix,

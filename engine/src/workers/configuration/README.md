@@ -89,7 +89,7 @@ Atomically ensure an id exists with a schema, name, description, and metadata, s
 
 Parameters: `id` (string), `name` (string), `description` (string), `schema` (object — JSON Schema), `initial_value` (any, optional — the seed candidate), `metadata` (any, optional)
 
-Returns: `action` (one of `seeded`, `preserved`, `registered`) and `entry` (the stored `{ id, name, description, schema, value, metadata }`). `seeded` means the candidate was installed; `preserved` means an existing value was kept; `registered` means the entry was created or refreshed with a null value because no seed was supplied.
+Returns: `action` (one of `seeded`, `preserved`, `registered`) and `entry` (the stored `{ id, name, description, schema, value, metadata }`). `seeded` means the candidate was installed; `preserved` means an existing value was kept; `registered` means the entry was created or refreshed with a null value because no seed was supplied. A sealed run gets the active value in `entry.value`, as `configuration::get` with `raw: true` gives it.
 
 ### `configuration::set`
 
@@ -97,7 +97,7 @@ Replace the stored value for a registered id. Validates `value` against the regi
 
 Parameters: `id` (string), `value` (any)
 
-Returns: `old_value` (any, or `null` if the entry had no prior value), `new_value` (any)
+Returns: `old_value` (the active value before the call, as `configuration::get` with `raw: true` gives it, or `null` if the entry had no prior value), `new_value` (any)
 
 ### `configuration::get`
 

@@ -588,13 +588,13 @@ Other calls that read the file:
 - A new start of Compose, such as `iii compose --up`, also reads the file.
 - `compose::restart worker=<key>` restarts the worker from the declaration that Compose holds. It
   does not apply an edit of the file, as `docker compose restart` does not. It reads the file only
-  to check it and to resolve its packages, and it fails when the file does not load. Each start
-  reads its `env_file` again.
+  to check it, to resolve its packages, and to take `fx.trust.authors`, so a removed author counts
+  no more. It fails when the file does not load. Each start reads its `env_file` again.
 - When `compose::add` or `compose::remove` changes the file, Compose then holds the file as it is
   on disk, with that change. The call starts, restarts, or stops the workers its change touches,
   then starts every declared worker that is not running, from that file. An edit by hand of another
   running worker applies at that worker's next start: as Compose then holds the edited declaration,
-  `compose::up` does not restart the worker.
+  `compose::up` does not restart the worker, unless `fx.trust.authors` gives it another ceiling.
 - A `compose::update` that restarts the project reads the file again.
 
 ### Updating workers
@@ -1311,8 +1311,15 @@ The compare is exact: `anthony-iii` is not `iii`. The author is the one that the
 `trust.authors` that is not a handle, or a value of `stale` other than `warn`, `refuse`, and
 `ignore` fails with `INVALID_COMPOSE_FILE`.
 
-Compose sets the ceiling when the worker starts. After you change `fx.trust.authors`, restart the
-worker: `iii call compose::restart worker=<name>`.
+Compose sets the ceiling when the worker starts: a running worker keeps its ceiling. After you
+change `fx.trust.authors`, apply it with one of these:
+
+- `iii compose --up` (`compose::up`) restarts each worker that the change gives another ceiling.
+- `iii call compose::restart worker=<name>` restarts one worker with its new ceiling. A warning
+  names each other worker that still runs with the older trust.
+
+A VM keeps the trust that it booted with. When its `iii call sandbox::start` ended and the trust
+changed, the next start boots the VM anew: it does not reattach.
 
 #### Worker tiers
 
@@ -1513,6 +1520,14 @@ The seal opens only these functions to the worker:
   the engine checks the value against the schema. The message gives the path and the variable
   names, never a value. So a worker that reads its value with `raw: true` and writes it back, as
   `storage::saveBucket` does, keeps the operator's references and adds none.
+  The answer of `configuration::ensure` and the `old_value` of `configuration::set` hold the value
+  that `configuration::get` gives with `raw: true`. When the stored entry changes during the run,
+  by an edit of its file or by a `configuration::set`, the worker gets the new value with the
+  `config_override` of its start merged over it, by the same rules as at the start. So the worker
+  can reload its configuration live, and a stored value that `config_override` hides stays hidden.
+  A key that the worker itself writes, and that `config_override` holds, keeps the value of
+  `config_override` for the worker. When the merged value does not match the schema of the entry,
+  the call fails with `SCHEMA_INVALID`, with no value in the message, and a write changes nothing.
   A `configuration::ensure` or `configuration::set` of the entry through a queue (`Enqueue`) is
   refused: the queue runs it later, with no caller to check. `configuration::register` and
   `configuration::migrate` stay closed: a worker seeds its entry with `configuration::ensure`, and
@@ -1745,7 +1760,9 @@ keeps the record of the worker until then, also when the worker leaves the file:
 again, its start asks the adapter first. When the adapter says that the run ended, the last evidence
 of the run was never sent: `compose::down` and `compose::remove` fail with
 `FX_SEAL_EVIDENCE_UNDELIVERED`, and a restart or an `up` starts the worker, and only the daemon log
-names the code. No `post_run` runs for that run. A sealed run is never adopted: when the daemon
+names the code. When `restart` starts it again, the daemon log and the `last_error` of the worker
+name the code: `compose::status` shows it while the new run is `ready`. No `post_run` runs for that
+run. A sealed run is never adopted: when the daemon
 stops without stopping it, as in a crash, the next start of the daemon records the worker `failed`
 with `FX_SEAL_STOP_UNCONFIRMED`, and keeps the boot of the run for the adapter to answer for. A
 sealed start first stops a run that is left from before, and goes on only when the adapter confirms
@@ -1801,6 +1818,12 @@ list that only the stored entry has, set the key that holds it to null in `confi
 A map, a list, a number, or a boolean where the text of a key must be is not a key with no value: a
 value of the operator like this refuses the start, also when the type has a default. A key under a
 text, a number, or a boolean is not set: with `tls: false`, the key `tls.ca` has no value.
+
+For an address, a URL with no port such as `postgres://pg.example/db` has the default port of its
+scheme, and a host alone such as `ssh.example` has the port that the default of the type writes.
+The URL of a file (`sqlite:/data/x.db`, `file:///data/x`) has no address: it opens nothing, it does
+not stop the start, and Compose prints no line for it. See
+[the table of values](../reference/fx-check#casesjson).
 
 A configuration key of an effect can have `*` as one of its parts, for each entry of a map:
 `buckets.*.endpoint_url`. The seal has one place for each entry of `buckets`: the value of the entry,

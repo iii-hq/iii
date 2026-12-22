@@ -6,7 +6,10 @@
 
 //! The scan of a worker folder.
 
-use std::cell::RefCell;
+mod held;
+mod structs;
+
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,13 +18,15 @@ use std::sync::LazyLock;
 use anyhow::{Context, Result, anyhow};
 use regex::Regex;
 
+use crate::access::{Access, Places, access, parameters};
 use crate::deps::{Found, path_dependencies};
-use crate::lang::{BindingsCache, Held, Id, Key, Lang, Piece, Shapes, Site, Span};
+use crate::lang::{Held, Id, Key, Lang, Library, Piece, Renames, Shapes, Site, Span};
 use crate::schema::Modules;
-use crate::source::{Source, dependency_sources, sources};
-use crate::tree::{N, keyed, last_part, squeeze, text, unquote, within};
+use crate::source::{Source, dependency_sources, in_test_code, sources};
+use crate::tree::{N, keyed, last_part, squeeze, starts_upper, text, unquote, within};
 use crate::value::{Defined, Definition, read_laws, read_type, statement};
 use crate::{Bindings, Call, HELPER_STEPS, Inferred, Observer, START, Scan, Type, Unread};
+use structs::Named;
 
 // A private function is one that only its worker can call. Python's `\s` also has U+001C to U+001F.
 static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
@@ -49,18 +54,6 @@ fn span_of(file: usize, node: N) -> Span {
     (file, node.start(), node.end())
 }
 
-/// The field of a callee `(ctx.save)`, also `(*ctx.save)` and `(&ctx.save)`.
-fn field_in_parentheses(callee: N) -> Option<N> {
-    if callee.kind() != "parenthesized_expression" {
-        return None;
-    }
-    let mut inner = *callee.named().first()?;
-    while inner.is(&["unary_expression", "reference_expression"]) {
-        inner = *inner.named().last()?;
-    }
-    (inner.kind() == "field_expression").then_some(inner)
-}
-
 fn enclosing_function<'a>(node: N<'a>, lang: Lang) -> Option<N<'a>> {
     let mut parent = node.parent();
     while let Some(p) = parent {
@@ -70,18 +63,6 @@ fn enclosing_function<'a>(node: N<'a>, lang: Lang) -> Option<N<'a>> {
         parent = p.parent();
     }
     None
-}
-
-/// Inside a Rust `mod tests`, `mod test` or `#[cfg(test)]` module: test code, not the worker's.
-fn in_tests(node: N) -> bool {
-    let mut parent = node.parent();
-    while let Some(p) = parent {
-        if p.kind() == "mod_item" && crate::source::is_test_module(p) {
-            return true;
-        }
-        parent = p.parent();
-    }
-    false
 }
 
 /// The name that a Rust handler is, when it is one: `save`, or the argument of
@@ -195,11 +176,14 @@ struct Scanner<'a> {
     /// For each crate, the crates whose code its code can name: itself and
     /// its path dependencies, in turn. The worker (0) names each one.
     sees: Vec<HashSet<usize>>,
+    /// The files that hold the module of each file (see [`Places`]).
+    places: Option<Places>,
     /// The crates that define a trait of this name.
     traits: HashMap<String, HashSet<usize>>,
     definitions: HashMap<Key, Vec<At<'a>>>,
     /// The calls by the keys of the name they call (see [`Lang::callee_keys`]).
-    calls_by_key: HashMap<Key, Vec<At<'a>>>,
+    /// With whether the scan is sure that the call names the key.
+    calls_by_key: HashMap<Key, Vec<(usize, N<'a>, bool)>>,
     /// What lets an object hold a free function, and for each file, whether
     /// another module can import its free functions (see [`Lang::definition_keys`]).
     held: Held,
@@ -208,10 +192,19 @@ struct Scanner<'a> {
     handlers: BTreeMap<String, Vec<At<'a>>>,
     handler_spans: HashSet<Span>,
     modules: HashSet<String>,
+    /// The path dependencies, by the names that the code calls them: the index in `sees`.
+    crates: HashMap<String, usize>,
     bound_names: HashSet<Span>,
     function_reach: BTreeMap<String, Vec<At<'a>>>,
     start_reach: Vec<At<'a>>,
-    cache: BindingsCache,
+    /// Who can call each Rust definition, and its number of parameters.
+    callable: RefCell<HashMap<Span, (Access, Option<usize>)>>,
+    /// The types of the Rust code, and the code of each field that holds a
+    /// function (see [`held`]).
+    types: OnceCell<held::Types<'a>>,
+    held_fields: RefCell<held::Fields<'a>>,
+    /// The functions in the values of a field whose type the scan does not know.
+    given_fields: RefCell<held::Fields<'a>>,
 }
 
 impl<'a> Scanner<'a> {
@@ -226,6 +219,7 @@ impl<'a> Scanner<'a> {
             constants: vec![HashMap::new()],
             crate_of: vec![0; files.len()],
             sees: vec![HashSet::from([0])],
+            places: None,
             traits: HashMap::new(),
             definitions: HashMap::new(),
             calls_by_key: HashMap::new(),
@@ -235,10 +229,14 @@ impl<'a> Scanner<'a> {
             handlers: BTreeMap::new(),
             handler_spans: HashSet::new(),
             modules: HashSet::new(),
+            crates: HashMap::new(),
             bound_names: HashSet::new(),
             function_reach: BTreeMap::new(),
             start_reach: Vec::new(),
-            cache: RefCell::new(HashMap::new()),
+            callable: RefCell::new(HashMap::new()),
+            types: OnceCell::new(),
+            held_fields: RefCell::new(HashMap::new()),
+            given_fields: RefCell::new(HashMap::new()),
         }
     }
 
@@ -258,6 +256,25 @@ impl<'a> Scanner<'a> {
             return (Some(constant), "constant");
         }
         (None, "not known")
+    }
+
+    /// Whether `x.f(..)` in `file`, with this number of arguments (None: not
+    /// known), can be a call of the Rust method `definition` of `to`, as rustc
+    /// sees it (see [`crate::access`]): the scan does not know the type of `x`.
+    fn can_call(&self, file: usize, arguments: Option<usize>, to: usize, definition: N) -> bool {
+        let (access, parameters) = *self
+            .callable
+            .borrow_mut()
+            .entry(span_of(to, definition))
+            .or_insert_with(|| (access(definition), parameters(definition)));
+        let same_number = arguments
+            .zip(parameters)
+            .is_none_or(|(arguments, parameters)| arguments == parameters);
+        same_number
+            && self
+                .places
+                .as_ref()
+                .is_none_or(|places| places.sees(file, to, access))
     }
 
     /// Whether code in `file` can call the definition `definition` of `to`: a
@@ -369,8 +386,8 @@ impl<'a> Scanner<'a> {
         let mut callers: Vec<(usize, N<'a>, bool)> = Vec::new();
         for key in lang.definition_keys(helper, file, self.exported[file], &self.held) {
             let member = matches!(key, Key::Member(..) | Key::Method(..));
-            for &(f, call) in self.calls_by_key.get(&key).into_iter().flatten() {
-                let weak = member && !self.langs[f].on_self(call);
+            for &(f, call, sure) in self.calls_by_key.get(&key).into_iter().flatten() {
+                let weak = !sure || member && !self.langs[f].on_self(call);
                 callers.push((f, call, weak));
             }
         }
@@ -495,10 +512,9 @@ impl<'a> Scanner<'a> {
     ///                                         parameter of its function: one id for each caller of
     ///                                         the function; a handler that is a parameter of the
     ///                                         function is the caller's call, as a helper's
-    /// self.id, let Self { id, .. } = self     a field of `self`: each value that the code gives the
-    ///                                         field of that type in the crate of the registration
-    ///                                         (see `field_values`), each one read as above; the
-    ///                                         handler is the registration's
+    /// self.id, let Self { id, .. } = self     a field of `self`, or of a parameter by its type: each
+    /// spec.id, with `spec: &Spec`             value that the code gives the field of that type (see
+    ///                                         [`structs`]), each one read as above; the handler is the registration's
     /// ```
     ///
     /// So `ConsoleUi::new("state")`, which sets the field to
@@ -526,29 +542,17 @@ impl<'a> Scanner<'a> {
                 handler_parameter(handler, lang).is_some_and(|name| params.contains(&name));
             return Some(self.rust_values(file, value, from_caller));
         }
-        let (owner, field) = crate::lang::self_field(value)?;
-        let mut ids = Ids::default();
-        // The values of the type in the crate of the registration: another crate
-        // can have a type of the same name.
-        for (value_file, &root) in self.roots.iter().enumerate() {
-            if self.langs[value_file] != Lang::Rust
-                || self.crate_of[value_file] != self.crate_of[file]
-            {
-                continue;
-            }
-            for value in crate::lang::field_values(root, &owner, &field) {
-                if in_tests(value) {
-                    continue;
-                }
-                let read = self.rust_values(value_file, value, false);
-                ids.found.extend(read.found);
-                // The registration has an id that the scan cannot read.
-                if !read.unknown.is_empty()
-                    && !ids.unknown.iter().any(|&(f, n)| f == file && n.same(call))
-                {
-                    ids.unknown.push((file, call));
-                }
-            }
+        let (owner, field) = crate::lang::field_of_type(value)?;
+        let mut ids = match self.struct_of(file, owner) {
+            Named::One(item) => self.field_ids(item, &field, &mut HashSet::new()),
+            _ => Ids {
+                unknown: vec![(file, call)],
+                ..Ids::default()
+            },
+        };
+        if !ids.unknown.is_empty() {
+            // The registration has an id that the scan cannot read.
+            ids.unknown = vec![(file, call)];
         }
         Some(ids)
     }
@@ -647,15 +651,18 @@ impl<'a> Scanner<'a> {
         self.handler_spans.contains(&span_of(file, node))
     }
 
-    /// The names that a node calls or names, without going into the nodes that `stop` gives.
+    /// The names that a node calls or names, without going into the nodes that `stop`
+    /// gives; of a Rust call, with its number of arguments when the scan knows it.
+    /// Then the functions that it takes from a field or a `static` (see [`held::kept`]).
     fn references(
         &self,
         file: usize,
         node: N<'a>,
         stop: &dyn Fn(usize, N<'a>) -> bool,
-    ) -> HashSet<Key> {
+    ) -> (HashSet<(Key, Option<usize>)>, Vec<At<'a>>) {
         let lang = self.langs[file];
         let mut out = HashSet::new();
+        let mut held = Vec::new();
         let mut todo = vec![node];
         let mut first = true;
         while let Some(current) = todo.pop() {
@@ -663,15 +670,22 @@ impl<'a> Scanner<'a> {
             if !is_node && stop(file, current) {
                 continue;
             }
-            if lang.foreign(current, &self.modules)
+            if lang.foreign(current, file, &self.shapes)
                 || self.bound_names.contains(&span_of(file, current))
             {
                 continue;
             }
-            out.extend(lang.reference_keys(current, file, &self.cache, &self.shapes));
+            let keys = lang.reference_keys(current, file, &self.shapes);
+            if !keys.is_empty() {
+                let arguments = crate::access::arguments(current);
+                out.extend(keys.into_iter().map(|key| (key, arguments)));
+            }
+            if lang == Lang::Rust {
+                held.extend(self.kept(file, current).flatten().into_iter().flatten());
+            }
             todo.extend(current.children());
         }
-        out
+        (out, held)
     }
 
     /// The definitions that the roots name, and the ones those name, and so on.
@@ -684,15 +698,19 @@ impl<'a> Scanner<'a> {
                 continue;
             }
             out.push((file, node));
-            for name in self.references(file, node, stop) {
-                todo.extend(
-                    self.definitions
-                        .get(&name)
-                        .into_iter()
-                        .flatten()
-                        .filter(|&&(to, definition)| self.can_name(file, to, definition))
-                        .copied(),
-                );
+            let (names, held) = self.references(file, node, stop);
+            todo.extend(held);
+            for (name, arguments) in names {
+                let named: Vec<At> = (self.definitions.get(&name).into_iter().flatten())
+                    .filter(|&&(to, definition)| self.can_name(file, to, definition))
+                    .copied()
+                    .collect();
+                let can_call =
+                    |&(to, definition): &At| self.can_call(file, arguments, to, definition);
+                // `x.f()` can be a method of any type, also of a crate that the scan does
+                // not read. A name or a path that the scan finds is one of its functions.
+                let sure = matches!(name, Key::Method(_)) || named.iter().any(can_call);
+                todo.extend(named.into_iter().filter(|at| !sure || can_call(at)));
             }
         }
         out
@@ -748,6 +766,12 @@ impl<'a> Scanner<'a> {
     }
 }
 
+/// What a call names. A function of the library as a value names itself.
+fn callee(call: N) -> Option<N> {
+    let is_name = call.is(&["identifier", "scoped_identifier"]);
+    call.field("function").or(is_name.then_some(call))
+}
+
 /// A registration at `call` whose id the scan cannot read.
 fn unread_id(file: &str, call: N) -> Unread {
     Unread {
@@ -784,6 +808,7 @@ pub(crate) fn scan(
     folder: &Path,
     bindings: Option<&Bindings>,
     worker: Option<&str>,
+    modules: &BTreeSet<PathBuf>,
 ) -> Result<Scan> {
     let mut files = sources(folder)?;
     if files.is_empty() {
@@ -817,6 +842,12 @@ pub(crate) fn scan(
         for node in root.walk() {
             if node.kind() == "mod_item" {
                 s.modules.insert(text(node.field("name")));
+            }
+            // `cfg_if! { if #[cfg(unix)] { mod unix; } }`
+            if node.kind() == "mod"
+                && let Some(name) = node.next_sibling().filter(|n| n.kind() == "identifier")
+            {
+                s.modules.insert(name.text());
             }
         }
     }
@@ -853,6 +884,14 @@ pub(crate) fn scan(
     for dependency in &dependencies {
         s.modules.extend(dependency.names.iter().cloned());
     }
+    for (index, dependency) in dependencies.iter().enumerate() {
+        for name in &dependency.names {
+            s.crates.insert(name.clone(), index + 1);
+        }
+    }
+    let rust: Vec<At> = s.rust_files().collect();
+    s.shapes.renames = Renames::new(&rust, &s.modules);
+    s.places = Some(Places::new(&files, &s.roots, &s.crate_of, modules));
     // What lets an object hold a free function: the keys of the definitions need it.
     // The SDK gets the handler of a registration: no object of the worker holds it. Not
     // when the worker has its own `register_function` or `fn` (it can keep the handler),
@@ -933,15 +972,16 @@ pub(crate) fn scan(
             }
         }
         for node in root.walk() {
-            if node.is(lang.function_types()) && !in_tests(node) {
+            if node.is(lang.function_types()) && !in_test_code(node) {
                 for key in lang.definition_keys(node, file, s.exported[file], &s.held) {
                     s.definitions.entry(key).or_default().push((file, node));
                 }
             }
             // A call in a Rust `mod tests` is not a caller of a helper.
-            if node.is(lang.call_types()) && !in_tests(node) {
-                for key in lang.callee_keys(node, file, &s.cache, &s.shapes, &s.modules) {
-                    s.calls_by_key.entry(key).or_default().push((file, node));
+            if node.is(lang.call_types()) && !in_test_code(node) {
+                for (key, sure) in lang.callee_keys(node, file, &s.shapes) {
+                    let calls = s.calls_by_key.entry(key).or_default();
+                    calls.push((file, node, sure));
                 }
             }
         }
@@ -967,7 +1007,7 @@ pub(crate) fn scan(
         } in std::mem::take(&mut all_sites[file])
         {
             // A registration in a Rust `mod tests` is not one of the worker.
-            if in_tests(call) {
+            if in_test_code(call) {
                 continue;
             }
             let mut function_id = match &id_of {
@@ -1104,34 +1144,66 @@ pub(crate) fn scan(
     // of `notes.get(...)`, is a function of another worker, and not a local one.
     let empty = Bindings::default();
     let bindings = bindings.unwrap_or(&empty);
-    let bound: Vec<Vec<(N, String)>> = s
-        .roots
-        .iter()
-        .enumerate()
-        .map(|(file, &root)| {
-            let mut calls = s.langs[file].binding_calls(root, bindings);
-            // A call in a Rust `mod tests` is not one of the worker.
-            calls.retain(|(call, _)| !in_tests(*call));
-            calls
-        })
+    let mut bound: Vec<Vec<(N, String)>> = (s.roots.iter().enumerate())
+        .map(|(file, &root)| s.langs[file].binding_calls(root, bindings))
         .collect();
-    for (file, calls) in bound.iter().enumerate() {
+    let mut unsure: HashSet<Span> = HashSet::new();
+    let mut not_followed: HashSet<Span> = HashSet::new();
+    if let Some(places) = &s.places {
+        let library = Library::new(&rust, s.files, places, &s.modules, bindings).calls();
+        for (file, found) in library.calls {
+            let span = span_of(file, found.call);
+            if !found.sure {
+                unsure.insert(span);
+            }
+            bound[file].push((found.call, found.id));
+        }
+        not_followed.extend(
+            library
+                .unread
+                .iter()
+                .map(|&(file, node)| span_of(file, node)),
+        );
+    }
+    for (file, calls) in bound.iter_mut().enumerate() {
+        // A call in a Rust `mod tests` is not one of the worker.
+        calls.retain(|(call, _)| !in_test_code(*call));
         for (call, _) in calls {
-            let function = call
-                .field("function")
+            let function = callee(*call)
                 .ok_or_else(|| anyhow!("a call through a binding without a function"))?;
-            s.bound_names.insert(span_of(file, function));
+            // A name that can be of the worker too: the reach goes to its function.
+            if !unsure.contains(&span_of(file, *call)) {
+                s.bound_names.insert(span_of(file, function));
+            }
         }
     }
 
     // A function reaches its handler, and every local function the handler names. The
     // handler of another function is not run by its registration: the reach stops there.
     let is_handler = |file: usize, node: N| s.is_handler(file, node);
-    let function_reach: BTreeMap<String, Vec<At>> = s
-        .handlers
-        .iter()
-        .map(|(id, regs)| (id.clone(), s.reach(regs, &is_handler)))
-        .collect();
+    // Rust: also what the handler takes from the function around it, as `h` of
+    // `RegisterFunction::new(move |x| h(x))`.
+    let mut function_reach: BTreeMap<String, Vec<At>> = BTreeMap::new();
+    for (id, regs) in &s.handlers {
+        let mut roots = regs.clone();
+        for &(file, handler) in regs {
+            if s.langs[file] != Lang::Rust {
+                continue;
+            }
+            match s.captured(file, handler) {
+                Some(code) => roots.extend(code),
+                None => unread.push(Unread {
+                    file: s.name(file).to_string(),
+                    line: handler.first_line(),
+                    id: Some(id.clone()),
+                    why: "its handler can call a function of the code around it that the scan \
+                          does not follow"
+                        .to_string(),
+                }),
+            }
+        }
+        function_reach.insert(id.clone(), s.reach(&roots, &is_handler));
+    }
     // The start reaches `main`, the top level of each file, and what they name, but not the handlers.
     let mut start_roots: Vec<At> = Vec::new();
     for key in [Key::Name("main".to_string()), Key::Fn("main".to_string())] {
@@ -1174,52 +1246,62 @@ pub(crate) fn scan(
             });
         }
     }
-    // A Rust call through a field that holds a function, `(ctx.save)(x)`: the scan
-    // does not follow it, so the code that it runs is not in the function. A closure
-    // called at once, `(|| ..)()`, and a name, `(h)(x)`, are read. The handler of
-    // another function in the reach is not this function's code.
+    // A Rust function that a field or a `static` holds, as `(ctx.save)(x)`: where
+    // the scan does not follow it (see [`held::kept`]), the code that it runs is not
+    // in the function. The handler of another function in the reach is not this
+    // function's code.
     let handler_spans: HashSet<(usize, usize, usize)> = s
         .handlers
         .values()
         .flatten()
         .map(|&(file, node)| span_of(file, node))
         .collect();
+    let mut places: HashMap<Span, Vec<N>> = HashMap::new();
     for (id, reached) in &s.function_reach {
         let own: HashSet<(usize, usize, usize)> = s.handlers[id]
             .iter()
             .map(|&(file, node)| span_of(file, node))
             .collect();
-        let first = reached
-            .iter()
-            .filter(|&&(file, _)| s.langs[file] == Lang::Rust)
-            .flat_map(|&(file, node)| {
+        let mut first = None;
+        for &(file, node) in reached.iter().filter(|at| s.langs[at.0] == Lang::Rust) {
+            let places = places.entry(span_of(file, node)).or_insert_with(|| {
                 node.walk()
-                    .filter_map(|call| {
-                        let callee = call.field("function")?;
-                        let inner = field_in_parentheses(callee)?;
-                        let mut up = call.parent();
-                        while let Some(p) = up.filter(|p| !p.same(node)) {
-                            let span = span_of(file, p);
-                            if handler_spans.contains(&span) && !own.contains(&span) {
-                                return None;
-                            }
-                            up = p.parent();
-                        }
-                        (call.kind() == "call_expression")
-                            .then(|| (s.name(file), call.first_line(), inner.text()))
+                    .filter(|&n| {
+                        not_followed.contains(&span_of(file, n))
+                            || matches!(s.kept(file, n), Some(None))
                     })
-                    .collect::<Vec<_>>()
-            })
-            .min();
-        if let Some((file, line, field)) = first {
+                    .collect()
+            });
+            for place in places.iter() {
+                let of_other = || {
+                    let mut up = place.parent();
+                    while let Some(p) = up.filter(|p| !p.same(node)) {
+                        let span = span_of(file, p);
+                        if handler_spans.contains(&span) && !own.contains(&span) {
+                            return true;
+                        }
+                        up = p.parent();
+                    }
+                    false
+                };
+                let why = match not_followed.contains(&span_of(file, *place)) {
+                    true => ("it uses", "of the library `worker_clients`, "),
+                    false => ("it calls the function that", "holds, "),
+                };
+                let at = (s.name(file), place.first_line(), place.text(), why);
+                if first.as_ref().is_none_or(|first| at < *first) && !of_other() {
+                    first = Some(at);
+                }
+            }
+        }
+        if let Some((file, line, place, (before, after))) = first {
+            let place = shortened(&squeeze(&place));
+            let why = format!("{before} `{place}` {after}which the scan does not follow");
             unread.push(Unread {
                 file: file.to_string(),
                 line,
                 id: Some(id.clone()),
-                why: format!(
-                    "it calls the function that `{}` holds, which the scan does not follow",
-                    shortened(&squeeze(&field))
-                ),
+                why,
             });
         }
     }
@@ -1249,7 +1331,7 @@ pub(crate) fn scan(
     for (file, &root) in s.roots.iter().enumerate() {
         let lang = s.langs[file];
         for (call, expression) in lang.engine_calls(root) {
-            if in_tests(call) {
+            if in_test_code(call) {
                 continue;
             }
             let (target, how) = s.resolve(file, expression);
@@ -1302,7 +1384,7 @@ pub(crate) fn scan(
                 line: call.first_line(),
                 target: Some(target.clone()),
                 how: "binding".to_string(),
-                text: text(call.field("function")),
+                text: text(callee(*call)),
                 functions: s.owners(file, *call),
             });
         }
@@ -1330,7 +1412,7 @@ pub(crate) fn scan(
     for (file, &root) in s.roots.iter().enumerate() {
         let lang = s.langs[file];
         for (marked, effect_type) in lang.markers(root) {
-            if in_tests(marked) {
+            if in_test_code(marked) {
                 continue;
             }
             let written = squeeze(&effect_type.text());
@@ -1394,7 +1476,7 @@ pub(crate) fn scan(
                 continue;
             }
             let args = lang.call_args(node);
-            if args.len() < 2 || in_tests(node) {
+            if args.len() < 2 || in_test_code(node) {
                 continue;
             }
             let first = lang.unwrap(Some(args[0])).ok_or_else(|| {
