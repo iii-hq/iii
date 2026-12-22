@@ -1648,8 +1648,9 @@ pub struct CallParts {
     pub not_own: Vec<String>,
     /// Of `calls`, the ones with a known caller function.
     pub called_by: Vec<Delivered>,
-    /// Its calls through an observer that do not count for it: the observer of another worker
-    /// (that worker says what it does), or one that calls a function of the target.
+    /// The calls through an observer that do not count for it: its call through the observer of
+    /// another worker (that worker says what it does), and the call of a function of the target
+    /// through an observer of the target, also when the engine sent it.
     pub delivered: Vec<Delivered>,
     /// The functions whose call a mock answered, once each.
     pub mocked: Vec<String>,
@@ -1683,7 +1684,7 @@ pub fn calls_of(
             let observing = call.observing.as_ref();
             let made = observing.is_some_and(|by| is_target(&by.worker, by.proof));
             if !made || own {
-                if sent {
+                if sent || made {
                     parts.delivered.push(Delivered {
                         function_id: call.function_id.clone(),
                         caller_function: call.caller.function_id.clone(),
@@ -2184,7 +2185,13 @@ mod tests {
                 by("audit::sink", "stock::on")
             ]
         );
-        assert_eq!(parts.delivered, [by("audit::sink", "stock::on")]);
+        assert_eq!(
+            parts.delivered,
+            [
+                by("orders::sink", "orders::hook"),
+                by("audit::sink", "stock::on")
+            ]
+        );
         assert!(reader.refusals().is_empty());
 
         // An observer of a connection that no token explains.
