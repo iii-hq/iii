@@ -20,7 +20,7 @@ use super::{
     ById, Departed, FnKey, Held, ObserverRegistry,
     lifecycle::{
         CaptureSet, Deliver, Flags, NewObserver, ObserveSpec, Observer, Observing, Policy,
-        Tombstone, Transition, capture_replacing, translate_legacy,
+        Transition, capture_replacing, translate_legacy,
     },
     owner::check_options,
 };
@@ -376,17 +376,7 @@ impl ObserverRegistry {
         // admin's dispose, a new connection of its worker replacing it) stays
         // disposed, whichever observer holds the id. A connection that heard
         // the disposal replays nothing more of it: the id is free for it.
-        if let Some(tombstone) = self.tombstones.get(request.id.as_str())
-            && tombstone.answers(worker.id, Instant::now())
-        {
-            let reason = ErrorBody::clone(&tombstone.reason);
-            drop(tombstone);
-            // Its replay answered, the connection has heard the disposal.
-            if let Some(mut tombstone) = self.tombstones.get_mut(request.id.as_str())
-                && tombstone.connection == worker.id
-            {
-                tombstone.heard = true;
-            }
+        if let Some(reason) = self.tombstones.answer(worker.id, &request.id) {
             self.notify(
                 worker.id,
                 Message::ObserveResult {
@@ -903,8 +893,7 @@ impl ObserverRegistry {
             // Its handle is disposed: a tombstone of this connection (an
             // observer the engine disposed while the worker was away)
             // answers no later `observe` of the id.
-            self.tombstones
-                .remove_if(id, |_, tombstone| tombstone.connection == connection);
+            self.tombstones.remove(connection, id);
             return;
         };
         if observer.observing_connection() != connection {
@@ -913,8 +902,7 @@ impl ObserverRegistry {
                 connection = %connection,
                 "unobserve from a connection that does not own the observer; ignoring"
             );
-            self.tombstones
-                .remove_if(id, |_, tombstone| tombstone.connection == connection);
+            self.tombstones.remove(connection, id);
             return;
         }
         // A tombstone answers a replay of an observer disposed while its worker
@@ -923,8 +911,7 @@ impl ObserverRegistry {
         // at once: a queue subscriber observing again under its stable id
         // finds its backlog.
         self.dispose_unobserved(&observer);
-        self.tombstones
-            .remove_if(id, |_, tombstone| tombstone.connection == connection);
+        self.tombstones.remove(connection, id);
     }
 
     /// The observing connection is gone: its observers are `suspended` for
@@ -1029,31 +1016,17 @@ impl ObserverRegistry {
         }
     }
 
-    /// Takes the tombstones that `connection` held while it was there (see
-    /// `tombstoned`) and returns those still in effect, with why: each
-    /// one's observer the engine disposed (or a `Reattach` gave it) within
-    /// `observers.observer_grace_ms`, unless the connection observes its id
-    /// again. Its work is in proportion to those tombstones.
+    /// A disposal may have been lost on disconnect. Keep its reason for
+    /// replay unless the worker already created another observer under the id.
     fn tombstones_in_effect(&self, connection: Uuid) -> Vec<(Arc<str>, Arc<ErrorBody>)> {
-        let Some((_, held)) = self.tombstoned.remove(&connection) else {
-            return Vec::new();
-        };
-        let now = Instant::now();
-        held.into_iter()
-            .filter(|(until, _)| *until > now)
-            .filter_map(|(until, id)| {
-                let reason = self
-                    .tombstones
-                    .get(&*id)
-                    .filter(|tombstone| {
-                        tombstone.connection == connection && tombstone.until == until
-                    })?
-                    .reason
-                    .clone();
+        self.tombstones
+            .take(connection)
+            .into_iter()
+            .filter_map(|(id, record)| {
                 let observed_again = self
                     .get(&id)
                     .is_some_and(|observer| observer.observing_connection() == connection);
-                (!observed_again).then_some((id, reason))
+                (!observed_again).then_some((id, record.reason))
             })
             .collect()
     }
@@ -1082,9 +1055,6 @@ impl ObserverRegistry {
     }
 
     fn end_grace(&self, connection: Uuid, departed: Departed) {
-        // A disposal that raced the close may have filed a tombstone after
-        // the close took them.
-        self.tombstoned.remove(&connection);
         for observer in self.observing_for(connection) {
             if observer.observing_connection() == connection
                 && !observer.with_flags(|flags| flags.observing_connected)
@@ -1096,18 +1066,13 @@ impl ObserverRegistry {
                 );
             }
         }
-        // Every observer the connection owned is disposed now, each with a
-        // tombstone: the ones just disposed and any disposed while it was
-        // away. With the ones disposed shortly before it closed, they make
-        // the record, which outlives a tombstone for a worker that comes
-        // back late.
-        let now = Instant::now();
+        // Keep both the answers saved at close and disposals during grace.
         let mut disposed = departed.disposed;
         disposed.extend(
             self.tombstones
-                .iter()
-                .filter(|tombstone| tombstone.connection == connection && tombstone.until > now)
-                .map(|tombstone| (tombstone.key().clone(), tombstone.reason.clone())),
+                .take(connection)
+                .into_iter()
+                .map(|(id, record)| (id, record.reason)),
         );
         self.remember_expired(connection, departed.token, disposed);
     }
@@ -1204,7 +1169,6 @@ impl ObserverRegistry {
                     observe_codes::FORBIDDEN,
                     format!("worker name '{name}' not allowed for the reconnected worker"),
                 );
-                self.note_tombstone_of(connection, &observer.id);
                 continue;
             }
             if let Some(session) = &new_connection.session {
@@ -1222,40 +1186,18 @@ impl ObserverRegistry {
                              for the reconnected worker"
                         ),
                     );
-                    self.note_tombstone_of(connection, &observer.id);
                     continue;
                 }
             }
             admitted.push(observer);
         }
-        let mut given = Vec::new();
-        for mut tombstone in self.tombstones.iter_mut() {
-            if tombstone.connection == previous {
-                tombstone.connection = connection;
-                tombstone.heard = false;
-                given.push((tombstone.until, tombstone.key().clone()));
-            }
+        // Disposals while away keep their original deadlines. Those saved
+        // at close get a new grace period in which to answer the replay.
+        for (id, record) in self.tombstones.take(previous) {
+            self.tombstones
+                .remember(connection, id, record.reason, record.until, false);
         }
-        // The observers disposed shortly before `previous` closed get their
-        // tombstones here, for the replay that follows.
-        let until = Instant::now() + Duration::from_millis(self.config().observer_grace_ms);
-        for (id, reason) in departed.disposed {
-            self.remember_tombstone(
-                id.clone(),
-                Tombstone {
-                    connection,
-                    reason,
-                    until,
-                    // `connection` heard nothing of these disposals.
-                    heard: false,
-                },
-            );
-            given.push((until, id));
-        }
-        // They go with this connection's own `Reattach` too.
-        given.sort_unstable_by_key(|(until, _)| *until);
-        self.tombstoned.remove(&previous);
-        self.note_tombstones(connection, given);
+        self.restore_disposals(connection, departed.disposed);
         let hook = new_connection.session.as_ref().and_then(|session| {
             let hook = session
                 .config
@@ -1279,7 +1221,6 @@ impl ObserverRegistry {
                         "observer registration denied by the registration hook for the \
                          reconnected worker",
                     );
-                    self.note_tombstone_of(connection, &observer.id);
                     continue;
                 }
             }
@@ -1314,22 +1255,7 @@ impl ObserverRegistry {
             return;
         };
         let count = expired.disposed.len();
-        let until = now + Duration::from_millis(self.config().observer_grace_ms);
-        let mut given = Vec::with_capacity(count);
-        for (id, reason) in expired.disposed {
-            self.remember_tombstone(
-                id.clone(),
-                Tombstone {
-                    connection,
-                    reason,
-                    until,
-                    // `connection` heard nothing of these disposals.
-                    heard: false,
-                },
-            );
-            given.push((until, id));
-        }
-        self.note_tombstones(connection, given);
+        self.restore_disposals(connection, expired.disposed);
         tracing::info!(
             previous = %previous,
             connection = %connection,
@@ -1338,19 +1264,12 @@ impl ObserverRegistry {
         );
     }
 
-    /// Files the tombstone that `connection` holds for `id`, if it holds
-    /// one (see [`Self::note_tombstones`]): that of an observer disposed as
-    /// its `Reattach` moved it, before the connection observes with it.
-    fn note_tombstone_of(&self, connection: Uuid, id: &str) {
-        let Some(tombstone) = self
-            .tombstones
-            .get(id)
-            .filter(|tombstone| tombstone.connection == connection)
-            .map(|tombstone| (tombstone.until, tombstone.key().clone()))
-        else {
-            return;
-        };
-        self.note_tombstones(connection, [tombstone]);
+    fn restore_disposals(&self, connection: Uuid, disposed: Vec<(Arc<str>, Arc<ErrorBody>)>) {
+        let until = Instant::now() + Duration::from_millis(self.config().observer_grace_ms);
+        for (id, reason) in disposed {
+            self.tombstones
+                .remember(connection, id, reason, until, false);
+        }
     }
 
     /// Live observers, in any state but `disposed`.
@@ -1500,7 +1419,7 @@ mod tests {
         }
 
         assert!(registry.get("refused").is_none());
-        assert!(registry.tombstones.get("refused").is_none());
+        assert!(registry.tombstones.get(worker.id, "refused").is_none());
         let held = registry.get("held").unwrap();
         assert_eq!(held.state(), ObserverState::Active);
         assert_eq!(held.observing_connection(), holder.id);
@@ -1518,6 +1437,84 @@ mod tests {
             }
         }
         received
+    }
+
+    /// A restart can reuse an id while the previous worker is still away.
+    /// Neither disposal may replace the other, including on a late return.
+    async fn replay_replaced_and_expired(late: bool) {
+        use crate::protocol::Message;
+
+        let engine = engine_with_functions();
+        let registry = &engine.observers;
+        let (original, _original_socket) = test_support::worker(&engine);
+        let (restart, _restart_socket) = test_support::worker(&engine);
+        let name = |id: &uuid::Uuid| {
+            engine.worker_registry.update_worker_metadata(
+                id,
+                "node".to_string(),
+                None,
+                Some("watcher".to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+        };
+        name(&original.id);
+        let mut request = test_support::request("shared", "test::src", "test::dst", None);
+        request.max_fires = Some(3);
+        test_support::observe_request(&engine, &original, request.clone()).await;
+        registry.connection_closed(original.id, original.reattach_token);
+        name(&restart.id);
+        test_support::observe_request(&engine, &restart, request.clone()).await;
+        let replacement = registry.get("shared").unwrap();
+        assert_eq!(replacement.observing_connection(), restart.id);
+        if late {
+            registry.grace_elapsed(original.id);
+        }
+
+        registry.connection_closed(restart.id, restart.reattach_token);
+        registry.dispose(&replacement, observe_codes::EXPIRED, "expired");
+        for (previous, expected, within_grace) in [
+            (&original, observe_codes::OBSERVER_DISCONNECTED, !late),
+            (&restart, observe_codes::EXPIRED, true),
+        ] {
+            let (back, mut socket) = test_support::worker(&engine);
+            let token = previous.reattach_token.to_string();
+            assert_eq!(
+                registry
+                    .reattach(&engine, previous.id, Some(&token), &back)
+                    .await,
+                within_grace
+            );
+            registry.observe(&engine, &back, request.clone()).await;
+            match received(&mut socket).as_slice() {
+                [
+                    Message::ObserveResult {
+                        state: ObserverState::Disposed,
+                        error: Some(reason),
+                        ..
+                    },
+                ] => assert_eq!(reason.code, expected),
+                other => panic!("expected disposal with {expected}, got {other:?}"),
+            }
+            assert!(
+                registry.get("shared").is_none(),
+                "replay created an observer"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn replacement_expiry_preserves_the_earlier_workers_disposal() {
+        replay_replaced_and_expired(false).await;
+    }
+
+    #[tokio::test]
+    async fn late_reattach_preserves_the_replacements_expiry() {
+        replay_replaced_and_expired(true).await;
     }
 
     /// A listing can take a reference before reattach and read its worker
@@ -1665,7 +1662,7 @@ mod tests {
             other => panic!("one refusal and nothing else, got {other:?}"),
         }
         assert!(registry.get("obs").is_none(), "disposed as it answered");
-        assert!(registry.tombstones.get("obs").is_none());
+        assert!(registry.tombstones.get(second.id, "obs").is_none());
         assert!(registry.observing_for(second.id).is_empty());
         registry.unobserve(second.id, "obs");
         assert!(received(&mut socket).is_empty(), "nothing answers it");
@@ -1706,8 +1703,7 @@ mod tests {
                 "the observer's expires_in_ms elapsed",
             );
             assert!(registry.get("obs").is_none());
-            let tombstone = registry.tombstones.get("obs").unwrap();
-            assert!(tombstone.connection == first.id && tombstone.heard);
+            assert!(registry.tombstones.get(first.id, "obs").unwrap().heard);
         }
 
         registry.connection_closed(first.id, first.reattach_token);
@@ -1734,7 +1730,7 @@ mod tests {
             ] => assert_eq!(error.code, observe_codes::EXPIRED),
             other => panic!("the disposal answers the replay, got {other:?}"),
         }
-        assert!(registry.tombstones.get("obs").unwrap().heard);
+        assert!(registry.tombstones.get(second.id, "obs").unwrap().heard);
     }
 
     /// A connection whose only observer the engine disposed holds no
@@ -1806,7 +1802,9 @@ mod tests {
 
         assert!(registry.departed.is_empty());
         assert!(
-            registry.tombstoned.len() == 1 && registry.tombstoned.contains_key(&third.id),
+            registry.tombstones.get(third.id, "obs").is_some()
+                && registry.tombstones.get(second.id, "obs").is_none()
+                && registry.tombstones.get(first.id, "obs").is_none(),
             "only the live connection given a tombstone is marked"
         );
     }
@@ -1839,16 +1837,11 @@ mod tests {
                 observe_codes::MAX_FIRES,
                 "the observer fired 1 times, its max_fires",
             );
+            let until = registry.tombstones.get(first.id, "obs").unwrap().until;
             registry.set_config(long.clone());
             registry.connection_closed(first.id, first.reattach_token);
             tokio::time::sleep(Duration::from_millis(150)).await;
-            assert!(
-                registry
-                    .tombstones
-                    .get("obs")
-                    .is_some_and(|tombstone| tombstone.until <= Instant::now()),
-                "the tombstone expired"
-            );
+            assert!(until <= Instant::now(), "the original tombstone expired");
             if late {
                 registry.grace_elapsed(first.id);
                 assert!(registry.expired.contains_key(&first.id));
@@ -1895,12 +1888,12 @@ mod tests {
                 .reattach(&engine, first.id, Some(&token), &second)
                 .await
         );
-        assert!(registry.tombstoned.is_empty(), "no tombstone moved");
+        assert!(registry.tombstones.is_empty(), "no tombstone moved");
         registry.unobserve(second.id, "obs");
         assert!(registry.get("obs").is_none());
         registry.connection_closed(second.id, second.reattach_token);
         assert!(registry.departed.is_empty());
-        assert!(registry.tombstoned.is_empty());
+        assert!(registry.tombstones.is_empty());
     }
 
     /// A replayed `observe` racing a failure of its observer is answered in
@@ -2078,12 +2071,7 @@ mod tests {
                 .reattach(&engine, first.id, Some("not-the-token"), &intruder)
                 .await
         );
-        assert!(
-            registry
-                .tombstones
-                .get("obs")
-                .is_none_or(|t| t.connection != intruder.id)
-        );
+        assert!(registry.tombstones.get(intruder.id, "obs").is_none());
 
         let (second, _second_socket) = test_support::worker(&engine);
         let token = first.reattach_token.to_string();
@@ -2098,8 +2086,7 @@ mod tests {
             registry.get("obs").is_none(),
             "the replay did not create it"
         );
-        let tombstone = registry.tombstones.get("obs").unwrap();
-        assert_eq!(tombstone.connection, second.id);
+        let tombstone = registry.tombstones.get(second.id, "obs").unwrap();
         assert_eq!(tombstone.reason.code, observe_codes::OBSERVER_DISCONNECTED);
     }
 

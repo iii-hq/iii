@@ -1,0 +1,175 @@
+// Copyright Motia LLC and/or licensed to Motia LLC under one or more
+// contributor license agreements. Licensed under the Elastic License 2.0;
+// you may not use this file except in compliance with the Elastic License 2.0.
+// This software is patent protected. We welcome discussions - reach out at team@iii.dev
+// See LICENSE and PATENTS files for details.
+
+//! Disposal records for replay. An observer id is unique among live observers,
+//! but a restart may reuse it while an earlier connection still needs its answer.
+
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+use uuid::Uuid;
+
+use super::{ByConnection, lifecycle::lock};
+use crate::protocol::ErrorBody;
+
+const MAX_TOMBSTONES: usize = 10_000;
+
+#[derive(Clone)]
+pub(super) struct Tombstone {
+    pub reason: Arc<ErrorBody>,
+    pub until: Instant,
+    /// Once answered, the connection can reuse this id (decision 56).
+    /// Reattach clears this flag in case the last answer was lost.
+    pub heard: bool,
+}
+
+type Expiry = (Instant, Uuid, Arc<str>);
+
+/// The connection index serves both replay and disconnect. Writes take the
+/// expiry lock first and hold at most one connection shard at a time. Replay
+/// only needs its own shard. Each retained answer has one expiry entry.
+#[derive(Default)]
+pub(super) struct Tombstones {
+    by_connection: ByConnection<HashMap<Arc<str>, Tombstone>>,
+    expiry: Mutex<BTreeSet<Expiry>>,
+}
+
+impl Tombstones {
+    pub fn remember(
+        &self,
+        connection: Uuid,
+        id: Arc<str>,
+        reason: Arc<ErrorBody>,
+        until: Instant,
+        heard: bool,
+    ) {
+        let mut expiry = lock(&self.expiry);
+        let old = self.by_connection.entry(connection).or_default().insert(
+            id.clone(),
+            Tombstone {
+                reason,
+                until,
+                heard,
+            },
+        );
+        if let Some(old) = old {
+            expiry.remove(&(old.until, connection, id.clone()));
+        }
+        expiry.insert((until, connection, id));
+        let now = Instant::now();
+        while let Some((deadline, _, _)) = expiry.first() {
+            if *deadline > now && expiry.len() <= MAX_TOMBSTONES {
+                break;
+            }
+            let (_, owner, id) = expiry.pop_first().unwrap();
+            self.by_connection.remove_if_mut(&owner, |_, records| {
+                records.remove(&id);
+                records.is_empty()
+            });
+        }
+    }
+
+    /// Consume the answer once, under the same lock as the lookup.
+    pub fn answer(&self, connection: Uuid, id: &str) -> Option<ErrorBody> {
+        let mut records = self.by_connection.get_mut(&connection)?;
+        let record = records.get_mut(id)?;
+        if record.heard || record.until <= Instant::now() {
+            return None;
+        }
+        record.heard = true;
+        Some((*record.reason).clone())
+    }
+
+    pub fn remove(&self, connection: Uuid, id: &str) {
+        let mut expiry = lock(&self.expiry);
+        self.by_connection.remove_if_mut(&connection, |_, records| {
+            if let Some((id, record)) = records.remove_entry(id) {
+                expiry.remove(&(record.until, connection, id));
+            }
+            records.is_empty()
+        });
+    }
+
+    /// Move the connection's unexpired records out together. At disconnect
+    /// they go into its grace record. Disposals during grace follow them on
+    /// reattach or when grace ends.
+    pub fn take(&self, connection: Uuid) -> HashMap<Arc<str>, Tombstone> {
+        let mut expiry = lock(&self.expiry);
+        let Some((_, mut records)) = self.by_connection.remove(&connection) else {
+            return HashMap::new();
+        };
+        let now = Instant::now();
+        records.retain(|id, record| {
+            expiry.remove(&(record.until, connection, id.clone()));
+            record.until > now
+        });
+        records
+    }
+
+    #[cfg(test)]
+    pub fn get(&self, connection: Uuid, id: &str) -> Option<Tombstone> {
+        self.by_connection.get(&connection)?.get(id).cloned()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.by_connection.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::protocol::observe_codes;
+
+    #[test]
+    fn removal_and_expiry_are_local_to_one_connection() {
+        let records = Tombstones::default();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let reason = Arc::new(ErrorBody::new(observe_codes::EXPIRED, "expired"));
+        let until = Instant::now() + Duration::from_secs(60);
+        for owner in [first, second] {
+            records.remember(owner, Arc::from("watch"), reason.clone(), until, false);
+        }
+        records.remove(first, "watch");
+        assert!(records.answer(first, "watch").is_none());
+        records.remember(first, Arc::from("watch"), reason, Instant::now(), false);
+        assert!(records.take(first).is_empty());
+        assert_eq!(
+            records.answer(second, "watch").unwrap().code,
+            observe_codes::EXPIRED
+        );
+        assert!(records.answer(second, "watch").is_none());
+    }
+
+    #[test]
+    fn the_limit_counts_disposals_even_when_every_worker_reuses_one_id() {
+        let records = Tombstones::default();
+        let oldest = Uuid::new_v4();
+        let reason = Arc::new(ErrorBody::new(observe_codes::EXPIRED, "expired"));
+        let until = Instant::now() + Duration::from_secs(60);
+        records.remember(oldest, Arc::from("watch"), reason.clone(), until, false);
+        let later = until + Duration::from_secs(60);
+        for _ in 0..MAX_TOMBSTONES {
+            records.remember(
+                Uuid::new_v4(),
+                Arc::from("watch"),
+                reason.clone(),
+                later,
+                false,
+            );
+        }
+        assert!(records.get(oldest, "watch").is_none());
+        assert_eq!(records.by_connection.len(), MAX_TOMBSTONES);
+        assert_eq!(lock(&records.expiry).len(), MAX_TOMBSTONES);
+    }
+}

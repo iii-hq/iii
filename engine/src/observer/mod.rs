@@ -33,6 +33,7 @@ mod lifecycle;
 mod owner;
 mod persistent;
 mod registry;
+mod tombstones;
 
 use std::{
     collections::HashSet,
@@ -341,17 +342,9 @@ pub struct ObserverRegistry {
     evaluator_capacity: std::sync::atomic::AtomicUsize,
     /// The evaluator queue's byte budget.
     evaluator_bytes: std::sync::atomic::AtomicUsize,
-    /// Recently disposed observers, by id: a replay from the same worker
-    /// learns the disposal instead of re-creating the observer.
-    tombstones: DashMap<Arc<str>, lifecycle::Tombstone>,
-    /// Tombstones by expiry, oldest first.
-    tombstone_order: Mutex<std::collections::VecDeque<(std::time::Instant, Arc<str>)>>,
-    /// Tombstones of each connected worker's connection, oldest first, by
-    /// expiry: the engine's disposals of its observers, and the tombstones
-    /// its `Reattach` gave it. Its close keeps those still in effect in its
-    /// `departed` record (see [`Departed::disposed`]), even with no observer
-    /// left.
-    tombstoned: ByConnection<std::collections::VecDeque<(std::time::Instant, Arc<str>)>>,
+    /// A replay belongs to the observing connection, even after another
+    /// connection has reused the observer id.
+    tombstones: tombstones::Tombstones,
     /// Observing connections whose grace period ended, by connection: a
     /// late `Reattach` learns their observers are disposed.
     expired: DashMap<Uuid, lifecycle::Expired>,
@@ -414,9 +407,7 @@ impl ObserverRegistry {
             queue_budget: Arc::new(dispatch::QueueBudget::default()),
             evaluator_capacity: std::sync::atomic::AtomicUsize::new(dispatch::EVALUATOR_QUEUE),
             evaluator_bytes: std::sync::atomic::AtomicUsize::new(dispatch::EVALUATOR_BYTES),
-            tombstones: DashMap::new(),
-            tombstone_order: Mutex::new(std::collections::VecDeque::new()),
-            tombstoned: ByConnection::default(),
+            tombstones: tombstones::Tombstones::default(),
             expired: DashMap::new(),
             expired_order: Mutex::new(lifecycle::ExpiredOrder::default()),
             standing: Mutex::new(Vec::new()),
