@@ -277,7 +277,7 @@ The door runs only a payload that a trusted key signed for its role (`jail`: `ii
 | The grade `proven` | Reserved. A tier that requires it admits no function. |
 | The engine does not verify that a declaration is true. | An unsealed worker's effects are its own assertion. |
 | The built-in tier `read-only` protects from mistakes of the author, not from a crafted parameter. | It admits a function with the type `Read<Orders>` at `declared`, whatever its SQL does. When the function puts a parameter in the text of its SQL, a caller under `read-only` can make it write. A seal does not stop it: the connection to the database is declared. |
-| No tier and no seal reads the SQL that a function sends to a database. | The protection comes from the database: a login that can only read, or a read-only transaction. `database::query` of the `database` worker does this: a statement that writes fails. |
+| No tier and no seal reads the SQL that a function sends to a database. | The protection comes from the database: a login that can only read, or a read-only transaction. `database::query` of the `database` worker asks the database to run each statement as read-only. For a hard guarantee, give the connection a login that can only read. |
 
 ### Engine-hosted functions
 
