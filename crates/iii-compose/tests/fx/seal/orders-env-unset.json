@@ -1,26 +1,79 @@
 {
-  "about": "An unset key with no default is a diagnostic; the recorded host is not a fallback.",
+  "about": "An unset key with no default is left out, for all its functions; the recorded host is not a fallback.",
   "interface_file": "../orders/interface.json",
   "expected": {
-    "diagnostics": [
-      {
-        "code": "key_unset",
-        "function": "orders::fulfil",
-        "item": 2,
-        "effect": "orders:CARRIER_URL",
-        "key": {
-          "env": "CARRIER_URL"
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        },
+        {
+          "host": "api.fiscal.example",
+          "port": 443
+        },
+        {
+          "host": "api.shipfast.example",
+          "port": 443
+        },
+        {
+          "host": "cache.orders.internal",
+          "port": 6379
+        },
+        {
+          "host": "pg.orders.internal",
+          "port": 5432
+        },
+        {
+          "host": "sftp.partner.example",
+          "port": 22
+        },
+        {
+          "host": "sms.gateway.example",
+          "port": 443
+        },
+        {
+          "host": "smtp.mail.example",
+          "port": 587
         }
-      },
-      {
-        "code": "key_unset",
-        "function": "orders::ship",
-        "item": 0,
-        "effect": "orders:CARRIER_URL",
-        "key": {
-          "env": "CARRIER_URL"
+      ],
+      "left_out": [
+        {
+          "effect": "orders:CARRIER_URL",
+          "functions": [
+            "orders::fulfil",
+            "orders::ship"
+          ],
+          "key": {
+            "env": "CARRIER_URL"
+          },
+          "reason": "env CARRIER_URL is not set, and the type has no default",
+          "to_open": "set it in environment to one address (a URL or host:port) off this host, whose port is not a listener port of the engine"
         }
-      }
-    ]
+      ],
+      "mounts": [
+        {
+          "host_path": "/work/data/drafts",
+          "guest_path": "/work/data/drafts",
+          "kind": "directory",
+          "read_only": false
+        },
+        {
+          "host_path": "/work/data/export.csv",
+          "guest_path": "/work/data/export.csv",
+          "kind": "file",
+          "read_only": false
+        },
+        {
+          "host_path": "/work/data/health.log",
+          "guest_path": "/work/data/health.log",
+          "kind": "file",
+          "read_only": false
+        }
+      ],
+      "digest": "sha256:56faf53c5166a167ac16f9e03b2281d0ad6fdcee31a5a912d9f5d8be85d17c27",
+      "source": "interface",
+      "notes": []
+    }
   }
 }

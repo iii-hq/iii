@@ -103,6 +103,12 @@ impl Case {
             .unwrap_or_default()
     }
 
+    fn listener_ports(&self) -> Vec<u16> {
+        self.field("listener_ports")
+            .map(|ports| serde_json::from_value(ports.clone()).expect("listener_ports"))
+            .unwrap_or_default()
+    }
+
     fn engine(&self) -> SealDestination {
         serde_json::from_value(
             self.field("engine")
@@ -139,6 +145,7 @@ impl Case {
             .map(str::to_string);
         let engine = self.engine();
         let protected = self.protected();
+        let listener_ports = self.listener_ports();
         let input = SealInput {
             interface: match &interface {
                 Interface::Absent => InterfaceSource::Absent,
@@ -156,6 +163,7 @@ impl Case {
                 home: home.as_deref(),
             },
             engine: &engine,
+            listener_ports: &listener_ports,
             library,
             protected: &protected,
         };
@@ -215,15 +223,55 @@ fn bless(case: &Case, actual: &Value) -> bool {
     true
 }
 
+/// `actual` without the hosts and paths that the author wrote in the type. Only a place left out
+/// that has no key shows one, and it is in `interface.json` as it is shown.
+fn without_fixed_places(actual: &Value, case: &Case) -> Value {
+    let mut rest = actual.clone();
+    let left_out = rest.pointer_mut("/seal/left_out");
+    for item in left_out.and_then(Value::as_array_mut).into_iter().flatten() {
+        let item = item.as_object_mut().expect("a place left out");
+        if item.contains_key("key") {
+            continue;
+        }
+        let (field, wrote): (_, &[&str]) = if item.contains_key("path") {
+            ("path", &["file", "folder"])
+        } else {
+            ("host", &["host"])
+        };
+        let shown = item.remove(field).expect("a fixed place names itself");
+        let effects = case.fixture["interface"]["functions"]
+            .as_array()
+            .expect("functions")
+            .iter()
+            .flat_map(|function| function["effects"].as_array().expect("effects"));
+        assert!(
+            effects
+                .filter(|effect| effect["name"] == item["effect"])
+                .any(|effect| wrote.iter().any(|name| effect["place"][*name] == shown)),
+            "{}: {shown} is not a place of the type",
+            case.name
+        );
+        let reason = item["reason"].as_str().expect("reason");
+        let shown = match field {
+            "path" => format!("{:?}", shown.as_str().expect("path")),
+            _ => shown.as_str().expect("host").to_string(),
+        };
+        assert!(reason.contains(&shown), "{}: {reason}", case.name);
+        item["reason"] = json!(reason.replace(&shown, "…"));
+    }
+    rest
+}
+
 #[test]
 fn every_fixture_compiles_to_its_expected_seal_or_diagnostics() {
     let mut failed = Vec::new();
     for case in cases() {
         let document = case.document();
         let (actual, _) = case.compile(document.as_ref(), &case.library());
+        let rest = without_fixed_places(&actual, &case);
         assert!(
-            !actual.to_string().to_lowercase().contains("canary"),
-            "{}: a value reached the output: {actual}",
+            !rest.to_string().to_lowercase().contains("canary"),
+            "{}: a value reached the output: {rest}",
             case.name
         );
         if actual != case.fixture["expected"] && !bless(&case, &actual) {
@@ -310,4 +358,121 @@ fn every_fixture_is_independent_of_input_order() {
         }
         assert_eq!(actual, expected, "{}", case.name);
     }
+}
+/// `document` with the index of each item in its effect name, so no two items share one.
+fn numbered(mut document: Value) -> Value {
+    for function in document["functions"].as_array_mut().expect("functions") {
+        for (index, item) in function["effects"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if let Some(name) = item["name"].as_str() {
+                item["name"] = json!(format!("{name} {index}"));
+            }
+        }
+    }
+    document
+}
+
+/// `document` with each item whose key has one `*` as an item for each entry of the map in
+/// `config`, with the key of that entry.
+fn entry_by_entry(mut document: Value, config: &Value) -> Value {
+    for function in document["functions"].as_array_mut().expect("functions") {
+        let Some(items) = function["effects"].as_array_mut() else {
+            continue;
+        };
+        *items = std::mem::take(items)
+            .into_iter()
+            .flat_map(|item| {
+                let key = item["place"]["config"].as_str().unwrap_or_default();
+                let Some((map, rest)) = key.split_once(".*.") else {
+                    return vec![item];
+                };
+                let map = config.pointer(&format!("/{}", map.replace('.', "/")));
+                map.and_then(Value::as_object)
+                    .into_iter()
+                    .flatten()
+                    .map(|(name, _)| {
+                        let mut item = item.clone();
+                        item["place"]["config"] = json!(key.replacen('*', name, 1));
+                        assert!(!rest.contains('*'), "one `*` a key in the fixtures");
+                        item
+                    })
+                    .collect()
+            })
+            .collect();
+    }
+    document
+}
+
+/// A key with `*` gives the seal of its entries written one by one: nothing more is open.
+#[test]
+fn a_key_with_each_is_the_seal_of_its_entries() {
+    let mut checked = 0;
+    for case in cases() {
+        let Some(document) = case.document() else {
+            continue;
+        };
+        if !document.to_string().contains(".*.") || case.fixture["expected"]["seal"].is_null() {
+            continue;
+        }
+        let config = case.field("config").cloned().unwrap_or(json!({}));
+        let one_by_one = entry_by_entry(document.clone(), &config);
+        assert_ne!(one_by_one, document, "{}", case.name);
+        let (with, _) = case.compile(Some(&document), &case.library());
+        let (without, _) = case.compile(Some(&one_by_one), &case.library());
+        assert_eq!(with, without, "{}", case.name);
+        checked += 1;
+    }
+    assert!(checked >= 1, "no fixture has a key with `*`");
+}
+
+/// A place left out opens nothing and changes no other grant: the seal is the one of the same
+/// interface without that item.
+#[test]
+fn a_seal_with_places_left_out_is_the_seal_without_those_items() {
+    let mut checked = 0;
+    for case in cases() {
+        let Some(document) = case.document() else {
+            continue;
+        };
+        let config = case.field("config").cloned().unwrap_or(json!({}));
+        let mut document = entry_by_entry(numbered(document), &config);
+        let (with, _) = case.compile(Some(&document), &case.library());
+        let left_out = match with["seal"]["left_out"].as_array() {
+            Some(left_out) => left_out.clone(),
+            None => continue,
+        };
+        for function in document["functions"].as_array_mut().expect("functions") {
+            let id = function["id"].clone();
+            let Some(items) = function["effects"].as_array_mut() else {
+                continue;
+            };
+            items.retain(|item| {
+                !left_out.iter().any(|place| {
+                    let key = ["env", "config"].iter().find_map(|what| {
+                        let key = item["place"][what].as_str()?;
+                        Some(json!({ *what: key }))
+                    });
+                    place["effect"] == item["name"]
+                        && place.get("key") == key.as_ref()
+                        && place["functions"]
+                            .as_array()
+                            .expect("functions")
+                            .contains(&id)
+                })
+            });
+        }
+        let (without, _) = case.compile(Some(&document), &case.library());
+        let mut expected = with.clone();
+        expected["seal"]
+            .as_object_mut()
+            .expect("seal")
+            .remove("left_out");
+        assert_eq!(without, expected, "{}", case.name);
+        checked += 1;
+    }
+    assert!(checked >= 12, "only {checked} fixtures leave a place out");
 }

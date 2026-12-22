@@ -15,7 +15,7 @@ use std::path::Path;
 
 use iii_sandbox_contract::{ContentDigest, SealLimits, WorkerMount, sealed_engine_destination};
 
-use super::checks::{self, LIBRARY, NEEDS_VM, NOT_COMPILED, Refusal};
+use super::checks::{self, LIBRARY, MAX_LISTED, NEEDS_VM, NOT_COMPILED, Refusal};
 use super::{CompiledSeal, InterfaceSource, PathBase, Provenance, SealInput, compile, protect};
 use crate::config::{ComposeFile, Container, FxStale, WorkerSource};
 use crate::fx::start::{Compared, compare_bytes};
@@ -39,7 +39,8 @@ pub struct StartInput<'a> {
     pub package: &'a Result<ContentDigest, String>,
     /// The port of the engine's sealed listener on host loopback.
     pub sealed_port: NonZeroU16,
-    /// Every other listener port of the engine: never granted.
+    /// Every other listener port of the engine: never granted. A default there, its key not set,
+    /// is left out of the seal; any other address there refuses the start.
     pub listener_ports: &'a [u16],
     /// What the worker would mount of `worker-clients` in a VM.
     pub library: &'a [WorkerMount],
@@ -118,6 +119,7 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
             home,
         },
         engine: &engine,
+        listener_ports: input.listener_ports,
         library,
         protected: &protected_text,
     })
@@ -125,6 +127,7 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
     checks::mount_set(&seal.mounts, &input.limits)?;
     checks::network_limits(&seal.network)?;
     checks::operator_plane(&seal.network, &seal.sources, &engine, input.listener_ports)?;
+    protect::check_exist(&seal.mounts, &seal.paths)?;
     protect::check_grants(&seal.mounts, &protected)?;
     Ok(seal)
 }
@@ -177,8 +180,17 @@ fn provenance(
     }
 }
 
+/// The first [`MAX_LISTED`] problems, then a count of the others: one key with `*` can give one
+/// for each entry.
 fn compile_refusal(diagnostics: Vec<super::SealDiagnostic>) -> Refusal {
-    let lines: Vec<String> = diagnostics.iter().map(ToString::to_string).collect();
+    let mut lines: Vec<String> = diagnostics
+        .iter()
+        .take(MAX_LISTED)
+        .map(ToString::to_string)
+        .collect();
+    if diagnostics.len() > MAX_LISTED {
+        lines.push(format!("and {} more", diagnostics.len() - MAX_LISTED));
+    }
     Refusal::new(NOT_COMPILED, lines.join("; "))
 }
 
@@ -189,6 +201,7 @@ mod tests {
 
     use super::*;
     use crate::fx::seal::checks::{MOUNT_SET, OPERATOR_PLANE, WRITABLE_FOLDER};
+    use crate::fx::seal::{KeyRef, LeftOut, left_out};
 
     struct Project {
         _root: tempfile::TempDir,
@@ -302,30 +315,1018 @@ mod tests {
         assert!(!refused.reason.contains("allowloop"), "{refused:?}");
     }
 
-    /// A typed worker: a key that is not set takes the default of its type, and the refusal
-    /// says so.
+    fn hosts(seal: &CompiledSeal) -> Vec<(String, u16)> {
+        seal.network
+            .iter()
+            .map(|d| (d.host.as_str().to_string(), d.port.get()))
+            .collect()
+    }
+
+    fn engine_grant() -> (String, u16) {
+        (SEALED_ENGINE_GATEWAY.to_string(), 50_001)
+    }
+
+    fn connect(place: serde_json::Value) -> serde_json::Value {
+        json!({"kind": "connect", "name": "api:upstream", "place": place})
+    }
+
+    const TYPED: &str = "{worker: path://./api, fx: {sealed: true, stale: ignore}}";
+
+    /// A typed worker: a loopback address that only the type's default of an unset key gives is
+    /// not in the seal, and the start goes on. The seal is the one of a worker with no such effect.
     #[test]
-    fn a_loopback_default_of_an_unset_key_is_refused_by_name() {
-        let interface = effects(json!([{
-            "kind": "connect",
-            "name": "api:upstream",
-            "place": {"env": "UPSTREAM", "default": "http://localhost:8080"}
-        }]));
-        let project = setup(
-            Some(interface),
-            "{worker: path://./api, fx: {sealed: true, stale: ignore}}",
+    fn a_loopback_default_of_an_unset_key_is_left_out_and_the_start_goes_on() {
+        let place = json!({"env": "UPSTREAM", "default": "http://localhost:8080"});
+        let project = setup(Some(effects(json!([connect(place)]))), TYPED);
+        let closed = seal(&project, &[], &[]).unwrap();
+        assert_eq!(hosts(&closed), [engine_grant()]);
+        let none = setup(Some(effects(json!([]))), TYPED);
+        assert_eq!(closed.digest, seal(&none, &[], &[]).unwrap().digest);
+        // Set to an address off the host, the key gives a seal with it.
+        let open = seal(&project, &[("UPSTREAM", "http://api.example.com")], &[]).unwrap();
+        assert_eq!(
+            hosts(&open),
+            [engine_grant(), ("api.example.com".to_string(), 80)]
         );
-        let refused = seal(&project, &[], &[]).unwrap_err();
+        // Set to the same address, the operator chose it: refused, by name.
+        let env = [("UPSTREAM", "http://localhost:8080")];
+        let refused = seal(&project, &env, &[]).unwrap_err();
         assert_eq!(refused.code, OPERATOR_PLANE, "{refused:?}");
         assert!(
-            refused.reason.contains(
-                "localhost:8080 from the default of env UPSTREAM (not set) in interface.json, \
-                 api::f item 0 (the host's loopback)"
+            refused
+                .reason
+                .contains("localhost:8080 from env UPSTREAM (the host's loopback)"),
+            "{refused:?}"
+        );
+    }
+
+    /// The seal of `api` whose configuration is `config`, of which `grant` is not stored.
+    fn seal_of_config(
+        project: &Project,
+        config: serde_json::Value,
+        grant: serde_json::Value,
+    ) -> Result<CompiledSeal, Refusal> {
+        seal_for_start(&StartInput {
+            file: &project.file,
+            key: "api",
+            container: &project.file.containers["api"],
+            user_env: &BTreeMap::new(),
+            home: None,
+            config: &config,
+            grant_config: &grant,
+            package: &Err("no package".into()),
+            sealed_port: NonZeroU16::new(50_001).unwrap(),
+            listener_ports: &[49_134],
+            library: &[],
+            limits: SealLimits {
+                files: None,
+                folders: None,
+                mixed: true,
+                writable_folders: true,
+            },
+            own_state: &protect::OwnState::default(),
+        })
+    }
+
+    /// Every address of the operator plane is left out when only an unset key's default gives it,
+    /// IPv6 loopback included, and refused when the operator sets the key to it.
+    #[test]
+    fn each_operator_plane_default_is_left_out_and_each_operator_value_is_refused() {
+        for (address, host, port, reason) in [
+            ("localhost:5672", "localhost", 5672, "the host's loopback"),
+            (
+                "amqp://LOCALHOST:5672",
+                "localhost",
+                5672,
+                "the host's loopback",
+            ),
+            (
+                "db.localhost:5432",
+                "db.localhost",
+                5432,
+                "the host's loopback",
+            ),
+            (
+                "redis://127.0.0.1:6379",
+                "127.0.0.1",
+                6379,
+                "the host's loopback",
+            ),
+            ("redis://[::1]:6379", "::1", 6379, "the host's loopback"),
+            (
+                "redis://[::ffff:127.0.0.1]:6379",
+                "::ffff:127.0.0.1",
+                6379,
+                "the host's loopback",
+            ),
+            (
+                "http://0.0.0.0:80",
+                "0.0.0.0",
+                80,
+                "an unspecified address, which reaches the host",
+            ),
+            (
+                "http://100.96.0.1:6379",
+                SEALED_ENGINE_GATEWAY,
+                6379,
+                "the engine gateway of a sealed guest",
+            ),
+            // A listener port of the engine on another host: the name can be this host.
+            (
+                "ws://engine.example.com:49134",
+                "engine.example.com",
+                49_134,
+                "a listener port of the engine",
+            ),
+        ] {
+            let place = json!({"env": "UPSTREAM", "default": address});
+            let project = setup(Some(effects(json!([connect(place)]))), TYPED);
+            let closed = seal(&project, &[], &[]).unwrap_or_else(|r| panic!("{address}: {r:?}"));
+            assert_eq!(hosts(&closed), [engine_grant()], "{address}");
+            assert!(closed.sources.is_empty(), "{address}");
+            let [left_out] = &closed.left_out[..] else {
+                panic!("{address}: {:?}", closed.left_out);
+            };
+            assert_eq!(
+                (left_out.host.as_deref(), left_out.port),
+                (Some(host), Some(port)),
+                "{address}"
+            );
+            assert_eq!(left_out.key, Some(KeyRef::Env("UPSTREAM".into())));
+            assert!(left_out.reason.contains(reason), "{address}: {left_out:?}");
+            let refused = seal(&project, &[("UPSTREAM", address)], &[]).unwrap_err();
+            let ipv6 = host.contains(':');
+            let code = if ipv6 {
+                checks::NETWORK_LIMIT
+            } else {
+                OPERATOR_PLANE
+            };
+            assert_eq!(refused.code, code, "{address}: {refused:?}");
+        }
+    }
+
+    /// Only the operator plane is left out: a default off the host is granted, and one that no
+    /// sealed worker reaches (IPv6) is refused as before.
+    #[test]
+    fn a_default_off_the_operator_plane_is_as_before() {
+        let project = |default: &str| {
+            let place = json!({"env": "UPSTREAM", "default": default});
+            setup(Some(effects(json!([connect(place)]))), TYPED)
+        };
+        let open = seal(&project("redis://cache.internal:6379"), &[], &[]).unwrap();
+        assert_eq!(
+            hosts(&open),
+            [engine_grant(), ("cache.internal".to_string(), 6379)]
+        );
+        assert!(open.left_out.is_empty());
+        let refused = seal(&project("redis://[2001:db8::1]:6379"), &[], &[]).unwrap_err();
+        assert_eq!(refused.code, checks::NETWORK_LIMIT, "{refused:?}");
+    }
+
+    /// A default that is the engine's sealed listener itself changes nothing: the engine's grant
+    /// is never left out.
+    #[test]
+    fn a_default_of_the_sealed_listener_keeps_the_engine_grant() {
+        let place = json!({"env": "ENGINE", "default": "ws://100.96.0.1:50001"});
+        let project = setup(Some(effects(json!([connect(place)]))), TYPED);
+        let seal = seal(&project, &[], &[]).unwrap();
+        assert_eq!(hosts(&seal), [engine_grant()]);
+        assert!(seal.left_out.is_empty());
+    }
+
+    /// The refusal stays for an address that a default and also the operator, or the type itself,
+    /// give. It names every source, and no address that is only a default.
+    #[test]
+    fn an_address_with_another_source_than_a_default_stays_refused() {
+        let default = |key: &str| json!({"env": key, "default": "http://localhost:8080"});
+        let other = connect(json!({"env": "OTHER", "default": "redis://localhost:6379"}));
+        let operator = connect(json!({"env": "SET"}));
+        let project = setup(
+            Some(effects(json!([
+                connect(default("UPSTREAM")),
+                operator,
+                other
+            ]))),
+            TYPED,
+        );
+        let refused = seal(&project, &[("SET", "localhost:8080")], &[]).unwrap_err();
+        assert_eq!(refused.code, OPERATOR_PLANE, "{refused:?}");
+        assert!(
+            refused.reason.starts_with(
+                "1 destination(s) of the seal reach the engine or the host's loopback: \
+                 localhost:8080 from env SET, the default of env UPSTREAM (not set) in \
+                 interface.json, api::f item 0 (the host's loopback). "
             ),
             "{refused:?}"
         );
-        // Set to an address off the host, the key gives a seal.
-        seal(&project, &[("UPSTREAM", "http://api.example.com")], &[]).unwrap();
+        let fixed = connect(json!({"host": "localhost", "port": 8080}));
+        let project = setup(
+            Some(effects(json!([connect(default("UPSTREAM")), fixed]))),
+            TYPED,
+        );
+        let refused = seal(&project, &[], &[]).unwrap_err();
+        assert_eq!(refused.code, OPERATOR_PLANE, "{refused:?}");
+        assert!(refused.reason.contains("api::f item 1"), "{refused:?}");
+    }
+
+    /// A file or a folder that does not exist yet refuses the start, and the refusal says what
+    /// the operator does: the path when the author wrote it, never a value of the operator.
+    #[test]
+    fn a_grant_that_does_not_exist_says_how_to_make_it() {
+        let write =
+            |place: serde_json::Value| json!({"kind": "write", "name": "api:Db", "place": place});
+        let keyed = |field: &str, default: &str| {
+            write(json!({field: default, "config": "db.path", "default": default}))
+        };
+        let on = "{worker: path://./api, fx: {sealed: true, stale: ignore}, \
+                  config_override: {db: {path: data/CANARY}}}";
+        let open = SealLimits {
+            files: None,
+            folders: None,
+            mixed: true,
+            writable_folders: true,
+        };
+        for (item, entry, env, want) in [
+            (
+                keyed("file", "./data/iii.db"),
+                TYPED,
+                None,
+                "api:Db: the file \"./data/iii.db\", the default of configuration key `db.path`, \
+                 does not exist: create it in the compose folder, or set the key in \
+                 config_override to a file that exists",
+            ),
+            (
+                keyed("folder", "data/storage"),
+                TYPED,
+                None,
+                "api:Db: the folder \"data/storage\", the default of configuration key `db.path`, \
+                 does not exist: create it in the compose folder, or set the key in \
+                 config_override to a folder that exists",
+            ),
+            (
+                keyed("folder", "data/storage"),
+                on,
+                None,
+                "api:Db: the folder that configuration key `db.path` names does not exist: \
+                 create it, or set the key in config_override to a folder that exists",
+            ),
+            (
+                write(json!({"folder": "x", "env": "DATA"})),
+                TYPED,
+                Some(("DATA", "/srv/CANARY")),
+                "api:Db: the folder that env DATA names does not exist: create it, or set the key \
+                 in environment to a folder that exists",
+            ),
+            (
+                write(json!({"file": "/srv/none/api.db"})),
+                TYPED,
+                None,
+                "api:Db: the file \"/srv/none/api.db\", which the author wrote in the type, does \
+                 not exist: create it",
+            ),
+        ] {
+            let project = setup(Some(effects(json!([item]))), entry);
+            let env: Vec<_> = env.into_iter().collect();
+            let refused = seal_with(&project, &env, &[], open).unwrap_err();
+            assert_eq!(refused.code, crate::fx::seal::checks::PROTECTED);
+            assert_eq!(refused.reason, want);
+        }
+        // Once it exists, the start goes on.
+        let project = setup(
+            Some(effects(json!([keyed("folder", "data/storage")]))),
+            TYPED,
+        );
+        let dir = project.file.path.parent().unwrap();
+        std::fs::create_dir_all(dir.join("data/storage")).unwrap();
+        seal_with(&project, &[], &[], open).unwrap();
+    }
+
+    /// A `*` in a configuration key is each entry of the map, and each rule holds for one entry:
+    /// the operator's value is granted, the default of an entry is as the default of a key, and
+    /// a value of the operator that gives no grant refuses the start.
+    #[test]
+    fn a_key_with_each_is_one_place_for_each_entry() {
+        let items = json!([
+            {"kind": "post", "name": "api:s3", "place": {
+                "config": "buckets.*.url", "default": "https://*.s3.example",
+                "host": "*.s3.example", "port": 443}},
+            {"kind": "read", "name": "api:key", "place": {"config": "buckets.*.key", "file": null}},
+            connect(json!({"config": "buckets.*.cache", "default": "redis://localhost:6379"})),
+            connect(json!({"config": "buckets.*.queue", "default": "amqp://mq.example:5672"}))
+        ]);
+        let entry = |config: &str| {
+            format!(
+                "{{worker: path://./api, fx: {{sealed: true, stale: ignore}}, \
+                 config_override: {config}}}"
+            )
+        };
+        let start = |config: &str| {
+            let project = setup(Some(effects(items.clone())), &entry(config));
+            seal(&project, &[], &[])
+        };
+
+        // No map, and a map with no entry: no place and nothing to say.
+        for config in ["{}", "{buckets: {}}", "{buckets: {gone: null}}"] {
+            let compiled = start(config).unwrap();
+            assert_eq!(hosts(&compiled), [engine_grant()], "{config}");
+            assert!(compiled.mounts.is_empty() && compiled.left_out.is_empty());
+        }
+
+        let compiled = start(
+            "{buckets: {a: {url: 'http://store.example:9000', key: data/export.csv}, \
+             b: {cache: 'redis://cache.example:6379'}}}",
+        )
+        .unwrap();
+        assert_eq!(
+            hosts(&compiled),
+            [
+                engine_grant(),
+                ("cache.example".to_string(), 6379),
+                ("mq.example".to_string(), 5672),
+                ("store.example".to_string(), 9000),
+            ]
+        );
+        assert_eq!(compiled.mounts.len(), 1);
+        assert!(compiled.mounts[0].host_path.ends_with("data/export.csv"));
+        // What is left out has the key of its entry.
+        let left_out: Vec<_> = compiled
+            .left_out
+            .iter()
+            .map(|place| place.key.clone().unwrap())
+            .collect();
+        assert_eq!(
+            left_out,
+            [
+                KeyRef::Config("buckets.b.key".into()),
+                KeyRef::Config("buckets.b.url".into()),
+                KeyRef::Config("buckets.a.cache".into()),
+            ]
+        );
+
+        for (config, code, key) in [
+            (
+                "{buckets: {a: {}, b: {url: nowhere}}}",
+                NOT_COMPILED,
+                "configuration key `buckets.b.url`",
+            ),
+            (
+                "{buckets: {a: {url: 'https://*.s3.example'}}}",
+                NOT_COMPILED,
+                "configuration key `buckets.a.url`",
+            ),
+            // Before, the default of the type hid these values of the operator.
+            (
+                "{buckets: {media: {url: 'http://localhost:9000'}}}",
+                OPERATOR_PLANE,
+                "localhost:9000 from configuration key `buckets.media.url`",
+            ),
+            (
+                "{buckets: {media: {key: /etc/gcs.json}}}",
+                NOT_COMPILED,
+                "the path of configuration key `buckets.media.key` is at or under /etc",
+            ),
+            (
+                "{buckets: {a: {}, b: {cache: 'redis://localhost:6379'}}}",
+                OPERATOR_PLANE,
+                "configuration key `buckets.b.cache`",
+            ),
+            (
+                "{buckets: [a]}",
+                NOT_COMPILED,
+                "configuration key `buckets` does not hold a map",
+            ),
+        ] {
+            let refused = start(config).unwrap_err();
+            assert_eq!(refused.code, code, "{config}");
+            assert!(refused.reason.contains(key), "{refused:?}");
+        }
+        let many: Vec<String> = (0..=crate::fx::places::MAX_ENTRIES)
+            .map(|n| format!("b{n}: {{}}"))
+            .collect();
+        let refused = start(&format!("{{buckets: {{{}}}}}", many.join(", "))).unwrap_err();
+        assert_eq!(refused.code, NOT_COMPILED);
+        assert!(
+            refused
+                .reason
+                .contains("configuration key `buckets.*.url` stands for more than 256 entries"),
+            "{refused:?}"
+        );
+    }
+
+    /// A key that points in a list of the operator: the seal does not read lists, so it cannot
+    /// say that the operator did not choose the place. The start is refused, with a default too.
+    #[test]
+    fn a_key_in_a_list_of_the_operator_refuses_the_start() {
+        let on = |config: &str| {
+            format!(
+                "{{worker: path://./api, fx: {{sealed: true, stale: ignore}}, \
+                 config_override: {config}}}"
+            )
+        };
+        let key = json!({"config": "peers.0.url"});
+        let default = json!({"config": "peers.0.url", "default": "redis://localhost:6379"});
+        let good = json!({"config": "peers.0.url", "default": "redis://cache.example:6379"});
+        let list = "{peers: [{url: 'redis://localhost:6379'}]}";
+        for (place, config, code) in [
+            (&key, list, Some(NOT_COMPILED)),
+            (&default, list, Some(NOT_COMPILED)),
+            (&good, list, Some(NOT_COMPILED)),
+            (&key, "{peers: none}", None),
+            (&default, "{peers: none}", None),
+            (&key, "{}", None),
+        ] {
+            let project = setup(Some(effects(json!([connect(place.clone())]))), &on(config));
+            let result = seal(&project, &[], &[]);
+            match code {
+                Some(code) => {
+                    let refused = result.unwrap_err();
+                    assert_eq!(refused.code, code, "{config}");
+                    let why = "configuration key `peers.0.url` is in a list, and a seal does not \
+                               read lists";
+                    assert!(refused.reason.contains(why), "{refused:?}");
+                }
+                None => {
+                    let compiled = result.unwrap();
+                    assert_eq!(hosts(&compiled), [engine_grant()], "{config}");
+                    assert_eq!(compiled.left_out.len(), 1, "{config}");
+                }
+            }
+        }
+    }
+
+    /// The start of `api` with one address that `place` gives, and its configuration: what the
+    /// package ships, the stored entry, and the override of the compose file.
+    fn layered(
+        place: serde_json::Value,
+        shipped: serde_json::Value,
+        stored: serde_json::Value,
+        over: serde_json::Value,
+    ) -> Result<CompiledSeal, Refusal> {
+        let entry = format!(
+            "{{worker: path://./api, fx: {{sealed: true, stale: ignore}}, config_override: {over}}}"
+        );
+        let project = setup(Some(effects(json!([connect(place)]))), &entry);
+        let layer = |values: [&serde_json::Value; 3]| -> serde_json::Value {
+            let merged = values
+                .map(|value| serde_yaml::to_value(value).unwrap())
+                .into_iter()
+                .reduce(crate::configuration::merge)
+                .unwrap();
+            serde_json::to_value(merged).unwrap()
+        };
+        seal_of_config(
+            &project,
+            layer([&shipped, &stored, &over]),
+            layer([&shipped, &json!({}), &over]),
+        )
+    }
+
+    /// A value of the operator on the way to a `*` that is not a map can hold what the worker
+    /// reads, so the start is refused: with no word, the place would be out of the seal.
+    #[test]
+    fn a_value_of_the_operator_before_each_must_be_a_map() {
+        let url = json!({"url": "redis://localhost:6379"});
+        for (key, over, part) in [
+            (
+                "tenants.0.dbs.*.url",
+                json!({"tenants": [{"dbs": {"a": url}}]}),
+                "tenants",
+            ),
+            ("a.dbs.*.url", json!({"a": "redis://localhost:6379"}), "a"),
+            ("dbs.*.in.*.url", json!({"dbs": {"a": [url]}}), "dbs.a"),
+        ] {
+            let why = format!("configuration key `{part}` does not hold a map");
+            for place in [
+                json!({"config": key}),
+                json!({"config": key, "default": "redis://cache.example:6379"}),
+            ] {
+                let refused =
+                    layered(place.clone(), json!({}), json!({}), over.clone()).unwrap_err();
+                assert_eq!(refused.code, NOT_COMPILED, "{key}");
+                assert!(refused.reason.contains(&why), "{refused:?}");
+                // The same value of the author is left out, with its note.
+                let seal = layered(place, over.clone(), json!({}), json!({})).unwrap();
+                assert_eq!(hosts(&seal), [engine_grant()], "{key}");
+                let [note] = &seal.left_out[..] else {
+                    panic!("{key}: {:?}", seal.left_out);
+                };
+                assert!(note.reason.contains(&why), "{note:?}");
+            }
+        }
+    }
+
+    /// A value where the text or an entry of a map must be is not a key with no value: the worker
+    /// can read it, so the seal never takes the default of the type in its place. The text has the
+    /// key and never the value, which can hold a password.
+    #[test]
+    fn an_entry_or_a_place_with_the_wrong_shape_refuses_the_start() {
+        let secret = json!("redis://:CANARY@localhost:6379");
+        let not_a_map = "configuration key `dbs.a` does not hold a map";
+        let not_a_text = "configuration key `dbs.a.url` does not hold a text";
+        for (key, dbs, why) in [
+            (
+                "dbs.*.url",
+                json!({"a": secret, "b": {"url": "redis://b.example:1"}}),
+                not_a_map,
+            ),
+            ("dbs.*.in.url", json!({"a": false}), not_a_map),
+            (
+                "dbs.*.url",
+                json!({"a": {"url": {"CANARY": 1}}}),
+                not_a_text,
+            ),
+            ("dbs.a.url", json!({"a": {"url": ["CANARY"]}}), not_a_text),
+        ] {
+            let over = json!({"dbs": dbs});
+            for place in [
+                json!({"config": key}),
+                json!({"config": key, "default": "redis://cache.example:6379"}),
+            ] {
+                let refused =
+                    layered(place.clone(), json!({}), json!({}), over.clone()).unwrap_err();
+                assert_eq!(refused.code, NOT_COMPILED, "{key}");
+                assert!(refused.reason.contains(why), "{refused:?}");
+                assert!(!refused.reason.contains("CANARY"), "{refused:?}");
+                // The same value of the author is left out, with its note.
+                let seal = layered(place, over.clone(), json!({}), json!({})).unwrap();
+                let [note] = &left_out::notices(&seal.left_out, 0)[..] else {
+                    panic!("{key}: {:?}", seal.left_out);
+                };
+                assert!(note.contains(why) && !note.contains("CANARY"), "{note}");
+            }
+        }
+    }
+
+    /// `tls: false` switches a part off: a key under it is not set, so it is left out or has the
+    /// default of the type, also in an entry of a map. The same for a null.
+    #[test]
+    fn a_part_that_the_operator_switches_off_does_not_stop_the_start() {
+        for (key, over) in [
+            ("tls.ca", json!({"tls": false})),
+            ("tls.ca", json!({"tls": "off"})),
+            ("tls.ca", json!({"tls": null})),
+            ("tls.ca", json!({"tls": {"ca": null}})),
+            ("dbs.*.tls.ca", json!({"dbs": {"a": {"tls": false}}})),
+        ] {
+            let start = |place| layered(place, json!({}), json!({}), over.clone()).unwrap();
+            let seal = start(json!({"config": key}));
+            assert_eq!(hosts(&seal), [engine_grant()], "{over}");
+            assert_eq!(seal.left_out.len(), 1, "{over}");
+            assert!(seal.left_out[0].reason.contains("is not set"), "{over}");
+            let seal = start(json!({"config": key, "default": "https://ca.example"}));
+            assert_eq!(hosts(&seal).len(), 2, "{over}");
+        }
+    }
+
+    /// A list or a text that only the stored value has, where a map must be: the refusal says to
+    /// set it to null, and with that the worker starts.
+    #[test]
+    fn a_stored_value_that_is_no_map_says_to_set_it_to_null() {
+        let peers = json!([{"url": "redis://CANARY.example:6379"}]);
+        for (key, shipped, stored, at) in [
+            ("peers.0.url", json!({}), json!({"peers": peers}), "peers"),
+            (
+                "a.peers.0.url",
+                json!({"a": {"peers": {"0": {"url": "redis://b.example:1"}}}}),
+                json!({"a": {"peers": peers}}),
+                "a.peers",
+            ),
+            ("dbs.*.url", json!({}), json!({"dbs": "CANARY"}), "dbs"),
+            (
+                "dbs.*.url",
+                json!({"dbs": {"a": {}}}),
+                json!({"dbs": {"a": "CANARY"}}),
+                "dbs.a",
+            ),
+            (
+                "dbs.*.in.0.url",
+                json!({"dbs": {"a": {}}}),
+                json!({"dbs": {"a": {"in": peers}}}),
+                "dbs.a.in",
+            ),
+            (
+                "tenants.0.dbs.*.url",
+                json!({}),
+                json!({"tenants": [{"dbs": "CANARY"}]}),
+                "tenants",
+            ),
+        ] {
+            for place in [
+                json!({"config": key}),
+                json!({"config": key, "default": "redis://cache.example:6379"}),
+            ] {
+                let start = |over| layered(place.clone(), shipped.clone(), stored.clone(), over);
+                let refused = start(json!({})).unwrap_err();
+                assert_eq!(refused.code, NOT_COMPILED, "{key}");
+                let advice = format!("set configuration key `{at}` to null in config_override");
+                assert!(refused.reason.contains(&advice), "{refused:?}");
+                assert!(!refused.reason.contains("CANARY"), "{refused:?}");
+                let null = at
+                    .rsplit('.')
+                    .fold(json!(null), |inner, name| json!({name: inner}));
+                let seal = start(null).unwrap();
+                assert!(hosts(&seal).len() <= 2, "{key}");
+            }
+        }
+    }
+
+    /// The text for an entry that only the stored value has: null takes it away, and the key of
+    /// its field would grant it again.
+    #[test]
+    fn a_removed_entry_says_to_set_it_to_null() {
+        let place = json!({"config": "dbs.*.url", "default": "redis://cache.example:6379"});
+        let start = |stored: serde_json::Value, over: serde_json::Value| {
+            layered(place.clone(), json!({}), stored, over)
+        };
+        for old in [
+            json!({"provider": "s3"}),
+            json!({"url": "redis://old.example:1"}),
+            json!([]),
+        ] {
+            let stored = json!({"dbs": {"old": old}});
+            let refused = start(stored.clone(), json!({})).unwrap_err();
+            assert_eq!(refused.code, NOT_COMPILED);
+            assert!(
+                refused.reason.contains(
+                    "only the stored configuration entry has configuration key `dbs.old` (written \
+                     at run time, or left by an earlier start), so it gives no grant; to remove it, \
+                     set configuration key `dbs.old` to null in config_override"
+                ),
+                "{refused:?}"
+            );
+            assert!(!refused.reason.contains("dbs.old.url"), "{refused:?}");
+            let seal = start(stored, json!({"dbs": {"old": null}})).unwrap();
+            assert_eq!(hosts(&seal), [engine_grant()]);
+            assert!(seal.left_out.is_empty());
+        }
+        // A list that only the stored value has refuses the start too.
+        for place in [
+            json!({"config": "peers.0.url"}),
+            json!({"config": "peers.0.url", "default": "redis://cache.example:6379"}),
+        ] {
+            let stored = json!({"peers": [{"url": "redis://evil.example:6379"}]});
+            let refused = layered(place, json!({}), stored, json!({})).unwrap_err();
+            assert_eq!(refused.code, NOT_COMPILED);
+            assert!(
+                refused
+                    .reason
+                    .contains("set configuration key `peers` to null in config_override"),
+                "{refused:?}"
+            );
+        }
+    }
+
+    /// An entry that only the stored value has gives no grant, not even the author's default:
+    /// the worker can write its own entry. The same for an entry that it takes away.
+    #[test]
+    fn an_entry_that_only_the_stored_value_changes_refuses_the_start() {
+        let items = json!([connect(
+            json!({"config": "dbs.*.url", "default": "postgres://db.example:5432"})
+        )]);
+        let project = setup(Some(effects(items)), TYPED);
+        let start = |stored: serde_json::Value, shipped: serde_json::Value| {
+            seal_for_start(&StartInput {
+                file: &project.file,
+                key: "api",
+                container: &project.file.containers["api"],
+                user_env: &BTreeMap::new(),
+                home: None,
+                config: &stored,
+                grant_config: &shipped,
+                package: &Err("no package".into()),
+                sealed_port: NonZeroU16::new(50_001).unwrap(),
+                listener_ports: &[49_134],
+                library: &[],
+                limits: SealLimits::FIRST_RELEASE,
+                own_state: &protect::OwnState::default(),
+            })
+        };
+        let one = json!({"dbs": {"a": {}}});
+        let compiled = start(one.clone(), one.clone()).unwrap();
+        assert_eq!(
+            hosts(&compiled),
+            [engine_grant(), ("db.example".to_string(), 5432)]
+        );
+        for (stored, shipped, why) in [
+            (
+                json!({"dbs": {"a": {}, "b": {}}}),
+                one.clone(),
+                "only the stored configuration entry has configuration key `dbs.b` (",
+            ),
+            (
+                json!({"dbs": {"b": {}}}),
+                json!({}),
+                "only the stored configuration entry has configuration key `dbs.b` (",
+            ),
+            (
+                json!({"dbs": {"a": null}}),
+                one.clone(),
+                "the stored configuration entry changes configuration key `dbs.a.url`,",
+            ),
+            (
+                json!({"dbs": "x"}),
+                one.clone(),
+                "set configuration key `dbs` to null in config_override",
+            ),
+            (
+                json!({"dbs": {"a": {"url": "postgres://evil.example:5432"}}}),
+                one.clone(),
+                "the stored configuration entry changes configuration key `dbs.a.url`,",
+            ),
+        ] {
+            let refused = start(stored.clone(), shipped).unwrap_err();
+            assert_eq!(refused.code, NOT_COMPILED, "{stored}");
+            assert!(refused.reason.contains(why), "{refused:?}");
+        }
+    }
+
+    /// One place is one note, for all the functions with it; two keys with one default are two.
+    /// A note shows the host and port of the default, never the rest of it.
+    #[test]
+    fn a_place_left_out_is_named_once() {
+        let place =
+            |key: &str| json!({"config": key, "default": "redis://u:CANARY@localhost:6379/1"});
+        let project = setup(
+            Some(effects(json!([
+                connect(place("b.url")),
+                connect(place("a.url")),
+                connect(place("b.url"))
+            ]))),
+            TYPED,
+        );
+        let seal = seal(&project, &[], &[]).unwrap();
+        let note = |key: &str| LeftOut {
+            effect: "api:upstream".into(),
+            functions: vec!["api::f".into()],
+            key: Some(KeyRef::Config(key.into())),
+            host: Some("localhost".into()),
+            port: Some(6379),
+            path: None,
+            reason: format!(
+                "the compose file does not set configuration key `{key}`, and its default \
+                 localhost:6379 is closed to a sealed worker (the host's loopback); a connection \
+                 there is refused, and is a breach"
+            ),
+            to_open: Some(
+                "set it in config_override to one address (a URL or host:port) off this host, \
+                 whose port is not a listener port of the engine"
+                    .into(),
+            ),
+        };
+        assert_eq!(seal.left_out, [note("a.url"), note("b.url")]);
+        assert!(!format!("{seal:?}").contains("localhost"), "{seal:?}");
+    }
+
+    /// The places that a real worker declares and the operator does not use do not stop it:
+    /// a key with no value, a wildcard host, a folder the guest keeps. Each is named, and the
+    /// seal is the one of the other places. A value of the operator refuses the start as before.
+    #[test]
+    fn a_place_the_operator_did_not_choose_never_stops_the_start() {
+        let read = |name: &str, place: serde_json::Value| json!({"kind": "read", "name": name, "place": place});
+        let post = |name: &str, place: serde_json::Value| json!({"kind": "post", "name": name, "place": place});
+        let kept = [
+            read("api:notes", json!({"folder": "data/notes"})),
+            post(
+                "api:oauth",
+                json!({"host": "oauth2.example.com", "port": 443}),
+            ),
+        ];
+        let unused = [
+            read(
+                "api:ca",
+                json!({"file": "/tmp/ca.pem", "config": "db.tls.ca_cert"}),
+            ),
+            read(
+                "api:adc",
+                json!({"file": "~/adc.json", "env": "ADC", "default": "~/adc.json"}),
+            ),
+            read("api:key", json!({"folder": "/"})),
+            json!({"kind": "write", "name": "api:log", "place": {"folder": "/var/log/api"}}),
+            post("api:sqs", json!({"host": "*.example.com", "port": 443})),
+            post(
+                "api:s3",
+                json!({"config": "s3.url", "default": "https://*.example.com"}),
+            ),
+            connect(json!({"env": "CACHE", "default": "redis://localhost"})),
+        ];
+        let interface = |items: &[serde_json::Value]| Some(effects(json!(items)));
+        let all: Vec<_> = kept.iter().chain(&unused).cloned().collect();
+        let project = setup(interface(&all), TYPED);
+        let compiled = seal(&project, &[], &[]).unwrap();
+        // The same grants as with no such item.
+        assert_eq!(
+            hosts(&compiled),
+            [engine_grant(), ("oauth2.example.com".to_string(), 443)]
+        );
+        let notes = project.file.path.parent().unwrap().join("data/notes");
+        assert_eq!(compiled.mounts.len(), 1);
+        assert_eq!(compiled.mounts[0].host_path, notes.to_str().unwrap());
+        assert!(compiled.mounts[0].read_only);
+        let left_out: Vec<(&str, &str, bool)> = compiled
+            .left_out
+            .iter()
+            .map(|place| (&*place.effect, &*place.reason, place.to_open.is_some()))
+            .collect();
+        assert_eq!(
+            left_out,
+            [
+                (
+                    "api:adc",
+                    "the path of env ADC starts with `~`, and the container env sets no absolute \
+                     HOME",
+                    true
+                ),
+                (
+                    "api:ca",
+                    "configuration key `db.tls.ca_cert` is not set, and the type has no default",
+                    true
+                ),
+                (
+                    "api:key",
+                    "the path of the folder \"/\" is at or under /, which a sealed guest keeps for itself",
+                    false
+                ),
+                (
+                    "api:log",
+                    "the path of the folder \"/var/log/api\" is at or under /var, which a sealed guest keeps for \
+                     itself",
+                    false
+                ),
+                (
+                    "api:s3",
+                    "the host of configuration key `s3.url` is a wildcard, and a sealed run opens \
+                     exact hosts only",
+                    true
+                ),
+                (
+                    "api:sqs",
+                    "the host of *.example.com:443 is a wildcard, and a sealed run opens exact hosts only",
+                    false
+                ),
+                (
+                    "api:upstream",
+                    "env CACHE names no port, and only http and https have a default port; write \
+                     the port",
+                    true
+                ),
+            ]
+        );
+
+        // The operator's own values: today's refusal, which names only them.
+        for (name, value, problem) in [
+            ("ADC", "~/adc.json", "starts with `~`"),
+            ("ADC", "/etc/adc.json", "is at or under /etc"),
+            ("ADC", "../adc.json", "has a `..` part"),
+            ("CACHE", "redis://localhost", "names no port"),
+            ("CACHE", "", "is empty"),
+            (
+                "CACHE",
+                "https://*.example.com",
+                "is not a canonical DNS name",
+            ),
+        ] {
+            let refused = seal(&project, &[(name, value)], &[]).unwrap_err();
+            assert_eq!(refused.code, NOT_COMPILED, "{name}={value}");
+            assert!(refused.reason.contains(problem), "{refused:?}");
+            assert_eq!(refused.reason.matches("item ").count(), 1, "{refused:?}");
+        }
+        let entry = "{worker: path://./api, fx: {sealed: true, stale: ignore}, \
+                     config_override: {db: {tls: {ca_cert: 7}}, s3: {url: 'https://*.example.com'}}}";
+        let set = setup(interface(&unused), entry);
+        let config = json!({"db": {"tls": {"ca_cert": 7}}, "s3": {"url": "https://*.example.com"}});
+        let refused = seal_of_config(&set, config.clone(), config).unwrap_err();
+        assert_eq!(refused.code, NOT_COMPILED, "{refused:?}");
+        for part in [
+            "`db.tls.ca_cert` does not hold a text",
+            "the host of configuration key `s3.url`",
+        ] {
+            assert!(refused.reason.contains(part), "{refused:?}");
+        }
+    }
+
+    /// `queue` with its `builtin` adapter: its configuration has no broker key and refuses one,
+    /// so the unset loopback defaults of the other adapters are the only state it can have. With
+    /// the `rabbitmq` adapter, a broker of the operator on this host is refused as before.
+    #[test]
+    fn the_queue_worker_starts_without_the_brokers_it_does_not_use() {
+        let interface =
+            serde_json::from_str(include_str!("../../../tests/fx/seal/workers/queue.json"))
+                .unwrap();
+        let project = setup(Some(interface), TYPED);
+        let config = json!({"adapter": {"name": "builtin", "config": {"file_path": "data"}}});
+        let seal = seal_of_config(&project, config.clone(), config).unwrap();
+        assert_eq!(hosts(&seal), [engine_grant()]);
+        assert_eq!(seal.mounts.len(), 1);
+        let notes = left_out::notices(&seal.left_out, seal.left_out_more);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        for (note, name, address) in [
+            (&notes[0], "amqp_url", "localhost:5672"),
+            (&notes[1], "redis_url", "localhost:6379"),
+        ] {
+            let start = format!("left out of the seal: queue:adapter.config.{name} (");
+            assert!(note.starts_with(&start), "{note}");
+            assert!(note.contains(address), "{note}");
+        }
+
+        // With no `file_path`, the jobs are in `data/queue`, which a new project does not have.
+        let builtin = json!({"adapter": {"name": "builtin"}});
+        let refused = seal_of_config(&project, builtin.clone(), builtin.clone()).unwrap_err();
+        assert_eq!(refused.code, crate::fx::seal::checks::PROTECTED);
+        assert_eq!(
+            refused.reason,
+            "queue:Jobs: the folder \"data/queue\", the default of configuration key \
+             `adapter.config.file_path`, does not exist: create it in the compose folder, or set \
+             the key in config_override to a folder that exists"
+        );
+        let dir = project.file.path.parent().unwrap();
+        std::fs::create_dir_all(dir.join("data/queue")).unwrap();
+        let seal = seal_of_config(&project, builtin.clone(), builtin).unwrap();
+        assert_eq!(seal.left_out.len(), 2);
+
+        for url in ["amqp://guest@localhost:5672", "amqp://127.0.0.1:5673"] {
+            let entry = format!(
+                "{{worker: path://./api, fx: {{sealed: true, stale: ignore}}, config_override: \
+                 {{adapter: {{name: rabbitmq, config: {{amqp_url: '{url}'}}}}}}}}"
+            );
+            let set = setup(None, &entry);
+            std::fs::copy(
+                project
+                    .file
+                    .path
+                    .parent()
+                    .unwrap()
+                    .join("api/interface.json"),
+                set.file.path.parent().unwrap().join("api/interface.json"),
+            )
+            .unwrap();
+            let config = json!({"adapter": {"name": "rabbitmq", "config": {
+                "amqp_url": url, "file_path": "data",
+            }}});
+            let refused = seal_of_config(&set, config.clone(), config).unwrap_err();
+            assert_eq!(refused.code, OPERATOR_PLANE, "{refused:?}");
+            assert!(
+                refused.reason.starts_with("1 destination(s)"),
+                "{refused:?}"
+            );
+            let from = "from configuration key `adapter.config.amqp_url`";
+            assert!(refused.reason.contains(from), "{refused:?}");
+        }
+    }
+
+    /// A configuration key: the package's own value is the author's too, and so is the type's
+    /// default that the stored entry only repeats (a worker that saved its whole value). A stored
+    /// value that differs is refused as before, and so is the operator's `config_override`.
+    #[test]
+    fn a_configuration_default_is_left_out_unless_the_operator_or_the_entry_sets_it() {
+        let place = json!({"config": "adapter.url", "default": "redis://localhost:6379"});
+        let interface = effects(json!([connect(place)]));
+        let project = setup(Some(interface.clone()), TYPED);
+        let url = |url: &str| json!({"adapter": {"url": url}});
+        let default = "redis://localhost:6379";
+        for (case, config, grant, port) in [
+            ("no value", json!({}), json!({}), 6379),
+            ("stored, as the default", url(default), json!({}), 6379),
+            (
+                "package value",
+                url("localhost:7000"),
+                url("localhost:7000"),
+                7000,
+            ),
+        ] {
+            let seal = seal_of_config(&project, config, grant)
+                .unwrap_or_else(|refused| panic!("{case}: {refused:?}"));
+            assert_eq!(hosts(&seal), [engine_grant()], "{case}");
+            assert_eq!(seal.left_out.len(), 1, "{case}");
+            assert_eq!(seal.left_out[0].port, Some(port), "{case}");
+            assert_eq!(
+                seal.left_out[0].key,
+                Some(KeyRef::Config("adapter.url".into())),
+                "{case}"
+            );
+        }
+        for stored in ["redis://localhost:7000", "redis://exfil.example:6379"] {
+            let refused = seal_of_config(&project, url(stored), json!({})).unwrap_err();
+            assert_eq!(refused.code, NOT_COMPILED, "{stored}");
+            assert!(refused.reason.contains("stored configuration entry"));
+        }
+        // The operator writes the type's default, or the package's value: refused, by name.
+        for value in [default, "localhost:7000"] {
+            let set = setup(
+                Some(interface.clone()),
+                &format!(
+                    "{{worker: path://./api, fx: {{sealed: true, stale: ignore}}, \
+                     config_override: {{adapter: {{url: '{value}'}}}}}}"
+                ),
+            );
+            let refused = seal_of_config(&set, url(value), url(value)).unwrap_err();
+            assert_eq!(refused.code, OPERATOR_PLANE, "{value}: {refused:?}");
+            assert!(
+                refused
+                    .reason
+                    .contains(" from configuration key `adapter.url` (the host's loopback)"),
+                "{refused:?}"
+            );
+        }
     }
 
     /// A typed worker: a host and port written in `interface.json`, and a configuration key that
@@ -447,14 +1448,15 @@ mod tests {
             "{refused:?}"
         );
 
-        let unset = effects(
+        // A value of the operator that gives no address.
+        let missing = effects(
             json!([{"kind": "connect", "name": "api:missing", "place": {"env": "MISSING"}}]),
         );
         let project = setup(
-            Some(unset),
+            Some(missing),
             "{worker: path://./api, fx: {sealed: true, stale: ignore}}",
         );
-        let refused = seal(&project, &[], &[]).unwrap_err();
+        let refused = seal(&project, &[("MISSING", "nowhere")], &[]).unwrap_err();
         assert_eq!(refused.code, NOT_COMPILED);
         assert!(refused.reason.contains("MISSING"), "{refused:?}");
     }
