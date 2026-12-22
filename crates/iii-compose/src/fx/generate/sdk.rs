@@ -19,6 +19,10 @@
 //! with no such client
 //! ```
 //!
+//! The JavaScript library names no SDK: npm does not read what the package of a
+//! linked folder asks for. A worker whose `package.json` can take a version with
+//! no current client gives the warning.
+//!
 //! Cargo makes two copies of an SDK for two requirements that do not match
 //! (`=0.27.1-alpha.1` and `0.28`), and the library then finds no client: its
 //! copy has none. Go takes the highest version of each module, so the version
@@ -128,7 +132,7 @@ fn no_client(taken: &str, language: &str, requirement: &str) -> String {
     };
     format!(
         "{taken}, which can be a version with no current client: the {language} library does not \
-         build with one. Give the {language} workers {take}, and call again."
+         work with one. Give the {language} workers {take}, and call again."
     )
 }
 
@@ -248,10 +252,7 @@ fn registry_version(requirement: &toml::Table) -> Option<String> {
 fn has_client(requirement: &str, release: Option<&str>) -> bool {
     let parsed = semver::VersionReq::parse(requirement).unwrap_or_default();
     parsed.comparators.iter().any(|bound| {
-        let (minor, patch) = (bound.minor.unwrap_or(0), bound.patch.unwrap_or(0));
-        let mut lowest = semver::Version::new(bound.major, minor, patch);
-        lowest.pre = bound.pre.clone();
-        match published_since(&lowest.to_string(), release) {
+        match published_since(&version_of(bound).to_string(), release) {
             Published::Only => bound.op == semver::Op::Exact,
             Published::From => !matches!(bound.op, semver::Op::Less | semver::Op::LessEq),
             Published::Nowhere => false,
@@ -259,14 +260,25 @@ fn has_client(requirement: &str, release: Option<&str>) -> bool {
     })
 }
 
-/// A requirement of Cargo that is one alpha as that alpha only. The worker and
-/// the library still share one SDK: Cargo takes the version that fits both.
+/// The version of a bound: `>=0.28` is 0.28.0.
+fn version_of(bound: &semver::Comparator) -> semver::Version {
+    let (minor, patch) = (bound.minor.unwrap_or(0), bound.patch.unwrap_or(0));
+    let mut version = semver::Version::new(bound.major, minor, patch);
+    version.pre = bound.pre.clone();
+    version
+}
+
+/// A requirement of Cargo that names an alpha as that alpha only: Cargo reads
+/// `0.28.0-alpha.4`, `~0.28.0-alpha.4` and `>=0.28.0-alpha.4` as 0.28.1 too.
+/// The worker and the library still share one SDK: Cargo takes the version that
+/// fits both.
 fn exact_alpha(requirement: &str) -> String {
-    let version = requirement.trim_start_matches('^').trim();
-    match published(version) {
-        Published::Only => format!("={version}"),
-        _ => requirement.to_string(),
-    }
+    let parsed = semver::VersionReq::parse(requirement).unwrap_or_default();
+    let mut versions = parsed.comparators.iter().map(version_of);
+    let alpha = versions.find(|version| {
+        parsed.matches(version) && published(&version.to_string()) == Published::Only
+    });
+    alpha.map_or_else(|| requirement.to_string(), |alpha| format!("={alpha}"))
 }
 
 /// An `iii-sdk` dependency, and its table: None for `[dependencies]`, else
@@ -374,6 +386,47 @@ fn library_value(mut requirement: toml::Table, library: &Path) -> toml::Value {
         (1, Some(version)) => version.clone(),
         _ => toml::Value::Table(requirement),
     }
+}
+
+// ---------------------------------------------------------------------------
+// JavaScript
+// ---------------------------------------------------------------------------
+
+/// A warning for each JavaScript worker whose `package.json` can take an
+/// `iii-sdk` with no current client.
+pub fn node_warnings(compose: &ComposeFile) -> Vec<String> {
+    let ours = tree_version();
+    let mut out = Vec::new();
+    for language in ["javascript", "typescript"] {
+        let (workers, _) = workers_of(compose, language);
+        for (worker, dir) in workers {
+            let text = fs::read_to_string(dir.join("package.json")).unwrap_or_default();
+            let package: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            let Some(range) = package["dependencies"]["iii-sdk"].as_str() else {
+                continue;
+            };
+            if !npm_has_client(range, FIRST_RELEASE) {
+                let taken = format!("`{worker}` takes iii-sdk `{range}`");
+                out.push(no_client(&taken, "JavaScript", &ours));
+            }
+        }
+    }
+    out
+}
+
+/// [`has_client`] of a range of npm: a bare version is that version only, a
+/// space is an "and", and `||` an "or". A folder, a URL, `workspace:*` and the
+/// tag `alpha` do not say a version, and count as yes.
+fn npm_has_client(range: &str, release: Option<&str>) -> bool {
+    range.contains([':', '/'])
+        || range.trim() == "alpha"
+        || range.split("||").all(|part| {
+            let part = part.split_whitespace().collect::<Vec<_>>().join(", ");
+            match semver::Version::parse(part.trim_start_matches(['=', 'v'])) {
+                Ok(version) => published_since(&version.to_string(), release) != Published::Nowhere,
+                Err(_) => has_client(&part, release),
+            }
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -503,9 +556,31 @@ mod tests {
     #[test]
     fn a_requirement_of_cargo_for_an_alpha_takes_no_later_release() {
         // Cargo reads `0.28.0-alpha.4` as 0.28.1 too, which has no current client.
-        assert_eq!(exact_alpha("0.28.0-alpha.4"), "=0.28.0-alpha.4");
-        assert_eq!(exact_alpha("^0.28.0-alpha.4"), "=0.28.0-alpha.4");
-        for same in ["=0.28.0-alpha.4", "0.29", "0.29.0-rc.1", "=0.28.1"] {
+        for alpha in [
+            "0.28.0-alpha.4",
+            "^0.28.0-alpha.4",
+            "~0.28.0-alpha.4",
+            ">=0.28.0-alpha.4",
+            ">=0.28.0-alpha.4, <0.29",
+            "=0.28.0-alpha.4",
+        ] {
+            let exact = exact_alpha(alpha);
+            assert_eq!(exact, "=0.28.0-alpha.4", "{alpha}");
+            let exact = semver::VersionReq::parse(&exact).expect("a requirement");
+            for stable in ["0.28.0", "0.28.1"] {
+                let stable = stable.parse().expect("a version");
+                assert!(!exact.matches(&stable), "{alpha} takes {stable}");
+            }
+        }
+        for same in [
+            "0.29",
+            "0.29.0-rc.1",
+            "=0.28.1",
+            ">0.28.0-alpha.4",
+            "<0.29",
+            "*",
+            "not one",
+        ] {
             assert_eq!(exact_alpha(same), same);
         }
         assert!(has_client("=0.28.0-alpha.4", None));
@@ -526,6 +601,40 @@ mod tests {
         for range in ["0.29", "=0.29.0", ">=0.29.1, <0.31", "~0.30", "1"] {
             assert!(!has_client(range, None), "{range}");
             assert!(has_client(range, Some("0.29.0")), "{range}");
+        }
+    }
+
+    #[test]
+    fn a_range_of_npm_that_takes_a_stable_with_no_current_client_is_known() {
+        let first = Some("0.29.0");
+        // npm installs 0.28.1 for each of these, or can.
+        for range in [
+            "^0.28.0-alpha.4",
+            "~0.28.0-alpha.4",
+            ">=0.28.0-alpha.4 <0.29.0",
+            "0.28.1",
+            "0.28.x",
+            "0.28.0-alpha.4 || ^0.28.0",
+            "latest",
+            "*",
+            "",
+        ] {
+            assert!(!npm_has_client(range, None), "{range}");
+            assert!(!npm_has_client(range, first), "{range}");
+        }
+        for range in [
+            "0.28.0-alpha.4",
+            "=0.28.0-alpha.4",
+            "alpha",
+            "file:../../sdk",
+            "workspace:*",
+            "github:iii-hq/iii",
+        ] {
+            assert!(npm_has_client(range, None), "{range}");
+        }
+        for range in ["^0.29.0", ">=0.29.0 <0.31.0", "0.29.0 || ^0.30.0"] {
+            assert!(!npm_has_client(range, None), "{range}");
+            assert!(npm_has_client(range, first), "{range}");
         }
     }
 

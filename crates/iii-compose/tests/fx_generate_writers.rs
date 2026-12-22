@@ -1007,9 +1007,9 @@ fn the_rust_and_go_library_take_the_sdk_of_their_workers() {
         )
     );
     assert_eq!(sdk(), "iii-sdk = { path = \"../../sdk\" }");
-    // An alpha is that alpha only: Cargo reads it as 0.28.1 too. So the two
-    // forms of it are one requirement.
-    for (worker, alpha) in [("a", "0.28.0-alpha.4"), ("b", "=0.28.0-alpha.4")] {
+    // A requirement that names an alpha is that alpha only: Cargo reads it as
+    // 0.28.1 too. So two forms of it are one requirement.
+    for (worker, alpha) in [("a", ">=0.28.0-alpha.4"), ("b", "=0.28.0-alpha.4")] {
         let sdk = format!("iii-sdk = \"{alpha}\"\n");
         fs::write(manifest(worker), cargo_toml(&sdk)).expect("write");
     }
@@ -1027,7 +1027,7 @@ fn the_rust_and_go_library_take_the_sdk_of_their_workers() {
     let warned = warnings("rust");
     assert_eq!(warned.len(), 1, "{warned:?}");
     assert!(
-        warned[0].starts_with("`a` takes iii-sdk `0.28`, which can be a version with no current client: the Rust library does not build with one. "),
+        warned[0].starts_with("`a` takes iii-sdk `0.28`, which can be a version with no current client: the Rust library does not work with one. "),
         "{warned:?}"
     );
     assert_eq!(sdk(), "iii-sdk = \"0.28\"");
@@ -1086,6 +1086,25 @@ fn the_rust_and_go_library_take_the_sdk_of_their_workers() {
     );
     fs::write(project.join("workers/a/go.mod"), replaced).expect("write");
     assert!(warned().is_empty());
+}
+
+#[test]
+fn a_javascript_worker_that_can_take_an_sdk_with_no_current_client_is_a_warning() {
+    let root = tempfile::tempdir().expect("a temp folder");
+    let project = small_project(root.path(), "javascript", &[("a", &["a::x"])]);
+    let warned = |range: &str| -> Vec<String> {
+        let package = serde_json::json!({ "dependencies": { "iii-sdk": range } }).to_string();
+        fs::write(project.join("workers/a/package.json"), package).expect("write");
+        run(&project, "javascript", &["a"]).warnings
+    };
+    // npm saves `^`, and installs 0.28.1 for it.
+    let warnings = warned("^0.28.0-alpha.4");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("`a` takes iii-sdk `^0.28.0-alpha.4`, which can be a version with no current client: the JavaScript library does not work with one. "),
+        "{warnings:?}"
+    );
+    assert!(warned("0.28.0-alpha.4").is_empty());
 }
 
 #[test]

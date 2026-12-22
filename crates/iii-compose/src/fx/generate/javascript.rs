@@ -236,11 +236,11 @@ impl Writer for JavaScript {
 
     fn common_files(
         &self,
-        _compose: &ComposeFile,
+        compose: &ComposeFile,
         _folder: &Path,
         workers: &[(String, Exports)],
     ) -> Result<(Vec<File>, Vec<String>), FxError> {
-        Ok((common_files(workers), Vec::new()))
+        Ok((common_files(workers), super::sdk::node_warnings(compose)))
     }
 
     fn marker(&self) -> &'static str {
