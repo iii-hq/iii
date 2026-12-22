@@ -4,13 +4,17 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
-//! The iii SDK that the Rust and the Go library take: the requirement of the
-//! `path://` workers of that language in the compose file.
+//! The iii SDK that a library takes. A call needs the current client of the
+//! SDK, which not each published version has ([`published`]). The Rust and the
+//! Go library take the requirement of the `path://` workers of that language
+//! in the compose file:
 //!
 //! ```text
 //! one requirement     the library takes it: the worker and the library share one SDK
 //! two requirements    FX_BAD_REQUEST: give the workers one requirement
-//! none                the SDK version of this iii: 0.28.0 (Rust), v0.28.0 (Go)
+//! none                the SDK version of this iii: 0.29.0 (Rust), v0.29.0 (Go)
+//! an alpha in Rust    exactly it: `=0.28.0-alpha.4`, where Cargo reads `0.28.0-alpha.4` as 0.28.1 too
+//! no current client   a warning
 //! ```
 //!
 //! Cargo makes two copies of an SDK for two requirements that do not match
@@ -39,6 +43,10 @@ pub const GO_MODULE: &str = "github.com/iii-hq/iii/sdk/packages/go/iii";
 /// (`features`, `optional`, ...) do not.
 const SOURCE_KEYS: [&str; 7] = ["version", "path", "git", "branch", "tag", "rev", "registry"];
 
+/// The end of a pseudo-version of Go: a commit, whose SDK can have anything.
+static GO_COMMIT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[0-9]{14}-[0-9a-f]{12}$").expect("a valid regex"));
+
 /// A version of a Go module: `v0.28.0`, `v0.28.0-rc.2`, a pseudo-version.
 static GO_VERSION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$")
@@ -62,6 +70,55 @@ pub fn tree_version() -> String {
                 .map(str::to_string)
         })
         .unwrap_or_else(|| "0.0.0".into())
+}
+
+/// The published SDKs of a version of iii that have the current client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Published {
+    /// This version and no other: an alpha is of a feature branch, so a
+    /// higher version can be of `main` with less in it.
+    Only,
+    /// This version and each one after it.
+    From,
+    /// None: the SDK of this version is published from another source. This
+    /// iii is built from source.
+    Nowhere,
+}
+
+/// The last release of `main` before the current client came to it: raise it
+/// when `main` releases again without it. Its alphas have the client since
+/// `0.27.1-alpha.2`.
+const LAST_WITHOUT: semver::Version = semver::Version::new(0, 28, 1);
+const FIRST_ALPHA: &str = "0.27.1-alpha.2";
+
+/// Which published SDKs have the current client, for the SDK of `version`.
+pub fn published(version: &str) -> Published {
+    let Ok(version) = semver::Version::parse(version) else {
+        return Published::Nowhere;
+    };
+    let first = semver::Version::parse(FIRST_ALPHA).expect("a valid version");
+    if version.pre.starts_with("alpha") && version >= first {
+        Published::Only
+    } else if version > LAST_WITHOUT {
+        Published::From
+    } else {
+        Published::Nowhere
+    }
+}
+
+/// The warning for a library whose SDK has no current client. `taken`: who
+/// takes which version.
+fn no_client(taken: &str, language: &str, requirement: &str) -> String {
+    let take = match published(&tree_version()) {
+        Published::Nowhere => format!(
+            "This iii is built from source: give the {language} workers the SDK of that source, by its path"
+        ),
+        _ => format!("Give the {language} workers the SDK of this iii, `{requirement}`"),
+    };
+    format!(
+        "{taken}, a version with no current client: the {language} library does not build with it. \
+         {take}, and call again."
+    )
 }
 
 /// The `path://` workers of the compose file whose `iii.worker.yaml` has
@@ -135,15 +192,58 @@ pub fn rust_requirement(
         }
     }
     let text = |table: &toml::Table| toml::Value::Table(table.clone()).to_string();
-    let requirement = match one(&found, text, "Rust", "iii-sdk")? {
-        Some(requirement) => requirement,
-        None => {
-            let mut table = toml::Table::new();
-            table.insert("version".into(), tree_version().into());
-            table
-        }
+    let tree = tree_version();
+    let ours = match published(&tree) {
+        Published::From => tree,
+        _ => format!("={tree}"),
     };
+    let worker = one(&found, text, "Rust", "iii-sdk")?;
+    let taken = match (&worker, found.first()) {
+        (Some(_), Some((place, _))) => format!("{place} takes iii-sdk"),
+        _ => "no Rust worker takes iii-sdk, and the library takes".into(),
+    };
+    let mut requirement = worker.unwrap_or_else(|| version_table(&ours));
+    if let Some(version) = registry_version(&requirement) {
+        if published(&lowest(&version)) == Published::Nowhere {
+            warnings.push(no_client(&format!("{taken} `{version}`"), "Rust", &ours));
+        }
+        requirement.insert("version".into(), exact_alpha(&version).into());
+    }
     Ok((library_value(requirement, library), warnings))
+}
+
+/// The version of a dependency on a registry, not on a folder or a repository.
+fn registry_version(requirement: &toml::Table) -> Option<String> {
+    if requirement.contains_key("path") || requirement.contains_key("git") {
+        return None;
+    }
+    let version = requirement.get("version")?.as_str()?;
+    Some(version.trim().to_string())
+}
+
+/// The lowest version of a requirement of Cargo with one bound: `0.28` is 0.28.0.
+fn lowest(requirement: &str) -> String {
+    let parsed = semver::VersionReq::parse(requirement).unwrap_or_default();
+    let Some(first) = parsed.comparators.first() else {
+        return "0.0.0".into();
+    };
+    let mut version = semver::Version::new(
+        first.major,
+        first.minor.unwrap_or(0),
+        first.patch.unwrap_or(0),
+    );
+    version.pre = first.pre.clone();
+    version.to_string()
+}
+
+/// A requirement of Cargo that is one alpha as that alpha only. The worker and
+/// the library still share one SDK: Cargo takes the version that fits both.
+fn exact_alpha(requirement: &str) -> String {
+    let version = requirement.trim_start_matches('^').trim();
+    match published(version) {
+        Published::Only => format!("={version}"),
+        _ => requirement.to_string(),
+    }
 }
 
 /// An `iii-sdk` dependency, and its table: None for `[dependencies]`, else
@@ -261,6 +361,7 @@ fn library_value(mut requirement: toml::Table, library: &Path) -> toml::Value {
 pub fn go_requirement(compose: &ComposeFile) -> Result<(String, Vec<String>), FxError> {
     let (workers, mut warnings) = workers_of(compose, "go");
     let mut found = Vec::new();
+    let mut replaced = false;
     for (worker, dir) in workers {
         let file = dir.join("go.mod");
         let text = match fs::read_to_string(&file) {
@@ -285,14 +386,31 @@ pub fn go_requirement(compose: &ComposeFile) -> Result<(String, Vec<String>), Fx
             ));
             continue;
         }
+        replaced |= go_replaced(&text, GO_MODULE);
         found.push((format!("`{worker}`"), version));
     }
-    let version = one(&found, |v: &String| v.clone(), "Go", GO_MODULE)?
-        .unwrap_or_else(|| format!("v{}", tree_version()));
+    let ours = format!("v{}", tree_version());
+    let taken = match found.first() {
+        Some((worker, _)) => format!("{worker} takes {GO_MODULE}"),
+        None => format!("no Go worker takes {GO_MODULE}, and the library takes"),
+    };
+    let version = one(&found, |v: &String| v.clone(), "Go", GO_MODULE)?.unwrap_or(ours.clone());
     if !GO_VERSION.is_match(&version) {
         return Err(bad(format!("`{version}` is not a version of a Go module.")));
     }
+    let known = !replaced && !GO_COMMIT.is_match(&version);
+    if known && published(&version[1..]) == Published::Nowhere {
+        warnings.push(no_client(&format!("{taken} `{version}`"), "Go", &ours));
+    }
     Ok((version, warnings))
+}
+
+/// Whether a `go.mod` replaces `module`: `replace <module> => ../iii`, one line
+/// or in a block. The version of its `require` is not the one of the SDK then.
+fn go_replaced(text: &str, module: &str) -> bool {
+    text.lines()
+        .filter_map(|line| line.split("//").next()?.split_once("=>"))
+        .any(|(from, _)| from.split_whitespace().any(|word| word == module))
 }
 
 /// The version that a `go.mod` requires of `module`: `require <module> <v>`,
@@ -337,6 +455,40 @@ mod tests {
     }
 
     #[test]
+    fn a_published_sdk_has_the_current_client_or_not() {
+        // An alpha has it, and says nothing of the versions after it.
+        for alpha in ["0.28.0-alpha.4", "0.27.1-alpha.2", "0.28.1-alpha.1"] {
+            assert_eq!(published(alpha), Published::Only, "{alpha}");
+        }
+        for without in [
+            "0.28.1",
+            "0.28.1-rc.2",
+            "0.28.0",
+            "0.27.1-alpha.1",
+            "0.27.0",
+        ] {
+            assert_eq!(published(without), Published::Nowhere, "{without}");
+        }
+        for release in ["0.28.2-rc.1", "0.28.2", "0.29.0", "1.0.0"] {
+            assert_eq!(published(release), Published::From, "{release}");
+        }
+    }
+
+    #[test]
+    fn a_requirement_of_cargo_for_an_alpha_takes_no_later_release() {
+        // Cargo reads `0.28.0-alpha.4` as 0.28.1 too, which has no current client.
+        assert_eq!(exact_alpha("0.28.0-alpha.4"), "=0.28.0-alpha.4");
+        assert_eq!(exact_alpha("^0.28.0-alpha.4"), "=0.28.0-alpha.4");
+        for same in ["=0.28.0-alpha.4", "0.29", "0.29.0-rc.1", "=0.28.1"] {
+            assert_eq!(exact_alpha(same), same);
+        }
+        assert_eq!(lowest("0.28"), "0.28.0");
+        assert_eq!(lowest("=0.28.0-alpha.4"), "0.28.0-alpha.4");
+        assert_eq!(lowest(">=0.29.1, <0.31"), "0.29.1");
+        assert_eq!(lowest("*"), "0.0.0");
+    }
+
+    #[test]
     fn a_go_mod_gives_the_version_of_the_sdk() {
         let block = "module w\n\ngo 1.26.0\n\nrequire (\n\tgithub.com/google/uuid v1.6.0\n\t\
                      github.com/iii-hq/iii/sdk/packages/go/iii v0.28.0-rc.4 // indirect\n)\n";
@@ -347,6 +499,8 @@ mod tests {
         let line = "module w\nrequire github.com/iii-hq/iii/sdk/packages/go/iii v0.0.0\n\
                     replace github.com/iii-hq/iii/sdk/packages/go/iii => ../iii\n";
         assert_eq!(go_required(line, GO_MODULE).as_deref(), Some("v0.0.0"));
+        assert!(go_replaced(line, GO_MODULE) && !go_replaced(block, GO_MODULE));
+        assert!(GO_COMMIT.is_match("v0.28.2-0.20261222000000-abcdef123456"));
         assert_eq!(go_required("module w\n", GO_MODULE), None);
         assert!(!GO_VERSION.is_match("v1.0.0\nrequire x v1"));
         assert!(GO_VERSION.is_match("v0.0.0-20240101000000-abcdef123456"));

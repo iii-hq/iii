@@ -43,6 +43,32 @@ pub fn first_id<'a>(children: &IndexMap<String, Node<'a>>) -> &'a str {
     })
 }
 
+/// The names of each call of a tree, from the first: `["state", "list_keys"]`.
+pub fn paths(tree: &IndexMap<String, Node>) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    for node in tree.values() {
+        match node {
+            Node::Function { names, .. } => out.push(names.clone()),
+            Node::Group(children) => out.extend(paths(children)),
+        }
+    }
+    out
+}
+
+/// Adds the calls of `more` to `node`, group by group: `cron::state::get` of
+/// one worker is beside `cron::runs::list` of another. No call of `more` is
+/// in `node`: two workers with one call were refused before.
+pub fn merge<'a>(node: &mut IndexMap<String, Node<'a>>, more: IndexMap<String, Node<'a>>) {
+    for (name, item) in more {
+        match (node.get_mut(&name), item) {
+            (Some(Node::Group(children)), Node::Group(more)) => merge(children, more),
+            (_, item) => {
+                node.insert(name, item);
+            }
+        }
+    }
+}
+
 /// The names of a function id in `language` (of [`binding_names`]), checked:
 /// at most [`MAX_PARTS`] parts, and no empty one.
 pub fn names_of(worker: &str, id: &str, language: &str) -> Result<Vec<String>, FxError> {

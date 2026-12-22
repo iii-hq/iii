@@ -131,17 +131,7 @@ pub fn select(
             )));
         };
         check_name(worker)?;
-        let Some(interface) = read(compose, worker, container)? else {
-            let dir = shown_dir(compose, worker, container);
-            return Err(bad(match container.worker {
-                WorkerSource::Path { .. } => format!(
-                    "`{worker}` has no {INTERFACE_FILE} in {dir}. `iii call fx::check path={dir}` writes it."
-                ),
-                WorkerSource::Package { .. } => {
-                    format!("the package of `{worker}` has no {INTERFACE_FILE}, in {dir}.")
-                }
-            }));
-        };
+        let interface = required(compose, worker)?;
         selection
             .warnings
             .extend(stale(compose, &interface, container));
@@ -153,6 +143,24 @@ pub fn select(
         .cloned()
         .collect();
     Ok(selection)
+}
+
+/// The interface of a container of the compose file, or an error with what to
+/// do when its folder has none.
+pub fn required(compose: &ComposeFile, worker: &str) -> Result<Interface, FxError> {
+    let container = &compose.containers[worker];
+    if let Some(interface) = read(compose, worker, container)? {
+        return Ok(interface);
+    }
+    let dir = shown_dir(compose, worker, container);
+    Err(bad(match container.worker {
+        WorkerSource::Path { .. } => format!(
+            "`{worker}` has no {INTERFACE_FILE} in {dir}. `iii call fx::check path={dir}` writes it."
+        ),
+        WorkerSource::Package { .. } => {
+            format!("the package of `{worker}` has no {INTERFACE_FILE}, in {dir}.")
+        }
+    }))
 }
 
 /// A container key that names no file of the library is an error.

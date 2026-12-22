@@ -641,28 +641,60 @@ fn small_project(root: &Path, base: &str, workers: &[(&str, &[&str])]) -> PathBu
 
 #[test]
 fn a_kept_worker_file_counts_in_the_check_of_the_export_names() {
+    // One call of both; a call of one that is a group of the other.
+    for (ids, name) in [
+        (["orders::save", "orders::save"], "orders.save"),
+        (["orders::item::save", "orders::item"], "orders.item"),
+        (["orders::item", "orders::item::save"], "orders.item"),
+    ] {
+        let root = tempfile::tempdir().expect("a temp folder");
+        let project = small_project(root.path(), ".", &[("a", &ids[..1]), ("b", &ids[1..])]);
+        run(&project, &["a"]);
+        let before = files(&project.join(LIBRARY));
+        let expected = format!("`a` and `b` both give `{name}`: the index exports one name once.");
+        // `b` alone: the index keeps `a`.
+        let error = run_err(&project, &["b"]);
+        assert_eq!(
+            (error.code(), error.to_string()),
+            ("FX_BAD_REQUEST", expected.clone())
+        );
+        assert_eq!(files(&project.join(LIBRARY)), before, "nothing changes");
+        // The names are the ones on the disk: `a` with no interface now keeps its file.
+        fs::remove_file(project.join("workers/a/interface.json")).expect("remove");
+        assert_eq!(run_err(&project, &["b"]).to_string(), expected);
+    }
+}
+
+#[test]
+fn two_workers_with_calls_below_one_name_give_one_object() {
     let root = tempfile::tempdir().expect("a temp folder");
-    let project = small_project(
-        root.path(),
-        ".",
-        &[("a", &["orders::save"]), ("b", &["orders::list"])],
+    let ids: [(&str, &[&str]); 3] = [
+        ("cron", &["cron::runs::list", "cron::state::size"]),
+        ("state", &["state::get", "cron::state::get"]),
+        ("web", &["web::fetch"]),
+    ];
+    let project = small_project(root.path(), ".", &ids);
+    // Each worker keeps its files as they are alone; the index joins the name.
+    run(&project, &["state", "web"]);
+    let alone = text(&project, "state.js");
+    assert!(!text(&project, "index.js").contains("__iii_merged"));
+    run(&project, &["cron"]);
+    assert_eq!(text(&project, "state.js"), alone);
+    let index = text(&project, "index.js");
+    assert!(
+        index.contains(
+            "const __iii_shared0 = __iii_merged(calls0(__iii_currentClient), calls1(__iii_currentClient)).cron\n\
+             export { __iii_shared0 as cron }\n"
+        ),
+        "{index}"
     );
-    run(&project, &["a"]);
-    let before = files(&project.join(LIBRARY));
-    // `b` alone: the index keeps `a`, and both give `orders`.
-    let error = run_err(&project, &["b"]);
-    assert_eq!(error.code(), "FX_BAD_REQUEST");
-    assert_eq!(
-        error.to_string(),
-        "`a` and `b` both give `orders`: the index exports one name once."
-    );
-    assert_eq!(files(&project.join(LIBRARY)), before, "nothing changes");
-    // The names are the ones on the disk: `a` with no interface now keeps its file.
-    fs::remove_file(project.join("workers/a/interface.json")).expect("remove");
-    let error = run_err(&project, &["b"]);
-    assert_eq!(
-        error.to_string(),
-        "`a` and `b` both give `orders`: the index exports one name once."
+    let types = text(&project, "index.d.ts");
+    assert!(
+        types.contains(
+            "declare const __iii_shared0: ReturnType<typeof calls0>['cron'] & ReturnType<typeof calls1>['cron']\n\
+             export { __iii_shared0 as cron }\n"
+        ),
+        "{types}"
     );
 }
 
@@ -1042,18 +1074,28 @@ fn calls_with_the_names_of_module_bindings_type_check_and_run_in_node() {
         &[
             ("calls", &["calls::save"]),
             ("currentClient", &["currentClient::save"]),
+            // Two names of two workers; `calls0` is a binding of the index.
+            (
+                "cron",
+                &["cron::runs::list", "cron::state::size", "calls0::a"],
+            ),
+            ("state", &["state::get", "cron::state::get", "calls0::b"]),
         ],
     );
-    run(&project, &["calls", "currentClient"]);
+    run(&project, &["calls", "currentClient", "cron", "state"]);
     let folder = project.join("consumer");
     fs::create_dir_all(folder.join("node_modules")).expect("folder");
     install_library(&project.join(LIBRARY), &folder);
     fs::write(folder.join("package.json"), "{ \"type\": \"module\" }\n").expect("package");
     fs::write(
         folder.join("names.ts"),
-        "import { calls, currentClient, withClient, type Client } from 'worker-clients'\n\
+        "import { calls, calls0, cron, currentClient, state, withClient, type Client, type CronStateGetInput } from 'worker-clients'\n\
          declare const other: Client\n\
-         export const all: Promise<unknown>[] = [calls.save({}), currentClient.save({}), withClient(other).calls.save({})]\n",
+         const input: CronStateGetInput = {}\n\
+         export const all: Promise<unknown>[] = [calls.save({}), currentClient.save({}), withClient(other).calls.save({}),\n\
+         cron.runs.list({}), cron.state.size({}), cron.state.get(input), state.get({}), calls0.a({}), calls0.b({}), withClient(other).cron.state.get(input)]\n\
+         // @ts-expect-error no worker has this call\n\
+         export const none = cron.state.set\n",
     )
     .expect("names.ts");
     fs::write(
@@ -1081,6 +1123,10 @@ fn calls_with_the_names_of_module_bindings_type_check_and_run_in_node() {
          const client = { async call(request) { seen.push(request.function_id) } }\n\
          await lib.withClient(client).calls.save({})\n\
          await lib.withClient(client).currentClient.save({})\n\
+         const { cron, calls0 } = lib.withClient(client)\n\
+         for (const call of [cron.runs.list, cron.state.size, cron.state.get, calls0.a, calls0.b]) await call({})\n\
+         globalThis[Symbol.for('iii-sdk.current-client')] = () => client\n\
+         for (const call of [lib.cron.state.size, lib.cron.state.get, lib.calls0.b]) await call({})\n\
          console.log(JSON.stringify([seen, typeof lib.calls.save, typeof lib.currentClient.save]))\n",
     )
     .expect("names.mjs");
@@ -1097,7 +1143,10 @@ fn calls_with_the_names_of_module_bindings_type_check_and_run_in_node() {
     );
     assert_eq!(
         String::from_utf8_lossy(&node.stdout).trim(),
-        r#"[["calls::save","currentClient::save"],"function","function"]"#
+        concat!(
+            r#"[["calls::save","currentClient::save","cron::runs::list","cron::state::size","cron::state::get","#,
+            r#""calls0::a","calls0::b","cron::state::size","cron::state::get","calls0::b"],"function","function"]"#
+        )
     );
 }
 
@@ -1169,7 +1218,7 @@ fn the_library_type_checks_and_runs_in_node() {
     assert_eq!(
         seen,
         serde_json::json!({
-            "before": "worker-clients: no iii SDK of this process gives its client. Call registerWorker of iii-sdk first, or use withClient(client).",
+            "before": "worker-clients: no iii SDK of this process gives its client. Call registerWorker of iii-sdk first, or use withClient(client). An iii-sdk with no currentClient gives this error too: install the iii-sdk of your version of iii.",
             "noClient": "this process has no iii client: call registerWorker first",
             "one": [
                 ["state::set", { "scope": "orders", "key": "o-1", "value": 1 }],

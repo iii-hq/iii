@@ -8,8 +8,8 @@
 //! library of the six fixture interfaces, its golden files
 //! (`tests/fx/generate/<target>/`), and the rules of each language.
 //!
-//! `FX_GENERATE_BLESS=1` writes the golden files again, with `{SDK_PEP440}` for
-//! the iii-sdk version of this tree. The tests that build a consumer of a
+//! `FX_GENERATE_BLESS=1` writes the golden files again, with `{SDK}` for the
+//! iii-sdk of the Python library of this tree. The tests that build a consumer of a
 //! library (cargo, mypy, go) are ignored: they need the tooling of each
 //! language. The tests that call the SDK test engine need
 //! `III_FX_ENGINE_URL` too (`ws://127.0.0.1:49199`).
@@ -20,7 +20,8 @@ use std::process::Command;
 
 use iii_compose::fx::Place;
 use iii_compose::fx::error::FxError;
-use iii_compose::fx::generate::sdk::tree_version;
+use iii_compose::fx::generate::python::sdk_requirement;
+use iii_compose::fx::generate::sdk::{Published, published, tree_version};
 use iii_compose::fx::generate::{GenerateRequest, GenerateResult, Install, generate};
 
 /// The fixture workers, and the language of each one (`None`: a package).
@@ -36,13 +37,13 @@ const WORKERS: [(&str, Option<&str>); 6] = [
 const TARGETS: [&str; 3] = ["rust", "python", "go"];
 
 /// The iii-sdk of the Rust workers of the project, and the Go SDK of its Go worker.
-const RUST_SDK: &str = "iii-sdk = \"0.28\"\n";
-const GO_SDK: &str = "v0.28.0-rc.4";
+const RUST_SDK: &str = "iii-sdk = \"=0.28.0-alpha.4\"\n";
+const GO_SDK: &str = "v0.28.0-alpha.4";
 
 /// The golden files have this in place of the iii-sdk of the Python library:
 /// the version of this tree, which each release changes. The Rust and Go SDKs
 /// above come from the fixture workers, not from the tree.
-const SDK_PEP440: &str = "{SDK_PEP440}";
+const SDK: &str = "{SDK}";
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fx")
@@ -185,22 +186,13 @@ fn files(folder: &Path) -> Vec<(String, String)> {
     out
 }
 
-/// The files of a library, with the iii-sdk version of this tree as
-/// [`SDK_PEP440`]. The PEP 440 form is the one of `pep440` in `python.rs`.
+/// The files of a library, with the iii-sdk of the Python library of this
+/// tree, or none, as [`SDK`].
 fn versionless(folder: &Path) -> Vec<(String, String)> {
-    let version = tree_version();
-    let pep440 = match version.split_once('-') {
-        Some((base, pre)) => {
-            let pre = pre
-                .replace('.', "")
-                .replace("alpha", "a")
-                .replace("beta", "b");
-            format!("{base}{pre}")
-        }
-        None => version,
-    };
-    let from = format!("\"iii-sdk>={pep440}\"");
-    let to = format!("\"iii-sdk>={SDK_PEP440}\"");
+    let sdk =
+        sdk_requirement(&tree_version()).map_or_else(String::new, |sdk| format!("\"{sdk}\", "));
+    let from = format!("\ndependencies = [{sdk}\"typing");
+    let to = format!("\ndependencies = [\"{SDK}\", \"typing");
     files(folder)
         .into_iter()
         .map(|(name, text)| (name, text.replace(&from, &to)))
@@ -473,46 +465,151 @@ fn a_file_of_a_person_in_the_library_stays_and_is_not_written_over() {
     }
 }
 
+/// The file of a module in a library.
+fn module(target: &str, name: &str) -> String {
+    match target {
+        "rust" => format!("src/{name}.rs"),
+        _ => format!("worker_clients/{name}.py"),
+    }
+}
+
 #[test]
-fn two_workers_with_one_module_are_an_error_with_a_kept_file_too() {
-    let workers: [(&str, &[&str]); 2] = [("a", &["orders::save"]), ("b", &["Orders::list"])];
-    for (target, expected) in [
-        (
-            "rust",
-            "`a` and `b` both give the module `orders` (as Rust or the file system reads it): the crate has one module of a name.",
-        ),
-        (
-            "python",
-            "`a` and `b` both give the module `orders` (as Python or the file system reads it): the package has one module of a name.",
-        ),
-    ] {
+fn two_workers_with_calls_in_one_module_share_its_file() {
+    let ids: [(&str, &[&str]); 2] = [
+        ("cron", &["cron::runs::list", "cron::state::size"]),
+        ("state", &["state::get", "cron::state::get"]),
+    ];
+    for target in ["rust", "python"] {
         let root = tempfile::tempdir().expect("a temp folder");
-        let project = small_project(root.path(), target, &workers);
-        assert_eq!(run_err(&project, target, &["a", "b"]).to_string(), expected);
-        run(&project, target, &["a"]);
-        let before = files(&library(&project, target));
-        let error = run_err(&project, target, &["b"]);
-        assert_eq!(
-            (error.code(), error.to_string().as_str()),
-            ("FX_BAD_REQUEST", expected)
-        );
-        assert_eq!(files(&library(&project, target)), before, "nothing changes");
-    }
-    // Two names that are one name in NFC are one module, a kept file too.
-    // Python names the module in NFKC (composed).
-    let nfc: [(&str, &[&str]); 2] = [("a", &["caf\u{e9}::x"]), ("b", &["cafe\u{301}::y"])];
-    for (target, module) in [("rust", "cafe\u{301}"), ("python", "caf\u{e9}")] {
-        let root = tempfile::tempdir().expect("a temp folder");
-        let project = small_project(root.path(), target, &nfc);
-        run(&project, target, &["a"]);
-        let error = run_err(&project, target, &["b"]);
+        let project = small_project(root.path(), target, &ids);
+        let made = || files(&library(&project, target));
+        let of = |files: &[(String, String)], name: &str| -> String {
+            let name = module(target, name);
+            let file = files.iter().find(|(file, _)| *file == name);
+            file.map(|(_, text)| text.clone()).unwrap_or_default()
+        };
+        run(&project, target, &["cron"]);
+        let cron = made();
+        fs::remove_dir_all(library(&project, target)).expect("remove");
+        run(&project, target, &["state"]);
+        let state = made();
+        assert!(of(&state, "cron").contains("cron::state::get"), "{target}");
+        // `cron` alone: the module `cron` has the calls of the kept `state` too.
+        let result = run(&project, target, &["cron"]);
+        assert_eq!(result.workers, ["cron", "state"], "{target}");
+        assert!(result.removed.is_empty(), "{target}");
+        let both = made();
+        let shared = of(&both, "cron");
+        for id in ["cron::runs::list", "cron::state::size", "cron::state::get"] {
+            assert!(
+                shared.contains(&format!("\"{id}\"")),
+                "{target}: {id}\n{shared}"
+            );
+        }
+        for worker in ["cron", "state"] {
+            assert!(shared.contains(&format!(" worker: {worker}\n")), "{shared}");
+            let from = format!(" from workers/{worker}/interface.json sha256:");
+            assert!(shared.contains(&from), "{shared}");
+        }
+        assert_eq!(of(&both, "state"), of(&state, "state"), "{target}");
+        // Each order of the calls gives the same bytes.
+        assert!(run(&project, target, &[]).written.is_empty(), "{target}");
+        fs::remove_dir_all(library(&project, target)).expect("remove");
+        run(&project, target, &["state", "cron"]);
+        assert_eq!(made(), both, "{target}");
+
+        // `verify` reads the hash of each worker of the module.
+        let verify = |workers: &[&str]| {
+            let request = GenerateRequest {
+                verify: true,
+                ..request(target, workers)
+            };
+            generate(&request, &place(&project))
+        };
+        verify(&[]).expect("no file is stale");
+        let interface = project.join("workers/state/interface.json");
+        let old = fs::read_to_string(&interface).expect("read");
+        fs::write(&interface, format!("{old}\n")).expect("write");
+        let error = verify(&["state"]).expect_err("stale");
+        assert_eq!(error.code(), "FX_STALE");
         assert!(
-            error
-                .to_string()
-                .starts_with(&format!("`a` and `b` both give the module `{module}`")),
-            "{target}: {error}"
+            error.to_string().contains(&module(target, "cron")),
+            "{error}"
         );
+        verify(&["cron"]).expect("the interface of `cron` is the same");
+
+        // The call needs the interface of the kept worker of the module.
+        fs::remove_file(&interface).expect("remove");
+        assert_eq!(
+            run_err(&project, target, &["cron"]).to_string(),
+            format!(
+                "worker-clients/{target}/{} has calls of `state` too, and the call makes it again: \
+                 `state` has no interface.json in workers/state. \
+                 `iii call fx::check path=workers/state` writes it.",
+                module(target, "cron")
+            )
+        );
+        assert_eq!(made(), both, "{target}: nothing changes");
+
+        // `state` leaves: the module is the one of `cron` alone.
+        let compose = project.join("worker-compose.yaml");
+        fs::write(
+            &compose,
+            "containers:\n  cron:\n    worker: path://workers/cron\n",
+        )
+        .expect("write");
+        let result = run(&project, target, &[]);
+        let state = format!("worker-clients/{target}/{}", module(target, "state"));
+        assert_eq!(result.removed, [state], "{target}");
+        assert_eq!(made(), cron, "{target}");
     }
+}
+
+#[test]
+fn two_workers_with_one_call_are_an_error_with_a_kept_file_too() {
+    for (target, join, end) in [
+        ("rust", "::", "the crate has one call of a name."),
+        ("python", ".", "the package has one call of a name."),
+    ] {
+        for (first, second, names) in [
+            ("orders::save", "Orders::save", ["orders", "save"]),
+            ("orders::item::save", "orders::item", ["orders", "item"]),
+        ] {
+            let root = tempfile::tempdir().expect("a temp folder");
+            let project = small_project(root.path(), target, &[("a", &[first]), ("b", &[second])]);
+            let expected = format!("`a` and `b` both give `{}`: {end}", names.join(join));
+            assert_eq!(run_err(&project, target, &["a", "b"]).to_string(), expected);
+            run(&project, target, &["a"]);
+            let before = files(&library(&project, target));
+            let error = run_err(&project, target, &["b"]);
+            assert_eq!(
+                (error.code(), error.to_string()),
+                ("FX_BAD_REQUEST", expected)
+            );
+            assert_eq!(files(&library(&project, target)), before, "nothing changes");
+        }
+    }
+    // Two names that are one name in NFC are one module of Rust, with two files.
+    // Python names the module in NFKC (composed): one file.
+    let nfc: [(&str, &[&str]); 2] = [("a", &["caf\u{e9}::x"]), ("b", &["cafe\u{301}::y"])];
+    let root = tempfile::tempdir().expect("a temp folder");
+    let project = small_project(root.path(), "rust", &nfc);
+    run(&project, "rust", &["a"]);
+    assert_eq!(
+        run_err(&project, "rust", &["b"]).to_string(),
+        "`a` and `b` both give the module `cafe\u{301}` (as Rust or the file system reads it): the crate has one module of a name."
+    );
+    let project = small_project(&root.path().join("python"), "python", &nfc);
+    run(&project, "python", &["a"]);
+    run(&project, "python", &["b"]);
+    let text = fs::read_to_string(library(&project, "python").join(module("python", "caf\u{e9}")));
+    let text = text.expect("read");
+    assert!(text.contains("\"caf\u{e9}::x\"") && text.contains("\"cafe\u{301}::y\""));
+}
+
+#[test]
+fn two_go_containers_with_one_package_are_an_error_with_a_kept_file_too() {
+    let workers: [(&str, &[&str]); 2] = [("a", &["orders::save"]), ("b", &["Orders::list"])];
     // Go: a package per container, so two containers with one first name are two packages.
     let root = tempfile::tempdir().expect("a temp folder");
     let project = small_project(root.path(), "go", &workers);
@@ -803,7 +900,12 @@ fn the_rust_and_go_library_take_the_sdk_of_their_workers() {
         .as_str()
         .expect("a version")
         .to_string();
-    assert_eq!(sdk(), format!("iii-sdk = \"{version}\""));
+    // Only a release has the SDK of a higher version too.
+    let equal = match published(&version) {
+        Published::From => "",
+        _ => "=",
+    };
+    assert_eq!(sdk(), format!("iii-sdk = \"{equal}{version}\""));
     // One requirement: the library takes it, a path from its folder.
     fs::create_dir_all(project.join("sdk")).expect("folder");
     let path = "iii = { package = \"iii-sdk\", path = \"../../sdk\", features = [\"x\"] }\n";
@@ -824,6 +926,32 @@ fn the_rust_and_go_library_take_the_sdk_of_their_workers() {
         )
     );
     assert_eq!(sdk(), "iii-sdk = { path = \"../../sdk\" }");
+    // An alpha is that alpha only: Cargo reads it as 0.28.1 too.
+    for worker in ["a", "b"] {
+        fs::write(
+            manifest(worker),
+            cargo_toml("iii-sdk = \"0.28.0-alpha.4\"\n"),
+        )
+        .expect("write");
+    }
+    let warnings = |target: &str| -> Vec<String> {
+        let mut out = run(&project, target, &[]).warnings;
+        out.retain(|warning| warning.contains("no current client"));
+        out
+    };
+    assert!(warnings("rust").is_empty());
+    assert_eq!(sdk(), "iii-sdk = \"=0.28.0-alpha.4\"");
+    // An SDK with no current client is a warning.
+    for worker in ["a", "b"] {
+        fs::write(manifest(worker), cargo_toml("iii-sdk = \"0.28\"\n")).expect("write");
+    }
+    let warned = warnings("rust");
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(
+        warned[0].starts_with("`a` takes iii-sdk `0.28`, a version with no current client: the Rust library does not build with it. "),
+        "{warned:?}"
+    );
+    assert_eq!(sdk(), "iii-sdk = \"0.28\"");
 
     let root = tempfile::tempdir().expect("a temp folder");
     let project = small_project(root.path(), "go", &[("a", &["a::get"]), ("b", &["b::get"])]);
@@ -846,17 +974,39 @@ fn the_rust_and_go_library_take_the_sdk_of_their_workers() {
         required(),
         format!("github.com/iii-hq/iii/sdk/packages/go/iii v{version}")
     );
-    go("a", "v0.28.0-rc.4");
+    go("a", "v0.28.0-alpha.4");
     run(&project, "go", &[]);
     assert_eq!(
         required(),
-        "github.com/iii-hq/iii/sdk/packages/go/iii v0.28.0-rc.4"
+        "github.com/iii-hq/iii/sdk/packages/go/iii v0.28.0-alpha.4"
     );
-    go("b", "v0.28.0-rc.3");
+    go("b", "v0.28.0-alpha.3");
     assert_eq!(
         run_err(&project, "go", &[]).to_string(),
-        "`a` takes github.com/iii-hq/iii/sdk/packages/go/iii v0.28.0-rc.4 and `b` takes v0.28.0-rc.3: the Go library takes the SDK of the Go workers, and they must take one. Give them the same requirement."
+        "`a` takes github.com/iii-hq/iii/sdk/packages/go/iii v0.28.0-alpha.4 and `b` takes v0.28.0-alpha.3: the Go library takes the SDK of the Go workers, and they must take one. Give them the same requirement."
     );
+    let warned = || -> Vec<String> {
+        let mut out = run(&project, "go", &[]).warnings;
+        out.retain(|warning| warning.contains("no current client"));
+        out
+    };
+    go("b", "v0.28.0-alpha.4");
+    assert!(warned().is_empty());
+    go("a", "v0.28.1");
+    go("b", "v0.28.1");
+    let warnings = warned();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("`a` takes github.com/iii-hq/iii/sdk/packages/go/iii `v0.28.1`, a version with no current client: "),
+        "{warnings:?}"
+    );
+    // The SDK of a `replace` is not the one of the version.
+    let replaced = format!(
+        "{}\nreplace github.com/iii-hq/iii/sdk/packages/go/iii => ../../sdk\n",
+        go_mod("v0.28.1")
+    );
+    fs::write(project.join("workers/a/go.mod"), replaced).expect("write");
+    assert!(warned().is_empty());
 }
 
 #[test]

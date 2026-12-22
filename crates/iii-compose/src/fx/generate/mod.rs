@@ -38,7 +38,7 @@ pub mod select;
 pub mod text;
 pub mod typed;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -126,11 +126,13 @@ pub struct File {
     pub text: String,
 }
 
-/// The names that the files of a worker give the library: its calls (the
-/// first name of each function id, or the module of it) and its types.
+/// The names that the files of a worker give the library: its calls and its
+/// types.
 #[derive(Clone, Debug, Default)]
 pub struct Exports {
-    pub calls: Vec<String>,
+    /// The names of each call, from the first (`["cron", "runs", "list"]`); a
+    /// Go package, or a module that the call keeps, as one name.
+    pub calls: Vec<Vec<String>>,
     pub types: Vec<String>,
 }
 
@@ -167,14 +169,26 @@ pub trait Writer {
         shown_file: &dyn Fn(&str) -> String,
     ) -> Result<Exports, FxError>;
 
+    /// The first name of the calls of a file that more than one worker can
+    /// give: `src/cron.rs` is `cron`. None: a file is of one worker.
+    fn module_of(&self, _file: &str) -> Option<String> {
+        None
+    }
+
+    /// The file of `module` with the calls of each of these workers there.
+    fn module_file(&self, module: &str, _interfaces: &[&Interface]) -> Result<File, FxError> {
+        Err(bad(format!("`{module}` is a name of one worker.")))
+    }
+
     /// A name as the language and the file system compare it: two names of
     /// one form are a clash.
     fn fold(&self, name: &str) -> String {
         name.to_string()
     }
 
-    /// The message when two workers give one name.
-    fn clash(&self, first: &str, worker: &str, name: &str) -> String;
+    /// The message when two workers give one name: the names of a call, or
+    /// one name (a type, a module, a package).
+    fn clash(&self, first: &str, worker: &str, names: &[String]) -> String;
 
     /// The common files for the workers of the library after the call, and
     /// warnings.
@@ -405,6 +419,11 @@ fn compose_of(request: &GenerateRequest, place: &Place) -> Result<ComposeFile, F
 /// common files for the workers of the library after the call, and the
 /// warnings of the common files. The names that the workers give must
 /// differ, the names of the kept files included.
+///
+/// A module of more than one worker has the calls of each one, in one file:
+/// `cron::state::get` of `state` is in the module `cron` of `cron`. The call
+/// makes it again when one of its workers is written or leaves it, from the
+/// interface of each worker: of a kept one too.
 fn files_of(
     writer: &dyn Writer,
     compose: &ComposeFile,
@@ -414,33 +433,114 @@ fn files_of(
     shown_file: &dyn Fn(&str) -> String,
 ) -> Result<(Vec<File>, Vec<String>), FxError> {
     let mut files = Vec::new();
-    let mut exports = Vec::new();
+    let mut exports: BTreeMap<&str, Exports> = BTreeMap::new();
+    // {a file: the workers whose calls the call writes in it}
+    let mut givers: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
     for interface in &selection.write {
+        let worker = interface.worker.as_str();
         let (written, names) = writer.worker_files(interface)?;
+        for file in &written {
+            givers.entry(file.name.clone()).or_default().insert(worker);
+        }
         files.extend(written);
-        exports.push((interface.worker.clone(), names));
+        exports.insert(worker, names);
+    }
+    // {a file on the disk: the workers of its header}
+    let mut on_disk: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (worker, names) in &found.workers {
+        for name in names {
+            on_disk.entry(name).or_default().push(worker);
+        }
     }
     for worker in &selection.keep {
-        let on_disk = found.workers.get(worker).map_or(&[][..], Vec::as_slice);
-        let names = writer.kept_exports(folder, worker, on_disk, shown_file)?;
-        exports.push((worker.clone(), names));
+        let names = found.workers.get(worker).map_or(&[][..], Vec::as_slice);
+        let names = writer.kept_exports(folder, worker, names, shown_file)?;
+        exports.insert(worker, names);
     }
-    exports.sort_by(|(a, _), (b, _)| a.cmp(b));
+    // The kept workers of a module that the call makes again.
+    let mut kept: BTreeMap<&str, Interface> = BTreeMap::new();
+    for (name, workers) in on_disk {
+        let Some(module) = writer.module_of(name) else {
+            continue;
+        };
+        let stays = |worker: &&&str| selection.keep.iter().any(|keep| keep == **worker);
+        let staying: Vec<&str> = workers.iter().filter(stays).copied().collect();
+        if staying.len() == workers.len() && !givers.contains_key(name) {
+            continue; // no worker of the module changes
+        }
+        for worker in staying {
+            if !kept.contains_key(worker) {
+                let interface = select::required(compose, worker).map_err(|error| {
+                    bad(format!(
+                        "{} has calls of `{worker}` too, and the call makes it again: {error}",
+                        shown_file(name)
+                    ))
+                })?;
+                kept.insert(worker, interface);
+            }
+            let (_, mut now) = writer.worker_files(&kept[worker])?;
+            now.calls.retain(|names| names[0] == module);
+            if !now.calls.is_empty() {
+                givers.entry(name.to_string()).or_default().insert(worker);
+            }
+            let names = exports.entry(worker).or_default();
+            names.calls.retain(|names| names[0] != module);
+            names.calls.extend(now.calls);
+        }
+    }
+    let exports: Vec<(String, Exports)> = exports
+        .into_iter()
+        .map(|(worker, names)| (worker.to_string(), names))
+        .collect();
     check_exports(writer, &exports)?;
+    for (name, workers) in &givers {
+        if workers.len() == 1 && files.iter().any(|file| file.name == *name) {
+            continue;
+        }
+        let interfaces: Vec<&Interface> = workers
+            .iter()
+            .filter_map(|worker| {
+                let written = selection.write.iter().find(|one| one.worker == *worker);
+                written.or_else(|| kept.get(worker))
+            })
+            .collect();
+        let module = writer.module_of(name).unwrap_or_default();
+        files.retain(|file| file.name != *name);
+        files.push(writer.module_file(&module, &interfaces)?);
+    }
     let (common, warnings) = writer.common_files(compose, folder, &exports)?;
     files.extend(common);
     Ok((files, warnings))
 }
 
-/// Two workers of one library cannot give one name.
+/// Two workers of one library cannot give one name: a call or a type of both,
+/// or a call of one that is a group of calls of the other. Two groups of one
+/// name are one group, with the calls of each worker.
 fn check_exports(writer: &dyn Writer, workers: &[(String, Exports)]) -> Result<(), FxError> {
-    let mut owner: indexmap::IndexMap<String, &str> = indexmap::IndexMap::new();
+    struct Owner<'a> {
+        worker: &'a str,
+        /// The first name, as the worker has it.
+        start: &'a str,
+        group: bool,
+    }
+    let mut owners: HashMap<Vec<String>, Owner> = HashMap::new();
     for (worker, exports) in workers {
-        for name in exports.calls.iter().chain(&exports.types) {
-            if let Some(first) = owner.insert(writer.fold(name), worker)
-                && first != worker
-            {
-                return Err(bad(writer.clash(first, worker, name)));
+        let types = exports.types.iter().map(std::slice::from_ref);
+        for path in exports.calls.iter().map(Vec::as_slice).chain(types) {
+            let mut key = Vec::new();
+            for (at, name) in path.iter().enumerate() {
+                key.push(writer.fold(name));
+                let (start, group) = (path[0].as_str(), at + 1 < path.len());
+                let owner = owners.entry(key.clone()).or_insert(Owner {
+                    worker,
+                    start,
+                    group,
+                });
+                if owner.worker == worker {
+                    owner.group &= group;
+                } else if !(owner.group && group && owner.start == start) {
+                    return Err(bad(writer.clash(owner.worker, worker, &path[..=at])));
+                }
             }
         }
     }
@@ -472,8 +572,8 @@ pub fn is_generated(file_name: &str, bytes: &[u8]) -> bool {
     bytes[start..].starts_with(format!("{mark} {MARK}").as_bytes())
 }
 
-/// The files of the library folder that the generator wrote, by the worker
-/// that each file names in its header (`worker: <key>`), from `paths`: the
+/// The files of the library folder that the generator wrote, by each worker
+/// that a file names in its header (`worker: <key>`), from `paths`: the
 /// files of the form of a worker file. A file with no header is a warning.
 fn found_by_header(
     folder: &Path,
@@ -491,12 +591,15 @@ fn found_by_header(
             ));
             continue;
         }
-        match text::worker_of_header(&String::from_utf8_lossy(&bytes)) {
-            Some(worker) => found.workers.entry(worker).or_default().push(name.clone()),
-            None => found.warnings.push(format!(
+        let workers = text::workers_of_header(&String::from_utf8_lossy(&bytes));
+        if workers.is_empty() {
+            found.warnings.push(format!(
                 "{} names no worker in its header: fx::generate leaves it as it is.",
                 shown_file(name)
-            )),
+            ));
+        }
+        for worker in workers {
+            found.workers.entry(worker).or_default().push(name.clone());
         }
     }
     for files in found.workers.values_mut() {
@@ -702,22 +805,19 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// The files that leave the library: each file of a worker that leaves, and
-/// each file of a written worker that the call does not write now (a name
+/// each file of a written worker, that the call does not write now (a name
 /// that the worker does not give any more).
 fn removed_files(found: &Found, selection: &Selection, files: &[File]) -> Vec<String> {
     let written: std::collections::HashSet<&str> =
         files.iter().map(|file| file.name.as_str()).collect();
-    let mut out = Vec::new();
-    for worker in &selection.remove {
-        out.extend(found.workers.get(worker).into_iter().flatten().cloned());
-    }
-    for interface in &selection.write {
-        let on_disk = found.workers.get(&interface.worker).into_iter().flatten();
-        out.extend(
-            on_disk
-                .filter(|name| !written.contains(name.as_str()))
-                .cloned(),
-        );
+    let workers = selection.write.iter().map(|interface| &interface.worker);
+    let mut out: Vec<String> = Vec::new();
+    for worker in selection.remove.iter().chain(workers) {
+        for name in found.workers.get(worker).into_iter().flatten() {
+            if !written.contains(name.as_str()) && !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
     }
     out
 }

@@ -7,44 +7,44 @@ interface Client {
 }
 
 export type NotesDeleteInput = {
-  id: string
-  tenant: string
+  id: string;
+  tenant: string;
 }
 /** The result of `notes::delete`. `deleted` is false when the note was not there. */
 export type NotesDeleteOutput = {
-  deleted: boolean
-  id: string
+  deleted: boolean;
+  id: string;
 }
 
 export type NotesGetInput = {
-  id: string
-  tenant: string
+  id: string;
+  tenant: string;
 }
 /** One note. `text` is null when the note is not there. */
 export type NotesGetOutput = {
-  id: string
-  tenant: string
-  text?: string | null
+  id: string;
+  tenant: string;
+  text?: string | null;
 }
 
 export type NotesPullInput = {
-  id: string
+  id: string;
 }
 /** The result of `notes::pull`. */
 export type NotesPullOutput = {
-  id: string
-  pulled: boolean
+  id: string;
+  pulled: boolean;
 }
 
 export type NotesSaveInput = {
-  id: string
-  tenant: string
-  text: string
+  id: string;
+  tenant: string;
+  text: string;
 }
 /** The result of `notes::save`. `kept` is what `state` has, for an empty note. */
 export type NotesSaveOutput = {
-  kept?: unknown
-  ok: boolean
+  kept?: unknown;
+  ok: boolean;
 }
 
 /** The calls of `notes`, with the client that `client` gives at each call. */
@@ -59,7 +59,7 @@ export default function __iii_calls(client: () => Client): {
      *   write audit:AuditLog (from audit::record, confirmed)
      * grade: confirmed
      */
-    delete(input: NotesDeleteInput): Promise<NotesDeleteOutput>
+    delete(input: NotesDeleteInput): Promise<NotesDeleteOutput>;
     /**
      * Read one note
      *
@@ -67,7 +67,7 @@ export default function __iii_calls(client: () => Client): {
      *   read notes:Notes (ran)
      * grade: confirmed
      */
-    get(input: NotesGetInput): Promise<NotesGetOutput>
+    get(input: NotesGetInput): Promise<NotesGetOutput>;
     /**
      * Pull one note from the feed
      *
@@ -76,7 +76,7 @@ export default function __iii_calls(client: () => Client): {
      *   write notes:Pulled (seen)
      * grade: declared
      */
-    pull(input: NotesPullInput): Promise<NotesPullOutput>
+    pull(input: NotesPullInput): Promise<NotesPullOutput>;
     /**
      * Save one note
      *
@@ -86,8 +86,8 @@ export default function __iii_calls(client: () => Client): {
      *   unknown state::get (from state::get, unknown)
      * grade: confirmed · idempotent (stated)
      */
-    save(input: NotesSaveInput): Promise<NotesSaveOutput>
-  }
+    save(input: NotesSaveInput): Promise<NotesSaveOutput>;
+  };
 }
 
 /** The client of the SDK: in a handler, the client of the handler; else the only client of the process. */
