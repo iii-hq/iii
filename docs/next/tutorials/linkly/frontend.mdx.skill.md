@@ -76,10 +76,11 @@ function `rbac-proxy` invokes on every connection to admit or reject it; you wri
 The `auth` worker owns connection gating, so the `link` worker stays focused on links.
 `auth::browser` runs once per browser connection: it receives the request's `headers`,
 `query_params`, and `ip_address`, and returns the session's permissions (allow/deny additions,
-arbitrary context). Throw to reject. Create `auth/src/index.ts`:
+arbitrary context). Throw to reject. The `iii.worker.yaml` of `auth` has `name: auth`, so
+`fn(browser)` defines `auth::browser`. Create `auth/src/index.ts`:
 
 ```typescript auth/src/index.ts
-import { registerWorker } from "iii-sdk";
+import { fn, registerWorker } from "iii-sdk";
 import { Logger } from "@iii-dev/helpers/observability";
 
 const worker = registerWorker(process.env.III_URL ?? "ws://localhost:49134", {
@@ -87,35 +88,34 @@ const worker = registerWorker(process.env.III_URL ?? "ws://localhost:49134", {
 });
 const logger = new Logger();
 
-worker.registerFunction(
-  "auth::browser",
-  async (input: {
-    headers: Record<string, string>;
-    query_params: Record<string, string[]>;
-    ip_address: string;
-  }) => {
-    // Fail closed: no LINKLY_BROWSER_TOKEN set means no browser is admitted.
-    const expected = process.env.LINKLY_BROWSER_TOKEN;
-    const token = input.query_params.token?.[0];
-    if (!expected || token !== expected) {
-      throw new Error("unauthorized");
-    }
-    // Each tab sends a unique session id and registers in its own
-    // `browser-<session>` namespace, so the functions two tabs register never
-    // collide. Granting only that namespace key keeps a tab out of `default`.
-    const session = input.query_params.session?.[0];
-    if (!session) {
-      throw new Error("missing session");
-    }
-    return {
-      allow_function_registration: true,
-      namespaces: {
-        [`browser-${session}`]: ["ui::on_click", "user::confirm_destructive_op"],
-      },
-      context: { source: "browser" },
-    };
-  },
-);
+async function browser(input: {
+  headers: Record<string, string>;
+  query_params: Record<string, string[]>;
+  ip_address: string;
+}) {
+  // Fail closed: no LINKLY_BROWSER_TOKEN set means no browser is admitted.
+  const expected = process.env.LINKLY_BROWSER_TOKEN;
+  const token = input.query_params.token?.[0];
+  if (!expected || token !== expected) {
+    throw new Error("unauthorized");
+  }
+  // Each tab sends a unique session id and registers in its own
+  // `browser-<session>` namespace, so the functions two tabs register never
+  // collide. Granting only that namespace key keeps a tab out of `default`.
+  const session = input.query_params.session?.[0];
+  if (!session) {
+    throw new Error("missing session");
+  }
+  return {
+    allow_function_registration: true,
+    namespaces: {
+      [`browser-${session}`]: ["ui::on_click", "user::confirm_destructive_op"],
+    },
+    context: { source: "browser" },
+  };
+}
+
+fn(browser);
 
 logger.info("auth worker ready");
 ```
@@ -136,49 +136,50 @@ function in its own namespace, as the target.
 ## Add a server-initiated delete
 
 First give the `link` worker a `link::delete` that removes a link from both the database and the
-`state` cache. Add it to `link/src/index.ts`:
+`state` cache. `delete` is a reserved word, so the handler is `deleteLink` and `fn` takes the id as
+`function_id`. Add it to `link/src/index.ts`:
 
 ```typescript link/src/index.ts
-worker.registerFunction("link::delete", async (payload: { code: string }) => {
-  await worker.call({
-    function_id: "database::execute",
-    payload: { db: DB, sql: "DELETE FROM links WHERE code = ?", params: [payload.code] },
+async function deleteLink(payload: { code: string }) {
+  await database.execute({
+    db: DB,
+    sql: "DELETE FROM links WHERE code = ?",
+    params: [payload.code],
   });
-  await worker.call({
-    function_id: "state::delete",
-    payload: { scope: "links", key: payload.code },
-  });
+  await state.delete({ scope: "links", key: payload.code });
   logger.info("link deleted", { code: payload.code });
   return { deleted: true };
-});
+}
+
+fn(deleteLink, { function_id: "link::delete" });
 ```
 
 Now add a wrapper that asks the connected browser first, then deletes only if the browser confirms.
 The server-side `worker.call` of a browser-registered function is the same primitive you've used
 between server workers, in reverse. This lets us reverse the typical pattern: instead of the browser
 asking the server for confirmation, the server asks the browser. Other implementations would achieve
-this with SSE but here it works like normal synchronous code.
+this with SSE but here it works like normal synchronous code. Both calls stay `worker.call`: the
+first one goes to another namespace, and `link::delete` is a function of the same worker.
 
 ```typescript link/src/index.ts
-worker.registerFunction(
-  "link::request_delete",
-  async (payload: { code: string; session: string }) => {
-    const { confirmed } = await worker.call<
-      { code: string; action: string },
-      { confirmed: boolean }
-    >({
-      function_id: "user::confirm_destructive_op",
-      // Ask the one tab that owns this session, in its private namespace.
-      namespace: `browser-${payload.session}`,
-      payload: { code: payload.code, action: `delete link "${payload.code}"` },
-    });
-    if (!confirmed) {
-      return { deleted: false };
-    }
-    await worker.call({ function_id: "link::delete", payload: { code: payload.code } });
-    return { deleted: true };
-  },
-);
+async function requestDelete(payload: { code: string; session: string }) {
+  const { confirmed } = await worker.call<
+    { code: string; action: string },
+    { confirmed: boolean }
+  >({
+    function_id: "user::confirm_destructive_op",
+    // Ask the one tab that owns this session, in its private namespace.
+    namespace: `browser-${payload.session}`,
+    payload: { code: payload.code, action: `delete link "${payload.code}"` },
+  });
+  if (!confirmed) {
+    return { deleted: false };
+  }
+  await worker.call({ function_id: "link::delete", payload: { code: payload.code } });
+  return { deleted: true };
+}
+
+fn(requestDelete, { function_id: "link::request_delete" });
 ```
 
 ## Scaffold the frontend
@@ -222,6 +223,9 @@ VITE_LINKLY_PROXY_URL=ws://localhost:3110
 
 Connect the SDK to our iii instance in `frontend/src/iii.ts`. Note how we're using a different URL
 format and port, this goes back to the setup we did with `rbac-proxy` and RBAC.
+
+The browser SDK has no `fn` and no `worker-clients`. Browser code registers functions with
+`registerFunction` and calls them with `call`.
 
 ```typescript src/iii.ts
 import { registerWorker } from "iii-browser-sdk";
@@ -356,9 +360,9 @@ Register the function the server calls back when it needs human confirmation. It
 prompt and returns the user's decision:
 
 <Note>
-  This function registers and runs the exact same as other functions did in previous chapters.
-  Except for managing auth and permissions there is no functional difference between client side and
-  server side.
+  This function runs the exact same as the functions of the previous chapters. Except for
+  `registerFunction` in place of `fn`, and for managing auth and permissions, there is no functional
+  difference between client side and server side.
 </Note>
 
 ```tsx src/App.tsx

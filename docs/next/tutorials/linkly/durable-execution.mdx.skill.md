@@ -63,6 +63,13 @@ database:
 If `database::query db=analytics` later answers `UNKNOWN_DB`, the `analytics` entry is nested at the
 wrong level.
 
+Start `queue`, then add its functions to `worker-clients`, so `link` can call them by name:
+
+```bash
+iii call compose::up container=queue
+iii call fx::generate target=javascript worker=queue
+```
+
 ## Make redirects fast with a queue
 
 A queue holds work that is accepted now and run later. The `clicks` queue you uncommented above is
@@ -75,28 +82,42 @@ the one `link::record_click` uses.
 
 You already wrote `link::record_click` in Chapter 3, where `http::redirect` calls it directly. Any
 function can run from a queue, so `link::record_click` stays as it is. What changes is the call: a
-`CallAction` on the call tells iii how to run it.
+`CallAction` on the call tells iii how to run it. It stays a `worker.call`: a call through
+`worker-clients` takes a payload only, not an `action`, and the project has no library for `link`.
 
 **First import `CallAction`** into `link/src/index.ts`:
 
-```typescript {1} src/index.ts
-import { CallAction, InvocationError, registerWorker } from "iii-sdk";
+```typescript {1,4} src/index.ts
+import { CallAction, fn, InvocationError, registerWorker } from "iii-sdk";
+import type { HttpRequest } from "@iii-dev/helpers/http";
 import { Logger } from "@iii-dev/helpers/observability";
+import { database, iii, state } from "worker-clients";
 ```
 
-Then add an `action` to the existing `link::record_click` call in `http::redirect` so the `queue`
+Then add an `action` to the existing `link::record_click` call in `httpRedirect` so the `queue`
 worker enqueues it instead of running it inline:
 
-```typescript src/index.ts {6}
-worker.registerFunction("http::redirect", async (req) => {
-  // ...unchanged from the Chapter 3 http::redirect: the code, link::resolve and the 404...
+```typescript src/index.ts {17}
+async function httpRedirect(req: HttpRequest) {
+  const code = req.path_params.code;
+  const { url } = await worker.call<{ code: string }, { url: string | null }>({
+    function_id: "link::resolve",
+    payload: { code },
+  });
+  if (!url) {
+    return {
+      status_code: 404,
+      body: { error: "link not found" },
+      headers: { "Content-Type": "application/json" },
+    };
+  }
   await worker.call({
     function_id: "link::record_click",
     payload: { code, clicked_at: new Date().toISOString() },
     action: CallAction.Enqueue({ queue: "clicks" }),
   });
   return { status_code: 302, headers: { Location: url } };
-});
+}
 ```
 
 The redirect now returns as soon as the click is accepted onto the queue. `link::record_click`
@@ -128,14 +149,15 @@ functionality yet, so we'll add that and an HTTP endpoint for it too.
 
 ### Publish on link.created
 
-Publish an event whenever a link is created. Replace `link::create` with this version: it keeps the
+Publish an event whenever a link is created. `iii.durable.publish` from `worker-clients` calls
+`iii::durable::publish`. Replace `create` with this version and keep `fn(create);`: it keeps the
 creation time in a `created_at` variable, writes it with the row, and after `state::set` publishes
 it on the `link.created` topic along with the code and URL. A subscriber then knows when the link
 was created, even when its copy arrives later. A taken code throws before the publish, so it
 publishes nothing:
 
-```typescript {4-6,17,25-28} src/index.ts
-worker.registerFunction("link::create", async (payload: { url: string; code?: string }) => {
+```typescript {4-6,12,16} src/index.ts
+async function create(payload: { url: string; code?: string }) {
   const code = payload.code ?? makeCode();
   const url = /^https?:\/\//i.test(payload.url) ? payload.url : `https://${payload.url}`;
   // One timestamp for the row and the event, so subscribers see when the link
@@ -143,29 +165,17 @@ worker.registerFunction("link::create", async (payload: { url: string; code?: st
   const created_at = new Date().toISOString();
   // ON CONFLICT DO NOTHING turns a taken code into zero inserted rows instead
   // of a database error, so link::create can say so in its own words.
-  const { affected_rows } = await worker.call<
-    { db: string; sql: string; params: string[] },
-    { affected_rows: number }
-  >({
-    function_id: "database::execute",
-    payload: {
-      db: DB,
-      sql: "INSERT INTO links (code, url, created_at) VALUES (?, ?, ?) ON CONFLICT(code) DO NOTHING",
-      params: [code, url, created_at],
-    },
+  const { affected_rows } = await database.execute({
+    db: DB,
+    sql: "INSERT INTO links (code, url, created_at) VALUES (?, ?, ?) ON CONFLICT(code) DO NOTHING",
+    params: [code, url, created_at],
   });
   if (affected_rows === 0) throw new Error(`code \`${code}\` is already taken`);
-  await worker.call({
-    function_id: "state::set",
-    payload: { scope: "links", key: code, value: { url } },
-  });
-  await worker.call({
-    function_id: "iii::durable::publish",
-    payload: { topic: "link.created", data: { code, url, created_at } },
-  });
+  await state.set({ scope: "links", key: code, value: { url } });
+  await iii.durable.publish({ topic: "link.created", data: { code, url, created_at } });
   logger.info("link created", { code, url });
   return { code, url };
-});
+}
 ```
 
 ### Publish on link.updated
@@ -176,30 +186,27 @@ First, the domain function: it updates the database row and publishes a `link.up
 own topic, the same way. Place it at the end of `link/src/index.ts`:
 
 ```typescript src/index.ts
-worker.registerFunction("link::update", async (payload: { code: string; url: string }) => {
+async function update(payload: { code: string; url: string }) {
   const url = /^https?:\/\//i.test(payload.url) ? payload.url : `https://${payload.url}`;
-  await worker.call({
-    function_id: "database::execute",
-    payload: {
-      db: DB,
-      sql: "UPDATE links SET url = ? WHERE code = ?",
-      params: [url, payload.code],
-    },
+  await database.execute({
+    db: DB,
+    sql: "UPDATE links SET url = ? WHERE code = ?",
+    params: [url, payload.code],
   });
-  await worker.call({
-    function_id: "iii::durable::publish",
-    payload: { topic: "link.updated", data: { code: payload.code, url } },
-  });
+  await iii.durable.publish({ topic: "link.updated", data: { code: payload.code, url } });
   return { code: payload.code, url };
-});
+}
+
+fn(update);
 ```
 
 ### Expose link updating via HTTP
 
-Then connect `link::update` with an HTTP handler that validates input and calls the domain function:
+Then connect `link::update` with an HTTP handler that validates input and calls the domain function.
+It calls `link::update` with `worker.call`, because that function is in the same worker:
 
 ```typescript src/index.ts
-worker.registerFunction("http::update", async (req) => {
+async function httpUpdate(req: HttpRequest<{ url?: string }>) {
   const code = req.path_params.code;
   const url = req.body?.url;
   if (!url) {
@@ -214,7 +221,9 @@ worker.registerFunction("http::update", async (req) => {
     payload: { code, url },
   });
   return { status_code: 200, body: link, headers: { "Content-Type": "application/json" } };
-});
+}
+
+fn(httpUpdate, { function_id: "http::update" });
 ```
 
 And finally the observer that routes `PUT /links/:code` to `http::update`:
@@ -243,12 +252,11 @@ topic: observe `queue::on-message` with `topic: "link.updated"` in its `args`.
 </Info>
 
 ```typescript src/index.ts
-worker.registerFunction("link::on_link_updated", async (data: { code: string; url: string }) => {
-  await worker.call({
-    function_id: "state::set",
-    payload: { scope: "links", key: data.code, value: { url: data.url } },
-  });
-});
+async function onLinkUpdated(data: { code: string; url: string }) {
+  await state.set({ scope: "links", key: data.code, value: { url: data.url } });
+}
+
+fn(onLinkUpdated, { function_id: "link::on_link_updated" });
 
 worker.observe(
   { function_id: "queue::on-message", args: { topic: "link.updated" } },
@@ -296,7 +304,23 @@ topic and records every new short link under the UTC day of the event's `created
 Delivery is at least once, so the same event can arrive twice. Instead of adding 1 to a counter, the
 worker keeps one row per link in `link_events`, keyed by `code`, and writes it with a single
 `INSERT ... ON CONFLICT(code) DO NOTHING`: a redelivered event finds its row and changes nothing.
-The per-day counts come from `daily_link_counts`, a view that counts those rows by day:
+The per-day counts come from `daily_link_counts`, a view that counts those rows by day.
+
+`analytics` calls `database` through the Python form of `worker-clients`. Generate it:
+
+```bash
+iii call fx::generate target=python worker=database
+```
+
+Then add the library to the requirements of `analytics`, as one line of
+`analytics/requirements.txt`:
+
+```text analytics/requirements.txt
+../worker-clients/python
+```
+
+In the code, `@fn` defines a function. Its id is the `name` in `analytics/iii.worker.yaml`, `::`,
+and the name of the handler: `analytics::on_link_created`.
 
 <Accordion title="analytics/src/main.py">
 
@@ -305,13 +329,10 @@ import os
 import time
 from datetime import datetime, timezone
 
-from iii import register_worker, InitOptions
+from iii import InitOptions, fn, register_worker
 from iii_helpers.observability import Logger
+from worker_clients import database
 
-worker = register_worker(
-    os.environ.get("III_URL", "ws://localhost:49134"),
-    InitOptions(worker_name="analytics"),
-)
 logger = Logger()
 
 DB = "analytics"
@@ -334,37 +355,37 @@ def ensure_schema() -> None:
     for attempt in range(1, 31):
         try:
             for sql in SCHEMA:
-                worker.call(
-                    {"function_id": "database::execute", "payload": {"db": DB, "sql": sql}}
-                )
+                database.execute({"db": DB, "sql": sql})
             return
         except Exception:
             if attempt >= 30:
                 raise
             time.sleep(1)
 
+@fn
 def on_link_created(data: dict) -> dict:
     """Runs whenever link publishes `link.created`. Records the link's day."""
     # The day the link was created (UTC), not the day this copy arrived.
     created_at = datetime.fromisoformat(data["created_at"].replace("Z", "+00:00"))
     day = created_at.astimezone(timezone.utc).strftime("%Y-%m-%d")
-    worker.call(
+    database.execute(
         {
-            "function_id": "database::execute",
-            "payload": {
-                "db": DB,
-                "sql": "INSERT INTO link_events (code, day) VALUES (?, ?) "
-                "ON CONFLICT(code) DO NOTHING",
-                "params": [data["code"], day],
-            },
+            "db": DB,
+            "sql": "INSERT INTO link_events (code, day) VALUES (?, ?) "
+            "ON CONFLICT(code) DO NOTHING",
+            "params": [data["code"], day],
         }
     )
     logger.info(f"recorded new link {data['code']} for {day}")
     return {"ok": True}
 
+worker = register_worker(
+    os.environ.get("III_URL", "ws://localhost:49134"),
+    InitOptions(worker_name="analytics"),
+)
+
 ensure_schema()
 
-worker.register_function("analytics::on_link_created", on_link_created)
 worker.observe(
     {"function_id": "queue::on-message", "args": {"topic": "link.created"}},
     "analytics::on_link_created",
