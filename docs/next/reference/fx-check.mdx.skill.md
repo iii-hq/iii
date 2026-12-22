@@ -59,14 +59,14 @@ check ended.
 
 `functions[]`:
 
-| Field         | Type    | Description                                                                                                                           |
-| ------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `id`          | string  | The function id.                                                                                                                      |
-| `grade`       | string  | `confirmed` when each line ran in the run of the worker and `not_seen` is empty, else `declared`. `unknown` when an ERROR names it.   |
-| `cases`       | integer | The cases of the function. `0` when `relinked`.                                                                                       |
-| `stopped`     | boolean | A call of a case failed after a refused connection, or after a request that no mock answered.                                         |
-| `not_reached` | object  | The lines of the function that did not run in the run of the worker: `{ "<file>": "<line ranges>" }`.                                 |
-| `not_seen`    | array   | What the check cannot see, one text for each table (see below). Not empty: at most `declared`.                                        |
+| Field         | Type    | Description                                                                                                                                                                            |
+| ------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`          | string  | The function id.                                                                                                                                                                       |
+| `grade`       | string  | `confirmed` when each line ran in the run of the worker, the check knows the place of each of its effects, and `not_seen` is empty, else `declared`. `unknown` when an ERROR names it. |
+| `cases`       | integer | The cases of the function. `0` when `relinked`.                                                                                                                                        |
+| `stopped`     | boolean | A call of a case failed after a refused connection, or after a request that no mock answered.                                                                                          |
+| `not_reached` | object  | The lines of the function that did not run in the run of the worker: `{ "<file>": "<line ranges>" }`.                                                                                  |
+| `not_seen`    | array   | What the check cannot see, one text for each table (see below). Not empty: at most `declared`.                                                                                         |
 
 `grade` and `not_reached` read the coverage of the whole run of the worker: its start and each case.
 A line of the function that ran only at the start counts as run. The run includes the steps of the
@@ -128,10 +128,10 @@ change to the key changes the hash of `iii.worker.yaml` in `source`. A folder wi
 
 ### The relink
 
-| Condition                                                                                                                                                  | Result               |
-| ---------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
-| `full` is `false`, the file has `source` and `build`, each hash of `source` is the hash of its file now, and `build` is the block of `iii.worker.yaml` now | The relink           |
-| Any other case, or two `interface.json` of the run have one called function                                                                                | The run of the cases |
+| Condition                                                                                                                                                   | Result               |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
+| `full` is `false`, the file has `source` and `build`, each hash of `source` is the hash of its file now, and `build` is the block of `iii.worker.yaml` now  | The relink           |
+| Any other case, two `interface.json` of the run have one called function, or the file of another worker does not read (not a JSON object, or an `id` twice) | The run of the cases |
 
 The relink keeps each key, each grade, and each own item of the file, except for one grade: a
 `confirmed` of a function that has a `not_seen` (an older iii wrote it) becomes `declared`. It makes
@@ -377,6 +377,9 @@ tables below.
 | `build`     | object | The `build` block of `iii.worker.yaml` as written; `{}` when there is none. Absent with no source. |
 | `functions` | array  | One entry per function that the worker registered, in the order of the ids.                        |
 
+A file where an `id` comes twice is not valid, the same as a file with an entry with no `id`. A bad
+git merge can make such a file.
+
 ### `source`
 
 - The files that the scan reads: the code of the worker, without test code (see
@@ -521,14 +524,14 @@ worker.ts:33: orders::summary has no response schema: `Page<Order>` is a generic
 
 ### An item
 
-| Key        | Description                                                                                                             |
-| ---------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `kind`     | `read`, `write`, `delete`, `get`, `post`, `connect`, `call`, or `unknown`.                                              |
-| `name`     | The worker and the type, `state:Entry`, for a kind with a resource or a host.                                           |
-| `function` | The function, for `call` and `unknown`.                                                                                 |
-| `place`    | Where the effect is: `table`, `folder`, `file`, `memory`, `env`, `config`, `default`, `host`, `port`.                   |
-| `grade`    | On an own item: `seen` (the test saw it), `ran` (its line ran), `in code` (its line did not run). Not on a `from` item. |
-| `from`     | `{ "function", "grade" }`: the item is of the called function `function`, whose grade in its own file is `grade`.       |
+| Key        | Description                                                                                                                                                   |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kind`     | `read`, `write`, `delete`, `get`, `post`, `connect`, `call`, or `unknown`.                                                                                    |
+| `name`     | The worker and the type, `state:Entry`, for a kind with a resource or a host.                                                                                 |
+| `function` | The function, for `call` and `unknown`.                                                                                                                       |
+| `place`    | Where the effect is: `table`, `folder`, `file`, `memory`, `env`, `config`, `default`, `host`, `port`.                                                         |
+| `grade`    | On an own item: `seen` (the test saw it), `ran` (its line ran), `in code` (its line did not run, or its key has no value in the check). Not on a `from` item. |
+| `from`     | `{ "function", "grade" }`: the item is of the called function `function`, whose grade in its own file is `grade`.                                             |
 
 After each `call` item come the items of the called function: its own items (the items with no
 `from`, its `call` items too), each with `from`. After each of these `call` items come the items of
@@ -832,6 +835,31 @@ fails, the error says that the copy cannot keep the place of the worker in the p
 The place of an effect type that names an env or configuration key comes from the compose value of
 that key, else from the default of the type, else from the value in `cases.json`. When the
 `cases.json` value is another place, the check compares the run with that place.
+
+When the key has no value in the compose file or in `cases.json`, and the type has no default, the
+check does not know the place. This is a WARNING, not an ERROR:
+
+- The effect stays in `interface.json` with its key. Its `host` and `port`, or its `folder` or
+  `file`, are `null`.
+- The grade of the effect is `in code`, also when its line ran.
+- The function is `declared`, never `confirmed`. To confirm it, give the key a value in
+  `cases.json`.
+- A connection or a write that the check sees on that line has no type, so it is an ERROR.
+
+A value that is not an address or a path is an ERROR, also when the type has a default. This
+includes a map, a list, a number, or a boolean at the key, and a list that has the key in it. A key
+under a text, a number, or a boolean has no value: with `tls: false`, `tls.ca` has none.
+
+A part of a configuration key that is `*` is each entry of a map: `buckets.*.endpoint_url` is the
+`endpoint_url` of each entry of `buckets`. The check compares the run with the place of each entry of
+the configuration that the worker gets: the value of the entry, else the default of the type. With no
+entry, it compares with the default. In `interface.json`, the place has the key with `*`, and the
+address or path of the default, never the one of an entry. When the type has no default, `host` and
+`port`, or `folder` or `file`, are `null`. One key can stand for at most 256 keys.
+
+An entry with no value, of a type with no default, has the result of a key with no value, also when
+another entry has a value. The WARNING names the first of these entries and counts the others. An
+entry that is not a map is an ERROR.
 
 A case:
 

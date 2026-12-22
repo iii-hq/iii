@@ -1,5 +1,5 @@
 {
-  "about": "The contract reads a backslash as a separator when it looks for a parent part.",
+  "about": "The contract reads a backslash as a separator when it looks for a parent part. In a path of the type: left out.",
   "interface": {
     "worker": "w",
     "functions": [
@@ -21,13 +21,27 @@
     ]
   },
   "expected": {
-    "diagnostics": [
-      {
-        "code": "path_parent",
-        "function": "w::f",
-        "item": 0,
-        "effect": "w:Up"
-      }
-    ]
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        }
+      ],
+      "left_out": [
+        {
+          "effect": "w:Up",
+          "functions": [
+            "w::f"
+          ],
+          "path": "/srv/CANARY\\..\\etc",
+          "reason": "the path of the folder \"/srv/CANARY\\\\..\\\\etc\" has a `..` part"
+        }
+      ],
+      "mounts": [],
+      "digest": "sha256:473b56e8dbb0331f758d3ad543d43727c770965e323b7dde31f4ddfa45ddddc9",
+      "source": "interface",
+      "notes": []
+    }
   }
 }

@@ -1,0 +1,49 @@
+{
+  "about": "A value of the operator that is not a map, where a `*` needs one, refuses the start.",
+  "interface": {
+    "worker": "storage",
+    "functions": [
+      {
+        "id": "storage::getObject",
+        "grade": "declared",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "get",
+            "name": "storage:buckets.*.endpoint_url",
+            "place": {
+              "config": "buckets.*.endpoint_url",
+              "default": "https://storage.googleapis.com",
+              "host": "storage.googleapis.com",
+              "port": 443
+            },
+            "grade": "in code"
+          }
+        ]
+      }
+    ]
+  },
+  "config": {
+    "buckets": [
+      "photos"
+    ]
+  },
+  "operator_config": {
+    "buckets": [
+      "photos"
+    ]
+  },
+  "expected": {
+    "diagnostics": [
+      {
+        "function": "storage::getObject",
+        "item": 0,
+        "code": "value_not_map",
+        "effect": "storage:buckets.*.endpoint_url",
+        "key": {
+          "config": "buckets"
+        }
+      }
+    ]
+  }
+}

@@ -2155,7 +2155,11 @@ fn op_description(function_id: &str) -> &'static str {
              selector as 'requested'. A container declaring a 'restart' policy \
              reports as 'restarting' while it waits for the supervisor's next \
              attempt. A live sealed worker reports its 'boundary', vm or jail; \
-             in a jail, 'vm_unavailable' says why it is not in a VM. \
+             in a jail, 'vm_unavailable' says why it is not in a VM. Its \
+             'seal_left_out' lists each place of interface.json that the seal does not open, \
+             because the operator did not choose it and it gives no grant: its effect, \
+             functions, key, reason, and what opens it. It has at most 100 places; \
+             'seal_left_out_more' counts the others. \
              A worker that had a sealed run reports its last one that became \
              ready as 'sealed_run' (vm_id, instance, seal_id), also after it ended. \
              Waits up to 2 seconds for a current snapshot, never persisted fallback \
@@ -3045,6 +3049,11 @@ mod tests {
             // iii fx: why a live sealed run in a jail is not in a VM; absent for every other.
             assert!(container.contains_key("vm_unavailable"));
             assert!(!container_required.contains(&json!("vm_unavailable")));
+            // iii fx: the places that a live seal leaves out; absent for every other worker.
+            assert!(container.contains_key("seal_left_out"));
+            assert!(!container_required.contains(&json!("seal_left_out")));
+            assert!(container.contains_key("seal_left_out_more"));
+            assert!(!container_required.contains(&json!("seal_left_out_more")));
             // iii fx: the run of the last sealed start; absent for every other worker.
             assert!(container.contains_key("sealed_run"));
             assert!(!container_required.contains(&json!("sealed_run")));
@@ -3059,6 +3068,14 @@ mod tests {
             "instance": 1,
             "seal_id": "f788b7d38785c6c81760f4da86a74bfc",
         });
+        assert!(validator.is_valid(&sealed), "{sealed}");
+        sealed["containers"][0]["seal_left_out"] = json!([
+            {
+                "effect": "api:Cache", "functions": ["api::f"], "key": {"env": "CACHE_URL"},
+                "host": "localhost", "port": 6379, "reason": "why", "to_open": "set it",
+            },
+            {"effect": "api:Bucket", "functions": ["api::f"], "reason": "why"},
+        ]);
         assert!(validator.is_valid(&sealed), "{sealed}");
         sealed["containers"][0]["sealed_run"]["seal_id"] = json!("not hex");
         assert!(!validator.is_valid(&sealed), "{sealed}");

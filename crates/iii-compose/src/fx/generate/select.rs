@@ -26,6 +26,7 @@ use sha2::{Digest, Sha256};
 
 use super::super::error::FxError;
 use super::super::json::{Json, Obj};
+use super::super::list::repeated_id;
 use super::super::source::{relative, source_of};
 use super::super::target::INTERFACE_FILE;
 use crate::config::{ComposeFile, Container, WorkerSource};
@@ -215,6 +216,9 @@ fn read(
                 "{shown_file} is not an interface: a JSON object with a `functions` list."
             ))
         })?;
+    if let Some(reason) = repeated_id(&value) {
+        return Err(bad(format!("{shown_file}: {reason}.")));
+    }
     Ok(Some(Interface {
         worker: worker.to_string(),
         shown: shown_file,
@@ -258,6 +262,28 @@ fn stale(compose: &ComposeFile, interface: &Interface, container: &Container) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_interface_with_an_id_twice_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("worker-compose.yaml");
+        fs::write(&file, "containers:\n  a:\n    worker: path://./a\n").expect("compose");
+        fs::create_dir(dir.path().join("a")).expect("folder");
+        fs::write(
+            dir.path().join("a/interface.json"),
+            r#"{"functions": [{"id": "a::f"}, {"id": "a::f"}]}"#,
+        )
+        .expect("interface");
+        let compose = ComposeFile::load(&file).expect("compose");
+        let Err(FxError::BadRequest(message)) = read(&compose, "a", &compose.containers["a"])
+        else {
+            panic!("the file is taken");
+        };
+        assert_eq!(
+            message,
+            "a/interface.json: functions[1] repeats the id `a::f`."
+        );
+    }
 
     #[test]
     fn a_key_names_a_file_or_is_refused() {

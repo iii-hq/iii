@@ -163,6 +163,18 @@ mod tests {
         assert!(copies.contains(&&Fact::Unknown(FunctionId::new("legacy::get").unwrap())));
     }
 
+    /// A table whose key has no value in the check has a null host: it is on a connection.
+    #[test]
+    fn a_table_with_a_null_host_is_a_connection() {
+        let place = json!({"table": "orders", "env": "DB_URL", "host": null, "port": null});
+        let r = registration(json!([{"kind": "read", "name": "orders:Table", "place": place}]));
+        assert!(
+            r.items
+                .connections
+                .contains(&Connection::new("orders:DB_URL").unwrap())
+        );
+    }
+
     #[test]
     fn null_is_not_a_known_empty_entry() {
         let missing = registration(Value::Null);

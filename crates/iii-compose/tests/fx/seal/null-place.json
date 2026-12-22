@@ -1,0 +1,116 @@
+{
+  "about": "A place that the check could not resolve has a null value: the seal reads its key, so a value of the operator is granted and an unset key is left out.",
+  "interface": {
+    "worker": "w",
+    "functions": [
+      {
+        "id": "w::f",
+        "grade": "declared",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "read",
+            "name": "w:Orders",
+            "place": {
+              "table": "orders",
+              "env": "DB_URL",
+              "host": null,
+              "port": null
+            },
+            "grade": "in code"
+          },
+          {
+            "kind": "post",
+            "name": "w:API_URL",
+            "place": {
+              "env": "API_URL",
+              "host": null,
+              "port": null
+            },
+            "grade": "in code"
+          },
+          {
+            "kind": "read",
+            "name": "w:Ca",
+            "place": {
+              "file": null,
+              "config": "tls.ca"
+            },
+            "grade": "in code"
+          },
+          {
+            "kind": "read",
+            "name": "w:Data",
+            "place": {
+              "folder": null,
+              "config": "data.dir"
+            },
+            "grade": "in code"
+          }
+        ]
+      }
+    ]
+  },
+  "env": {
+    "DB_URL": "postgres://db.internal:5432"
+  },
+  "config": {
+    "data": {
+      "dir": "data/w"
+    }
+  },
+  "operator_config": {
+    "data": {
+      "dir": "data/w"
+    }
+  },
+  "expected": {
+    "seal": {
+      "network": [
+        {
+          "host": "100.96.0.1",
+          "port": 49134
+        },
+        {
+          "host": "db.internal",
+          "port": 5432
+        }
+      ],
+      "left_out": [
+        {
+          "effect": "w:API_URL",
+          "functions": [
+            "w::f"
+          ],
+          "key": {
+            "env": "API_URL"
+          },
+          "reason": "env API_URL is not set, and the type has no default",
+          "to_open": "set it in environment to one address (a URL or host:port) off this host, whose port is not a listener port of the engine"
+        },
+        {
+          "effect": "w:Ca",
+          "functions": [
+            "w::f"
+          ],
+          "key": {
+            "config": "tls.ca"
+          },
+          "reason": "configuration key `tls.ca` is not set, and the type has no default",
+          "to_open": "set it in config_override to the path of a file, outside the folders that a sealed guest keeps for itself"
+        }
+      ],
+      "mounts": [
+        {
+          "host_path": "/home/op/shop/data/w",
+          "guest_path": "/home/op/shop/data/w",
+          "kind": "directory",
+          "read_only": true
+        }
+      ],
+      "digest": "sha256:7cdb7567d7a82042392f8a198eb59eabea3d1b77c335f78975d788b78d6afe71",
+      "source": "interface",
+      "notes": []
+    }
+  }
+}
