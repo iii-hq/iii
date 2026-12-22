@@ -2105,4 +2105,29 @@ mod tests {
         let error = text("w/src/../a.md").expect("an ERROR");
         assert!(error.contains("stale: a.md. Give"), "{error}");
     }
+
+    /// As `config-client` in 36 files of iii-hq/workers: a literal `#[path]` is no ERROR.
+    #[test]
+    fn a_path_module_out_of_the_package_is_an_error_only_when_its_path_is_not_read() {
+        let tree = Tree::new();
+        tree.write("w/Cargo.toml", "[package]\nname = \"w\"\n")
+            .write(
+                "w/src/main.rs",
+                "#[path = \"../../shared/a.rs\"]\nmod a;\n\
+                 #[cfg_attr(unix, path = \"../../shared/b.rs\")]\nmod b;\n",
+            )
+            .write("shared/a.rs", "")
+            .write("shared/b.rs", "")
+            .write(".git/HEAD", "");
+        let folder = tree.path("w");
+        let (source, _) = source_of(&folder).expect("source");
+        assert!(source.contains_key("../shared/a.rs"), "{source:?}");
+        let files = build_closure(&folder, None).expect("closure").files;
+        assert!(files.contains(&tree.path("shared/a.rs")));
+        let text =
+            |read: &str| unlisted(&folder, &[PathBuf::from(read)], &source, &[]).expect("unlisted");
+        assert_eq!(text("src/../../shared/a.rs"), None);
+        let error = text("src/../../shared/b.rs").expect("an ERROR");
+        assert!(error.contains("stale: ../shared/b.rs. Give"), "{error}");
+    }
 }
