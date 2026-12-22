@@ -17,6 +17,7 @@
 //! `cargo test -p iii --test fx_check_postgres -- --ignored --nocapture --test-threads 1`
 #![cfg(unix)]
 
+use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -32,6 +33,8 @@ use iii_compose::fx::report::Progress;
 use iii_compose::fx::run::DbSeen;
 use iii_compose::fx::stack::{ADAPTER_ENV, Options, Sandbox, Stack};
 use iii_compose::fx::{CheckRequest, LiveBench, Place, check_request};
+use tokio_postgres::types::private::BytesMut;
+use tokio_postgres::types::{IsNull, ToSql, Type, to_sql_checked};
 use tokio_postgres::{Client, NoTls};
 
 /// The user's HOME, before the first test moved it.
@@ -272,6 +275,15 @@ async fn step(databases: &mut Databases) -> DbSeen {
     }
     databases.open();
     seen.remove(0)
+}
+
+/// A step of the database at `host`.
+async fn step_of(databases: &mut Databases, host: &str) -> DbSeen {
+    let seen = databases.step().await.expect("a step");
+    databases.open();
+    seen.into_iter()
+        .find(|seen| seen.host == host)
+        .expect("a database")
 }
 
 fn message(error: tokio_postgres::Error) -> String {
@@ -1303,6 +1315,126 @@ fn a_function_that_the_check_cannot_follow_makes_the_step_not_complete() {
                 .expect("a database");
             assert_eq!(told(&seen).trim(), expected.trim(), "{sql}");
         }
+        Some(databases)
+    });
+}
+
+/// The bytes `x`, whatever the type of the parameter is.
+#[derive(Debug)]
+struct Raw;
+
+impl ToSql for Raw {
+    fn to_sql(&self, _: &Type, out: &mut BytesMut) -> Result<IsNull, Box<dyn Error + Sync + Send>> {
+        out.extend_from_slice(b"x");
+        Ok(IsNull::No)
+    }
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+    to_sql_checked!();
+}
+
+/// A cursor that a `ROLLBACK` ends has no plan in the log. Nothing else takes its place: not the
+/// plan of a function of the server, and not the one of a cursor of the call before.
+#[test]
+#[ignore = "boots a microVM: needs /dev/kvm or HVF, and III_FX_SANDBOX_ADAPTER"]
+fn nothing_covers_a_statement_with_no_plan() {
+    let sql = format!(
+        "{SHOP}
+         GRANT TEMP ON DATABASE shop TO app;
+         CREATE FUNCTION vol(t text) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN
+           CREATE TEMP TABLE IF NOT EXISTS z AS
+             SELECT name::int AS n FROM customers WHERE ctid = '(0,1)';
+           RETURN true; END $$;
+         CREATE DOMAIN dom AS text CHECK (vol(VALUE));"
+    );
+    let told_sql = format!(
+        "{SHOP}
+         CREATE EXTENSION tcn;
+         CREATE TRIGGER tell AFTER INSERT ON sales FOR EACH ROW
+           EXECUTE FUNCTION triggered_change_notification();"
+    );
+    let fixtures = [
+        fixture("pg", "shop", &sql),
+        fixture("told", "shop", &told_sql),
+    ];
+    with_databases(&fixtures, |databases, _| async move {
+        let mut databases = databases.unwrap_or_else(|error| panic!("{error}"));
+        let port = port_of(&databases, "pg");
+        let client = login(port, "shop", "app", "app").await.expect("a login");
+        const CURSOR: &str = "the query of a cursor with no end";
+        const OPEN: &str = "a statement or a transaction that did not end";
+        let hidden = "DECLARE c CURSOR FOR SELECT * FROM customers WHERE ctid = '(0,1)'; \
+                      FETCH ALL FROM c; ROLLBACK";
+        let handler = "CREATE FUNCTION pg_temp.probe() RETURNS text LANGUAGE plpgsql AS $$ BEGIN
+            CREATE TEMP TABLE z AS SELECT name::int AS n FROM customers WHERE ctid = '(0,1)';
+            RETURN 'n'; EXCEPTION WHEN others THEN RETURN SQLERRM; END $$";
+        let catches = "the function pg_temp.probe can catch an error with EXCEPTION";
+        for (sql, expected) in [
+            (
+                "SELECT ts_debug('a b c') LIMIT 1".to_string(),
+                String::new(),
+            ),
+            (
+                format!("SELECT ts_debug('a b c') LIMIT 1; BEGIN; {hidden}"),
+                format!(" ? {CURSOR}"),
+            ),
+            (
+                "BEGIN; DECLARE old CURSOR FOR SELECT * FROM notes; FETCH 1 FROM old".into(),
+                format!(" ? {OPEN}, {CURSOR}"),
+            ),
+            (
+                format!("COMMIT; BEGIN; {hidden}"),
+                format!("read notes 1 ? {CURSOR}"),
+            ),
+            ("SELECT 1".into(), String::new()),
+            (handler.into(), format!(" ? CREATE FUNCTION, {catches}")),
+        ] {
+            client
+                .batch_execute(&sql)
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {}", message(error)));
+            assert_eq!(
+                told(&step_of(&mut databases, "pg").await),
+                expected.trim(),
+                "{sql}"
+            );
+        }
+        // The function goes with its session.
+        let used = "SELECT pg_temp.probe(); CREATE TEMP TABLE y AS SELECT 1";
+        client.batch_execute(used).await.expect("a query");
+        drop(client);
+        assert_eq!(
+            told(&step_of(&mut databases, "pg").await),
+            format!("? {catches}")
+        );
+
+        // The check of a domain runs when the server reads the parameter.
+        let client = login(port, "shop", "app", "app").await.expect("a login");
+        client
+            .batch_execute("CREATE TEMP TABLE y AS SELECT 1")
+            .await
+            .expect("a table");
+        client
+            .query("SELECT $1::dom", &[&Raw])
+            .await
+            .expect_err("Alice is no number");
+        assert_eq!(
+            told(&step_of(&mut databases, "pg").await),
+            "? a statement that failed"
+        );
+
+        let client = login(port_of(&databases, "told"), "shop", "app", "app")
+            .await
+            .expect("a login");
+        client
+            .batch_execute("INSERT INTO sales VALUES (1, 1)")
+            .await
+            .expect("a row");
+        assert_eq!(
+            told(&step_of(&mut databases, "told").await),
+            "write sales 1 ? the trigger tell runs a function in C"
+        );
         Some(databases)
     });
 }

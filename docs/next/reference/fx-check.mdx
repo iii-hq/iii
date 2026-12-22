@@ -1058,7 +1058,8 @@ Nothing explains these, and the function is at most `declared`:
   `NOTIFY`, `VACUUM`, `REFRESH`, and so on. A worker that changes its tables when it starts gets this for
   each function: `setup` is the place for its migrations.
 - A statement that ended with another error, also with one that a trigger raises, or that still runs or
-  has an open transaction 3 s after the case ended: its plan is not there.
+  has an open transaction 3 s after the case ended: its plan is not there. The next case then also
+  has what the check could not explain in that transaction.
 - A cursor that a `ROLLBACK` ends before a `CLOSE`: the server writes no plan.
 - `DROP TABLE ... CASCADE`, and a `TRUNCATE`, `COPY`, `CREATE INDEX`, or `DROP TABLE` that names a table
   with no schema when two schemas have one with that name.
@@ -1074,6 +1075,7 @@ Nothing explains these, and the function is at most `declared`:
 | A PL/pgSQL function with an `EXCEPTION` block         | It hides the error of a statement, which then has no plan  |
 | A function in a language other than SQL and PL/pgSQL  | The check knows no way in which it runs a statement        |
 | A rule that runs a statement (`DO ALSO`)              | The server lists no statement of it                        |
+| A trigger with a function in C (`tcn`, `lo`)          | It sends a `NOTIFY`, or drops a large object               |
 
 These are fine: a trigger that sets `updated_at`, `RAISE EXCEPTION` with the two words on one line, a
 function in SQL with its body as a text (`AS '...'`), the functions of a trusted extension, and a rule

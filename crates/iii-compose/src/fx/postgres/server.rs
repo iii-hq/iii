@@ -109,7 +109,8 @@ WHERE p.oid >= 16384 AND NOT l.lanpltrusted
 /// follow. The body of a function in standard SQL and the statement of a rule are not texts: the
 /// server gives them no id in the ledger. An `EXCEPTION` block catches an error, and the ledger has
 /// nothing of a statement that ended with one. A function of the superuser is one of the server or
-/// of a trusted extension. An aggregate runs other functions.
+/// of a trusted extension; the ones for a trigger do more than give a value: `tcn` sends a `NOTIFY`,
+/// and `lo` drops a large object. An aggregate runs other functions.
 ///
 /// The text of a function has the word `EXCEPTION` in a block, in `RAISE EXCEPTION`, or in a text or
 /// a comment. The ones after `RAISE` in the same line are no block; each other one can be.
@@ -124,6 +125,10 @@ WHERE p.proowner <> 10 AND p.prokind <> 'a' AND (p.prosqlbody IS NOT NULL OR CAS
     WHEN 'sql' THEN false
     WHEN 'plpgsql' THEN pg_catalog.regexp_replace(p.prosrc, '\mraise[ \t]+exception\M', ' ', 'gi') ~* '\mexception\M'
     ELSE true END)
+UNION SELECT pg_catalog.concat('the trigger ', t.tgname, ' runs a function in C')
+FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+  JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+WHERE l.lanname = 'c'
 UNION SELECT pg_catalog.concat('the rule ', r.rulename, ' runs a statement')
 FROM pg_catalog.pg_rewrite r JOIN pg_catalog.pg_class c ON c.oid = r.ev_class
 WHERE c.relowner <> 10 AND r.ev_type <> '1' AND pg_catalog.pg_get_ruledef(r.oid) !~ 'INSTEAD NOTHING;$'
@@ -269,6 +274,11 @@ struct Database {
     /// The tables in the plans of the steps with an open transaction: their
     /// counters come later.
     named: BTreeSet<(String, String)>,
+    /// What nothing explained in the last step, when it ended in a transaction: this one can have
+    /// the rest of it, as the plan of a cursor.
+    open: BTreeSet<String>,
+    /// [`BLIND`] at the end of the last step.
+    blind: BTreeSet<String>,
 }
 
 impl Databases {
@@ -596,6 +606,8 @@ impl Database {
             log: format!("{}/log/server.json", folder(number)),
             log_at: 0,
             named: BTreeSet::new(),
+            open: BTreeSet::new(),
+            blind: BTreeSet::new(),
         };
         database.last = database.snapshot().await.map_err(|none| match none {
             NoSnapshot::Locked => failed(format!("a table of {} is locked", shown(fixture))),
@@ -661,7 +673,9 @@ impl Database {
             Err(NoSnapshot::Failed(error)) => return Err(error),
         };
         let catalog = names(self.ask(CATALOG).await?);
+        // A temporary function goes with its session: then only the last list has it.
         let blind = names(self.ask(BLIND).await?);
+        let all_blind = &blind | &self.blind;
         // The log first: a statement that still runs can end between the two, and then the
         // ledger has the one that has no plan yet.
         let mut plans = self.plans().await?;
@@ -684,10 +698,12 @@ impl Database {
             counts: &counts,
             catalog: catalog != self.catalog,
             watched: &self.watched,
-            blind: &blind,
+            blind: &all_blind,
         };
         let mut unexplained = ledger::explain(&self.ledger, &page, &step, &mut tables);
+        unexplained.append(&mut self.open);
         if !settled || after.is_none() {
+            self.open = unexplained.clone();
             unexplained.insert("a statement or a transaction that did not end".into());
         }
         let seen = DbSeen {
@@ -701,6 +717,7 @@ impl Database {
             unexplained: unexplained.into_iter().collect(),
         };
         self.catalog = catalog;
+        self.blind = blind;
         if !settled {
             self.named = plans.named;
         }

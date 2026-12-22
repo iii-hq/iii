@@ -256,8 +256,8 @@ pub struct Counts {
     pub statements: u64,
     /// The ones of them with a result that the ledger of the server has: all but `PREPARE`.
     pub recorded: u64,
-    /// The errors of the ones that the server can have run. An error before that (the text or a
-    /// parameter that cannot be read) is not here.
+    /// The errors of the ones that the server can have run, or a part of them. An error before that
+    /// (the text or a parameter that cannot be read) is here when a function gave it.
     pub refused: Vec<Refused>,
     /// The client called a function with a message of the protocol, and no statement.
     pub function_calls: bool,
@@ -378,7 +378,7 @@ impl Session {
                         Some(_) => true,
                         None => *again,
                     };
-                    if ran || *bound {
+                    if ran || *bound || in_function(body) {
                         counts.refused.truncate(REFUSED_MAX);
                         counts.refused.push(refused(body));
                     }
@@ -436,6 +436,14 @@ impl Session {
 
 fn is_fatal(body: &[u8]) -> bool {
     matches!(error_field(body, b'V').as_deref(), Some("FATAL" | "PANIC"))
+}
+
+/// If a function gave the error: the check of a domain can call one to read a parameter, and it
+/// runs statements. True for an error that is cut: the field comes after the text.
+fn in_function(body: &[u8]) -> bool {
+    // `PL/pgSQL function f() line 1 ...` too.
+    let named = |context: String| context.contains("SQL function ");
+    body.len() >= ERROR_KEPT || error_field(body, b'W').is_some_and(named)
 }
 
 fn refused(body: &[u8]) -> Refused {
@@ -772,6 +780,41 @@ mod tests {
         let many = message(b'S', b"").repeat(TURNS_MAX);
         assert_eq!(session.sent(&many), Ok(()));
         assert_eq!(session.sent(&message(b'S', b"")), Err(Broken));
+    }
+
+    #[test]
+    fn an_error_before_the_statement_counts_when_a_function_gave_it() {
+        let error = |text: &str, context: &str| {
+            let mut body = Vec::new();
+            for part in [
+                "SERROR",
+                "C22P02",
+                &format!("M{text}"),
+                &format!("W{context}"),
+            ] {
+                body.extend(part.as_bytes());
+                body.push(0);
+            }
+            body.push(0);
+            message(b'E', &body)
+        };
+        let parameter = "unnamed portal parameter $1 = 'x'";
+        let function = format!("PL/pgSQL function vol(text) line 1 at SQL statement\n{parameter}");
+        for (text, context, expected) in [
+            ("invalid input syntax", parameter, 0),
+            ("invalid input syntax", function.as_str(), 1),
+            // The text takes the room of the context.
+            ("x".repeat(ERROR_KEPT).as_str(), function.as_str(), 1),
+        ] {
+            let mut session = ready();
+            for tag in *b"PBES" {
+                session.sent(&message(tag, b"")).expect("sent");
+            }
+            let answer = [error(text, context), message(b'Z', b"I")].concat();
+            session.answered(&answer).expect("answered");
+            let counts = session.take();
+            assert_eq!((counts.statements, counts.refused.len()), (1, expected));
+        }
     }
 
     #[test]

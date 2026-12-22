@@ -541,14 +541,15 @@ impl Plans {
             return;
         }
         let id = plan["Query Identifier"].as_i64();
+        let text = plan["Query Text"].as_str().unwrap_or_default();
         match id {
             Some(id) => *self.by_id.entry(id).or_default() += 1,
-            // The body of a function in standard SQL (`BEGIN ATOMIC`) has no id too.
-            None if record.context.starts_with("SQL function ") => {}
+            // The body of a function in standard SQL (`BEGIN ATOMIC`) has no id too, and no text:
+            // the server has some of these, as `ts_debug`.
+            None if text.is_empty() => {}
             None => self.without_id += 1,
         }
         self.nested |= !record.context.is_empty();
-        let text = plan["Query Text"].as_str().unwrap_or_default();
         let step = Walk {
             id,
             key_check: is_key_check(text, &record.context),
@@ -969,7 +970,9 @@ mod tests {
             line(Some(8), "", "SELECT 1", result()),
             // The query of a cursor has no id, as the body of a function in standard SQL.
             line(None, "", "DECLARE ...", result()),
-            line(None, in_function, "SELECT 1", result()),
+            line(None, in_function, "", result()),
+            // The server gives no context for one that a `LIMIT` ends.
+            line(None, "", "", result()),
         ]);
         assert_eq!(reads(&seen), [("items", 4), ("never", 0), ("orders", 2)]);
         assert_eq!(seen.by_id, BTreeMap::from([(-7, 1), (8, 2)]));
