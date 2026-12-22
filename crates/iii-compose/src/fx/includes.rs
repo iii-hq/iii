@@ -120,15 +120,18 @@ fn refusal(package: &Path, path: &Path, name: &str, upload: bool) -> Option<Stri
     project_rule(package, path, upload)
 }
 
+/// The repository of `folder`: the nearest folder with a `.git`.
+pub(crate) fn repository(folder: &Path) -> Option<&Path> {
+    let git = |dir: &&Path| fs::symlink_metadata(dir.join(".git")).is_ok();
+    folder.ancestors().find(git)
+}
+
 /// Why `real` (a canonical path), which the code, the manifest or a link of `package` (a
 /// canonical folder) names, does not go into the upload and into `source`. None: it is of the
 /// project. It must be in the repository of the package, with no hidden name and no name of
 /// `NOT_SOURCE` on its path there, not ignored by git, and not larger than [`ARCHIVE_BUDGET`].
 pub(crate) fn project_rule(package: &Path, real: &Path, upload: bool) -> Option<String> {
-    let repository = package
-        .ancestors()
-        .find(|dir| fs::symlink_metadata(dir.join(".git")).is_ok());
-    let root = match repository {
+    let root = match repository(package) {
         Some(repository) if !real.starts_with(repository) => {
             return Some("it is out of the repository".into());
         }

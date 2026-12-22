@@ -1575,7 +1575,7 @@ mod tests {
         assert_eq!(
             found,
             [
-                "a `#[path]`, a target of Cargo.toml, or a link names a file that the upload leaves \
+                "a `#[path]`, a Cargo.toml, or a link names a file that the upload leaves \
               out: ../.env (`.env` is a name that the upload leaves out)."
             ]
         );

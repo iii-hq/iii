@@ -1111,6 +1111,33 @@ mod tests {
         assert!(errors.contains(&out("../outside")), "{errors:?}");
     }
 
+    /// Cargo takes `.cargo/config` before `config.toml`, and goes on with a bad `rust-toolchain`.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_of_the_repository_behind_a_link_out_of_it_is_an_error() {
+        for (at, target) in [
+            (".cargo/config.toml", "../../outside/secret.rs"),
+            ("rust-toolchain", "../outside/secret.rs"),
+            ("w/rust-toolchain", "../../outside/secret.rs"),
+            (".cargo", "../outside/cargo"),
+        ] {
+            let (_dir, repo) = repository("fn main() {}\n");
+            std::fs::remove_file(repo.join("w/.env")).expect("remove");
+            write(&repo, "../outside/cargo/config.toml", "TOP-SECRET");
+            write(&repo, "config/cargo.toml", "SHARED-CONFIG");
+            std::fs::create_dir_all(repo.join("w/.cargo")).expect("mkdir");
+            link("../../config/cargo.toml", repo.join("w/.cargo/config.toml")).expect("link");
+            let at = repo.join(at);
+            std::fs::create_dir_all(at.parent().expect("a parent")).expect("mkdir");
+            link(target, at.clone()).expect("link");
+            let (bytes, errors) = uploaded(&repo);
+            assert!(!bytes.contains("TOP-SECRET"), "{}", at.display());
+            assert!(bytes.contains("SHARED-CONFIG"), "{}", at.display());
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].1, "it is out of the repository");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_module_and_a_link_in_the_project_are_in_the_upload() {

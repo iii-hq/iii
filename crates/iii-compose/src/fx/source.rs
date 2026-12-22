@@ -45,7 +45,7 @@ use super::build::{NOT_SOURCE, source_files};
 use super::clients::generated_package;
 use super::error::FxError;
 use super::generate::text::MARK;
-use super::includes::{Included, Refused, included, output, project_rule};
+use super::includes::{Included, Refused, included, output, project_rule, repository};
 use super::json::{Json, Obj};
 
 /// The files at the top of a worker folder that its interface depends on:
@@ -771,7 +771,15 @@ pub fn build_closure(folder: &Path, cargo_home: Option<&Path>) -> Result<BuildCl
         }
     }
     found.extend(roots.iter().map(|root| root.join("Cargo.toml")));
-    found.extend(config_files(folder));
+    for file in config_files(folder) {
+        let real = fs::canonicalize(&file)
+            .map_err(|e| bad(format!("the build file {}: {e}", file.display())))?;
+        // One above the repository is of the user.
+        let own = repository(folder).is_some_and(|root| file.starts_with(root));
+        if real == file || !own || of_project(folder, &real, true, &mut refused) {
+            found.insert(file);
+        }
+    }
     // The config of the host's cargo home, wherever the walks found it.
     let home = cargo_home.map(|home| fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf()));
     let mut files = BTreeSet::new();
@@ -947,7 +955,7 @@ pub(crate) fn not_uploaded(folder: &Path, refused: &[Refused]) -> Option<String>
         .collect();
     (!found.is_empty()).then(|| {
         format!(
-            "a `#[path]`, a target of Cargo.toml, or a link names a file that the upload leaves \
+            "a `#[path]`, a Cargo.toml, or a link names a file that the upload leaves \
              out: {}.",
             named(found)
         )
