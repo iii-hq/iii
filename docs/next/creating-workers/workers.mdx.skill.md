@@ -26,7 +26,8 @@ observers. Create a normal TypeScript, JavaScript, Python, Rust, or Go project u
 package tools, then add the corresponding iii SDK and an entrypoint such as `src/index.ts`,
 `src/main.py`, or `main.go`.
 
-To let Compose start a local worker, add an `iii.worker.yaml` at the project root:
+To let Compose start a local worker, add an `iii.worker.yaml` at the root of the worker's folder,
+for example `workers/my-worker`:
 
 ```yaml iii.worker.yaml
 name: my-worker
@@ -35,9 +36,33 @@ scripts:
   start: pnpm start
 ```
 
-Declare the directory in `worker-compose.yaml`, or add it through a running daemon with
-`iii call -n dev compose::add worker=./workers/my-worker`. See
-[Declare workers with Compose](../using-iii/workers#declare-workers-with-compose) for `path://`
+`scripts.start` is the command that starts your entrypoint. For example, `pnpm start` runs the
+`start` script of `package.json`, and a Python worker can use `python src/main.py`. Install the
+dependencies of the project before you start it. With pnpm 11, run `pnpm approve-builds` if the
+install reports ignored build scripts, because `pnpm start` fails while they are ignored.
+
+With the engine running, add the worker to your project. If the project has no `worker-compose.yaml`
+yet, create it next to the `workers` folder:
+
+```yaml worker-compose.yaml
+containers:
+  my-worker:
+    worker: path://./workers/my-worker
+```
+
+Then start Compose from the directory of that file:
+
+```bash
+iii compose --namespace dev --engine ws://127.0.0.1:49134 --up
+```
+
+If a Compose daemon already runs for the project, add the worker to it instead:
+
+```bash
+iii call -n dev compose::add worker=./workers/my-worker
+```
+
+See [Declare workers with Compose](../using-iii/workers#declare-workers-with-compose) for `path://`
 workers and [Add a registry worker](../using-iii/workers#add-a-registry-worker) for registry
 packages.
 
@@ -71,7 +96,6 @@ process can be deployed anywhere reachable on the network.
     const worker = registerWorker(url, {
       workerName: "math",
       workerDescription: "Evaluate math expressions over iii functions",
-      namespace: "math", // scopes this worker's registrations
     });
     ```
 
@@ -91,7 +115,6 @@ process can be deployed anywhere reachable on the network.
         InitOptions(
             worker_name="math",
             worker_description="Evaluate math expressions over iii functions",
-            namespace="math",  # scopes this worker's registrations
         ),
     )
     ```
@@ -112,10 +135,14 @@ process can be deployed anywhere reachable on the network.
                     description: Some("Evaluate math expressions over iii functions".into()),
                     ..Default::default()
                 }),
-                namespace: Some("math".into()), // scopes this worker's registrations
                 ..Default::default()
             },
         );
+
+        // the connection runs on a thread of its own: park so the process stays up
+        loop {
+            std::thread::park();
+        }
     }
     ```
 
@@ -134,7 +161,6 @@ process can be deployed anywhere reachable on the network.
         client := iii.RegisterWorker(os.Getenv("III_URL"),
             iii.WithName("math"),
             iii.WithDescription("Evaluate math expressions over iii functions"),
-            iii.WithNamespace("math"), // scopes this worker's registrations
         )
 
         defer client.Close()
@@ -151,6 +177,10 @@ process can be deployed anywhere reachable on the network.
 `namespace` scopes everything this worker registers, so an identically-named worker or function id
 can coexist in another namespace. The SDK reads it from the option, then from the `III_NAMESPACE`
 environment variable, then falls back to `default`.
+
+Compose sets `III_NAMESPACE` to the namespace of its daemon, so a worker that Compose runs does not
+need the option. An option wins over the variable: a worker that sets another namespace than the
+daemon's never becomes ready.
 
 With `III_NAMESPACE` set in the worker's environment, these two are equivalent:
 
