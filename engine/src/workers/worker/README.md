@@ -209,7 +209,7 @@ If the new session may hold the previous name, its observers keep that name even
 
 `engine::workers::register` applies to the calling connection. The engine reads an object or a positional array input as the object before it checks the namespace and the name. An `observe` that names it as the target is refused with `FORBIDDEN`, so no observer can reach it; the engine checks again before any activation (not run, counted as a `TARGET_ERROR` failure) or call through an observer (`FORBIDDEN`), in case one ever exists. The engine also refuses `CallAction::Enqueue` for this function with `FORBIDDEN` because a queue worker would run it on its own connection.
 
-The engine enforces `worker_names` on its own `rbac` listeners. Engine releases and prereleases through 0.28.1-rc.2 ignore the field. A standalone `rbac-proxy` that authenticates workers must enforce the list itself. Verify support on every listener or proxy accepting the credential before relying on the list.
+The engine enforces `worker_names` on its own `rbac` listeners. Engine releases and prereleases through 0.28.1 ignore the field. A standalone `rbac-proxy` that authenticates workers must enforce the list itself. Verify support on every listener or proxy accepting the credential before relying on the list.
 
 ### Registration Hooks
 

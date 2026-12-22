@@ -417,7 +417,7 @@ export type AuthResult = {
    * matched exactly. Omit the field or return `null` to allow any name.
    * An empty list rejects every named registration with `WORKER_NAME_FORBIDDEN`.
    * Engines without this field ignore it and allow any name: every release and
-   * prerelease published so far, 0.28.1-rc.2 included. Enforcement starts with the
+   * prerelease published so far, 0.28.1 included. Enforcement starts with the
    * first release that includes it.
    */
   worker_names?: string[] | null

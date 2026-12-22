@@ -693,7 +693,7 @@ observer, the old observer keeps its `OBSERVER_DISCONNECTED` reason and the repl
 unaffected. If the new session permits the old name, its observers keep that name even when the
 worker registers under another permitted name.
 
-Engine releases and prereleases through 0.28.1-rc.2 ignore `worker_names` and send no
+Engine releases and prereleases through 0.28.1 ignore `worker_names` and send no
 `WORKER_NAME_FORBIDDEN`.
 
 A function id refused because it is [reserved](#reserved-ids) also arrives as

@@ -73,7 +73,7 @@ type AuthResult struct {
 	// non-nil empty slice sends [] and allows no name. The engine rejects every
 	// named registration in that case with WORKER_NAME_FORBIDDEN. Engines
 	// without this field ignore it and allow any name: every release and
-	// prerelease published so far, 0.28.1-rc.2 included. Enforcement starts with
+	// prerelease published so far, 0.28.1 included. Enforcement starts with
 	// the first release that includes it.
 	WorkerNames *[]string `json:"worker_names,omitempty"`
 }

@@ -54,7 +54,7 @@ class AuthResult(BaseModel):
             ``engine::workers::register``, matched exactly. ``None`` limits nothing. An empty
             list allows no name: a registration that names a worker is refused with
             ``WORKER_NAME_FORBIDDEN``. Engines without this field ignore it and allow any
-            name: every release and prerelease published so far, 0.28.1-rc.2 included.
+            name: every release and prerelease published so far, 0.28.1 included.
             Enforcement starts with the first release that includes it.
         context: Arbitrary context forwarded to the middleware function on every invocation.
     """
@@ -95,7 +95,7 @@ class AuthResult(BaseModel):
             "matched exactly. ``None`` limits nothing. An empty list allows no name: a "
             "registration that names a worker is refused with ``WORKER_NAME_FORBIDDEN``. "
             "Engines without this field ignore it and allow any name: every release and "
-            "prerelease published so far, 0.28.1-rc.2 included. Enforcement starts with the "
+            "prerelease published so far, 0.28.1 included. Enforcement starts with the "
             "first release that includes it."
         ),
     )

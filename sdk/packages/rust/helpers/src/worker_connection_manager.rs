@@ -61,7 +61,7 @@ pub struct AuthResult {
     /// An empty list allows no name: a registration that names a worker is
     /// refused with `WORKER_NAME_FORBIDDEN`. Engines without this field ignore
     /// it and allow any name: every release and prerelease published so far,
-    /// 0.28.1-rc.2 included. Enforcement starts with the first release that
+    /// 0.28.1 included. Enforcement starts with the first release that
     /// includes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_names: Option<Vec<String>>,

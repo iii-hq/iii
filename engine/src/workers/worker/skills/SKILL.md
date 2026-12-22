@@ -25,7 +25,7 @@ are mounted on every listener at `/ws/channels/{channel_id}`.
 
 ## Boundaries
 
-- Engines through 0.28.1-rc.2 ignore `worker_names`. If `rbac-proxy` authenticates workers, verify that the proxy itself enforces the list before relying on it.
+- Engines through 0.28.1 ignore `worker_names`. If `rbac-proxy` authenticates workers, verify that the proxy itself enforces the list before relying on it.
 - The infrastructure carve-out (`engine::channels::create`, `engine::workers::register`, `engine::log::*`, `engine::baggage::*`) is always allowed on RBAC listeners regardless of `expose_functions`. Adding one of those IDs to `forbidden_functions` denies it but logs a warning — workers may behave unpredictably (broken setup, lost logs, missing context).
 - The engine port must remain internal. Only `rbac-proxy` or an RBAC-protected `#instance` listener may face an external network.
 - The middleware is **not** a pre-handler — it must invoke the target function itself (typically via `iii.call`) and return its result. Returning early without invoking simply skips the call.

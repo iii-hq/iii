@@ -15,7 +15,7 @@ type: "reference"
   [Bind worker names to a session](/next/creating-workers/worker-manager#bind-worker-names-to-a-session).
 
   The engine enforces this list on its own `rbac` listeners. Releases and prereleases through
-  0.28.1-rc.2 ignore the field. If `rbac-proxy` authenticates workers, verify that the proxy also
+  0.28.1 ignore the field. If `rbac-proxy` authenticates workers, verify that the proxy also
   supports `worker_names` before relying on it.
 
   In Rust, add `worker_names: None` to existing `AuthResult` struct literals to preserve their
