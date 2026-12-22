@@ -18,7 +18,7 @@ use uuid::Uuid;
 use super::{ByConnection, lifecycle::lock};
 use crate::protocol::ErrorBody;
 
-const MAX_TOMBSTONES: usize = 10_000;
+pub(super) const MAX_TOMBSTONES: usize = 10_000;
 
 #[derive(Clone)]
 pub(super) struct Tombstone {
@@ -34,13 +34,71 @@ pub(super) struct Tombstone {
 
 type Expiry = (Instant, Uuid, Arc<str>);
 
+/// Keep one answer per distinct id ahead of extra generations of any id.
+/// Otherwise a succession of workers reusing one id can evict an unrelated
+/// worker's only replay answer. Within each group discard the earliest
+/// deadline first. The total number of records stays bounded.
+#[derive(Default)]
+struct Retention {
+    expiry: BTreeSet<Expiry>,
+    owners: HashMap<Arc<str>, BTreeSet<(Instant, Uuid)>>,
+    /// Earliest deadline of each id with more than one owner.
+    shared: BTreeSet<Expiry>,
+}
+
+impl Retention {
+    fn update_owners(&mut self, key: &Expiry, insert: bool) {
+        let (until, owner, id) = key;
+        let owners = self.owners.entry(id.clone()).or_default();
+        if owners.len() > 1 {
+            let (deadline, first) = *owners.first().unwrap();
+            self.shared.remove(&(deadline, first, id.clone()));
+        }
+        if insert {
+            owners.insert((*until, *owner));
+        } else {
+            owners.remove(&(*until, *owner));
+        }
+        if owners.len() > 1 {
+            let (deadline, first) = *owners.first().unwrap();
+            self.shared.insert((deadline, first, id.clone()));
+        } else if owners.is_empty() {
+            self.owners.remove(id);
+        }
+    }
+
+    fn insert(&mut self, key: Expiry) {
+        self.update_owners(&key, true);
+        self.expiry.insert(key);
+    }
+
+    fn remove(&mut self, key: &Expiry) {
+        self.update_owners(key, false);
+        self.expiry.remove(key);
+    }
+
+    fn evict(&mut self, now: Instant) -> Option<Expiry> {
+        let oldest = self.expiry.first()?;
+        let key = if oldest.0 <= now {
+            oldest
+        } else if self.expiry.len() > MAX_TOMBSTONES {
+            self.shared.first().unwrap_or(oldest)
+        } else {
+            return None;
+        }
+        .clone();
+        self.remove(&key);
+        Some(key)
+    }
+}
+
 /// The connection index serves both replay and disconnect. Writes take the
-/// expiry lock first and hold at most one connection shard at a time. Replay
+/// retention lock first and hold at most one connection shard at a time. Replay
 /// only needs its own shard. Each retained answer has one expiry entry.
 #[derive(Default)]
 pub(super) struct Tombstones {
     by_connection: ByConnection<HashMap<Arc<str>, Tombstone>>,
-    expiry: Mutex<BTreeSet<Expiry>>,
+    retention: Mutex<Retention>,
 }
 
 impl Tombstones {
@@ -52,7 +110,7 @@ impl Tombstones {
         until: Instant,
         heard: bool,
     ) {
-        let mut expiry = lock(&self.expiry);
+        let mut retention = lock(&self.retention);
         let old = self.by_connection.entry(connection).or_default().insert(
             id.clone(),
             Tombstone {
@@ -63,15 +121,11 @@ impl Tombstones {
             },
         );
         if let Some(old) = old {
-            expiry.remove(&(old.until, connection, id.clone()));
+            retention.remove(&(old.until, connection, id.clone()));
         }
-        expiry.insert((until, connection, id));
+        retention.insert((until, connection, id));
         let now = Instant::now();
-        while let Some((deadline, _, _)) = expiry.first() {
-            if *deadline > now && expiry.len() <= MAX_TOMBSTONES {
-                break;
-            }
-            let (_, owner, id) = expiry.pop_first().unwrap();
+        while let Some((_, owner, id)) = retention.evict(now) {
             self.by_connection.remove_if_mut(&owner, |_, records| {
                 records.remove(&id);
                 records.is_empty()
@@ -91,10 +145,10 @@ impl Tombstones {
     }
 
     pub fn remove(&self, connection: Uuid, id: &str) {
-        let mut expiry = lock(&self.expiry);
+        let mut retention = lock(&self.retention);
         self.by_connection.remove_if_mut(&connection, |_, records| {
             if let Some((id, record)) = records.remove_entry(id) {
-                expiry.remove(&(record.until, connection, id));
+                retention.remove(&(record.until, connection, id));
             }
             records.is_empty()
         });
@@ -120,13 +174,13 @@ impl Tombstones {
     /// Drain the old connection when reattaching or ending grace. Only
     /// disposals during grace still need to join the answers saved at close.
     pub fn take(&self, connection: Uuid) -> HashMap<Arc<str>, Tombstone> {
-        let mut expiry = lock(&self.expiry);
+        let mut retention = lock(&self.retention);
         let Some((_, mut records)) = self.by_connection.remove(&connection) else {
             return HashMap::new();
         };
         let now = Instant::now();
         records.retain(|id, record| {
-            expiry.remove(&(record.until, connection, id.clone()));
+            retention.remove(&(record.until, connection, id.clone()));
             !record.saved_at_close && record.until > now
         });
         records
@@ -172,6 +226,38 @@ mod tests {
     }
 
     #[test]
+    fn shared_deadlines_follow_replacement_removal_and_reattach() {
+        let records = Tombstones::default();
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let reason = Arc::new(ErrorBody::new(observe_codes::EXPIRED, "expired"));
+        let until = Instant::now() + Duration::from_secs(60);
+        let later = until + Duration::from_secs(1);
+        let id: Arc<str> = Arc::from("watch");
+        records.remember(first, id.clone(), reason.clone(), until, false);
+        records.remember(second, id.clone(), reason.clone(), later, false);
+        records.remember(
+            first,
+            id.clone(),
+            reason.clone(),
+            later + Duration::from_secs(1),
+            false,
+        );
+        assert_eq!(
+            lock(&records.retention).shared.first(),
+            Some(&(later, second, id.clone()))
+        );
+        records.remove(second, &id);
+        assert!(lock(&records.retention).shared.is_empty());
+        records.remember(second, id.clone(), reason, until, false);
+        assert_eq!(records.take(first).len(), 1);
+        assert!(lock(&records.retention).shared.is_empty());
+        assert_eq!(records.take(second).len(), 1);
+        let retention = lock(&records.retention);
+        assert!(retention.owners.is_empty() && retention.expiry.is_empty());
+    }
+
+    #[test]
     fn the_limit_counts_disposals_even_when_every_worker_reuses_one_id() {
         let records = Tombstones::default();
         let oldest = Uuid::new_v4();
@@ -190,6 +276,6 @@ mod tests {
         }
         assert!(records.get(oldest, "watch").is_none());
         assert_eq!(records.by_connection.len(), MAX_TOMBSTONES);
-        assert_eq!(lock(&records.expiry).len(), MAX_TOMBSTONES);
+        assert_eq!(lock(&records.retention).expiry.len(), MAX_TOMBSTONES);
     }
 }

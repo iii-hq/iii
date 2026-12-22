@@ -324,6 +324,35 @@ async fn the_register_cannot_be_enqueued() {
     assert_eq!(name_of(&t, &caller), None);
 }
 
+/// An enqueue does not declare the submitter's name. Even if the name
+/// would be refused, the caller can still register on the same socket.
+#[tokio::test]
+async fn refusing_a_queued_register_keeps_the_connection_open() {
+    let t = engine(None).await;
+    let mut caller = Client::open_query(t.port, "billing", "name=billing").await;
+    let queued = caller
+        .call_with(
+            "engine::workers::register",
+            json!({ "runtime": "test", "name": "ops" }),
+            json!({ "action": { "type": "enqueue", "queue": "default" } }),
+        )
+        .await;
+    let answer = caller.result(queued).await;
+    assert_eq!(answer["error"]["code"], "FORBIDDEN", "{answer}");
+    assert_eq!(name_of(&t, &caller), None);
+
+    let direct = caller
+        .call(
+            "engine::workers::register",
+            json!({ "runtime": "test", "name": "billing" }),
+        )
+        .await;
+    let answer = caller.result(direct).await;
+    assert_eq!(answer["result"]["success"], true, "{answer}");
+    assert_eq!(name_of(&t, &caller).as_deref(), Some("billing"));
+    assert!(!caller.has_seen(rejected));
+}
+
 /// An auth result without `worker_names`, or with `null`, constrains no
 /// name: the session registers under any name, as before the field existed.
 #[tokio::test]

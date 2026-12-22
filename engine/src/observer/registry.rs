@@ -1517,6 +1517,61 @@ mod tests {
         replay_replaced_and_expired(true).await;
     }
 
+    /// A succession of connections reusing another id must not consume
+    /// the slot for a disconnected worker's only disposal answer.
+    #[tokio::test]
+    async fn repeated_ids_do_not_evict_an_unrelated_expiry_during_grace() {
+        use std::time::Duration;
+
+        use super::super::tombstones::MAX_TOMBSTONES;
+        use crate::protocol::{ErrorBody, Message};
+
+        let engine = engine_with_functions();
+        let registry = &engine.observers;
+        let (first, _socket) = test_support::worker(&engine);
+        let mut request = test_support::request("limited", "test::src", "test::dst", None);
+        request.max_fires = Some(1);
+        test_support::observe_request(&engine, &first, request.clone()).await;
+        registry.connection_closed(first.id, first.reattach_token);
+        registry.dispose(
+            &registry.get("limited").unwrap(),
+            observe_codes::EXPIRED,
+            "expired",
+        );
+
+        let until = registry.tombstones.get(first.id, "limited").unwrap().until;
+        let reason = Arc::new(ErrorBody::new(observe_codes::MAX_FIRES, "done"));
+        for _ in 0..MAX_TOMBSTONES {
+            registry.tombstones.remember(
+                uuid::Uuid::new_v4(),
+                Arc::from("reused"),
+                reason.clone(),
+                until + Duration::from_secs(1),
+                false,
+            );
+        }
+
+        let (back, mut socket) = test_support::worker(&engine);
+        let token = first.reattach_token.to_string();
+        assert!(
+            registry
+                .reattach(&engine, first.id, Some(&token), &back)
+                .await
+        );
+        registry.observe(&engine, &back, request).await;
+        match received(&mut socket).as_slice() {
+            [
+                Message::ObserveResult {
+                    state: ObserverState::Disposed,
+                    error: Some(reason),
+                    ..
+                },
+            ] => assert_eq!(reason.code, observe_codes::EXPIRED),
+            other => panic!("expected the original expiry, got {other:?}"),
+        }
+        assert!(registry.get("limited").is_none());
+    }
+
     /// A listing can take a reference before reattach and read its worker
     /// after disposal. Only the disposal should reach the new connection.
     #[tokio::test]

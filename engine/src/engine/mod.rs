@@ -1767,6 +1767,44 @@ impl Engine {
                     return Ok(());
                 }
 
+                // Enqueue is never a registration by this connection. Refuse
+                // the operation before a name or namespace refusal can close
+                // the submitter, or a queue worker can run it as its own.
+                if let Some(crate::protocol::CallAction::Enqueue { queue }) = action
+                    && crate::observer::is_connection_only(function_id)
+                {
+                    if let Some(invocation_id) = *invocation_id {
+                        self.send_msg(
+                            worker,
+                            Message::InvocationResult {
+                                invocation_id,
+                                function_id: function_id.clone(),
+                                result: None,
+                                error: Some(ErrorBody::new(
+                                    crate::protocol::FORBIDDEN,
+                                    format!(
+                                        "`{function_id}` cannot be enqueued: a worker \
+                                         calls it directly, for its own connection"
+                                    ),
+                                )),
+                                traceparent: traceparent.clone(),
+                                baggage: baggage.clone(),
+                                matched: None,
+                                delivered: false,
+                            },
+                        )
+                        .await;
+                    } else {
+                        tracing::warn!(
+                            worker_id = %worker.id,
+                            function_id = %function_id,
+                            queue = %queue,
+                            "enqueue of a connection-only function refused"
+                        );
+                    }
+                    return Ok(());
+                }
+
                 if let Some(session) = &worker.session {
                     // Resolve strictly in the requested namespace first: RBAC is
                     // still keyed by function id, but the `Function` it inspects
@@ -1952,40 +1990,6 @@ impl Engine {
 
                 match action {
                     Some(crate::protocol::CallAction::Enqueue { queue }) => {
-                        // A queue worker would run it later on its own
-                        // connection, as if it had called it itself.
-                        if crate::observer::is_connection_only(function_id) {
-                            if let Some(invocation_id) = *invocation_id {
-                                self.send_msg(
-                                    worker,
-                                    Message::InvocationResult {
-                                        invocation_id,
-                                        function_id: function_id.clone(),
-                                        result: None,
-                                        error: Some(ErrorBody::new(
-                                            crate::protocol::FORBIDDEN,
-                                            format!(
-                                                "`{function_id}` cannot be enqueued: a worker \
-                                                 calls it directly, for its own connection"
-                                            ),
-                                        )),
-                                        traceparent: traceparent.clone(),
-                                        baggage: baggage.clone(),
-                                        matched: None,
-                                        delivered: false,
-                                    },
-                                )
-                                .await;
-                            } else {
-                                tracing::warn!(
-                                    worker_id = %worker.id,
-                                    function_id = %function_id,
-                                    queue = %queue,
-                                    "enqueue of a connection-only function refused"
-                                );
-                            }
-                            return Ok(());
-                        }
                         let engine = self.clone();
                         let worker = worker.clone();
                         let invocation_id = *invocation_id;
