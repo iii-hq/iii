@@ -136,7 +136,8 @@ TypeScript source directly and reloads the worker whenever you save a change.
   "dependencies": {
     "iii-sdk": "0.27.0",
     "@iii-dev/helpers": "0.27.0",
-    "tsx": "^4.22.3"
+    "tsx": "^4.22.3",
+    "worker-clients": "file:../worker-clients/javascript"
   },
   "devDependencies": {
     "typescript": "^5.9.3",
@@ -144,6 +145,11 @@ TypeScript source directly and reloads the worker whenever you save a change.
   }
 }
 ```
+
+`worker-clients` is a library in the project folder, in `worker-clients/javascript/`. It has one
+typed call for each public function of the `state` worker, so `link` does not write the ids of those
+functions. `iii call fx::generate target=javascript worker=state` wrote it. See
+[Call workers with worker-clients](../../how-to/call-workers-with-worker-clients).
 
 ### The worker entry point
 
@@ -162,8 +168,9 @@ code below is contained within `index.ts`, you can uncomment it rather than copy
 that generates random short codes to `index.ts`:
 
 ```typescript src/index.ts
-import { registerWorker } from "iii-sdk";
+import { fn, registerWorker } from "iii-sdk";
 import { Logger } from "@iii-dev/helpers/observability";
+import { state } from "worker-clients";
 
 const worker = registerWorker(process.env.III_URL ?? "ws://localhost:49134", {
   workerName: "link",
@@ -181,18 +188,20 @@ function makeCode(): string {
 
 #### Add `link::create`
 
-`registerFunction` publishes a function under a name like `link::create` that anything else on the
-engine can call. This one stores the mapping by calling `state::set` on the `state` worker with
-`worker.call`. Worker-to-worker calls always flow through the engine, so the `link` worker doesn't
-import anything from `state`; it knows the function name. Append it:
+`fn` defines a function from a handler. The function's id is the `name` in `iii.worker.yaml`, `::`,
+and the name of the handler: in this worker, `create` is `link::create`. `worker` registers it, and
+then anything else on the engine can call it.
+
+This one stores the mapping with `state.set` from `worker-clients`, which calls `state::set` on the
+`state` worker. Worker-to-worker calls always flow through the engine: the library has the names and
+the types of the functions of `state`, and none of its code. Append it:
 
 ```typescript src/index.ts
-worker.registerFunction("link::create", async (payload: { url: string; code?: string }) => {
+async function create(payload: { url: string; code?: string }) {
   // Store an absolute URL so the redirect's Location header is absolute, not
   // resolved relative to /s/:code.
   const url = /^https?:\/\//i.test(payload.url) ? payload.url : `https://${payload.url}`;
-  const taken = async (c: string) =>
-    Boolean(await worker.call({ function_id: "state::get", payload: { scope: "links", key: c } }));
+  const taken = async (c: string) => Boolean(await state.get({ scope: "links", key: c }));
   let code = payload.code;
   if (code) {
     // A requested code must be free; creating never overwrites an existing link.
@@ -203,35 +212,34 @@ worker.registerFunction("link::create", async (payload: { url: string; code?: st
       code = makeCode();
     } while (await taken(code));
   }
-  await worker.call({
-    function_id: "state::set",
-    payload: { scope: "links", key: code, value: { url } },
-  });
+  await state.set({ scope: "links", key: code, value: { url } });
   logger.info("link created", { code, url });
   return { code, url };
-});
+}
+
+fn(create);
 ```
 
 #### Add `link::resolve`
 
-`link::resolve` looks the mapping back up with `state::get`, returning the URL or `null` when the
+`link::resolve` looks the mapping back up with `state.get`, returning the URL or `null` when the
 code is unknown. Append it, with a final log line so you can see the worker come up:
 
 ```typescript src/index.ts
-worker.registerFunction("link::resolve", async (payload: { code: string }) => {
-  const stored = await worker.call<{ scope: string; key: string }, { url: string } | null>({
-    function_id: "state::get",
-    payload: { scope: "links", key: payload.code },
-  });
+async function resolve(payload: { code: string }) {
+  const stored = (await state.get({ scope: "links", key: payload.code })) as { url: string } | null;
   logger.info("link resolved", { code: payload.code, found: !!stored?.url });
   return { url: stored?.url ?? null };
-});
+}
+
+fn(resolve);
 
 logger.info("link worker ready");
 ```
 
-The `state::set` / `state::get` calls pass a `scope` (`links`) and a `key` (the short code). Scopes
-keep different kinds of data in `state` from colliding; later chapters add more.
+The `state.set` / `state.get` calls pass a `scope` (`links`) and a `key` (the short code). Scopes
+keep different kinds of data in `state` from colliding; later chapters add more. `state` can hold
+any JSON value, so the code says with `as` which value it stored.
 
 ## Start the project
 
@@ -333,22 +341,26 @@ response.
 ### Create a function to handle new links
 
 Add `http::create` to `link/src/index.ts`. It answers `400` when the request body has no `url`,
-calls `link::create` through the engine with `worker.call`, and returns the new link with `201`, or
-`409` when the requested code is already taken.
+calls `link::create` with `worker.call`, and returns the new link with `201`, or `409` when the
+requested code is already taken. `worker.call` takes the id of any function: `worker-clients` has
+only the functions of `state`.
 
 An error thrown by `link::create` reaches `http::create` as an `InvocationError` from `iii-sdk`. Its
 `code` is `invocation_failed`, and its `message` is that code, a colon, and the message
 `link::create` threw. The handler cuts the prefix off, so the response carries `link::create`'s
-exact words. Add `InvocationError` to the `iii-sdk` import at the top of the file:
+exact words. The imports at the top of the scaffold's `index.ts` already have `InvocationError` and
+the type of the request. If you write the file yourself, add them:
 
-```typescript {1} src/index.ts
-import { InvocationError, registerWorker } from "iii-sdk";
+```typescript {1,2} src/index.ts
+import { fn, InvocationError, registerWorker } from "iii-sdk";
+import type { HttpRequest } from "@iii-dev/helpers/http";
 ```
 
-Then append `http::create`:
+Then append `http::create`. Its id does not start with `link`, the name of this worker, so `fn`
+takes it as `function_id`:
 
 ```typescript src/index.ts
-worker.registerFunction("http::create", async (req) => {
+async function httpCreate(req: HttpRequest<{ url?: string; code?: string }>) {
   const { url, code } = req.body ?? {};
   if (!url) {
     return {
@@ -388,7 +400,9 @@ worker.registerFunction("http::create", async (req) => {
       headers: { "Content-Type": "application/json" },
     };
   }
-});
+}
+
+fn(httpCreate, { function_id: "http::create" });
 ```
 
 `link::create` always ends its message for a taken code with `is already taken`, so that message,
@@ -460,7 +474,7 @@ Add `http::redirect` to the bottom of `link/src/index.ts`. It looks up the short
 `link::resolve`, returns a 404 when there's no match, and a 302 to the original URL otherwise:
 
 ```typescript src/index.ts
-worker.registerFunction("http::redirect", async (req) => {
+async function httpRedirect(req: HttpRequest) {
   const code = req.path_params.code;
   const { url } = await worker.call<{ code: string }, { url: string | null }>({
     function_id: "link::resolve",
@@ -474,7 +488,9 @@ worker.registerFunction("http::redirect", async (req) => {
     };
   }
   return { status_code: 302, headers: { Location: url } };
-});
+}
+
+fn(httpRedirect, { function_id: "http::redirect" });
 ```
 
 `req.path_params` holds the segments of the route's path that start with `:`, so `/s/abc` arrives

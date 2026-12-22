@@ -30,7 +30,8 @@ observers. Create a normal TypeScript, JavaScript, Python, Rust, or Go project u
 package tools, then add the corresponding iii SDK and an entrypoint such as `src/index.ts`,
 `src/main.py`, or `main.go`.
 
-To let Compose start a local worker, add an `iii.worker.yaml` at the project root:
+To let Compose start a local worker, add an `iii.worker.yaml` at the root of the worker's folder,
+for example `workers/my-worker`:
 
 ```yaml iii.worker.yaml
 name: my-worker
@@ -39,9 +40,39 @@ scripts:
   start: pnpm start
 ```
 
-Declare the directory in `worker-compose.yaml`, or add it through a running daemon with
-`iii call -n dev compose::add worker=./workers/my-worker`. See
-[Declare workers with Compose](../using-iii/workers#declare-workers-with-compose) for `path://`
+`scripts.start` is the command that starts your entrypoint. For example, `pnpm start` runs the
+`start` script of `package.json`, and a Python worker can use `python src/main.py`. Install the
+dependencies of the project before you start it. With pnpm 11, run `pnpm approve-builds` if the
+install reports ignored build scripts, because `pnpm start` fails while they are ignored.
+
+Start the engine in its own terminal:
+
+```bash
+iii --config config.yaml
+```
+
+Then add the worker to your project. If the project has no `worker-compose.yaml` yet, create it next
+to the `workers` folder:
+
+```yaml worker-compose.yaml
+containers:
+  my-worker:
+    worker: path://./workers/my-worker
+```
+
+Then start Compose from the directory of that file:
+
+```bash
+iii compose --namespace dev --engine ws://127.0.0.1:49134 --up
+```
+
+If a Compose daemon already runs for the project, add the worker to it instead:
+
+```bash
+iii call -n dev compose::add worker=./workers/my-worker
+```
+
+See [Declare workers with Compose](../using-iii/workers#declare-workers-with-compose) for `path://`
 workers and [Add a registry worker](../using-iii/workers#add-a-registry-worker) for registry
 packages.
 
@@ -73,9 +104,8 @@ process can be deployed anywhere reachable on the network.
     const url = process.env.III_URL;
     if (!url) throw new Error("III_URL must be set");
     const worker = registerWorker(url, {
-      workerName: "math-worker",
+      workerName: "math",
       workerDescription: "Evaluate math expressions over iii functions",
-      namespace: "math", // scopes this worker's registrations
     });
     ```
 
@@ -93,9 +123,8 @@ process can be deployed anywhere reachable on the network.
     worker = register_worker(
         url,
         InitOptions(
-            worker_name="math-worker",
+            worker_name="math",
             worker_description="Evaluate math expressions over iii functions",
-            namespace="math",  # scopes this worker's registrations
         ),
     )
     ```
@@ -112,14 +141,18 @@ process can be deployed anywhere reachable on the network.
             &url,
             InitOptions {
                 metadata: Some(WorkerMetadata {
-                    name: "math-worker".into(),
+                    name: "math".into(),
                     description: Some("Evaluate math expressions over iii functions".into()),
                     ..Default::default()
                 }),
-                namespace: Some("math".into()), // scopes this worker's registrations
                 ..Default::default()
             },
         );
+
+        // the connection runs on a thread of its own: park so the process stays up
+        loop {
+            std::thread::park();
+        }
     }
     ```
 
@@ -136,14 +169,13 @@ process can be deployed anywhere reachable on the network.
 
     func main() {
         client := iii.RegisterWorker(os.Getenv("III_URL"),
-            iii.WithName("math-worker"),
+            iii.WithName("math"),
             iii.WithDescription("Evaluate math expressions over iii functions"),
-            iii.WithNamespace("math"), // scopes this worker's registrations
         )
 
         defer client.Close()
 
-        // Register functions on client: they are resent on each connection.
+        // The client registers the functions of iii.Fn, again on each connection.
         select {
         }
     }
@@ -155,6 +187,10 @@ process can be deployed anywhere reachable on the network.
 `namespace` scopes everything this worker registers, so an identically-named worker or function id
 can coexist in another namespace. The SDK reads it from the option, then from the `III_NAMESPACE`
 environment variable, then falls back to `default`.
+
+Compose sets `III_NAMESPACE` to the namespace of its daemon, so a worker that Compose runs does not
+need the option. An option wins over the variable: a worker that sets another namespace than the
+daemon's never becomes ready.
 
 With `III_NAMESPACE` set in the worker's environment, these two are equivalent:
 
@@ -418,21 +454,22 @@ In flight requests will get a `invocation_stopped` error, catch these errors and
 cancellation. Retrying will fail until the worker that owns this function reconnects.
 
 <Accordion title="Handle a stopped invocation">
+
+The caller imports `math` from the generated library `worker-clients` (see
+[Call workers with worker-clients](../how-to/call-workers-with-worker-clients)). `worker.call` fails
+with the same error. The examples read the field `c`, so they need the `math::add` that declares its
+output (see [Attach request and response schemas](./functions#attach-request-and-response-schemas)).
+
   <Tabs>
     <Tab title="Node / TypeScript">
       ```typescript
-      import { type Observed, registerWorker } from "iii-sdk";
       import { InvocationError } from "iii-sdk/errors";
+      import { math } from "worker-clients";
 
-      type Worker = ReturnType<typeof registerWorker>;
-
-      async function addNumbers(worker: Worker): Promise<void> {
+      async function addNumbers(): Promise<void> {
         try {
-          const result = await worker.call({
-            function_id: "math::add",
-            payload: { a: 1, b: 2 },
-          });
-          console.log(result);
+          const result = await math.add({ a: 1, b: 2 });
+          console.log(result.c);
         } catch (err) {
           if (err instanceof InvocationError && err.code === "invocation_stopped") {
             // The worker hosting math::add disconnected mid-invocation. Observe
@@ -448,14 +485,12 @@ cancellation. Retrying will fail until the worker that owns this function reconn
     <Tab title="Python">
       ```python
       from iii.errors import InvocationError
+      from worker_clients import math
 
 
-      def add_numbers(worker) -> None:
+      def add_numbers() -> None:
           try:
-              result = worker.call({
-                  "function_id": "math::add",
-                  "payload": {"a": 1, "b": 2},
-              })
+              result = math.add({"a": 1, "b": 2})
           except InvocationError as err:
               if err.code == "invocation_stopped":
                   # The worker hosting math::add disconnected mid-invocation. Observe
@@ -463,21 +498,17 @@ cancellation. Retrying will fail until the worker that owns this function reconn
                   # to know when to retry.
                   return
               raise
-          print(result)
+          print(result["c"])
       ```
     </Tab>
     <Tab title="Rust">
       ```rust
-      use iii_sdk::protocol::CallRequest;
-      use iii_sdk::{Error, IIIClient};
-      use serde_json::json;
+      use iii_sdk::Error;
+      use worker_clients::math;
 
-      async fn add_numbers(worker: &IIIClient) -> Result<(), Error> {
-          match worker
-              .call(CallRequest::new("math::add", json!({ "a": 1, "b": 2 })))
-              .await
-          {
-              Ok(value) => println!("{value}"),
+      async fn add_numbers() -> Result<(), Error> {
+          match math::add(math::AddInput { a: 1.0, b: 2.0 }).await {
+              Ok(result) => println!("{}", result.c),
               Err(Error::Remote { code, .. }) if code == "invocation_stopped" => {
                   // The worker hosting math::add disconnected mid-invocation. Observe
                   // `engine::on-functions-changed` (see "Observe registry changes" below)
@@ -491,22 +522,19 @@ cancellation. Retrying will fail until the worker that owns this function reconn
     </Tab>
     <Tab title="Go">
       ```go
-      package mathworker
+      package main
 
       import (
           "context"
-          "encoding/json"
           "errors"
           "log"
 
           iii "github.com/iii-hq/iii/sdk/packages/go/iii"
+          "worker-clients/math"
       )
 
-      func addNumbers(ctx context.Context, client *iii.Client) error {
-          result, err := client.Call(ctx, iii.CallRequest{
-              FunctionID: "math::add",
-              Payload:    json.RawMessage(`{"a":1,"b":2}`),
-          })
+      func addNumbers(ctx context.Context) error {
+          result, err := math.Add(ctx, math.AddInput{A: 1, B: 2})
           var ie *iii.InvocationError
           if errors.As(err, &ie) && ie.Code == "invocation_stopped" {
               // The worker hosting math::add disconnected mid-invocation. Observe
@@ -517,7 +545,7 @@ cancellation. Retrying will fail until the worker that owns this function reconn
           if err != nil {
               return err
           }
-          log.Printf("math::add returned %s", result)
+          log.Printf("math::add returned %v", result.C)
           return nil
       }
       ```
@@ -542,36 +570,37 @@ topology changes as they happen, for example to continue work when a worker come
 `worker_metadata_updated`.
 
 With `capture: ["input"]`, the target receives the event as the payload's `input`. See
-[Engine-hosted event sources](../using-iii/observers#engine-hosted-event-sources).
+[Engine-hosted event sources](../using-iii/observers#engine-hosted-event-sources). The targets are
+functions of the worker, [defined with `fn`](./functions#register-a-function).
 
 <Accordion title="React to registry changes">
   <Tabs>
     <Tab title="Node / TypeScript">
       ```typescript
-      import { type Observed, registerWorker } from "iii-sdk";
+      import { fn, type Observed, registerWorker } from "iii-sdk";
+
+      async function refreshWorkers({ input }: Observed<{ event: string; worker_id: string }>) {
+        if (input?.event === "worker_connected") {
+          // The worker joined the registry; its functions are callable now.
+        }
+      }
+
+      async function refreshFunctions({
+        input,
+      }: Observed<{ event: string; functions: { function_id: string }[] }>) {
+        // `functions` is the full snapshot after the change.
+        const ids = (input?.functions ?? []).map((f) => f.function_id);
+        console.log(ids);
+      }
+
+      fn(refreshWorkers, { function_id: "math::refresh-workers" });
+      fn(refreshFunctions, { function_id: "math::refresh-functions" });
 
       const worker = registerWorker(process.env.III_URL ?? "ws://127.0.0.1:49134");
 
-      worker.registerFunction(
-        "math::refresh-workers",
-        async ({ input }: Observed<{ event: string; worker_id: string }>) => {
-          if (input?.event === "worker_connected") {
-            // The worker joined the registry; its functions are callable now.
-          }
-        },
-      );
       worker.observe(
         { function_id: "engine::on-workers-changed", capture: ["input"] },
         "math::refresh-workers",
-      );
-
-      worker.registerFunction(
-        "math::refresh-functions",
-        async ({ input }: Observed<{ event: string; functions: { function_id: string }[] }>) => {
-          // `functions` is the full snapshot after the change.
-          const ids = (input?.functions ?? []).map((f) => f.function_id);
-          console.log(ids);
-        },
       );
       worker.observe(
         { function_id: "engine::on-functions-changed", capture: ["input"] },
@@ -583,31 +612,29 @@ With `capture: ["input"]`, the target receives the event as the payload's `input
       ```python
       import os
 
-      from iii import register_worker
-
-      worker = register_worker(os.environ.get("III_URL", "ws://127.0.0.1:49134"))
+      from iii import fn, register_worker
 
 
+      @fn(function_id="math::refresh-workers")
       async def refresh_workers(observed: dict) -> None:
           if observed["input"]["event"] == "worker_connected":
               # The worker joined the registry; its functions are callable now.
               pass
 
 
-      worker.register_function("math::refresh-workers", refresh_workers)
-      worker.observe(
-          {"function_id": "engine::on-workers-changed", "capture": ["input"]},
-          "math::refresh-workers",
-      )
-
-
+      @fn(function_id="math::refresh-functions")
       async def refresh_functions(observed: dict) -> None:
           # `functions` is the full snapshot after the change.
           ids = [f["function_id"] for f in observed["input"].get("functions", [])]
           print(ids)
 
 
-      worker.register_function("math::refresh-functions", refresh_functions)
+      worker = register_worker(os.environ.get("III_URL", "ws://127.0.0.1:49134"))
+
+      worker.observe(
+          {"function_id": "engine::on-workers-changed", "capture": ["input"]},
+          "math::refresh-workers",
+      )
       worker.observe(
           {"function_id": "engine::on-functions-changed", "capture": ["input"]},
           "math::refresh-functions",
@@ -616,7 +643,7 @@ With `capture: ["input"]`, the target receives the event as the payload's `input
     </Tab>
     <Tab title="Rust">
       ```rust
-      use iii_sdk::{Capture, IIIClient, Observed, RegisterFunction, Source};
+      use iii_sdk::{Capture, Error, IIIClient, Observed, Source};
       use schemars::JsonSchema;
       use serde::Deserialize;
       use serde_json::Value;
@@ -633,36 +660,31 @@ With `capture: ["input"]`, the target receives the event as the payload's `input
           functions: Vec<Value>,
       }
 
-      async fn wire(worker: &IIIClient) -> Result<(), iii_sdk::Error> {
-          worker.register_function(
-              "math::refresh-workers",
-              RegisterFunction::new_async(|observed: Observed<WorkersChanged>| async move {
-                  if observed.input.is_some_and(|input| input.event == "worker_connected") {
-                      // The worker joined the registry; its functions are callable now.
-                  }
-                  Ok::<_, iii_sdk::Error>(())
-              }),
-          );
+      #[iii_sdk::function(function_id = "math::refresh-workers")]
+      async fn refresh_workers(observed: Observed<WorkersChanged>) -> Result<(), Error> {
+          if observed.input.is_some_and(|input| input.event == "worker_connected") {
+              // The worker joined the registry; its functions are callable now.
+          }
+          Ok(())
+      }
+
+      #[iii_sdk::function(function_id = "math::refresh-functions")]
+      async fn refresh_functions(observed: Observed<FunctionsChanged>) -> Result<(), Error> {
+          // `functions` is the full snapshot after the change.
+          let count = observed.input.map_or(0, |input| input.functions.len());
+          println!("{count} functions");
+          Ok(())
+      }
+
+      fn wire(worker: &IIIClient) {
           worker.observe(
               Source::function("engine::on-workers-changed").capture([Capture::Input]),
               "math::refresh-workers",
-          );
-
-          worker.register_function(
-              "math::refresh-functions",
-              RegisterFunction::new_async(|observed: Observed<FunctionsChanged>| async move {
-                  // `functions` is the full snapshot after the change.
-                  let count = observed.input.map_or(0, |input| input.functions.len());
-                  println!("{count} functions");
-                  Ok::<_, iii_sdk::Error>(())
-              }),
           );
           worker.observe(
               Source::function("engine::on-functions-changed").capture([Capture::Input]),
               "math::refresh-functions",
           );
-
-          Ok(())
       }
       ```
     </Tab>
@@ -672,63 +694,60 @@ With `capture: ["input"]`, the target receives the event as the payload's `input
 
       import (
           "context"
-          "encoding/json"
           "log"
           "os"
 
           iii "github.com/iii-hq/iii/sdk/packages/go/iii"
       )
 
+      type workersChanged struct {
+          Input struct {
+              Event    string `json:"event"`
+              WorkerID string `json:"worker_id"`
+          } `json:"input"`
+      }
+
+      type functionsChanged struct {
+          Input struct {
+              Event     string `json:"event"`
+              Functions []struct {
+                  FunctionID string `json:"function_id"`
+              } `json:"functions"`
+          } `json:"input"`
+      }
+
+      func refreshWorkers(ctx context.Context, observed workersChanged) (any, error) {
+          event := observed.Input
+          if event.Event == "worker_connected" {
+              // The worker joined the registry; its functions are callable now.
+              log.Printf("worker %s connected", event.WorkerID)
+          }
+          return nil, nil
+      }
+
+      func refreshFunctions(ctx context.Context, observed functionsChanged) (any, error) {
+          event := observed.Input
+          // `functions` is the full snapshot after the change.
+          ids := make([]string, 0, len(event.Functions))
+          for _, f := range event.Functions {
+              ids = append(ids, f.FunctionID)
+          }
+          log.Printf("functions: %v", ids)
+          return nil, nil
+      }
+
+      var (
+          _ = iii.Fn(refreshWorkers, iii.RegisterFunctionOptions{FunctionID: "math::refresh-workers"})
+          _ = iii.Fn(refreshFunctions, iii.RegisterFunctionOptions{FunctionID: "math::refresh-functions"})
+      )
+
       func main() {
           client := iii.RegisterWorker(os.Getenv("III_URL"))
 
-          if _, err := client.RegisterFunction("math::refresh-workers", func(ctx context.Context, data json.RawMessage) (any, error) {
-              var observed struct {
-                  Input struct {
-                      Event    string `json:"event"`
-                      WorkerID string `json:"worker_id"`
-                  } `json:"input"`
-              }
-              if err := json.Unmarshal(data, &observed); err != nil {
-                  return nil, err
-              }
-              event := observed.Input
-              if event.Event == "worker_connected" {
-                  // The worker joined the registry; its functions are callable now.
-                  log.Printf("worker %s connected", event.WorkerID)
-              }
-              return nil, nil
-          }); err != nil {
-              log.Fatal(err)
-          }
           if _, err := client.Observe(iii.Source{
               FunctionID: "engine::on-workers-changed",
               Capture:    []iii.Capture{iii.CaptureInput},
           }, "math::refresh-workers"); err != nil {
-              log.Fatal(err)
-          }
-
-          if _, err := client.RegisterFunction("math::refresh-functions", func(ctx context.Context, data json.RawMessage) (any, error) {
-              var observed struct {
-                  Input struct {
-                      Event     string `json:"event"`
-                      Functions []struct {
-                          FunctionID string `json:"function_id"`
-                      } `json:"functions"`
-                  } `json:"input"`
-              }
-              if err := json.Unmarshal(data, &observed); err != nil {
-                  return nil, err
-              }
-              event := observed.Input
-              // `functions` is the full snapshot after the change.
-              ids := make([]string, 0, len(event.Functions))
-              for _, f := range event.Functions {
-                  ids = append(ids, f.FunctionID)
-              }
-              log.Printf("functions: %v", ids)
-              return nil, nil
-          }); err != nil {
               log.Fatal(err)
           }
           if _, err := client.Observe(iii.Source{
@@ -737,6 +756,8 @@ With `capture: ["input"]`, the target receives the event as the payload's `input
           }, "math::refresh-functions"); err != nil {
               log.Fatal(err)
           }
+
+          select {}
       }
       ```
 
@@ -757,7 +778,7 @@ them. The container's `scripts` decide where the worker runs: a VM worker has
 [Compose / VM workers](../using-iii/compose#vm-workers).
 
 ```yaml
-name: math-worker
+name: math
 description: Evaluate math expressions over iii functions.
 runtime:
   # Base OCI image used as the worker rootfs. Override to pin a version.
@@ -816,7 +837,7 @@ dropped socket. Graceful shutdown makes it deterministic and faster.
 
     worker = register_worker(
         os.environ.get("III_URL", "ws://127.0.0.1:49134"),
-        InitOptions(worker_name="math-worker"),
+        InitOptions(worker_name="math"),
     )
 
 
