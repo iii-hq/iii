@@ -304,6 +304,12 @@ Add the worker to start it:
 iii call -n dev compose::add worker=./workers/email
 ```
 
+If the worker is already in the Compose file, restart it so that it runs the new code:
+
+```bash
+iii call -n dev compose::restart worker=email
+```
+
 Observer `filters` select messages by their `data` as `input`. A message that the filters reject is
 acknowledged without running the target.
 
@@ -622,6 +628,7 @@ iii call -n dev engine::queue::list_topics
 
 ```json
 [
+  { "name": "email-jobs", "broker_type": "builtin", "subscriber_count": 0 },
   { "name": "email:signup", "broker_type": "builtin", "subscriber_count": 0 },
   { "name": "emails", "broker_type": "builtin", "subscriber_count": 0 },
   { "name": "harness:usage", "broker_type": "builtin", "subscriber_count": 0 }

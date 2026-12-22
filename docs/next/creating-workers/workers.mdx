@@ -45,8 +45,14 @@ scripts:
 dependencies of the project before you start it. With pnpm 11, run `pnpm approve-builds` if the
 install reports ignored build scripts, because `pnpm start` fails while they are ignored.
 
-With the engine running, add the worker to your project. If the project has no `worker-compose.yaml`
-yet, create it next to the `workers` folder:
+Start the engine in its own terminal:
+
+```bash
+iii --config config.yaml
+```
+
+Then add the worker to your project. If the project has no `worker-compose.yaml` yet, create it next
+to the `workers` folder:
 
 ```yaml worker-compose.yaml
 containers:

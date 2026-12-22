@@ -23,8 +23,15 @@ carries the trace and span of the call that logged it. Each level takes a messag
 structured data.
 
 The examples on this page use a link store: `links::process` appends one link to a store file, and
-retries the write. It is a function of the worker `links`. In the
-worker's `iii.worker.yaml`, set `name: links` and keep the other keys, such as `scripts`.
+retries the write. It is a function of the worker `links`. If you do not have a worker yet, follow
+[Create a new worker](./workers#create-a-new-worker) and use the folder name `links`. In
+`iii.worker.yaml`, set `name: links` and keep the other keys, such as `scripts`.
+
+After you change the code, restart the worker:
+
+```bash
+iii call -n dev compose::restart worker=links
+```
 
 <Tabs>
   <Tab title="Node / TypeScript">

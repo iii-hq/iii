@@ -132,6 +132,9 @@ route when the observer is added, and the target's return value is the response.
 
   </Tab>
   <Tab title="Rust">
+    Add the crates of the example: `cargo add schemars@0.8 serde_json`,
+    `cargo add serde --features derive` and `cargo add tokio --features full`.
+
     ```rust
     use iii_sdk::runtime::WorkerMetadata;
     use iii_sdk::{Error, InitOptions, Source, register_worker};
@@ -251,6 +254,12 @@ route when the observer is added, and the target's return value is the response.
 
 ```bash
 iii call -n dev compose::add worker=./workers/orders
+```
+
+If the worker is already in the Compose file, restart it so that it runs the new code:
+
+```bash
+iii call -n dev compose::restart worker=orders
 ```
 
 The route is set by the observer's `args`:
