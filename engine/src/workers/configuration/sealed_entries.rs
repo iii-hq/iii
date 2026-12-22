@@ -178,9 +178,9 @@ impl ConfigurationWorker {
         ))
     }
 
-    /// Whether the caller gets the value of `configuration::get` in every answer, and never the
-    /// stored value that `config_override` hides: a sealed run, or a connection that is gone and
-    /// may have been one.
+    /// Whether the caller gets the value of `configuration::get` in every answer: a sealed run, or
+    /// a connection that is gone and may have been one. While an override is injected, it hides
+    /// the stored value.
     pub(crate) fn reads_active_value_only(&self, caller_worker_id: Option<&str>) -> bool {
         caller_worker_id.is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
             && self
@@ -362,10 +362,10 @@ mod tests {
         .value
     }
 
-    /// The stored value that `config_override` hides never reaches a sealed run: `ensure` and
-    /// `set` answer with the value that its `get` gives.
+    /// `ensure` and `set` of a sealed run answer with the value that its `get` gives, not with the
+    /// stored value under an injected override.
     #[tokio::test]
-    async fn a_sealed_run_never_gets_the_stored_value_under_an_override() {
+    async fn a_sealed_run_gets_the_value_of_get_in_each_answer() {
         let (engine, worker, _dir) = setup().await;
         let seal = testing::arm(&engine, "shop", "api", None);
         let (guest, _rx) = testing::connect(&engine, &seal).await;

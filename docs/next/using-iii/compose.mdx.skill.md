@@ -1312,7 +1312,8 @@ Compose sets the ceiling when the worker starts: a running worker keeps its ceil
 change `fx.trust.authors`, apply it with one of these:
 
 - `iii compose --up` (`compose::up`) restarts each worker that the change gives another ceiling.
-- `iii call compose::restart worker=<name>` restarts one worker with its new ceiling.
+- `iii call compose::restart worker=<name>` restarts one worker with its new ceiling. A warning
+  names each other worker that still runs with the older trust.
 
 #### Worker tiers
 
@@ -1512,8 +1513,10 @@ The seal opens only these functions to the worker:
   names, never a value. So a worker that reads its value with `raw: true` and writes it back, as
   `storage::saveBucket` does, keeps the operator's references and adds none.
   The answer of `configuration::ensure` and the `old_value` of `configuration::set` hold the value
-  that `configuration::get` gives with `raw: true`, never a stored value that `config_override`
-  hides.
+  that `configuration::get` gives with `raw: true`. Compose applies `config_override` when the
+  worker starts. When the stored entry changes during the run, by an edit of its file or by a
+  `configuration::set`, the worker gets the whole stored value until its next start, also at the
+  keys of `config_override`. Keep in the stored entry no value that the worker must not read.
   A `configuration::ensure` or `configuration::set` of the entry through a queue (`Enqueue`) is
   refused: the queue runs it later, with no caller to check. `configuration::register` and
   `configuration::migrate` stay closed: a worker seeds its entry with `configuration::ensure`, and

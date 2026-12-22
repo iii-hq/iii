@@ -271,8 +271,9 @@ Compose ── one engine::fx::seal::events {"final": true} after revoke ──�
   another entry. A sealed `configuration::ensure` whose `initial_value` holds a `${VAR}` reference
   is refused: `configuration::get` would fill it from the engine's environment. An `ensure` of the
   existing own entry replaces its name, description, schema, and metadata (accepted). Its answer
-  holds the active value, as `configuration::get` with `raw: true`, and never the stored value that
-  `config_override` hides (`ConfigurationWorker::reads_active_value_only`). A sealed
+  holds the active value, as `configuration::get` with `raw: true`
+  (`ConfigurationWorker::reads_active_value_only`): the stored value replaces the injected one when
+  the entry changes during the run. A sealed
   `configuration::set` whose `value` holds a `${VAR}` reference that is not one of the arm's
   `config_references` (the same string at the same path) is refused with
   `FX_SEAL_CONFIG_REFERENCE`, by path and variable names only, before the store expands the value
