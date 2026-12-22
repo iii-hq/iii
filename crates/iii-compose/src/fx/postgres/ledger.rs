@@ -225,6 +225,10 @@ pub fn explain(
             "a function call of the protocol",
         ),
         (step.plans.broken, "a plan that the check cannot read"),
+        (
+            step.plans.reads_statistics(),
+            "a read of the statistics of a table",
+        ),
     ] {
         if is {
             out.not.insert(text.into());

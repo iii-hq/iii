@@ -817,6 +817,11 @@ fn a_statement_with_no_rule_makes_the_step_not_complete() {
             "read customers 3 ? EXPLAIN",
         ),
         ("ANALYZE notes", "? ANALYZE"),
+        // The server keeps values of the rows.
+        (
+            "SELECT most_common_vals, histogram_bounds FROM pg_stats WHERE tablename = 'notes'",
+            "? a read of the statistics of a table",
+        ),
         ("VACUUM FULL notes", "delete notes 0 ? VACUUM"),
         (
             "ALTER TABLE days DETACH PARTITION days_low",

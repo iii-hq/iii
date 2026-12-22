@@ -478,6 +478,9 @@ struct Record {
     func_name: String,
 }
 
+/// The tables of the server with values of the rows of other tables: `pg_stats` reads them.
+const STATISTICS: &[&str] = &["pg_statistic", "pg_statistic_ext_data"];
+
 /// The function of `auto_explain` that writes a plan.
 const WRITES_PLANS: &str = "explain_ExecutorEnd";
 
@@ -492,6 +495,13 @@ const NAMES: &[&str] = &[
 ];
 
 impl Plans {
+    /// If a statement can read the values that the server keeps of the tables, for its plans.
+    pub fn reads_statistics(&self) -> bool {
+        let own =
+            |(schema, name): &Table| schema == "pg_catalog" && STATISTICS.contains(&name.as_str());
+        self.named.iter().any(own)
+    }
+
     /// Reads the lines of the log from the last step to `mark`, the message of the
     /// check that ends this one, and says how many bytes that is. None: `mark` is
     /// not there yet. `watched`: the functions that the check looks for.
@@ -1052,6 +1062,18 @@ mod tests {
         assert!(top(modify("Another", "orders", vec![])).broken);
         // A table of the server, or a temporary one, is not in the list.
         assert_eq!(of(&top(scan("pg_class", "c", 1, 1)), none), [""; 0]);
+    }
+
+    #[test]
+    fn the_statistics_have_values_of_the_rows() {
+        let read = |schema: &str, name: &str| {
+            let mut plan = scan(name, "s", 1, 1);
+            plan["Schema"] = schema.into();
+            top(plan).reads_statistics()
+        };
+        assert!(read("pg_catalog", "pg_statistic"));
+        assert!(!read("pg_catalog", "pg_class"));
+        assert!(!read("public", "pg_statistic"));
     }
 
     #[test]

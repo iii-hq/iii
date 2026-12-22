@@ -930,6 +930,7 @@ Nothing explains these, and the function is at most `declared`:
   with no schema when two schemas have one with that name.
 - A function of the server that changes more than a table, or reads one by itself: `setval`, `pg_notify`,
   the `lo_` functions. `nextval`, `random`, `set_config`, `pg_sleep`, and the advisory locks are explained.
+- A read of `pg_stats`: it has values of the rows.
 
 `confirmed` means what the cases showed: a function that puts a parameter in the text of its SQL can
 still delete with a parameter that no case uses, and in production only the database prevents it (see
