@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 
 use super::PathFrom;
 use super::diagnostic::{DiagnosticCode, SealDiagnostic};
-use super::interface::At;
+use super::interface::{At, Entry};
 use super::path::{at_or_under, fold, overlap, parts};
 
 /// The tag in front of the bytes of a digest, so the bytes of another format never match.
@@ -39,7 +39,7 @@ pub(super) struct MountWant {
     pub at: At,
     pub from: PathFrom,
     /// The entry of the map that the key is in, for a key with `*`.
-    pub entry: Option<String>,
+    pub entry: Option<Entry>,
 }
 
 struct Grant<'a> {

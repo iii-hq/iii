@@ -29,7 +29,7 @@ use serde::Serialize;
 
 use super::checks::{MAX_LISTED, is_loopback, is_unspecified, listed, place};
 use super::diagnostic::{DiagnosticCode, KeyRef, Worded};
-use super::interface::{At, Source, Want};
+use super::interface::{At, Entry, Source, Want};
 use super::merge::MountWant;
 use super::path::in_home;
 use super::protect::to_exist;
@@ -177,7 +177,7 @@ pub(super) struct Absent<'a> {
     pub files: &'a BTreeSet<String>,
     /// The entries of the maps for which the operator set the key of a place that takes data
     /// ([`super::interface::Claim::takes_data`]), each with a function that uses this place.
-    pub chosen: BTreeSet<(String, String)>,
+    pub chosen: BTreeSet<(String, Entry)>,
 }
 
 impl Absent<'_> {
@@ -195,7 +195,7 @@ impl Absent<'_> {
             return None;
         }
         let (key, path) = want.from.default()?;
-        let elsewhere = |entry: &String| {
+        let elsewhere = |entry: &Entry| {
             let place = (want.at.function.clone(), entry.clone());
             self.chosen.contains(&place)
         };
@@ -311,8 +311,11 @@ impl Places {
     fn absent(&mut self, at: &At, key: &KeyRef, path: &str) {
         let a_write = if in_home(path) {
             ""
-        } else {
+        } else if path.starts_with('/') {
             ", and a write there fails"
+        } else {
+            ". A write to it in III_COMPOSE_DIR fails. A write to it from the current folder of the \
+             worker can succeed, and it stays in the guest"
         };
         let reason = format!(
             "the compose file does not set {key}, and its default, the file {:?}, does not \
@@ -325,15 +328,14 @@ impl Places {
         self.add(at, (effect, from, reason, Some(to_open)));
     }
 
-    /// At most [`MAX_PLACES`] places in [`MAX_BYTES`] of JSON, and the count of the others. First
-    /// the default files, because a write there can fail with no breach and with no other line.
-    /// Then by effect and place. Before the others, the choice takes the defaults on the operator
-    /// plane: they are the ones that explain a breach.
+    /// By effect, then place: at most [`MAX_PLACES`] places in [`MAX_BYTES`] of JSON, and the
+    /// count of the others. The defaults on the operator plane come first in this choice: they
+    /// are the ones that explain a breach. Then the default files, which [`notices`] shows first.
     pub fn into_list(self) -> (Vec<LeftOut>, usize) {
         let total = self.0.len();
         let rank = |place: &LeftOut| match place.key {
-            Some(_) if place.path.is_some() => 0,
-            Some(_) if place.host.is_some() => 1,
+            Some(_) if place.host.is_some() => 0,
+            _ if place.is_default_file() => 1,
             _ => 2,
         };
         let mut places: Vec<_> = self.into_places().enumerate().collect();
@@ -349,7 +351,7 @@ impl Places {
             })
             .take(MAX_PLACES)
             .collect();
-        list.sort_by_key(|(index, place)| (rank(place) != 0, *index));
+        list.sort_by_key(|(index, _)| *index);
         let more = total - list.len();
         (list.into_iter().map(|(_, place)| place).collect(), more)
     }
@@ -430,6 +432,11 @@ impl fmt::Display for LeftOut {
 }
 
 impl LeftOut {
+    /// Whether it is the default of a key, a file that does not exist.
+    fn is_default_file(&self) -> bool {
+        self.key.is_some() && self.path.is_some()
+    }
+
     /// Whether a refused connection to `host`:`port` is one to this place. In a sealed guest
     /// `localhost` is the gateway, so the sandbox sees that address, not the default's own host.
     pub fn covers(&self, host: &str, port: u16) -> bool {
@@ -445,10 +452,13 @@ impl LeftOut {
 }
 
 /// What the operator reads at the start of a run, one line a place: the first [`MAX_LISTED`],
-/// then a count of the others. `more`: the places that are not in `left_out`.
+/// then a count of the others. The default files come first: a write there can fail with no breach
+/// and with no other line. `more`: the places that are not in `left_out`.
 pub fn notices(left_out: &[LeftOut], more: usize) -> Vec<String> {
-    let mut lines: Vec<String> = left_out
-        .iter()
+    let files = left_out.iter().filter(|place| place.is_default_file());
+    let others = left_out.iter().filter(|place| !place.is_default_file());
+    let mut lines: Vec<String> = files
+        .chain(others)
         .take(MAX_LISTED)
         .map(|place| format!("left out of the seal: {place}"))
         .collect();
@@ -534,24 +544,39 @@ mod tests {
         );
     }
 
-    /// The start names a default file that is left out, whatever the number of the other places.
+    /// The start names first a default file that is left out. The list keeps first a default on
+    /// the operator plane, which explains a breach, whatever the number of the files.
     #[test]
-    fn a_default_file_comes_before_the_other_places() {
-        let mut places = Places::default();
+    fn a_default_file_is_shown_first_and_takes_no_place_of_a_closed_address() {
         let key = |n: usize| KeyRef::Config(format!("dbs.e{n:03}.url"));
-        for n in 0..2 * MAX_PLACES {
+        let list = |unset: usize, files: usize| {
+            let mut places = Places::default();
+            for n in 0..unset {
+                let problem = Problem {
+                    from: GivenBy::Key(key(n)),
+                    asks: Asks::Address,
+                    code: &DiagnosticCode::KeyUnset,
+                    wildcard: false,
+                    trusted: true,
+                };
+                places.problem(&at("w::f", "w:A"), problem);
+            }
             let address = ("localhost".into(), 5432);
-            places.plane(&at("w::f", "w:A"), &key(n), address, "why");
+            places.plane(&at("w::f", "w:Z"), &key(0), address, "why");
+            for n in 0..files {
+                places.absent(&at("w::f", "w:File"), &key(n), "/srv/shop/data/shop.db");
+            }
+            places.into_list()
+        };
+        for (unset, files) in [(0, 2 * MAX_PLACES), (2 * MAX_PLACES, 1), (3, 2)] {
+            let (list, more) = list(unset, files);
+            assert_eq!(list.len() + more, unset + files + 1);
+            assert!(list.iter().any(|place| place.covers("localhost", 5432)));
+            let shown = notices(&list, more);
+            assert!(shown[0].contains("/srv/shop/data/shop.db"), "{shown:?}");
+            // The list is by effect and place.
+            assert!(list.is_sorted_by_key(|place| (place.effect.clone(), place.key.clone())));
         }
-        places.absent(&at("w::f", "w:File"), &key(0), "/srv/shop/data/shop.db");
-        let (list, more) = places.into_list();
-        assert_eq!((list.len(), more), (MAX_PLACES, MAX_PLACES + 1));
-        assert_eq!(list[0].path.as_deref(), Some("/srv/shop/data/shop.db"));
-        // Then by effect and place, as before.
-        assert_eq!(list[1].key, Some(key(0)));
-        assert_eq!(list[MAX_PLACES - 1].key, Some(key(MAX_PLACES - 2)));
-        let first = &notices(&list, more)[0];
-        assert!(first.contains("/srv/shop/data/shop.db"), "{first}");
     }
 
     #[test]

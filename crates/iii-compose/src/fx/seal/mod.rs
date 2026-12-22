@@ -385,7 +385,7 @@ pub fn compile_without(
             .filter(|claim| claim.takes_data && by_operator(claim.want.key()))
             .filter(|claim| match &claim.want {
                 Want::Address(source) => matches!(values.destination(source), Ok(Some(_))),
-                Want::Mount { .. } => true,
+                Want::Mount { path, .. } => !values.is_server(path),
             })
             .filter_map(|claim| Some((claim.at.function.clone(), claim.entry.clone()?)))
             .collect(),
@@ -563,9 +563,8 @@ fn at_each_entry(
                     want: claim.want.at_key(&entry),
                     takes_data: claim.takes_data,
                     entry: match (key, &entry) {
-                        (KeyRef::Config(key), KeyRef::Config(name)) => {
-                            places::entry_of(key, name).map(str::to_string)
-                        }
+                        (KeyRef::Config(key), KeyRef::Config(name)) => places::entry_of(key, name)
+                            .map(|(each, entry)| (each.into(), entry.into())),
                         _ => None,
                     },
                 }),

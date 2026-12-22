@@ -222,11 +222,13 @@ pub fn up_to_each(key: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// The entry of the last `*` of `key` that `name`, one of its [`entry_keys`], is in:
-/// `buckets.photos` for `buckets.photos.url`. None when `key` has no `*`.
-pub fn entry_of<'a>(key: &str, name: &'a str) -> Option<&'a str> {
+/// The entry of the last `*` of `key` that `name`, one of its [`entry_keys`], is in, after the
+/// part of `key` that gives it: `("buckets.*", "buckets.photos")` for `buckets.photos.url`. A name
+/// can have a dot, so `a.b.c` alone can be `b.c` in `a.*` or `c` in `a.b.*`. None when `key` has no
+/// `*`.
+pub fn entry_of<'a>(key: &'a str, name: &'a str) -> Option<(&'a str, &'a str)> {
     let each = up_to_each(key).last()?;
-    name.strip_suffix(&key[each.len()..])
+    Some((each, name.strip_suffix(&key[each.len()..])?))
 }
 
 /// The keys that `key` stands for in `config`, sorted: one for each entry of the map at each

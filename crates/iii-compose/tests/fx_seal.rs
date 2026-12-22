@@ -474,6 +474,21 @@ fn a_seal_without_its_absent_files_only_loses_files() {
         assert!(gone.iter().all(is_file), "{}: {gone:?}", case.name);
         let named = |value: &Value| list(value, "left_out").len();
         assert!(named(&some) >= named(&all) + gone.len(), "{}", case.name);
+        let dir = case.field("compose_dir").and_then(Value::as_str);
+        let dir = dir.unwrap_or("/home/op/shop");
+        let paths: BTreeSet<String> = list(&some, "left_out")
+            .iter()
+            .filter_map(|place| place["path"].as_str())
+            .map(|path| path.strip_prefix("./").unwrap_or(path))
+            .map(|path| match path.starts_with('/') {
+                true => path.to_string(),
+                false => format!("{dir}/{path}"),
+            })
+            .collect();
+        for mount in &gone {
+            let path = mount["host_path"].as_str().expect("path");
+            assert!(paths.contains(path), "{}: {path} in {paths:?}", case.name);
+        }
         if gone.is_empty() {
             assert_eq!(some, all, "{}", case.name);
         }

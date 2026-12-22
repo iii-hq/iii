@@ -663,7 +663,9 @@ mod tests {
         let sealed = start(&items, TYPED, &[]).1;
         let (mounts, compiled) = sealed.unwrap();
         assert_eq!(mounts, ["data/notes"]);
-        let place = |effect: &str, key: KeyRef, path: &str, to_open: &str| LeftOut {
+        let relative = ". A write to it in III_COMPOSE_DIR fails. A write to it from the current \
+                        folder of the worker can succeed, and it stays in the guest";
+        let place = |effect: &str, key: KeyRef, path: &str, a_write: &str, to_open: &str| LeftOut {
             effect: effect.into(),
             functions: vec!["api::f".into()],
             host: None,
@@ -671,7 +673,7 @@ mod tests {
             path: Some(path.into()),
             reason: format!(
                 "the compose file does not set {key}, and its default, the file {path:?}, does \
-                 not exist; the worker finds no file there, and a write there fails"
+                 not exist; the worker finds no file there{a_write}"
             ),
             key: Some(key),
             to_open: Some(to_open.into()),
@@ -683,6 +685,7 @@ mod tests {
                     "api:adc",
                     KeyRef::Env("ADC".into()),
                     "keys/adc.json",
+                    relative,
                     "create it in the compose folder, or set the key in environment to a file \
                      that exists"
                 ),
@@ -690,6 +693,7 @@ mod tests {
                     "api:ca",
                     KeyRef::Config("tls.ca".into()),
                     "/srv/none/ca.pem",
+                    ", and a write there fails",
                     "create it, or set the key in config_override to a file that exists"
                 ),
             ]
@@ -698,8 +702,9 @@ mod tests {
             left_out::notices(&compiled.left_out, 0)[0],
             "left out of the seal: api:adc (api::f): the compose file does not set env ADC, and \
              its default, the file \"keys/adc.json\", does not exist; the worker finds no file \
-             there, and a write there fails. To open it, create it in the compose folder, or set \
-             the key in environment to a file that exists"
+             there. A write to it in III_COMPOSE_DIR fails. A write to it from the current folder \
+             of the worker can succeed, and it stays in the guest. To open it, create it in the \
+             compose folder, or set the key in environment to a file that exists"
         );
         // In the guest `~` is another folder: to make the file is no help.
         let place = json!({"file": "x", "env": "ADC", "default": "~/.app/adc.json"});
@@ -910,6 +915,11 @@ mod tests {
         };
         // The key of the server alone.
         let no_url_file = interface(&json!([file("write"), server]), &json!([]));
+        // The URL of a server in the key of a file opens no server and gives no file.
+        let no_server = interface(&json!([file("write"), url_file("write")]), &json!([]));
+        // The entry `live` of `dbs.team.dbs` is not the entry `team.dbs.live` of `dbs`.
+        let of_team = connect(json!({"config": "dbs.team.dbs.*.url"}));
+        let two_maps = interface(&json!([file("write"), of_team]), &json!([]));
         // The server is in another function than the one that writes the file.
         let apart = interface(&json!([file("write")]), &json!([server]));
         // Keys with no `*`: one entry has no other place that the seal can tell.
@@ -947,6 +957,12 @@ mod tests {
             (&apart, live),
             // The URL of a file in the key of an address opens no server.
             (&no_url_file, "{dbs: {live: {url: 'sqlite:/tmp/live.db'}}}"),
+            (&no_server, live),
+            (
+                &two_maps,
+                "{dbs: {team.dbs.live: {pool: 5}, \
+                 team: {file: data/export.csv, dbs: {live: {url: 'postgres://pg.example/shop'}}}}}",
+            ),
             (&source("get"), live),
             (&source("read"), live),
             (&source("delete"), live),

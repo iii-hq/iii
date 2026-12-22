@@ -1804,8 +1804,8 @@ not exist, Compose leaves it out in these two cases:
 - The worker only reads it. An example is the file of the Google credentials, for `storage` with
   local buckets only.
 - The worker writes it, its key has a `*`, and `config_override` gives the same entry another place
-  for the data of the same function: an address of a `post` or a `connect`, or a file or folder of a
-  `write`. An example is the SQLite file of `databases.primary.database`, when
+  for the data of the same function: an address of a `post` or a `connect`, or a file (also a
+  database in memory) or a folder of a `write`. An example is the SQLite file of `databases.primary.database`, when
   `databases.primary.url` is a PostgreSQL server. This is not for a default that starts with `~`, or
   that has a `$` or a `:` after its `sqlite:` or `file:` scheme: the worker can read it as a folder
   of the guest that it can write, and the host does not get the data.
@@ -1882,7 +1882,8 @@ queue: left out of the seal: queue:adapter.config.redis_url (queue::define, queu
 ```
 
 While the run has its seal, `compose::status` gives the places in `seal_left_out`. It has at most 100
-places and 128 KiB. When there are more, `seal_left_out_more` is the number of the others:
+places and 128 KiB. When there are more, `seal_left_out_more` is the number of the others. The list
+keeps first the defaults on the host's loopback or on the engine, then the default files:
 
 ```json
 "seal_left_out": [
