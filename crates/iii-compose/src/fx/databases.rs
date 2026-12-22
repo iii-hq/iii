@@ -124,7 +124,7 @@ fn address(effect: &Obj) -> Option<Address> {
 }
 
 /// True when `stated`, the name in a type, is the table `seen`, the name in the catalog
-/// (`orders`, or `shop.orders` outside `public`). SQL reads a name with no quotes in lower case,
+/// (`orders`, or `shop.orders` outside `public`; `public.a.b` for the table `a.b`). SQL reads a name with no quotes in lower case,
 /// and a type can also have it as the catalog does: `Orders` is `orders` or `Orders`, and
 /// `"Orders"` is only `Orders`. A name with no schema is in `public`.
 pub fn same_table(stated: &str, seen: &str) -> bool {
@@ -132,7 +132,9 @@ pub fn same_table(stated: &str, seen: &str) -> bool {
         return false;
     };
     match parts.as_slice() {
-        [name] => name.iter().any(|name| name == seen),
+        [name] => name
+            .iter()
+            .any(|name| name == seen || format!("public.{name}") == seen),
         [schemas, names] => schemas.iter().any(|schema| {
             names.iter().any(|name| {
                 (schema == "public" && name == seen) || format!("{schema}.{name}") == seen
@@ -224,8 +226,26 @@ mod tests {
             (r#""orders"#, "orders", false),
             (r#""orders"x"#, "orders", false),
             ("shop.public.orders", "orders", false),
+            // A dot in the name.
+            (r#""pg_toast.x""#, "public.pg_toast.x", true),
+            (r#"public."pg_toast.x""#, "public.pg_toast.x", true),
+            ("pg_toast.x", "public.pg_toast.x", false),
         ] {
             assert_eq!(same_table(stated, seen), same, "{stated:?} {seen:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_own_tables_of_the_server_need_no_type() {
+        for (access, table, own) in [
+            ("read", "pg_catalog.pg_class", true),
+            ("write", "pg_catalog.pg_largeobject", false),
+            ("delete", "pg_toast.pg_toast_1", true),
+            ("delete", "orders", false),
+            // The table "pg_toast.x" of `public`.
+            ("delete", "public.pg_toast.x", false),
+        ] {
+            assert_eq!(not_listed_table(access, table), own, "{access} {table}");
         }
     }
 }

@@ -12,8 +12,9 @@
 //! host: listener    ◄──"<token> 7", bytes ─────────── nc ──► 127.0.0.1:5432
 //! ```
 //!
-//! The listener is on the loopback of the host. The token keeps other
-//! processes of the host out.
+//! The listener is on the loopback of the host. The token keeps out a process of
+//! the host that cannot read it. A client of the engine of the check can: the
+//! token goes to the VM in a call of that engine.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};

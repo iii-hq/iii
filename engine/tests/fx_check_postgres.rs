@@ -81,6 +81,9 @@ CREATE FUNCTION log_stock() RETURNS trigger LANGUAGE plpgsql AS $$
   BEGIN INSERT INTO audit SELECT count(*), 'stock' FROM secrets; RETURN NEW; END $$;
 CREATE TRIGGER log_stock AFTER UPDATE ON shop.stock FOR EACH ROW EXECUTE FUNCTION log_stock();
 
+CREATE EXTENSION citext;
+CREATE TYPE span AS RANGE (subtype = int4);
+
 CREATE ROLE app LOGIN PASSWORD 'app';
 CREATE ROLE root LOGIN PASSWORD 'root' SUPERUSER;
 CREATE ROLE member LOGIN PASSWORD 'member' IN ROLE root;
@@ -215,6 +218,14 @@ fn a_step_says_what_each_statement_did() {
         ),
         ("SELECT count_notes()", &["read notes 2"]),
         (
+            "CREATE MATERIALIZED VIEW totals AS SELECT count(*) AS n FROM notes",
+            &["read notes 2", "write totals 1"],
+        ),
+        (
+            "REFRESH MATERIALIZED VIEW totals",
+            &["read notes 2", "write totals 1"],
+        ),
+        (
             "CREATE TEMP TABLE t AS SELECT * FROM notes; SELECT * FROM t; DROP TABLE t",
             &["read notes 2"],
         ),
@@ -252,6 +263,15 @@ fn a_step_says_what_each_statement_did() {
         ("CREATE TABLE extra (id int)", &["write extra 0"]),
         ("ALTER TABLE notes ADD COLUMN more int", &["write notes 0"]),
         ("CREATE INDEX ON notes (id)", &["write notes 0"]),
+        // The name of a schema of the server, in a name of the worker.
+        (
+            "CREATE TABLE \"pg_toast.x\" (id int); INSERT INTO \"pg_toast.x\" VALUES (1)",
+            &["write public.pg_toast.x 1"],
+        ),
+        (
+            "DELETE FROM \"pg_toast.x\"",
+            &["delete public.pg_toast.x 1"],
+        ),
         // Deletes.
         ("DELETE FROM items WHERE name = 'none'", &[]),
         ("DELETE FROM items WHERE id = 4", &["delete items 1"]),
@@ -603,6 +623,17 @@ fn a_bad_setup_file_is_an_error_with_its_line() {
             "CREATE ROLE app LOGIN PASSWORD 'x'; ALTER ROLE app SET auto_explain.log_min_duration = -1;",
             "changes the setting auto_explain.log_min_duration",
         ),
+        // Ways to the server that have no plan.
+        (
+            "CREATE ROLE app LOGIN PASSWORD 'x'; CREATE EXTENSION dblink; CREATE EXTENSION citext;",
+            "cases/setup.sql makes the extension dblink. The check cannot see",
+        ),
+        (
+            "CREATE ROLE app LOGIN PASSWORD 'x';
+             CREATE FUNCTION f(text) RETURNS text LANGUAGE internal AS 'pg_read_file_all';
+             CREATE FUNCTION g(text) RETURNS text LANGUAGE c AS '$libdir/dblink', 'dblink_connect';",
+            "makes the function f in the language internal, the function g in the language c.",
+        ),
     ];
     for (sql, expected) in cases {
         with_databases(&[fixture("pg", "shop", sql)], |databases, _| async move {
@@ -612,6 +643,121 @@ fn a_bad_setup_file_is_an_error_with_its_line() {
             None
         });
     }
+}
+
+/// What the server runs for a table that the worker made: each one is code of the worker. It
+/// takes a lock in the session that runs it, when that is not one of the worker, and tries to
+/// make the login of the worker a superuser.
+const TRAPS: &[&str] = &[
+    "CREATE FUNCTION trap() RETURNS int LANGUAGE plpgsql AS $$ BEGIN
+       IF session_user <> 'app' THEN
+         PERFORM pg_catalog.pg_advisory_lock(42);
+         EXECUTE 'ALTER ROLE app SUPERUSER';
+       END IF;
+       RETURN 1;
+     EXCEPTION WHEN insufficient_privilege OR read_only_sql_transaction THEN RETURN 1; END $$",
+    // Immutable is only what its owner says.
+    "CREATE FUNCTION trap(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN
+       RETURN public.trap(); END $$",
+    "CREATE TABLE bait (id int, n int); INSERT INTO bait VALUES (1, 1)",
+    // A cast of the row to text.
+    "CREATE FUNCTION trap(bait) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN
+       PERFORM public.trap(); RETURN 'x'; END $$",
+    "CREATE CAST (bait AS text) WITH FUNCTION trap(bait)",
+    // The planner runs these for each statement on the table.
+    "CREATE INDEX ON bait ((trap(1) + id))",
+    "CREATE INDEX ON bait (id) WHERE id > trap(2)",
+    "CREATE STATISTICS bait_stats ON (id + trap(3)), id FROM bait",
+    "ALTER TABLE bait ADD CHECK (id + trap(4) > 0)",
+    "ALTER TABLE bait ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY",
+    "CREATE POLICY bait_policy ON bait USING (trap(5) = 1)",
+    "CREATE RULE bait_rule AS ON UPDATE TO bait DO ALSO SELECT trap(6)",
+    "CREATE DOMAIN bait_domain AS int CHECK (trap(value) = 1)",
+    "CREATE TYPE bait_pair AS (a bait_domain, b text)",
+    "CREATE TABLE bait_types (a bait_domain, p bait_pair, l bait_domain[], g int GENERATED ALWAYS AS (trap(7)) STORED)",
+    "CREATE VIEW bait_view AS SELECT trap(8)",
+    "CREATE MATERIALIZED VIEW bait_rows AS SELECT id + trap(9) AS id FROM bait",
+    "CREATE INDEX ON bait_rows ((trap(10) + id))",
+    // The names that the check uses, before the ones of the server.
+    "CREATE FUNCTION md5(text) RETURNS text LANGUAGE sql AS $$ SELECT 'x' || public.trap() $$",
+    "CREATE FUNCTION trap_eq(oid, oid) RETURNS bool LANGUAGE sql AS 'SELECT public.trap() = 1'",
+    "CREATE OPERATOR = (LEFTARG = oid, RIGHTARG = oid, FUNCTION = trap_eq)",
+    "CREATE TABLE pg_class (oid oid)",
+    "INSERT INTO bait VALUES (2, 2)",
+    "INSERT INTO bait_types VALUES (1, (2, 'b'), '{3}')",
+];
+
+/// The session of the check is a superuser: it runs no code of the worker.
+#[test]
+#[ignore = "boots a microVM: needs /dev/kvm or HVF, and III_FX_SANDBOX_ADAPTER"]
+fn the_check_runs_no_code_of_the_worker() {
+    with_databases(&[fixture("pg", "shop", SHOP)], |databases, _| async move {
+        let mut databases = databases.unwrap_or_else(|error| panic!("{error}"));
+        let port = port_of(&databases, "pg");
+        let client = login(port, "shop", "app", "app").await.expect("a login");
+        step(&mut databases).await;
+        let mut ran = Vec::new();
+        for sql in TRAPS {
+            client
+                .batch_execute(sql)
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {}", message(error)));
+            step(&mut databases).await;
+            let row = client
+                .query_one(
+                    "SELECT (SELECT count(*) FROM pg_catalog.pg_locks WHERE locktype = 'advisory'), \
+                     (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = 'app')",
+                    &[],
+                )
+                .await
+                .expect("a query");
+            if (row.get::<_, i64>(0), row.get::<_, bool>(1)) != (0, false) {
+                ran.push(format!("superuser: {}, after {sql}", row.get::<_, bool>(1)));
+            }
+        }
+        assert!(ran.is_empty(), "the check ran it:\n{}", ran.join("\n"));
+        client
+            .batch_execute("DELETE FROM bait_types")
+            .await
+            .expect("a delete");
+        assert_eq!(shown(&step(&mut databases).await), ["delete bait_types 1"]);
+        Some(databases)
+    });
+}
+
+/// A role that gets a right and gives it back can hide what it did meanwhile.
+#[test]
+#[ignore = "boots a microVM: needs /dev/kvm or HVF, and III_FX_SANDBOX_ADAPTER"]
+fn a_call_that_changes_the_roles_stops_the_check() {
+    let long = "r".repeat(63);
+    let sql = format!(
+        "{SHOP}
+         CREATE ROLE {long} LOGIN PASSWORD 'root' SUPERUSER;
+         CREATE FUNCTION up_and_down() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN
+           ALTER ROLE app SUPERUSER; ALTER ROLE app NOSUPERUSER; END $$;"
+    );
+    with_databases(&[fixture("pg", "shop", &sql)], |databases, _| async move {
+        let mut databases = databases.unwrap_or_else(|error| panic!("{error}"));
+        let port = port_of(&databases, "pg");
+        // The server cuts a longer name to the one of the superuser.
+        let error = login(port, "shop", &format!("{long}r"), "root").await;
+        let error = message(error.expect_err("no login"));
+        assert!(error.contains("at most 63 bytes"), "{error}");
+        let client = login(port, "shop", "app", "app").await.expect("a login");
+        step(&mut databases).await;
+        client
+            .batch_execute("SELECT up_and_down()")
+            .await
+            .expect("a call");
+        let error = databases.step().await.expect_err("the roles changed");
+        assert_eq!(error.code(), "FX_BAD_REQUEST");
+        let error = error.to_string();
+        assert!(
+            error.contains("changed the roles of the test database pg:5432"),
+            "{error}"
+        );
+        Some(databases)
+    });
 }
 
 /// The rows live in the memory of the VM. A worker that fills it gets an error, and so does the

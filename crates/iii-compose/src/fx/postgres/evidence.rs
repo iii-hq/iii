@@ -9,7 +9,8 @@
 //! ```text
 //! write, delete  two snapshots: the counters of each table (they miss TRUNCATE and
 //!                DDL), its catalog rows, and a hash of its rows (it misses an insert
-//!                and a delete in one step)
+//!                and a delete in one step). No statement of a snapshot runs code of
+//!                the worker as a superuser
 //! read           the plan of each statement, from the log (auto_explain): the
 //!                counters do not tell a read from the scan of a DELETE, or from
 //!                the check of a foreign key
@@ -26,46 +27,47 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::admin::{Row, identifier};
+use super::admin::{Copied, Row, identifier};
 use crate::fx::run::DbTable;
 
 /// Each relation that is not of the server itself and not temporary, and the
 /// table of the large objects. The columns are the ones that [`Relation::of`] reads.
+///
+/// A superuser runs it: it reads the catalog, and no table of the worker.
 pub const RELATIONS: &str = r"
 SELECT c.oid, n.nspname, c.relname, c.relkind, c.relfilenode,
   coalesce(
-    CASE WHEN c.relispartition THEN pg_partition_root(c.oid)::oid END,
-    (SELECT d.refobjid FROM pg_depend d
-      WHERE c.relkind = 'S' AND d.classid = 'pg_class'::regclass AND d.objid = c.oid
-        AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i') LIMIT 1)),
-  md5(row(c.relname, c.relnamespace, c.relowner, c.relam, c.reltablespace, c.relpersistence,
-    c.relacl, c.reloptions, c.relrowsecurity, c.relforcerowsecurity, c.relreplident)::text),
-  md5(concat_ws('/',
-    (SELECT string_agg(concat_ws(' ', xmin, ctid), ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = c.oid),
-    (SELECT string_agg(concat_ws(' ', xmin, ctid), ',' ORDER BY oid) FROM pg_attrdef WHERE adrelid = c.oid),
-    (SELECT string_agg(concat_ws(' ', xmin, ctid), ',' ORDER BY oid) FROM pg_constraint WHERE conrelid = c.oid),
-    (SELECT string_agg(concat_ws(' ', xmin, ctid), ',' ORDER BY indexrelid) FROM pg_index WHERE indrelid = c.oid),
-    (SELECT string_agg(concat_ws(' ', xmin, ctid), ',' ORDER BY oid) FROM pg_trigger WHERE tgrelid = c.oid AND NOT tgisinternal),
-    (SELECT string_agg(concat_ws(' ', xmin, ctid), ',' ORDER BY oid) FROM pg_rewrite WHERE ev_class = c.oid),
-    (SELECT string_agg(concat_ws(' ', xmin, ctid), ',' ORDER BY oid) FROM pg_policy WHERE polrelid = c.oid))),
-  pg_stat_get_tuples_inserted(c.oid) + pg_stat_get_tuples_updated(c.oid),
-  pg_stat_get_tuples_deleted(c.oid),
-  pg_stat_get_numscans(c.oid),
-  pg_stat_get_tuples_returned(c.oid),
-  c.relispopulated,
-  (SELECT coalesce(sum(pg_stat_get_numscans(indexrelid)), 0) FROM pg_index WHERE indrelid = c.oid)
-FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    CASE WHEN c.relispartition THEN pg_catalog.pg_partition_root(c.oid)::pg_catalog.oid END,
+    (SELECT d.refobjid FROM pg_catalog.pg_depend d
+      WHERE c.relkind = 'S' AND d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = c.oid
+        AND d.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.deptype IN ('a', 'i') LIMIT 1)),
+  pg_catalog.md5(row(c.relname, c.relnamespace, c.relowner, c.relam, c.reltablespace, c.relpersistence,
+    c.relacl, c.reloptions, c.relrowsecurity, c.relforcerowsecurity, c.relreplident)::pg_catalog.text),
+  pg_catalog.md5(pg_catalog.concat_ws('/',
+    (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', xmin, ctid), ',' ORDER BY attnum) FROM pg_catalog.pg_attribute WHERE attrelid = c.oid),
+    (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', xmin, ctid), ',' ORDER BY oid) FROM pg_catalog.pg_attrdef WHERE adrelid = c.oid),
+    (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', xmin, ctid), ',' ORDER BY oid) FROM pg_catalog.pg_constraint WHERE conrelid = c.oid),
+    (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', xmin, ctid), ',' ORDER BY indexrelid) FROM pg_catalog.pg_index WHERE indrelid = c.oid),
+    (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', xmin, ctid), ',' ORDER BY oid) FROM pg_catalog.pg_trigger WHERE tgrelid = c.oid AND NOT tgisinternal),
+    (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', xmin, ctid), ',' ORDER BY oid) FROM pg_catalog.pg_rewrite WHERE ev_class = c.oid),
+    (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', xmin, ctid), ',' ORDER BY oid) FROM pg_catalog.pg_policy WHERE polrelid = c.oid))),
+  pg_catalog.pg_stat_get_tuples_inserted(c.oid) + pg_catalog.pg_stat_get_tuples_updated(c.oid),
+  pg_catalog.pg_stat_get_tuples_deleted(c.oid),
+  pg_catalog.pg_stat_get_numscans(c.oid),
+  pg_catalog.pg_stat_get_tuples_returned(c.oid),
+  (SELECT coalesce(pg_catalog.sum(pg_catalog.pg_stat_get_numscans(indexrelid)), 0) FROM pg_catalog.pg_index WHERE indrelid = c.oid)
+FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 WHERE c.relkind IN ('r', 'p', 'm', 'f', 'v', 'S') AND c.relpersistence <> 't'
   AND (n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
-    OR c.oid = 'pg_largeobject'::regclass)
+    OR c.oid = 'pg_catalog.pg_largeobject'::pg_catalog.regclass)
 ORDER BY c.oid";
 
 /// The functions that the server runs by itself, for a change of a table. They have
 /// no arguments.
 pub const TRIGGERS: &str = r"
-SELECT format('%I()', p.proname) FROM pg_proc p
-WHERE p.prorettype IN ('trigger'::regtype, 'event_trigger'::regtype)
-  AND p.pronamespace <> 'pg_catalog'::regnamespace";
+SELECT DISTINCT pg_catalog.format('%I()', p.proname) FROM pg_catalog.pg_proc p
+WHERE p.prorettype IN ('pg_catalog.trigger'::pg_catalog.regtype, 'pg_catalog.event_trigger'::pg_catalog.regtype)
+  AND p.pronamespace <> 'pg_catalog'::pg_catalog.regnamespace";
 
 /// A table, view or sequence at one time.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -87,8 +89,7 @@ pub struct Relation {
     scans: u64,
     scanned: u64,
     index_scans: u64,
-    populated: bool,
-    /// The number of its rows and a hash of them. A sequence: 0 and its value.
+    /// A table: the number of its rows and a hash of them. A sequence: 0 and its value.
     count: u64,
     content: String,
 }
@@ -115,20 +116,24 @@ impl Relation {
                 deleted: number(9),
                 scans: number(10),
                 scanned: number(11),
-                populated: text(12).as_deref() == Some("t"),
-                index_scans: number(13),
+                index_scans: number(12),
                 ..Relation::default()
             },
         ))
     }
 
-    /// `orders`, or `schema.table` outside `public`.
+    /// `orders`, or `schema.table` outside `public`, and in it when the name has a dot.
     fn shown(&self) -> String {
-        if self.schema == "public" {
+        if self.schema == "public" && !self.name.contains('.') {
             self.name.clone()
         } else {
             format!("{}.{}", self.schema, self.name)
         }
+    }
+
+    /// Its name in SQL.
+    fn full_name(&self) -> String {
+        format!("{}.{}", identifier(&self.schema), identifier(&self.name))
     }
 }
 
@@ -145,33 +150,49 @@ impl Snapshot {
         self.0.len()
     }
 
-    /// The statement that reads the rows of each table, for [`Snapshot::read`]. None: no table.
-    pub fn content_sql(&self) -> Option<String> {
+    /// The tables with rows, and the statement that reads each one, for [`Snapshot::copied`].
+    ///
+    /// It is a `COPY` as `pg_dump` does it: the server copies the file of a table with no
+    /// plan. A `SELECT` runs code of the worker: the planner runs the functions in the index
+    /// expressions of the table, and the row can have a cast.
+    pub fn tables(&self) -> Vec<(u32, String)> {
+        self.0
+            .iter()
+            .filter(|(_, relation)| relation.kind == 'r')
+            .map(|(oid, relation)| (*oid, format!("COPY {} TO STDOUT", relation.full_name())))
+            .collect()
+    }
+
+    /// Takes the rows of a table.
+    pub fn copied(&mut self, oid: u32, rows: &Copied) {
+        if let Some(relation) = self.0.get_mut(&oid) {
+            relation.count = rows.count;
+            relation.content = format!("{:x}", rows.hash);
+        }
+    }
+
+    /// The statement that reads the value of each sequence, for [`Snapshot::values`]. None:
+    /// no sequence.
+    pub fn sequences(&self) -> Option<String> {
         let parts: Vec<String> = self
             .0
             .iter()
-            .filter_map(|(oid, relation)| {
-                let name = format!("{}.{}", identifier(&relation.schema), identifier(&relation.name));
-                match relation.kind {
-                    'r' | 'm' if relation.populated => Some(format!(
-                        "SELECT {oid}, count(*), coalesce(sum(hashtextextended(iii_fx_row::text, 0)::numeric), 0)::text FROM ONLY {name} iii_fx_row"
-                    )),
-                    'S' => Some(format!("SELECT {oid}, 0, concat_ws(' ', last_value, is_called) FROM {name}")),
-                    _ => None,
-                }
+            .filter(|(_, relation)| relation.kind == 'S')
+            .map(|(oid, relation)| {
+                let name = relation.full_name();
+                format!("SELECT {oid}, last_value, is_called FROM {name}")
             })
             .collect();
         (!parts.is_empty()).then(|| parts.join(" UNION ALL "))
     }
 
-    /// Takes the rows of [`Snapshot::content_sql`].
-    pub fn read(&mut self, rows: &[Row]) {
+    /// Takes the rows of [`Snapshot::sequences`].
+    pub fn values(&mut self, rows: &[Row]) {
         for row in rows {
-            if let [Some(oid), Some(count), Some(content)] = row.as_slice()
+            if let [Some(oid), Some(value), Some(called)] = row.as_slice()
                 && let Some(relation) = oid.parse().ok().and_then(|oid| self.0.get_mut(&oid))
             {
-                relation.count = count.parse().unwrap_or_default();
-                relation.content = content.clone();
+                relation.content = format!("{value} {called}");
             }
         }
     }
@@ -254,7 +275,7 @@ impl Tables {
             if now.kind == 'm' {
                 // A REFRESH: a new file, or a delete and an insert of each row that changed.
                 if new_file || written + deleted > 0 {
-                    add(Access::Write, now.count);
+                    add(Access::Write, written);
                 }
                 continue;
             }
@@ -512,7 +533,6 @@ mod tests {
             "0",
             "0",
             "0",
-            "t",
             "0",
         ];
         let row: Row = row
@@ -657,15 +677,37 @@ mod tests {
             ..table(2, "view")
         };
         let mut all = snapshot(&[(1, quoted), (2, view.clone())]);
-        let sql = all.content_sql().expect("a table");
-        assert!(
-            sql.contains(r#"FROM ONLY "a""b"."or.ders" iii_fx_row"#),
-            "{sql}"
+        // No statement with a plan: the planner runs the index expressions of the table.
+        let copy = r#"COPY "a""b"."or.ders" TO STDOUT"#;
+        assert_eq!(all.tables(), [(1, copy.to_string())]);
+        assert_eq!(all.sequences(), None);
+        let rows = Copied {
+            count: 12,
+            hash: 255,
+        };
+        all.copied(1, &rows);
+        assert_eq!((all.0[&1].count, all.0[&1].content.as_str()), (12, "ff"));
+
+        let mut tickets = table(3, "tickets");
+        tickets.kind = 'S';
+        let mut all = snapshot(&[(3, tickets)]);
+        assert_eq!(all.tables(), []);
+        assert_eq!(
+            all.sequences().as_deref(),
+            Some(r#"SELECT 3, last_value, is_called FROM "public"."tickets""#)
         );
-        assert!(!sql.contains("UNION"), "{sql}");
-        assert_eq!(snapshot(&[(2, view)]).content_sql(), None);
-        all.read(&[vec![Some("1".into()), Some("12".into()), Some("99".into())]]);
-        assert_eq!((all.0[&1].count, all.0[&1].content.as_str()), (12, "99"));
+        all.values(&[vec![Some("3".into()), Some("7".into()), Some("t".into())]]);
+        assert_eq!(all.0[&3].content, "7 t");
+    }
+
+    #[test]
+    fn a_name_with_a_dot_is_no_schema() {
+        let mut x = table(1, "pg_toast.x");
+        assert_eq!(x.shown(), "public.pg_toast.x");
+        x.name = "orders".into();
+        assert_eq!(x.shown(), "orders");
+        x.schema = "shop".into();
+        assert_eq!(x.shown(), "shop.orders");
     }
 
     fn line(pid: u32, context: &str, query: &str, plan: Value) -> String {

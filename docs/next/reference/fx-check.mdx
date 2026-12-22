@@ -851,7 +851,16 @@ A file has at most 4 fixtures. Each key is required.
 - Between two runs the server answers nothing: a statement that the worker sends then waits for the
   next run, and that run shows it. After the last run it gets no answer. A connection stays open.
 - There is no TLS: a client that requires it (`sslmode=require`) fails.
-- The login of the worker is one that `setup` makes, and no superuser.
+- The login of the worker is one that `setup` makes, and no superuser. A call that changes a role, or
+  a setting of a role or of the database, stops the check with an error.
+- The check trusts `setup`, as it trusts the cases: it runs as the administrator, and what it gives to
+  the login of the worker can hide what the worker does. Examples are a `SECURITY DEFINER` function
+  that turns the log off, and the right to `pg_read_file`. The check refuses an extension that Postgres
+  does not mark as trusted (`dblink`, `postgres_fdw`, `file_fdw`, `moddatetime`), a function in C or
+  another language that is not trusted, and a setting that hides statements.
+- The role `iii_fx_reader` of the server is the one of the check.
+- As for a mock, a process of the host can connect to the test server while the check runs. It needs a
+  login of `setup`.
 
 What the check does with a table that the database saw, and with a type on a table (`Read<Orders>`):
 

@@ -17,6 +17,9 @@
 //! From the end of a step to the start of the next one ([`Proxy::open`]) nothing
 //! of the worker reaches the server: it waits, and the next step has it. So each
 //! statement with an answer is in the evidence of a step, also after the last one.
+//!
+//! The port has no secret, as the ones of the mocks: a process of the host can
+//! connect, and needs a login of the setup file.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,6 +41,8 @@ pub const CONNECTIONS_MAX: usize = 50;
 /// The address that a connection of the worker has in the VM (see `pg_hba.conf`).
 pub const WORKER_FROM: &str = "127.0.0.1";
 
+/// The most bytes of a name in the server.
+const NAME_MAX: usize = 63;
 /// The first byte of a TLS handshake.
 const TLS_HANDSHAKE: u8 = 0x16;
 const GREETING: Duration = Duration::from_secs(30);
@@ -309,6 +314,11 @@ async fn serve(mut worker: TcpStream, shared: Arc<Shared>, full: bool) {
         _ if full => Some((
             "53300",
             format!("the check allows {CONNECTIONS_MAX} connections at a time to a test database"),
+        )),
+        // The server cuts it, and logs in the role with the shorter name.
+        Start::Session { user, database } if user.len().max(database.len()) > NAME_MAX => Some((
+            "42622",
+            format!("a name of a role or a database has at most {NAME_MAX} bytes"),
         )),
         Start::Session { user, .. } if shared.powerful.contains(user) => Some((
             "28000",
@@ -711,6 +721,8 @@ mod tests {
                 "other",
                 "has only the database \"shop\", and not \"other\"",
             ),
+            // The server cuts a name at 63 bytes.
+            (&"p".repeat(64), "shop", "has at most 63 bytes"),
         ] {
             let (tag, body) = next(&mut login(proxy.port, user, database).await).await;
             let text = wire::error_field(&body, b'M').expect("a text");

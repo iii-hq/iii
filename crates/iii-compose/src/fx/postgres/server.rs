@@ -9,7 +9,7 @@
 //!
 //! ```text
 //! worker VM ──pg:5432──► forward ──► Proxy (host) ──► Relay ◄── nc ── Postgres VM
-//!                                    Admin (host) ──► Relay
+//!                                    Admin (host) ──► Relay: a superuser, and a reader
 //! ```
 //!
 //! [`Databases::step`] ends a step: it waits for the statements that still run,
@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use iii_sandbox_contract::{NetworkForward, NetworkMode};
 
-use super::admin::{ADMIN, Admin, Failure, Row, identifier};
+use super::admin::{ADMIN, Admin, Failure, READER, Row, identifier};
 use super::evidence::{Plans, RELATIONS, Snapshot, TRIGGERS, Tables, scanned_unseen};
 use super::proxy::Proxy;
 use super::relay::{self, Relay};
@@ -69,31 +69,60 @@ const LOG_POLL: Duration = Duration::from_millis(10);
 /// A table that goes between two statements of a snapshot: again.
 const SNAPSHOT_TRIES: u32 = 3;
 
-/// The settings of the session of the check. Its scans do not count, and its
-/// statements have no plan in the log.
-const SESSION: &str = "SET search_path = pg_catalog; SET track_counts = off; \
-SET auto_explain.log_min_duration = -1; SET lock_timeout = '3s'; SET statement_timeout = '30s'";
+/// The settings of the superuser's session. Its scans do not count, and its statements
+/// have no plan in the log. No name of the worker comes before one of the server, and no
+/// view of the worker runs. The reader has its settings from `server.sh`.
+const SESSION: &str = "SET search_path = pg_catalog, pg_temp; SET track_counts = off; \
+SET auto_explain.log_min_duration = -1; SET lock_timeout = '3s'; SET statement_timeout = '30s'; \
+SET restrict_nonsystem_relation_kind = 'view, foreign-table'";
 
-/// The login roles that can hide what they do: they can turn the plans off, or
-/// write in the log.
+/// What the setup file made that the check cannot watch: it can open a connection, or
+/// read a file of the server. A trusted extension is one that Postgres lets each owner of
+/// a database make. The functions of a range type are internal, and a part of the type.
+const UNSAFE: &str = r"
+SELECT 'the extension ' || e.extname FROM pg_catalog.pg_extension e
+WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_available_extension_versions v
+  WHERE v.name = e.extname AND v.version = e.extversion AND v.trusted)
+UNION ALL
+SELECT 'the function ' || p.proname || ' in the language ' || l.lanname
+FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_language l ON l.oid = p.prolang
+WHERE p.oid >= 16384 AND NOT l.lanpltrusted
+  AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend d
+    WHERE d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass AND d.objid = p.oid AND d.deptype IN ('e', 'i'))";
+
+/// The login roles that can hide what they do: they can turn the plans off, write in the
+/// log, or read the file of a table.
 const POWERFUL: &str = r"
-SELECT r.rolname FROM pg_roles r WHERE r.rolcanlogin AND (
-  EXISTS (SELECT FROM pg_roles s
-    WHERE (s.rolsuper OR s.rolname IN ('pg_execute_server_program', 'pg_write_server_files'))
-      AND pg_has_role(r.oid, s.oid, 'MEMBER'))
-  OR EXISTS (SELECT FROM pg_parameter_acl p
+SELECT r.rolname FROM pg_catalog.pg_roles r WHERE r.rolcanlogin AND (
+  EXISTS (SELECT FROM pg_catalog.pg_roles s
+    WHERE (s.rolsuper OR s.rolname IN ('pg_execute_server_program', 'pg_write_server_files',
+        'pg_read_server_files', 'pg_create_subscription'))
+      AND pg_catalog.pg_has_role(r.oid, s.oid, 'MEMBER'))
+  OR EXISTS (SELECT FROM pg_catalog.pg_parameter_acl p
     WHERE p.parname ~* '^(auto_explain|session_preload_libraries|track_counts|log_)'
-      AND has_parameter_privilege(r.oid, p.parname, 'SET')))";
+      AND pg_catalog.has_parameter_privilege(r.oid, p.parname, 'SET')))";
 
 /// The login roles with a password.
-const LOGINS: &str = "SELECT rolname FROM pg_authid WHERE rolcanlogin AND rolpassword IS NOT NULL";
+const LOGINS: &str =
+    "SELECT rolname FROM pg_catalog.pg_authid WHERE rolcanlogin AND rolpassword IS NOT NULL";
+
+/// A hash of the roles, their members, their rights to a setting, and the settings of a
+/// role or a database. A role that gets a right and gives it back is a change too.
+const ROLES: &str = r"
+SELECT pg_catalog.md5(pg_catalog.concat_ws('/',
+  (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', xmin, ctid), ',' ORDER BY oid) FROM pg_catalog.pg_authid),
+  (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', xmin, ctid), ',' ORDER BY oid) FROM pg_catalog.pg_auth_members),
+  (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', xmin, ctid), ',' ORDER BY oid) FROM pg_catalog.pg_parameter_acl),
+  (SELECT pg_catalog.string_agg(pg_catalog.concat_ws(' ', xmin, ctid), ',' ORDER BY setdatabase, setrole) FROM pg_catalog.pg_db_role_setting)))";
 
 /// The settings that the setup file gives to a role, a database or a function, and
 /// that hide statements.
 const HIDING: &str = r"
-SELECT DISTINCT split_part(s, '=', 1)
-FROM (SELECT setconfig FROM pg_db_role_setting UNION ALL SELECT proconfig FROM pg_proc) c (config),
-  unnest(config) s
+SELECT DISTINCT pg_catalog.split_part(s, '=', 1)
+FROM (SELECT setconfig FROM pg_catalog.pg_db_role_setting
+    WHERE setrole NOT IN (SELECT oid FROM pg_catalog.pg_authid WHERE rolname = 'iii_fx_reader')
+  UNION ALL SELECT proconfig FROM pg_catalog.pg_proc) c (config),
+  pg_catalog.unnest(config) s
 WHERE s ~* '^(auto_explain|session_preload_libraries|track_counts|log_)'";
 
 /// The test databases of a check. With no fixture it has no VM and does nothing.
@@ -106,7 +135,12 @@ pub struct Databases {
 struct Database {
     fixture: Fixture,
     proxy: Proxy,
+    /// The superuser: the catalog and the log.
     admin: Admin,
+    /// The rows of the tables.
+    reader: Admin,
+    /// The hash of [`ROLES`] at the start.
+    roles: BTreeSet<String>,
     /// At the end of the last step.
     last: Snapshot,
     /// The file of the log in the VM, and the bytes of it that were read.
@@ -267,7 +301,7 @@ async fn start_server(
 
 fn start_script(dir: &str, port: u16, fixture: &Fixture) -> String {
     format!(
-        "dir={}\nport={port}\ndatabase={}\nhba_database={}\n{START}",
+        "dir={}\nport={port}\ndatabase={}\nhba_database={}\nreader={READER}\n{START}",
         quote(dir),
         quote(&fixture.database),
         quote(&identifier(&fixture.database)),
@@ -322,10 +356,19 @@ impl Database {
         let port = port(number);
         let setup = &fixture.setup;
         let lost = |error| lost(fixture, error);
-        let mut admin = Admin::connect(&relay, port, &fixture.database)
+        let mut admin = Admin::connect(&relay, port, ADMIN, &fixture.database)
             .await
             .map_err(lost)?;
         admin.query(SESSION).await.map_err(lost)?;
+        let unwatched = names(admin.query(UNSAFE).await.map_err(lost)?);
+        if !unwatched.is_empty() {
+            return Err(FxError::bad(format!(
+                "{setup} makes {}. The check cannot see what the worker does with it. It allows the \
+                 extensions that Postgres marks as trusted, and no function in C or in another \
+                 language that is not trusted.",
+                unwatched.into_iter().collect::<Vec<_>>().join(", ")
+            )));
+        }
         let hiding = names(admin.query(HIDING).await.map_err(lost)?);
         if !hiding.is_empty() {
             return Err(FxError::bad(format!(
@@ -334,7 +377,7 @@ impl Database {
             )));
         }
         let mut powerful = names(admin.query(POWERFUL).await.map_err(lost)?);
-        powerful.insert(ADMIN.into());
+        powerful.extend([ADMIN.into(), READER.into()]);
         let logins = names(admin.query(LOGINS).await.map_err(lost)?);
         if logins.is_subset(&powerful) {
             return Err(FxError::bad(format!(
@@ -342,6 +385,10 @@ impl Database {
                  for example: CREATE ROLE app LOGIN PASSWORD 'app';"
             )));
         }
+        let reader = Admin::connect(&relay, port, READER, &fixture.database)
+            .await
+            .map_err(lost)?;
+        let roles = names(admin.query(ROLES).await.map_err(lost)?);
         let proxy = Proxy::start(relay, port, fixture.database.clone(), powerful)
             .await
             .map_err(|error| failed(format!("the listener of {}: {error}", shown(fixture))))?;
@@ -349,6 +396,8 @@ impl Database {
             fixture: fixture.clone(),
             proxy,
             admin,
+            reader,
+            roles,
             last: Snapshot::default(),
             log: format!("{}/log/server.json", folder(number)),
             log_at: 0,
@@ -400,6 +449,14 @@ enum NoSnapshot {
 impl Database {
     async fn step(&mut self) -> Result<DbSeen, FxError> {
         let sessions = self.proxy.settle().await;
+        if names(self.ask(ROLES).await?) != self.roles {
+            return Err(FxError::bad(format!(
+                "a call changed the roles of the test database {}, or their settings: the check cannot \
+                 say what such a role did. Make the roles in {}.",
+                shown(&self.fixture),
+                self.fixture.setup
+            )));
+        }
         let after = match self.snapshot().await {
             Ok(after) => Some(after),
             // What the open transaction did is not there yet: a later step has it.
@@ -475,20 +532,31 @@ impl Database {
             Failure::Refused { code, .. } if code != "57014" => NoSnapshot::Again(error),
             _ => NoSnapshot::Failed(lost(fixture, error)),
         };
-        let rows = self.admin.query(RELATIONS).await.map_err(none)?;
+        // One more than the most: the worker can make very many.
+        let sql = format!("{RELATIONS} LIMIT {}", RELATIONS_MAX + 1);
+        let rows = self.admin.query(&sql).await.map_err(none)?;
         let mut snapshot = Snapshot::of(&rows).ok_or_else(|| {
             let why = "the list of its tables cannot be read".to_string();
             none(Failure::Gone(why))
         })?;
         if snapshot.len() > RELATIONS_MAX {
             return Err(NoSnapshot::Failed(FxError::bad(format!(
-                "the test database {} has {} tables, views and sequences, and the most is {RELATIONS_MAX}.",
-                shown(fixture),
-                snapshot.len()
+                "the test database {} has more than {RELATIONS_MAX} tables, views and sequences.",
+                shown(fixture)
             ))));
         }
-        if let Some(sql) = snapshot.content_sql() {
-            snapshot.read(&self.admin.query(&sql).await.map_err(none)?);
+        // Code of the worker can have changed a setting of the reader at the last one.
+        self.reader.query("RESET ALL").await.map_err(none)?;
+        let tables = snapshot.tables();
+        if !tables.is_empty() {
+            let copies: Vec<&str> = tables.iter().map(|(_, copy)| copy.as_str()).collect();
+            let rows = self.reader.copy(&copies.join("; ")).await.map_err(none)?;
+            for ((oid, _), rows) in tables.iter().zip(&rows) {
+                snapshot.copied(*oid, rows);
+            }
+        }
+        if let Some(sql) = snapshot.sequences() {
+            snapshot.values(&self.reader.query(&sql).await.map_err(none)?);
         }
         Ok(snapshot)
     }
@@ -501,7 +569,7 @@ impl Database {
     }
 
     async fn log_size(&mut self) -> Result<usize, FxError> {
-        let sql = format!("SELECT size FROM pg_stat_file('{}')", self.log);
+        let sql = format!("SELECT size FROM pg_catalog.pg_stat_file('{}')", self.log);
         let size = names(self.ask(&sql).await?).pop_first();
         Ok(size.and_then(|size| size.parse().ok()).unwrap_or_default())
     }
@@ -516,7 +584,7 @@ impl Database {
         let until = tokio::time::Instant::now() + LOG_WAIT;
         loop {
             let sql = format!(
-                "SELECT encode(pg_read_binary_file('{}', {}, {LOG_PART}), 'hex')",
+                "SELECT pg_catalog.encode(pg_catalog.pg_read_binary_file('{}', {}, {LOG_PART}), 'hex')",
                 self.log,
                 self.log_at + text.len()
             );
@@ -575,7 +643,7 @@ mod tests {
             sql: String::new(),
         };
         let script = start_script("/var/lib/iii-fx/0", 5432, &fixture);
-        let head: Vec<&str> = script.lines().take(4).collect();
+        let head: Vec<&str> = script.lines().take(5).collect();
         assert_eq!(
             head,
             [
@@ -583,6 +651,7 @@ mod tests {
                 "port=5432",
                 r#"database='it'\''s "b" $(x)'"#,
                 r#"hba_database='"it'\''s ""b"" $(x)"'"#,
+                "reader=iii_fx_reader",
             ]
         );
     }
