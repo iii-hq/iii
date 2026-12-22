@@ -1722,7 +1722,7 @@ async fn full_runs_the_cases_with_equal_source_and_build() {
 fn the_relink_of_a_file_with_the_same_called_files_is_the_file() {
     let orders: Obj = Fixture::new("orders").json("interface.json");
     let (relinked, warnings) =
-        iii_compose::fx::list::relink(&orders, &callees()).expect("relinked");
+        iii_compose::fx::list::relink(&orders, &callees(), false).expect("relinked");
     assert_eq!(text_of(&relinked), text_of(&orders));
     assert!(warnings.is_empty(), "{warnings:?}");
 
@@ -1731,7 +1731,7 @@ fn the_relink_of_a_file_with_the_same_called_files_is_the_file() {
     let text = golden();
     let state: Obj = serde_json::from_str(&text).expect("JSON");
     let (relinked, _) =
-        iii_compose::fx::list::relink(&state, &indexmap::IndexMap::new()).expect("relinked");
+        iii_compose::fx::list::relink(&state, &indexmap::IndexMap::new(), false).expect("relinked");
     assert_eq!(text_of(&relinked), text);
 }
 
@@ -1748,7 +1748,7 @@ fn the_relink_changes_only_the_from_items() {
         "notes".into(),
         serde_json::from_str(&std::fs::read_to_string(&notes).expect("notes")).expect("JSON"),
     );
-    let (relinked, _) = iii_compose::fx::list::relink(&orders, &files).expect("relinked");
+    let (relinked, _) = iii_compose::fx::list::relink(&orders, &files, false).expect("relinked");
     let entries = |interface: &Obj| -> Vec<Obj> {
         interface
             .get("functions")
@@ -1841,13 +1841,14 @@ fn an_older_file(interface: &Obj) -> Obj {
 fn the_relink_lowers_an_old_confirmed_of_a_table() {
     let orders: Obj = Fixture::new("orders").json("interface.json");
     let old = an_older_file(&orders);
-    let (relinked, _) = iii_compose::fx::list::relink(&old, &callees()).expect("relinked");
+    let (relinked, _) = iii_compose::fx::list::relink(&old, &callees(), false).expect("relinked");
     assert_eq!(text_of(&relinked), text_of(&orders));
 
     // It lowers only: `unknown` stays.
     let mut unknown = orders;
     *grade_of(&mut unknown, "orders::get") = "unknown".into();
-    let (mut relinked, _) = iii_compose::fx::list::relink(&unknown, &callees()).expect("relinked");
+    let (mut relinked, _) =
+        iii_compose::fx::list::relink(&unknown, &callees(), false).expect("relinked");
     assert_eq!(
         grade_of(&mut relinked, "orders::get").as_str(),
         Some("unknown")
@@ -1887,8 +1888,42 @@ async fn verify_refuses_an_old_confirmed_of_a_table_with_no_run() {
     assert_eq!(
         get["not_seen"],
         serde_json::json!(["its table orders is on pg.orders.internal:5432: \
-             the check cannot see if the function reads or writes there"])
+             the check cannot see if the function reads or writes there. For Postgres, add a \
+             `postgres` entry to `fixtures` in cases.json"])
     );
+}
+
+/// The cases of a worker with a test database can show a table: a `confirmed` of the file is right,
+/// and the relink keeps it. The `setup` in its `source` says that no older iii wrote it.
+#[tokio::test]
+async fn verify_keeps_a_confirmed_that_a_test_database_showed() {
+    let root = tempfile::tempdir().expect("root");
+    let (compose, orders, text) = relink_project(root.path(), "");
+    std::fs::write(orders.join("orders.sql"), "create table orders ();").expect("setup");
+    std::fs::write(
+        orders.join("cases.json"),
+        r#"{"cases": [], "fixtures": [{"type": "postgres", "host": "pg", "port": 5432,
+            "database": "shop", "setup": "orders.sql"}]}"#,
+    )
+    .expect("cases");
+    let (source, _) = iii_compose::fx::source::source_of(&orders).expect("the source");
+    assert!(source.contains_key("orders.sql"));
+    let mut interface = an_older_file(&serde_json::from_str(&text).expect("JSON"));
+    interface.insert("source".into(), Json::Object(source));
+    std::fs::write(orders.join("interface.json"), text_of(&interface)).expect("the file");
+
+    let result = run(&NoRun, &verify("./orders"), &project_place(&compose))
+        .await
+        .expect("current");
+    assert_eq!(result["relinked"], true);
+    assert_eq!(result["stale"], false);
+    let functions = result["functions"].as_array().expect("functions");
+    let get = |id: &str| functions.iter().find(|function| function["id"] == id);
+    for (id, grade) in [("orders::get", "confirmed"), ("orders::create", "declared")] {
+        let function = get(id).expect(id);
+        assert_eq!(function["grade"], grade, "{id}");
+        assert_eq!(function["not_seen"], serde_json::json!([]), "{id}");
+    }
 }
 
 #[test]
@@ -1897,5 +1932,5 @@ fn two_files_of_one_called_function_need_a_run() {
     let mut files = callees();
     let notes = files["notes"].clone();
     files.insert("notes-copy".into(), notes);
-    assert!(iii_compose::fx::list::relink(&orders, &files).is_none());
+    assert!(iii_compose::fx::list::relink(&orders, &files, false).is_none());
 }

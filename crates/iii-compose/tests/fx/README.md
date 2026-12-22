@@ -120,6 +120,41 @@ the test puts a link to the Node SDK of this tree there. The test runs
 engine of this build, with and without the `interface.json` that the check
 wrote.
 
+## `postgres-e2e`: tables on a test Postgres
+
+`postgres-e2e/orders-pg/` is a worker with one function per answer of `fx::check` about a table. Its
+`cases.json` has a `postgres` fixture, and `cases/orders.sql` makes the table, the rows and the login.
+
+| Function | Its type | What its case does | Grade |
+|----------|----------|--------------------|-------|
+| `get-that-deletes` | `Read` | Deletes the order. | `unknown`, with an ERROR |
+| `get-injectable` | `Read` | Reads the order. The id is in the text of the SQL, and no case has a crafted one. | `confirmed`: the documented limit |
+| `put` | `Write` | Adds an order. | `confirmed` |
+| `delete` | `Delete` | Deletes an order. | `confirmed` |
+| `delete-nothing` | `Delete` | Finds no order. | `declared` |
+| `purge` | None | Deletes an order, on the connection that the start opened. | `unknown`, with an ERROR |
+| `ping` | None | `SELECT 1`: a statement with no table. | `confirmed`, with no effect |
+
+`postgres-e2e/usual-pg/` does the usual work of a worker, one time with node-postgres (`src/pg.ts`) and
+one time with postgres.js (`src/js.ts`): each of these functions is `confirmed`. The functions of
+`src/hidden.ts` show nothing in the rows, or less than they do, and none is `confirmed`.
+
+- `tests/fx_databases.rs` scans the source of `orders-pg` and checks each grade on runs that carry what the database
+  saw (`databases` of a step), and the other cases of the rule.
+- `cargo test -p iii --test fx_check_postgres -- --ignored --nocapture --test-threads 1` runs
+  `fx::check` of this worker and of `usual-pg` in microVMs, with their Postgres, and checks each grade. It also checks what
+  a step says about each kind of statement, and a client that tries to hide its work. It needs KVM or
+  HVF, the network and `III_FX_SANDBOX_ADAPTER`.
+- `postgres-e2e/dump.sql` is a file of `pg_dump --restrict-key=fixed` 17.12, not changed by hand. A text in it has the
+  key of the dump: the unit tests and the live test check that this text stays.
+- `node --test postgres-e2e/attacks.test.mjs` (Node 22.18 or later) runs the code of the worker (`src/orders.ts`) with the
+  setup of its cases on a real Postgres, with no engine: what each function does, the crafted id of
+  `get-injectable`, and what a login and a read-only transaction stop. It starts the server in a
+  container (`docker` or `podman`, an image pinned by its digest) and installs `pg` in a copy of the
+  worker. With no container tool it skips each test and says so. `PG_ADDRESS=<host:port>` and
+  `PGPASSWORD` give it an empty server in place of the container. The ignored test of
+  `fx_databases.rs` runs it too.
+
 ## `fx::generate`
 
 `tests/fx_generate.rs` makes a project of the six interfaces above (`http` as a

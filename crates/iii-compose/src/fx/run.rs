@@ -16,7 +16,8 @@
 //!             │
 //!             ├─ start ─────────► Started { mine, step }
 //!             ├─ catalog ───────► engine::functions::info of each function
-//!             ├─ call × each case (two runs with mocks: without, with)
+//!             ├─ call × each case (two runs with mocks: without, with;
+//!             │    with a test database: with, without)
 //!             ├─ clear_mocks after the cases of a function
 //!             └─ refused
 //! ```
@@ -31,6 +32,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::databases::Databases;
 use super::error::FxError;
 use super::json::{Json, Obj, py_str};
 use super::judge::{
@@ -101,6 +103,44 @@ pub struct Delivered {
     pub caller_function: Option<String>,
 }
 
+/// What a test database saw in a step. A step has one for each fixture of the
+/// file, also with no statement.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DbSeen {
+    /// `postgres`.
+    pub engine: String,
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    /// What was read or changed.
+    pub tables: Vec<DbTable>,
+    /// The statements of the worker in this step.
+    pub statements: u64,
+    /// `tables` explains each statement that the server ran in this step. False: a table
+    /// can be missing, and what is not there is not a fact.
+    pub complete: bool,
+    /// The statements that `tables` does not explain, for the author: `DROP INDEX`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unexplained: Vec<String>,
+}
+
+/// A table that a step read or changed.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DbTable {
+    /// `read`, `write` (insert, update, create, alter) or `delete` (delete, truncate, drop).
+    /// Also of a statement that matched no row, or that was rolled back.
+    pub access: String,
+    /// `orders`, or `schema.table` outside `public`: the names of the catalog, with
+    /// no quotes. A sequence that a column owns is the table of the column.
+    pub table: String,
+    pub rows: u64,
+    /// The statement that writes or deletes ran, and found no row.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_row: bool,
+}
+
 /// What the worker under test did in one step: its start, or one run of a case.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -137,6 +177,9 @@ pub struct Step {
     /// warning of the seal, not for the list.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub engine: Vec<EngineCall>,
+    /// What each test database of the file saw.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub databases: Vec<DbSeen>,
 }
 
 /// The start of the target.
@@ -206,6 +249,11 @@ pub trait Driver {
     /// After the cases of a function: no mock stays.
     fn clear_mocks(&mut self) -> impl Future<Output = Result<(), RunError>> + Send;
 
+    /// What the test databases saw after the last case.
+    fn databases_left(&mut self) -> impl Future<Output = Result<Vec<DbSeen>, RunError>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
     /// True when the engine refused a second client of the target.
     fn refused(&mut self) -> impl Future<Output = Result<bool, RunError>> + Send;
 
@@ -265,6 +313,9 @@ pub struct Observed {
     pub start: Started,
     pub catalog: IndexMap<String, Json>,
     pub runs: Vec<Recorded>,
+    /// See [`Driver::databases_left`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub databases_left: Vec<DbSeen>,
     pub refused: bool,
     /// The engine calls of the target that no step took (see [`Driver::after_last`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -367,6 +418,10 @@ impl Driver for Replay {
 
     async fn clear_mocks(&mut self) -> Result<(), RunError> {
         Ok(())
+    }
+
+    async fn databases_left(&mut self) -> Result<Vec<DbSeen>, RunError> {
+        Ok(std::mem::take(&mut self.observed.databases_left))
     }
 
     async fn refused(&mut self) -> Result<bool, RunError> {
@@ -500,6 +555,8 @@ pub struct Plan {
     pub name: String,
     pub tool: Option<Tool>,
     pub cases: Vec<Case>,
+    /// The cases have a test database (`fixtures`).
+    pub databases: bool,
     pub types: Vec<Found>,
     pub sites: Vec<Call>,
     pub observing: Vec<Observer>,
@@ -627,6 +684,8 @@ pub struct Start {
     pub lines: Option<RanLines>,
     /// The engine refused a second client of the target.
     pub refused: bool,
+    /// What the test databases saw.
+    pub databases: Databases,
 }
 
 /// What the mocks of the cases of a function did.
@@ -651,6 +710,8 @@ pub struct Function {
     pub ran: BTreeSet<usize>,
     pub warnings: Vec<String>,
     pub mocks: Option<MockSums>,
+    /// What the test databases saw.
+    pub databases: Databases,
     /// The calls in `seen` that are there only as the calls of its handler in the
     /// steps of others: they are no proof that the check read its code.
     pub copied: std::collections::HashSet<Thing>,
@@ -1002,6 +1063,8 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
         .collect();
     let ran = started.step.snapshot.as_ref().map(|s| &s.last);
     let (judged, active) = judge(types, &start_types, &seen_of(&started.step, &is_mine), ran);
+    let mut databases = Databases::default();
+    databases.add(types, &started.step.databases, &judged);
     let mut copies: Vec<Moved> = vec![(
         by_caller(&started.step, &[], &is_mine),
         ran.cloned(),
@@ -1019,6 +1082,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
         ran: active.into_iter().collect(),
         lines: ran.cloned(),
         refused: false,
+        databases,
     };
     let catalog = driver.catalog(&mine).await?;
     let mut private = Private::new(plan, &catalog, &started.step);
@@ -1060,10 +1124,12 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             let mut before: Option<RanLines> = None;
             let mut after: Option<RanLines> = None;
             let mut used: Vec<usize> = Vec::new();
-            let runs: &[bool] = if given.is_empty() {
-                &[false]
-            } else {
-                &[false, true]
+            let runs: &[bool] = match (given.is_empty(), plan.databases) {
+                (true, _) => &[false],
+                (false, false) => &[false, true],
+                // Both runs change the same rows. The case is written for the rows
+                // that its first run finds: that run has the mocks, to go to its end.
+                (false, true) => &[true, false],
             };
             for &with_mocks in runs {
                 let step = driver
@@ -1124,7 +1190,8 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                 let mut nobody = step.engine.iter().filter(|call| call.nobody);
                 let with_caller = step.calls.len() == step.called_by.len()
                     && nobody.all(|call| call.caller_function.is_some());
-                private.add(&step, &calls, typed && with_caller);
+                let told = step.databases.iter().all(|db| db.complete);
+                private.add(&step, &calls, typed && with_caller && told);
                 if let Some(snapshot) = &step.snapshot {
                     total = Some(snapshot.total.clone());
                     // Also of a refused step: they are no lines of the start, and a
@@ -1151,6 +1218,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                             start.unexplained.push(thing.clone());
                         }
                     }
+                    start.databases.add(types, &step.databases, &judged);
                     add_seen(&mut start.seen, &judged, types);
                     start.ran.extend(active);
                     for thing in &seen {
@@ -1175,22 +1243,25 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                         judge(types, &own, &seen_of(&itself, &is_mine), ran.as_ref());
                     add_seen(&mut data.seen, &judged, types);
                     data.ran.extend(active);
-                    used = step.used.clone();
                     // The two runs of a case with mocks are compared also when refused.
-                    if !with_mocks {
-                        before = ran.clone();
+                    if with_mocks {
+                        used = step.used.clone();
+                        after = ran;
+                    } else {
+                        before = ran;
                     }
-                    after = ran;
                     continue;
                 }
                 let (judged, active) = judge(types, &own, &seen, ran.as_ref());
+                data.databases.add(types, &step.databases, &judged);
                 add_seen(&mut data.seen, &judged, types);
                 data.ran.extend(active);
-                used = step.used.clone();
-                if !with_mocks {
-                    before = ran.clone();
+                if with_mocks {
+                    used = step.used;
+                    after = ran;
+                } else {
+                    before = ran;
                 }
-                after = ran;
             }
             if !given.is_empty() {
                 let (warned, new) = gain_of(given, &used, before.as_ref(), after.as_ref());
@@ -1225,6 +1296,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             }
             into.lines = lines.iter().map(|(f, n)| (f.clone(), spans(n))).collect();
             into.warnings.extend(data.warnings.iter().cloned());
+            into.databases.merge(&data.databases);
             if let Some(mocks) = &data.mocks {
                 let sums = into.mocks.get_or_insert_with(MockSums::default);
                 sums.given += mocks.given;
@@ -1239,6 +1311,11 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             add_seen(&mut into.seen, &data.seen, types);
         }
     }
+    // First: the databases answer for a time more, and the worker can go on with its work.
+    let late = Step {
+        databases: driver.databases_left().await?,
+        ..Step::default()
+    };
     // At the end, so a client that the worker made at a call counts too.
     start.refused = driver.refused().await?;
     // The calls after the last case are of its function, as the ones between two cases are of
@@ -1290,6 +1367,23 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             add_seen(&mut into.seen, &judged, types);
             into.ran.extend(active);
         }
+    }
+    // What the worker did on a database after the last case can be of any function: a type on a
+    // line that ran explains it, else it is an ERROR of all of them, as at the start.
+    let ran: BTreeSet<usize> = functions
+        .values()
+        .flat_map(|function| &function.ran)
+        .chain(&start.ran)
+        .copied()
+        .collect();
+    let ran: Vec<usize> = ran.into_iter().collect();
+    let (judged, _) = judge(types, &ran, &seen_of(&late, &is_mine), None);
+    start.databases.add(types, &late.databases, &judged);
+    for thing in unexplained_of(&judged) {
+        if !start.unexplained.contains(thing) {
+            start.unexplained.push(thing.clone());
+        }
+        start.seen.entry(thing.clone()).or_default();
     }
     for absent in &absent {
         if absent.function != START {
@@ -1737,6 +1831,38 @@ mod tests {
         );
     }
 
+    /// A run recorded before the test databases loads, and a step with none is written as before.
+    #[test]
+    fn a_step_with_no_test_database_is_as_before() {
+        let step: Step = serde_json::from_str(r#"{"ok": true}"#).expect("an old step");
+        assert!(step.databases.is_empty());
+        let text = serde_json::to_string(&step).expect("JSON");
+        assert!(!text.contains("databases"), "{text}");
+        let seen = DbSeen {
+            engine: "postgres".into(),
+            host: "pg".into(),
+            port: 5432,
+            database: "shop".into(),
+            tables: vec![DbTable {
+                access: "delete".into(),
+                table: "orders".into(),
+                rows: 1,
+                no_row: false,
+            }],
+            statements: 3,
+            complete: true,
+            unexplained: Vec::new(),
+        };
+        let step = Step {
+            databases: vec![seen],
+            ..step
+        };
+        let text = serde_json::to_string(&step).expect("JSON");
+        assert_eq!(serde_json::from_str::<Step>(&text).expect("a step"), step);
+        let old: DbSeen = serde_json::from_str("{}").expect("a recorded run");
+        assert!(!old.complete);
+    }
+
     #[test]
     fn the_gain_of_the_mocks() {
         let mocks = vec![
@@ -1790,8 +1916,9 @@ mod tests {
         );
     }
 
-    /// A driver whose calls ran these lines of `w.ts`, one list per call.
-    struct Lines(Vec<Vec<u32>>);
+    /// A driver whose calls ran these lines of `w.ts`, one list per call, and what the check asked
+    /// it after the last one.
+    struct Lines(Vec<Vec<u32>>, Vec<&'static str>);
 
     impl Driver for Lines {
         async fn start(&mut self) -> Result<Started, RunError> {
@@ -1825,8 +1952,19 @@ mod tests {
             Ok(())
         }
 
+        async fn databases_left(&mut self) -> Result<Vec<DbSeen>, RunError> {
+            self.1.push("databases");
+            Ok(Vec::new())
+        }
+
         async fn refused(&mut self) -> Result<bool, RunError> {
+            self.1.push("clients");
             Ok(false)
+        }
+
+        fn after_last(&mut self) -> Step {
+            self.1.push("calls");
+            Step::default()
         }
 
         async fn hosted(&mut self, _: &BTreeSet<String>) -> Result<BTreeSet<String>, RunError> {
@@ -1862,20 +2000,33 @@ mod tests {
             }],
             ..Plan::default()
         };
-        let mut driver = Lines(vec![vec![1], vec![1, 2], vec![5], vec![5, 6]]);
-        let run = futures::executor::block_on(run_cases(&plan, &mut driver)).expect("run");
-        let function = &run.functions["w::a"];
-        assert_eq!(function.cases, 2);
-        assert_eq!(
-            function.lines,
-            IndexMap::from([("w.ts".to_string(), "1-2,5-6".to_string())])
-        );
-        let mocks = function.mocks.as_ref().expect("mocks");
-        assert_eq!((mocks.given, mocks.used), (2, 2));
-        assert_eq!(
-            mocks.new_lines,
-            BTreeMap::from([("w.ts".to_string(), BTreeSet::from([2, 6]))])
-        );
+        // With a test database, the run with the mocks is the first one of a case.
+        let first = [
+            (false, [vec![1], vec![1, 2], vec![5], vec![5, 6]]),
+            (true, [vec![1, 2], vec![1], vec![5, 6], vec![5]]),
+        ];
+        for (databases, lines) in first {
+            let plan = Plan {
+                databases,
+                ..plan.clone()
+            };
+            let mut driver = Lines(lines.to_vec(), vec![]);
+            let run = futures::executor::block_on(run_cases(&plan, &mut driver)).expect("run");
+            // The worker can go on while the databases answer for the last time.
+            assert_eq!(driver.1, ["databases", "clients", "calls"]);
+            let function = &run.functions["w::a"];
+            assert_eq!(function.cases, 2);
+            assert_eq!(
+                function.lines,
+                IndexMap::from([("w.ts".to_string(), "1-2,5-6".to_string())])
+            );
+            let mocks = function.mocks.as_ref().expect("mocks");
+            assert_eq!((mocks.given, mocks.used), (2, 2));
+            assert_eq!(
+                mocks.new_lines,
+                BTreeMap::from([("w.ts".to_string(), BTreeSet::from([2, 6]))])
+            );
+        }
     }
 
     #[test]
@@ -1885,7 +2036,8 @@ mod tests {
             faults: vec!["the build reads a.md".into()],
             ..Plan::default()
         };
-        let checked = futures::executor::block_on(check(&plan, &mut Lines(vec![]))).expect("check");
+        let checked =
+            futures::executor::block_on(check(&plan, &mut Lines(vec![], vec![]))).expect("check");
         assert_eq!(checked.errors, [Fault::all("the build reads a.md")]);
         assert_eq!(checked.grade_of("w::a", "declared".into()), "unknown");
     }
@@ -2220,7 +2372,7 @@ mod tests {
             let handlers = plan.handlers.as_mut().expect("handlers");
             handlers.insert("w::c".into(), parts);
         }
-        let cases: [(&str, &str, &[u32], Change); 13] = [
+        let cases: [(&str, &str, &[u32], Change); 14] = [
             ("its handler is also of `w::d`", SHARED, ALL, |plan, _| {
                 let handlers = plan.handlers.as_mut().expect("handlers");
                 handlers.insert("w::d".into(), handlers["w::c"].clone());
@@ -2307,6 +2459,23 @@ mod tests {
                     detail: "created".into(),
                 }];
             }),
+            (
+                "a statement that the database does not explain",
+                NOT_CLEAR,
+                ALL,
+                |_, run| {
+                    run.runs[0].step.databases = vec![DbSeen {
+                        engine: "postgres".into(),
+                        host: "db".into(),
+                        port: 5432,
+                        database: "shop".into(),
+                        tables: Vec::new(),
+                        statements: 1,
+                        complete: false,
+                        unexplained: vec!["DROP INDEX".into()],
+                    }];
+                },
+            ),
             ("a call with no caller", NOT_CLEAR, ALL, |plan, run| {
                 run.runs[0].step.calls = vec!["x::y".into()];
                 // The next step, of another caller, says nothing of the first.
@@ -2447,26 +2616,34 @@ mod tests {
 
     #[test]
     fn a_refused_case_with_mocks_compares_its_two_runs() {
-        let steps = |second: &[u32]| {
-            let run = |lines: &[u32]| Step {
-                snapshot: ran(lines),
-                used: vec![0],
-                ..failed(&[], true)
-            };
-            vec![run(&[24]), run(second), step(&[]), step(&[])]
+        let run = |lines: &[u32], used: &[usize]| Step {
+            snapshot: ran(lines),
+            used: used.to_vec(),
+            ..failed(&[], true)
         };
-        for (second, lines, warnings) in [(&[24, 25][..], 1, 0), (&[24], 0, 1)] {
+        for (second, lines, warnings, databases) in [
+            (&[24, 25][..], 1, 0, false),
+            (&[24], 0, 1, false),
+            (&[24, 25], 1, 0, true),
+            (&[24], 0, 1, true),
+        ] {
             let (mut plan, mut observed) = recorded(&["w::a"], Step::default(), vec![]);
+            // With a test database, the run with the mocks is the first one.
+            plan.databases = databases;
+            let mut steps = vec![run(&[24], &[]), run(second, &[0]), step(&[]), step(&[])];
+            if databases {
+                steps.swap(0, 1);
+            }
             plan.cases[0].mocks = vec![obj(r#"{"type": "tcp", "host": "db", "port": 1}"#)];
             observed.cases = plan.cases.clone();
             observed.runs = [
-                ("w::a", false),
-                ("w::a", true),
+                ("w::a", databases),
+                ("w::a", !databases),
                 ("w::b", false),
                 ("w::c", false),
             ]
             .into_iter()
-            .zip(steps(second))
+            .zip(steps)
             .map(|((id, with_mocks), step)| Recorded {
                 function: id.into(),
                 case: id.into(),
@@ -2478,7 +2655,8 @@ mod tests {
                 .expect("run");
             let function = &run.functions["w::a"];
             let mocks = function.mocks.as_ref().expect("mocks");
-            assert_eq!(mocks.new_lines.len(), lines);
+            assert_eq!(mocks.new_lines.len(), lines, "{second:?} {databases}");
+            assert_eq!(mocks.used, 1);
             assert_eq!(function.warnings.len(), warnings, "{:?}", function.warnings);
         }
     }

@@ -1,0 +1,8 @@
+iii: v1
+name: orders-pg
+language: typescript
+manifest: package.json
+description: One function per answer of fx::check about a table on a test Postgres.
+
+scripts:
+  start: node src/worker.ts

@@ -205,3 +205,5 @@ wiremock = "0.6"
 libc = "0.2"
 # The HTTPS stub registry of the fx trust e2e. Already in the tree via reqwest.
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+# A real client for the test Postgres of fx::check (tests/fx_check_postgres.rs).
+tokio-postgres = "0.7"

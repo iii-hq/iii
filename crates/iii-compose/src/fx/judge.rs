@@ -6,17 +6,19 @@
 
 //! What a call did, against the effect types of its function.
 //!
-//! The test sees four kinds of thing ([`Thing`]): an outside connection, an
-//! HTTP request that a mock got, a write or a delete on the disk of the VM, and
-//! a call to a function of another worker. Each thing must have a type on a
-//! line that ran in that call. A call to another worker needs no type: the
-//! caller gets what the called function does ([`does`]).
+//! The test sees five kinds of thing ([`Thing`]): an outside connection, an
+//! HTTP request that a mock got, a table that a test database read or changed,
+//! a write or a delete on the disk of the VM, and a call to a function of
+//! another worker. Each thing must have a type on a line that ran in that call.
+//! A call to another worker needs no type: the caller gets what the called
+//! function does ([`does`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use iii_fx_scan::{Call, EFFECT, START, Type, Value};
 use indexmap::IndexMap;
 
+use super::databases::{not_listed_table, same_table};
 use super::json::{Json, Obj, dumps_sorted, py_repr, py_str};
 use super::places::{given_by, public};
 use super::run::{FileChange, Flow, Request, Step};
@@ -109,6 +111,13 @@ pub enum Thing {
         port: u16,
         method: String,
     },
+    /// A table that a test database read or changed.
+    Table {
+        access: String,
+        table: String,
+        host: String,
+        port: u16,
+    },
     /// A write or a delete on the disk of the VM.
     File { access: String, path: String },
     /// A call to a function of another worker.
@@ -131,6 +140,17 @@ impl Thing {
             Thing::Http { host, port, method } => {
                 format!("('http', {}, {port}, {})", py_repr(host), py_repr(method))
             }
+            Thing::Table {
+                access,
+                table,
+                host,
+                port,
+            } => format!(
+                "('table', {}, {}, {}, {port})",
+                py_repr(access),
+                py_repr(table),
+                py_repr(host)
+            ),
             Thing::File { access, path } => {
                 format!("('file', {}, {})", py_repr(access), py_repr(path))
             }
@@ -147,6 +167,12 @@ impl Thing {
                 port,
             } => format!("{protocol} {host}:{port}"),
             Thing::Http { host, port, method } => format!("{method} {host}:{port}"),
+            Thing::Table {
+                access,
+                table,
+                host,
+                port,
+            } => format!("{access} of the table {table} on {host}:{port}"),
             Thing::File { access, path } => format!("{access} of the file {path}"),
             Thing::Call(function) => format!("call {function}"),
         }
@@ -191,11 +217,24 @@ pub fn things(found: &[Flow], requests: &[Request]) -> Vec<Thing> {
     out
 }
 
-/// What the target did in a step: its flows, its writes (not the SDK's), and its
-/// calls to functions that it did not have then: not in `mine`, or in `not_own`. In the order
-/// seen.
+/// What the target did in a step: its flows, its tables on the test databases, its writes (not
+/// the SDK's), and its calls to functions that it did not have then: not in `mine`, or in
+/// `not_own`. In the order seen.
 pub fn seen_of(step: &Step, mine: &impl Fn(&str) -> bool) -> Vec<Thing> {
     let mut out = things(&step.found, &step.requests);
+    for db in &step.databases {
+        out.extend(
+            db.tables
+                .iter()
+                .filter(|seen| !not_listed_table(&seen.access, &seen.table))
+                .map(|seen| Thing::Table {
+                    access: seen.access.clone(),
+                    table: seen.table.clone(),
+                    host: db.host.clone(),
+                    port: db.port,
+                }),
+        );
+    }
     out.extend(
         step.files
             .iter()
@@ -259,6 +298,19 @@ pub fn covers(effect: Option<&Obj>, seen: &Thing) -> bool {
         // A table is on the host of its store. Over TCP a read and a write look the same:
         // see `not_seen`.
         Thing::External { host, port, .. } => at(host, *port),
+        // `UPDATE ... WHERE` and `DELETE ... WHERE` read their table, and the database does not
+        // tell that read from another one: a type that writes or deletes explains it.
+        Thing::Table {
+            access,
+            table,
+            host,
+            port,
+        } => {
+            let same = kind == Some(access.as_str())
+                || (access == "read" && matches!(kind, Some("write" | "delete")));
+            let stated = effect.get("table").and_then(Json::as_str);
+            same && at(host, *port) && stated.is_some_and(|stated| same_table(stated, table))
+        }
         Thing::File { access, path } => {
             let places = |test: &str, key: &str| -> Vec<&str> {
                 let found = effect.contains_key(key);
@@ -289,13 +341,19 @@ pub fn visible(effect: &Obj) -> bool {
     kind_of(effect) == Some("call") || effect.contains_key("host") || given_by(effect).is_some()
 }
 
+/// The key with `*` that gives an effect a place for each entry. The place of an entry is not for
+/// a text: it is only in the configuration.
+pub(super) fn entries_key(effect: &Obj) -> Option<String> {
+    effect.get("test_places")?;
+    Some(py_str(given_by(effect)?.1))
+}
+
 /// What the check cannot see of an effect, for the author, or None. A read, a write or a
 /// delete of data on a host (a table) is a connection for the check: it does not see which one
 /// the function does. An effect type with a text here keeps its function at most `declared`.
 ///
-/// This is the one place that decides it: evidence of the operation (a real database in the
-/// check) makes it None. A `get` or a `post` has its method, and a `connect` says nothing of
-/// reads and writes.
+/// On a test database the check sees the operation: [`super::databases`] decides there. A `get`
+/// or a `post` has its method, and a `connect` says nothing of reads and writes.
 pub fn not_seen(effect: &Obj) -> Option<String> {
     if !matches!(kind_of(effect), Some("read" | "write" | "delete")) {
         return None;
@@ -303,12 +361,14 @@ pub fn not_seen(effect: &Obj) -> Option<String> {
     let host = effect.get("host")?;
     let text = |key: &str| effect.get(key).map(py_str).unwrap_or_default();
     // A key that gives no one address leaves a null host.
-    let on = match given_by(effect).filter(|_| host.is_null()) {
-        Some((_, key)) => format!("the host of `{}`", py_str(key)),
+    let null_host = || given_by(effect).filter(|_| host.is_null());
+    let on = match entries_key(effect).or_else(|| Some(py_str(null_host()?.1))) {
+        Some(key) => format!("the host of `{key}`"),
         None => format!("{}:{}", py_str(host), text("port")),
     };
     Some(format!(
-        "its table {} is on {on}: the check cannot see if the function reads or writes there",
+        "its table {} is on {on}: the check cannot see if the function reads or writes there. \
+         For Postgres, add a `postgres` entry to `fixtures` in cases.json",
         text("table"),
     ))
 }
@@ -751,7 +811,7 @@ mod tests {
             assert_eq!(
                 not_seen(&obj(&table)).as_deref(),
                 Some(
-                    "its table orders is on pg:5432: the check cannot see if the function reads or writes there"
+                    "its table orders is on pg:5432: the check cannot see if the function reads or writes there. For Postgres, add a `postgres` entry to `fixtures` in cases.json"
                 ),
                 "{kind}"
             );
@@ -763,7 +823,7 @@ mod tests {
             ))
             .as_deref(),
             Some(
-                "its table orders is on the host of `dbs.*.url`: the check cannot see if the function reads or writes there"
+                "its table orders is on the host of `dbs.*.url`: the check cannot see if the function reads or writes there. For Postgres, add a `postgres` entry to `fixtures` in cases.json"
             )
         );
         for seen in [

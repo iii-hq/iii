@@ -1,0 +1,9 @@
+{
+  "name": "orders-pg",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "iii-sdk": "0.28.0-alpha.3",
+    "pg": "8.23.1"
+  }
+}
