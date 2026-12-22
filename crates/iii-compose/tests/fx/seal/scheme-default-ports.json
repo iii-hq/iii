@@ -1,5 +1,5 @@
 {
-  "about": "With no port, http is 80 and https 443.",
+  "about": "With no port, a URL has the port of its scheme.",
   "interface": {
     "worker": "w",
     "functions": [
@@ -32,12 +32,92 @@
             "grade": "seen"
           }
         ]
+      },
+      {
+        "id": "w::c",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "connect",
+            "name": "w:C",
+            "place": {
+              "env": "C"
+            },
+            "grade": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::d",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "connect",
+            "name": "w:D",
+            "place": {
+              "env": "D"
+            },
+            "grade": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::e",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "connect",
+            "name": "w:E",
+            "place": {
+              "env": "E"
+            },
+            "grade": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::f",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "connect",
+            "name": "w:F",
+            "place": {
+              "env": "F"
+            },
+            "grade": "seen"
+          }
+        ]
+      },
+      {
+        "id": "w::g",
+        "grade": "confirmed",
+        "laws": [],
+        "effects": [
+          {
+            "kind": "connect",
+            "name": "w:G",
+            "place": {
+              "env": "G"
+            },
+            "grade": "seen"
+          }
+        ]
       }
     ]
   },
   "env": {
     "A": "http://a.example",
-    "B": "https://b.example/path"
+    "B": "https://b.example/path",
+    "C": "mysql://u@c.example/x",
+    "D": "postgres://d.example/x",
+    "E": "postgresql://e.example",
+    "F": "redis://f.example",
+    "G": "rediss://g.example/0"
   },
   "expected": {
     "seal": {
@@ -53,10 +133,30 @@
         {
           "host": "b.example",
           "port": 443
+        },
+        {
+          "host": "c.example",
+          "port": 3306
+        },
+        {
+          "host": "d.example",
+          "port": 5432
+        },
+        {
+          "host": "e.example",
+          "port": 5432
+        },
+        {
+          "host": "f.example",
+          "port": 6379
+        },
+        {
+          "host": "g.example",
+          "port": 6379
         }
       ],
       "mounts": [],
-      "digest": "sha256:a223ba0ba93fc723459b5a2b6c38c446b49c4f209bd26ef6ce3726d4c826c38d",
+      "digest": "sha256:ceca467a9ec78711399b4fa761d26f2e73eb41f6df33d5316bf2abcac6db3864",
       "source": "interface",
       "notes": []
     }

@@ -229,25 +229,29 @@ impl<'a> Values<'a> {
     }
 
     /// The destination of an address, and whether the type's default of its key gave it. A
-    /// fixed host is lowercased; a key's value is a URL or `host:port`, read as the check reads
-    /// it ([`places::address_parts`]).
+    /// fixed host is lowercased; a key's value is read as the check reads it
+    /// ([`places::address_in`]). None when that value is the URL of a file: it opens nothing.
     pub fn destination(
         &self,
         source: &Source<(String, u16)>,
-    ) -> Result<(SealDestination, bool), DiagnosticCode> {
+    ) -> Result<Option<(SealDestination, bool)>, DiagnosticCode> {
         let (host, port, defaulted) = match source {
             Source::Fixed((host, port)) => (host.to_ascii_lowercase(), *port, false),
             Source::Keyed { key, default } => {
                 let (value, _, defaulted) = self.value(key, default.as_deref())?;
-                let (host, port) =
-                    places::address_parts(&value).map_err(|problem| match problem {
+                let address = places::address_in(&value, default.as_deref()).map_err(
+                    |problem| match problem {
                         AddressProblem::NotAnAddress => DiagnosticCode::NotAnAddress,
                         AddressProblem::NoPort => DiagnosticCode::NoPort,
-                    })?;
+                    },
+                )?;
+                let Some((host, port)) = address else {
+                    return Ok(None);
+                };
                 (host, port, defaulted)
             }
         };
-        Ok((sealable(host, port)?, defaulted))
+        Ok(Some((sealable(host, port)?, defaulted)))
     }
 }
 

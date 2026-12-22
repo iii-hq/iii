@@ -362,7 +362,8 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
     for Claim { at, want } in claims {
         match want {
             Want::Address(source) => match values.destination(&source) {
-                Ok((destination, defaulted)) => {
+                Ok(None) => {}
+                Ok(Some((destination, defaulted))) => {
                     let from = match source.key() {
                         None => AddressFrom::Fixed {
                             function: at.function.clone(),

@@ -234,7 +234,7 @@ impl fmt::Display for Worded<'_> {
             DiagnosticCode::NotAnAddress => write!(f, "{key} does not hold a URL or host:port"),
             DiagnosticCode::NoPort => write!(
                 f,
-                "{key} names no port, and only http and https have a default port; write the port"
+                "{key} names no port, and a seal knows no default port for it; write the port"
             ),
             DiagnosticCode::HostNotSealable => write!(
                 f,

@@ -9,6 +9,7 @@
 //! the type. The check sees the value of the test (`test_host`, `test_folder`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
@@ -341,8 +342,21 @@ pub fn given_by(effect: &Obj) -> Option<(&'static str, &Json)> {
 }
 
 /// The port of a URL whose value names none, by scheme. The check and the seal
-/// (`fx::seal`) read this one table, so both find the same address.
-pub const SCHEME_PORTS: [(&str, u16); 2] = [("http", 80), ("https", 443)];
+/// (`fx::seal`) read this one table, so both find the same address. Each is the default port of
+/// the protocol: a client with another one makes a connection that the check gives no type and
+/// the seal refuses.
+pub const SCHEME_PORTS: [(&str, u16); 7] = [
+    ("http", 80),
+    ("https", 443),
+    ("mysql", 3306),
+    ("postgres", 5432),
+    ("postgresql", 5432),
+    ("redis", 6379),
+    ("rediss", 6379),
+];
+
+/// The schemes of a URL that is a file: what comes after the scheme is a path, never a host.
+const FILE_SCHEMES: [&str; 2] = ["file", "sqlite"];
 
 /// Why a value gives no address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -353,20 +367,68 @@ pub enum AddressProblem {
     NoPort,
 }
 
-/// The host and the port in the value of an env, or of a key of the
-/// configuration: a URL, or `host:port` (`urllib.parse.urlsplit`). Or None.
-pub fn address_of(value: &Json) -> Option<(String, u16)> {
-    address_parts(value.as_str()?).ok()
+/// The address that the value of a key gives to a type with `default`: as [`address_parts`], and
+/// - a host alone, such as `ssh.example`, has the port that the default writes;
+/// - the URL of a file, such as `sqlite:/tmp/x.db`, opens no address: None.
+///
+/// A URL with no host in another scheme stays a problem. `postgres:///db` is a local socket: a
+/// connection that neither the check nor the seal can name, so it is not "no address".
+pub fn address_in(
+    value: &str,
+    default: Option<&str>,
+) -> Result<Option<(String, u16)>, AddressProblem> {
+    let problem = match address_parts(value) {
+        Ok(address) => return Ok(Some(address)),
+        Err(problem) => problem,
+    };
+    if split_url(value).is_some_and(|(scheme, ..)| FILE_SCHEMES.contains(&scheme.as_str())) {
+        return Ok(None);
+    }
+    match (host_alone(value), default.and_then(written_port)) {
+        (Some(host), Some(port)) => Ok(Some((host, port))),
+        _ => Err(problem),
+    }
 }
 
-/// [`address_of`] of a text, with the reason when it gives no address.
-pub fn address_parts(text: &str) -> Result<(String, u16), AddressProblem> {
-    let text = if text.contains("//") {
-        text.to_string()
+/// The host in a text that has nothing else: a name or an IP address.
+fn host_alone(text: &str) -> Option<String> {
+    let bracketed = text.strip_prefix('[').and_then(|ip| ip.strip_suffix(']'));
+    if let Ok(ip) = bracketed.unwrap_or(text).parse::<Ipv6Addr>() {
+        return Some(ip.to_string());
+    }
+    let mut parts = text.split('.');
+    let is_name = parts.clone().all(|part| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }) && parts
+        .next_back()
+        // `22` and `10.0.5` are typing errors, and a resolver reads them as an IPv4 address.
+        .is_some_and(|last| !last.bytes().all(|b| b.is_ascii_digit()));
+    (is_name || text.parse::<Ipv4Addr>().is_ok()).then(|| text.to_lowercase())
+}
+
+/// The port that an address writes. The port of its scheme does not count: a key with the default
+/// `https://s3.example` holds a URL, and a host alone in it is a typing error.
+fn written_port(address: &str) -> Option<u16> {
+    let (_, host, port) = split_address(address)?;
+    host.and(port).filter(|port| *port != 0)
+}
+
+/// [`split_url`] of a URL or of `host:port`.
+fn split_address(text: &str) -> Option<(String, Option<String>, Option<u16>)> {
+    if text.contains("//") {
+        split_url(text)
     } else {
-        format!("//{text}")
-    };
-    let (scheme, host, port) = split_url(&text).ok_or(AddressProblem::NotAnAddress)?;
+        split_url(&format!("//{text}"))
+    }
+}
+
+/// The host and the port in the value of an env, or of a key of the configuration: a URL, or
+/// `host:port` (`urllib.parse.urlsplit`). Or why it gives no address.
+pub fn address_parts(text: &str) -> Result<(String, u16), AddressProblem> {
+    let (scheme, host, port) = split_address(text).ok_or(AddressProblem::NotAnAddress)?;
     let host = host
         .filter(|host| !host.is_empty())
         .ok_or(AddressProblem::NotAnAddress)?;
@@ -440,7 +502,8 @@ fn split_url(url: &str) -> Option<(String, Option<String>, Option<u16>)> {
     Some((scheme, host, port))
 }
 
-/// What the entries of a key with `*` give: their places, and the keys of those with no place.
+/// What the entries of a key with `*` give: their places, and the keys of those with no value. An
+/// entry with the URL of a file, of a type with an address, is in neither.
 struct Entries {
     places: Vec<Json>,
     unset: Vec<Json>,
@@ -450,12 +513,12 @@ struct Entries {
 /// the default of the type. The entries are those of the configuration that the worker under
 /// test gets: `test` over `real`. None when it has no entry. An entry with no value, of a type
 /// with no default, has no place ([`Entries::unset`]). `read` makes the place of a
-/// value, or says why the value of a key gives none.
+/// value (None when the value opens none), or says why the value of a key gives none.
 fn entry_places(
     effect: &Obj,
     real: &Given,
     test: &Given,
-    read: impl Fn(&str, &Json) -> Result<Json, String>,
+    read: impl Fn(&str, &Json) -> Result<Option<Json>, String>,
 ) -> Result<Option<Entries>, String> {
     let Some(key) = effect
         .get("config")
@@ -501,8 +564,9 @@ fn entry_places(
             unset.push(Json::from(key));
             continue;
         }
-        let place = read(&key, &value)?;
-        if !places.contains(&place) {
+        if let Some(place) = read(&key, &value)?
+            && !places.contains(&place)
+        {
             places.push(place);
         }
     }
@@ -519,13 +583,22 @@ fn insert_entries(effect: &mut Obj, Entries { places, unset }: Entries) {
 
 /// Whether the check knows each place of an effect. It does not when a key gives the place, the
 /// key has no value in the compose file or in the test, and the type has no default; for a key
-/// with `*`, when this is so for one entry. No run proves such an effect.
+/// with `*`, when this is so for one entry. It does not either when the key gives only the URL of
+/// a file to a type with an address. No run proves such an effect.
 pub fn resolved(effect: &Obj) -> bool {
-    unset_key(effect).is_none()
+    unset_key(effect).is_none() && file_key(effect).is_none()
 }
 
-/// The key that keeps an effect from being [`resolved`]: `("env", "API_URL")`. For a key with
-/// `*`, the key of the first entry with no place, and how many more there are.
+/// The key of a type with an address, when all its values are the URL of a file (see
+/// [`address_in`]): `test_places` is an empty list.
+pub fn file_key(effect: &Obj) -> Option<(&'static str, String)> {
+    let (what, key) = given_by(effect)?;
+    let places = effect.get("test_places").and_then(Json::as_array)?;
+    (places.is_empty() && !effect.contains_key("test_unset")).then(|| (what, py_str(key)))
+}
+
+/// The key with no value that keeps an effect from being [`resolved`]: `("env", "API_URL")`. For a
+/// key with `*`, the key of the first entry with no place, and how many more there are.
 pub fn unset_key(effect: &Obj) -> Option<(&'static str, String)> {
     let (what, key) = given_by(effect)?;
     if let Some(unset) = effect.get("test_unset").and_then(Json::as_array) {
@@ -604,7 +677,8 @@ fn no_path(what: &str, key: &str, default: &Json) -> String {
 
 /// Gives its host and its port to each type that names a key in their place.
 /// The list has the address of `real` (the compose file), or the default of the
-/// type; the check uses the address of `test`. With no value in either and no
+/// type; the check uses the address of `test`. See [`address_in`] for a host alone and for the URL
+/// of a file, which has no address in the list or in the check. With no value in either and no
 /// default, the effect keeps its key and has no place (see [`resolved`]); a
 /// value that is no address, or that has the wrong shape, makes the type not readable. A key with
 /// `*` has no one address: the list has the default of the type, and the check uses the address of
@@ -621,16 +695,21 @@ pub fn resolve_addresses(types: &mut [Found], real: &Given, test: &Given) {
         if effect.contains_key("folder") || effect.contains_key("file") {
             continue;
         }
-        let entries = entry_places(effect, real, test, |key, value| {
-            address_of(value)
-                .map(|(host, port)| Json::Object(fx_obj! { "host" => host, "port" => port }))
-                .ok_or_else(|| no_address("config", key))
-        });
+        let default = effect.get("default").cloned().unwrap_or(Json::Null);
+        let address = |value: &Json| {
+            let text = value.as_str().ok_or(AddressProblem::NotAnAddress)?;
+            address_in(text, default.as_str())
+        };
+        let entries =
+            entry_places(effect, real, test, |key, value| {
+                let address = address(value).map_err(|_| no_address("config", key))?;
+                Ok(address
+                    .map(|(host, port)| Json::Object(fx_obj! { "host" => host, "port" => port })))
+            });
         match entries {
             Ok(None) => {}
             Ok(Some(entries)) => {
-                let default = address_of(effect.get("default").unwrap_or(&Json::Null));
-                insert_address(effect, default);
+                insert_address(effect, address(&default).ok().flatten());
                 insert_entries(effect, entries);
                 continue;
             }
@@ -650,24 +729,30 @@ pub fn resolve_addresses(types: &mut [Found], real: &Given, test: &Given) {
                 continue;
             }
         };
-        let value = match in_real {
-            Some(text) => Json::from(text),
-            None => effect.get("default").cloned().unwrap_or(Json::Null),
-        };
+        let value = in_real.map_or_else(|| default.clone(), Json::from);
         let in_test = in_test.map_or(Json::Null, Json::from);
-        let at_test = address_of(&in_test);
-        let Some((host, port)) = address_of(&value).or_else(|| at_test.clone()) else {
-            if value.is_null() && in_test.is_null() {
-                insert_address(effect, None);
-                continue;
-            }
+        let (at_real, at_test) = (address(&value), address(&in_test));
+        let is_bad =
+            (!value.is_null() && at_real.is_err()) || (!in_test.is_null() && at_test.is_err());
+        // The worker under test reads the value of the test, else the one of the compose file.
+        let is_file = if in_test.is_null() {
+            &at_real
+        } else {
+            &at_test
+        } == &Ok(None);
+        let at_test = at_test.ok().flatten();
+        let listed = at_real.ok().flatten().or_else(|| at_test.clone());
+        if listed.is_none() && is_bad {
             found.effect = None;
             found.why = no_address(what, &key);
             continue;
-        };
-        insert_address(effect, Some((host.clone(), port)));
-        if let Some((test_host, test_port)) = at_test
-            && (test_host.as_str(), test_port) != (host.as_str(), port)
+        }
+        insert_address(effect, listed.clone());
+        if is_file {
+            effect.insert("test_places".into(), Json::Array(Vec::new()));
+        }
+        if at_test != listed
+            && let Some((test_host, test_port)) = at_test
         {
             effect.insert("test_host".into(), Json::from(test_host));
             effect.insert("test_port".into(), Json::from(test_port));
@@ -696,7 +781,8 @@ pub fn resolve_paths(types: &mut [Found], real: &Given, test: &Given) {
         let default = effect.get("default").cloned().unwrap_or(Json::Null);
         let entries = entry_places(effect, real, test, |key, value| {
             let path = value.as_str().map(Json::from);
-            path.ok_or_else(|| no_path("config", key, &default))
+            path.map(Some)
+                .ok_or_else(|| no_path("config", key, &default))
         });
         match entries {
             Ok(None) => {}
@@ -783,7 +869,8 @@ mod tests {
                 Some(("api.example", 8080)),
             ),
             (r#""redis://localhost:6379""#, Some(("localhost", 6379))),
-            (r#""redis://localhost""#, None),
+            (r#""redis://localhost""#, Some(("localhost", 6379))),
+            (r#""amqp://localhost""#, None),
             (r#""cache.internal:6379""#, Some(("cache.internal", 6379))),
             (r#""cache.internal""#, None),
             (r#""host:abc""#, None),
@@ -797,7 +884,9 @@ mod tests {
         ];
         for (value, want) in cases {
             assert_eq!(
-                address_of(&json(value)),
+                json(value)
+                    .as_str()
+                    .and_then(|text| address_parts(text).ok()),
                 want.map(|(host, port)| (host.to_string(), port)),
                 "{value}"
             );
@@ -807,7 +896,7 @@ mod tests {
     #[test]
     fn a_value_with_no_address_says_why() {
         for (text, want) in [
-            ("redis://cache", AddressProblem::NoPort),
+            ("amqp://mq", AddressProblem::NoPort),
             ("cache.internal", AddressProblem::NoPort),
             ("https://", AddressProblem::NotAnAddress),
             ("host:abc", AddressProblem::NotAnAddress),
@@ -1242,6 +1331,167 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// What a value gives to a type with an address, by its default: for an env, for a key, and
+    /// for an entry of a key with `*` beside one that has an address.
+    #[test]
+    fn a_host_alone_has_the_port_of_the_default_and_a_file_url_has_no_address() {
+        enum Gives {
+            At(&'static str, u16),
+            NoAddress,
+            Error,
+        }
+        use Gives::*;
+        let ssh = "localhost:22";
+        let pg = "postgres://localhost:5432";
+        for (value, default, want) in [
+            // A host and nothing else.
+            ("ssh.example", ssh, At("ssh.example", 22)),
+            ("SSH_1.Example", ssh, At("ssh_1.example", 22)),
+            ("localhost", pg, At("localhost", 5432)),
+            ("10.0.0.5", ssh, At("10.0.0.5", 22)),
+            ("[2001:db8::1]", ssh, At("2001:db8::1", 22)),
+            ("2001:db8::1", ssh, At("2001:db8::1", 22)),
+            ("ssh.example:2222", ssh, At("ssh.example", 2222)),
+            // No default, or one that writes no port.
+            ("ssh.example", "", Error),
+            ("ssh.example", "localhost", Error),
+            ("ssh.example", "https://s3.example", Error),
+            ("ssh.example", "sqlite:/x.db", Error),
+            // More than a host, or a typing error.
+            ("ssh.example:", ssh, Error),
+            ("ssh.example:0", ssh, Error),
+            ("ssh.example:abc", ssh, Error),
+            ("ssh.example/x", ssh, Error),
+            ("me@ssh.example", ssh, Error),
+            ("ssh example", ssh, Error),
+            ("*.example", ssh, Error),
+            ("22", ssh, Error),
+            ("10.0.5", ssh, Error),
+            ("", ssh, Error),
+            // A URL with no port has the one of its scheme, whatever the default of the type is.
+            ("postgres://u:p@pg.example/x", pg, At("pg.example", 5432)),
+            ("postgresql://pg.example", "", At("pg.example", 5432)),
+            ("mysql://u@my.example/x", pg, At("my.example", 3306)),
+            ("redis://cache.example", "", At("cache.example", 6379)),
+            ("REDISS://cache.example/0", ssh, At("cache.example", 6379)),
+            ("amqp://mq.example", "amqp://localhost:5672", Error),
+            // The URL of a file.
+            ("sqlite:/tmp/x.db", pg, NoAddress),
+            ("sqlite:x.db", pg, NoAddress),
+            ("SQLite::memory:", pg, NoAddress),
+            ("sqlite:///tmp/x.db", pg, NoAddress),
+            ("sqlite://data/x.db", pg, NoAddress),
+            ("file:/tmp/x", pg, NoAddress),
+            ("file:///tmp/x", "", NoAddress),
+            ("sqlite:/tmp/x.db", "", NoAddress),
+            // No host in a scheme that needs one: a local socket is a connection too.
+            ("postgres:///db", pg, Error),
+            ("postgres:db", pg, Error),
+            ("https://", pg, Error),
+            ("sqlite://x:abc/y.db", pg, Error),
+        ] {
+            let case = format!("{value:?}, default {default:?}");
+            let of = |key: &str| {
+                let default = Json::from(default);
+                let default = match default.as_str() {
+                    Some("") => String::new(),
+                    _ => format!(r#", "default": {}"#, super::super::json::dumps(&default)),
+                };
+                found(&format!(r#"{{"kind": "connect", {key}{default}}}"#))
+            };
+            let mut types = vec![
+                of(r#""env": "DB_URL""#),
+                of(r#""config": "db.url""#),
+                of(r#""config": "dbs.*.url""#),
+                of(r#""config": "one.*.url""#),
+            ];
+            let mut real = given(
+                "{}",
+                r#"{"dbs": {"b": {"url": "tcp://b.example:7"}}, "db": {}, "one": {}}"#,
+            );
+            let config = |text: &str| {
+                let value = super::super::json::dumps(&Json::from(value));
+                json(&text.replace('@', &value))
+            };
+            real.env = config(r#"{"DB_URL": @}"#);
+            real.config = over(
+                &real.config,
+                &config(
+                    r#"{"db": {"url": @}, "dbs": {"a": {"url": @}}, "one": {"a": {"url": @}}}"#,
+                ),
+            );
+            resolve_addresses(&mut types, &real, &Given::default());
+            let [env, key, two, one] = &types[..] else {
+                panic!("four types");
+            };
+            for (found, key) in [
+                (env, "DB_URL"),
+                (key, "`db.url`"),
+                (two, "`dbs.a.url`"),
+                (one, "`one.a.url`"),
+            ] {
+                let case = format!("{case}, {key}");
+                let Some(effect) = &found.effect else {
+                    assert!(matches!(want, Error), "{case}: {}", found.why);
+                    assert!(
+                        found.why.contains("has no address"),
+                        "{case}: {}",
+                        found.why
+                    );
+                    assert!(found.why.contains(key), "{case}: {}", found.why);
+                    continue;
+                };
+                let beside = key == "`dbs.a.url`";
+                assert_eq!(sees(found, "b.example", 7), beside, "{case}");
+                match want {
+                    Error => panic!("{case}: no error"),
+                    At(host, port) => {
+                        assert!(sees(found, host, port), "{case}");
+                        assert!(resolved(effect), "{case}");
+                    }
+                    NoAddress => {
+                        for (host, port) in [("localhost", 5432), ("sqlite", 0), ("data", 5432)] {
+                            assert!(!sees(found, host, port), "{case} {host}:{port}");
+                        }
+                        // Alone, no run proves the type; beside an address, the run can.
+                        assert_eq!(resolved(effect), beside, "{case}");
+                        assert!(unset_key(effect).is_none(), "{case}");
+                    }
+                }
+            }
+            if let (NoAddress, Some(effect)) = (want, &key.effect) {
+                let effect = public(effect);
+                assert_eq!(
+                    [&effect["host"], &effect["port"]],
+                    [&Json::Null; 2],
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// The compose file and the test can differ: the check has what the worker under test reads.
+    #[test]
+    fn a_file_url_in_the_test_is_no_proof_of_the_address_of_compose() {
+        let address = r#"{"db": {"url": "postgres://pg.example:5432"}}"#;
+        let file = r#"{"db": {"url": "sqlite:/tmp/x.db"}}"#;
+        for (real, test, proof) in [
+            (address, file, false),
+            (file, address, true),
+            (file, "{}", false),
+            ("{}", file, false),
+        ] {
+            let mut types = vec![found(
+                r#"{"kind": "connect", "config": "db.url", "default": "mysql://my.example:3306"}"#,
+            )];
+            resolve_addresses(&mut types, &given("{}", real), &given("{}", test));
+            let effect = types[0].effect.as_ref().expect("readable");
+            assert_eq!(resolved(effect), proof, "{real} {test}");
+            assert_eq!(sees(&types[0], "pg.example", 5432), proof, "{real} {test}");
+            assert!(!sees(&types[0], "my.example", 3306), "{real} {test}");
         }
     }
 

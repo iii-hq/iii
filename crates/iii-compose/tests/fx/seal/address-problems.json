@@ -51,7 +51,7 @@
     ]
   },
   "env": {
-    "C": "redis://CANARY.cache.example",
+    "C": "amqp://CANARY.mq.example",
     "D": "https://",
     "E": "CANARY-host:abc"
   },
