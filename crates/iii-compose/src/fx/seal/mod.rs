@@ -242,7 +242,8 @@ pub struct PathFrom {
     pub effect: String,
     /// The key of the place, if any.
     pub key: Option<KeyRef>,
-    /// The path as the author wrote it. `None` when the operator chose it: never shown.
+    /// The path of the author, with no scheme and decoded when it was the URL of a file. `None`
+    /// when the operator chose it: never shown.
     pub written: Option<String>,
 }
 
@@ -406,14 +407,19 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
                 path,
             } => {
                 let mut in_operator_folder = false;
-                let resolved = values.get(&path).and_then(|(value, origin)| {
+                let resolved = values.path(&path).and_then(|found| {
+                    let Some((value, origin)) = found else {
+                        return Ok(None);
+                    };
                     // A relative path is reserved only because the compose folder is.
                     in_operator_folder = !(value.starts_with('/') || path::in_home(&value));
-                    grant_path(&base, &value, origin, input.ceiling, &protected)
-                        .map(|host_path| (host_path, (origin != Origin::Operator).then_some(value)))
+                    let host_path = grant_path(&base, &value, origin, input.ceiling, &protected)?;
+                    let written = (origin != Origin::Operator).then_some(value);
+                    Ok(Some((host_path, written)))
                 });
                 match resolved {
-                    Ok((host_path, written)) => {
+                    Ok(None) => {}
+                    Ok(Some((host_path, written))) => {
                         paths
                             .entry(host_path.clone())
                             .or_default()

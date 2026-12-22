@@ -396,6 +396,88 @@ fn is_file_url(text: &str) -> bool {
         && split_url(text).is_some_and(|(scheme, ..)| FILE_SCHEMES.contains(&scheme.as_str()))
 }
 
+/// Why a value gives no path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathProblem {
+    /// The URL of a file with an empty path.
+    Empty,
+    /// The URL of a file on another host, or a path that is not a text.
+    NotAPath,
+}
+
+/// The path that the value of a key gives to a type of a file or a folder:
+/// - `sqlite:` as sqlx reads it, and `file:` (also in `sqlite:file:`) as SQLite reads it: the
+///   path without its query, its percent escapes decoded;
+/// - a database in memory, and the URL of a server (a scheme of [`SCHEME_PORTS`]): None;
+/// - any other text is a path as it is, also `amqp://mq.example`, whose scheme is not known.
+pub fn path_in(value: &str) -> Result<Option<String>, PathProblem> {
+    let Some((scheme, rest)) = value.split_once(':') else {
+        return Ok(Some(value.to_string()));
+    };
+    let is = |name: &str| scheme.eq_ignore_ascii_case(name);
+    if rest.starts_with("//") && SCHEME_PORTS.iter().any(|(name, _)| is(name)) {
+        return Ok(None);
+    }
+    let path = if is("file") {
+        in_file_uri(rest)?
+    } else if is("sqlite") {
+        let rest = rest.strip_prefix("//").unwrap_or(rest);
+        match rest.split_at_checked("file:".len()) {
+            Some((file, uri)) if file.eq_ignore_ascii_case("file:") => in_file_uri(uri)?,
+            _ => rest,
+        }
+    } else {
+        return Ok(Some(value.to_string()));
+    };
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let path = percent_decoded(path).ok_or(PathProblem::NotAPath)?;
+    let in_memory = |(key, value): (_, _)| key == "mode" && value == "memory";
+    if path == ":memory:" || url::form_urlencoded::parse(query.as_bytes()).any(in_memory) {
+        return Ok(None);
+    }
+    if path.is_empty() {
+        return Err(PathProblem::Empty);
+    }
+    Ok(Some(path))
+}
+
+/// The path and the query of a `file:` URI, without its scheme, its host and its fragment.
+fn in_file_uri(uri: &str) -> Result<&str, PathProblem> {
+    let uri = uri.split_once('#').map_or(uri, |(uri, _)| uri);
+    let Some(after) = uri.strip_prefix("//") else {
+        return Ok(uri);
+    };
+    let (host, path) = after.split_at(after.find(['/', '?']).unwrap_or(after.len()));
+    match host {
+        "" | "localhost" => Ok(path),
+        _ => Err(PathProblem::NotAPath),
+    }
+}
+
+/// `text` with its percent escapes decoded; a `%` with no two hex digits after it stays. None when
+/// the bytes are not UTF-8, or have a NUL.
+fn percent_decoded(text: &str) -> Option<String> {
+    let hex = |byte: u8| char::from(byte).to_digit(16);
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [first, after @ ..] = rest {
+        rest = after;
+        let escape = match after {
+            [high, low, ..] if *first == b'%' => hex(*high).zip(hex(*low)),
+            _ => None,
+        };
+        bytes.push(match escape {
+            Some((high, low)) => {
+                rest = &after[2..];
+                (high * 16 + low) as u8
+            }
+            None => *first,
+        });
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    (!text.contains('\0')).then_some(text)
+}
+
 /// The host in a text that has nothing else: a name or an IP address.
 fn host_alone(text: &str) -> Option<String> {
     let bracketed = text.strip_prefix('[').and_then(|ip| ip.strip_suffix(']'));
@@ -515,7 +597,7 @@ fn split_url(url: &str) -> Option<(String, Option<String>, Option<u16>)> {
 }
 
 /// What the entries of a key with `*` give: their places, and the keys of those with no value. An
-/// entry with the URL of a file, of a type with an address, is in neither.
+/// entry whose value opens no place of the type is in neither ([`address_in`], [`path_in`]).
 struct Entries {
     places: Vec<Json>,
     unset: Vec<Json>,
@@ -595,15 +677,16 @@ fn insert_entries(effect: &mut Obj, Entries { places, unset }: Entries) {
 
 /// Whether the check knows each place of an effect. It does not when a key gives the place, the
 /// key has no value in the compose file or in the test, and the type has no default; for a key
-/// with `*`, when this is so for one entry. It does not either when the key gives only the URL of
-/// a file to a type with an address. No run proves such an effect.
+/// with `*`, when this is so for one entry. It does not either when the key gives only values that
+/// open no place of the type. No run proves such an effect.
 pub fn resolved(effect: &Obj) -> bool {
-    unset_key(effect).is_none() && file_key(effect).is_none()
+    unset_key(effect).is_none() && no_place_key(effect).is_none()
 }
 
-/// The key of a type with an address, when all its values are the URL of a file (see
-/// [`address_in`]): `test_places` is an empty list.
-pub fn file_key(effect: &Obj) -> Option<(&'static str, String)> {
+/// The key of a type when no value of it opens a place of the type, such as the URL of a file for
+/// an address ([`address_in`]) or the URL of a server for a file ([`path_in`]): `test_places` is an
+/// empty list.
+pub fn no_place_key(effect: &Obj) -> Option<(&'static str, String)> {
     let (what, key) = given_by(effect)?;
     let places = effect.get("test_places").and_then(Json::as_array)?;
     (places.is_empty() && !effect.contains_key("test_unset")).then(|| (what, py_str(key)))
@@ -775,8 +858,9 @@ pub fn resolve_addresses(types: &mut [Found], real: &Given, test: &Given) {
 }
 
 /// Gives its path to each type of a folder or a file that names a key: the path of
-/// `real`, or the default of the type. The check uses the path of `test`. A key with `*` is as
-/// in [`resolve_addresses`].
+/// `real`, or the default of the type. The check uses the path of `test`. See [`path_in`] for a
+/// URL; one with no file gives no path, as the URL of a file gives no address. A key with `*` is
+/// as in [`resolve_addresses`].
 pub fn resolve_paths(types: &mut [Found], real: &Given, test: &Given) {
     let (real_keys, test_keys) = (Keys::new(&real.config), Keys::new(&test.config));
     for found in types {
@@ -793,15 +877,18 @@ pub fn resolve_paths(types: &mut [Found], real: &Given, test: &Given) {
             continue;
         };
         let default = effect.get("default").cloned().unwrap_or(Json::Null);
+        let path = |value: &Json| {
+            let text = value.as_str().ok_or(PathProblem::NotAPath)?;
+            Ok::<_, PathProblem>(path_in(text)?.map(Json::from))
+        };
         let entries = entry_places(effect, real, test, |key, value| {
-            let path = value.as_str().map(Json::from);
-            path.map(Some)
-                .ok_or_else(|| no_path("config", key, &default))
+            path(value).map_err(|_| no_path("config", key, &default))
         });
         match entries {
             Ok(None) => {}
             Ok(Some(entries)) => {
-                effect.insert(place.to_string(), default);
+                let path = path(&default).ok().flatten().unwrap_or(Json::Null);
+                effect.insert(place.to_string(), path);
                 insert_entries(effect, entries);
                 continue;
             }
@@ -814,7 +901,7 @@ pub fn resolve_paths(types: &mut [Found], real: &Given, test: &Given) {
         let key = py_str(&key);
         let givens = [(real, &real_keys), (test, &test_keys)];
         let not_text = || no_path(what, &key, &default);
-        let (in_real, at_test) = match texts_of(givens, what, &key, not_text) {
+        let (in_real, in_test) = match texts_of(givens, what, &key, not_text) {
             Ok(texts) => texts,
             Err(why) => {
                 found.effect = None;
@@ -822,14 +909,30 @@ pub fn resolve_paths(types: &mut [Found], real: &Given, test: &Given) {
                 continue;
             }
         };
-        let path = match (in_real, &default, &at_test) {
-            (Some(path), ..) => Json::from(path),
-            (None, Json::Null, Some(at_test)) => Json::from(at_test.as_str()),
-            (None, Json::Null, None) => continue, // its folder or file stays null: no place
-            (None, default, _) => default.clone(),
-        };
-        effect.insert(place.to_string(), path.clone());
-        if let Some(at_test) = at_test.map(Json::from).filter(|at_test| *at_test != path) {
+        let value = in_real.map_or_else(|| default.clone(), Json::from);
+        let in_test = in_test.map_or(Json::Null, Json::from);
+        // The worker under test reads the value of the test, else the one of the compose file.
+        let used = if in_test.is_null() { &value } else { &in_test };
+        if used.is_null() {
+            continue; // its folder or file stays null: no place
+        }
+        let (at_real, at_test) = (path(&value), path(&in_test));
+        if path(used).is_err() {
+            found.effect = None;
+            found.why = no_path(what, &key, &default);
+            continue;
+        }
+        // A URL with no file in one of the two: the check has only the place that the test gives.
+        let is_no_file = at_real == Ok(None) || at_test == Ok(None);
+        let at_test = at_test.ok().flatten();
+        let listed = at_real.unwrap_or_else(|_| at_test.clone());
+        effect.insert(place.to_string(), listed.clone().unwrap_or(Json::Null));
+        if is_no_file {
+            let places = at_test.into_iter().collect();
+            effect.insert("test_places".into(), Json::Array(places));
+        } else if at_test != listed
+            && let Some(at_test) = at_test
+        {
             effect.insert(format!("test_{place}"), at_test);
         }
     }
@@ -1150,6 +1253,142 @@ mod tests {
                     r#"{{"kind": "write", "{place}": null, "config": "dbs.*.path"}}"#
                 ))
             );
+        }
+    }
+
+    /// What the key of a type of a file gives, for a value of the compose file: its path, that it
+    /// has none, or that the type is not readable.
+    fn path_of(value: &str) -> Result<Option<String>, ()> {
+        let config = Json::Object(fx_obj! { "url" => value });
+        let real = Given {
+            config,
+            ..Given::default()
+        };
+        let mut types = [found(r#"{"kind": "write", "file": null, "config": "url"}"#)];
+        resolve_paths(&mut types, &real, &Given::default());
+        let effect = types[0].effect.as_ref().ok_or(())?;
+        let path = effect["file"].as_str().map(str::to_string);
+        assert_eq!(path.is_some(), resolved(effect), "{value}");
+        Ok(path)
+    }
+
+    /// As sqlx reads `sqlite:`, and SQLite reads `file:`.
+    #[test]
+    fn the_url_of_a_file_gives_its_path() {
+        for (value, path) in [
+            ("sqlite:./data/events.db", "./data/events.db"),
+            ("sqlite:/data/x.db", "/data/x.db"),
+            ("sqlite://rel.db", "rel.db"),
+            ("sqlite:///data/x.db", "/data/x.db"),
+            ("SQLite:/data/x.db", "/data/x.db"),
+            ("sqlite:x.db?mode=ro&cache=shared", "x.db"),
+            (
+                "sqlite:/data/a%20b%3Fc%C3%A9.db?mode=rwc",
+                "/data/a b?c\u{e9}.db",
+            ),
+            ("sqlite:a%2.db%", "a%2.db%"),
+            ("sqlite:a+b#c.db", "a+b#c.db"),
+            ("sqlite:%2e%2e/x.db", "../x.db"),
+            ("sqlite:~/x.db", "~/x.db"),
+            ("sqlite:file:/data/x.db?mode=ro", "/data/x.db"),
+            ("sqlite:7000", "7000"),
+            ("file:x.db", "x.db"),
+            ("file:/data/x%20y", "/data/x y"),
+            ("file:///data/x?mode=ro#part", "/data/x"),
+            ("file://localhost/data/x", "/data/x"),
+            // A plain path, and a text with a scheme that is not known: as they are.
+            ("./data/x.db", "./data/x.db"),
+            ("/data/a%20b?c", "/data/a%20b?c"),
+            ("data:/x.db", "data:/x.db"),
+            ("amqp://mq.example/x", "amqp://mq.example/x"),
+            ("postgres:x", "postgres:x"),
+            ("C:/data/x.db", "C:/data/x.db"),
+            (":memory:", ":memory:"),
+        ] {
+            assert_eq!(path_of(value), Ok(Some(path.to_string())), "{value}");
+        }
+        // A database in memory, and the URL of a server: no file, and no error.
+        for value in [
+            "sqlite::memory:",
+            "sqlite://:memory:",
+            "sqlite::memory:?cache=shared",
+            "sqlite:x.db?cache=shared&mode=memory",
+            "sqlite://?mode=memory",
+            "sqlite:file::memory:?cache=shared",
+            "file::memory:",
+            "file:x?mode=memory",
+            "postgres://u:p@pg.example/x",
+            "postgresql:///x",
+            "MySQL://my.example",
+            "https://files.example/x.db",
+        ] {
+            assert_eq!(path_of(value), Ok(None), "{value}");
+        }
+        // No path, or one that is no text.
+        for value in [
+            "sqlite:",
+            "sqlite://",
+            "sqlite:?mode=ro",
+            "file://",
+            "file://files.example/x",
+            "sqlite:%FF.db",
+            "sqlite:a%00.db",
+        ] {
+            assert_eq!(path_of(value), Err(()), "{value}");
+        }
+    }
+
+    #[test]
+    fn a_key_with_each_has_the_path_of_each_file_url() {
+        let config = r#"{"dbs": {"a": {"url": "sqlite:/data/a.db?mode=ro"}, "b": {"url": "/data/b.db"},
+            "m": {"url": "sqlite::memory:"}, "pg": {"url": "postgres://pg.example/x"}, "d": {}}}"#;
+        let mut types = [found(
+            r#"{"kind": "write", "file": null, "config": "dbs.*.url", "default": "sqlite:./data/d.db"}"#,
+        )];
+        resolve_paths(&mut types, &given("{}", config), &Given::default());
+        assert_eq!(
+            Json::from(types[0].effect.clone()),
+            json(
+                r#"{"kind": "write", "file": "./data/d.db", "config": "dbs.*.url",
+                    "default": "sqlite:./data/d.db",
+                    "test_places": ["/data/a.db", "/data/b.db", "./data/d.db"]}"#
+            )
+        );
+        // One entry whose value is no path: the type is not readable, and the text has no value.
+        let config = r#"{"dbs": {"a": {"url": "file://CANARY/x"}}}"#;
+        resolve_paths(&mut types, &given("{}", config), &Given::default());
+        assert!(types[0].effect.is_none());
+        assert!(
+            types[0].why.contains("`dbs.a.url` has no path"),
+            "{}",
+            types[0].why
+        );
+        assert!(!types[0].why.contains("CANARY"), "{}", types[0].why);
+    }
+
+    /// The list has the path of the compose file, and the check the one of the test.
+    #[test]
+    fn a_file_url_in_the_compose_file_or_in_the_test() {
+        let on = |real: &str, test: &str| {
+            let mut types = [found(r#"{"kind": "write", "folder": null, "env": "DB"}"#)];
+            resolve_paths(&mut types, &given(real, "{}"), &given(test, "{}"));
+            Json::from(types[0].effect.clone())
+        };
+        let (server, file) = (r#"{"DB": "mysql://h/x"}"#, r#"{"DB": "sqlite:/data"}"#);
+        for (real, test, want) in [
+            (file, r#"{"DB": "file:/data"}"#, r#""folder": "/data""#),
+            (
+                file,
+                r#"{"DB": "/tmp/t"}"#,
+                r#""folder": "/data", "test_folder": "/tmp/t""#,
+            ),
+            ("{}", file, r#""folder": "/data""#),
+            (file, server, r#""folder": "/data", "test_places": []"#),
+            (server, file, r#""folder": null, "test_places": ["/data"]"#),
+            (server, "{}", r#""folder": null, "test_places": []"#),
+        ] {
+            let want = json(&format!(r#"{{"kind": "write", "env": "DB", {want}}}"#));
+            assert_eq!(on(real, test), want, "{real} {test}");
         }
     }
 

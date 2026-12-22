@@ -18,6 +18,7 @@
 //! mocks   the listeners of the http and tcp mocks, the function and file mocks
 //! postgres a real test Postgres for the cases: the `fixtures` of cases.json
 //! build   the host build of a worker for the Linux of the VM
+//! env     what the check passes on of the env of the daemon: named variables only
 //! error   the errors of the check, each with its code
 //! places  the place of a type that names a key (an env, a key of the configuration)
 //! run     the Driver (VMs, or a replay) and the run of the cases
@@ -49,6 +50,7 @@ pub mod build;
 pub mod builder;
 pub mod clients;
 pub mod databases;
+pub mod env;
 pub mod error;
 pub mod generate;
 mod includes;
