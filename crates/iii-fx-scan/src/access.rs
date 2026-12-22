@@ -209,7 +209,13 @@ pub(crate) struct Places {
 }
 
 impl Places {
-    pub(crate) fn new(files: &[Source], roots: &[N], crate_of: &[usize]) -> Self {
+    /// `folders`: the real folders of the worker and of its path dependencies.
+    pub(crate) fn new(
+        files: &[Source],
+        roots: &[N],
+        crate_of: &[usize],
+        folders: &[PathBuf],
+    ) -> Self {
         let by_name: HashMap<&str, usize> = files
             .iter()
             .enumerate()
@@ -240,7 +246,7 @@ impl Places {
                 {
                     continue;
                 }
-                let words = module.words(&files[file].path, &read);
+                let words = module.words(&files[file].path, &read, folders);
                 hidden = hidden.zip(words).map(|(mut all, words)| {
                     all.extend(words);
                     all
@@ -370,8 +376,14 @@ impl Module {
     }
 
     /// The names in its files that are not in `read`; None when there is no
-    /// file, or when one has a module of its own.
-    fn words(&self, file: &Path, read: &HashSet<PathBuf>) -> Option<Vec<String>> {
+    /// file, when one has a module of its own, or when one is out of `folders`:
+    /// the scan does not read that one.
+    fn words(
+        &self,
+        file: &Path,
+        read: &HashSet<PathBuf>,
+        folders: &[PathBuf],
+    ) -> Option<Vec<String>> {
         if self.paths.iter().any(String::is_empty) {
             return None;
         }
@@ -382,6 +394,9 @@ impl Module {
             let real = fs::canonicalize(&path).ok()?;
             if read.contains(&real) {
                 continue;
+            }
+            if !folders.iter().any(|folder| real.starts_with(folder)) {
+                return None;
             }
             let code = fs::read(&path).ok()?;
             let tree = parse_rust(&path, &code).ok()?;

@@ -278,8 +278,10 @@ function: its types, its calls, and its grade.
   when it finds code that can set the field in another way: `&mut x.f`, `addr_of_mut!(x.f)`,
   `x.f.method(..)` with a method that is not a known read (`clone`, `as_ref`), a macro that gets the
   field or the type (not one that only reads, as `info!`), a derive that writes a constructor, a
-  module with a file that the scan does not read (`#[path]` out of the worker) that names the type
-  or the field, or a module that the scan does not find.
+  module with a file in a folder that the scan skips (`vendor`) that names the type or the field, or
+  a module that the scan does not find. The scan does not open a file out of the worker folder and of
+  its path dependencies: a module with such a file (`#[path = "../../shared/init.rs"]`) is one that
+  it does not find.
 - A field of a type of another crate, as `client: Client`, holds a function when the scan sees one
   go in it: `Client::new(|x| save(x))`. A function that reads the field reaches that one. When the
   scan goes back through 64 values and is not at the first one, the function is `unknown`.

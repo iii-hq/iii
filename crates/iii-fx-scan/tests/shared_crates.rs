@@ -1352,6 +1352,11 @@ impl Reload {{
             with(case("#[path = \"../vendor/build.rs\"]\nmod more;", "let reload = my_ui::Reload::new(Arc::new(save));", ""), "w/vendor/build.rs", "// Reload { f }\npub fn log() { info!(\"Reload f\"); }\n#[cfg(test)] mod tests { use super::*; fn f() -> Reload { Reload::new(x) } }\n"),
         ),
         (
+            "a file out of the worker, which the scan does not read",
+            Says::Unread,
+            with(case("#[path = \"../../more/build.rs\"]\nmod more;", "let reload = my_ui::Reload::new(Arc::new(save));", ""), "more/build.rs", "pub fn log() {}\n"),
+        ),
+        (
             "a path with an escape",
             Says::Unread,
             with(
