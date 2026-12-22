@@ -23,25 +23,26 @@ carries the trace and span of the call that logged it. Each level takes a messag
 structured data.
 
 The examples on this page use a link store: `links::process` appends one link to a store file, and
-retries the write.
+retries the write. It is a function of the worker `links`:
+
+```yaml iii.worker.yaml
+iii: v1
+name: links
+```
 
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
     import { appendFile } from "node:fs/promises";
-    import { registerWorker } from "iii-sdk";
+    import { fn, registerWorker } from "iii-sdk";
     import { Logger } from "@iii-dev/helpers/observability";
-
-    const url = process.env.III_URL;
-    if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url);
 
     // without OpenTelemetry, Logger falls back to console.*
     const logger = new Logger();
 
     type Link = { slug: string; url: string };
 
-    worker.registerFunction("links::process", async (link: Link) => {
+    async function processLink(link: Link) {
       logger.debug("cache lookup", { key: `link:${link.slug}` });
 
       for (let attempt = 1; attempt <= 3; attempt += 1) {
@@ -57,7 +58,14 @@ retries the write.
           logger.warn("retrying write", { attempt });
         }
       }
-    });
+    }
+
+    // `process` is a global of Node.js, so the handler has another name and the id is given
+    fn(processLink, { function_id: "links::process" });
+
+    const url = process.env.III_URL;
+    if (!url) throw new Error("III_URL must be set");
+    const worker = registerWorker(url);
     ```
 
   </Tab>
@@ -66,15 +74,15 @@ retries the write.
     import json
     import os
 
-    from iii import InitOptions, register_worker
+    from iii import InitOptions, fn, register_worker
     from iii_helpers.observability import Logger
 
-    worker = register_worker(os.environ["III_URL"], InitOptions(worker_name="links"))
     # without OpenTelemetry, Logger falls back to logging, logger iii.logger
     logger = Logger()
 
 
-    def process_link(link: dict) -> dict:
+    @fn
+    def process(link: dict) -> dict:
         logger.debug("cache lookup", {"key": f"link:{link['slug']}"})
 
         for attempt in range(1, 4):
@@ -91,14 +99,14 @@ retries the write.
         return {"slug": link["slug"]}
 
 
-    worker.register_function("links::process", process_link)
+    worker = register_worker(os.environ["III_URL"], InitOptions(worker_name="links"))
     ```
 
   </Tab>
   <Tab title="Rust">
     ```rust
     use iii_helpers::observability::Logger;
-    use iii_sdk::{Error, InitOptions, RegisterFunction, register_worker};
+    use iii_sdk::{Error, InitOptions, register_worker};
     use schemars::JsonSchema; // schemars 0.8, the version iii-sdk uses
     use serde::{Deserialize, Serialize};
     use serde_json::json;
@@ -115,45 +123,43 @@ retries the write.
         slug: String,
     }
 
+    #[iii_sdk::function]
+    fn process(link: Link) -> Result<Processed, Error> {
+        // without OpenTelemetry, Logger falls back to the `tracing` crate
+        let logger = Logger::new();
+        let slug = link.slug.clone();
+        logger.debug("cache lookup", Some(json!({ "key": format!("link:{slug}") })));
+
+        for attempt in 1..=3 {
+            let appended = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("links.jsonl")
+                .and_then(|mut store| writeln!(store, "{}", json!(&link)));
+
+            match appended {
+                Ok(()) => {
+                    logger.info(
+                        "processing link",
+                        Some(json!({ "slug": slug, "attempt": attempt })),
+                    );
+                    return Ok(Processed { slug });
+                }
+                Err(err) if attempt == 3 => {
+                    logger.error(
+                        "failed to persist",
+                        Some(json!({ "slug": slug, "err": err.to_string() })),
+                    );
+                    return Err(Error::from(err.to_string()));
+                }
+                Err(_) => logger.warn("retrying write", Some(json!({ "attempt": attempt }))),
+            }
+        }
+        Ok(Processed { slug })
+    }
+
     let url = std::env::var("III_URL").expect("III_URL must be set");
     let worker = register_worker(&url, InitOptions::default());
-
-    worker.register_function(
-        "links::process",
-        RegisterFunction::new(|link: Link| {
-            // without OpenTelemetry, Logger falls back to the `tracing` crate
-            let logger = Logger::new();
-            let slug = link.slug.clone();
-            logger.debug("cache lookup", Some(json!({ "key": format!("link:{slug}") })));
-
-            for attempt in 1..=3 {
-                let appended = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open("links.jsonl")
-                    .and_then(|mut store| writeln!(store, "{}", json!(&link)));
-
-                match appended {
-                    Ok(()) => {
-                        logger.info(
-                            "processing link",
-                            Some(json!({ "slug": slug, "attempt": attempt })),
-                        );
-                        return Ok(Processed { slug });
-                    }
-                    Err(err) if attempt == 3 => {
-                        logger.error(
-                            "failed to persist",
-                            Some(json!({ "slug": slug, "err": err.to_string() })),
-                        );
-                        return Err(Error::from(err.to_string()));
-                    }
-                    Err(_) => logger.warn("retrying write", Some(json!({ "attempt": attempt }))),
-                }
-            }
-            Ok(Processed { slug })
-        }),
-    );
     ```
 
   </Tab>
@@ -179,12 +185,7 @@ retries the write.
     // without OpenTelemetry, Logger falls back to the standard log package
     var logger observability.Logger
 
-    func processLink(ctx context.Context, data json.RawMessage) (any, error) {
-    	var link Link
-    	if err := json.Unmarshal(data, &link); err != nil {
-    		return nil, err
-    	}
-
+    func process(ctx context.Context, link Link) (map[string]any, error) {
     	logger.Debug(ctx, "cache lookup", map[string]any{"key": "link:" + link.Slug})
 
     	for attempt := 1; attempt <= 3; attempt++ {
@@ -210,12 +211,10 @@ retries the write.
     	return map[string]any{"slug": link.Slug}, nil
     }
 
+    var _ = iii.Fn(process)
+
     func main() {
     	client := iii.RegisterWorker(os.Getenv("III_URL"))
-
-    	if _, err := client.RegisterFunction("links::process", processLink); err != nil {
-    		log.Fatal(err)
-    	}
 
     	if err := client.Connect(context.Background()); err != nil {
     		log.Fatal(err)
@@ -302,7 +301,7 @@ A trace captures the spans of a call as it moves across workers, the headline vi
 request end to end. Traces come from worker function invocations: a worker records a span each time
 it handles a call. Built-in `engine::*` functions are not traced by default (set
 `III_OTEL_TRACE_BUILTINS=true` to include them), so call a worker function to produce a trace. The
-Logging examples register `links::process`, a worker function:
+Logging examples define `links::process`, a worker function:
 
 ```bash
 # call the worker function to produce a trace
