@@ -36,8 +36,8 @@ use super::databases::Databases;
 use super::error::FxError;
 use super::json::{Json, Obj, py_str};
 use super::judge::{
-    Found, Handlers, Project, Ran as RanLines, Scanned, Thing, does, judge, kind_of, project_of,
-    seen_of,
+    Found, Handlers, Project, Ran as RanLines, Scanned, Thing, covers, does, judge, kind_of,
+    project_of, seen_of,
 };
 use super::list::{Checked, Fault, build_list, called, interface_of, own_items};
 use super::places::{Given, resolve_addresses, resolve_paths};
@@ -752,6 +752,9 @@ pub struct RunResult {
     pub no_answer: Vec<(String, String)>,
     pub functions: IndexMap<String, Function>,
     pub coverage: Option<Coverage>,
+    /// The private functions that ran in a case with a table that they have no type for, each
+    /// with what the database saw.
+    pub untyped_tables: BTreeMap<String, BTreeSet<String>>,
     pub mine: BTreeSet<String>,
     pub catalog: IndexMap<String, Json>,
     /// The engine calls of each step (see [`Step::engine`]), then the ones that no step
@@ -856,7 +859,7 @@ fn does_call(ids: &[String], project: &Project) -> BTreeSet<String> {
 }
 
 /// True when the engine has the function as private.
-fn is_private(catalog: &IndexMap<String, Json>, function_id: &str) -> bool {
+pub(super) fn is_private(catalog: &IndexMap<String, Json>, function_id: &str) -> bool {
     let detail = catalog.get(function_id).and_then(Json::as_obj);
     detail.and_then(|detail| detail.get("private")) == Some(&Json::Bool(true))
 }
@@ -965,6 +968,20 @@ impl<'a> Private<'a> {
                 };
             }
         }
+    }
+
+    /// The private functions that ran in the step of a case whose function calls them.
+    fn ran_for(&self, step: &Step, calls: &BTreeSet<String>) -> Vec<&'a str> {
+        let snapshot = step.snapshot.as_ref().filter(|_| !step.refused);
+        let ran = |snapshot: &Snapshot, parts: &[Part]| {
+            let mut own = parts.iter().filter(|part| part.own);
+            own.any(|part| part.ran_in(snapshot, self.start))
+        };
+        let called = self.parts.iter().filter(|(id, _)| calls.contains(**id));
+        called
+            .filter(|(_, parts)| snapshot.is_some_and(|snapshot| ran(snapshot, parts)))
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     /// Why no case proves the function. `None`: it has no doubt, and a line ran in each part. One
@@ -1115,6 +1132,9 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
     }
     let mut no_answer: Vec<(String, String)> = Vec::new();
     let [mut with_case, mut case_ran] = [BTreeSet::new(), BTreeSet::new()];
+
+    let mut tables_with: BTreeMap<&str, Databases> = BTreeMap::new();
+    let mut untyped_tables: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     let mut functions: IndexMap<String, Function> = IndexMap::new();
     let mut lines_of: BTreeMap<String, BTreeMap<String, BTreeSet<u32>>> = BTreeMap::new();
@@ -1312,6 +1332,27 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                 data.databases.add(types, &step.databases, &judged);
                 add_seen(&mut data.seen, &judged, types);
                 data.ran.extend(active);
+                // The database does not say which function of the case used a table. So the case
+                // shows it for a private function that it ran too, when its type is on a line that
+                // ran. Only a case that passes, with each statement explained.
+                let shows = told && step.ok && is_last;
+                for id in private.ran_for(&step, &calls) {
+                    let its: Vec<usize> = (0..types.len())
+                        .filter(|&t| types[t].functions.iter().any(|f| f == id))
+                        .collect();
+                    if shows && !its.is_empty() {
+                        let (judged, _) = judge(types, &its, &seen, ran.as_ref());
+                        let tables = tables_with.entry(id).or_default();
+                        tables.add(types, &step.databases, &judged);
+                    }
+                    let has_type = |thing: &Thing| {
+                        its.iter().any(|&t| covers(types[t].effect.as_ref(), thing))
+                    };
+                    let tables = seen.iter().filter(|t| matches!(t, Thing::Table { .. }));
+                    let untyped = tables.filter(|thing| !has_type(thing)).map(Thing::text);
+                    let into = untyped_tables.entry(id.to_string()).or_default();
+                    into.extend(untyped);
+                }
                 if with_mocks {
                     used = step.used;
                     after = ran;
@@ -1428,6 +1469,10 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             into.ran.extend(active);
         }
     }
+    for (id, databases) in tables_with {
+        let function = functions.entry(id.to_string()).or_default();
+        function.databases.merge(&databases);
+    }
     // What the worker did on a database after the last case can be of any function: a type on a
     // line that ran explains it, else it is an ERROR of all of them, as at the start.
     let ran: BTreeSet<usize> = functions
@@ -1462,6 +1507,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
     Ok(RunResult {
         start,
         functions,
+        untyped_tables,
         coverage,
         no_case_ran: (&(&with_case - &case_ran) & &mine)
             .into_iter()

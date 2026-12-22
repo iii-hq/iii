@@ -82,6 +82,10 @@ ran. The report and `list` have the same text; `interface.json` has only the gra
   cases do not change the grade.
 - The database has a fixture, and no case showed the effect: `no case showed the delete of its table
   orders on pg:5432: add a case that deletes a row`.
+- The function is private, so only the case of another function can show it: `no case showed the read of
+  its table orders on pg:5432: add a case that passes, of a public function that calls it, and that
+  reads it`. It also needs a case of its own, which the engine refuses: with none, it is at most
+  `declared`, also when the case of the other function shows the table.
 - The statement ran and found no row: `the delete of its table orders on pg:5432 ran and found no row:
   setup, or a case before this one, must make a row that it deletes`.
 - The type has a configuration key with `*`, and one of its entries is not the address of a fixture. The
@@ -1198,8 +1202,12 @@ What the check does with a table that the database saw, and with a type on a tab
   statement that started it. The read of a foreign key check needs no type.
 - A write or a delete that the function rolls back counts as done: the function ran it.
 - What the database saw in a case that ends with an error counts as in the others. The case is no proof: a function with no case that passes is at most `declared`.
-- The case of another function does not show a type on a table of a private function: the check does not
-  know which of the two used the table. That private function is at most `declared`.
+- The case of a function that calls a private function shows a table, and not which of the two used it:
+  - A type of the private function on a table is shown when the case passes, the private function and the
+    line of the type ran in it, and the database saw the same access. The check must explain each
+    statement of the case. A case with mocks counts only in its run with them.
+  - When the private function has no type on a table that the database saw, a warning names the private
+    function and the table. The grades stay.
 - A read of `pg_catalog` or `information_schema` needs no type: a driver reads them when it connects.
 - What the worker does when it starts is an effect of the start, as a file is, and needs its type there.
 - The name in a type is the name in SQL, with its schema when it is not `public`: `orders`,

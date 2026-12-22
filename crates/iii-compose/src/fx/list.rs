@@ -18,7 +18,7 @@ use super::judge::{
     Found, Thing, calls_of, does, flat, kind_of, named, not_seen, reads_of, visible,
 };
 use super::places::{no_place_key, resolved, unset_key};
-use super::run::{Coverage, Plan, RunResult, spans};
+use super::run::{Coverage, Plan, RunResult, is_private, spans};
 use crate::fx_obj;
 
 /// The note at the top of the list.
@@ -31,6 +31,8 @@ pub const NOTE: &str = "Written by the boundary test. Each effect comes from a t
     laws: what the author states on the registration; no test proves a law. \
     not_reached: the lines of the function that no case ran.";
 
+/// The text for a private function with a type on a table, and no case.
+const NEEDS_CASE: &str = "a private function needs a case of its own too, which the engine refuses";
 /// After [`NOTE`] in a list with a `not_seen`.
 pub const NOT_SEEN_NOTE: &str = " not_seen: what the check did not see; the function is at most declared, \
     also when the cases ran each line of it.";
@@ -1250,6 +1252,11 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
         if is_start {
             entry.insert("effects".into(), Json::Array(effects));
         } else if let Some(handlers) = &plan.handlers {
+            // `confirmed` needs a case of the function, also of a private one.
+            let mut tables = own.iter().map(|&t| databases.shows(&tested, types, t));
+            let needs_case = tried.is_none()
+                && is_private(&run.catalog, function_id)
+                && tables.any(|shown| shown.is_some());
             // What the types of the function say, and the check did not see: each text once.
             let blind: IndexSet<String> = own
                 .iter()
@@ -1257,10 +1264,13 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                     let effect = types[t].effect.as_ref()?;
                     match databases.shows(&tested, types, t) {
                         Some(true) => None,
-                        Some(false) => databases.not_shown(types, t),
+                        Some(false) => {
+                            databases.not_shown(types, t, is_private(&run.catalog, function_id))
+                        }
                         None => not_seen(effect),
                     }
                 })
+                .chain(needs_case.then(|| NEEDS_CASE.to_string()))
                 .chain(databases.not_told())
                 .chain(run.start.databases.not_told())
                 .collect();
@@ -1368,6 +1378,17 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                 found.text,
             ));
         }
+    }
+    // Also for a function that the list does not have.
+    for (function_id, tables) in &run.untyped_tables {
+        if tables.is_empty() {
+            continue;
+        }
+        let tables: Vec<&str> = tables.iter().map(String::as_str).collect();
+        warnings.push(format!(
+            "{function_id}: it ran in a case with the {}, and has no type for it. The check does not know which function of the case used the table. When it was {function_id}, add the type: without it, interface.json does not show the table on this function.",
+            tables.join(", the ")
+        ));
     }
     for found in types.iter().filter(|t| t.effect.is_none()) {
         let text = format!(
