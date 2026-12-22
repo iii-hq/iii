@@ -25,10 +25,11 @@ use std::time::{Duration, Instant};
 use futures_util::{SinkExt, TryStreamExt};
 use iii_compose::fx::boundary::Boundary;
 use iii_compose::fx::error::FxError;
+use iii_compose::fx::gate::Sql;
 use iii_compose::fx::live::{SANDBOX_HOME_ENV, Settings};
 use iii_compose::fx::mocks::Destination;
-use iii_compose::fx::postgres::Fixture;
 use iii_compose::fx::postgres::server::{Databases, IMAGE, IMAGE_KEY};
+use iii_compose::fx::postgres::{Fixture, read_setups};
 use iii_compose::fx::report::Progress;
 use iii_compose::fx::run::DbSeen;
 use iii_compose::fx::stack::{ADAPTER_ENV, Options, Sandbox, Stack};
@@ -125,16 +126,24 @@ ALTER FUNCTION count_notes() OWNER TO app;
 GRANT CREATE ON DATABASE shop TO app;
 "#;
 
+/// The check reads the SQL from a file of the worker only.
 fn fixture(host: &str, database: &str, sql: &str) -> Fixture {
-    Fixture {
+    let worker = tempfile::tempdir().expect("a folder");
+    let setup = "cases/setup.sql";
+    std::fs::create_dir(worker.path().join("cases")).expect("a folder");
+    std::fs::write(worker.path().join(setup), sql).expect("the setup file");
+    let mut fixture = [Fixture {
         destination: Destination {
             host: host.into(),
             port: 5432,
         },
         database: database.into(),
-        setup: "cases/setup.sql".into(),
-        sql: sql.into(),
-    }
+        setup: setup.into(),
+        sql: Sql::default(),
+    }];
+    read_setups(worker.path(), &mut fixture).expect("the setup file");
+    let [fixture] = fixture;
+    fixture
 }
 
 /// Starts a stack with `fixtures` and gives both to `test`.

@@ -36,10 +36,11 @@ use super::wire::Counts;
 use super::{Fixture, TYPE};
 use crate::fx::boundary::Boundary;
 use crate::fx::error::FxError;
+use crate::fx::gate::Payload;
 use crate::fx::report::Progress;
 use crate::fx::run::DbSeen;
 use crate::fx::stack::Stack;
-use crate::fx::vm::{Content, STATE, Size, Vm, quote};
+use crate::fx::vm::{STATE, Size, Vm, quote};
 
 /// The key of the image in the adapter's `custom_images`.
 pub const IMAGE_KEY: &str = "postgres-17";
@@ -418,7 +419,7 @@ async fn run_setup(
     fixture: &Fixture,
 ) -> Result<(), FxError> {
     let dir = folder(number);
-    let sql = Content::Bytes(plain_sql(&fixture.sql).into_bytes());
+    let sql = Payload::setup(&fixture.sql);
     vm.write(stack, &format!("{dir}/setup.sql"), sql).await?;
     let head = head(&dir, port(number), fixture);
     let key = uuid::Uuid::new_v4().simple();
@@ -464,7 +465,7 @@ fn head(dir: &str, port: u16, fixture: &Fixture) -> String {
 /// takes no command from the text between them, and the check does the same for each file. The
 /// first one is after the comment at the top of the dump: at any other place, a line like it can be
 /// in a string.
-fn plain_sql(sql: &str) -> String {
+pub(in crate::fx) fn plain_sql(sql: &str) -> String {
     let word = |line: &'_ str, command: &str| -> Option<String> {
         let word = line.trim_end().strip_prefix(command)?.trim_start();
         let is_word = !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_alphanumeric());
@@ -515,7 +516,7 @@ fn setup_error(text: &str, setup: &str) -> String {
 async fn start_relay(vm: &Vm, stack: &Stack, relay: &Relay) -> Result<(), FxError> {
     let script = format!("{STATE}/relay.sh");
     let log = format!("{STATE}/relay.log");
-    vm.write(stack, &script, Content::Text(relay::SCRIPT.into()))
+    vm.write(stack, &script, Payload::made(relay::SCRIPT))
         .await?;
     let start = format!(
         "export {}={}\nnohup sh {script} \"$(awk '/^nameserver/ {{print $2; exit}}' /etc/resolv.conf)\" {} \
@@ -901,7 +902,7 @@ mod tests {
             },
             database: "it's \"b\" $(x)".into(),
             setup: "cases/orders.sql".into(),
-            sql: String::new(),
+            sql: Default::default(),
         };
         let script = head("/var/lib/iii-fx/0", 5432, &fixture);
         let head: Vec<&str> = script.lines().collect();

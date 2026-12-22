@@ -1045,6 +1045,9 @@ A file has at most 4 fixtures. Each key is required.
   a line of any function that ran, or of the start. With no such type, it is an ERROR of the start, and
   each function is `unknown`.
 - There is no TLS: a client that requires it (`sslmode=require`) fails.
+- The `setup` file goes to a VM, so the check reads only a file of the project: not one with a hidden
+  name on its path in the worker folder (`.env`), or in a folder that the upload leaves out
+  (`node_modules`), not one that git ignores and does not track, and no link out of the worker folder.
 - The role `postgres` runs `setup`. It owns `database`, and is no superuser, as on a hosted server. It can
   make schemas, tables, functions, types, roles, and the extensions that Postgres marks as trusted
   (`citext`, `pgcrypto`, `hstore`, and so on).

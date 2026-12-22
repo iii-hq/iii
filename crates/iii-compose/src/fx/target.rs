@@ -2335,7 +2335,7 @@ mod tests {
         );
         tree.write("w/cases/a.sql", "create table t ();");
         let read = read_cases(&tree.path("w"), "w").expect("cases");
-        assert_eq!(read.fixtures[0].sql, "create table t ();");
+        assert_eq!(read.fixtures[0].sql.text(), "create table t ();");
         assert!(read.destinations.is_empty());
 
         // The hash in `source` is of the text that the check runs.

@@ -307,9 +307,9 @@ fn top_files(
 /// The `setup` file of each fixture of `cases.json`: the grades depend on its tables and rows. One
 /// that the check refuses is not here, and its run says why.
 pub(super) fn setup_files(folder: &Path) -> Vec<(String, String)> {
-    let file: Json = fs::read(folder.join("cases.json"))
+    let file: Json = read_text(&folder.join("cases.json"))
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default();
     let list = file.as_obj().and_then(|file| file.get("fixtures"));
     let mut fixtures = postgres::fixtures(list, &[]).unwrap_or_default();
@@ -326,7 +326,7 @@ pub(super) fn setups_of(fixtures: &[Fixture]) -> Vec<(String, String)> {
             .filter(|part| matches!(part, Component::Normal(_)))
             .map(|part| part.as_os_str().to_string_lossy())
             .collect();
-        (name.join("/"), digest(fixture.sql.as_bytes()))
+        (name.join("/"), digest(fixture.sql.text().as_bytes()))
     };
     fixtures.iter().map(of).collect()
 }

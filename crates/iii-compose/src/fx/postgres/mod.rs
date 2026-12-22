@@ -39,10 +39,10 @@ mod wire;
 
 pub(super) use admin::identifier;
 
-use std::io::Read as _;
 use std::path::{Component, Path};
 
 use super::error::FxError;
+use super::gate::{Gate, Sql};
 use super::json::{Json, Obj, py_str};
 use super::mocks::{Destination, Kind, port_of};
 
@@ -51,9 +51,6 @@ pub const TYPE: &str = "postgres";
 
 /// The most fixtures of a file: they run in one VM.
 pub const FIXTURES_MAX: usize = 4;
-
-/// The most bytes of a `setup` file.
-pub const SETUP_MAX: u64 = 4 << 20;
 
 /// The most bytes of the name of a database: Postgres cuts a longer one.
 const NAME_MAX: usize = 63;
@@ -68,7 +65,7 @@ pub struct Fixture {
     /// The SQL file, as `cases.json` names it: a path from the worker folder.
     pub setup: String,
     /// The text of `setup` (see [`read_setups`]).
-    pub sql: String,
+    pub sql: Sql,
 }
 
 /// The `fixtures` of a `cases.json`, in the order of the file; `sql` is empty. A
@@ -161,7 +158,7 @@ fn fixture_of(fixture: &Json) -> Result<Fixture, String> {
         destination: Destination { host, port },
         database,
         setup,
-        sql: String::new(),
+        sql: Sql::default(),
     })
 }
 
@@ -173,41 +170,25 @@ fn text_of(fixture: &Obj, key: &str) -> Result<String, String> {
         .ok_or_else(|| format!("the `{key}` of a `{TYPE}` fixture must be a text."))
 }
 
-/// Reads the `setup` file of each fixture in the worker folder: a regular file,
-/// UTF-8, at most [`SETUP_MAX`] bytes. A link out of the folder is refused.
+/// Reads the `setup` file of each fixture in the worker folder through the [`Gate`]: a regular
+/// UTF-8 file of the project, of at most 4 MiB.
 pub fn read_setups(folder: &Path, fixtures: &mut [Fixture]) -> Result<(), FxError> {
     for fixture in fixtures {
         fixture.sql = read_setup(folder, &fixture.setup)
-            .map_err(|why| FxError::bad(format!("the setup file {}: {why}", fixture.setup)))?;
+            .map_err(|why| FxError::bad(format!("the setup file {}: {why}.", fixture.setup)))?;
     }
     Ok(())
 }
 
-fn read_setup(folder: &Path, setup: &str) -> Result<String, String> {
-    let root = std::fs::canonicalize(folder).map_err(|error| error.to_string())?;
-    let path = std::fs::canonicalize(root.join(setup)).map_err(|error| match error.kind() {
-        std::io::ErrorKind::NotFound => "the worker folder has no such file.".to_string(),
-        _ => error.to_string(),
-    })?;
-    if !path.starts_with(&root) {
-        return Err("it is not in the worker folder.".into());
+fn read_setup(folder: &Path, setup: &str) -> Result<Sql, String> {
+    let mut gate = Gate::of(folder).map_err(|error| error.to_string())?;
+    let path = gate.folder().join(setup);
+    if !path.exists() {
+        return Err("the worker folder has no such file".into());
     }
-    let kind = std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
-    if !kind.is_file() {
-        return Err("it is not a regular file.".into());
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(&path)
-        .and_then(|file| file.take(SETUP_MAX + 1).read_to_end(&mut bytes))
-        .map_err(|error| error.to_string())?;
-    if bytes.len() as u64 > SETUP_MAX {
-        return Err(format!("it has more than {} MiB.", SETUP_MAX >> 20));
-    }
-    let sql = String::from_utf8(bytes).map_err(|_| "it is not UTF-8.".to_string())?;
-    if sql.contains('\0') {
-        return Err("it has a NUL byte.".into());
-    }
-    Ok(sql)
+    gate.pass_setup(&path)?;
+    let file = gate.open(&path).map_err(|error| error.to_string())?;
+    file.sql()
 }
 
 #[cfg(test)]
@@ -236,7 +217,7 @@ mod tests {
             },
             database: "shop".into(),
             setup: "cases/orders.sql".into(),
-            sql: String::new(),
+            sql: Sql::default(),
         }
     }
 
@@ -336,13 +317,14 @@ mod tests {
         std::fs::write(worker.join("latin.sql"), b"-- \xe9").expect("write");
         std::fs::write(dir.path().join("out.sql"), "select 2;").expect("write");
         let big = std::fs::File::create(worker.join("big.sql")).expect("create");
-        big.set_len(SETUP_MAX + 1).expect("len");
+        big.set_len(super::super::gate::SETUP_BUDGET + 1)
+            .expect("len");
         let read = |setup: &str| {
             let mut one = [Fixture {
                 setup: setup.into(),
                 ..shop()
             }];
-            read_setups(&worker, &mut one).map(|()| one[0].sql.clone())
+            read_setups(&worker, &mut one).map(|()| one[0].sql.text().to_string())
         };
         assert_eq!(read("cases/orders.sql").expect("read"), "select 1;");
         assert_eq!(read("./cases/orders.sql").expect("read"), "select 1;");
@@ -350,7 +332,7 @@ mod tests {
             ("no.sql", "the worker folder has no such file."),
             ("cases/dir.sql", "it is not a regular file."),
             ("latin.sql", "it is not UTF-8."),
-            ("big.sql", "it has more than 4 MiB."),
+            ("big.sql", "it is larger than 4 MiB."),
         ] {
             assert_eq!(why(read(setup)), format!("the setup file {setup}: {text}"));
         }
@@ -359,10 +341,101 @@ mod tests {
             std::os::unix::fs::symlink("../out.sql", worker.join("link.sql")).expect("link");
             assert_eq!(
                 why(read("link.sql")),
-                "the setup file link.sql: it is not in the worker folder."
+                "the setup file link.sql: the project has no `.git`, so its root is not known."
             );
             std::os::unix::fs::symlink("cases/orders.sql", worker.join("in.sql")).expect("link");
             assert_eq!(read("in.sql").expect("a link in the folder"), "select 1;");
+        }
+    }
+
+    /// A hostile worker names a file of this host: an error of the server can quote its lines, and
+    /// the worker can read its rows. The rule is the one of each file that goes to a VM.
+    #[cfg(unix)]
+    #[test]
+    fn a_setup_file_that_is_not_of_the_worker_is_not_read() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path().canonicalize().expect("canonical");
+        let write = |name: &str| {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("dirs");
+            std::fs::write(path, "TOP-SECRET").expect("write");
+        };
+        for name in [
+            "outside/a.sql",
+            "repo/.env",
+            "repo/shared/b.sql",
+            "repo/w/.env",
+            "repo/w/.aws/a.sql",
+            "repo/w/private/a.sql",
+            "repo/w/dump.local.sql",
+            "repo/w/cases/a.sql",
+        ] {
+            write(name);
+        }
+        std::fs::create_dir(root.join("repo/.git")).expect("mkdir");
+        let rules = root.join("repo/.gitignore");
+        std::fs::write(rules, "private/\n*.local.sql\n").expect("write");
+        let worker = root.join("repo/w");
+        let link = |name: &str, target: &str| {
+            std::os::unix::fs::symlink(target, worker.join(name)).expect("link");
+        };
+        link("out.sql", "../../outside/a.sql");
+        link("shared.sql", "../shared/b.sql");
+        link("env.sql", ".env");
+        link("ignored.sql", "private/a.sql");
+        link("folder", "../../outside");
+        link("in.sql", "cases/a.sql");
+
+        let read = |setup: &str| {
+            let mut one = [Fixture {
+                setup: setup.into(),
+                ..shop()
+            }];
+            let error = read_setups(&worker, &mut one).map(drop).err();
+            assert_eq!(one[0] == shop_with(setup), error.is_some(), "{setup}");
+            error.map(|error| error.to_string())
+        };
+        let absolute = root.join("outside/a.sql").display().to_string();
+        let out = "it is out of the repository.";
+        let env = "`.env` is a name that the upload leaves out.";
+        let ignored = "git ignores it.";
+        let wrong = [
+            ("../../outside/a.sql", out),
+            (&*absolute, out),
+            ("out.sql", out),
+            ("folder/a.sql", out),
+            ("../.env", env),
+            (".env", env),
+            ("env.sql", env),
+            (".aws/a.sql", "`.aws` is a name that the upload leaves out."),
+            ("private/a.sql", ignored),
+            ("dump.local.sql", ignored),
+            ("ignored.sql", ignored),
+            ("shared.sql", "it is not in the worker folder."),
+            ("../shared/b.sql", "it is not in the worker folder."),
+        ];
+        let seen: Vec<_> = wrong.iter().map(|(setup, _)| read(setup)).collect();
+        let expected = wrong
+            .iter()
+            .map(|(setup, why)| Some(format!("the setup file {setup}: {why}")));
+        assert_eq!(seen, expected.collect::<Vec<_>>());
+        for setup in ["cases/a.sql", "in.sql"] {
+            assert_eq!(read(setup), None, "{setup}");
+        }
+        // `cases.json` cannot name the first two.
+        for setup in ["../../outside/a.sql", &absolute] {
+            let list = format!("[{}]", SHOP.replace("cases/orders.sql", setup));
+            assert!(
+                why(super::tests::read(&list))
+                    .contains("must be the path of a file in the worker folder")
+            );
+        }
+    }
+
+    fn shop_with(setup: &str) -> Fixture {
+        Fixture {
+            setup: setup.into(),
+            ..shop()
         }
     }
 }
