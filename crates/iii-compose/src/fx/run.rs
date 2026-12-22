@@ -1692,9 +1692,20 @@ mod tests {
             snapshot: ran(lines),
             ..failed(&[], true)
         };
-        for steps in [[&[28][..], &[]], [&[], &[28]]] {
-            let steps = vec![seen(steps[0]), seen(steps[1]), step(&[])];
-            let (mut plan, observed) = recorded(&["w::a", "w::b"], Step::default(), steps);
+        let explained_at_start = Step {
+            found: db(),
+            snapshot: ran(&[28]),
+            ..Step::default()
+        };
+        let cases = [
+            (Step::default(), seen(&[28]), seen(&[])),
+            (Step::default(), seen(&[]), seen(&[28])),
+            // The start step explains it, the refused step does not.
+            (explained_at_start, seen(&[]), step(&[])),
+        ];
+        for (start, first, second) in cases {
+            let steps = vec![first, second, step(&[])];
+            let (mut plan, observed) = recorded(&["w::a", "w::b"], start, steps);
             plan.types = vec![Found {
                 file: "w.ts".into(),
                 line: 28,
