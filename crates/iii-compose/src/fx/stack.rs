@@ -74,6 +74,9 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 const VM_STOP: Duration = Duration::from_secs(60);
 const SHORT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(400);
+/// The wait for what came of a call through an observer, and the most of them in one read.
+const DECIDE: Duration = Duration::from_millis(10);
+const DECIDE_TRIES: usize = 100;
 /// The code of a registration that the engine does not allow.
 const FORBIDDEN: &str = "FORBIDDEN";
 const NAMESPACE_FORBIDDEN: &str = "NAMESPACE_FORBIDDEN";
@@ -871,6 +874,8 @@ pub enum CallEvent {
     Release(Registered),
     Observe(Observed),
     Call(RecordedCall),
+    Attempt(Attempt),
+    Denied(Denied),
     Deliver(Delivery),
     Unrouted(Unrouted),
     Rejected(Rejected),
@@ -968,6 +973,9 @@ pub struct RecordedCall {
     /// Through an observer: the worker that made it.
     #[serde(default)]
     pub observing: Option<ObservingWorker>,
+    /// Through an observer: the [`Attempt`] of it.
+    #[serde(default)]
+    pub attempt: Option<u64>,
     /// The place in the list of `engine::calls::set` of the mock that answered.
     #[serde(default)]
     pub mock: Option<usize>,
@@ -1004,6 +1012,22 @@ pub struct Caller {
     /// observed function.
     #[serde(default)]
     pub function_id: Option<String>,
+}
+
+/// A worker sent a call through an observer. The engine writes it before it looks for the
+/// observer, and says in a [`RecordedCall`] or a [`Denied`] what came of it.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Attempt {
+    pub attempt: u64,
+    pub observer: String,
+    /// `function_id` is the word of the worker's SDK.
+    pub caller: Caller,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Denied {
+    pub attempt: u64,
+    pub code: String,
 }
 
 /// The engine refused a call of a private function: no function got it. Only the engine writes
@@ -1047,6 +1071,8 @@ pub struct CallsReader {
     unrouted: bool,
     /// The function of the last case that ended ([`Act::after`]).
     ended: Option<String>,
+    /// The attempts of the workers of the run that the record does not decide yet.
+    attempts: BTreeMap<u64, Caller>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1061,20 +1087,29 @@ impl CallsReader {
         Self::default()
     }
 
-    /// The calls since the last read.
+    /// The calls since the last read. The engine decides an [`Attempt`] at once, in another
+    /// task: this waits until none is open, so a call is read in the step of its attempt.
     pub async fn read(&mut self, client: &IIIClient) -> Result<Vec<RecordedCall>, FxError> {
         self.read_with(|after| calls_page(client, after)).await
     }
 
-    async fn read_with<F, Fut>(&mut self, fetch: F) -> Result<Vec<RecordedCall>, FxError>
+    async fn read_with<F, Fut>(&mut self, mut fetch: F) -> Result<Vec<RecordedCall>, FxError>
     where
         F: FnMut(u64) -> Fut,
         Fut: Future<Output = Result<Page<CallEvent>, FxError>>,
     {
-        let mut after = self.after;
-        let events = read_pages("engine::calls::events", &mut after, fetch).await?;
-        self.after = after;
-        Ok(self.take(events))
+        let mut calls = Vec::new();
+        for _ in 0..DECIDE_TRIES {
+            let mut after = self.after;
+            let events = read_pages("engine::calls::events", &mut after, &mut fetch).await?;
+            self.after = after;
+            calls.extend(self.take(events));
+            if self.attempts.is_empty() {
+                break;
+            }
+            tokio::time::sleep(DECIDE).await;
+        }
+        Ok(calls)
     }
 
     /// Keeps the registrations and the refusals; returns the calls. A connection that no
@@ -1112,7 +1147,22 @@ impl CallsReader {
                 CallEvent::Call(call) if call.caller.proof.is_none() => {
                     self.stranger(call.caller.worker, call.function_id, false);
                 }
-                CallEvent::Call(call) => calls.push(call),
+                CallEvent::Call(call) => {
+                    self.explain(&call);
+                    calls.push(call);
+                }
+                CallEvent::Attempt(row) => match row.caller.proof {
+                    Some(Proof::RunToken) => {
+                        self.attempts.insert(row.attempt, row.caller);
+                    }
+                    Some(Proof::CheckToken) => {}
+                    None => self.stranger(row.caller.worker, row.observer, false),
+                },
+                CallEvent::Denied(row) => {
+                    if let Some(caller) = self.attempts.remove(&row.attempt) {
+                        self.through(caller, Did::Denied { code: row.code });
+                    }
+                }
                 CallEvent::Deliver(delivery) if delivery.observing.proof.is_none() => {
                     self.stranger(delivery.observing.worker, delivery.function_id, false);
                 }
@@ -1128,6 +1178,7 @@ impl CallsReader {
                     },
                     observer: Some(delivery.observer),
                     observing: Some(delivery.observing),
+                    attempt: None,
                     mock: None,
                 }),
                 // The check calls one function at a time. A refused call of a worker is a
@@ -1149,11 +1200,45 @@ impl CallsReader {
 
     /// What the engine refuses from now on, and each [`Act`], is of a case of `function`.
     pub fn during(&mut self, function: Option<&str>) {
+        self.undecided();
         self.started |= function.is_some();
         if let Some(ended) = std::mem::replace(&mut self.during, function.map(str::to_string)) {
             self.ended = Some(ended);
         }
         self.unrouted = false;
+    }
+
+    /// A call through an observer: its attempt was in this case, and a worker of the run made
+    /// the observer. Else the check does not know whose call it is.
+    fn explain(&mut self, call: &RecordedCall) {
+        if call.observer.is_none() || call.caller.proof != Some(Proof::RunToken) {
+            return;
+        }
+        let known = call.attempt.and_then(|at| self.attempts.remove(&at));
+        let by = call.observing.as_ref().and_then(|by| by.proof);
+        if call.attempt.is_none() || by != Some(Proof::RunToken) {
+            let caller = known.unwrap_or_else(|| call.caller.clone());
+            self.through(caller, Did::Undecided);
+        }
+    }
+
+    /// The attempts that the record does not decide until now. What it says later is in another
+    /// case.
+    pub fn undecided(&mut self) {
+        for caller in std::mem::take(&mut self.attempts).into_values() {
+            self.through(caller, Did::Undecided);
+        }
+    }
+
+    /// Also at the start: the engine refuses or loses it, so no list has it.
+    fn through(&mut self, caller: Caller, did: Did) {
+        self.refusals.add_act(Act {
+            did,
+            worker: caller.worker,
+            function_id: caller.function_id.unwrap_or_default(),
+            during: self.during.clone(),
+            after: self.ended.clone().filter(|_| self.during.is_none()),
+        });
     }
 
     /// The engine refused the call of the check since [`Self::during`], as the events read
@@ -1531,9 +1616,12 @@ pub fn calls_of(
         } else if !sent {
             continue;
         }
-        if call.mock.is_none()
-            && (call.host == Some(Host::Engine) || !is_worker_function(&call.function_id))
-        {
+        // The engine says who had it. The registration can be in the next page.
+        let of_worker = match &call.host {
+            Some(host) => *host != Host::Engine,
+            None => is_worker_function(&call.function_id),
+        };
+        if call.mock.is_none() && !of_worker {
             let engine = EngineCall {
                 function_id: call.function_id.clone(),
                 namespace: call.namespace.clone(),
@@ -1969,9 +2057,13 @@ mod tests {
                     "host": { "worker": host }, "observer": "o", "source_function_id": "orders::hook",
                     "observing": { "worker": observing, "proof": "run-token" } })
         };
-        let sent = |sender: &str, observing: &str| {
+        let attempt = |sender: &str, attempt: u64| {
+            json!({ "kind": "attempt", "attempt": attempt, "observer": "o",
+                    "caller": { "worker": sender, "proof": "run-token" } })
+        };
+        let sent = |sender: &str, observing: &str, attempt: u64| {
             json!({ "kind": "call", "function_id": "audit::sink", "namespace": "default",
-                    "host": { "worker": "audit" }, "observer": "o",
+                    "host": { "worker": "audit" }, "observer": "o", "attempt": attempt,
                     "caller": { "worker": sender, "proof": "run-token", "function_id": "stock::on" },
                     "observing": { "worker": observing, "proof": "run-token" } })
         };
@@ -1989,8 +2081,10 @@ mod tests {
             deliver("orders", "orders"),
             deliver("stock", "stock"),
             // The worker of the observed function sends the call.
-            sent("stock", "orders"),
-            sent("orders", "audit"),
+            attempt("stock", 1),
+            attempt("orders", 2),
+            sent("stock", "orders", 1),
+            sent("orders", "audit", 2),
         ])));
         let is_worker_function = |id: &str| reader.is_worker_function(id);
         let parts = calls_of(
@@ -2020,6 +2114,98 @@ mod tests {
         unknown["observing"]["proof"] = Value::Null;
         assert!(reader.take(page_of(json!([unknown]))).is_empty());
         assert_eq!(reader.refusals().strangers[0].worker, "ghost");
+    }
+
+    /// What came of a call through an observer, by the number that the engine gives. `None`: no
+    /// act, the call explains it.
+    #[test]
+    fn a_call_through_an_observer_needs_its_second_row() {
+        let attempt = |worker: &str, attempt: u64| {
+            json!({ "kind": "attempt", "attempt": attempt, "observer": "o",
+                    "caller": { "worker": worker, "proof": "run-token", "function_id": "w::go" } })
+        };
+        let call = |attempt: Option<u64>, proof: Option<&str>| {
+            json!({ "kind": "call", "function_id": "h::sink", "host": { "worker": "h" },
+                    "observer": "o", "attempt": attempt,
+                    "caller": { "worker": "w", "proof": "run-token", "function_id": "w::src" },
+                    "observing": { "worker": "w", "proof": proof } })
+        };
+        let denied = |attempt: u64| json!({ "kind": "denied", "attempt": attempt, "code": "NO" });
+        let no = Did::Denied { code: "NO".into() };
+        let run = Some("run-token");
+        for (rows, expected) in [
+            (vec![attempt("w", 1), call(Some(1), run)], None),
+            (vec![attempt("w", 1), denied(1)], Some(no)),
+            (vec![attempt("w", 1)], Some(Did::Undecided)),
+            // Of the worker that hosts the observed function: the observer can be of the target.
+            (vec![attempt("h", 1)], Some(Did::Undecided)),
+            // Another number explains nothing, also with the same observer.
+            (
+                vec![attempt("w", 1), attempt("w", 2), call(Some(2), run)],
+                Some(Did::Undecided),
+            ),
+            // The check does not know who made the observer, or finds no number.
+            (
+                vec![attempt("w", 1), call(Some(1), None)],
+                Some(Did::Undecided),
+            ),
+            (vec![call(None, run)], Some(Did::Undecided)),
+        ] {
+            for started in [false, true] {
+                let mut reader = CallsReader::new();
+                if started {
+                    reader.during(Some("w::go"));
+                }
+                reader.take(page_of(json!(rows)));
+                // The next case: what comes later is not of this one.
+                reader.during(Some("w::next"));
+                let acts = &reader.refusals().acts;
+                let did: Vec<&Did> = acts.iter().map(|act| &act.did).collect();
+                assert_eq!(did, Vec::from_iter(&expected), "{rows:?}");
+                for act in acts {
+                    assert_eq!(act.during.as_deref(), started.then_some("w::go"));
+                }
+            }
+        }
+    }
+
+    /// The second row can come after the read of the first one: the read waits for it, and not
+    /// for ever.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_waits_for_what_came_of_an_attempt() {
+        let attempt: CallEvent = from_value(json!({ "kind": "attempt", "attempt": 1,
+            "observer": "o", "caller": { "worker": "w", "proof": "run-token" } }))
+        .expect("an event");
+        let call: CallEvent = from_value(json!({ "kind": "call", "function_id": "h::sink",
+            "observer": "o", "attempt": 1, "caller": { "worker": "w", "proof": "run-token" },
+            "observing": { "worker": "w", "proof": "run-token" } }))
+        .expect("an event");
+        for late in [false, true] {
+            let mut reader = CallsReader::new();
+            let mut reads = 0;
+            let calls = reader
+                .read_with(|after| {
+                    reads += 1;
+                    let events = match (after, reads) {
+                        (0, _) => vec![attempt.clone()],
+                        (1, 4..) if !late => vec![call.clone()],
+                        _ => vec![],
+                    };
+                    let next = after + events.len() as u64;
+                    async move {
+                        Ok(Page {
+                            events,
+                            next,
+                            dropped: 0,
+                        })
+                    }
+                })
+                .await
+                .expect("the events");
+            assert_eq!(calls.len(), usize::from(!late));
+            reader.during(None);
+            assert_eq!(reader.refusals().acts.len(), usize::from(late));
+        }
     }
 
     /// The record keeps what a payload names: a namespace that is no text stays another one.
@@ -2235,6 +2421,7 @@ mod tests {
             },
             observer: None,
             observing: None,
+            attempt: None,
             mock: None,
         });
         // Event 1 was already consumed; the ring now starts at 2. Its registration

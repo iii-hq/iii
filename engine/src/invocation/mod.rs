@@ -141,6 +141,11 @@ pub(crate) enum RoutedInvocationId {
     Generated(Uuid),
 }
 
+/// Runs one time for a call, where the engine lets it through to the handler or refuses it as one
+/// of a private function (the refusal), before the handler or the caller gets anything. The
+/// record writes here what came of the call: a check before it can be old by then.
+pub(crate) type Routed<'a> = &'a (dyn Fn(Option<&ErrorBody>) + Send + Sync);
+
 impl RoutedInvocationId {
     pub(crate) fn value(self) -> Uuid {
         match self {
@@ -360,9 +365,7 @@ impl InvocationHandler {
 
     /// `namespace` is where `function_handler` was resolved; `ctx` carries
     /// the caller, observe depth and activation the call arrived with.
-    /// `unrouted` becomes `true` when the call is refused here, as one of a
-    /// private function from another connection: the same `FORBIDDEN` can
-    /// also be the answer of a handler.
+    /// `routed`: see [`Routed`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn handle_invocation_with_handler(
         &self,
@@ -377,7 +380,7 @@ impl InvocationHandler {
         session: Option<Arc<Session>>,
         metadata: Option<Arc<Value>>,
         ctx: InvocationCtx,
-        unrouted: Option<&mut bool>,
+        routed: Option<Routed<'_>>,
     ) -> Result<Result<Option<Value>, ErrorBody>, RecvError> {
         let worker_id = caller.map(|worker| worker.id);
         self.handle_invocation_inner(
@@ -397,7 +400,7 @@ impl InvocationHandler {
             metadata,
             ctx,
             None,
-            unrouted,
+            routed,
         )
         .await
     }
@@ -417,6 +420,7 @@ impl InvocationHandler {
         metadata: Option<Arc<Value>>,
         ctx: InvocationCtx,
         delivery: &mut ObserverDelivery,
+        routed: Option<Routed<'_>>,
     ) -> Result<Result<Option<Value>, ErrorBody>, RecvError> {
         self.handle_invocation_inner(
             Some(RoutedInvocationId::Generated(invocation_id)),
@@ -432,7 +436,7 @@ impl InvocationHandler {
             metadata,
             ctx,
             Some(delivery),
-            None,
+            routed,
         )
         .await
     }
@@ -458,6 +462,7 @@ impl InvocationHandler {
         metadata: Option<Arc<Value>>,
         ctx: InvocationCtx,
         delivery: &mut ObserverDelivery,
+        routed: Option<Routed<'_>>,
     ) -> Result<Result<Option<Value>, ErrorBody>, RecvError> {
         self.handle_invocation_inner(
             Some(invocation_id),
@@ -476,7 +481,7 @@ impl InvocationHandler {
             metadata,
             ctx,
             Some(delivery),
-            None,
+            routed,
         )
         .await
     }
@@ -500,24 +505,23 @@ impl InvocationHandler {
         metadata: Option<Arc<Value>>,
         ctx: InvocationCtx,
         observer_delivery: Option<&mut ObserverDelivery>,
-        unrouted: Option<&mut bool>,
+        routed: Option<Routed<'_>>,
     ) -> Result<Result<Option<Value>, ErrorBody>, RecvError> {
         // The routed observer hook (protocol.md §3.2). Unobserved — the usual
         // case — it costs one atomic load and copies nothing; observed, it
         // keeps only what the active observers need. A private function is
         // invoked by its host only.
         let observers = self.observers.get();
-        let observed = match observers.map(|registry| {
+        let route = observers.map(|registry| {
             registry
                 .route(namespace, &function_id, routed_as)
                 .map(|set| (registry, set))
-        }) {
-            Some(Err(refused)) => {
-                if let Some(unrouted) = unrouted {
-                    *unrouted = true;
-                }
-                return Ok(Err(refused));
-            }
+        });
+        if let Some(routed) = routed {
+            routed(route.as_ref().and_then(|route| route.as_ref().err()));
+        }
+        let observed = match route {
+            Some(Err(refused)) => return Ok(Err(refused)),
             Some(Ok((registry, Some(set)))) => {
                 // An encoded input is decoded only for observers that keep it.
                 let decoded;

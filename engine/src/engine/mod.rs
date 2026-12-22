@@ -1230,11 +1230,11 @@ impl Engine {
         )
     }
 
-    /// Calls that the record never holds, direct or through an observer: the seal control,
+    /// Direct calls that the record never holds: the seal control,
     /// which carries the control secret, and, only while the engine hosts them, the record's
     /// own (reading the record does not change it) and the fx check.
     fn never_recorded(&self, namespace: &str, function_id: &str) -> bool {
-        iii_sandbox_contract::SEAL_CONTROL_FUNCTIONS.contains(&function_id)
+        calls_record::has_secrets(function_id)
             || (function_id.starts_with(calls_record::OWN_PREFIX)
                 || fx_check::is_fx_check(namespace, function_id))
                 && self.host_of(namespace, function_id) == Some(calls_record::Host::Engine)
@@ -1371,6 +1371,7 @@ impl Engine {
                 },
                 observer: None,
                 observing: None,
+                attempt: None,
                 mock: mock.as_ref().map(|(index, _)| *index),
             }));
         let Some((_, response)) = mock else {
@@ -1397,6 +1398,27 @@ impl Engine {
             .await;
         }
         true
+    }
+
+    /// Records a call that the engine of a check refuses to a worker.
+    fn record_refused_call(
+        &self,
+        bond: &crate::fx::seal::SealBond,
+        namespace: Option<&str>,
+        function_id: &str,
+        caller: Option<&crate::protocol::Caller>,
+        data: &Value,
+    ) {
+        self.record_refusal(
+            bond,
+            crate::fx::seal::check::Refusal {
+                action: calls_record::RefusedAction::Call,
+                namespace,
+                function_id,
+                by: caller.and_then(|caller| caller.function_id.as_deref()),
+                id: data.get("id").and_then(Value::as_str),
+            },
+        );
     }
 
     /// Records that the engine refused a call that `worker` sent, of a private function, while
@@ -1911,9 +1933,18 @@ impl Engine {
                     pause.admitted.notify_one();
                     pause.release.notified().await;
                 }
-                let mut unrouted = false;
-                let result = self
-                    .invocations
+                // The same `FORBIDDEN` can also be the answer of a handler.
+                let routed = |refused: Option<&ErrorBody>| {
+                    if refused.is_some() {
+                        self.record_unrouted(
+                            worker,
+                            invocation_id,
+                            resolved_namespace,
+                            function_id,
+                        );
+                    }
+                };
+                self.invocations
                     .handle_invocation_with_handler(
                         invocation_id,
                         Some(worker),
@@ -1926,13 +1957,9 @@ impl Engine {
                         session,
                         metadata,
                         ctx,
-                        Some(&mut unrouted),
+                        Some(&routed),
                     )
-                    .await;
-                if unrouted {
-                    self.record_unrouted(worker, invocation_id, resolved_namespace, function_id);
-                }
-                result
+                    .await
             }
             Err(err) => {
                 tracing::error!(
@@ -2542,6 +2569,18 @@ impl Engine {
                 fx_context,
                 publication_id: _, // Only a target's captured registration can stamp a delivery.
             } => {
+                // First, so nothing that is looked up later takes it out of the record.
+                let attempt = activation.as_ref().and_then(|activation| {
+                    self.calls
+                        .attempt(&activation.observer_id, || calls_record::Caller {
+                            worker: self.worker_label(worker),
+                            proof: calls_record::proof_of(worker),
+                            function_id: caller.as_deref().and_then(|by| by.function_id.clone()),
+                            invocation_id: caller
+                                .as_deref()
+                                .and_then(|by| by.invocation_id.clone()),
+                        })
+                });
                 // A restricted child is tied to the executor of its parent, not to the
                 // target namespace requested by this frame. Never infer it from tracing.
                 let inherited = if fx_context.is_none() && worker.fx_bindings.unused() {
@@ -2560,6 +2599,33 @@ impl Engine {
                 let fx_path = match inherited {
                     Ok(path) => path,
                     Err(error) => {
+                        self.calls.denied(attempt, &error.code);
+                        if activation.is_none() {
+                            // No mock: the engine refuses the call.
+                            self.record_or_mock_call(
+                                worker,
+                                *invocation_id,
+                                function_id,
+                                namespace,
+                                data,
+                                action.as_ref(),
+                                caller.as_deref(),
+                                false,
+                            )
+                            .await;
+                            // A call that has no row there has the row of its refusal.
+                            if let Some(bond) = &worker.fx_seal
+                                && self.never_recorded(effective_namespace(namespace), function_id)
+                            {
+                                self.record_refused_call(
+                                    bond,
+                                    namespace.as_deref(),
+                                    function_id,
+                                    caller.as_deref(),
+                                    data,
+                                );
+                            }
+                        }
                         if let Some(id) = invocation_id
                             .filter(|_| !matches!(action, Some(crate::protocol::CallAction::Void)))
                         {
@@ -2590,43 +2656,6 @@ impl Engine {
                 // 49); the request's `function_id` and namespace are not read
                 // (D13).
                 if let Some(activation) = activation {
-                    // The record: a call through an observer goes to the
-                    // observer's target, from the function it observes. It
-                    // is of the worker that made the observer only when the
-                    // sender may call through it; a limit of the observer
-                    // can still refuse the call.
-                    if self.calls.is_on()
-                        && let Some(observer) = self.observers.get(&activation.observer_id)
-                        && !self.never_recorded(&observer.target.0, &observer.target.1)
-                    {
-                        self.calls
-                            .record(calls_record::CallEvent::Call(calls_record::Call {
-                                at_ms: calls_record::now_ms(),
-                                namespace: observer.target.0.clone(),
-                                function_id: observer.target.1.clone(),
-                                host: self.host_of(&observer.target.0, &observer.target.1),
-                                payload: data.clone(),
-                                invocation_id: invocation_id.map(|id| id.to_string()),
-                                caller: calls_record::Caller {
-                                    worker: self.worker_label(worker),
-                                    proof: calls_record::proof_of(worker),
-                                    function_id: Some(observer.function.1.clone()),
-                                    invocation_id: caller
-                                        .as_deref()
-                                        .and_then(|caller| caller.invocation_id.clone()),
-                                },
-                                observer: Some(observer.id.clone()),
-                                observing: self.observers.takes_call_of(worker.id, &observer).then(
-                                    || {
-                                        calls_record::observing_worker(
-                                            &self.worker_registry,
-                                            &observer.observing(),
-                                        )
-                                    },
-                                ),
-                                mock: None,
-                            }));
-                    }
                     let engine = self.clone();
                     let worker = worker.clone();
                     let data = data.clone();
@@ -2643,6 +2672,7 @@ impl Engine {
                         traceparent: traceparent.clone(),
                         baggage: baggage.clone(),
                         fire_and_forget: answer.is_none(),
+                        attempt,
                     };
                     let function_id = function_id.clone();
                     tokio::spawn(async move {
@@ -2772,17 +2802,12 @@ impl Engine {
                                 function_id,
                                 "call",
                             );
-                            self.record_refusal(
+                            self.record_refused_call(
                                 bond,
-                                crate::fx::seal::check::Refusal {
-                                    action: calls_record::RefusedAction::Call,
-                                    namespace: namespace.as_deref(),
-                                    function_id,
-                                    by: caller
-                                        .as_deref()
-                                        .and_then(|caller| caller.function_id.as_deref()),
-                                    id: data.get("id").and_then(Value::as_str),
-                                },
+                                namespace.as_deref(),
+                                function_id,
+                                caller.as_deref(),
+                                data,
                             );
                         }
                         if restricted_void {
@@ -8702,6 +8727,7 @@ mod tests {
                         None,
                         ctx,
                         &mut delivery,
+                        None,
                     );
                     let mut run = Box::pin(run);
                     assert!(futures::poll!(&mut run).is_pending());

@@ -1376,6 +1376,7 @@ impl Driver for Live {
     }
 
     fn refusals(&mut self) -> Refusals {
+        self.calls.undecided();
         self.calls.refusals().clone()
     }
 }

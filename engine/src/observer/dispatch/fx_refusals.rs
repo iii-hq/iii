@@ -160,6 +160,7 @@ impl Fixture {
                         traceparent: None,
                         baggage: None,
                         fire_and_forget: false,
+                        attempt: None,
                     },
                 )
                 .await

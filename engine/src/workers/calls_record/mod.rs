@@ -14,9 +14,9 @@
 //! - `engine::calls::set` replaces the list of mocks.
 //! - `engine::calls::events` reads the record: each function a worker
 //!   registers or releases, each observer it makes, each call a worker makes
-//!   and whether the engine refused it as a call of a private function,
-//!   each call the engine makes for an observer, and each registration the
-//!   engine refuses. On the engine of an `fx::check`, also each call that is closed to
+//!   and whether the engine refused it as a call of a private function or
+//!   through an observer, each call the engine makes for an observer, and
+//!   each registration the engine refuses. On the engine of an `fx::check`, also each call that is closed to
 //!   its workers.
 
 use std::{
@@ -69,8 +69,13 @@ pub enum CallEvent {
     Release(Released),
     /// A worker made an observer.
     Observe(Observed),
-    /// A worker called a function, or called through an observer.
+    /// A worker called a function, or a call through an observer goes to its target.
     Call(Call),
+    /// A worker sent a call through an observer. The `call` or the `denied` event with the same
+    /// `attempt` says what came of it.
+    Attempt(Attempt),
+    /// The engine refused a call through an observer.
+    Denied(Denied),
     /// The engine called the target of an observer.
     Deliver(Delivered),
     /// The engine refused a call of a private function: no function got it.
@@ -193,10 +198,12 @@ pub struct Call {
     /// The id of the observer, for a call through an observer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observer: Option<String>,
-    /// For a call through an observer: the worker that made it. Absent: the caller may not call
-    /// through the observer, so the engine refused the call.
+    /// For a call through an observer: the worker that made it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observing: Option<ObservingWorker>,
+    /// For a call through an observer: the `attempt` event of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u64>,
     /// The place in the list of `engine::calls::set` of the mock that
     /// answered the call. Absent: no mock answered it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,6 +227,31 @@ pub struct Caller {
     /// The invocation whose handler made the call, as the worker's SDK says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invocation_id: Option<String>,
+}
+
+/// The engine writes it when it reads the message, before it looks for the observer. So a worker
+/// cannot send one that the record does not have, whatever it sends next.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Attempt {
+    /// Milliseconds since the Unix epoch.
+    pub at_ms: u64,
+    /// The number of the attempt, which the engine gives.
+    pub attempt: u64,
+    /// The id of the observer, as the message has it. Maybe no observer has it.
+    pub observer: String,
+    /// `function_id` is the word of the worker's SDK here.
+    pub caller: Caller,
+}
+
+/// Written at the place that refuses. An attempt with no `call` and no `denied` event is one
+/// that the engine did not decide.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Denied {
+    /// Milliseconds since the Unix epoch.
+    pub at_ms: u64,
+    pub attempt: u64,
+    /// The code of the refusal, such as `OBSERVER_NOT_ACTIVE`.
+    pub code: String,
 }
 
 /// A call that a worker sent, of a private function that it does not host. The `call` event of it
@@ -292,6 +324,11 @@ pub struct Refused {
     /// The `id` in the payload of a call: the entry of a configuration call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+}
+
+/// The payload of a call of it can have the secret of the seal control.
+pub(crate) fn has_secrets(function_id: &str) -> bool {
+    iii_sandbox_contract::SEAL_CONTROL_FUNCTIONS.contains(&function_id)
 }
 
 /// How the engine knows whose connection `worker` is. `None`: by its own word only.
@@ -452,6 +489,8 @@ pub struct CallRecord {
     /// The run: it goes up when the last worker stops, so an event of one
     /// run is not kept in the next.
     run: AtomicU64,
+    /// The number of the last [`Attempt`].
+    attempts: AtomicU64,
     inner: Mutex<Inner>,
 }
 
@@ -515,6 +554,33 @@ impl CallRecord {
             inner.events.clear();
             inner.mocks.clear();
             self.run.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Records a call through `observer` that a worker sent, and gives its number. `None` when
+    /// the record is off.
+    pub fn attempt(&self, observer: &str, caller: impl FnOnce() -> Caller) -> Option<u64> {
+        if !self.is_on() {
+            return None;
+        }
+        let attempt = self.attempts.fetch_add(1, Ordering::Relaxed) + 1;
+        self.record(CallEvent::Attempt(Attempt {
+            at_ms: now_ms(),
+            attempt,
+            observer: observer.to_string(),
+            caller: caller(),
+        }));
+        Some(attempt)
+    }
+
+    /// Records that the engine refused the call of `attempt`.
+    pub fn denied(&self, attempt: Option<u64>, code: &str) {
+        if let Some(attempt) = attempt {
+            self.record(CallEvent::Denied(Denied {
+                at_ms: now_ms(),
+                attempt,
+                code: code.to_string(),
+            }));
         }
     }
 

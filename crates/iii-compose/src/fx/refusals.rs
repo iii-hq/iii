@@ -19,6 +19,8 @@
 //!  an id that two workers had, one after the other ──► ERROR, each function `unknown`
 //!  an HTTP function ─────────────────────────────────► ERROR of that function
 //!  any other closed call or observer ────────────────► warning, at most `declared`
+//!  a call through an observer that the engine refused,
+//!  or that the record does not explain ──────────────► warning, at most `declared`
 //!  a registration, a release, or an observer that the
 //!  code does not show, while the cases run ──────────► warning, at most `declared`
 //!  a row of a kind that this check does not know ────► ERROR, each function `unknown`
@@ -125,14 +127,25 @@ pub enum Did {
     Released,
     /// It made an observer of the function, which calls `target`.
     Observed { target: String },
+    /// It called through an observer, and the engine refused it.
+    Denied { code: String },
+    /// It called through an observer, and the record does not say what came of it.
+    Undecided,
 }
 
-/// One act of a worker that is no call. interface.json has what the worker registered at its
-/// start, so nothing there says it.
+impl Did {
+    fn is_call(&self) -> bool {
+        matches!(self, Did::Denied { .. } | Did::Undecided)
+    }
+}
+
+/// One act of a worker that is no call, or a call that the record does not explain.
+/// interface.json has what the worker registered at its start, so nothing there says it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Act {
     pub did: Did,
     pub worker: String,
+    /// For a call through an observer: the function that sent it, as the SDK says. Else empty.
     pub function_id: String,
     /// As [`Refused::during`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -433,6 +446,26 @@ impl Cases<'_> {
         if out.is_empty() { mine.clone() } else { out }
     }
 
+    /// The functions that a row with no explanation lowers. `by`: the function whose handler sent
+    /// it, as the SDK says. That is the word of the worker, so each one that ran goes down too.
+    /// Without it the background of the worker did it, and the case that runs then is there by
+    /// chance: each function, in each run of the check.
+    fn behind(
+        self,
+        during: Option<&String>,
+        by: Option<&String>,
+        mine: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        match by.filter(|function| !function.is_empty()) {
+            None => mine.clone(),
+            Some(function) => {
+                let mut names = self.ran(during, mine);
+                names.extend(mine.get(function).cloned());
+                names
+            }
+        }
+    }
+
     /// The code that the check reads makes the observer (the list has it), and its line ran at
     /// the start or in a case until the end of the ones of `last`.
     fn in_code(self, source: &str, target: &str, last: Option<&String>) -> bool {
@@ -512,10 +545,6 @@ pub fn judge(refusals: &Refusals, target: &str, own: Own<'_>, cases: Cases<'_>) 
             continue;
         };
         let what = refused.function_id.as_deref().unwrap_or_default();
-        let known = refused
-            .caller_function_id
-            .as_ref()
-            .filter(|function| mine.contains(*function));
         let caller = match (worker == target, &refused.caller_function_id) {
             (true, Some(function)) => shown(function).into_owned(),
             (true, None) => format!("{worker} (outside a function)"),
@@ -586,12 +615,9 @@ pub fn judge(refusals: &Refusals, target: &str, own: Own<'_>, cases: Cases<'_>) 
         } else if error {
             errors.insert(text);
         } else {
-            // The function that it names is its word: the ones that ran go down too.
-            let names = cases.ran(refused.during.as_ref(), mine);
-            lowers
-                .entry(text)
-                .or_default()
-                .extend(names.into_iter().chain(known.cloned()));
+            let by = refused.caller_function_id.as_ref();
+            let names = cases.behind(refused.during.as_ref(), by, mine);
+            lowers.entry(text).or_default().extend(names);
         }
     }
     for (text, names) in acts_of(&refusals.acts, target, mine, cases) {
@@ -634,10 +660,17 @@ fn acts_of(
     cases: Cases<'_>,
 ) -> Vec<(String, BTreeSet<String>)> {
     let mut kinds: BTreeMap<&str, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
-    for act in acts.iter().filter(|act| act.worker == target) {
+    // The observer can be one of the target: who sent the undecided call does not matter.
+    let of_target = |act: &&Act| act.worker == target || act.did == Did::Undecided;
+    for act in acts.iter().filter(of_target) {
         let function = &act.function_id;
         let during = act.during.as_ref();
+        // In the code: until the case that ran then.
         let last = during.or(act.after.as_ref());
+        let by = || match function.as_str() {
+            "" => "outside a function".to_string(),
+            function => shown(function).into_owned(),
+        };
         let (text, what) = match &act.did {
             Did::Registered => (
                 "registered a function while the cases ran, and interface.json has only what a \
@@ -653,10 +686,19 @@ fn acts_of(
                 "made an observer while the cases ran, and the check does not find it in the code",
                 format!("{function} -> {target}"),
             ),
+            Did::Denied { code } => (
+                "called through an observer, and the engine refused it",
+                format!("{} ({code})", by()),
+            ),
+            Did::Undecided => (
+                "or another worker called through an observer, and the record of the engine does \
+                 not say what the call was",
+                by(),
+            ),
         };
         let (ids, names) = kinds.entry(text).or_default();
         ids.insert(what);
-        names.extend(cases.ran(during, mine));
+        names.extend(cases.behind(during, act.did.is_call().then_some(function), mine));
     }
     kinds
         .into_iter()
@@ -901,12 +943,16 @@ mod tests {
             lowered_in(by, during, [observing, &[]])
         };
         let (create, list) = ("orders::create", "orders::list");
-        for by in [None, Some(create), Some("other::f")] {
-            assert_eq!(lowered(by, Some(create), &[]), [create], "{by:?}");
+        for by in [create, "other::f"] {
+            assert_eq!(lowered(Some(by), Some(create), &[]), [create], "{by}");
         }
         assert_eq!(lowered(Some(list), Some(create), &[]), [create, list]);
         // The case calls a function of another worker, that `list` observes.
-        assert_eq!(lowered(None, Some("stock::sold"), &[list]), [list]);
+        assert_eq!(lowered(Some(list), Some("stock::sold"), &[list]), [list]);
+        // Of the background: the case that runs then changes nothing.
+        for during in [None, Some(create), Some(list), Some("stock::sold")] {
+            assert_eq!(lowered(None, during, &[list]), [create, list], "{during:?}");
+        }
         // Outside a case it can be each one.
         assert_eq!(lowered(Some(list), None, &[]), [create, list]);
         assert_eq!(lowered(None, Some("stock::sold"), &[]), [create, list]);
@@ -1081,7 +1127,7 @@ mod tests {
     /// What a worker does with its functions while the cases run is in no item: one warning for
     /// each kind, with the ids. The observer that the check reads in the code is an item.
     #[test]
-    fn an_act_that_no_item_says_lowers_the_functions_that_ran() {
+    fn an_act_that_no_item_says_lowers_each_function() {
         let act = |did: Did, function_id: &str, during: &str| Act {
             did,
             worker: "orders".into(),
@@ -1128,11 +1174,11 @@ mod tests {
         assert!(register.contains("orders::x, orders::y."));
         for warning in &verdict.warnings {
             assert!(
-                warning.ends_with("At most declared: orders::create."),
+                warning.ends_with("Each function is at most declared."),
                 "{warning}"
             );
         }
-        assert_eq!(verdict.lowered, ["orders::create".to_string()].into());
+        assert_eq!(verdict.lowered, mine());
 
         let unread = Refusals {
             unread: true,
@@ -1141,6 +1187,36 @@ mod tests {
         let verdict = judge(&unread, "orders", own(&mine()), NO_CASES);
         assert_eq!(verdict.errors.len(), 1);
         assert_eq!(verdict.errors[0].functions, None);
+    }
+
+    /// A call through an observer that the engine refused is of the function that sent it, and an
+    /// undecided one counts whoever sent it.
+    #[test]
+    fn a_call_through_an_observer_with_no_explanation_lowers() {
+        let lowered = |did: Did, worker: &str, by: &str| {
+            let refusals = Refusals {
+                acts: vec![Act {
+                    did,
+                    worker: worker.into(),
+                    function_id: by.into(),
+                    during: Some("orders::create".into()),
+                    after: None,
+                }],
+                ..Refusals::default()
+            };
+            let verdict = judge(&refusals, "orders", own(&mine()), NO_CASES);
+            assert!(verdict.errors.is_empty());
+            assert_eq!(verdict.warnings.is_empty(), verdict.lowered.is_empty());
+            Vec::from_iter(verdict.lowered)
+        };
+        let denied = || Did::Denied { code: "NO".into() };
+        let (create, list) = ("orders::create", "orders::list");
+        assert_eq!(lowered(denied(), "orders", create), [create]);
+        assert_eq!(lowered(denied(), "orders", ""), [create, list]);
+        // Nothing went out, and another worker did it.
+        assert_eq!(lowered(denied(), "stock", "stock::f"), [""; 0]);
+        assert_eq!(lowered(Did::Undecided, "orders", list), [create, list]);
+        assert_eq!(lowered(Did::Undecided, "stock", ""), [create, list]);
     }
 
     /// The same observer on a line that did not run until then explains nothing.
@@ -1181,8 +1257,7 @@ mod tests {
         };
         let in_create = act(Some("orders::create"), None);
         let lowered = |step| lowered_by(&in_create, step);
-        let create: BTreeSet<String> = ["orders::create".into()].into();
-        assert_eq!(lowered(Some("orders::list")), create);
+        assert_eq!(lowered(Some("orders::list")), mine());
         assert_eq!(lowered(Some("orders::create")), NONE);
         assert_eq!(lowered(Some(START)), NONE);
         // No coverage: no function is `confirmed`, and the code is all that the check has.

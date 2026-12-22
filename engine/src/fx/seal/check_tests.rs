@@ -19,7 +19,9 @@ use super::*;
 use crate::engine::Outbound;
 use crate::protocol::{FORBIDDEN, Message};
 use crate::worker_connections::WorkerConnection;
-use crate::workers::calls_record::{CallEvent, Host, Proof, Refused, RefusedAction, Unrouted};
+use crate::workers::calls_record::{
+    Attempt, Call, CallEvent, Host, Proof, Refused, RefusedAction, Unrouted,
+};
 use crate::workers::observability::metrics::ensure_default_meter;
 
 type Frames = mpsc::Receiver<Outbound>;
@@ -940,35 +942,203 @@ async fn a_delivery_that_reaches_nobody(gone: bool) {
     assert!(!events.iter().any(delivered), "{events:?}");
 }
 
-/// A worker knows the id of an observer of another one, and sends a call through it. The engine
-/// refuses it, so the call is not one of the worker that made the observer.
+/// A call through the observer `one`.
+fn through(invocation_id: Option<Uuid>, more: Value) -> Value {
+    let mut frame = json!({"type": "invokefunction", "invocation_id": invocation_id,
+        "function_id": "ignored", "data": {"n": 1}, "caller": {"function_id": "orders::go"},
+        "activation": {"observer_id": "one"}});
+    let fields = frame.as_object_mut().unwrap();
+    fields.extend(more.as_object().unwrap().clone());
+    frame
+}
+
+/// Each attempt in the record, with what came of it: the number of its calls and its denials.
+async fn attempts(engine: &Engine) -> Vec<(Attempt, Vec<Call>, Vec<String>)> {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let events = events(engine);
+    let of = |attempt: &Attempt| {
+        let calls = events.iter().filter_map(|event| match event {
+            CallEvent::Call(call) if call.attempt == Some(attempt.attempt) => Some(call.clone()),
+            _ => None,
+        });
+        let denied = events.iter().filter_map(|event| match event {
+            CallEvent::Denied(row) if row.attempt == attempt.attempt => Some(row.code.clone()),
+            _ => None,
+        });
+        (calls.collect(), denied.collect())
+    };
+    let attempts = events.iter().filter_map(|event| match event {
+        CallEvent::Attempt(attempt) => {
+            let (calls, denied) = of(attempt);
+            Some((attempt.clone(), calls, denied))
+        }
+        _ => None,
+    });
+    attempts.collect()
+}
+
+/// How many calls the worker got.
+fn got(rx: &mut Frames) -> usize {
+    let mut got = 0;
+    while let Ok(outbound) = rx.try_recv() {
+        got += usize::from(matches!(
+            outbound.into_message(),
+            Some(Message::InvokeFunction { .. })
+        ));
+    }
+    got
+}
+
+/// `orders` hosts `orders::create` and says itself when an observer of it is active. `stock` hosts
+/// `stock::sink`.
+async fn orders_and_stock(
+    engine: &Engine,
+) -> ((WorkerConnection, Frames), (WorkerConnection, Frames)) {
+    let orders = connect(engine, "orders").await;
+    let stock = connect(engine, "stock").await;
+    let features = ["observe.v1".to_string()];
+    assert!(orders.0.features.set(&features));
+    register(engine, &orders.0, "orders::create").await;
+    register(engine, &stock.0, "stock::sink").await;
+    (orders, stock)
+}
+
+/// A worker sends a call through an observer before the engine can know that it may, all in one
+/// segment. In each order, the record has the attempt, and it has the call when it went out.
 #[tokio::test]
-async fn a_refused_call_through_an_observer_is_not_of_its_creator() {
-    let engine = engine();
-    let (orders, _orders_rx) = connect(&engine, "orders").await;
-    let (stock, _stock_rx) = connect(&engine, "stock").await;
-    register(&engine, &orders, "orders::create").await;
-    register(&engine, &stock, "stock::sink").await;
+async fn a_call_through_an_observer_is_in_the_record_in_each_order_of_the_frames() {
     let observe = json!({"type": "observe", "id": "one",
         "source": {"function_id": "orders::create"},
         "target": {"function_id": "stock::sink"}});
-    let observe: Message = serde_json::from_value(observe).unwrap();
-    engine.router_msg(&orders, &observe).await.unwrap();
-    for (sender, by) in [(&stock, None), (&orders, Some("orders"))] {
-        let call = json!({"type": "invokefunction", "function_id": "ignored", "data": {},
-            "activation": {"observer_id": "one"}});
-        let call: Message = serde_json::from_value(call).unwrap();
-        engine.router_msg(sender, &call).await.unwrap();
-        let Some(CallEvent::Call(row)) = events(&engine)
-            .into_iter()
-            .rfind(|event| matches!(event, CallEvent::Call(_)))
-        else {
-            panic!("the call is in the record")
-        };
-        assert_eq!(row.observer.as_deref(), Some("one"));
-        assert_eq!(row.function_id, "stock::sink");
-        assert_eq!(row.observing.map(|by| by.worker), by.map(String::from));
+    let ack = json!({"type": "observerack", "id": "one", "function_id": "orders::create",
+        "revision": 1_000_000_000});
+    let remove = json!({"type": "unobserve", "id": "one"});
+    let invoke = through(None, json!({}));
+    let frames = [&invoke, &observe, &ack, &remove];
+    let mut went_out = 0;
+    for order in 0..24 {
+        // The permutation number `order`.
+        let (mut rest, mut order) = (frames.to_vec(), order);
+        let mut sent = Vec::new();
+        while !rest.is_empty() {
+            sent.push(rest.remove(order % rest.len()));
+            order /= rest.len() + 1;
+        }
+        // With no last `unobserve`: the order that a worker needs.
+        if sent.last() == Some(&&remove) {
+            sent.pop();
+        }
+        // The observer is there and not active, or not there.
+        for before in [false, true] {
+            let engine = engine();
+            let ((orders, _orders_rx), (_stock, mut stock_rx)) = orders_and_stock(&engine).await;
+            let first = before.then_some(&observe);
+            for frame in first.into_iter().chain(sent.iter().copied()) {
+                let frame: Message = serde_json::from_value(frame.clone()).unwrap();
+                engine.router_msg(&orders, &frame).await.unwrap();
+            }
+            let rows = attempts(&engine).await;
+            let [(attempt, calls, denied)] = &rows[..] else {
+                panic!("{sent:?}: {rows:?}")
+            };
+            assert_eq!(attempt.observer, "one");
+            assert_eq!(attempt.caller.worker, "orders");
+            assert_eq!(attempt.caller.function_id.as_deref(), Some("orders::go"));
+            assert_eq!(calls.len() + denied.len(), 1, "{sent:?}: {rows:?}");
+            let out = got(&mut stock_rx);
+            assert_eq!(calls.len(), out, "{sent:?}: {rows:?}");
+            went_out += out;
+            for call in calls {
+                assert_eq!(call.function_id, "stock::sink");
+                assert_eq!(call.host, Some(Host::Worker("stock".into())));
+                let by = call.observing.as_ref().expect("its maker");
+                assert_eq!(
+                    (by.worker.as_str(), by.proof),
+                    ("orders", Some(Proof::RunToken))
+                );
+            }
+        }
     }
+    assert!(
+        went_out > 0,
+        "an order that lets the call out is in the test"
+    );
+}
+
+/// The number that pairs the two rows is of the engine: a refused call does not explain another
+/// one with the same `invocation_id`.
+#[tokio::test]
+async fn two_calls_with_one_invocation_id_are_two_attempts() {
+    let engine = engine();
+    let ((orders, _orders_rx), (_stock, mut stock_rx)) = orders_and_stock(&engine).await;
+    let id = Some(Uuid::new_v4());
+    for frame in [
+        through(id, json!({"activation": {"observer_id": "nobody"}})),
+        through(id, json!({})),
+        json!({"type": "observe", "id": "one", "source": {"function_id": "orders::create"},
+            "target": {"function_id": "stock::sink"}}),
+        json!({"type": "observerack", "id": "one", "function_id": "orders::create",
+            "revision": 1_000_000_000}),
+    ] {
+        let frame: Message = serde_json::from_value(frame).unwrap();
+        engine.router_msg(&orders, &frame).await.unwrap();
+    }
+    let rows = attempts(&engine).await;
+    let [(_, none, denied), (_, calls, not_denied)] = &rows[..] else {
+        panic!("{rows:?}")
+    };
+    assert!(none.is_empty() && not_denied.is_empty(), "{rows:?}");
+    assert_eq!(denied[..], ["OBSERVER_NOT_FOUND"]);
+    assert_eq!((calls.len(), got(&mut stock_rx)), (1, 1), "{rows:?}");
+}
+
+/// The engine refuses a call of a worker that does not host the observed function, one of a target
+/// that is private by now, and one with an FX context that it does not know. None is a call of the
+/// worker that made the observer.
+#[tokio::test]
+async fn a_refused_call_through_an_observer_is_denied() {
+    let engine = engine();
+    let ((orders, _orders_rx), (stock, mut stock_rx)) = orders_and_stock(&engine).await;
+    for frame in [
+        json!({"type": "observe", "id": "one", "source": {"function_id": "orders::create"},
+            "target": {"function_id": "stock::sink"}}),
+        json!({"type": "observerack", "id": "one", "function_id": "orders::create",
+            "revision": 1_000_000_000}),
+    ] {
+        let frame: Message = serde_json::from_value(frame).unwrap();
+        engine.router_msg(&orders, &frame).await.unwrap();
+    }
+    let send = async |worker: &WorkerConnection, more: Value| {
+        let frame: Message = serde_json::from_value(through(None, more)).unwrap();
+        engine.router_msg(worker, &frame).await.unwrap();
+        attempts(&engine).await.pop().expect("an attempt")
+    };
+    let (by, calls, denied) = send(&stock, json!({})).await;
+    assert_eq!((by.caller.worker.as_str(), calls.len()), ("stock", 0));
+    assert_eq!(denied, ["NOT_FUNCTION_OWNER"]);
+
+    let context = json!({"fx_context": Uuid::new_v4()});
+    let (_, calls, denied) = send(&orders, context.clone()).await;
+    assert_eq!((calls.len(), denied.len()), (0, 1));
+    // Also a direct call: the engine refuses it before it looks for the function.
+    let mut direct = through(None, context);
+    direct.as_object_mut().unwrap().remove("activation");
+    let direct: Message = serde_json::from_value(direct).unwrap();
+    engine.router_msg(&orders, &direct).await.unwrap();
+    let last = events(&engine).pop();
+    assert!(matches!(&last, Some(CallEvent::Call(call)) if call.function_id == "ignored"));
+    // The record never has the payload of this one.
+    let closed = json!({"type": "invokefunction", "function_id": SEAL_CONTROL_FUNCTIONS[0],
+        "data": {"id": "x"}, "fx_context": Uuid::new_v4()});
+    let closed: Message = serde_json::from_value(closed).unwrap();
+    engine.router_msg(&orders, &closed).await.unwrap();
+    let last = refusals(&engine).pop().expect("a refusal");
+    assert_eq!(last.function_id.as_deref(), Some(SEAL_CONTROL_FUNCTIONS[0]));
+
+    register_as(&engine, &stock, "stock::sink", json!({"private": true})).await;
+    let (_, calls, denied) = send(&orders, json!({})).await;
+    assert_eq!((calls.len(), denied.len()), (0, 1));
+    assert_eq!(got(&mut stock_rx), 0);
 }
 
 /// Two long ids that start the same are two refusals, also past the limit of the record.
