@@ -22,9 +22,11 @@ use iii_sandbox_contract::RESERVED_GUEST_PATHS;
 use sha2::{Digest, Sha256};
 
 use super::error::FxError;
+use super::gate::Gate;
 use super::generate::text::MARK;
+use super::includes::project_rule;
 use super::json::{Json, Obj};
-use super::source::relative;
+use super::source::{links_not_uploaded, relative};
 use super::target::INTERFACE_FILE;
 use super::vm::WORK;
 use crate::config::ComposeFile;
@@ -384,28 +386,51 @@ pub fn holds(library: &Library, file: &Path) -> bool {
     file.starts_with(library.base.join(WORKER_CLIENTS_DIR)) || file.starts_with(&library.folder)
 }
 
+/// The gate of the library: `worker-clients` must be a folder of the project of the compose
+/// file, or a link to one. Each VM gets it.
+pub fn gate(library: &Library) -> Result<Gate, FxError> {
+    let at = library.base.join(WORKER_CLIENTS_DIR);
+    let refused = |why: String| {
+        let (at, folder) = (at.display(), library.folder.display());
+        FxError::bad(format!("the check does not use {at} -> {folder}: {why}."))
+    };
+    if library.folder != at
+        && let Some(why) = project_rule(&library.base, &at, &library.folder, true)
+    {
+        return Err(refused(why));
+    }
+    Gate::of(&library.folder).map_err(|error| refused(error.to_string()))
+}
+
 /// The files of the library for a VM: each file, and its name under the
 /// place of the library. The names of [`super::build::source_files`] stay out,
 /// and a link that leaves the project is an error.
-pub fn files(library: &Library) -> std::io::Result<Vec<(PathBuf, String)>> {
-    let mut found = super::upload::files_of(&library.folder, None)?;
-    if let Some(error) = super::source::links_not_uploaded(&library.folder, &found.refused) {
-        return Err(std::io::Error::other(error));
+pub fn files(library: &Library) -> Result<(Gate, Vec<(PathBuf, String)>), FxError> {
+    let mut gate = gate(library)?;
+    let mut refused = Vec::new();
+    let found = gate.walk(&library.folder, true, None, &mut refused);
+    let found = found.map_err(|error| {
+        FxError::bad(format!(
+            "the files of {}: {error}",
+            library.folder.display()
+        ))
+    })?;
+    let errors = refused.iter().filter(|one| one.error);
+    if let Some(error) = links_not_uploaded(&library.folder, errors) {
+        return Err(FxError::bad(error));
     }
-    Ok(found
-        .files
-        .into_iter()
-        .filter_map(|file| {
-            let name = file
-                .strip_prefix(&library.folder)
-                .ok()?
-                .components()
-                .map(|part| part.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            Some((found.real.remove(&file).unwrap_or(file), name))
-        })
-        .collect())
+    let named = found.into_iter().filter_map(|file| {
+        let name = file
+            .strip_prefix(&library.folder)
+            .ok()?
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        Some((file, name))
+    });
+    let named = named.collect();
+    Ok((gate, named))
 }
 
 #[cfg(test)]
@@ -848,6 +873,7 @@ mod tests {
         let library = library_of(&tree.compose()).expect("a library");
         let names: Vec<String> = files(&library)
             .expect("files")
+            .1
             .into_iter()
             .map(|(file, name)| {
                 assert_eq!(file, tree.path("worker-clients").join(&name));
@@ -855,5 +881,48 @@ mod tests {
             })
             .collect();
         assert_eq!(names, ["javascript/state.js", "rust/src/lib.rs"]);
+    }
+
+    /// Each VM gets the library: a link to a folder that is not of the project is an error.
+    #[cfg(unix)]
+    #[test]
+    fn a_library_behind_a_link_out_of_the_project_is_not_used() {
+        let link = std::os::unix::fs::symlink::<&str, PathBuf>;
+        for (git, target, why) in [
+            (true, "../outside", Some("it is out of the repository")),
+            (true, "private", Some("git ignores it")),
+            (true, "shared/clients", None),
+            (true, "", None),
+            (false, "shared/clients", None),
+            (
+                false,
+                "../outside",
+                Some("the project has no `.git`, so its root is not known"),
+            ),
+        ] {
+            let tree = Tree::new();
+            if git {
+                tree.write("p/.git/HEAD", "");
+            }
+            for folder in ["outside", "p/private", "p/shared/clients"] {
+                tree.write(&format!("{folder}/javascript/state.js"), "");
+            }
+            if target.is_empty() {
+                // The folder itself: also when git ignores it.
+                tree.write("p/worker-clients/javascript/state.js", "");
+            } else {
+                link(target, tree.path("p/worker-clients")).expect("link");
+            }
+            tree.write("p/.gitignore", "private/\nworker-clients/\n");
+            let library = library_at(&tree.path("p")).expect("a library");
+            match (gate(&library), why) {
+                (Ok(_), None) => assert_eq!(files(&library).expect("files").1.len(), 1),
+                (Err(error), Some(why)) => {
+                    assert!(error.to_string().ends_with(&format!(": {why}.")), "{error}");
+                    assert!(files(&library).is_err(), "{target}");
+                }
+                (found, _) => panic!("{target}: {found:?}"),
+            }
+        }
     }
 }

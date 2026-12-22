@@ -36,11 +36,12 @@ use iii_sandbox_contract::NetworkMode;
 
 use super::build::{self, Arch, BuildErrorKind, Built, Coverage, Host, Kind, Log, Plan, Request};
 use super::error::FxError;
+use super::gate::{Archive, Gate, Payload, has_config, read_config};
 use super::includes::Refused;
 use super::report::Progress;
-use super::source::Symlink;
+use super::source::{Symlink, toml_table};
 use super::stack::Stack;
-use super::vm::{Content, STATE, Size, Vm, archive_with_links, quote};
+use super::vm::{STATE, Size, Vm, quote};
 
 /// The Rust of a worker with no toolchain file.
 pub const DEFAULT_RUST: &str = "1.97.1";
@@ -205,13 +206,13 @@ fn has_image(channel: &str) -> bool {
 
 /// The toolchain file that rustup reads for `folder`: the first folder from
 /// it up with `rust-toolchain` or `rust-toolchain.toml`. With both, rustup
-/// reads `rust-toolchain`.
+/// reads `rust-toolchain`. Not a link that the upload leaves out.
 pub fn toolchain_file(folder: &Path) -> Option<PathBuf> {
     folder.ancestors().find_map(|dir| {
         ["rust-toolchain", "rust-toolchain.toml"]
             .iter()
             .map(|name| dir.join(name))
-            .find(|file| file.is_file())
+            .find(|file| has_config(folder, file))
     })
 }
 
@@ -226,9 +227,7 @@ pub fn channel_of(file: &Path, text: &str) -> Result<Option<String>, String> {
     if legacy && !trimmed.is_empty() && trimmed.lines().count() == 1 && !trimmed.contains('[') {
         return Ok(Some(trimmed.to_string()));
     }
-    let table: toml::Table = text
-        .parse()
-        .map_err(|error| format!("{} is not TOML: {error}", file.display()))?;
+    let table = toml_table(file, text)?;
     Ok(table
         .get("toolchain")
         .and_then(|toolchain| toolchain.get("channel"))
@@ -241,7 +240,7 @@ pub fn rust_image(folder: &Path) -> Result<RustImage, FxError> {
     let Some(file) = toolchain_file(folder) else {
         return Ok(RustImage::of(None));
     };
-    let text = std::fs::read_to_string(&file)
+    let text = read_config(folder, &file)
         .map_err(|error| FxError::bad(format!("cannot read {}: {error}", file.display())))?;
     let channel = channel_of(&file, &text).map_err(FxError::bad)?;
     Ok(RustImage::of(channel.as_deref()))
@@ -444,8 +443,8 @@ pub struct Job {
     /// The links of the host on the way to them: the name in the archive,
     /// then the target ([`link_target`]).
     pub links: Vec<(String, String)>,
-    /// The real file of each one of `closure` that is a link.
-    pub real: BTreeMap<PathBuf, PathBuf>,
+    /// What may go to the VM: each one of `closure`.
+    pub gate: Gate,
     /// The included files that the closure leaves out.
     pub refused: Vec<Refused>,
 }
@@ -482,7 +481,7 @@ impl Job {
             plan,
             image,
             closure: closure.files,
-            real: closure.real,
+            gate: closure.gate,
             links,
             refused: closure.refused,
         })
@@ -576,9 +575,8 @@ async fn build_group(
         }
         vm.policy(stack, NetworkMode::Allow, Vec::new(), Vec::new())
             .await?;
-        let group_jobs: Vec<&Job> = group.iter().map(|&index| &jobs[index]).collect();
-        let (names, links) = upload_of(&group_jobs);
-        let bytes = tokio::task::spawn_blocking(move || archive_with_links(&names, &links))
+        let group_jobs: Vec<Job> = group.iter().map(|&index| jobs[index].clone()).collect();
+        let bytes = tokio::task::spawn_blocking(move || upload_of(&group_jobs))
             .await
             .map_err(|error| FxError::bad(format!("the archive stopped: {error}")))?
             .map_err(|error| FxError::bad(format!("the files of the build: {error}")))?;
@@ -614,27 +612,21 @@ async fn build_group(
     Ok(built)
 }
 
-/// The archive of the upload of `jobs`: each file with its name, and each link.
-type Upload = (Vec<(PathBuf, String)>, Vec<(String, String)>);
-
-fn upload_of(jobs: &[&Job]) -> Upload {
-    let files: BTreeMap<&PathBuf, &PathBuf> = jobs
+/// The archive of the upload of `jobs`: each file and each link at its host path.
+fn upload_of(jobs: &[Job]) -> std::io::Result<Payload> {
+    let files: BTreeMap<&PathBuf, &Gate> = jobs
         .iter()
-        .flat_map(|job| {
-            job.closure
-                .iter()
-                .map(|file| (file, job.real.get(file).unwrap_or(file)))
-        })
+        .flat_map(|job| job.closure.iter().map(|file| (file, &job.gate)))
         .collect();
-    let names = files
-        .into_iter()
-        .map(|(file, real)| (real.clone(), archive_name(file)))
-        .collect();
-    let links: BTreeSet<(String, String)> = jobs
-        .iter()
-        .flat_map(|job| job.links.iter().cloned())
-        .collect();
-    (names, links.into_iter().collect())
+    let links: BTreeSet<&(String, String)> = jobs.iter().flat_map(|job| &job.links).collect();
+    let mut archive = Archive::new();
+    for (file, gate) in files {
+        archive.add(&archive_name(file), gate.open(file)?)?;
+    }
+    for (name, target) in links {
+        archive.link(name, target)?;
+    }
+    archive.finish()
 }
 
 /// Builds one worker in the builder VM `vm`.
@@ -653,7 +645,7 @@ async fn build_one(
         vm.write(
             stack,
             &text(&guest_join(dir, file.name)),
-            Content::Text(file.content.to_string()),
+            Payload::made(file.content),
         )
         .await?;
     }
@@ -661,7 +653,7 @@ async fn build_one(
     vm.write(
         stack,
         &text(&script),
-        Content::Text(build_script(plan, env)),
+        Payload::made(build_script(plan, env)),
     )
     .await?;
     let run = format!("build-{name}");
@@ -765,10 +757,12 @@ async fn build_one(
             .cloned()
             .collect(),
     });
-    let real = std::fs::canonicalize(&binary).unwrap_or_else(|_| binary.clone());
+    let mut gate = job.gate.clone();
+    gate.pass_own(&plan.build, &binary)
+        .map_err(|why| failed(format!("{}: {why}.", binary.display())))?;
     Ok(Built {
         kind: Kind::Rust,
-        real: BTreeMap::from([(binary.clone(), real)]),
+        gate,
         refused: Vec::new(),
         root: plan.build.clone(),
         files: vec![binary.clone()],
@@ -972,8 +966,9 @@ mod tests {
             ..request("w", false)
         };
         let job = Job::new(host(), request, &repo.join("check")).expect("a job");
-        let (names, links) = upload_of(&[&job]);
-        let bytes = archive_with_links(&names, &links).expect("archive");
+        let bytes = upload_of(std::slice::from_ref(&job))
+            .expect("archive")
+            .bytes();
         let mut text = Vec::new();
         flate2::read::GzDecoder::new(bytes.as_slice())
             .read_to_end(&mut text)
@@ -1178,6 +1173,221 @@ mod tests {
         for text in ["SHARED-A", "SHARED-B", "TRACKED-T", "TRACKED-MD"] {
             assert!(bytes.contains(text), "{text}");
         }
+    }
+
+    /// The config of the parent repository of a submodule, and one above each repository.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_above_the_repository_of_the_worker_has_the_rule_of_its_own_place() {
+        let out = "it is out of the repository";
+        for (at, target, error) in [
+            (".cargo/config.toml", "../../outside/secret.rs", true),
+            ("rust-toolchain", "../outside/secret.rs", true),
+            (".cargo", "../outside/cargo", true),
+            // Of the person who runs the check, or of an archive with no `.git`: no ERROR.
+            ("../.cargo/config.toml", "../outside/secret.rs", false),
+            ("../rust-toolchain.toml", "outside/secret.rs", false),
+        ] {
+            let (_dir, repo) = repository("fn main() {}\n");
+            std::fs::remove_file(repo.join("w/.env")).expect("remove");
+            write(&repo, "w/.git", "gitdir: ../.git/modules/w\n");
+            write(&repo, "../outside/cargo/config.toml", "TOP-SECRET");
+            write(
+                &repo,
+                "config/tools.toml",
+                "[toolchain]\nchannel = \"1.96.0\"\n",
+            );
+            link("config/tools.toml", repo.join("rust-toolchain.toml")).expect("link");
+            let link_at = super::super::source::lexical(&repo.join(at));
+            std::fs::create_dir_all(link_at.parent().expect("a parent")).expect("mkdir");
+            link(target, link_at).expect("link");
+            let (bytes, errors) = uploaded(&repo);
+            assert!(!bytes.contains("TOP-SECRET"), "{at}");
+            // A link in the parent repository is of the project.
+            assert!(bytes.contains("1.96.0"), "{at}");
+            assert_eq!(rust_image(&repo.join("w")).expect("image").tag, "1.96.0");
+            let whys: Vec<&str> = errors.iter().map(|(_, why)| why.as_str()).collect();
+            assert_eq!(whys, if error { vec![out] } else { vec![] }, "{at}");
+        }
+    }
+
+    /// Each folder of a workspace goes to the VM as it is: it must be of the project.
+    #[cfg(unix)]
+    #[test]
+    fn a_workspace_out_of_the_repository_is_an_error_and_not_in_the_upload() {
+        let w = "[package]\nname = \"w\"\n";
+        let depends = "[dependencies]\nm = { path = \"../../outside/m\" }\n";
+        let root = |members: &str| format!("[workspace]\nmembers = [\"w\", {members}]\n");
+        for (root, w, left_out) in [
+            (root("\"../outside/m\""), w.to_string(), "../outside/m"),
+            // Also when it is a path dependency.
+            (
+                root("\"../outside/m\""),
+                format!("{w}{depends}"),
+                "../outside/m",
+            ),
+            (root("\"../outside/*\""), w.to_string(), "../outside/m"),
+            (root("\"linked/*\""), w.to_string(), "../outside/m"),
+            (
+                String::new(),
+                format!("{w}workspace = \"../../outside\"\n"),
+                "../outside",
+            ),
+        ] {
+            let (_dir, repo) = repository("fn main() {}\n");
+            std::fs::remove_file(repo.join("w/.env")).expect("remove");
+            if !root.is_empty() {
+                write(&repo, "Cargo.toml", &root);
+            }
+            write(&repo, "w/Cargo.toml", &w);
+            write(&repo, "../outside/Cargo.toml", "[workspace] # TOP-SECRET\n");
+            write(
+                &repo,
+                "../outside/m/Cargo.toml",
+                "[package]\nname = \"m\"\n",
+            );
+            write(&repo, "../outside/m/src/lib.rs", "TOP-SECRET");
+            write(&repo, "../outside/m/.env", "TOP-SECRET");
+            link("../outside", repo.join("linked")).expect("link");
+            write(&repo, ".gitignore", ".env\nprivate/\n");
+            std::fs::remove_file(repo.join("private/key.rs")).expect("remove");
+            let (bytes, errors) = uploaded(&repo);
+            let case = format!("{root}{w}");
+            assert!(!bytes.contains("TOP-SECRET"), "{case}");
+            let out = "it is out of the repository".to_string();
+            assert!(
+                errors.contains(&(left_out.to_string(), out)),
+                "{case}: {errors:?}"
+            );
+        }
+    }
+
+    /// The folder of the workspace goes to the VM, with the other workers in it.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_of_the_workspace_that_git_ignores_is_not_in_the_upload() {
+        let (_dir, repo) = repository("fn main() {}\n");
+        write(&repo, ".gitignore", ".env\nprivate/\ndist/\n");
+        write(
+            &repo,
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"w\", \"other\"]\n",
+        );
+        write(&repo, "other/Cargo.toml", "[package]\nname = \"other\"\n");
+        write(&repo, "other/.env", "TOP-SECRET");
+        write(&repo, "private/key.pem", "TOP-SECRET");
+        write(&repo, "w/ui/dist/index.html", "BUILT");
+        std::fs::remove_file(repo.join("private/key.rs")).expect("remove");
+        let (bytes, errors) = uploaded(&repo);
+        assert!(!bytes.contains("TOP-SECRET"));
+        assert!(bytes.contains("BUILT") && bytes.contains("SHARED-A"));
+        assert_eq!(errors, []);
+    }
+
+    /// A workspace above that excludes the worker, as the parent of a submodule does, is not
+    /// the one of its build.
+    #[test]
+    fn a_workspace_above_that_excludes_the_worker_is_not_in_the_upload() {
+        let dir = tree();
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        for (name, text) in [
+            ("repo/.git/HEAD", ""),
+            ("repo/Cargo.toml", "[workspace]\nexclude = [\"w\"]\n"),
+            ("repo/other.txt", "OTHER"),
+            ("repo/w/.git/HEAD", ""),
+            ("repo/w/Cargo.toml", "[package]\nname = \"w\"\n"),
+            ("repo/w/src/main.rs", "fn main() {}\n"),
+        ] {
+            write(&root, name, text);
+        }
+        let folder = root.join("repo/w");
+        let closure = super::super::source::build_closure(&folder, None).expect("closure");
+        assert_eq!(closure.refused, []);
+        assert!(closure.files.iter().all(|file| file.starts_with(&folder)));
+    }
+
+    /// A parser quotes the line of its error: a secret behind a link is not read.
+    #[cfg(unix)]
+    #[test]
+    fn an_error_of_a_manifest_does_not_quote_a_file_out_of_the_project() {
+        for (at, target) in [
+            ("w/Cargo.toml", "../../outside/secret.rs"),
+            ("Cargo.toml", "../outside/secret.rs"),
+            ("w/rust-toolchain.toml", "../../outside/secret.rs"),
+            ("rust-toolchain.toml", ".env"),
+        ] {
+            let (_dir, repo) = repository("fn main() {}\n");
+            let _ = std::fs::remove_file(repo.join(at));
+            link(target, repo.join(at)).expect("link");
+            let request = Request {
+                folder: repo.join("w"),
+                ..request("w", false)
+            };
+            match Job::new(host(), request, &repo.join("check")) {
+                Ok(job) => assert!(job.refused.iter().any(|one| one.error), "{at}"),
+                Err(error) => {
+                    let text = error.to_string();
+                    assert!(text.contains("not of the project"), "{at}: {text}");
+                    assert!(!text.contains("TOP-SECRET"), "{at}: {text}");
+                }
+            }
+        }
+        // A file of the project: the line, and not its text.
+        let (_dir, repo) = repository("fn main() {}\n");
+        for name in ["Cargo.toml", "rust-toolchain.toml"] {
+            write(
+                &repo,
+                &format!("w/{name}"),
+                "[package]\nTOKEN: TOP-SECRET\n",
+            );
+            let folder = repo.join("w");
+            let error = match name {
+                "Cargo.toml" => super::super::source::build_closure(&folder, None).err(),
+                _ => rust_image(&folder).err(),
+            };
+            let text = error.expect("an error").to_string();
+            assert!(
+                text.contains(&format!("{name} is not TOML: line 2: ")),
+                "{text}"
+            );
+            assert!(
+                !text.contains("TOP-SECRET") && !text.contains("TOKEN"),
+                "{text}"
+            );
+        }
+    }
+
+    /// The links that the tools of a person make: they are not in the upload, and no ERROR.
+    #[cfg(unix)]
+    #[test]
+    fn the_links_of_the_tools_of_a_rust_worker_are_no_error() {
+        let (_dir, repo) = repository("fn main() {}\n");
+        std::fs::remove_file(repo.join("w/.env")).expect("remove");
+        write(
+            &repo,
+            ".gitignore",
+            "private/\n.env\n.pre-commit-config.yaml\n",
+        );
+        write(&repo, "w/venv/pyvenv.cfg", "home = /usr/bin\n");
+        std::fs::create_dir_all(repo.join("w/venv/bin")).expect("mkdir");
+        for (at, target) in [
+            ("w/.env", "../../outside/secret.rs"),
+            ("w/.pre-commit-config.yaml", "../../outside/secret.rs"),
+            ("w/venv/bin/python3", "../../../../outside/secret.rs"),
+            ("w/venv/bin/python", "python3"),
+        ] {
+            link(target, repo.join(at)).expect("link");
+        }
+        let (bytes, errors) = uploaded(&repo);
+        assert!(!bytes.contains("TOP-SECRET"));
+        assert_eq!(errors, []);
+        // A build that reads one of them says why it is not there.
+        let folder = repo.join("w");
+        let closure = super::super::source::build_closure(&folder, None).expect("closure");
+        assert_eq!(
+            left_out("couldn't read `w/.env`", &closure.refused),
+            " The upload does not have `.env`: it is out of the repository."
+        );
     }
 
     /// With no `.git`, the check does not know what is of the project.
@@ -1484,12 +1694,14 @@ Symbol table '.dynsym' contains 8 entries:
         let root = std::fs::canonicalize(dir.path()).expect("canonical");
         std::fs::create_dir_all(root.join("ws/real/m")).expect("mkdir");
         std::fs::write(root.join("ws/real/m/Cargo.toml"), "m").expect("write");
-        let names = vec![(
-            root.join("ws/real/m/Cargo.toml"),
-            "h/ws/real/m/Cargo.toml".to_string(),
-        )];
-        let links = vec![("h/ws/alias".to_string(), "real/m".to_string())];
-        let bytes = archive_with_links(&names, &links).expect("archive");
+        let mut gate = Gate::of(&root).expect("a gate");
+        let file = root.join("ws/real/m/Cargo.toml");
+        gate.pass(&root, &file).expect("passed");
+        let file = gate.open(&file).expect("open");
+        let mut archive = Archive::new();
+        archive.add("h/ws/real/m/Cargo.toml", file).expect("add");
+        archive.link("h/ws/alias", "real/m").expect("link");
+        let bytes = archive.finish().expect("archive").bytes();
         let out = root.join("vm");
         std::fs::create_dir_all(&out).expect("mkdir");
         std::fs::write(root.join("a.tar.gz"), bytes).expect("write");
@@ -1774,7 +1986,7 @@ Symbol table '.dynsym' contains 8 entries:
             plan: plan_of(&request(name, false)),
             image: RustImage::of(Some(tag)),
             closure: Vec::new(),
-            real: BTreeMap::new(),
+            gate: Gate::default(),
             links: Vec::new(),
             refused: Vec::new(),
         };

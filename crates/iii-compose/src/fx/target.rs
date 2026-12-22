@@ -28,6 +28,7 @@ use regex::Regex;
 
 use super::clients::{self, Library};
 use super::error::FxError;
+use super::gate::read_text;
 use super::generate::text::{id_of, public_functions};
 use super::json::{Json, Obj, py_str};
 use super::mocks::{Destination, Kind, check_mock, destinations};
@@ -201,7 +202,7 @@ fn read_dependencies(folder: &Path) -> Result<Vec<String>, FxError> {
 }
 
 fn manifest_yaml(path: &Path) -> Result<Option<serde_yaml::Value>, FxError> {
-    let text = match fs::read_to_string(path) {
+    let text = match read_text(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(bad(format!("cannot read {}: {error}", path.display()))),
@@ -770,7 +771,7 @@ pub struct Cases {
 /// The `cases.json` in the worker folder.
 pub fn read_cases(folder: &Path, name: &str) -> Result<Cases, FxError> {
     let path = folder.join(CASES_FILE);
-    let text = match fs::read_to_string(&path) {
+    let text = match read_text(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(bad(format!(
@@ -1025,7 +1026,7 @@ impl Target {
                     None => continue,
                 },
             };
-            let text = match fs::read_to_string(&file) {
+            let text = match read_text(&file) {
                 Ok(text) => text,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => {
@@ -1058,7 +1059,7 @@ impl Target {
         });
         for (name, folder) in self.containers.iter().cloned().chain(packaged) {
             let file = folder.join(INTERFACE_FILE);
-            let text = match fs::read_to_string(&file) {
+            let text = match read_text(&file) {
                 Ok(text) => text,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => {
@@ -1397,6 +1398,42 @@ mod tests {
     // ---- the folder
 
     #[cfg(unix)]
+    /// A parser quotes the text of its error: a file out of the project is not read.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_project_is_not_read() {
+        for name in [MANIFEST_FILE, CASES_FILE, INTERFACE_FILE] {
+            let tree = Tree::new();
+            tree.write(".git/HEAD", "")
+                .write("w/iii.worker.yaml", "name: w\nlanguage: python\n")
+                .write("w/cases.json", "{\"cases\": []}")
+                .write("shared/iii.worker.yaml", "name: shared\n")
+                .write("shared/cases.json", "{\"cases\": []}")
+                .write("shared/interface.json", "{}")
+                .write("env", "- TOP-SECRET: [");
+            fs::rename(tree.path("env"), tree.path(".env")).expect("rename");
+            let folder = tree.path("w");
+            let read = |target: &str| {
+                let _ = fs::remove_file(folder.join(name));
+                std::os::unix::fs::symlink(target, folder.join(name)).expect("link");
+                match name {
+                    MANIFEST_FILE => read_manifest(&folder).map(drop),
+                    CASES_FILE => read_cases(&folder, "w").map(drop),
+                    _ => read_text(&folder.join(name)).map(drop).map_err(bad_io),
+                }
+            };
+            read(&format!("../shared/{name}")).expect("a file of the project");
+            let error = refused(read("../.env"));
+            assert!(error.contains("not of the project"), "{error}");
+            assert!(!error.contains("TOP-SECRET"), "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    fn bad_io(error: std::io::Error) -> FxError {
+        bad(error.to_string())
+    }
+
     #[test]
     fn a_relative_path_is_under_the_base() {
         assert_eq!(

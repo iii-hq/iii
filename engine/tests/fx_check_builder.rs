@@ -204,6 +204,8 @@ fn linked_workspace(root: &Path) -> PathBuf {
     write(
         root,
         &[
+            // Its links and its members leave their folders: they must be of one repository.
+            (".git/HEAD", ""),
             (
                 "lws/Cargo.toml",
                 &format!(
