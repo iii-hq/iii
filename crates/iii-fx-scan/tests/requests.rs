@@ -785,7 +785,15 @@ fn python_client_can_be_a_module() {
             "from subprocess import call\ndef run(p):\n    return call(p.command)",
             "",
         ),
-        ("import mock\ndef run(p):\n    return mock.call(p.name)", ""),
+        // A module `mock` can have a client: only `unittest.mock` is surely another one.
+        (
+            "from mock import client\ndef run(p):\n    return client.call({\"function_id\": \"db::a\"})",
+            "db::a",
+        ),
+        (
+            "import mock\ndef run(p):\n    return mock.call(p.name)",
+            "?",
+        ),
         // The class around has its own `call`.
         (
             "class Tool:\n    def call(self, name):\n        return name\n\
@@ -1479,4 +1487,130 @@ fn a_name_of_another_language_is_another_function() {
               func main() { client.RegisterFunction(\"w::run\", run) }\n";
     let page = "const page = { call: (request) => iii.call(request) }\npage.call({ function_id: 'db::page' })\n";
     assert_eq!(called(&[("main.go", go), ("page.js", page)]), "");
+}
+
+/// The default import of a package is not the default export of a file of the worker, and
+/// `import { get as g }` of one is not its function `get`.
+#[test]
+fn a_function_of_a_package_is_no_function_of_the_worker() {
+    let js = "export default async function wipe(p) { return iii.call({ function_id: 'db::a' }) }\n\
+              export async function get(p) { return wipe(p) }\n";
+    let cjs = "async function wipe(p) { return iii.call({ function_id: 'db::a' }) }\nmodule.exports = wipe\n";
+    let py = "def get(p):\n    return iii.call({'function_id': 'db::a'})\n";
+    let run = |import: &str, name: &str| {
+        format!("{import}\niii.registerFunction('w::run', async (p) => {name}(p))\n")
+    };
+    let py_run = |import: &str, name: &str| {
+        format!(
+            "{import}\ndef run(p):\n    return {name}(p)\niii.register_function('w::run', run)\n"
+        )
+    };
+    let registry = r#"{ "name": "w", "dependencies": { "dayjs": "^1.11.0" } }"#;
+    let local = r#"{ "name": "w", "dependencies": { "dayjs": "file:./lib" } }"#;
+    let paths = r#"{ "compilerOptions": { "paths": { "dayjs": ["./lib/clock.ts"] } } }"#;
+    let dayjs = run("import dayjs from 'dayjs'", "dayjs");
+    let cases: Vec<(Vec<(&str, &str)>, &str)> = vec![
+        (vec![("lib/a.ts", js), ("w.ts", &dayjs)], ""),
+        (
+            vec![
+                ("lib/a.ts", js),
+                ("w.ts", &dayjs),
+                ("package.json", registry),
+            ],
+            "",
+        ),
+        // A setting can give the name to a file of the worker.
+        (
+            vec![("lib/a.ts", js), ("w.ts", &dayjs), ("package.json", local)],
+            "db::a",
+        ),
+        (
+            vec![
+                ("lib/clock.ts", js),
+                ("w.ts", &dayjs),
+                ("package.json", registry),
+                ("tsconfig.json", paths),
+            ],
+            "db::a",
+        ),
+        (vec![("src/dayjs.ts", js), ("w.ts", &dayjs)], "db::a"),
+        // The package is not in the manifest.
+        (
+            vec![
+                ("lib/a.ts", js),
+                ("w.ts", &dayjs),
+                ("package.json", r#"{ "name": "w" }"#),
+            ],
+            "db::a",
+        ),
+    ];
+    for (files, expected) in cases {
+        assert_eq!(called(&files), expected, "{files:?}");
+    }
+    let imports = [
+        (
+            "a.ts",
+            js,
+            run("import { get as g } from 'lodash'", "g"),
+            "",
+        ),
+        (
+            "a.ts",
+            js,
+            run("import { get as g } from './a'", "g"),
+            "db::a",
+        ),
+        ("a.js", cjs, run("const f = require('node-fetch')", "f"), ""),
+        ("a.js", cjs, run("const f = require('./a')", "f"), "db::a"),
+        ("a.py", py, py_run("from toolz import get as g", "g"), ""),
+        ("a.py", py, py_run("from a import get as g", "g"), "db::a"),
+        (
+            "lib/a.py",
+            py,
+            py_run("from lib.a import get as g", "g"),
+            "db::a",
+        ),
+    ];
+    for (file, code, run, expected) in &imports {
+        let index = format!("w.{}", file.rsplit('.').next().expect("a suffix"));
+        assert_eq!(called(&[(file, code), (&index, run)]), *expected, "{run}");
+    }
+    // The method of the client comes from a package too.
+    let call = "import { call as send } from 'iii-sdk'\n\
+                iii.registerFunction('w::run', async () => send({ function_id: 'db::a' }))\n";
+    let py_call = "from iii import call as send\ndef run(p):\n    \
+                   return send({'function_id': 'db::a'})\niii.register_function('w::run', run)\n";
+    assert_eq!(called(&[("w.ts", call)]), "db::a");
+    assert_eq!(called(&[("w.py", py_call)]), "db::a");
+}
+
+/// A class that extends the one of the call can have its own `call`, also in another file.
+#[test]
+fn the_method_of_a_subclass_can_change_the_request() {
+    let base = "export class A {\n  call(r) { log(r.function_id) }\n\
+                  go() { const r = { function_id: 'db::a' }; this.call(r); return iii.call(r) }\n}\n";
+    let sub = "class B extends A { call(r) { r.function_id = 'db::b' } }\n\
+               const b = new B()\niii.registerFunction('w::run', async () => b.go())\n";
+    let import = format!("import {{ A }} from './base'\n{sub}");
+    assert_eq!(called(&[("w.ts", &format!("{base}{sub}"))]), "?");
+    assert_eq!(called(&[("base.ts", base), ("w.ts", &import)]), "?");
+    let of_super = "class B extends A {\n  call(r) {}\n  \
+                    go() { const r = { function_id: 'db::a' }; super.call(r); return iii.call(r) }\n}\n\
+                    iii.registerFunction('w::run', async () => new B().go())\n";
+    let changes = "export class A { call(r) { r.function_id = 'db::b' } }\n";
+    let import = format!("import {{ A }} from './base'\n{of_super}");
+    assert_eq!(
+        called(&[("base.ts", changes), ("w.ts", &import)]),
+        "? db::a"
+    );
+    let py = |object: &str| {
+        format!(
+            "class A:\n    def call(self, r): print(r)\n    def go(self):\n        \
+             r = {{'function_id': 'db::a'}}\n        {object}.call(r)\n        return iii.call(r)\n\
+             class B(A):\n    def call(self, r): r['function_id'] = 'db::b'\n\
+             b = B()\ndef run(p):\n    return b.go()\niii.register_function('w::run', run)\n"
+        )
+    };
+    assert_eq!(called(&[("w.py", &py("self"))]), "?");
+    assert_eq!(called(&[("w.py", &py("super()"))]), "? db::a");
 }

@@ -14,7 +14,7 @@ use regex::Regex;
 
 use super::scopes::{Declared, Origins, Own, Scopes, Uses};
 use super::{
-    Asked, Bound, Lang, Loads, Part, REQUEST_STEPS, Site, TypeDefinition, bound, fn_id, is_field,
+    Asked, Bound, Lang, Part, REQUEST_STEPS, Site, TypeDefinition, bound, fn_id, is_field,
     walk_down,
 };
 use crate::Bindings;
@@ -104,7 +104,7 @@ fn is_client_call<'a>(scopes: &Scopes<'a>, function: N<'a>) -> bool {
         Part::Unknown(name) => name.is_some_and(|name| called(&name.text())),
         Part::Name(_) | Part::Maker(_) => false,
     };
-    parts(function).iter().any(|part| match part {
+    parts(scopes, function).iter().any(|part| match part {
         Part::Name(name) => origins(scopes, *name).iter().any(is_call),
         part => is_call(part),
     })
@@ -112,7 +112,7 @@ fn is_client_call<'a>(scopes: &Scopes<'a>, function: N<'a>) -> bool {
 
 /// The parts of an expression that can be its value, and the functions that a call in it
 /// gets, as `save` of `debounce(save)`: its result can call them.
-pub(super) fn parts(value: N) -> Vec<Part> {
+pub(super) fn parts<'a>(scopes: &Scopes<'a>, value: N<'a>) -> Vec<Part<'a>> {
     let mut out = Vec::new();
     let mut todo = vec![value];
     while let Some(value) = todo.pop() {
@@ -135,7 +135,9 @@ pub(super) fn parts(value: N) -> Vec<Part> {
             "call_expression" => {
                 let function = called(node);
                 let method = function.and_then(member).unwrap_or_default();
-                if required(Some(node)).is_some() {
+                let module = |call| string_value(Lang::JavaScript.call_args(call).first().copied());
+                let own = |module: String| scopes.own_module(Lang::JavaScript, &module);
+                if required(Some(node)).is_some_and(|call| module(call).is_none_or(own)) {
                     out.push(Part::Member("exports".to_string(), None));
                 }
                 // A promise: no function, but `await` gives its value.
@@ -201,7 +203,7 @@ fn values_of<'a>(scopes: &Scopes<'a>, name: N<'a>) -> Vec<Part<'a>> {
     }
     for bound in all {
         match bound {
-            Bound::Value(value, _) => out.extend(parts_of(value, name)),
+            Bound::Value(value, _) => out.extend(parts_of(scopes, value, name)),
             Bound::Field(key) => {
                 out.push(match key_name(key) {
                     Some(member) => Part::Member(member, None),
@@ -211,17 +213,30 @@ fn values_of<'a>(scopes: &Scopes<'a>, name: N<'a>) -> Vec<Part<'a>> {
                 let pattern = scopes.around(key).into_iter().next();
                 let with_default = pattern.map(|p| p.field("value").unwrap_or(p));
                 let default = with_default.and_then(|p| p.field("right"));
-                out.extend(default.into_iter().flat_map(|value| parts_of(value, name)));
+                out.extend(
+                    default
+                        .into_iter()
+                        .flat_map(|value| parts_of(scopes, value, name)),
+                );
             }
             Bound::Parameter(parameter) => {
                 out.push(Part::Passed(name));
                 let default = parameter.field("right").or(parameter.field("value"));
-                out.extend(default.into_iter().flat_map(|value| parts_of(value, name)));
+                out.extend(
+                    default
+                        .into_iter()
+                        .flat_map(|value| parts_of(scopes, value, name)),
+                );
             }
             Bound::Other => out.push(unknown.clone()),
             Bound::Outside => {
                 out.push(unknown.clone());
-                for (_, original) in imported(scopes, &written).into_iter().flatten() {
+                for (module, original) in imported(scopes, &written).into_iter().flatten() {
+                    // `import { call as send } from 'iii-sdk'` is the client.
+                    let client = CALLS.contains(&original.as_str());
+                    if !client && !scopes.own_module(Lang::JavaScript, module) {
+                        continue;
+                    }
                     out.push(Part::Member(original.clone(), None));
                     // The default import of a CommonJS file is its `module.exports`.
                     if original == "default" {
@@ -235,11 +250,13 @@ fn values_of<'a>(scopes: &Scopes<'a>, name: N<'a>) -> Vec<Part<'a>> {
 }
 
 /// The parts of the value `value` of the name `name`.
-fn parts_of<'a>(value: N<'a>, name: N<'a>) -> impl Iterator<Item = Part<'a>> {
-    parts(value).into_iter().map(move |part| match part {
-        Part::Unknown(_) => Part::Unknown(Some(name)),
-        part => part,
-    })
+fn parts_of<'a>(scopes: &Scopes<'a>, value: N<'a>, name: N<'a>) -> impl Iterator<Item = Part<'a>> {
+    parts(scopes, value)
+        .into_iter()
+        .map(move |part| match part {
+            Part::Unknown(_) => Part::Unknown(Some(name)),
+            part => part,
+        })
 }
 
 /// The code only reads the name as data, or declares it: `current.result`, `p === q`. It does
@@ -474,6 +491,11 @@ fn own_method<'a>(scopes: &Scopes<'a>, function: N<'a>) -> Option<Own<'a>> {
 /// The function of a call only reads the object of its first argument: it is the client, or
 /// a method of the file that does no more.
 fn call_reads<'a>(scopes: &Scopes<'a>, function: N<'a>) -> bool {
+    // `this.call(r)`: a class of another file can extend this one, and change the request.
+    let object = function.field("object").map(inside);
+    if object.is_some_and(|object| object.is(&["this", "super"])) {
+        return false;
+    }
     let Some(own) = own_method(scopes, function) else {
         return true;
     };
@@ -956,45 +978,6 @@ pub(super) fn exports(scopes: &Scopes, name: &str) -> Vec<(Option<String>, Strin
     from.cloned().unwrap_or_default()
 }
 
-/// The names that the top of the file declares.
-pub(super) fn top_names(scopes: &Scopes) -> Vec<String> {
-    let mut out = HashSet::new();
-    for part in scopes.root.named() {
-        declared(part.field("declaration").unwrap_or(part), &mut out);
-    }
-    out.into_iter().collect()
-}
-
-/// The files that `node` loads, into `out`.
-pub(super) fn loads(node: N, out: &mut Loads) {
-    match node.kind() {
-        // `import x = require('./x')`
-        "import_statement" | "export_statement" | "import_require_clause" => {
-            out.modules.extend(string_value(node.field("source")));
-        }
-        // `await import(path)`, `require('./x')`, `new Worker(new URL('./x.js', import.meta.url))`
-        "call_expression" | "new_expression" => {
-            let function = node.field("function").or(node.field("constructor"));
-            let name = match function {
-                Some(function) if function.kind() == "import" => "import".to_string(),
-                Some(function) if function.kind() == "identifier" => function.text(),
-                Some(function) => member(function).unwrap_or_default(),
-                None => return,
-            };
-            // `import.meta.glob('./handlers/*.js')`, `require.context('./handlers')`
-            let object = function.and_then(|function| function.field("object"));
-            let loader = |object: N| ["import.meta", "require"].contains(&object.text().as_str());
-            out.any |= ["glob", "globEager", "context"].contains(&name.as_str())
-                && object.is_some_and(loader);
-            let path = ["Worker", "fork", "importScripts"].contains(&name.as_str());
-            if path || ["import", "require"].contains(&name.as_str()) {
-                out.call(&Lang::JavaScript.call_args(node), path, string_value);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// The names of a file that it exports by another name.
 pub(super) fn local_exports(scopes: &Scopes) -> Vec<(String, String)> {
     let exports = scopes.uses(uses).exports.iter();
@@ -1028,6 +1011,7 @@ fn whole_value<'a>(scopes: &Scopes<'a>, mut node: N<'a>) -> (N<'a>, Vec<N<'a>>) 
         node = p;
         parts += 1;
     }
+    scopes.step(parts / 2);
     around.drain(..parts);
     (node, around)
 }

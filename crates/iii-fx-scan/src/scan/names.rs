@@ -198,10 +198,6 @@ impl<'a> Scanner<'a> {
                     continue;
                 }
             }
-            if !self.given.is_empty() {
-                let files = self.left_out_at(file, current).into_iter();
-                named.extend(files.map(Key::File));
-            }
             let keys = lang.held_keys(&self.scopes[file], current, Use::Reach);
             held.extend(
                 keys.into_iter()

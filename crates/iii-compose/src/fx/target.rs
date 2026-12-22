@@ -1255,10 +1255,15 @@ impl Target {
         plan.warnings = warnings;
         plan.warnings.extend(self.stale_library(reads));
         plan.warnings.extend(plan.left_out.iter().map(|file| {
+            let language = match file.ends_with(".py") || file.ends_with(".pyi") {
+                true => "Python",
+                false => "JavaScript and TypeScript",
+            };
             format!(
-                "{file}: the scan does not read this file, because it needs too much work. Each \
-                 function whose code uses it is `unknown`. Divide the file, or keep it out of \
-                 the code of the worker."
+                "{file}: the scan does not read this file, because it needs too much work. The \
+                 {language} functions of the worker and its start are `unknown`. Use a smaller \
+                 file. If no code of the worker loads it, put it in a folder that the scan does \
+                 not read, as `dist/`."
             )
         }));
         let manifest = read_manifest(&self.folder)?.unwrap_or_default();
@@ -2578,7 +2583,7 @@ mod tests {
         assert!(!text.contains("TOP-SECRET"), "{text}");
     }
 
-    /// Its function is `unknown`, and one warning names the file.
+    /// Its functions are `unknown`, and one warning names the file.
     #[test]
     fn a_file_that_needs_too_much_work_is_in_a_warning() {
         let tree = demo_project(STATE_PACKAGE);
@@ -2586,38 +2591,43 @@ mod tests {
             "orders/worker.ts",
             "iii.registerFunction('orders::get', async () => 1)\n",
         );
+        let filler = |at| format!("function f{at}(a) {{ return a.b{at} + {at} }}\n");
+        let built = (0..400).map(filler).collect::<String>();
+        tree.write("orders/built.js", &built);
         let compose = ComposeFile::load(tree.path("worker-compose.yaml")).expect("compose");
         let target = read_target("orders", &compose.base_dir, Some(&compose)).expect("orders");
         let interfaces = target.interfaces(&HashMap::new()).expect("interfaces");
         let mut reads = target.reads(&interfaces).expect("reads");
-        let scan = &mut reads.last_mut().expect("the target").scan;
-        scan.left_out = vec!["built.js".into()];
-        scan.calls.push(iii_fx_scan::Call {
-            file: "built.js".into(),
-            line: 1,
-            target: None,
-            how: "not known".into(),
-            text: String::new(),
-            functions: vec!["orders::get".into()],
-        });
+        let read = reads.last_mut().expect("the target");
+        assert!(read.scan.left_out.is_empty() && read.scan.unread.is_empty());
+        // The limit of the scan is for a file of some megabytes.
+        read.scan = iii_fx_scan::scan_with_limit(&tree.path("orders"), "orders", 30_000)
+            .expect("the scan reads orders");
         let plan = target.plan(&reads, &interfaces).expect("plan");
-        let run = super::super::run::RunResult::default();
+        let run = super::super::run::RunResult {
+            catalog: [("orders::get".to_string(), Json::Object(Obj::new()))].into(),
+            ..Default::default()
+        };
         let (list, errors, mut warnings) = super::super::list::build_list(&plan, &run);
-        assert_eq!(errors, []);
-        let entry = &list["functions"].as_obj().expect("functions")["orders::get"];
-        let entry = super::super::json::dumps(entry);
-        assert!(
-            entry.contains("an id not known") && entry.contains("built.js:1"),
-            "{entry}"
+        let errors: Vec<_> = errors.iter().map(|error| &*error.text).collect();
+        assert_eq!(
+            errors,
+            [
+                "orders::get: built.js:1: the check cannot read its code: the scan does not read \
+                 this file, because it needs too much work"
+            ]
         );
+        let list = super::super::json::dumps(&Json::Object(list));
+        assert!(list.contains("an id not known"), "{list}");
         warnings.extend(plan.warnings);
         warnings.retain(|warning| warning.contains("built.js"));
         assert_eq!(
             warnings,
             [
-                "built.js: the scan does not read this file, because it needs too much work. Each \
-                 function whose code uses it is `unknown`. Divide the file, or keep it out of the \
-                 code of the worker."
+                "built.js: the scan does not read this file, because it needs too much work. The \
+                 JavaScript and TypeScript functions of the worker and its start are `unknown`. \
+                 Use a smaller file. If no code of the worker loads it, put it in a folder that \
+                 the scan does not read, as `dist/`."
             ]
         );
     }

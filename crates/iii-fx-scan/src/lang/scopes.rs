@@ -12,7 +12,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use super::{Bound, Part};
+use super::{Bound, Lang, Packages, Part};
 use crate::tree::{N, within};
 
 /// What a name can hold (see [`Scopes::origins`]).
@@ -37,6 +37,7 @@ pub(crate) struct Scopes<'a> {
     /// By the id of a name: it can be the one of a function (see [`Scopes::functions`]).
     functions: RefCell<HashMap<usize, bool>>,
     members: OnceCell<Rc<Members>>,
+    packages: OnceCell<Rc<Packages>>,
     /// The work of the scan on the file, and on the worker.
     steps: Cell<usize>,
     work: Rc<Work>,
@@ -207,6 +208,7 @@ impl<'a> Scopes<'a> {
             reads: RefCell::new(HashMap::new()),
             functions: RefCell::new(HashMap::new()),
             members: OnceCell::new(),
+            packages: OnceCell::new(),
             steps: Cell::new(0),
             work: work.clone(),
         }
@@ -232,6 +234,16 @@ impl<'a> Scopes<'a> {
     /// Tells the file what all the files of the worker say of its members.
     pub(crate) fn tell(&self, members: &Rc<Members>) {
         let _ = self.members.set(members.clone());
+    }
+
+    /// Tells the file which modules are no code of the worker.
+    pub(crate) fn tell_packages(&self, packages: &Rc<Packages>) {
+        let _ = self.packages.set(packages.clone());
+    }
+
+    /// The module `module` can have a function of the worker.
+    pub(super) fn own_module(&self, lang: Lang, module: &str) -> bool {
+        !self.packages.get().is_some_and(|all| all.has(lang, module))
     }
 
     /// The member `name` can hold the method of the client that calls.
@@ -331,7 +343,8 @@ impl<'a> Scopes<'a> {
                 None => break,
             }
         }
-        self.step(1 + path.len() - known.min(path.len()));
+        // The copy of the path is work too: 16 nodes of it are a step.
+        self.step(1 + path.len() - known.min(path.len()) + path.len() / 16);
         path.iter().rev().copied().collect()
     }
 

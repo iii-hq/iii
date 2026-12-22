@@ -163,7 +163,9 @@ pub const OTHER_ID: &str = "another id";
 /// count and not a time, so a worker has the same result on each computer. When it is not
 /// enough, the scan leaves out the files with the most work, and starts again.
 ///
-/// The largest worker of iii needs 7 million, and one built file of 5 MB about 40 million.
+/// The largest worker of iii needs 7 million, and a built file of 1 MB to 8 MB needs 10 to 100
+/// million: the form of the code counts more than its size. The limit does not bound the
+/// memory, or the time to parse a file.
 pub const MOST_STEPS: usize = 100_000_000;
 
 /// The steps of a node that the scan visits the first time, in each of its stages.
@@ -302,7 +304,8 @@ pub struct Scan {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unread: Vec<Unread>,
     /// The files that need too much work (see [`MOST_STEPS`]): the scan does not read their
-    /// code. A function that reaches one has a call with no target.
+    /// code. Each function with a handler in the language of one is in `unread`, and the start
+    /// has a call with no target.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<String>,
 }
@@ -340,4 +343,10 @@ pub fn scan_with_modules(
     modules: &BTreeSet<PathBuf>,
 ) -> anyhow::Result<Scan> {
     scan::scan(folder, bindings, worker, modules, MOST_STEPS)
+}
+
+/// [`scan_worker`] with another limit than [`MOST_STEPS`]: for a test with a small file.
+#[doc(hidden)]
+pub fn scan_with_limit(folder: &Path, worker: &str, most_steps: usize) -> anyhow::Result<Scan> {
+    scan::scan(folder, None, Some(worker), &BTreeSet::new(), most_steps)
 }

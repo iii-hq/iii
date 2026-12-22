@@ -10,9 +10,9 @@ mod go;
 mod javascript;
 mod library;
 mod names;
+mod packages;
 mod python;
 mod scopes;
-mod values;
 
 pub(crate) use javascript::string_value;
 pub(crate) use python::imports as python_imports;
@@ -20,12 +20,12 @@ pub(crate) use python::nfkc as python_name;
 mod rust;
 pub(crate) use library::Library;
 pub(crate) use names::{Name, Renamed, Renames};
+pub(crate) use packages::Packages;
 pub(crate) use rust::{
     Piece, field_of_type, format_pieces, impl_of, impl_trait_path, impl_type, in_use,
     is_value_name, named_type, shorthand, type_name, typed_field, varied_constants,
 };
 pub(crate) use scopes::{Members, Scopes, Work, module_name, module_path};
-pub(crate) use values::{Given, Loads};
 
 use std::collections::{HashMap, HashSet};
 
@@ -69,8 +69,6 @@ pub(crate) enum Key {
     Fn(String),
     Method(String),
     Path(Option<String>, String),
-    /// A file that the scan leaves out.
-    File(usize),
 }
 
 /// What the code of a worker does that lets an object hold one of its free
@@ -579,7 +577,7 @@ impl Lang {
     /// The parts of the value `value`, and of the names in it.
     fn origins_of<'a>(self, scopes: &Scopes<'a>, value: N<'a>) -> Vec<Part<'a>> {
         let mut out = match self {
-            Lang::JavaScript => javascript::parts(value),
+            Lang::JavaScript => javascript::parts(scopes, value),
             _ => python::parts(value),
         };
         for at in 0..out.len() {
@@ -735,7 +733,7 @@ impl Lang {
     }
 
     /// The members that the files write.
-    pub(crate) fn written(files: &[(Lang, &Scopes)]) -> Members {
+    fn written(files: &[(Lang, &Scopes)]) -> Members {
         let mut out = Members::default();
         for (lang, scopes) in files {
             let uses = match lang {
@@ -755,17 +753,9 @@ impl Lang {
         out
     }
 
-    /// What the files of a worker say of its members. `more`: what the files that the scan
-    /// leaves out write.
-    pub(crate) fn members(
-        files: &[(Lang, &Scopes)],
-        shapes: &Shapes,
-        more: &[&Members],
-    ) -> Members {
+    /// What the files of a worker say of its members.
+    pub(crate) fn members(files: &[(Lang, &Scopes)], shapes: &Shapes) -> Members {
         let mut out = Lang::written(files);
-        for more in more {
-            out.written.extend(more.written.iter().cloned());
-        }
 
         let mut names: HashMap<&Key, Vec<&str>> = HashMap::new();
         for ((_, name), keys) in &shapes.others {

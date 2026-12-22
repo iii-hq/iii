@@ -12,8 +12,8 @@ use anyhow::{Result, anyhow};
 
 use super::scopes::{Declared, Origins, Own, Scopes, Uses};
 use super::{
-    Asked, Bound, Id, Lang, Loads, Param, Part, REQUEST_STEPS, Site, TypeDefinition, bound,
-    is_field, walk_down,
+    Asked, Bound, Id, Lang, Param, Part, REQUEST_STEPS, Site, TypeDefinition, bound, is_field,
+    walk_down,
 };
 use crate::Bindings;
 use crate::tree::{N, called, last_part, text, unquote, within};
@@ -66,7 +66,7 @@ pub(super) fn engine_calls<'a>(scopes: &Scopes<'a>) -> Vec<(N<'a>, Vec<Asked<'a>
 }
 
 /// The modules of Python with a `call` that is not the one of a client.
-const OTHER_CALLS: [&str; 3] = ["subprocess", "unittest", "mock"];
+const OTHER_CALLS: [&str; 2] = ["subprocess", "unittest"];
 
 /// The function of a call is `call` or another of [`CALLS`] of an object, or a
 /// name that can hold it (`send = iii.call`). Not of a module of [`OTHER_CALLS`]
@@ -185,6 +185,11 @@ fn values_of<'a>(scopes: &Scopes<'a>, name: N<'a>) -> Vec<Part<'a>> {
     };
     let imports = || {
         let from = imported(scopes, &written).into_iter().flatten();
+        // `from iii import call as send` is the client.
+        let own = |(module, original): &&(String, String)| {
+            CALLS.contains(&original.as_str()) || scopes.own_module(Lang::Python, module)
+        };
+        let from = from.filter(own);
         from.map(|(_, original)| Part::Member(original.clone(), None))
     };
     let mut out = Vec::new();
@@ -329,6 +334,11 @@ fn own_method<'a>(scopes: &Scopes<'a>, function: N<'a>) -> Option<Own<'a>> {
 /// The function of a call only reads the object of its first argument: it is the client, or
 /// a method of the file that does no more.
 fn call_reads<'a>(scopes: &Scopes<'a>, function: N<'a>) -> bool {
+    // `self.call(r)`: a class of another file can extend this one, and change the request.
+    let object = text(function.field("object"));
+    if ["self", "cls"].contains(&object.as_str()) || object.starts_with("super(") {
+        return false;
+    }
     let Some(own) = own_method(scopes, function) else {
         return true;
     };
@@ -356,61 +366,6 @@ fn written_members(target: N) -> Vec<String> {
     let parts = walk_down(target, &[]).into_iter().map(|(part, ..)| part);
     let attributes = parts.filter_map(|part| part.field("attribute"));
     attributes.map(|name| nfkc(&name.text())).collect()
-}
-
-/// The names that the top of the file binds.
-pub(super) fn top_names(scopes: &Scopes) -> Vec<String> {
-    let declared = scopes.of(scopes.root, declared_in);
-    let bound = declared.names.iter().chain(declared.bindings.keys());
-    bound.chain(&declared.shared).cloned().collect()
-}
-
-/// The code of `scope` writes `name` of another scope, or another function writes it.
-pub(super) fn shares<'a>(scopes: &Scopes<'a>, scope: N<'a>, name: &str) -> bool {
-    scopes.of(scope, declared_in).shared.contains(&nfkc(name))
-}
-
-/// `node` is a parameter, or its name. Not its default value.
-pub(super) fn names_parameter<'a>(scopes: &Scopes<'a>, node: N<'a>) -> bool {
-    const PARAMETERS: [&str; 3] = ["parameters", "lambda_parameters", "typed_parameter"];
-    let around = scopes.around(node);
-    around.first().is_some_and(|parent| {
-        parent.is(&PARAMETERS)
-            || parent.is(&["default_parameter", "typed_default_parameter"])
-                && parent.field("name").is_some_and(|name| name.same(node))
-    })
-}
-
-/// The module `name` of the package `module`: `.ids` of `from . import ids`.
-pub(super) fn module_in(module: &str, name: &str) -> String {
-    let dot = if module.ends_with('.') { "" } else { "." };
-    format!("{module}{dot}{name}")
-}
-
-/// The files that `node` loads, into `out`.
-pub(super) fn loads(node: N, out: &mut Loads) {
-    match node.kind() {
-        "import_statement" | "import_from_statement" => {
-            for (_, module, name) in import_names(node) {
-                out.modules.insert(module_in(&module, &name));
-                out.modules.insert(module);
-            }
-        }
-        "call" => {
-            let function = node.field("function");
-            let name = function
-                .and_then(|f| f.field("attribute"))
-                .or(name_of(function));
-            match text(name).as_str() {
-                "import_module" | "__import__" | "run_module" => {
-                    out.call(&Lang::Python.call_args(node), false, unquote);
-                }
-                "run_path" | "spec_from_file_location" => out.any = true,
-                _ => {}
-            }
-        }
-        _ => {}
-    }
 }
 
 /// The names that an import gives, each with its module and its name there (`*` for all of
@@ -859,6 +814,7 @@ fn whole_value<'a>(scopes: &Scopes<'a>, mut node: N<'a>) -> (N<'a>, Vec<N<'a>>) 
     if let Some(last) = parts.checked_sub(1) {
         node = around[last];
     }
+    scopes.step(parts / 2);
     around.drain(..parts);
     (node, around)
 }
