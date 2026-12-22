@@ -18,7 +18,7 @@ use iii_sandbox_contract::{ContentDigest, SealLimits, WorkerMount, sealed_engine
 use super::checks::{self, LIBRARY, MAX_LISTED, NEEDS_VM, NOT_COMPILED, Refusal};
 use super::{
     CompiledSeal, InterfaceSource, PathBase, Provenance, SealInput, compile, compile_without,
-    protect,
+    journal, protect,
 };
 use crate::config::{ComposeFile, Container, FxStale, WorkerSource};
 use crate::fx::start::{Compared, compare_bytes};
@@ -127,15 +127,22 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
         protected: &protected_text,
     };
     let mut seal = compile(&source).map_err(compile_refusal)?;
-    let absent = protect::absent_files(&seal.mounts);
+    let project = Path::new(&compose_dir);
+    let mut absent = protect::absent_files(&seal.mounts);
+    for (_, journal) in journal::to_make(&seal.mounts, project) {
+        absent.remove(&journal.host_path);
+    }
     if !absent.is_empty() {
         seal = compile_without(&source, &absent).map_err(compile_refusal)?;
     }
     checks::mount_set(&seal.mounts, &input.limits)?;
     checks::network_limits(&seal.network)?;
     checks::operator_plane(&seal.network, &seal.sources, &engine, input.listener_ports)?;
+    journal::make_missing(&seal.mounts, &seal.paths, &protected, project)?;
     protect::check_exist(&seal.mounts, &seal.paths)?;
     protect::check_grants(&seal.mounts, &protected)?;
+    seal.notes
+        .extend(journal::databases_without(&seal.mounts, &seal.paths));
     Ok(seal)
 }
 
@@ -534,6 +541,101 @@ mod tests {
         let refused = seal(&project, &[], &[]).unwrap_err();
         assert_eq!(refused.code, OPERATOR_PLANE, "{refused:?}");
         assert!(refused.reason.contains("api::f item 1"), "{refused:?}");
+    }
+
+    /// A worker that writes a database and its journal: the start makes the journal that is not
+    /// there, and never the database. With no such grant, a line of the start says it.
+    #[test]
+    fn a_start_makes_the_journal_that_the_worker_declares() {
+        let write = |name: &str, path: &str| json!({"kind": "write", "name": name, "place": {"file": path, "config": name, "default": path}});
+        let database = write("api:Db", "data/app.db");
+        let both = [
+            database.clone(),
+            write("api:Journal", "data/app.db-journal"),
+        ];
+        let start = |project: &Project| {
+            let config = json!(null);
+            seal_of_config(project, config.clone(), config)
+        };
+        let project = setup(Some(effects(json!(both))), TYPED);
+        let data = project.file.path.parent().unwrap().join("data");
+        let refused = start(&project).unwrap_err();
+        assert!(
+            refused
+                .reason
+                .starts_with("api:Db: the file \"data/app.db\", the default of"),
+            "{refused:?}"
+        );
+        assert!(!data.join("app.db-journal").exists());
+
+        std::fs::write(data.join("app.db"), "SQLite format 3\0").unwrap();
+        for _ in 0..2 {
+            let seal = start(&project).unwrap();
+            assert_eq!(seal.mounts.len(), 2);
+            assert!(seal.mounts.iter().all(|mount| !mount.read_only));
+            assert_eq!(seal.notes.iter().find_map(|note| note.notice()), None);
+            // As SQLite on the host does at the end of a transaction.
+            std::fs::remove_file(data.join("app.db-journal")).unwrap();
+        }
+        // A limit of the adapter, and an address that no seal opens.
+        let only_one = SealLimits {
+            files: Some(1),
+            ..OPEN
+        };
+        assert!(seal_with(&project, &[], &[], only_one).is_err());
+        let closed = json!({"kind": "connect", "name": "api:Server", "place": {"env": "SERVER"}});
+        let server = setup(Some(effects(json!([both[0], both[1], closed]))), TYPED);
+        let of_server = server.file.path.parent().unwrap().join("data");
+        std::fs::write(of_server.join("app.db"), "SQLite format 3\0").unwrap();
+        let env = [("SERVER", "127.0.0.1:5432")];
+        assert!(seal_with(&server, &env, &[], OPEN).is_err());
+        for data in [&data, &of_server] {
+            assert!(!data.join("app.db-journal").exists());
+        }
+
+        // Files of another folder: the adapter takes none out of the project.
+        let database_of_other = data.join("app.db").to_string_lossy().into_owned();
+        let journal_of_other = format!("{database_of_other}-journal");
+        let items = [
+            write("api:Db", &database_of_other),
+            write("api:Journal", &journal_of_other),
+        ];
+        let refused = start(&setup(Some(effects(json!(items))), TYPED)).unwrap_err();
+        assert!(refused.reason.contains("api:Journal"), "{refused:?}");
+        assert!(!Path::new(&journal_of_other).exists());
+
+        // An entry with another place too: a default file that is not there is left out, but not
+        // the journal of a database that is there.
+        let of_entry = |name: &str, field: &str, path: &str| json!({"kind": "write", "name": name, "place": {"file": path, "config": format!("dbs.*.{field}"), "default": path}});
+        let items = [
+            of_entry("api:Db", "file", "data/app.db"),
+            of_entry("api:Journal", "journal", "data/app.db-journal"),
+            json!({"kind": "connect", "name": "api:Server", "place": {"config": "dbs.*.url"}}),
+        ];
+        let config = on("{dbs: {shop: {url: 'postgres://db.example:5432/shop'}}}");
+        let project = setup(Some(effects(json!(items))), &config);
+        let data = project.file.path.parent().unwrap().join("data");
+        let seal = seal_with(&project, &[], &[], OPEN).unwrap();
+        assert_eq!((seal.mounts.len(), seal.left_out.len()), (0, 2));
+        std::fs::write(data.join("app.db"), "SQLite format 3\0").unwrap();
+        let seal = seal_with(&project, &[], &[], OPEN).unwrap();
+        assert_eq!((seal.mounts.len(), seal.left_out.len()), (2, 0));
+        assert!(data.join("app.db-journal").exists());
+
+        let project = setup(Some(effects(json!([database]))), TYPED);
+        let data = project.file.path.parent().unwrap().join("data");
+        std::fs::write(data.join("app.db"), "SQLite format 3\0").unwrap();
+        let seal = start(&project).unwrap();
+        assert_eq!(seal.mounts.len(), 1);
+        assert!(!data.join("app.db-journal").exists());
+        let [_, note] = &seal.notes[..] else {
+            panic!("{:?}", seal.notes)
+        };
+        let line = note.notice().unwrap();
+        assert!(
+            line.contains("api:Db (configuration key `api:Db`)"),
+            "{line}"
+        );
     }
 
     /// A file or a folder that does not exist yet refuses the start, and the refusal says what

@@ -286,4 +286,26 @@ pub enum SealNote {
     NotCompared,
     /// No `interface.json`: the env names whose values gave an address.
     EnvAddresses { names: Vec<String> },
+    /// The worker writes these SQLite databases, and the seal has no `-journal` file for them:
+    /// each by its effect and key, and the count of the others.
+    NoJournal { places: Vec<String>, more: usize },
+}
+
+impl SealNote {
+    /// The line that the operator reads at the start of a run, when there is one.
+    pub fn notice(&self) -> Option<String> {
+        let SealNote::NoJournal { places, more } = self else {
+            return None;
+        };
+        let others = match more {
+            0 => String::new(),
+            more => format!(", and {more} more"),
+        };
+        Some(format!(
+            "the seal lets the worker write an SQLite database, and not its \"-journal\" file: \
+             {}{others}. SQLite makes a file beside the database, so a write fails in the sealed run \
+             (\"unable to open database file\")",
+            places.join(", ")
+        ))
+    }
 }

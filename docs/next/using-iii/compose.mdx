@@ -1801,11 +1801,12 @@ Compose leaves it out of the seal and the start goes on. The seal is the same as
 | A relative path, when the compose folder itself is under such a folder                                | `FX_SEAL_NOT_COMPILED`                              |
 | A path at, under, or above a protected file, or a path of an author that the operator does not trust  | `FX_SEAL_NOT_COMPILED`                              |
 | The default file of a key, when it does not exist and no data of the worker needs it (below)          | Left out                                            |
+| The missing [journal](#an-sqlite-database-in-a-seal) of a database, when the worker writes both       | Compose makes it, if the database exists            |
 | Another file that does not exist, and a folder that does not exist: Compose does not create them      | `FX_SEAL_PROTECTED`                                 |
 
-The path of a file or a folder in the seal must exist before the start: Compose does not create it.
-There is one exception. When only the default of a key gives the path of a file, and the file does
-not exist, Compose leaves it out in these two cases:
+The path of a file or a folder in the seal must exist before the start. Compose creates only
+[the journal of an SQLite database](#an-sqlite-database-in-a-seal). When only the default of a key
+gives the path of another file, and the file does not exist, Compose leaves it out in these two cases:
 
 - The worker only reads it. An example is the file of the Google credentials, for `storage` with
   local buckets only.
@@ -1933,6 +1934,41 @@ To use a place that was left out and that caused a breach:
 
 Compose does not resolve names. A default name that resolves to a loopback address stays in the seal,
 and the adapter refuses the start with `FX_SEAL_START_REFUSED`.
+
+##### An SQLite database in a seal
+
+SQLite writes a second file beside a database: its journal, with the name of the database and
+`-journal`. A sealed worker cannot make a file beside a file of its seal. So a worker that writes a
+database has two `write` items in its `interface.json`: one for the file of the database, and one for
+its journal. When the seal has both files, each start does this:
+
+| Files on the host                            | Result                                                                                           |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| The database exists, the journal does not    | Compose makes the journal: an empty file, with the mode of the database, and with its group and owner when the user of Compose can set them. When Compose cannot set the group, the group of the journal gets no access. |
+| Both exist                                   | Compose changes nothing. After a crash, the journal has the only copy of the old rows.           |
+| The database does not exist                  | `FX_SEAL_PROTECTED`, with the key or the name of the file. Compose does not make a database.     |
+| The first file is no SQLite database, or it is not in the compose folder | Compose makes nothing, and the missing file refuses the start: `FX_SEAL_PROTECTED`. An empty file is a new database. Compose does not know an encrypted database by its first bytes: make an empty file for its journal. The adapter refuses each file out of the compose folder, also when the journal exists. |
+| Compose cannot make the journal              | `FX_SEAL_PROTECTED`, with the key or the name of the file and the reason, such as `Permission denied`. This is so also for a default that `config_override` does not use: set its key, or make the file. |
+
+A program of the host that writes the database in the default mode deletes the journal, so the start
+after it makes the journal again. In the worker, set `PRAGMA journal_mode=PERSIST` or `TRUNCATE` on
+each connection: in the default mode a write fails, because the worker cannot delete the journal. With
+`MEMORY` or `OFF` a write passes, but a crash can damage the database. A database in `WAL` mode uses
+other files, so also a read fails, and the worker cannot change the mode. Change it on the host before
+the start: `PRAGMA journal_mode=DELETE`.
+
+While the worker uses the database, a program of the host can get `database is locked`. After a crash of the worker, the first connection of the next run must set
+`PRAGMA locking_mode=EXCLUSIVE` before it reads, so that SQLite can use the journal.
+
+When the seal has a write of the database and not of its journal, the start goes on, and a write in
+the worker fails with `unable to open database file`. Compose prints a line for it after the ready
+line:
+
+```text
+database: the seal lets the worker write an SQLite database, and not its "-journal" file: database:SqliteFile (configuration key `databases.primary.database`). SQLite makes a file beside the database, so a write fails in the sealed run ("unable to open database file")
+```
+
+There is no line for an empty file, because Compose knows a database by the first bytes of its file.
 
 ##### In a jail and not in a VM
 

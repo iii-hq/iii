@@ -652,14 +652,44 @@ fn text_of(real: &Path) -> io::Result<String> {
     Ok(text)
 }
 
-/// Opens the real file `path` (a canonical path) through no link, also not in its folders: a
-/// path that became a link after the check of the upload is an error.
+/// Opens the folder of `path` (a canonical path) through no link, also not in its folders, and
+/// gives the name of `path` in it.
 #[cfg(unix)]
-fn open_real(path: &Path) -> io::Result<File> {
+pub(crate) fn folder_of(
+    path: &Path,
+) -> Result<(std::os::fd::OwnedFd, &std::ffi::OsStr), nix::errno::Errno> {
     use nix::errno::Errno;
     use nix::fcntl::{OFlag, open, openat};
     use nix::sys::stat::Mode;
     use std::path::Component;
+
+    // The right to list a folder is not necessary to go through it.
+    #[cfg(target_os = "linux")]
+    let folder = OFlag::O_PATH;
+    #[cfg(not(target_os = "linux"))]
+    let folder = OFlag::O_RDONLY;
+    let folder = folder | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mut parts = path.components();
+    let Some(Component::Normal(name)) = parts.next_back() else {
+        return Err(Errno::ENOTDIR);
+    };
+    if parts.next() != Some(Component::RootDir) {
+        return Err(Errno::ENOTDIR);
+    }
+    let mut at = open("/", folder, Mode::empty())?;
+    for part in parts {
+        at = openat(&at, part.as_os_str(), folder, Mode::empty())?;
+    }
+    Ok((at, name))
+}
+
+/// Opens the real file `path` (a canonical path) through no link, also not in its folders: a
+/// path that became a link after the check of the upload is an error.
+#[cfg(unix)]
+pub(crate) fn open_real(path: &Path) -> io::Result<File> {
+    use nix::errno::Errno;
+    use nix::fcntl::{OFlag, openat};
+    use nix::sys::stat::Mode;
 
     let failed = |error: Errno| match error {
         Errno::ELOOP | Errno::ENOTDIR => changed(path),
@@ -668,25 +698,10 @@ fn open_real(path: &Path) -> io::Result<File> {
             format!("{}: {error}", path.display()),
         ),
     };
-    // The right to list a folder is not necessary to go through it.
-    #[cfg(target_os = "linux")]
-    let folder = OFlag::O_PATH;
-    #[cfg(not(target_os = "linux"))]
-    let folder = OFlag::O_RDONLY;
-    let folder = folder | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-    let mut parts = path.components();
-    let name = parts.next_back();
-    if parts.next() != Some(Component::RootDir) {
-        return Err(changed(path));
-    }
-    let mut at = open("/", folder, Mode::empty()).map_err(failed)?;
-    for part in parts {
-        at = openat(&at, part.as_os_str(), folder, Mode::empty()).map_err(failed)?;
-    }
-    let name = name.ok_or_else(|| changed(path))?;
+    let (at, name) = folder_of(path).map_err(failed)?;
     // Not blocked by a pipe.
     let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
-    let file = File::from(openat(&at, name.as_os_str(), flags, Mode::empty()).map_err(failed)?);
+    let file = File::from(openat(&at, name, flags, Mode::empty()).map_err(failed)?);
     if file.metadata()?.is_file() {
         Ok(file)
     } else {
@@ -696,7 +711,7 @@ fn open_real(path: &Path) -> io::Result<File> {
 
 /// As on Unix, but the look at the path and the open are two steps.
 #[cfg(not(unix))]
-fn open_real(path: &Path) -> io::Result<File> {
+pub(crate) fn open_real(path: &Path) -> io::Result<File> {
     let link = |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink());
     if path.ancestors().any(link) {
         return Err(changed(path));

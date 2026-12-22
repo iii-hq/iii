@@ -77,7 +77,8 @@ pub fn protected_paths(file: &ComposeFile, own: &OwnState) -> Vec<PathBuf> {
     paths
 }
 
-fn is_absent(mount: &SealMount) -> bool {
+/// Whether nothing is at the host path of `mount`.
+pub(super) fn is_absent(mount: &SealMount) -> bool {
     std::fs::symlink_metadata(&mount.host_path)
         .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
@@ -110,7 +111,7 @@ pub fn check_exist(mounts: &[SealMount], sources: &PathSources) -> Result<(), Re
     Err(Refusal::new(PROTECTED, reason))
 }
 
-fn missing(kind: SealMountKind, from: &PathFrom) -> String {
+pub(super) fn missing(kind: SealMountKind, from: &PathFrom) -> String {
     let kind = match kind {
         SealMountKind::File => "file",
         SealMountKind::Directory => "folder",

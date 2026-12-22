@@ -46,7 +46,7 @@ use super::checks::{
     STOP_UNCONFIRMED, WORKLOAD_EXITED,
 };
 use super::left_out::notices;
-use super::{CompiledSeal, LeftOut};
+use super::{CompiledSeal, LeftOut, SealNote};
 use crate::process::Outcome;
 use crate::shutdown::ShutdownSignal;
 
@@ -718,6 +718,7 @@ impl SealedRun {
     ) -> Result<SealedRun, StartError> {
         let left_out = std::mem::take(&mut start.seal.left_out);
         let left_out_more = start.seal.left_out_more;
+        let notes = std::mem::take(&mut start.seal.notes);
         let seal_id = SealId::try_from(random_hex::<16>()?)
             .map_err(|error| Refusal::new(START_REFUSED, error))?;
         let arm = SealArmRequest {
@@ -929,7 +930,8 @@ impl SealedRun {
             ),
             false,
         );
-        for notice in notices(&left_out, left_out_more) {
+        let notes = notes.iter().filter_map(SealNote::notice);
+        for notice in notices(&left_out, left_out_more).into_iter().chain(notes) {
             crate::report::daemon_line(&format!("{}: {notice}", start.worker), false);
         }
 
