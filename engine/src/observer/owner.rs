@@ -198,7 +198,7 @@ struct OwnerSync {
 /// `namespaces`). Run as an observer's target, it would run under the
 /// observing worker's session with no calling connection, and enqueued,
 /// a queue worker would run it later on its own connection. So no observer
-/// may name it, and no call may enqueue it.
+/// may target it, and the engine refuses the enqueue action for it.
 const CONNECTION_ONLY_TARGETS: &[&str] = &["engine::workers::register"];
 
 /// Whether `function_id` is in [`CONNECTION_ONLY_TARGETS`].

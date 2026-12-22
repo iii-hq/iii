@@ -1119,10 +1119,11 @@ impl ObserverRegistry {
     /// see [`Self::reattach_late`].
     ///
     /// `max_per_connection` is not applied again: these were created already.
-    /// RBAC is: the new connection's session may be narrower, so an observer
-    /// whose function or target it may not invoke is disposed `FORBIDDEN`,
-    /// and so is one its `rbac.on_observer_registration_function_id` denies,
-    /// called as at creation with the new session's context. An object
+    /// The engine rechecks RBAC against the new session. It disposes an
+    /// observer with `FORBIDDEN` if the session excludes its worker name,
+    /// cannot invoke its function or target, or its
+    /// `rbac.on_observer_registration_function_id` hook denies the observer.
+    /// The hook receives the new session's context as at creation. An object
     /// answer keeps the observer as it is: a rewrite applies to a new
     /// registration.
     pub async fn reattach(

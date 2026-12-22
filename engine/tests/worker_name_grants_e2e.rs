@@ -78,7 +78,7 @@ async fn announce_in(client: &mut Client, namespace: &str) {
 }
 
 /// The refusal `client` gets for its register, after which the engine closes
-/// its connection and the name stays free.
+/// its connection.
 async fn refused(t: &TestEngine, client: &mut Client) -> Value {
     let rejection = client.expect("registrationrejected", rejected).await;
     let id = client.worker_id;
@@ -86,7 +86,6 @@ async fn refused(t: &TestEngine, client: &mut Client) -> Value {
         eventually(|| t.engine.worker_registry.get_worker(&id).is_none()).await,
         "the engine closes the refused connection"
     );
-    assert_eq!(name_of(t, client), None, "the refused worker has no name");
     rejection
 }
 

@@ -261,11 +261,12 @@ export type WorkerRegisteredMessage = {
 }
 
 /**
- * The engine refused a registration. `WORKER_NAMESPACE_CONFLICT` is terminal:
- * another live worker owns this name in the namespace. The others cost one
- * function and leave the connection open: `FUNCTION_NAMESPACE_CONFLICT`
- * (another worker hosts the id), `INVALID_ARGS_FORMAT` (its `args_format` is
- * not a valid JSON Schema) and `UNSUPPORTED`.
+ * The SDK stops if another worker holds the name (`WORKER_NAMESPACE_CONFLICT`)
+ * or the session cannot register it (`WORKER_NAME_FORBIDDEN`).
+ * A function rejection leaves the connection open. Only the named function
+ * is refused for `FUNCTION_NAMESPACE_CONFLICT` (another worker hosts the id),
+ * `INVALID_ARGS_FORMAT` (its `args_format` is not a valid JSON Schema) or
+ * `UNSUPPORTED`.
  */
 export type RegistrationRejectedMessage = {
   message_type: MessageType.RegistrationRejected
@@ -273,7 +274,7 @@ export type RegistrationRejectedMessage = {
   code: string
   /** Namespace of the refused registration. */
   namespace: string
-  /** Contested worker name. Present only for `WORKER_NAMESPACE_CONFLICT`. */
+  /** Worker name from a refused registration, when supplied. */
   worker_name?: string
   /** The refused function. Present on every rejection of one function. */
   function_id?: string

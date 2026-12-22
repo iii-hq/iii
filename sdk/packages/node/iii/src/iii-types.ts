@@ -546,6 +546,8 @@ export type WorkerRegisteredMessage = {
  * - `WORKER_NAMESPACE_CONFLICT`: another worker already holds this
  *   `(namespace, worker_name)`. The engine closes the connection -- fatal: the
  *   SDK stops the worker and does not reconnect.
+ * - `WORKER_NAME_FORBIDDEN`: the session cannot register this worker name.
+ *   The engine closes the connection and the SDK does not reconnect.
  * - `FUNCTION_NAMESPACE_CONFLICT`: another worker already exports this one
  *   `function_id`. The engine keeps the connection
  *   open -- non-fatal: only that registration is refused and the worker keeps
@@ -560,7 +562,7 @@ export type RegistrationRejectedMessage = {
   code: string
   /** Namespace of the refused registration. */
   namespace: string
-  /** Contested worker name. Present only for `WORKER_NAMESPACE_CONFLICT`. */
+  /** Worker name from a refused registration, when supplied. */
   worker_name?: string
   /** The refused function. Present on every rejection of one function. */
   function_id?: string

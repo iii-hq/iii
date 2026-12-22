@@ -350,18 +350,17 @@ no name. The list does not apply if the worker declares no name or the sanitized
 A worker that reconnects (`Reattach`) on a session whose `worker_names` leaves out its previous name
 does not keep that name: the engine releases it and, when the reattach is applied, disposes the
 previous connection's observers that carry that name with `FORBIDDEN`, whether or not the worker has
-registered yet. A worker whose
-new session may hold its previous name keeps its observers under that name, as engines did before
-`worker_names`, also when it then registers under another name the session lists.
+registered yet. If the new session may hold the previous name, its observers keep that name even
+when the worker registers under another name on the list.
 
-`engine::workers::register` claims the name of the connection that calls it, so no observer may
-target it and no call may enqueue it: an `Observe` that names it as the target, and an
-`InvokeFunction` that enqueues it, fail with `FORBIDDEN`.
+`engine::workers::register` claims the name of the calling connection. The engine refuses it as
+an `Observe` target and rejects an `InvokeFunction` that requests the `enqueue` action for it
+with `FORBIDDEN`.
 
-Engines without this change ignore `worker_names` and register any name, `[]` included: that is
-every release and prerelease published so far, 0.28.1-rc.2 included. Enforcement starts with the
-first release that includes it (listed as Unreleased in the [changelog](/changelog)), so the list
-protects a name only when every engine that accepts the credential enforces it.
+The engine checks `worker_names` on its own `rbac` listeners. All releases and prereleases through
+0.28.1-rc.2 ignore this field, including `[]`. See the [changelog](/changelog) for the first release
+with support. If `rbac-proxy` authenticates the worker, the proxy must enforce the list itself.
+Before relying on a grant, verify that every listener or proxy accepting the credential enforces it.
 
 ## Admit browser pages
 
