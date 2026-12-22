@@ -293,6 +293,25 @@ fn a_step_says_what_each_statement_did() {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 
+        // A large object is in a table of the catalog, and no plan names it.
+        for (sql, expected) in [
+            (
+                "SELECT lo_from_bytea(4242, 'x')",
+                "write pg_catalog.pg_largeobject 1",
+            ),
+            (
+                "SELECT lo_unlink(4242)",
+                "delete pg_catalog.pg_largeobject 1",
+            ),
+        ] {
+            client.simple_query(sql).await.expect(sql);
+            let seen = step(&mut databases).await;
+            assert_eq!(
+                (shown(&seen), seen.reads_complete),
+                (vec![expected.into()], false)
+            );
+        }
+
         // The extended protocol: a prepared statement used again, on two connections.
         let read = client
             .prepare("SELECT status FROM orders WHERE id = $1")

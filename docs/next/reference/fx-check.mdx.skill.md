@@ -836,8 +836,9 @@ A file has at most 4 fixtures. Each key is required.
 | `database`     | The database that the check makes, empty. 1 to 63 bytes, and not `postgres`, `template0`, or `template1`.                                                                                                              |
 | `setup`        | A SQL file that runs one time in `database`, as the administrator. It makes the tables, the rows, and the logins: the check makes none. A path from the worker folder, to a regular UTF-8 file in it of at most 4 MiB. |
 
-- The server has a VM of its own, and is up before the workers start. Only the worker under test
-  reaches it. In a jail the check stops with an error: Postgres does not run as root, and a jail has
+- The servers of a file have one VM of their own, of 1024 MiB for the servers and the rows, and are up
+  before the workers start. A case that fills it stops the check with an error. Only the worker under
+  test reaches them. In a jail the check stops with an error: Postgres does not run as root, and a jail has
   no other user.
 - The cases run in file order on the same data: a case sees what the cases before it changed. A case
   with `mocks` runs two times, in this file first with them and then without them. Both runs are on
@@ -860,7 +861,8 @@ What the check does with a table that the database saw, and with a type on a tab
 - A function with no type needs one too, also when it uses a connection that the start opened and the
   case shows no new one.
 - A statement with no table (`SELECT 1`, `SET`) needs no type. What a statement does out of the tables
-  is not seen: `NOTIFY`, a large object, a call to another server.
+  is not seen: `NOTIFY`, a call to another server. A change of a large object is one of the table
+  `pg_catalog.pg_largeobject`, and its function gets at most `declared`.
 - What a trigger, a rule, or `ON DELETE CASCADE` changes counts as the statement that started it.
 - A write or a delete that the function rolls back counts as done: the function ran it.
 - A case that ends with an error counts as the others.
