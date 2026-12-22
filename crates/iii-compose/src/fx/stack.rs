@@ -1096,7 +1096,7 @@ pub struct CallsReader {
     /// The function of the last case that ended ([`Act::after`]).
     ended: Option<String>,
     /// The attempts of the workers of the run that the record does not decide yet.
-    attempts: BTreeMap<u64, Caller>,
+    attempts: BTreeMap<u64, Attempt>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1177,7 +1177,7 @@ impl CallsReader {
                 }
                 CallEvent::Attempt(row) => match row.caller.proof {
                     Some(Proof::RunToken) => {
-                        self.attempts.insert(row.attempt, row.caller);
+                        self.attempts.insert(row.attempt, row);
                     }
                     Some(Proof::CheckToken) => {}
                     None => {
@@ -1186,8 +1186,14 @@ impl CallsReader {
                     }
                 },
                 CallEvent::Denied(row) => {
-                    if let Some(caller) = self.attempts.remove(&row.attempt) {
-                        self.through(caller, Did::Denied { code: row.code });
+                    if let Some(attempt) = self.attempts.remove(&row.attempt) {
+                        let code = row.code;
+                        // The engine denies its own call only for an `enqueue`.
+                        let did = match attempt.why {
+                            None => Did::Denied { code },
+                            Some(_) => Did::NotQueued { code },
+                        };
+                        self.through(attempt.caller, did);
                     }
                 }
                 CallEvent::Made(made) => calls.extend(self.made(made)),
@@ -1245,7 +1251,7 @@ impl CallsReader {
         let known = call.attempt.and_then(|at| self.attempts.remove(&at));
         let by = call.observing.as_ref().and_then(|by| by.proof);
         if call.attempt.is_none() || by != Some(Proof::RunToken) {
-            let caller = known.unwrap_or_else(|| call.caller.clone());
+            let caller = known.map_or_else(|| call.caller.clone(), |known| known.caller);
             self.through(caller, Did::Undecided);
         }
     }
@@ -1297,8 +1303,8 @@ impl CallsReader {
     /// The attempts that the record does not decide until now. What it says later is in another
     /// case.
     pub fn undecided(&mut self) {
-        for caller in std::mem::take(&mut self.attempts).into_values() {
-            self.through(caller, Did::Undecided);
+        for attempt in std::mem::take(&mut self.attempts).into_values() {
+            self.through(attempt.caller, Did::Undecided);
         }
     }
 
@@ -2286,8 +2292,11 @@ mod tests {
         assert_eq!(call.caller_function.as_deref(), Some("w::go"));
         assert!(acts.is_empty());
 
-        // The second row never comes.
+        // The second row never comes, or says that the engine did not make the call.
         assert_eq!(of(json!([attempt])).1, [Did::Undecided]);
+        let denied = json!({ "kind": "denied", "attempt": 1, "code": "NO" });
+        let no = Did::NotQueued { code: "NO".into() };
+        assert_eq!(of(json!([attempt, denied])).1, [no]);
         let unknown = [Did::Made {
             why: "enqueue".into(),
         }];

@@ -888,19 +888,26 @@ async fn a_call_of_the_background_to_nobody_is_of_no_function() {
         .collect();
     assert_eq!(of_ghost.len(), 1, "{warnings:?}");
 
-    // The engine refused the call of the case: the call counts for the start, with a warning.
-    let (_, result) = graded(|run| {
-        refused_in_a_refused_step(run);
-        in_a_case(run);
-    })
-    .await;
-    let warnings = result["warnings"].as_array().expect("warnings");
-    let of_ghost = warnings.iter().filter_map(Value::as_str);
-    let of_ghost: Vec<&str> = of_ghost
-        .filter(|text| text.contains("ghost::run"))
-        .collect();
-    assert_eq!(of_ghost.len(), 1, "{warnings:?}");
-    assert!(of_ghost[0].contains("counts for the start"), "{of_ghost:?}");
+    // Only in the step of a case that the engine refused, or also at the start: the same.
+    let changes: [fn(&mut Observed); 2] = [
+        |run| {
+            forbidden(run, true, |_| {});
+            in_a_case(run);
+        },
+        |run| {
+            forbidden(run, true, |_| {});
+            also_at_the_start(run);
+        },
+    ];
+    for change in changes {
+        let (after, result) = graded(change).await;
+        assert!(
+            after.iter().all(|(_, grade)| grade != "confirmed"),
+            "{after:?}"
+        );
+        assert_eq!(texts(&result, "ghost::run"), of_ghost);
+        assert_eq!(added_calls(change, refill).await, [""; 0]);
+    }
 }
 
 /// Changes the steps of `stock::refill`, a private function here, whose call ends with
@@ -978,23 +985,18 @@ async fn a_call_in_a_step_that_the_engine_refused_changes_no_grade() {
         texts(&result, "refused each case of").is_empty(),
         "{result}"
     );
-    let changes: [fn(&mut Observed); 2] = [
-        |run| forbidden(run, true, call_of_audit),
-        |run| forbidden(run, true, call_of_nobody),
-    ];
-    for change in changes {
-        let (grade, result) = grade_of_refill(change).await;
-        assert_eq!(grade, quiet);
-        assert_eq!(result["errors"], serde_json::json!([]));
-        let [warning] = texts(&result, "a call audit::record")[..] else {
-            panic!("one warning: {result}")
-        };
-        assert!(
-            warning.starts_with("stock::refill, case") && warning.contains("the engine refused"),
-            "{warning}"
-        );
-        assert_eq!(added_calls(change, "stock::refill").await, [""; 0]);
-    }
+    let change = |run: &mut Observed| forbidden(run, true, call_of_audit);
+    let (grade, result) = grade_of_refill(change).await;
+    assert_eq!(grade, quiet);
+    assert_eq!(result["errors"], serde_json::json!([]));
+    let [warning] = texts(&result, "a call audit::record")[..] else {
+        panic!("one warning: {result}")
+    };
+    assert!(
+        warning.starts_with("stock::refill, case") && warning.contains("the engine refused"),
+        "{warning}"
+    );
+    assert_eq!(added_calls(change, "stock::refill").await, [""; 0]);
 }
 
 /// The worker got the call and answered `FORBIDDEN`: the case ran, so what it did is an item of

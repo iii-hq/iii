@@ -130,6 +130,8 @@ pub enum Did {
     Observed { target: String },
     /// It called through an observer, and the engine refused it.
     Denied { code: String },
+    /// It called with the action `enqueue`, and the engine refused it.
+    NotQueued { code: String },
     /// It called through an observer or a queue, and the record does not say what came of it.
     Undecided,
     /// The engine itself called the function, and the record does not say for which worker, or
@@ -139,7 +141,10 @@ pub enum Did {
 
 impl Did {
     fn is_call(&self) -> bool {
-        matches!(self, Did::Denied { .. } | Did::Undecided)
+        matches!(
+            self,
+            Did::Denied { .. } | Did::NotQueued { .. } | Did::Undecided
+        )
     }
 }
 
@@ -695,6 +700,10 @@ fn acts_of(
                 "called through an observer, and the engine refused it",
                 format!("{} ({code})", by()),
             ),
+            Did::NotQueued { code } => (
+                "called with the action `enqueue`, and the engine refused it",
+                format!("{} ({code})", by()),
+            ),
             Did::Undecided => (
                 "or another worker called through an observer or a queue, and the record of the \
                  engine does not say what the call was",
@@ -1223,6 +1232,25 @@ mod tests {
         let (create, list) = ("orders::create", "orders::list");
         assert_eq!(lowered(denied(), "orders", create), [create]);
         assert_eq!(lowered(denied(), "orders", ""), [create, list]);
+        let refusals = |did: Did| {
+            let act = Act {
+                did,
+                worker: "orders".into(),
+                function_id: create.into(),
+                during: Some(create.into()),
+                after: None,
+            };
+            let refusals = Refusals {
+                acts: vec![act],
+                ..Refusals::default()
+            };
+            let verdict = judge(&refusals, "orders", own(&mine()), NO_CASES);
+            assert_eq!(verdict.lowered, BTreeSet::from([create.to_string()]));
+            verdict.warnings.concat()
+        };
+        assert!(refusals(denied()).contains("through an observer"));
+        let text = refusals(Did::NotQueued { code: "NO".into() });
+        assert!(text.contains("the action `enqueue`") && !text.contains("observer"));
         // Nothing went out, and another worker did it.
         assert_eq!(lowered(denied(), "stock", "stock::f"), [""; 0]);
         assert_eq!(lowered(Did::Undecided, "orders", list), [create, list]);
