@@ -245,6 +245,48 @@ fn the_digest_names_the_configuration() {
     assert_ne!(a.digest, c.digest);
 }
 
+/// The operator can set `HOME` for a trusted author only: with a `HOME`, the path of an author
+/// that is not trusted refuses the start. The note says to set the key instead.
+#[test]
+fn a_home_path_with_no_home_never_leads_to_a_refusal() {
+    let keyed = json!({"kind": "read", "name": "w:A", "place": {
+        "file": "x", "env": "ADC", "default": "~/adc.json"}});
+    let fixed = json!({"kind": "read", "name": "w:A", "place": {"file": "~/adc.json"}});
+    let to_open = |item: &serde_json::Value, ceiling| {
+        let bytes = serde_json::to_vec(&one_item(item.clone())).unwrap();
+        let (config, env, engine) = (json!({}), BTreeMap::new(), engine());
+        let seal = compile(&SealInput {
+            interface: InterfaceSource::Bytes(&bytes),
+            provenance: Provenance::PathCurrent,
+            ceiling,
+            env: &env,
+            config: &config,
+            grant_config: &config,
+            operator_config: &config,
+            paths: PathBase {
+                compose_dir: "/home/op/shop",
+                home: None,
+            },
+            engine: &engine,
+            listener_ports: &[],
+            library: &[],
+            protected: &[],
+        })
+        .unwrap();
+        assert!(seal.mounts.is_empty());
+        seal.left_out[0].to_open.clone()
+    };
+    let home = Some("set HOME in environment to an absolute path".to_string());
+    assert_eq!(to_open(&keyed, Ceiling::Confirmed), home);
+    assert_eq!(to_open(&fixed, Ceiling::Confirmed), home);
+    let key = to_open(&keyed, Ceiling::SelfDeclared).unwrap();
+    assert!(
+        key.starts_with("set it in environment to the path of a file"),
+        "{key}"
+    );
+    assert_eq!(to_open(&fixed, Ceiling::SelfDeclared), None);
+}
+
 #[test]
 fn no_text_of_a_diagnostic_or_a_seal_holds_a_value() {
     let secret = "CANARY-secret";
@@ -254,7 +296,8 @@ fn no_text_of_a_diagnostic_or_a_seal_holds_a_value() {
         {"kind": "read", "name": "w:C", "place": {"folder": format!("/tmp/{secret}")}},
         {"kind": "read", "name": "w:D", "place": {"folder": format!("../{secret}")}},
     ]}]});
-    // The author's values: each place is left out, with no value in its texts.
+    // The author's values: each place is left out. A note shows the path that the author wrote in
+    // the type (C, D), never the value or the default of a key.
     let left_out = compile_with(&interface, Ceiling::Confirmed, &BTreeMap::new())
         .unwrap()
         .left_out;
@@ -264,7 +307,8 @@ fn no_text_of_a_diagnostic_or_a_seal_holds_a_value() {
             "{place} {place:?} {}",
             serde_json::to_string(place).unwrap()
         );
-        assert!(!shown.contains("CANARY"), "{shown}");
+        assert_eq!(shown.contains("CANARY"), place.path.is_some(), "{shown}");
+        assert_eq!(place.path.is_some(), place.key.is_none(), "{shown}");
     }
     // The operator's values: each one refuses.
     let keyed = |kind: &str, name: &str| {

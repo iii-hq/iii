@@ -665,6 +665,17 @@ mod tests {
                 NOT_COMPILED,
                 "configuration key `buckets.a.url`",
             ),
+            // Before, the default of the type hid these values of the operator.
+            (
+                "{buckets: {media: {url: 'http://localhost:9000'}}}",
+                OPERATOR_PLANE,
+                "localhost:9000 from configuration key `buckets.media.url`",
+            ),
+            (
+                "{buckets: {media: {key: /etc/gcs.json}}}",
+                NOT_COMPILED,
+                "the path of configuration key `buckets.media.key` is at or under /etc",
+            ),
             (
                 "{buckets: {a: {}, b: {cache: 'redis://localhost:6379'}}}",
                 OPERATOR_PLANE,
@@ -691,6 +702,43 @@ mod tests {
                 .contains("configuration key `buckets.*.url` stands for more than 256 entries"),
             "{refused:?}"
         );
+    }
+
+    /// A key that points in a list of the operator: the seal does not read lists, so it cannot
+    /// say that the operator did not choose the place. The start is refused, with a default too.
+    #[test]
+    fn a_key_in_a_list_of_the_operator_refuses_the_start() {
+        let on = |config: &str| {
+            format!(
+                "{{worker: path://./api, fx: {{sealed: true, stale: ignore}}, \
+                 config_override: {config}}}"
+            )
+        };
+        let key = json!({"config": "peers.0.url"});
+        let default = json!({"config": "peers.0.url", "default": "redis://localhost:6379"});
+        let list = "{peers: [{url: 'redis://localhost:6379'}]}";
+        for (place, config, code) in [
+            (&key, list, Some(NOT_COMPILED)),
+            (&default, list, Some(OPERATOR_PLANE)),
+            (&key, "{peers: none}", None),
+            (&default, "{peers: none}", None),
+            (&key, "{}", None),
+        ] {
+            let project = setup(Some(effects(json!([connect(place.clone())]))), &on(config));
+            let result = seal(&project, &[], &[]);
+            match code {
+                Some(code) => {
+                    let refused = result.unwrap_err();
+                    assert_eq!(refused.code, code, "{config}");
+                    assert!(refused.reason.contains("`peers.0.url`"), "{refused:?}");
+                }
+                None => {
+                    let compiled = result.unwrap();
+                    assert_eq!(hosts(&compiled), [engine_grant()], "{config}");
+                    assert_eq!(compiled.left_out.len(), 1, "{config}");
+                }
+            }
+        }
     }
 
     /// An entry that only the stored value has gives no grant, not even the author's default:
@@ -771,6 +819,7 @@ mod tests {
             key: Some(KeyRef::Config(key.into())),
             host: Some("localhost".into()),
             port: Some(6379),
+            path: None,
             reason: format!(
                 "the compose file does not set configuration key `{key}`, and its default \
                  localhost:6379 is closed to a sealed worker (the host's loopback); a connection \
@@ -852,12 +901,12 @@ mod tests {
                 ),
                 (
                     "api:key",
-                    "the path of the place is at or under /, which a sealed guest keeps for itself",
+                    "the path of the folder \"/\" is at or under /, which a sealed guest keeps for itself",
                     false
                 ),
                 (
                     "api:log",
-                    "the path of the place is at or under /var, which a sealed guest keeps for \
+                    "the path of the folder \"/var/log/api\" is at or under /var, which a sealed guest keeps for \
                      itself",
                     false
                 ),
@@ -869,7 +918,7 @@ mod tests {
                 ),
                 (
                     "api:sqs",
-                    "the host of the place is a wildcard, and a sealed run opens exact hosts only",
+                    "the host of *.example.com:443 is a wildcard, and a sealed run opens exact hosts only",
                     false
                 ),
                 (
@@ -936,6 +985,21 @@ mod tests {
             assert!(note.starts_with(&start), "{note}");
             assert!(note.contains(address), "{note}");
         }
+
+        // With no `file_path`, the jobs are in `data/queue`, which a new project does not have.
+        let builtin = json!({"adapter": {"name": "builtin"}});
+        let refused = seal_of_config(&project, builtin.clone(), builtin.clone()).unwrap_err();
+        assert_eq!(refused.code, crate::fx::seal::checks::PROTECTED);
+        assert_eq!(
+            refused.reason,
+            "queue:Jobs: the folder \"data/queue\", the default of configuration key \
+             `adapter.config.file_path`, does not exist: create it in the compose folder, or set \
+             the key in config_override to a folder that exists"
+        );
+        let dir = project.file.path.parent().unwrap();
+        std::fs::create_dir_all(dir.join("data/queue")).unwrap();
+        let seal = seal_of_config(&project, builtin.clone(), builtin).unwrap();
+        assert_eq!(seal.left_out.len(), 2);
 
         for url in ["amqp://guest@localhost:5672", "amqp://127.0.0.1:5673"] {
             let entry = format!(

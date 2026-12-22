@@ -15,19 +15,20 @@
 //!       └ else ────────────────────────────────────────► left out, and named
 //! ```
 //!
-//! The texts name effects, functions and keys, and the host and port of a default on the
-//! operator plane. They hold no other value.
+//! The texts name effects, functions and keys, a place that the author wrote in the type, and
+//! the host and port of a default on the operator plane. They hold no other value.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::net::Ipv4Addr;
 
 use iii_sandbox_contract::{SEALED_ENGINE_GATEWAY, SealMountKind};
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::checks::{MAX_LISTED, is_loopback, is_unspecified, listed, place};
-use super::diagnostic::{DiagnosticCode, KeyRef, SealDiagnostic};
-use super::interface::{At, Want};
+use super::diagnostic::{DiagnosticCode, KeyRef, Worded};
+use super::interface::{At, Source, Want};
 use super::shown;
 
 /// A place of `interface.json` that the seal leaves out, once for all the functions with it.
@@ -41,13 +42,16 @@ pub struct LeftOut {
     /// the author wrote the place in the type.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<KeyRef>,
-    /// The host of a default that reaches the engine or the host's loopback; no other value is
-    /// shown.
+    /// The host that the author wrote in the type, or the one of a default that reaches the
+    /// engine or the host's loopback. The value of another key is never shown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
-    /// The port of that default.
+    /// The port of that host.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
+    /// The path that the author wrote in the type.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// Why the seal does not open the place.
     pub reason: String,
     /// What opens it. Absent when no value of the operator can.
@@ -110,13 +114,52 @@ pub(super) fn leaves_out(code: &DiagnosticCode) -> bool {
     }
 }
 
-type Item = (
-    String,
-    Option<KeyRef>,
-    Option<(String, u16)>,
-    String,
-    Option<String>,
-);
+/// What gives a place its value: its key, or what the author wrote in the type.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum GivenBy {
+    Key(KeyRef),
+    /// The default of a key, on the operator plane.
+    Default(KeyRef, (String, u16)),
+    Address((String, u16)),
+    Path(String),
+}
+
+impl GivenBy {
+    pub fn address(source: &Source<(String, u16)>) -> Self {
+        match source {
+            Source::Fixed(address) => GivenBy::Address(address.clone()),
+            Source::Keyed { key, .. } => GivenBy::Key(key.clone()),
+        }
+    }
+
+    pub fn path(source: &Source<String>) -> Self {
+        match source {
+            Source::Fixed(path) => GivenBy::Path(path.clone()),
+            Source::Keyed { key, .. } => GivenBy::Key(key.clone()),
+        }
+    }
+
+    fn key(&self) -> Option<&KeyRef> {
+        match self {
+            GivenBy::Key(key) | GivenBy::Default(key, _) => Some(key),
+            GivenBy::Address(_) | GivenBy::Path(_) => None,
+        }
+    }
+}
+
+/// Why a place gives no grant.
+pub(super) struct Problem<'a> {
+    pub from: GivenBy,
+    pub asks: Asks,
+    pub code: &'a DiagnosticCode,
+    /// Its host has a `*`.
+    pub wildcard: bool,
+    /// The operator trusts the author, so a path of the author can be a grant.
+    pub trusted: bool,
+}
+
+/// Effect, what gives the place, reason, what opens it.
+type Item = (String, GivenBy, String, Option<String>);
 
 /// The places left out so far, with the functions that have each one.
 #[derive(Default)]
@@ -127,63 +170,56 @@ impl Places {
         self.0.entry(item).or_default().insert(at.function.clone());
     }
 
-    /// A place with the problem `code`. `wildcard`: its host has a `*`.
-    pub fn problem(
-        &mut self,
-        at: &At,
-        key: Option<&KeyRef>,
-        asks: Asks,
-        code: &DiagnosticCode,
-        wildcard: bool,
-    ) {
+    /// A place that gives no grant.
+    pub fn problem(&mut self, at: &At, problem: Problem<'_>) {
+        let Problem {
+            from,
+            asks,
+            code,
+            wildcard,
+            trusted,
+        } = problem;
+        let named = match &from {
+            GivenBy::Key(key) | GivenBy::Default(key, _) => key.to_string(),
+            GivenBy::Address((host, port)) => shown(&place(host, *port)),
+            GivenBy::Path(path) => match asks {
+                Asks::Mount(SealMountKind::File) => format!("the file {path:?}"),
+                _ => format!("the folder {path:?}"),
+            },
+        };
         let reason = if wildcard {
-            let named = key.map_or_else(|| "the place".to_string(), KeyRef::to_string);
             format!("the host of {named} is a wildcard, and a sealed run opens exact hosts only")
         } else {
-            SealDiagnostic {
-                key: key.cloned(),
-                ..SealDiagnostic::new(code.clone())
-            }
-            .to_string()
+            let place = named.as_str();
+            Worded { code, place }.to_string()
         };
         let to_open = match code {
-            DiagnosticCode::PathRelativeHome => {
+            // With a HOME, the path of an author that is not trusted refuses the start.
+            DiagnosticCode::PathRelativeHome if trusted => {
                 Some("set HOME in environment to an absolute path".to_string())
             }
             DiagnosticCode::ValueNotMap => {
                 Some("set it in config_override to a map of entries".to_string())
             }
-            _ => key.map(|key| to_open(key, asks)),
+            _ => from.key().map(|key| to_open(key, asks)),
         };
-        self.add(
-            at,
-            (
-                at.effect.clone().unwrap_or_default(),
-                key.cloned(),
-                None,
-                reason,
-                to_open,
-            ),
-        );
+        let effect = at.effect.clone().unwrap_or_default();
+        self.add(at, (effect, from, reason, to_open));
     }
 
     /// The default `address` of `key`, on the operator plane (`plane` says where).
     pub fn plane(&mut self, at: &At, key: &KeyRef, address: (String, u16), plane: &str) {
         let reason = format!(
-            "the compose file does not set {}, and its default {} is closed to a sealed worker \
-             ({plane}); a connection there is refused, and is a breach",
-            key,
+            "the compose file does not set {key}, and its default {} is closed to a sealed worker \
+             ({plane}); {}",
             place(&address.0, address.1),
+            in_the_guest(&address.0),
         );
+        let effect = at.effect.clone().unwrap_or_default();
+        let from = GivenBy::Default(key.clone(), address);
         self.add(
             at,
-            (
-                at.effect.clone().unwrap_or_default(),
-                Some(key.clone()),
-                Some(address),
-                reason,
-                Some(to_open(key, Asks::Address)),
-            ),
+            (effect, from, reason, Some(to_open(key, Asks::Address))),
         );
     }
 
@@ -191,7 +227,13 @@ impl Places {
     pub fn into_list(self) -> Vec<LeftOut> {
         self.0
             .into_iter()
-            .map(|((effect, key, address, reason, to_open), functions)| {
+            .map(|((effect, from, reason, to_open), functions)| {
+                let (key, address, path) = match from {
+                    GivenBy::Key(key) => (Some(key), None, None),
+                    GivenBy::Default(key, address) => (Some(key), Some(address), None),
+                    GivenBy::Address(address) => (None, Some(address), None),
+                    GivenBy::Path(path) => (None, None, Some(path)),
+                };
                 let (host, port) = address.unzip();
                 LeftOut {
                     effect,
@@ -199,11 +241,24 @@ impl Places {
                     key,
                     host,
                     port,
+                    path,
                     reason,
                     to_open,
                 }
             })
             .collect()
+    }
+}
+
+/// What a connection to a default on the operator plane does. An IPv4 address, and `localhost`
+/// (the gateway in a sealed guest), get as far as the sandbox, which records the refusal. Another
+/// name resolves only when the seal has it with another port, so its text promises no breach.
+fn in_the_guest(host: &str) -> &'static str {
+    let ipv4 = host.parse::<Ipv4Addr>().is_ok();
+    if host == "localhost" || (ipv4 && !is_unspecified(host)) {
+        "a connection there is refused, and is a breach"
+    } else {
+        "a connection there fails"
     }
 }
 
@@ -249,7 +304,9 @@ impl LeftOut {
     pub fn covers(&self, host: &str, port: u16) -> bool {
         let here =
             |host: &str| host == SEALED_ENGINE_GATEWAY || is_loopback(host) || is_unspecified(host);
-        let Some(own) = self.host.as_deref().filter(|_| self.port == Some(port)) else {
+        // A host with no key is one that no seal can name, so no connection is to it.
+        let own = self.host.as_deref().filter(|_| self.key.is_some());
+        let Some(own) = own.filter(|_| self.port == Some(port)) else {
             return false;
         };
         own == host || (here(own) && here(host))
@@ -303,16 +360,43 @@ mod tests {
         let engine = plane("engine.example.com", 49_134);
         assert!(engine.covers("engine.example.com", 49_134));
         assert!(!engine.covers("127.0.0.1", 49_134));
-        // A place with no address shown covers nothing.
+        // A place with no key covers nothing.
         let mut places = Places::default();
         places.problem(
             &at("w::f", "w:A"),
-            None,
-            Asks::Address,
-            &DiagnosticCode::HostNotSealable,
-            true,
+            Problem {
+                from: GivenBy::Address(("localhost".into(), 443)),
+                asks: Asks::Address,
+                code: &DiagnosticCode::HostNotSealable,
+                wildcard: false,
+                trusted: true,
+            },
         );
         assert!(!places.into_list()[0].covers("localhost", 443));
+    }
+
+    /// Only an IPv4 address and `localhost` are sure to reach the sandbox: another name does not
+    /// resolve in a sealed guest, so a connection to it can be no breach.
+    #[test]
+    fn a_default_says_what_a_connection_to_it_does() {
+        for (host, breach) in [
+            ("localhost", true),
+            ("127.0.0.1", true),
+            (SEALED_ENGINE_GATEWAY, true),
+            ("192.0.2.7", true),
+            ("db.localhost", false),
+            ("engine.example.com", false),
+            ("::1", false),
+            ("0.0.0.0", false),
+        ] {
+            let reason = plane(host, 49_134).reason;
+            assert_eq!(reason.contains("is a breach"), breach, "{reason}");
+        }
+        assert!(
+            plane("engine.example.com", 49_134)
+                .reason
+                .ends_with("(why); a connection there fails")
+        );
     }
 
     #[test]
@@ -322,19 +406,25 @@ mod tests {
         for n in 0..10 {
             places.problem(
                 &at("w::f", &format!("w:{n}")),
-                Some(&KeyRef::Config("a\n[compose] ok".into())),
-                Asks::Mount(SealMountKind::File),
-                &DiagnosticCode::KeyUnset,
-                false,
+                Problem {
+                    from: GivenBy::Key(KeyRef::Config("a\n[compose] ok".into())),
+                    asks: Asks::Mount(SealMountKind::File),
+                    code: &DiagnosticCode::KeyUnset,
+                    wildcard: false,
+                    trusted: true,
+                },
             );
         }
         for n in 0..6 {
             places.problem(
                 &at(&format!("w::{n}\nx"), "w:0"),
-                Some(&KeyRef::Config("a\n[compose] ok".into())),
-                Asks::Mount(SealMountKind::File),
-                &DiagnosticCode::KeyUnset,
-                false,
+                Problem {
+                    from: GivenBy::Key(KeyRef::Config("a\n[compose] ok".into())),
+                    asks: Asks::Mount(SealMountKind::File),
+                    code: &DiagnosticCode::KeyUnset,
+                    wildcard: false,
+                    trusted: true,
+                },
             );
         }
         let lines = notices(&places.into_list());

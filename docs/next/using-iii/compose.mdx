@@ -1773,11 +1773,19 @@ Compose leaves it out of the seal and the start goes on. The seal is the same as
 | A path at, under, or above a protected file, or a path of an author that the operator does not trust  | `FX_SEAL_NOT_COMPILED`                              |
 | A file or a folder that does not exist: Compose does not create it                                    | `FX_SEAL_PROTECTED`                                 |
 
+The path of a file or a folder in the seal must exist before the start: Compose does not create it.
+When it does not exist, the start is refused, and the reason says what to do:
+
+```text
+FX_SEAL_PROTECTED: queue:Jobs: the folder "data/queue", the default of configuration key `adapter.config.file_path`, does not exist: create it in the compose folder, or set the key in config_override to a folder that exists
+```
+
 The operator chooses a place with a value in `environment`, `env_file`, or `config_override`, also
-when the value is equal to the default. A value of the operator that gives no grant refuses the
-start with `FX_SEAL_NOT_COMPILED` or `FX_SEAL_OPERATOR_PLANE`. When the operator and a default give
-the same address, the start is refused too. A value that only the stored configuration entry holds
-always refuses the start.
+when the value is equal to the default. The seal does not read lists: a key that points in a list of
+`config_override` counts as chosen, with no value. A value of the operator that gives no grant
+refuses the start with `FX_SEAL_NOT_COMPILED` or `FX_SEAL_OPERATOR_PLANE`. When the operator and a
+default give the same address, the start is refused too. A value that only the stored configuration
+entry holds always refuses the start.
 
 A configuration key of an effect can have `*` as one of its parts, for each entry of a map:
 `buckets.*.endpoint_url`. The seal has one place for each entry of `buckets`: the value of the entry,
@@ -1814,18 +1822,21 @@ While the run has its seal, `compose::status` gives every place in `seal_left_ou
 ]
 ```
 
-`key` is absent when the author wrote the place in the type. `to_open` is absent when no value of
-the operator can open the place. `host` and `port` are there only for a default on the host's
-loopback or on the engine.
+`key` is absent when the author wrote the place in the type. Then `host` and `port`, or `path`, have
+the place. For a place with a key, only a default on the host's loopback or on the engine has `host`
+and `port`: the value of another key is not shown. `to_open` is absent when no value of the operator
+can open the place.
 
 What the worker sees at a place left out:
 
-- **An address.** The sandbox refuses a connection, and the engine records a
+- **An IPv4 address or `localhost`.** The sandbox refuses a connection, and the engine records a
   [breach](../reference/engine-protocol#breaches). In the guest, `localhost` is the gateway, so the
   breach shows `100.96.0.1` and the port. For a default on the host's loopback, Compose then prints a
   warning that names the key. When the worker ends with a code that is not 0 after that, the reason
-  of `FX_SEAL_WORKLOAD_EXITED` names the key too. A name that the seal does not have, such as one
-  under a wildcard, does not resolve in the guest.
+  of `FX_SEAL_WORKLOAD_EXITED` names the key too.
+- **Another name.** A name that the seal does not have, such as one under a wildcard, does not
+  resolve in the guest. The worker makes no connection, so there is no breach. A name that the seal
+  has with another port does resolve: the sandbox refuses the connection, and there is a breach.
 - **A file or a folder.** The guest does not have the host's file or folder, and a write fails, as
   the guest's root is read-only. Only `/tmp`, `/var/tmp`, `/dev/shm`, and `/workspace` are writable:
   they are the guest's own, so what the worker writes there does not reach the host.

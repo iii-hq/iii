@@ -42,14 +42,16 @@
           "functions": [
             "w::f"
           ],
-          "reason": "the path of the place is at or under /workspace, which a sealed guest keeps for itself"
+          "path": "/workspace/CANARY",
+          "reason": "the path of the folder \"/workspace/CANARY\" is at or under /workspace, which a sealed guest keeps for itself"
         },
         {
           "effect": "w:Log",
           "functions": [
             "w::f"
           ],
-          "reason": "the path of the place is at or under /tmp, which a sealed guest keeps for itself"
+          "path": "/tmp/CANARY.log",
+          "reason": "the path of the file \"/tmp/CANARY.log\" is at or under /tmp, which a sealed guest keeps for itself"
         }
       ],
       "mounts": [],

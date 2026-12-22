@@ -223,15 +223,55 @@ fn bless(case: &Case, actual: &Value) -> bool {
     true
 }
 
+/// `actual` without the hosts and paths that the author wrote in the type. Only a place left out
+/// that has no key shows one, and it is in `interface.json` as it is shown.
+fn without_fixed_places(actual: &Value, case: &Case) -> Value {
+    let mut rest = actual.clone();
+    let left_out = rest.pointer_mut("/seal/left_out");
+    for item in left_out.and_then(Value::as_array_mut).into_iter().flatten() {
+        let item = item.as_object_mut().expect("a place left out");
+        if item.contains_key("key") {
+            continue;
+        }
+        let (field, wrote): (_, &[&str]) = if item.contains_key("path") {
+            ("path", &["file", "folder"])
+        } else {
+            ("host", &["host"])
+        };
+        let shown = item.remove(field).expect("a fixed place names itself");
+        let effects = case.fixture["interface"]["functions"]
+            .as_array()
+            .expect("functions")
+            .iter()
+            .flat_map(|function| function["effects"].as_array().expect("effects"));
+        assert!(
+            effects
+                .filter(|effect| effect["name"] == item["effect"])
+                .any(|effect| wrote.iter().any(|name| effect["place"][*name] == shown)),
+            "{}: {shown} is not a place of the type",
+            case.name
+        );
+        let reason = item["reason"].as_str().expect("reason");
+        let shown = match field {
+            "path" => format!("{:?}", shown.as_str().expect("path")),
+            _ => shown.as_str().expect("host").to_string(),
+        };
+        assert!(reason.contains(&shown), "{}: {reason}", case.name);
+        item["reason"] = json!(reason.replace(&shown, "…"));
+    }
+    rest
+}
+
 #[test]
 fn every_fixture_compiles_to_its_expected_seal_or_diagnostics() {
     let mut failed = Vec::new();
     for case in cases() {
         let document = case.document();
         let (actual, _) = case.compile(document.as_ref(), &case.library());
+        let rest = without_fixed_places(&actual, &case);
         assert!(
-            !actual.to_string().to_lowercase().contains("canary"),
-            "{}: a value reached the output: {actual}",
+            !rest.to_string().to_lowercase().contains("canary"),
+            "{}: a value reached the output: {rest}",
             case.name
         );
         if actual != case.fixture["expected"] && !bless(&case, &actual) {

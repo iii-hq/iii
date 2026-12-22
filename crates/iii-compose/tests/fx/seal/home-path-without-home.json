@@ -34,7 +34,8 @@
           "functions": [
             "w::f"
           ],
-          "reason": "the path of the place starts with `~`, and the container env sets no absolute HOME",
+          "path": "~/CANARY",
+          "reason": "the path of the folder \"~/CANARY\" starts with `~`, and the container env sets no absolute HOME",
           "to_open": "set HOME in environment to an absolute path"
         }
       ],

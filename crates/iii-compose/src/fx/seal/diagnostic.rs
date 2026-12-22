@@ -142,11 +142,25 @@ impl fmt::Display for SealDiagnostic {
             }
             f.write_str(": ")?;
         }
-        let key = self
+        let place = self
             .key
             .as_ref()
             .map_or_else(|| "the place".to_string(), ToString::to_string);
-        match &self.code {
+        let (code, place) = (&self.code, place.as_str());
+        write!(f, "{}", Worded { code, place })
+    }
+}
+
+/// The text of a code about `place`: a key, or what the caller may show of a place.
+pub(super) struct Worded<'a> {
+    pub code: &'a DiagnosticCode,
+    pub place: &'a str,
+}
+
+impl fmt::Display for Worded<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let key = self.place;
+        match self.code {
             DiagnosticCode::InterfaceUnreadable => f.write_str("interface.json cannot be read"),
             DiagnosticCode::InterfaceSyntax { line, column } => write!(
                 f,

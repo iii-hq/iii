@@ -34,7 +34,8 @@
           "functions": [
             "w::f"
           ],
-          "reason": "the path of the place has a `..` part"
+          "path": "../CANARY",
+          "reason": "the path of the folder \"../CANARY\" has a `..` part"
         }
       ],
       "mounts": [],

@@ -690,6 +690,7 @@ fn start_with_a_place_left_out() -> SealedStart {
         key: Some(crate::fx::seal::KeyRef::Config("adapter.redis_url".into())),
         host: Some("localhost".into()),
         port: Some(6379),
+        path: None,
         reason: "why".into(),
         to_open: Some("set it".into()),
     }];

@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use iii_sandbox_contract::{SealMount, SealMountKind};
 
 use super::checks::{MAX_LISTED, PROTECTED, Refusal};
+use super::path::in_home;
 use super::{KeyRef, PathFrom, PathSources, shown};
 use crate::config::ComposeFile;
 
@@ -108,7 +109,7 @@ fn missing(kind: SealMountKind, from: &PathFrom) -> String {
                 || "which the author wrote in the type".to_string(),
                 |key| format!("the default of {key}"),
             );
-            let relative = !path.starts_with(['/', '~']);
+            let relative = !(path.starts_with('/') || in_home(path));
             (
                 format!("the {kind} {path:?}, {who},"),
                 if relative {

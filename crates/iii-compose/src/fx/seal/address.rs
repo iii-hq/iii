@@ -145,11 +145,15 @@ impl<'a> Values<'a> {
     }
 
     /// Whether the operator gives `key` a value of any type, in the container env or in the
-    /// override of the compose file. A null is no value.
+    /// override of the compose file. A null is no value. A key that points in a list of the
+    /// override counts: the seal does not read lists, and the worker can.
     pub fn set_by_operator(&self, key: &KeyRef) -> bool {
         match key {
             KeyRef::Env(name) => self.env.contains_key(name),
-            KeyRef::Config(dotted) => !matches!(self.operator_config.text_at(dotted), Ok(None)),
+            KeyRef::Config(dotted) => {
+                self.operator_config.is_in_list(dotted)
+                    || !matches!(self.operator_config.text_at(dotted), Ok(None))
+            }
         }
     }
 
@@ -221,6 +225,13 @@ impl Config {
             leaves,
             objects,
         }
+    }
+
+    /// Whether a part of `dotted` before its last one holds a list.
+    fn is_in_list(&self, dotted: &str) -> bool {
+        dotted
+            .match_indices('.')
+            .any(|(dot, _)| matches!(self.leaves.get(&dotted[..dot]), Some(Json::Array(_))))
     }
 
     /// The text at a dotted key (its last leaf; a null is no value). A key that holds an

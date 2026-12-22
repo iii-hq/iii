@@ -71,7 +71,7 @@ pub const ENGINE_SEALED_LISTENER_LINE: &str = "iii-fx-sealed-listener:";
 
 use self::address::{Origin, Values};
 use self::interface::{Claim, Want};
-use self::left_out::{Asks, Places, leaves_out};
+use self::left_out::{Asks, GivenBy, Places, Problem, leaves_out};
 use self::merge::MountWant;
 use self::path::Base;
 use crate::fx::places;
@@ -337,6 +337,7 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
     let mut defaults = Vec::new();
     let mut left_out = Places::default();
     let by_operator = |key: Option<&KeyRef>| key.is_some_and(|key| values.set_by_operator(key));
+    let trusted = input.ceiling == Ceiling::Confirmed;
     let claims = at_each_entry(claims, &values, &mut left_out, &mut problems);
     for Claim { at, want } in claims {
         match want {
@@ -347,7 +348,7 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
                             function: at.function.clone(),
                             item: at.item,
                         },
-                        Some(key) if defaulted => AddressFrom::Default {
+                        Some(key) if defaulted && !by_operator(Some(key)) => AddressFrom::Default {
                             key: key.clone(),
                             function: at.function.clone(),
                             item: at.item,
@@ -365,7 +366,16 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
                 Err(code) if leaves_out(&code) && !by_operator(source.key()) => {
                     let wildcard =
                         code == DiagnosticCode::HostNotSealable && values.wildcard_host(&source);
-                    left_out.problem(&at, source.key(), Asks::Address, &code, wildcard);
+                    left_out.problem(
+                        &at,
+                        Problem {
+                            from: GivenBy::address(&source),
+                            asks: Asks::Address,
+                            code: &code,
+                            wildcard,
+                            trusted,
+                        },
+                    );
                 }
                 Err(code) => problems.push(at.diagnostic(code, source.key())),
             },
@@ -377,7 +387,7 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
                 let mut in_operator_folder = false;
                 let resolved = values.get(&path).and_then(|(value, origin)| {
                     // A relative path is reserved only because the compose folder is.
-                    in_operator_folder = !value.starts_with('/');
+                    in_operator_folder = !(value.starts_with('/') || path::in_home(&value));
                     grant_path(&base, &value, origin, input.ceiling, &protected)
                         .map(|host_path| (host_path, (origin != Origin::Operator).then_some(value)))
                 });
@@ -405,7 +415,16 @@ pub fn compile(input: &SealInput<'_>) -> Result<CompiledSeal, Vec<SealDiagnostic
                             && !(in_operator_folder
                                 && matches!(code, DiagnosticCode::PathReserved { .. })) =>
                     {
-                        left_out.problem(&at, path.key(), Asks::Mount(kind), &code, false);
+                        left_out.problem(
+                            &at,
+                            Problem {
+                                from: GivenBy::path(&path),
+                                asks: Asks::Mount(kind),
+                                code: &code,
+                                wildcard: false,
+                                trusted,
+                            },
+                        );
                     }
                     Err(code) => problems.push(at.diagnostic(code, path.key())),
                 }
@@ -468,7 +487,16 @@ fn at_each_entry(
                     want: claim.want.at_key(&entry),
                 }),
                 Some(code) if leaves_out(&code) && !values.set_by_operator(&entry) => {
-                    left_out.problem(&claim.at, Some(&entry), Asks::of(&claim.want), &code, false);
+                    left_out.problem(
+                        &claim.at,
+                        Problem {
+                            from: GivenBy::Key(entry),
+                            asks: Asks::of(&claim.want),
+                            code: &code,
+                            wildcard: false,
+                            trusted: true,
+                        },
+                    );
                 }
                 Some(code) => problems.push(claim.at.diagnostic(code, Some(&entry))),
             }
