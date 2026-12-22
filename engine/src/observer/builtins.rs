@@ -7,7 +7,9 @@
 //! `engine::observers::list | get | dispose` (protocol.md §3.6).
 //!
 //! What a caller may see is gated like an invocation: an observer is visible
-//! when the caller's session may invoke the observed function. Disposing one
+//! when the caller's session may invoke the observed function, and for a
+//! sealed session (iii fx) only when its own run owns that function now: a row
+//! tells about the worker that observes it. Disposing one
 //! takes more: the observing worker itself, or an unrestricted caller (one
 //! with no RBAC in force: an in-process engine call, or a connection to a
 //! worker manager without an `rbac` section, which is trusted with every
@@ -158,8 +160,13 @@ impl ObserverRegistry {
     }
 
     fn visible(engine: &Engine, session: Option<&Arc<Session>>, observer: &Observer) -> bool {
+        let (namespace, function_id) = (&observer.function.0, &observer.function.1);
         session.is_none_or(|session| {
-            engine.is_function_allowed(session, Some(&observer.function.0), &observer.function.1)
+            session
+                .fx_seal
+                .as_ref()
+                .is_none_or(|bond| engine.sealed_owns_function(bond, namespace, function_id))
+                && engine.is_function_allowed(session, Some(namespace), function_id)
         })
     }
 

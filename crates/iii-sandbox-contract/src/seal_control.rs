@@ -42,8 +42,8 @@ pub const ON_FX_BREACH: &str = "engine::on-fx-breach";
 /// The functions in `default` that a sealed connection may call: what an SDK needs to
 /// register, stream, log, and read the function and worker lists. Everything else in
 /// `default` and every other namespace stays closed, except the functions that workers
-/// registered in the run's namespace and [`SEALED_OWN_CONFIGURATION_CALLS`]. The engine
-/// enforces this list; `fx::check` warns from it.
+/// registered in the run's namespace, [`SEALED_OWN_CONFIGURATION_CALLS`] and
+/// [`SEALED_OWN_FUNCTION_CALLS`]. The engine enforces this list; `fx::check` warns from it.
 ///
 /// `engine::workers::list` is a read: a sealed worker sees the connected workers, as any
 /// worker does.
@@ -74,6 +74,14 @@ pub const SEALED_OWN_CONFIGURATION_CALLS: [&str; 3] = [
     "configuration::ensure",
     "configuration::set",
 ];
+
+/// The calls a sealed connection may make, in `default`, about a function that its own run
+/// owns now only: `function_id` names it, and `namespace`, when given, is the run's. Not
+/// through a queue. A row tells about other workers: the name and connection id of the observing
+/// worker, the target and its namespace, and the args, filters, state, counters and policy of the
+/// observer. So the engine shows a sealed run no row of a function that another worker owns.
+/// `engine::observers::get` and `engine::observers::dispose` stay closed.
+pub const SEALED_OWN_FUNCTION_CALLS: [&str; 1] = ["engine::observers::list"];
 
 /// A live binding needs a continuous [`SEAL_EVENTS`] page at least this often.
 pub const SEAL_LEASE_MS: u64 = 10_000;

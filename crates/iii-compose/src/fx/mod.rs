@@ -179,6 +179,9 @@ pub struct FunctionResult {
     pub stopped: bool,
     /// The lines of each file that no case ran.
     pub not_reached: Value,
+    /// What the check cannot see, one text for each table of a database: the function is at
+    /// most `declared`, and more cases do not change it.
+    pub not_seen: Vec<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -446,6 +449,13 @@ fn result_of(
                 cases: number(data.get("cases")),
                 stopped: data.get("stopped").is_some_and(Json::truthy),
                 not_reached: to_value(data.get("not_reached").unwrap_or(&Json::Null)),
+                not_seen: data
+                    .get("not_seen")
+                    .and_then(Json::as_array)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(py_str)
+                    .collect(),
             })
         })
         .map(|mut function| {
@@ -512,6 +522,7 @@ fn interface_functions(checked: &Checked) -> Vec<FunctionResult> {
                 cases: 0,
                 stopped: false,
                 not_reached: json!({}),
+                not_seen: list::not_seen_of(entry).into_iter().collect(),
             })
         })
         .collect()

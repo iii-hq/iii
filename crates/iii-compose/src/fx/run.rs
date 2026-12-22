@@ -38,7 +38,7 @@ use super::judge::{
 };
 use super::list::{Checked, Fault, build_list, called, interface_of};
 use super::places::{Given, resolve_addresses, resolve_paths};
-use super::sealed_calls::{self, EngineCall};
+use super::sealed_calls::{self, EngineCall, Own};
 use super::stack::{CallsReader, Registered};
 use super::tiers::bound::Bound;
 
@@ -1009,7 +1009,11 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
     warnings.extend(more);
     // The seal warning asks the engine about the refused calls of the run too. An error
     // there loses only that warning.
-    let extra: BTreeSet<String> = sealed_calls::refused_functions(&run.engine, &plan.config_name)
+    let own = Own {
+        entry: &plan.config_name,
+        functions: &run.mine,
+    };
+    let extra: BTreeSet<String> = sealed_calls::refused_functions(&run.engine, own)
         .difference(&hosted)
         .cloned()
         .collect();
@@ -1032,7 +1036,7 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
         &interface,
         &hosted,
         &run.engine,
-        &plan.config_name,
+        own,
     ));
     Ok(Checked {
         run,

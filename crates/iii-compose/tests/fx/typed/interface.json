@@ -285,7 +285,7 @@
       "description": null,
       "request": null,
       "response": null,
-      "grade": "confirmed",
+      "grade": "declared",
       "laws": [],
       "effects": [
         {
@@ -441,7 +441,7 @@
           }
         ]
       },
-      "grade": "confirmed",
+      "grade": "declared",
       "laws": [],
       "effects": [
         {
