@@ -4,6 +4,7 @@ import type { ReactNode } from 'react'
 import { IconAndroid, IconApple } from '@/components/icons/iconly'
 import { TrackedLink } from '@/components/site/tracked-link'
 import { buttonVariants } from '@/components/ui/button'
+import { DOWNLOAD_CLICKED } from '@/lib/analytics'
 import { type App, detectScript, downloads, type Platform, rootDefaults } from '@/lib/download'
 import { cn } from '@/lib/utils'
 import { CliPanel } from './cli-panel'
@@ -104,7 +105,7 @@ function AppPanel({ app, location }: { app: App; location: string }) {
         </div>
         <TrackedLink
           href={href}
-          event="download_click"
+          event={DOWNLOAD_CLICKED}
           params={{ platform: app, location }}
           {...(phone ? { target: '_blank', rel: 'noopener noreferrer' } : {})}
           className={cn(buttonVariants(), 'pressable h-10 shrink-0 gap-2 rounded-xl px-4 text-[14px]')}

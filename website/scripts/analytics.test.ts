@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { CONSENT_KEY, detectInstallCommandType, trackEmailSignup, track, writeConsent } from "../lib/analytics"
+import { CONSENT_KEY, DOWNLOAD_CLICKED, detectInstallCommandType, trackDownloadClicked, trackEmailSignup, track, writeConsent } from "../lib/analytics"
 
 test("detectInstallCommandType recognizes the standard curl installer", () => {
   assert.equal(detectInstallCommandType("curl -fsSL https://iii.dev/registry/install/iii/latest.sh | sh"), "curl")
@@ -127,6 +127,34 @@ test("pending actions replay once after loaders, without email; decline drops ac
     assert.deepEqual(calls, [
       "load", ["first", { id: 1 }],
       ["email_submit", { form_location: "footer", method: "website_email_signup" }], "load",
+    ])
+  } finally {
+    for (const key of ["window", "localStorage"] as const) {
+      if (globals[key]) Object.defineProperty(globalThis, key, globals[key])
+      else Reflect.deleteProperty(globalThis, key)
+    }
+  }
+})
+
+test("every download reports one download_clicked event with its platform", () => {
+  const tracked: Array<{ event: string; params: unknown }> = []
+  const globals = Object.getOwnPropertyDescriptors(globalThis)
+  try {
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: { getItem: (key: string) => (key === CONSENT_KEY ? "accepted" : null) },
+    })
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: { iiiTrack: (event: string, params?: unknown) => tracked.push({ event, params }) },
+    })
+    for (const platform of ["cli", "mac", "ios", "android"] as const) trackDownloadClicked(platform, "hero")
+    assert.equal(DOWNLOAD_CLICKED, "download_clicked")
+    assert.deepEqual(tracked, [
+      { event: "download_clicked", params: { platform: "cli", location: "hero" } },
+      { event: "download_clicked", params: { platform: "mac", location: "hero" } },
+      { event: "download_clicked", params: { platform: "ios", location: "hero" } },
+      { event: "download_clicked", params: { platform: "android", location: "hero" } },
     ])
   } finally {
     for (const key of ["window", "localStorage"] as const) {
