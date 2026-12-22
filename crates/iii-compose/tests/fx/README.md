@@ -135,6 +135,10 @@ wrote.
 
 - `tests/fx_databases.rs` scans this source and checks each grade on runs that carry what the database
   saw (`databases` of a step), and the other cases of the rule.
+- `cargo test -p iii --test fx_check_postgres -- --ignored --nocapture --test-threads 1` runs
+  `fx::check` of this worker in microVMs, with its Postgres, and checks each grade. It also checks what
+  a step says about each kind of statement, and a client that tries to hide its work. It needs KVM or
+  HVF, the network and `III_FX_SANDBOX_ADAPTER`.
 - `node --test postgres-e2e/attacks.test.mjs` runs the code of the worker (`src/orders.ts`) with the
   setup of its cases on a real Postgres, with no engine: what each function does, the crafted id of
   `get-injectable`, and what a login and a read-only transaction stop. It starts the server in a

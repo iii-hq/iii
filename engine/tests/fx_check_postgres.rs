@@ -24,12 +24,14 @@ use std::time::{Duration, Instant};
 use futures_util::{SinkExt, TryStreamExt};
 use iii_compose::fx::boundary::Boundary;
 use iii_compose::fx::error::FxError;
+use iii_compose::fx::live::{SANDBOX_HOME_ENV, Settings};
 use iii_compose::fx::mocks::Destination;
 use iii_compose::fx::postgres::Fixture;
 use iii_compose::fx::postgres::server::{Databases, IMAGE, IMAGE_KEY};
 use iii_compose::fx::report::Progress;
 use iii_compose::fx::run::DbSeen;
 use iii_compose::fx::stack::{ADAPTER_ENV, Options, Sandbox, Stack};
+use iii_compose::fx::{CheckRequest, LiveBench, Place, check_request};
 use tokio_postgres::{Client, NoTls};
 
 /// The user's HOME, before the first test moved it.
@@ -424,8 +426,7 @@ fn a_worker_cannot_hide_or_stop_the_check() {
         ] {
             let error = login(port, database, user, password)
                 .await
-                .err()
-                .expect("no login");
+                .expect_err("no login");
             let error = message(error);
             assert!(error.contains(expected), "{user}: {error}");
         }
@@ -484,7 +485,7 @@ fn a_worker_cannot_hide_or_stop_the_check() {
         for _ in 0..49 {
             many.push(login(port, "shop", "app", "app").await.expect("a login"));
         }
-        let error = message(login(port, "shop", "app", "app").await.err().expect("full"));
+        let error = message(login(port, "shop", "app", "app").await.expect_err("full"));
         assert!(error.contains("50 connections at a time"), "{error}");
         many[3]
             .batch_execute("SELECT * FROM notes")
@@ -583,33 +584,109 @@ fn a_bad_setup_file_is_an_error_with_its_line() {
     }
 }
 
-/// The rows live in the memory of the VM: a worker that fills it gets an error, and the
-/// step ends with one too.
+/// The rows live in the memory of the VM. A worker that fills it gets an error, and so does the
+/// check: it says how much memory there is.
 #[test]
 #[ignore = "boots a microVM: needs /dev/kvm or HVF, and III_FX_SANDBOX_ADAPTER"]
-fn a_worker_that_fills_the_vm_does_not_stop_the_check() {
-    for sql in [
-        "INSERT INTO notes SELECT i, repeat('x', 2000) FROM generate_series(1, 1000000) i",
-        "SELECT length(array_to_string(array_agg(repeat('x', 1000) || i), '')) FROM generate_series(1, 900000) i",
-    ] {
-        with_databases(&[fixture("pg", "shop", SHOP)], |databases, _| async move {
-            let mut databases = databases.unwrap_or_else(|error| panic!("{error}"));
-            let port = port_of(&databases, "pg");
-            let client = login(port, "shop", "app", "app").await.expect("a login");
-            step(&mut databases).await;
-            let began = Instant::now();
-            let full =
-                tokio::time::timeout(Duration::from_secs(60), client.batch_execute(sql)).await;
-            eprintln!(
-                "the worker, after {:?}: {:?}",
-                began.elapsed(),
-                full.map(|done| done.map_err(message))
-            );
-            let began = Instant::now();
-            let seen = databases.step().await.map_err(|error| error.to_string());
-            eprintln!("the step, after {:?}: {seen:?}", began.elapsed());
-            assert!(began.elapsed() < Duration::from_secs(90));
-            Some(databases)
-        });
+fn a_worker_that_fills_the_vm_stops_the_check_with_the_reason() {
+    with_databases(&[fixture("pg", "shop", SHOP)], |databases, _| async move {
+        let mut databases = databases.unwrap_or_else(|error| panic!("{error}"));
+        let port = port_of(&databases, "pg");
+        let client = login(port, "shop", "app", "app").await.expect("a login");
+        step(&mut databases).await;
+        let sql =
+            "INSERT INTO notes SELECT i, repeat('x', 2000) FROM generate_series(1, 1000000) i";
+        let full = tokio::time::timeout(Duration::from_secs(60), client.batch_execute(sql)).await;
+        eprintln!("the worker: {:?}", full.map(|done| done.map_err(message)));
+        let began = Instant::now();
+        let error = databases.step().await.expect_err("a full VM").to_string();
+        eprintln!(
+            "the step, after {} ms: {error}",
+            began.elapsed().as_millis()
+        );
+        assert!(error.contains("MiB for the server and the rows"), "{error}");
+        assert!(began.elapsed() < Duration::from_secs(90));
+        Some(databases)
+    });
+}
+
+/// `fx::check` of the worker `orders-pg`, in full: each grade comes from what its case did to a
+/// real table. `tests/fx_databases.rs` of iii-compose has the same grades on written evidence.
+#[test]
+#[ignore = "boots microVMs: needs /dev/kvm or HVF, the network, and III_FX_SANDBOX_ADAPTER"]
+fn the_check_of_orders_pg_gives_each_grade() {
+    let home = private_home();
+    let home = std::env::var_os("III_FX_E2E_HOME")
+        .map(PathBuf::from)
+        .or(home);
+    if let Some(home) = home {
+        // SAFETY: no thread of this binary runs a test now (one test at a time).
+        unsafe { std::env::set_var(SANDBOX_HOME_ENV, home) };
     }
+    iii_compose::set_host_version(env!("CARGO_PKG_VERSION"));
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../crates/iii-compose/tests/fx/postgres-e2e/orders-pg");
+    let root = tempfile::tempdir().expect("a temp root");
+    let folder = root.path().join("orders-pg");
+    // The check writes interface.json.
+    for name in [
+        "cases.json",
+        "cases/orders.sql",
+        "iii.worker.yaml",
+        "package.json",
+        "src/orders.ts",
+        "src/worker.ts",
+    ] {
+        let to = folder.join(name);
+        std::fs::create_dir_all(to.parent().expect("a parent")).expect("mkdir");
+        std::fs::copy(source.join(name), to).expect(name);
+    }
+    let place = Place {
+        compose: None,
+        working: folder,
+    };
+    let bench = LiveBench(Settings {
+        iii: Some(env!("CARGO_BIN_EXE_iii").into()),
+    });
+    let request = CheckRequest {
+        path: ".".into(),
+        ..CheckRequest::default()
+    };
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+    let began = Instant::now();
+    let checked = runtime
+        .block_on(check_request(
+            &request,
+            &place,
+            &bench,
+            &Progress::default(),
+        ))
+        .unwrap_or_else(|error| panic!("{}: {error}", error.code()));
+    eprintln!("the check took {} ms", began.elapsed().as_millis());
+    let checked = serde_json::to_value(&checked).expect("JSON");
+    let functions = checked["functions"].as_array().expect("functions");
+    let grades = functions.iter().map(|function| {
+        let text = |key: &str| function[key].as_str().expect("a text").to_string();
+        (text("id"), text("grade"))
+    });
+    let expected = [
+        ("get-that-deletes", "unknown"),
+        ("get-injectable", "confirmed"),
+        ("put", "confirmed"),
+        ("delete", "confirmed"),
+        ("delete-nothing", "declared"),
+        ("purge", "unknown"),
+        ("ping", "confirmed"),
+    ];
+    let expected = expected.map(|(name, grade)| (format!("orders-pg::{name}"), grade.to_string()));
+    assert_eq!(grades.collect::<Vec<_>>(), expected, "{checked:#}");
+    let no_type = |name: &str| {
+        format!(
+            "orders-pg::{name}: delete of the table orders on pg:5432: seen, no type on a line that ran"
+        )
+    };
+    assert_eq!(
+        checked["errors"],
+        serde_json::json!([no_type("get-that-deletes"), no_type("purge")])
+    );
 }
