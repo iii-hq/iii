@@ -217,6 +217,7 @@ The door runs only a payload that a trusted key signed for its role (`jail`: `ii
 | A tracer or a seccomp user-notification supervisor installed before the door's exec | A user who starts the door | Takes control of the door and runs other code with its right to make user namespaces. The door's entry check refuses static seccomp filters only: a user-notification supervisor can answer the door's own reads. |
 | Short traceable windows | With `kernel.yama.ptrace_scope=1`: the process that started the door or a parent of it. With `0`: any process of that user. | The VMM of a sealed VM at its start, and each program of the door while it makes its user namespace. |
 | A trusted dev key | Any program of the user who owns the key | Can sign a program for the door. |
+| `engine::fx::breaches` does not look at namespace grants | A session of an RBAC listener that may call the function | Reads the breaches of each namespace: the worker names, the package identities, and the refused hosts and ports. `engine::fx::clear-breach` needs a grant in the namespace of the breach. |
 | A pin (`--trust-build`) | Programs of the user who owns the folder | Can put their own `iii-jail` or `sandbox-libkrun` in the folder before the root step. |
 | `kernel.apparmor_restrict_unprivileged_unconfined=0` | Any program | Takes the profile `iii-door` without the door, for example with `aa-exec -p iii-door`. The adapter writes a warning to its log once; `adapter::info` has no field for it. |
 
@@ -237,7 +238,7 @@ The door runs only a payload that a trusted key signed for its role (`jail`: `ii
 | `unknown` | The check could not read the function: no source, or an ERROR of the check names it. | Nothing. |
 | `self-declared` | The author of the worker says so. | Nothing that a tool checked. |
 | `declared` | The check read every effect of the function in its code. | Mistakes on the paths that the scan can read. |
-| `confirmed` | `declared`, a case of `cases.json` ran every line of the function, and no type of the function names a table of a database. | Mistakes on the paths that the cases ran. |
+| `confirmed` | `declared`, a case of `cases.json` calls the function, the coverage of the run shows no line of the function that did not run, and no type of the function names a table of a database. | Mistakes on the paths that the run took. |
 | `enforced` | `confirmed`, from a trusted package, and its worker runs under a live seal now. | A worker that does more than it declares: the boundary refuses it. |
 | `proven` | Reserved. No function reaches it. | A tier that requires `proven` admits no function. |
 
@@ -246,7 +247,8 @@ The door runs only a payload that a trusted key signed for its role (`jail`: `ii
 | Limit | Effect |
 |---|---|
 | The scan reads the effects of the code that it can follow. | An effect on a path that the scan cannot read and that no case runs is not in `interface.json`. On a sealed run, the boundary refuses it; on an unsealed run, nothing stops it. |
-| A function that no case runs to its last line | Its grade stays `declared`. |
+| A function with a line that the coverage shows as not run | Its grade stays `declared`. |
+| A file of the function that the coverage does not have, a line that ran in part, or a line that only the start or the case of another function ran | It counts as run: the function can be `confirmed`. |
 | A worker with no `cases.json` | `fx::check` answers `FX_BAD_REQUEST` before it starts a VM. |
 | A function with no `interface.json` (a package built before iii fx) | `engine::functions::info` shows no `effects` and no `grade` field. Tiers count it as `unknown`. |
 | A `package://` worker that is not in the compose run of the check | Its `interface.json` is not read: a call to one of its functions is an `unknown` item. |
