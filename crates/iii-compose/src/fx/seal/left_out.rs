@@ -325,19 +325,22 @@ impl Places {
         self.add(at, (effect, from, reason, Some(to_open)));
     }
 
-    /// By effect, then place: at most [`MAX_PLACES`] places in [`MAX_BYTES`] of JSON, and the
-    /// count of the others. The defaults on the operator plane come first in this choice: they
-    /// are the ones that explain a breach.
+    /// At most [`MAX_PLACES`] places in [`MAX_BYTES`] of JSON, and the count of the others. First
+    /// the default files, because a write there can fail with no breach and with no other line.
+    /// Then by effect and place. Before the others, the choice takes the defaults on the operator
+    /// plane: they are the ones that explain a breach.
     pub fn into_list(self) -> (Vec<LeftOut>, usize) {
         let total = self.0.len();
-        let (planes, others): (Vec<_>, Vec<_>) = self
-            .into_places()
-            .enumerate()
-            .partition(|(_, place)| place.key.is_some() && place.host.is_some());
+        let rank = |place: &LeftOut| match place.key {
+            Some(_) if place.path.is_some() => 0,
+            Some(_) if place.host.is_some() => 1,
+            _ => 2,
+        };
+        let mut places: Vec<_> = self.into_places().enumerate().collect();
+        places.sort_by_key(|(_, place)| rank(place));
         let mut bytes = 0;
-        let mut list: Vec<_> = planes
+        let mut list: Vec<_> = places
             .into_iter()
-            .chain(others)
             .filter(|(_, place)| {
                 let size = serde_json::to_vec(place).map_or(usize::MAX, |json| json.len());
                 let fits = size <= MAX_BYTES - bytes;
@@ -346,7 +349,7 @@ impl Places {
             })
             .take(MAX_PLACES)
             .collect();
-        list.sort_by_key(|(index, _)| *index);
+        list.sort_by_key(|(index, place)| (rank(place) != 0, *index));
         let more = total - list.len();
         (list.into_iter().map(|(_, place)| place).collect(), more)
     }
@@ -529,6 +532,26 @@ mod tests {
                 .reason
                 .ends_with("(why); a connection there fails")
         );
+    }
+
+    /// The start names a default file that is left out, whatever the number of the other places.
+    #[test]
+    fn a_default_file_comes_before_the_other_places() {
+        let mut places = Places::default();
+        let key = |n: usize| KeyRef::Config(format!("dbs.e{n:03}.url"));
+        for n in 0..2 * MAX_PLACES {
+            let address = ("localhost".into(), 5432);
+            places.plane(&at("w::f", "w:A"), &key(n), address, "why");
+        }
+        places.absent(&at("w::f", "w:File"), &key(0), "/srv/shop/data/shop.db");
+        let (list, more) = places.into_list();
+        assert_eq!((list.len(), more), (MAX_PLACES, MAX_PLACES + 1));
+        assert_eq!(list[0].path.as_deref(), Some("/srv/shop/data/shop.db"));
+        // Then by effect and place, as before.
+        assert_eq!(list[1].key, Some(key(0)));
+        assert_eq!(list[MAX_PLACES - 1].key, Some(key(MAX_PLACES - 2)));
+        let first = &notices(&list, more)[0];
+        assert!(first.contains("/srv/shop/data/shop.db"), "{first}");
     }
 
     #[test]
