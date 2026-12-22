@@ -1698,7 +1698,9 @@ printf '{"profile":"%s","program":"%s"}\n' "$(tr '\n' ' ' < "$p")" "$program"
                 let (code, out, err) = run_sh_with(&command, Some(&bin));
                 assert!(code.is_some_and(|c| c != 0), "{stub} {why}: {out}{err}");
                 let text = out + &err;
-                assert!(text.contains(&format!("{stub}: {says}")), "{why}: {text}");
+                // Bash and dash have other words between the two.
+                let told = |line: &str| line.contains(&format!("{stub}: ")) && line.contains(says);
+                assert!(text.lines().any(told), "{why}: {text}");
             };
             let path = bin.join(stub);
             fails("is missing", "not found");

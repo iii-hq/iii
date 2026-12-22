@@ -197,9 +197,17 @@ mod tests {
     #[test]
     fn a_new_script_runs_while_other_threads_fork() {
         use std::sync::atomic::{AtomicBool, Ordering};
+        /// Stops the threads also when the test panics: the scope waits for them.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
         let dir = tempfile::tempdir().unwrap();
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
+            let stop = Stop(&done);
             for _ in 0..4 {
                 scope.spawn(|| {
                     while !done.load(Ordering::Relaxed) {
@@ -214,7 +222,7 @@ mod tests {
                     Command::new(&path).status().map_err(|e| e.to_string())
                 })
                 .collect();
-            done.store(true, Ordering::Relaxed);
+            drop(stop);
             for run in runs {
                 assert!(run.as_ref().is_ok_and(|status| status.success()), "{run:?}");
             }
