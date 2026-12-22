@@ -102,7 +102,7 @@ LC_ALL=C sort -u -t "$tab" -k1,1 "$state/found" > "$state/new" || exit 1
 if [ -f "$state/old" ]; then
   awk -F '\t' '
     NR == FNR { kind[$1] = $2; mark[$1] = $3 FS $4; next }
-    !($1 in kind) { print "C\t" $1; next }
+    !($1 in kind) { print ($2 == "d" ? "F" : "C") "\t" $1; next }
     { if ($2 != "d" && mark[$1] != $3 FS $4) print "M\t" $1; delete kind[$1] }
     END { for (path in kind) print "D\t" path }
   ' "$state/old" "$state/new" > "$state/delta" || exit 1
@@ -147,22 +147,23 @@ fn source_of_cache(path: &str) -> Option<(String, bool)> {
 }
 
 /// `changes` without the writes that Python itself makes: the cache of a file of `sources`, and
-/// the new `__pycache__` folder of such a cache. Any other file with such a name stays.
+/// the new `__pycache__` folder next to such a file, which Python makes before the cache. Any
+/// other file with such a name stays.
 pub fn without_python_caches(
     mut changes: Vec<FileChange>,
     sources: &BTreeSet<String>,
 ) -> Vec<FileChange> {
-    let mut folders = BTreeSet::new();
+    let folders: BTreeSet<_> = sources.iter().map(|s| Path::new(s).parent()).collect();
     changes.retain(|change| {
+        if change.detail == FOLDER_CREATED {
+            let path = Path::new(&change.path);
+            return !(path.ends_with("__pycache__") && folders.contains(&path.parent()));
+        }
         let made = source_of_cache(&change.path).is_some_and(|(source, temporary)| {
             sources.contains(&source) && (change.access == "write" || temporary)
         });
-        if made && let Some((folder, _)) = change.path.rsplit_once('/') {
-            folders.insert(folder.to_string());
-        }
         !made
     });
-    changes.retain(|change| change.detail != "created" || !folders.contains(&change.path));
     changes
 }
 
@@ -846,31 +847,28 @@ impl Measure {
         .map_err(|error| FxError::CoverageLost(format!("the coverage: {error}")))?;
         let taken = host.taken();
         let note = host.note().map(str::to_string);
+        let lost = host.lost().map(str::to_string);
         self.host = Some(host);
         if taken > 0 {
             // An archive it did not remove is in the next manifest, and skipped.
             let _ = vm.exec(stack, &confirm_command(STATE, taken), SHORT).await;
         }
-        Ok(self.outcome(snapshot, note))
+        Ok(self.outcome(snapshot, note, lost))
     }
 
-    /// The snapshot that the host made, or its note, which says why it made none. The note of a
-    /// good snapshot says what it left out: it goes in [`Measure::warnings`].
+    /// The snapshot that the host made, or its note, which says why it made none. `lost`, the
+    /// part of the note on data that no later snapshot has, goes in [`Measure::warnings`].
     fn outcome(
         &mut self,
         snapshot: Option<Snapshot>,
         note: Option<String>,
+        lost: Option<String>,
     ) -> Result<Snapshot, String> {
-        match without_fx(snapshot) {
-            Some(snapshot) => {
-                let warning = note.map(|note| format!("the coverage is not whole: {note}"));
-                if let Some(warning) = warning.filter(|warning| !self.warnings.contains(warning)) {
-                    self.warnings.push(warning);
-                }
-                Ok(snapshot)
-            }
-            None => Err(note.unwrap_or_else(|| "no snapshot".into())),
+        let warning = lost.map(|lost| format!("the coverage is not whole: {lost}"));
+        if let Some(warning) = warning.filter(|warning| !self.warnings.contains(warning)) {
+            self.warnings.push(warning);
         }
+        without_fx(snapshot).ok_or_else(|| note.unwrap_or_else(|| "no snapshot".into()))
     }
 }
 
@@ -893,6 +891,8 @@ pub fn rust_env() -> String {
         .collect()
 }
 
+const FOLDER_CREATED: &str = "folder created";
+
 /// The disk changes of a listing: `C\t/path` and the like.
 pub fn changes_of(output: &str) -> Vec<FileChange> {
     let mut seen = BTreeSet::new();
@@ -902,6 +902,7 @@ pub fn changes_of(output: &str) -> Vec<FileChange> {
             let (action, path) = line.split_once('\t')?;
             let (access, detail) = match action {
                 "C" => ("write", "created"),
+                "F" => ("write", FOLDER_CREATED),
                 "M" => ("write", "changed"),
                 "D" => ("delete", "deleted"),
                 _ => return None,
@@ -1445,11 +1446,57 @@ mod tests {
         );
     }
 
+    async fn llvm_measure(worker: &Path, data: &Path) -> Measure {
+        let coverage = build::Coverage {
+            tool: Tool::Llvm,
+            folder: worker.to_path_buf(),
+            binary: None,
+            toolchain: None,
+            build_files: Vec::new(),
+        };
+        Measure::new(&coverage, data).await.expect("measure")
+    }
+
+    /// The archive `seq` of a snapshot, with these files.
+    fn coverage_archive(seq: u64, files: &[(&str, &str)]) -> (iii_fx_coverage::Archive, Vec<u8>) {
+        use sha2::Digest as _;
+        let mut tar = tar::Builder::new(Vec::new());
+        for (name, text) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(text.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, name, text.as_bytes())
+                .expect("entry");
+        }
+        let bytes = tar.into_inner().expect("tar");
+        let archive = iii_fx_coverage::Archive {
+            seq,
+            path: format!("{seq}.tar.gz"),
+            size: bytes.len() as u64,
+            sha256: format!("{:x}", sha2::Sha256::digest(&bytes)),
+        };
+        (archive, bytes)
+    }
+
+    impl Measure {
+        /// The snapshot of `archives`, as [`Measure::try_snapshot`] takes it.
+        fn took(
+            &mut self,
+            archives: &[(iii_fx_coverage::Archive, Vec<u8>)],
+        ) -> Result<Snapshot, String> {
+            let host = self.host.as_mut().expect("host");
+            let snapshot = host.add(archives);
+            let note = host.note().map(str::to_string);
+            let lost = host.lost().map(str::to_string);
+            self.outcome(snapshot, note, lost)
+        }
+    }
+
     /// A good snapshot with a source that the host does not read (here a FIFO) says so, once.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_good_snapshot_keeps_the_note_of_a_source_that_is_not_readable() {
-        use sha2::Digest as _;
         let dir = tempfile::tempdir().expect("dir");
         let worker = dir.path().join("w");
         std::fs::create_dir_all(worker.join("src")).expect("src");
@@ -1459,16 +1506,7 @@ mod tests {
             nix::sys::stat::Mode::from_bits_truncate(0o600),
         )
         .expect("mkfifo");
-        let coverage = build::Coverage {
-            tool: Tool::Llvm,
-            folder: worker.clone(),
-            binary: None,
-            toolchain: None,
-            build_files: Vec::new(),
-        };
-        let mut measure = Measure::new(&coverage, &dir.path().join("coverage"))
-            .await
-            .expect("measure");
+        let mut measure = llvm_measure(&worker, &dir.path().join("coverage")).await;
         let file = |name: &str| {
             json!({
                 "filename": worker.join(name),
@@ -1476,28 +1514,10 @@ mod tests {
             })
         };
         let export = json!({ "data": [{ "files": [file("src/main.rs"), file("src/pipe.rs")] }] });
+        let export = export.to_string();
         for seq in 1..=2 {
-            let mut tar = tar::Builder::new(Vec::new());
-            for name in ["last.json", "total.json"] {
-                let text = export.to_string();
-                let mut header = tar::Header::new_gnu();
-                header.set_size(text.len() as u64);
-                header.set_mode(0o644);
-                header.set_cksum();
-                tar.append_data(&mut header, name, text.as_bytes())
-                    .expect("entry");
-            }
-            let bytes = tar.into_inner().expect("tar");
-            let archive = iii_fx_coverage::Archive {
-                seq,
-                path: format!("{seq}.tar.gz"),
-                size: bytes.len() as u64,
-                sha256: format!("{:x}", sha2::Sha256::digest(&bytes)),
-            };
-            let host = measure.host.as_mut().expect("host");
-            let snapshot = host.add(&[(archive, bytes)]);
-            let note = host.note().map(str::to_string);
-            let snapshot = measure.outcome(snapshot, note).expect("a good snapshot");
+            let archive = coverage_archive(seq, &[("last.json", &export), ("total.json", &export)]);
+            let snapshot = measure.took(&[archive]).expect("a good snapshot");
             assert_eq!(snapshot.last["src/main.rs"], [1]);
         }
         assert_eq!(
@@ -1506,6 +1526,31 @@ mod tests {
                 "the coverage is not whole: src/pipe.rs is not a regular file: the host does not read it"
             ]
         );
+    }
+
+    /// Raw profiles that LLVM rejected are lost when their snapshot is taken, also when it gives
+    /// no lines: the next good snapshot does not hide that. A snapshot that the host could not
+    /// read stays in the VM, and loses nothing.
+    #[tokio::test]
+    async fn lines_that_are_lost_before_a_good_snapshot_are_a_warning() {
+        let dir = tempfile::tempdir().expect("dir");
+        let worker = dir.path().join("w");
+        std::fs::create_dir_all(worker.join("src")).expect("src");
+        std::fs::write(worker.join("src/main.rs"), "fn main() {\n}\n").expect("main.rs");
+        let mut measure = llvm_measure(&worker, &dir.path().join("coverage")).await;
+        let segments = json!([[1, 1, 1, true, true, false], [2, 2, 0, false, false, false]]);
+        let file = json!({ "filename": worker.join("src/main.rs"), "segments": segments });
+        let export = json!({ "data": [{ "files": [file] }] }).to_string();
+        let good = |seq| coverage_archive(seq, &[("last.json", &export), ("total.json", &export)]);
+        let rejected = coverage_archive(1, &[("notes", "a.profraw: malformed")]);
+        let mut cut = good(2);
+        cut.1.pop();
+
+        assert!(measure.took(&[rejected]).is_err());
+        assert!(measure.took(&[cut]).is_err());
+        assert!(measure.took(&[good(2)]).is_ok());
+        let lost = "the coverage is not whole: archive 1: a.profraw: malformed";
+        assert_eq!(measure.warnings, [lost]);
     }
 
     /// The listing script on this host: two runs, a write, a change and a delete.
@@ -1588,7 +1633,7 @@ mod tests {
             std::fs::create_dir_all(path.parent().expect("folder")).expect("folder");
             std::fs::write(path, "1").expect("write");
         };
-        for name in ["worker.py", "lib/__init__.py", "lib/data.json"] {
+        for name in ["worker.py", "lib/__init__.py", "lib/data.json", "own/m.py"] {
             write(name);
         }
         std::os::unix::fs::symlink("worker.py", root.join("alias.py")).expect("link");
@@ -1596,7 +1641,13 @@ mod tests {
         sh(&python_sources(&state.display().to_string()));
         let listed = std::fs::read_to_string(state.join("sources")).expect("sources");
         let sources: BTreeSet<String> = listed.lines().map(str::to_string).collect();
-        assert_eq!(sources.len(), 3, "{sources:?}");
+        assert_eq!(sources.len(), 4, "{sources:?}");
+
+        // Python makes the folder before the cache: a listing can come between the two.
+        for folder in ["__pycache__", "lib/__pycache__"] {
+            std::fs::create_dir(root.join(folder)).expect("folder");
+        }
+        assert!(without_python_caches(changes_of(&sh(&command)), &sources).is_empty());
 
         for name in [
             "__pycache__/worker.cpython-312.pyc",
@@ -1620,6 +1671,8 @@ mod tests {
             "lib/__pycache__/sub/worker.cpython-312.pyc",
             "other/__pycache__",
             "other/__pycache__/worker.cpython-312.pyc",
+            // A file, not the folder that Python makes.
+            "own/__pycache__",
         ];
         for name in hidden.iter().filter(|name| **name != "other/__pycache__") {
             write(name);
