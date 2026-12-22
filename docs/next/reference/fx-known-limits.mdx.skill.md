@@ -258,6 +258,7 @@ The door runs only a payload that a trusted key signed for its role (`jail`: `ii
 | Reads of a file | `fx::check` sees no read of a file, in the scan or in the run. A sealed run refuses a read outside its grants. |
 | The cache of a `.py` file of a Python worker (`__pycache__/<name>.<tag>.pyc`) | `fx::check` takes a write of it as one of Python, and does not read its bytes: a worker can hide data there. A sealed run refuses a write outside its grants. |
 | Listeners | `fx::check` records no listening socket: a worker that binds a port has no effect for it. |
+| Work in the background (a loop or a timer of the worker) makes a call with no caller function | The call goes to the function whose case runs at that moment (or to the start), so `interface.json` can change between two runs. In a Node worker, a timer or a task that a handler starts keeps that handler as the caller, and in a Python worker an `asyncio` timer or task (not `threading.Timer`): the call also goes to the function of that handler. |
 
 <Note>
   For every limit of the check itself (builds, coverage, sizes, hosts), see
