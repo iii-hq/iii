@@ -42,6 +42,11 @@
 //! call gets the registered function that reaches it: the handler, and the
 //! local functions that the handler calls.
 //!
+//! In JavaScript and Python, the request can also be a name with one value that
+//! no code changes, or a parameter of a helper whose callers pass a request. A
+//! call whose request the scan does not know is a call with no target. An
+//! imported name is the constant at the top of the file that the import names.
+//!
 //! A local function is found by how the code calls it. In JavaScript, Python
 //! and Go, a bare name (`save(x)`) finds a free function; a member call
 //! (`x.save()`) finds a method, or a free function that an object can hold:
@@ -149,6 +154,10 @@ pub const START: &str = "start";
 /// the registration or the engine call that uses it.
 pub const HELPER_STEPS: usize = 8;
 
+/// The [`Call::how`] of an id that is not known, of a request that can also have another
+/// id: `rest` of `{ function_id: 'a::b', ...rest }` can change `a::b`.
+pub const OTHER_ID: &str = "another id";
+
 /// A name as Python reads it: in NFKC. `ｓｔａｔｅ` is `state`.
 pub fn python_name(name: &str) -> String {
     lang::python_name(name)
@@ -187,13 +196,13 @@ impl<const N: usize> From<[(Vec<String>, String); N]> for Bindings {
 }
 
 /// An engine call, or a call through a binding.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Call {
     pub file: String,
     pub line: usize,
     /// The function id, or None when it is not known.
     pub target: Option<String>,
-    /// "fixed text", "constant", "helper", "binding" or "not known".
+    /// "fixed text", "constant", "helper", "binding", "not known" or [`OTHER_ID`].
     pub how: String,
     /// The id expression, as written.
     pub text: String,

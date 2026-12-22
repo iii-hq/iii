@@ -1100,8 +1100,15 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                     "kind" => "unknown", "function" => "an id not known", "type" => Json::Null,
                     "at" => at.clone(), "grade" => "in code",
                 }));
+                let more = match typed {
+                    Some(typed) => format!(
+                        "{} says one id, and a part of the request can give another one: write `function_id` after it.",
+                        types[*typed].text
+                    ),
+                    None => "A Call type can say it.".to_string(),
+                };
                 warnings.push(format!(
-                    "{}: a call with an id not known: the test cannot tell what it does. A Call type can say it.",
+                    "{}: a call with an id not known: the test cannot tell what it does. {more}",
                     at.as_deref().unwrap_or("None")
                 ));
                 continue;

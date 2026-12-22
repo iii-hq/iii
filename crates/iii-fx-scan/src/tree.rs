@@ -181,6 +181,19 @@ pub(crate) fn within(node: N, ancestor: N) -> bool {
     ancestor.start() <= node.start() && node.end() <= ancestor.end()
 }
 
+/// The function of a call. The TypeScript grammar reads `await x.f<T>(1)` as
+/// `(await x.f)<T>(1)`, and `!x.f<T>(1)` and `a + x.f<T>(1)` in the same way:
+/// with type arguments, the function is the last operand.
+pub(crate) fn called(call: N) -> Option<N> {
+    let mut function = call.field("function")?;
+    while call.field("type_arguments").is_some()
+        && function.is(&["await_expression", "unary_expression", "binary_expression"])
+    {
+        function = function.named_without(&["comment"]).last().copied()?;
+    }
+    Some(function)
+}
+
 /// The value of a string node, or None.
 pub(crate) fn unquote(node: Option<N>) -> Option<String> {
     let node = node?;
