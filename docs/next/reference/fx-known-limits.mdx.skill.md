@@ -264,6 +264,7 @@ seal holds its connections and files, whatever its grade is.
 | A function with one case that passes and one that fails | The lines that ran in the case that failed count as run: the function can be `confirmed`, also when its error came before an effect. A warning names the case. |
 | A handler that catches an error and returns a value | The case passes: the check does not read the answer. The function can be `confirmed`, also when the error came before an effect. |
 | A private function that fails, when the function that calls it catches the error | The case passes, so it is a run of the private function: the private function can be `confirmed`. |
+| A function that only an observer of failures calls | The case of the observer must fail, so the function is at most `declared`. A case that calls the function itself, and passes, gives `confirmed`. |
 | A function that an observer calls and that still runs when the cases end | The check does not see how the call ends, and the lines that ran count as run: the function can be `confirmed`, also when it fails later. |
 | A worker with no `cases.json` | `fx::check` answers `FX_BAD_REQUEST` before it starts a VM. |
 | A function with no `interface.json` (a package built before iii fx) | `engine::functions::info` shows no `effects` and no `grade` field. Tiers count it as `unknown`. |

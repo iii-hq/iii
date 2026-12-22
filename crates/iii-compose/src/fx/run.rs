@@ -684,6 +684,9 @@ pub struct RunResult {
     pub failed: BTreeMap<String, String>,
     /// The functions with a case that passed.
     pub passed: BTreeSet<String>,
+    /// The lines that ran only in a run without the mocks of a case that failed, each with the
+    /// case.
+    pub unproved: BTreeMap<String, BTreeMap<u32, String>>,
     /// Each case with no answer, with its function.
     pub no_answer: Vec<(String, String)>,
     pub functions: IndexMap<String, Function>,
@@ -929,8 +932,7 @@ const NOT_CALLED: &str = "it ran in the step of a function that does not call it
 const NOT_CLEAR: &str = "it ran in a step with a thing that has no type or no caller.";
 const SHARED: &str = "another function has the same lines.";
 const AT_START: &str = "the lines of its handler in the registration, or of a local function that it names, also ran at the start, so no case shows that it ran. When the registration has the whole handler, a line between its first and its last one can show it.";
-const NO_RUN: &str =
-    "no case that passes shows that it ran. Add a case of a public function that calls it.";
+const NO_RUN: &str = "no case that passes shows that it ran: a case with mocks counts only in its run with them. Add a case of a public function that calls it.";
 
 /// The places in `observers` whose line ran.
 fn made_by(observers: &[Observer], ran: &RanLines) -> BTreeSet<usize> {
@@ -1042,6 +1044,11 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
     let mut not_run: BTreeSet<String> = BTreeSet::new();
     let mut passed: BTreeSet<String> = BTreeSet::new();
     let mut failed: BTreeMap<String, String> = BTreeMap::new();
+    let mut unproved: BTreeMap<String, BTreeMap<u32, String>> = BTreeMap::new();
+    let mut proved: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+    for (file, lines) in start.lines.iter().flatten() {
+        proved.insert(file.clone(), lines.iter().copied().collect());
+    }
     let mut no_answer: Vec<(String, String)> = Vec::new();
     let [mut with_case, mut case_ran] = [BTreeSet::new(), BTreeSet::new()];
 
@@ -1145,8 +1152,22 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                 // planned, or pass before it needs them.
                 let is_last = with_mocks != given.is_empty();
                 private.add(&step, &calls, typed && with_caller, is_last && step.ok);
+                for (file, lines) in step.snapshot.iter().flat_map(|s| &s.last) {
+                    if is_last || step.ok || step.refused {
+                        proved.entry(file.clone()).or_default().extend(lines);
+                    } else {
+                        let of = unproved.entry(file.clone()).or_default();
+                        for line in lines {
+                            of.entry(*line).or_insert_with(|| case.name.clone());
+                        }
+                    }
+                }
                 if is_last && !step.refused {
-                    if step.ok {
+                    if step.ok && observed {
+                        // Only the ones that observe this function had its event.
+                        let of_it = plan.observing.iter().filter(|o| o.source == function_id);
+                        passed.extend(of_it.map(|o| o.target.clone()));
+                    } else if step.ok {
                         passed.extend(keys.iter().cloned());
                     } else {
                         let error = step.error.as_deref().unwrap_or("an error");
@@ -1273,6 +1294,10 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             add_seen(&mut into.seen, &data.seen, types);
         }
     }
+    for (file, lines) in &mut unproved {
+        let proved = proved.get(file);
+        lines.retain(|line, _| !proved.is_some_and(|lines| lines.contains(line)));
+    }
     // At the end, so a client that the worker made at a call counts too.
     start.refused = driver.refused().await?;
     // The calls after the last case are of its function, as the ones between two cases are of
@@ -1349,6 +1374,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             .collect(),
         failed,
         passed,
+        unproved,
         no_answer,
         mine,
         catalog,
@@ -1533,16 +1559,31 @@ fn renamed(inferred: &[Inferred], mine: &BTreeSet<String>) -> Vec<String> {
 /// case that passed, or with one of `events`, is at most `declared`. Many cases fail as planned, so
 /// a function that has another reason for its grade has none.
 fn failed_cases(
+    plan: &Plan,
     run: &RunResult,
     events: &BTreeMap<String, String>,
     errors: &[Fault],
     list: &mut Obj,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    for (id, why) in events {
-        let is_confirmed = refusals::is_confirmed(list, id);
+    let unproved = plan.handlers.iter().flatten().filter_map(|(id, parts)| {
+        let (file, line, case) = parts.iter().find_map(|(file, first, last)| {
+            let no_code = plan.no_code.get(file);
+            let mut lines = run.unproved.get(file)?.iter();
+            let (line, case) = lines.find(|(line, _)| {
+                (*first..=*last).contains(&(**line as usize))
+                    && !no_code.is_some_and(|lines| lines.contains(line))
+            })?;
+            Some((file, line, case))
+        })?;
+        let why = format!("{file}:{line} ran only in the case `{case}` without its mocks, and that run failed. Add a case that runs it and passes");
+        Some((id.clone(), why))
+    });
+    let events = events.iter().map(|(id, why)| (id.clone(), why.clone()));
+    for (id, why) in events.chain(unproved) {
+        let is_confirmed = refusals::is_confirmed(list, &id);
         refusals::lower(list, &BTreeSet::from([id.clone()]));
-        if is_confirmed && !errors.iter().any(|fault| fault.names(id)) {
+        if is_confirmed && !errors.iter().any(|fault| fault.names(&id)) {
             out.push(format!("{id}: {why}. A call that fails can stop before the function does what it does. At most declared."));
         }
     }
@@ -1563,6 +1604,17 @@ fn failed_cases(
                 "{id}: each of its cases failed: {first}. A case that fails can stop before the function does what it does. Add a case that passes. At most declared."
             ),
         });
+    }
+    for (id, function) in &run.functions {
+        // The other ones have their reason: see `no_case_ran`.
+        let is_judged = [&run.passed, &run.not_run].iter().any(|of| of.contains(id))
+            || run.failed.contains_key(id);
+        if function.cases > 0 && !is_judged && refusals::is_confirmed(list, id) {
+            refusals::lower(list, &BTreeSet::from([id.clone()]));
+            if !errors.iter().any(|fault| fault.names(id)) {
+                out.push(format!("{id}: no case calls it or a function that its observer watches. At most declared."));
+            }
+        }
     }
     for (id, ended) in &run.no_answer {
         let has_it = |w: &String| w.starts_with(&format!("{id}: ")) && w.contains(ended);
@@ -1645,7 +1697,13 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
     }
     errors.extend(plan.faults.iter().map(Fault::all));
     // The last one: it reads the grades and the ERRORs.
-    warnings.extend(failed_cases(&run, &refusals.events, &errors, &mut list));
+    warnings.extend(failed_cases(
+        plan,
+        &run,
+        &refusals.events,
+        &errors,
+        &mut list,
+    ));
     warnings.extend(plan.warnings.iter().cloned());
     warnings.extend(renamed(&plan.inferred, &run.mine));
     let (owners, mut hosted) = if plan.has_source() {
@@ -2236,20 +2294,24 @@ mod tests {
     #[test]
     fn a_failed_case_of_another_worker_is_one_of_the_observer() {
         let (pass, fail) = ((false, None), (false, Some("the error `E`")));
-        for (ends, grade, warnings) in [
-            (vec![pass], "confirmed", 0),
-            (vec![fail], "declared", 1),
-            (vec![pass, fail], "confirmed", 1),
+        let of_a = "x::saved";
+        for (ends, ids, grade, warnings) in [
+            (vec![pass], [of_a; 2], "confirmed", 0),
+            (vec![fail], [of_a; 2], "declared", 1),
+            (vec![pass, fail], [of_a; 2], "confirmed", 1),
+            // No observer of `w::a` sees the call of `x::other`.
+            (vec![fail, pass], ["w::a", "x::other"], "declared", 1),
+            (vec![pass], ["x::other"; 2], "declared", 0),
         ] {
             let checked = with_ends(&ends, |plan, run| {
-                for case in &mut plan.cases[..ends.len()] {
-                    case.function = "x::saved".into();
+                for (case, id) in plan.cases[..ends.len()].iter_mut().zip(ids) {
+                    case.function = id.into();
                 }
-                for run in &mut run.runs[..ends.len()] {
-                    run.function = "x::saved".into();
+                for (run, id) in run.runs[..ends.len()].iter_mut().zip(ids) {
+                    run.function = id.into();
                 }
                 plan.observing = vec![Observer {
-                    source: "x::saved".into(),
+                    source: of_a.into(),
                     target: "w::a".into(),
                     file: "w.ts".into(),
                     line: 9,
@@ -2257,8 +2319,54 @@ mod tests {
                     functions: Vec::new(),
                 }];
             });
-            assert_eq!(entry_of(&checked, "w::a").0, grade, "{ends:?}");
+            assert_eq!(entry_of(&checked, "w::a").0, grade, "{ends:?} {ids:?}");
             assert_eq!(on_cases(&checked, "w::a").len(), warnings, "{ends:?}");
+            let text = "w::a: no case calls it or a function that its observer watches.";
+            let has_it = checked.warnings.iter().any(|w| w.starts_with(text));
+            assert_eq!(has_it, warnings == 0 && grade == "declared", "{ends:?}");
+        }
+    }
+
+    /// The run without the mocks fails, and only it runs the line 13.
+    #[test]
+    fn a_line_that_only_a_failed_run_ran_is_no_proof() {
+        const ERROR: Option<&str> = Some("the error `E`");
+        type Change = fn(&mut Plan, &mut Observed);
+        let table: [(&str, &str, Change); 5] = [
+            ("nothing else runs it", "declared", |_, _| {}),
+            ("the run passes", "confirmed", |_, run| {
+                run.runs[0].step.ok = true;
+            }),
+            ("another case runs it", "confirmed", |_, run| {
+                let snapshot = run.runs[2].step.snapshot.as_mut().expect("lines");
+                snapshot.last.get_mut("w.ts").expect("w.ts").push(13);
+            }),
+            ("the start ran it", "confirmed", |_, run| {
+                let snapshot = run.start.step.snapshot.as_mut().expect("lines");
+                snapshot.last.get_mut("w.ts").expect("w.ts").push(13);
+            }),
+            ("a line with no code", "confirmed", |plan, _| {
+                plan.no_code = [("w.ts".to_string(), [13].into())].into();
+            }),
+        ];
+        for (name, grade, change) in table {
+            let checked = with_ends(&[(false, ERROR), (true, None)], |plan, run| {
+                let snapshot = run.runs[1].step.snapshot.as_mut().expect("lines");
+                let last = snapshot.last.get_mut("w.ts").expect("w.ts");
+                last.retain(|line| *line != 13);
+                change(plan, run);
+            });
+            assert_eq!(entry_of(&checked, "w::a").0, grade, "{name}");
+            assert_eq!(entry_of(&checked, "w::c").0, "confirmed", "{name}");
+            let text =
+                "w::a: w.ts:13 ran only in the case `w::a` without its mocks, and that run failed.";
+            let has_it = checked.warnings.iter().any(|w| w.starts_with(text));
+            assert_eq!(
+                has_it,
+                grade == "declared",
+                "{name}: {:?}",
+                checked.warnings
+            );
         }
     }
 
