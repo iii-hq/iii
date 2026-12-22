@@ -221,6 +221,17 @@ fn entries_of(interface: &Obj) -> impl Iterator<Item = &Obj> {
         .filter_map(Json::as_obj)
 }
 
+/// Why `interface` is not valid when two entries have one `id`, as a bad git
+/// merge can leave them.
+pub(crate) fn repeated_id(interface: &Obj) -> Option<String> {
+    let entries = interface.get("functions").and_then(Json::as_array)?;
+    let mut ids = HashSet::new();
+    entries.iter().enumerate().find_map(|(index, entry)| {
+        let id = entry.as_obj()?.get("id")?.as_str()?;
+        (!ids.insert(id)).then(|| format!("functions[{index}] repeats the id `{id}`"))
+    })
+}
+
 /// The function that a `call` item names.
 fn call_target(item: &Obj) -> Option<&str> {
     (kind_of(item) == Some("call"))
@@ -621,12 +632,16 @@ pub fn interface_of(
 /// The functions that the engine hosts are not known with no run: a call to
 /// a function that no file has, and that has no `from` item in `committed`,
 /// is to one of them, and gets no item. None when two files have a called
-/// function: only the run says which worker registered it.
+/// function: only the run says which worker registered it. None also for a
+/// `committed` with an id twice.
 pub fn relink(
     committed: &Obj,
     files: &IndexMap<String, Obj>,
     fixtures: bool,
 ) -> Option<(Obj, Vec<String>)> {
+    if repeated_id(committed).is_some() {
+        return None;
+    }
     let own: IndexMap<String, (Json, Vec<Obj>)> = entries_of(committed)
         .filter_map(|entry| {
             let id = entry.get("id")?.as_str()?;
@@ -1352,6 +1367,13 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_with_an_id_twice_is_not_relinked() {
+        let file = obj(r#"{"worker": "a", "functions": [
+            {"id": "a::f", "effects": []}, {"id": "a::f", "effects": []}]}"#);
+        assert!(relink(&file, &IndexMap::new(), false).is_none());
+    }
 
     fn obj(text: &str) -> Obj {
         serde_json::from_str::<Json>(text)

@@ -30,6 +30,7 @@ use super::clients::{self, Library};
 use super::error::FxError;
 use super::generate::text::{id_of, public_functions};
 use super::json::{Json, Obj, py_str};
+use super::list::repeated_id;
 use super::mocks::{Destination, Kind, check_mock, destinations};
 use super::places::{Given, yaml_to_json};
 use super::postgres::{self, Fixture};
@@ -1044,6 +1045,9 @@ impl Target {
                 .ok()
                 .and_then(|value| value.as_obj().cloned())
                 .ok_or_else(|| bad(format!("{} is not a JSON object.", file.display())))?;
+            if let Some(reason) = repeated_id(&interface) {
+                return Err(bad(format!("{}: {reason}.", file.display())));
+            }
             out.insert(member.name.clone(), interface);
         }
         Ok(out)
@@ -1075,9 +1079,15 @@ impl Target {
                 }
             };
             match serde_json::from_str::<Json>(&text) {
-                Ok(Json::Object(interface)) => {
-                    out.insert(name, interface);
-                }
+                Ok(Json::Object(interface)) => match repeated_id(&interface) {
+                    Some(reason) => warnings.push(format!(
+                        "{}: {reason}: the check reads nothing of it.",
+                        file.display()
+                    )),
+                    None => {
+                        out.insert(name, interface);
+                    }
+                },
                 _ => warnings.push(format!(
                     "{} is not a JSON object: the check reads nothing of it.",
                     file.display()
@@ -2085,6 +2095,29 @@ mod tests {
                 "{} is not a JSON object: the check reads nothing of it.",
                 tree.path("stock/interface.json").display()
             )]
+        );
+    }
+
+    #[test]
+    fn an_interface_with_an_id_twice_is_a_bad_file() {
+        let tree = demo_project(STATE_PACKAGE);
+        let twice = r#"{"functions": [{"id": "audit::f"}, {"id": "audit::f"}]}"#;
+        tree.write("audit/interface.json", twice);
+        let compose = ComposeFile::load(tree.path("worker-compose.yaml")).expect("compose");
+        let target = read_target("orders", &compose.base_dir, Some(&compose)).expect("orders");
+        let reason = format!(
+            "{}: functions[1] repeats the id `audit::f`",
+            tree.path("audit/interface.json").display()
+        );
+        assert_eq!(
+            refused(target.interfaces(&HashMap::new())),
+            format!("{reason}.")
+        );
+        let (files, warnings) = target.files(&HashMap::new());
+        assert!(!files.contains_key("audit"), "{files:?}");
+        assert_eq!(
+            warnings,
+            [format!("{reason}: the check reads nothing of it.")]
         );
     }
 

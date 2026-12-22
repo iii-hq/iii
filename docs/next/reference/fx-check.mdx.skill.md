@@ -142,10 +142,10 @@ change to the key changes the hash of `iii.worker.yaml` in `source`. A folder wi
 
 ### The relink
 
-| Condition                                                                                                                                                  | Result               |
-| ---------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
-| `full` is `false`, the file has `source` and `build`, each hash of `source` is the hash of its file now, and `build` is the block of `iii.worker.yaml` now | The relink           |
-| Any other case, or two `interface.json` of the run have one called function                                                                                | The run of the cases |
+| Condition                                                                                                                                                   | Result               |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
+| `full` is `false`, the file has `source` and `build`, each hash of `source` is the hash of its file now, and `build` is the block of `iii.worker.yaml` now  | The relink           |
+| Any other case, two `interface.json` of the run have one called function, or the file of another worker does not read (not a JSON object, or an `id` twice) | The run of the cases |
 
 The relink keeps each key, each grade, and each own item of the file, except for one grade: a
 `confirmed` of a function that has a `not_seen` (an older iii wrote it) becomes `declared`. With a
@@ -343,6 +343,9 @@ tables below.
 | `source`    | object | Each file that the interface depends on, with `sha256:<hex>` of its bytes. Absent with no source.  |
 | `build`     | object | The `build` block of `iii.worker.yaml` as written; `{}` when there is none. Absent with no source. |
 | `functions` | array  | One entry per function that the worker registered, in the order of the ids.                        |
+
+A file where an `id` comes twice is not valid, the same as a file with an entry with no `id`. A bad
+git merge can make such a file.
 
 ### `source`
 
