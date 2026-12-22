@@ -153,13 +153,11 @@ impl Thing {
     }
 }
 
-/// Why a file is not an effect of the worker (the SDK's marker, a Python cache), or None.
+/// Why a file is not an effect of the worker (the SDK's marker), or None. The driver leaves out
+/// the caches that Python makes ([`super::vm::without_python_caches`]).
 pub fn not_listed(path: &str) -> Option<&'static str> {
     if path == "/.iii" || path.starts_with("/.iii/") {
         return Some("iii SDK");
-    }
-    if path.split('/').any(|part| part == "__pycache__") || path.ends_with(".pyc") {
-        return Some("Python cache");
     }
     None
 }
@@ -851,18 +849,32 @@ mod tests {
     }
 
     #[test]
-    fn the_files_of_the_sdk_and_python_caches_are_not_listed() {
+    fn the_files_of_the_sdk_are_not_listed() {
         assert_eq!(not_listed("/.iii/run/1"), Some("iii SDK"));
         assert_eq!(not_listed("/.iiix"), None);
-        assert_eq!(
-            not_listed("/work/__pycache__/a.cpython-312.pyc"),
-            Some("iii SDK").and(Some("Python cache"))
-        );
         assert_eq!(not_listed("/work/data/a"), None);
-        // A whole part of the path, not a prefix of a name.
-        assert_eq!(not_listed("/work/__pycache__backup/a.json"), None);
-        assert_eq!(not_listed("/work/x__pycache__/a.json"), None);
-        assert_eq!(not_listed("/work/__pycache__/a.json"), Some("Python cache"));
+    }
+
+    /// The name of a write hides it in no language: the driver leaves out what Python made.
+    #[test]
+    fn a_write_with_the_name_of_a_python_cache_is_seen() {
+        let paths = [
+            "/work/data.pyc",
+            "/work/__pycache__/dump.json",
+            "/work/__pycache__/worker.cpython-312.pyc",
+        ];
+        let step = Step {
+            files: paths
+                .map(|path| FileChange {
+                    access: "write".into(),
+                    path: path.into(),
+                    detail: "created".into(),
+                })
+                .into(),
+            ..Step::default()
+        };
+        let seen: Vec<String> = seen_of(&step, &|_| false).iter().map(Thing::text).collect();
+        assert_eq!(seen, paths.map(|path| format!("write of the file {path}")));
     }
 
     #[test]

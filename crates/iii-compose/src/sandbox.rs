@@ -3724,6 +3724,7 @@ pub(crate) mod tests {
             last_error: Some("container 'vm' was not ready after 60s".into()),
             sealed_run: None,
             last_sealed_run: None,
+            ceiling: None,
         };
         for mut records in [
             BTreeMap::from([("vm".to_string(), failed)]),

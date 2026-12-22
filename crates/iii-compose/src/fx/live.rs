@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use iii_fx_coverage::Tool;
 use iii_sandbox_contract::NetworkMode;
 use indexmap::IndexMap;
 use serde_json::{Value, json};
@@ -246,10 +247,10 @@ async fn check_in(
     };
     let mut live = Live::new(stack, &target, workers, measure, mocks, progress.clone());
     let result = match run::check(&plan, &mut live).await {
-        Ok(checked) => Ok(Checked {
-            boundary: chosen,
-            ..checked
-        }),
+        Ok(checked) => {
+            let left_out = live.measure.take().map(|measure| measure.warnings);
+            Ok(finished(checked, left_out.unwrap_or_default(), chosen))
+        }
         Err(error) => {
             save_logs(&live.stack, &live.vms, &scratch.logs()).await;
             Err(noted(error.into(), &scratch.logs()))
@@ -258,6 +259,18 @@ async fn check_in(
     live.stop().await;
     live.stack.close().await;
     result
+}
+
+/// `checked` with the warnings of its coverage snapshots and the boundary of its VMs.
+fn finished(mut checked: Checked, left_out: Vec<String>, boundary: Option<Chosen>) -> Checked {
+    checked.warnings.extend(left_out);
+    checked.boundary = boundary;
+    checked
+}
+
+/// Whether the worker under test, measured with `tool`, writes the caches of Python.
+fn is_python(tool: Option<Tool>) -> bool {
+    tool == Some(Tool::CoveragePy)
 }
 
 /// The adapter of the check, with the images of its VMs: the presets, and
@@ -693,6 +706,9 @@ impl Live {
         let target = &mut self.vms[self.at];
         target.flows(stack).await?;
         target.files(stack).await?;
+        if is_python(self.measure.as_ref().map(|measure| measure.tool)) {
+            target.leave_out_python_caches(stack).await?;
+        }
 
         progress
             .phase("starting the workers: from here each connection is recorded")
@@ -1141,6 +1157,29 @@ fn is_hosted(function_id: &str, reply: Result<Value, iii_sdk::Error>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_result_keeps_its_warnings_and_gets_those_of_the_coverage() {
+        let checked = Checked {
+            warnings: vec!["of the run".into()],
+            ..Checked::default()
+        };
+        let boundary = Chosen {
+            boundary: boundary::Boundary::Vm,
+            why: "asked".into(),
+        };
+        let done = finished(checked, vec!["left out".into()], Some(boundary.clone()));
+        assert_eq!(done.warnings, ["of the run", "left out"]);
+        assert_eq!(done.boundary, Some(boundary));
+    }
+
+    #[test]
+    fn only_a_python_worker_leaves_out_the_python_caches() {
+        assert!(is_python(Some(Tool::CoveragePy)));
+        for tool in [None, Some(Tool::V8), Some(Tool::GoCover), Some(Tool::Llvm)] {
+            assert!(!is_python(tool), "{tool:?}");
+        }
+    }
 
     fn scratch_with(log: bool) -> (Scratch, PathBuf) {
         let scratch = Scratch::new().expect("scratch");

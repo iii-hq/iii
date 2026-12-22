@@ -16,7 +16,8 @@
 //! Rust workspace roots     the Cargo.toml of each root that a `{ workspace = true }`
 //!                          dependency reads (not its lockfile): `../Cargo.toml`
 //! Rust `#[path]` modules   the file of a `#[path]` module of that code that the scan
-//!                          does not read: `../crates/config-client/src/initialization.rs`
+//!                          does not read: `../crates/config-client/src/initialization.rs`,
+//!                          when it is of the project (see [`super::includes`])
 //! Go, JavaScript, Python   the code that the scan reads of each local dependency, and
 //! local dependencies       its manifest: `../lib/index.ts`, `../lib/package.json`
 //! ```
@@ -41,6 +42,7 @@ use sha2::{Digest, Sha256};
 use super::build::source_files;
 use super::clients::generated_package;
 use super::error::FxError;
+use super::includes::in_project;
 use super::json::{Json, Obj};
 
 /// The files at the top of a worker folder that its interface depends on:
@@ -136,6 +138,16 @@ pub fn source_of(folder: &Path) -> Result<(Obj, Vec<String>), FxError> {
     Ok((source, warnings))
 }
 
+/// The real files of the [`source_of`] of the worker in `folder`: the scan opens
+/// no other file for a `#[path]`. None when `source` cannot be made: the
+/// functions that need such a file are then `unknown`.
+pub fn admitted(folder: &Path) -> BTreeSet<PathBuf> {
+    let folder = fs::canonicalize(folder).unwrap_or_default();
+    let (source, _) = source_of(&folder).unwrap_or_default();
+    let real = |name: &String| fs::canonicalize(folder.join(name)).ok();
+    source.keys().filter_map(real).collect()
+}
+
 /// The files that the scan reads in `dir` (the worker folder `folder`, or a
 /// path dependency), and the Rust modules that a `#[path]` of them names, each
 /// keyed from `folder`.
@@ -149,10 +161,11 @@ fn code(folder: &Path, dir: &Path) -> Result<Vec<(String, String)>, FxError> {
         .map(|(name, hash)| (format!("{prefix}{name}"), hash))
         .collect();
     let roots = crate_roots(dir)?;
-    for file in iii_fx_scan::path_modules(dir, &roots).map_err(|error| failed(&error))? {
+    let modules = iii_fx_scan::path_modules(dir, &roots).map_err(|error| failed(&error))?;
+    for file in modules.iter().filter(|file| in_project(dir, file)) {
         let bytes =
-            fs::read(&file).map_err(|e| bad(format!("cannot read {}: {e}", file.display())))?;
-        files.push((relative(folder, &file), digest(&bytes)));
+            fs::read(file).map_err(|e| bad(format!("cannot read {}: {e}", file.display())))?;
+        files.push((relative(folder, file), digest(&bytes)));
     }
     Ok(files)
 }
@@ -950,6 +963,60 @@ mod tests {
             error.to_string().contains("the path dependency `gone`"),
             "{error}"
         );
+    }
+
+    /// The scan opens the file of a `#[path]` only when `source` has it: a file of
+    /// the project. For another one, the function whose field the file can set is
+    /// unread, and no text of the file is in the result.
+    #[test]
+    fn the_scan_opens_only_the_path_modules_of_the_source() {
+        let main = |path: &str| {
+            format!(
+                "#[path = \"{path}\"]\nmod shared;\nstruct R {{ f: Box<dyn Fn(In) -> Out> }}\n\
+                 impl R {{ fn run(&self, x: In) -> Out {{ (self.f)(x) }} }}\n\
+                 fn save(x: In) -> Out {{ iii.trigger(\"state::set\", x) }}\n\
+                 fn main() {{ let r = R {{ f: Box::new(save) }}; \
+                 iii.register_function(\"w::run\", RegisterFunction::new(move |x: In| r.run(x))); }}\n"
+            )
+        };
+        let tree = Tree::new();
+        tree.write("repo/.git/HEAD", "")
+            .write("repo/.gitignore", "*.local.rs\n")
+            .write("repo/w/Cargo.toml", "[package]\nname = \"w\"\n")
+            .write("repo/shared/init.rs", "fn secret_name() {}\n")
+            .write("repo/shared/host.local.rs", "fn secret_name() {}\n")
+            .write("repo/shared/.env.rs", "fn secret_name() {}\n")
+            .write("out/init.rs", "fn secret_name() {}\n");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(tree.path("out/init.rs"), tree.path("repo/shared/link.rs"))
+            .expect("link");
+        let cases = [
+            ("../../shared/init.rs", true),
+            ("../../shared/host.local.rs", false),
+            ("../../shared/.env.rs", false),
+            ("../../../out/init.rs", false),
+            #[cfg(unix)]
+            ("../../shared/link.rs", false),
+            ("../../shared", false),
+            ("../../shared/gone.rs", false),
+        ];
+        for (path, of_project) in cases {
+            tree.write("repo/w/src/main.rs", &main(path));
+            let folder = tree.path("repo/w");
+            let (source, _) = source_of(&folder).expect("source");
+            let has = keys(&source).iter().any(|key| key.starts_with("../"));
+            assert_eq!(has, of_project, "{path}: {:?}", keys(&source));
+            let scan = iii_fx_scan::scan_with_modules(&folder, None, Some("w"), &admitted(&folder))
+                .expect("the scan");
+            assert_eq!(
+                scan.unread.is_empty(),
+                of_project,
+                "{path}: {:?}",
+                scan.unread
+            );
+            let text = serde_json::to_string(&scan).expect("JSON");
+            assert!(!text.contains("secret_name"), "{path}: {text}");
+        }
     }
 
     #[test]

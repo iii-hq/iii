@@ -240,7 +240,7 @@ on a managed engine's private stdin (`III_COMPOSE_ENGINE_LIFELINE_STDIN=2`, firs
 
 ```
 Compose ── engine::fx::seal::arm {token_hash, fx, generation, package, config_name,
-                                 config_references} ───────────────────────────────► Armed (60 s)
+                                 config_references, config_override} ──────────────► Armed (60 s)
 guest   ── sealed listener, Authorization: Bearer <run token> ─────────────────────► bound connection
 Compose ── adapter worker::start-sealed ─► receipt ─► engine::fx::seal::ready ───────► Live (lease 10 s)
 Compose ── worker::seal-events page ─► engine::fx::seal::events {after, page} ───────► lease renewed;
@@ -270,7 +270,15 @@ Compose ── one engine::fx::seal::events {"final": true} after revoke ──�
   events of the own entry (`SealBond::own_configuration_filters`), so it never gets the events of
   another entry. A sealed `configuration::ensure` whose `initial_value` holds a `${VAR}` reference
   is refused: `configuration::get` would fill it from the engine's environment. An `ensure` of the
-  existing own entry replaces its name, description, schema, and metadata (accepted). A sealed
+  existing own entry replaces its name, description, schema, and metadata (accepted). Its answer
+  holds the active value, as `configuration::get` with `raw: true`
+  (`ConfigurationWorker::reads_active_value_only`). The arm's `config_override` is in the
+  `SealBond` of the run: it lives and ends with the run, and is in no answer, event, call record
+  or log. The engine merges it over the active value in each answer to that run
+  (`ConfigurationWorker::sealed_entry`), so a stored value that changes during the run never
+  uncovers one that the override hides. A sealed write whose merged value the schema refuses
+  changes nothing (`ConfigurationWorker::checked_override`). An unsealed caller gets the entry as
+  before. An engine without the field refuses an arm that has it. A sealed
   `configuration::set` whose `value` holds a `${VAR}` reference that is not one of the arm's
   `config_references` (the same string at the same path) is refused with
   `FX_SEAL_CONFIG_REFERENCE`, by path and variable names only, before the store expands the value

@@ -24,13 +24,16 @@
 //! [`SEALED_ENTRIES`] without it.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::configuration::ConfigurationWorker;
-use super::store::StoreError;
+use super::store::{StoreError, expand_value, validate_against_schema};
+use super::structs::ConfigurationEntry;
+use crate::fx::seal::SealBond;
 use crate::protocol::{ErrorBody, FORBIDDEN};
 
 /// The entry that holds the claims: `{ "<config name>": { "namespace", "worker" } }`.
@@ -58,6 +61,15 @@ pub(crate) fn claims_of(value: &Value) -> Claims {
             Some((name.clone(), serde_json::from_value(owner.clone()).ok()?))
         })
         .collect()
+}
+
+/// The refusal of a value under a `config_override`, which can hold a secret: no value, no key.
+pub(crate) fn override_mismatch() -> ErrorBody {
+    ErrorBody::new(
+        "SCHEMA_INVALID",
+        "the configuration entry with the config_override of this sealed worker over it does not \
+         match the schema of the entry; correct the entry or the config_override",
+    )
 }
 
 impl ConfigurationWorker {
@@ -178,6 +190,84 @@ impl ConfigurationWorker {
         ))
     }
 
+    /// Whether the caller gets the value of `configuration::get` in every answer, with the
+    /// `config_override` of its start: a sealed run, or a connection that is gone and may have
+    /// been one.
+    pub(crate) fn reads_active_value_only(&self, caller_worker_id: Option<&str>) -> bool {
+        caller_worker_id.is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+            && self
+                .engine
+                .configuration_caller(caller_worker_id)
+                .is_none_or(|caller| caller.bond.is_some())
+    }
+
+    /// The bond of the sealed run of the caller. For a caller that is gone, the one of a run
+    /// whose entry is `id`.
+    pub(crate) fn bond_of_reader(&self, caller: Option<&str>, id: &str) -> Option<Arc<SealBond>> {
+        match self.engine.configuration_caller(caller) {
+            Some(caller) => caller.bond,
+            None => self.engine.fx_seal.bond_of_entry(id),
+        }
+    }
+
+    /// `value` of the entry `id` as the sealed run of `caller` gets it: with the
+    /// `config_override` of the run merged over it, by the function that Compose uses at the start.
+    pub(crate) fn with_override(
+        &self,
+        caller: Option<&str>,
+        id: &str,
+        value: Value,
+    ) -> Result<Value, ErrorBody> {
+        let bond = self.bond_of_reader(caller, id);
+        let Some(config_override) = bond.and_then(|bond| bond.config_override.clone()) else {
+            return Ok(value);
+        };
+        let yaml = |value: Value| serde_yaml::to_value(value).ok();
+        yaml(value)
+            .zip(yaml(config_override.0))
+            .map(|(base, over)| iii_compose::configuration::merge(base, over))
+            .and_then(|merged| serde_json::to_value(merged).ok())
+            .ok_or_else(override_mismatch)
+    }
+
+    /// [`Self::with_override`], refused when the override changes `value` and `schema` refuses
+    /// the result.
+    pub(crate) fn checked_override(
+        &self,
+        caller: Option<&str>,
+        id: &str,
+        value: &Value,
+        schema: &Value,
+    ) -> Result<Value, ErrorBody> {
+        let merged = self.with_override(caller, id, value.clone())?;
+        if merged == *value || schema.is_null() {
+            return Ok(merged);
+        }
+        // Only the references of the operator expand for the run, also in this check.
+        let foreign = self.bond_of_reader(caller, id).is_none_or(|bond| {
+            iii_sandbox_contract::first_unlisted_reference(&merged, &bond.config_references)
+                .is_some()
+        });
+        let (applied, missing) = expand_value(&merged);
+        if !foreign && missing.is_empty() && validate_against_schema(&applied, schema).is_err() {
+            return Err(override_mismatch());
+        }
+        Ok(merged)
+    }
+
+    /// The active entry `id` as the sealed run of `caller` reads it.
+    pub(crate) async fn sealed_entry(
+        &self,
+        caller: Option<&str>,
+        id: &str,
+    ) -> Result<Option<ConfigurationEntry>, ErrorBody> {
+        let Some(mut entry) = self.store.get_active(id).await else {
+            return Ok(None);
+        };
+        entry.value = self.checked_override(caller, id, &entry.value, &entry.schema)?;
+        Ok(Some(entry))
+    }
+
     /// The (namespace, worker) of a connection once it registered its name; `None` when it
     /// does not within [`NAME_WAIT`], or is gone.
     async fn named_caller(&self, caller_worker_id: Option<&str>) -> Option<(String, String)> {
@@ -262,7 +352,164 @@ impl ConfigurationWorker {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::engine::Engine;
+    use crate::function::FunctionResult;
+    use crate::fx::seal::testing;
+    use crate::workers::configuration::adapters::{ExternalChange, fs::FsAdapter};
+    use crate::workers::configuration::structs::{
+        ConfigurationEnsureInput, ConfigurationEnsureResult, ConfigurationGetInput,
+        ConfigurationSetInput, ConfigurationSetResult, EnsureAction,
+    };
+
+    const OWN: &str = "shop-api";
+
+    fn schema() -> Value {
+        json!({"type": "object", "properties": {"token": {"type": "string"}}})
+    }
+
+    async fn setup() -> (Engine, ConfigurationWorker, tempfile::TempDir) {
+        crate::workers::observability::metrics::ensure_default_meter();
+        let engine = Engine::new();
+        testing::enable(&engine);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let adapter = FsAdapter::new(Some(json!({ "directory": dir.path().to_str().unwrap() })))
+            .await
+            .expect("fs adapter");
+        let worker = ConfigurationWorker::for_test(Arc::new(engine.clone()), Arc::new(adapter));
+        (engine, worker, dir)
+    }
+
+    fn answered<T>(result: FunctionResult<T, ErrorBody>) -> T {
+        match result {
+            FunctionResult::Success(answer) => answer,
+            FunctionResult::Failure(error) => panic!("refused: {error:?}"),
+            _ => panic!("no answer"),
+        }
+    }
+
+    async fn ensure(
+        worker: &ConfigurationWorker,
+        seed: Value,
+        caller: Option<String>,
+    ) -> ConfigurationEnsureResult {
+        answered(
+            worker
+                .ensure_fn(ConfigurationEnsureInput {
+                    id: OWN.into(),
+                    name: "api".into(),
+                    description: String::new(),
+                    schema: schema(),
+                    initial_value: Some(seed),
+                    metadata: None,
+                    caller_worker_id: caller,
+                })
+                .await,
+        )
+    }
+
+    async fn set(
+        worker: &ConfigurationWorker,
+        value: Value,
+        flush: bool,
+        caller: Option<String>,
+    ) -> ConfigurationSetResult {
+        answered(
+            worker
+                .set_fn(ConfigurationSetInput {
+                    id: OWN.into(),
+                    value,
+                    flush,
+                    caller_worker_id: caller,
+                })
+                .await,
+        )
+    }
+
+    async fn raw_get(worker: &ConfigurationWorker, caller: Option<String>) -> Value {
+        answered(
+            worker
+                .get_fn(ConfigurationGetInput {
+                    id: OWN.into(),
+                    raw: true,
+                    caller_worker_id: caller,
+                })
+                .await,
+        )
+        .value
+    }
+
+    /// `ensure` and `set` of a sealed run answer with the value that its `get` gives, not with the
+    /// stored value under an injected override.
+    #[tokio::test]
+    async fn a_sealed_run_gets_the_value_of_get_in_each_answer() {
+        let (engine, worker, _dir) = setup().await;
+        let seal = testing::arm(&engine, "shop", "api", None);
+        let (guest, _rx) = testing::connect(&engine, &seal).await;
+        let caller = Some(guest.id.to_string());
+        let stored = json!({"token": "stored-secret"});
+        ensure(&worker, stored.clone(), None).await;
+        set(&worker, json!({"token": "of-the-run"}), false, None).await;
+
+        let answer = ensure(&worker, json!({"token": "seed"}), caller.clone()).await;
+        assert_eq!(answer.action, EnsureAction::Preserved);
+        assert_eq!(answer.entry.value, json!({"token": "of-the-run"}));
+        assert_eq!(answer.entry.value, raw_get(&worker, caller.clone()).await);
+        // A caller that is gone may have been sealed.
+        let gone = ensure(&worker, json!({}), Some(uuid::Uuid::new_v4().to_string())).await;
+        assert_eq!(gone.entry.value, json!({"token": "of-the-run"}));
+        // Any other caller still gets the stored entry, which did not change.
+        assert_eq!(ensure(&worker, json!({}), None).await.entry.value, stored);
+
+        let written = set(&worker, json!({"token": "new"}), true, caller).await;
+        assert_eq!(written.old_value, Some(json!({"token": "of-the-run"})));
+    }
+
+    /// A null base under an override: the seed goes to the base, and the answer is the override.
+    #[tokio::test]
+    async fn a_sealed_seed_under_an_override_answers_with_the_override() {
+        let (engine, worker, _dir) = setup().await;
+        let seal = testing::arm(&engine, "shop", "api", None);
+        let (guest, _rx) = testing::connect(&engine, &seal).await;
+        set(&worker, json!({"token": "of-the-run"}), false, None).await;
+        let answer = ensure(
+            &worker,
+            json!({"token": "seed"}),
+            Some(guest.id.to_string()),
+        )
+        .await;
+        assert_eq!(answer.action, EnsureAction::Seeded);
+        assert_eq!(answer.entry.value, json!({"token": "of-the-run"}));
+    }
+
+    /// A file edit that its schema refuses is in no `get`, so it is in no answer of `set`.
+    #[tokio::test]
+    async fn a_set_never_answers_with_a_refused_file_edit() {
+        let (engine, worker, _dir) = setup().await;
+        let seal = testing::arm(&engine, "shop", "api", None);
+        let (guest, _rx) = testing::connect(&engine, &seal).await;
+        let caller = Some(guest.id.to_string());
+        let mut edited = ensure(&worker, json!({"token": "good"}), None).await.entry;
+        // As the file watcher does: the adapter's cache takes the edit, then the worker checks it.
+        edited.value = json!({"token": ["edit-secret"]});
+        worker
+            .store
+            .adapter()
+            .register(edited.clone())
+            .await
+            .unwrap();
+        worker
+            .handle_external_change(ExternalChange::Updated { entry: edited })
+            .await;
+        assert_eq!(
+            raw_get(&worker, caller.clone()).await,
+            json!({"token": "good"})
+        );
+        let written = set(&worker, json!({"token": "new"}), true, caller).await;
+        assert_eq!(written.old_value, Some(json!({"token": "good"})));
+    }
 
     #[test]
     fn a_claim_that_does_not_parse_is_no_claim() {
