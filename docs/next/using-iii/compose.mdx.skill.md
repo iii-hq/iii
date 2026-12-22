@@ -1938,9 +1938,10 @@ its journal. When the seal has both files, each start does this:
 
 | Files on the host                            | Result                                                                                           |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| The database exists, the journal does not    | Compose makes the journal: an empty file, with the mode of the database, and with its group and owner when the user of Compose can set them. |
+| The database exists, the journal does not    | Compose makes the journal: an empty file, with the mode of the database, and with its group and owner when the user of Compose can set them. When Compose cannot set the group, the group of the journal gets no access. |
 | Both exist                                   | Compose changes nothing. After a crash, the journal has the only copy of the old rows.           |
 | The database does not exist                  | `FX_SEAL_PROTECTED`, with the key or the name of the file. Compose does not make a database.     |
+| The first file is no SQLite database, or it is not in the compose folder | Compose makes nothing, and the missing file refuses the start: `FX_SEAL_PROTECTED`. An empty file is a new database. |
 | Compose cannot make the journal              | `FX_SEAL_PROTECTED`, with the key or the name of the file and the reason, such as `Permission denied`. This is so also for a default that `config_override` does not use: set its key, or make the file. |
 
 A program of the host that writes the database in the default mode deletes the journal, so the start

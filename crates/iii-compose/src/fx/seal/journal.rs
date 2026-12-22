@@ -18,7 +18,8 @@
 //!   yes, X-journal is missing ──────► the checks of the other grants, then an empty file
 //! ```
 //!
-//! No grant changes here: a journal that the interface does not name is not made.
+//! No grant changes here: a journal that the interface does not name is not made. The same is so
+//! for a file that is no database, and for one out of the project: the adapter refuses that grant.
 
 use std::path::{Path, PathBuf};
 
@@ -45,12 +46,18 @@ fn journal_of<'a>(mounts: &'a [SealMount], database: &SealMount) -> Option<&'a S
     })
 }
 
-/// Each database that exists with its journal that does not, in this order: the start makes these
-/// journals, so it does not leave them out. A missing database is not here.
-pub fn to_make(mounts: &[SealMount]) -> impl Iterator<Item = (&SealMount, &SealMount)> {
+/// Each database under `project` (the compose folder: the adapter takes no exact file out of it)
+/// that exists with its journal that does not, in this order: the start makes these journals, so
+/// it does not leave them out. An empty file is a database with no table yet.
+pub fn to_make<'a>(
+    mounts: &'a [SealMount],
+    project: &'a Path,
+) -> impl Iterator<Item = (&'a SealMount, &'a SealMount)> {
     written(mounts)
+        .filter(move |database| Path::new(&database.host_path).starts_with(project))
         .filter_map(|database| Some((database, journal_of(mounts, database)?)))
-        .filter(|(database, journal)| !protect::is_absent(database) && protect::is_absent(journal))
+        .filter(|(_, journal)| protect::is_absent(journal))
+        .filter(|(database, _)| header(database).is_some_and(|it| it.is_empty() || it == HEADER))
 }
 
 /// Makes each missing journal, empty and with the mode and the owner of its database, for a start
@@ -60,8 +67,9 @@ pub fn make_missing(
     mounts: &[SealMount],
     sources: &PathSources,
     protected: &[PathBuf],
+    project: &Path,
 ) -> Result<(), Refusal> {
-    let pairs: Vec<_> = to_make(mounts).collect();
+    let pairs: Vec<_> = to_make(mounts, project).collect();
     if pairs.is_empty() {
         return Ok(());
     }
@@ -88,14 +96,16 @@ pub fn make_missing(
     Ok(())
 }
 
-/// Makes the journal of `database`, in the folder that holds it now: no link is followed. The
-/// error is the system's text alone, because the operator's path is not shown.
+/// Makes the journal of `database`, in the folder that holds it now: no link is followed. The file
+/// gets its name last, when its mode and its owner are set, so no other start and no program of
+/// the host sees it before. The error is the system's text alone, because the operator's path is
+/// not shown.
 #[cfg(unix)]
 fn make(database: &Path) -> Result<(), &'static str> {
     use nix::errno::Errno;
     use nix::fcntl::{AtFlags, OFlag, openat};
-    use nix::sys::stat::{Mode, SFlag, fchmod, fstatat};
-    use nix::unistd::{Gid, Uid, fchown, geteuid};
+    use nix::sys::stat::{Mode, SFlag, fstatat};
+    use nix::unistd::{UnlinkatFlags, unlinkat};
 
     let made = || -> Result<(), Errno> {
         let (folder, name) = crate::fx::gate::folder_of(database)?;
@@ -105,24 +115,65 @@ fn make(database: &Path) -> Result<(), &'static str> {
         }
         let mut journal = name.to_owned();
         journal.push(SUFFIX);
+        let new = format!(".iii-journal-{}", uuid::Uuid::new_v4().simple());
         let flags =
             OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-        let private = Mode::S_IRUSR | Mode::S_IWUSR;
-        match openat(&folder, journal.as_os_str(), flags, private) {
-            // The mode and the owner are as SQLite sets them, because the journal has the rows of
-            // the database, and the programs of the host open both. Only root can give a file to
-            // another user, and a group that Compose is not in stays as it is.
-            Ok(file) => {
-                let owner = geteuid().is_root().then(|| Uid::from_raw(stat.st_uid));
-                let _ = fchown(&file, owner, Some(Gid::from_raw(stat.st_gid)));
-                fchmod(&file, Mode::from_bits_truncate(stat.st_mode & 0o777))
-            }
-            // Another process made it: the checks of the grant decide.
-            Err(Errno::EEXIST) => Ok(()),
-            Err(error) => Err(error),
+        let file = openat(&folder, new.as_str(), flags, Mode::S_IRUSR | Mode::S_IWUSR)?;
+        let done = share_as(&file, &stat).and_then(|()| name_new(&folder, new.as_ref(), &journal));
+        if done.is_err() {
+            let _ = unlinkat(&folder, new.as_str(), UnlinkatFlags::NoRemoveDir);
         }
+        // Another process made it: the checks of the grant decide.
+        done.or_else(|error| (error == Errno::EEXIST).then_some(()).ok_or(error))
     };
     made().map_err(Errno::desc)
+}
+
+/// Gives `file` the owner and the mode of `database`, as SQLite does: the journal has the rows of
+/// the database, and the programs of the host open both. Only root can give a file to another
+/// user, and a user gives it only to a group of its own. When the group stays another one, it gets
+/// nothing. The group of the database is then one of the others, so these get no more than it has.
+#[cfg(unix)]
+fn share_as(file: &std::os::fd::OwnedFd, database: &nix::libc::stat) -> nix::Result<()> {
+    use nix::sys::stat::{Mode, fchmod, fstat};
+    use nix::unistd::{Gid, Uid, fchown, geteuid};
+
+    let owner = geteuid().is_root().then(|| Uid::from_raw(database.st_uid));
+    let _ = fchown(file, owner, Some(Gid::from_raw(database.st_gid)));
+    let mut mode = database.st_mode & 0o777;
+    if fstat(file)?.st_gid != database.st_gid {
+        mode &= 0o700 | (mode >> 3 & 0o007);
+    }
+    fchmod(file, Mode::from_bits_truncate(mode))
+}
+
+/// Renames `from` to `to` in `folder`, and never over a file that is there (`EEXIST`).
+#[cfg(unix)]
+fn name_new(
+    folder: &std::os::fd::OwnedFd,
+    from: &std::ffi::OsStr,
+    to: &std::ffi::OsStr,
+) -> nix::Result<()> {
+    use nix::{NixPath, libc};
+    use std::os::fd::AsRawFd;
+
+    let folder = folder.as_raw_fd();
+    let done = from.with_nix_path(|from| {
+        to.with_nix_path(|to| {
+            let (from, to) = (from.as_ptr(), to.as_ptr());
+            // SAFETY: both names are C strings that live for the call, and `folder` is open.
+            #[cfg(target_os = "macos")]
+            let done = unsafe { libc::renameatx_np(folder, from, folder, to, libc::RENAME_EXCL) };
+            // SAFETY: the same. By its number, because `libc` has no such function for musl.
+            #[cfg(not(target_os = "macos"))]
+            let done = unsafe {
+                let flags = libc::RENAME_NOREPLACE;
+                libc::syscall(libc::SYS_renameat2, folder, from, folder, to, flags)
+            };
+            done
+        })
+    })??;
+    nix::errno::Errno::result(done).map(drop)
 }
 
 /// No sealed boundary runs here.
@@ -143,14 +194,23 @@ pub fn databases_without(mounts: &[SealMount], sources: &PathSources) -> Option<
     (!places.is_empty()).then_some(SealNote::NoJournal { places, more })
 }
 
+/// The first bytes of an SQLite database.
+const HEADER: &[u8] = b"SQLite format 3\0";
+
 fn is_database(mount: &SealMount) -> bool {
+    header(mount).is_some_and(|header| header == HEADER)
+}
+
+/// The first bytes of the regular file `mount`, as many as [`HEADER`] has. `None`: it is no such
+/// file, or Compose cannot read it.
+fn header(mount: &SealMount) -> Option<Vec<u8>> {
     use std::io::Read;
 
-    let mut header = [0; 16];
+    let mut bytes = Vec::new();
     crate::fx::gate::open_real(Path::new(&mount.host_path))
-        .and_then(|mut file| file.read_exact(&mut header))
-        .is_ok()
-        && &header == b"SQLite format 3\0"
+        .and_then(|file| file.take(HEADER.len() as u64).read_to_end(&mut bytes))
+        .ok()?;
+    Some(bytes)
 }
 
 #[cfg(all(test, unix))]
@@ -161,7 +221,7 @@ mod tests {
     use super::super::{KeyRef, PathFrom};
     use super::*;
 
-    const HEADER: &[u8] = b"SQLite format 3\0 and more";
+    const DATABASE: &[u8] = b"SQLite format 3\0 and more";
 
     fn root() -> (tempfile::TempDir, PathBuf) {
         let root = tempfile::tempdir().unwrap();
@@ -199,8 +259,17 @@ mod tests {
         mounts.iter().enumerate().map(from).collect()
     }
 
+    /// A start of a project that holds every file of `mounts`.
     fn made(mounts: &[SealMount], protected: &[PathBuf]) -> Result<(), Refusal> {
-        make_missing(mounts, &sources(mounts), protected)
+        make_missing(mounts, &sources(mounts), protected, Path::new("/"))
+    }
+
+    fn names(folder: &Path) -> Vec<String> {
+        let name = |entry: std::io::Result<fs::DirEntry>| entry.unwrap().file_name();
+        let names = fs::read_dir(folder).unwrap().map(name);
+        let mut names: Vec<_> = names.map(|name| name.into_string().unwrap()).collect();
+        names.sort();
+        names
     }
 
     #[test]
@@ -208,7 +277,7 @@ mod tests {
         let (_root, root) = root();
         for mode in [0o600, 0o640, 0o666] {
             let database = root.join(format!("{mode:o}.db"));
-            fs::write(&database, HEADER).unwrap();
+            fs::write(&database, DATABASE).unwrap();
             // Another group of this user, if it has one: the host shares a database with a group.
             #[cfg(target_os = "linux")]
             {
@@ -226,7 +295,7 @@ mod tests {
             assert_eq!(meta.permissions().mode() & 0o7777, mode);
             let of = fs::metadata(&database).unwrap();
             assert_eq!((meta.uid(), meta.gid()), (of.uid(), of.gid()));
-            assert_eq!(fs::read(&database).unwrap(), HEADER);
+            assert_eq!(fs::read(&database).unwrap(), DATABASE);
 
             // After a crash the journal has the only copy of the old rows.
             fs::write(&journal, "old rows").unwrap();
@@ -243,7 +312,7 @@ mod tests {
     fn a_journal_that_is_there_at_the_open_stays() {
         let (_root, root) = root();
         let database = root.join("a.db");
-        fs::write(&database, HEADER).unwrap();
+        fs::write(&database, DATABASE).unwrap();
         fs::write(journal(&database), "rows").unwrap();
         make(&database).unwrap();
         assert_eq!(fs::read(journal(&database)).unwrap(), b"rows");
@@ -252,13 +321,95 @@ mod tests {
         symlink(root.join("elsewhere"), journal(&database)).unwrap();
         make(&database).unwrap();
         assert!(!root.join("elsewhere").exists());
+        // The file that `make` wrote has gone.
+        assert_eq!(names(&root), ["a.db", "a.db-journal"]);
+    }
+
+    /// The journal has its mode when its name appears: another start, or a program of the host,
+    /// never sees it before.
+    #[test]
+    fn a_journal_is_ready_when_it_has_its_name() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (_root, root) = root();
+        let database = root.join("a.db");
+        fs::write(&database, DATABASE).unwrap();
+        fs::set_permissions(&database, fs::Permissions::from_mode(0o666)).unwrap();
+        let journal = journal(&database);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let look = scope.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    if let Ok(meta) = fs::symlink_metadata(&journal) {
+                        assert_eq!(meta.permissions().mode() & 0o777, 0o666);
+                    }
+                }
+            });
+            for _ in 0..500 {
+                if look.is_finished() {
+                    break;
+                }
+                make(&database).unwrap();
+                fs::remove_file(&journal).unwrap();
+            }
+            stop.store(true, Ordering::Relaxed);
+            look.join().unwrap();
+        });
+        assert_eq!(names(&root), ["a.db"]);
+    }
+
+    /// With a group that Compose cannot set, no one gets more than the database gives.
+    #[test]
+    fn a_group_that_is_not_the_one_of_the_database_gets_nothing() {
+        use nix::sys::stat::{fstat, stat};
+
+        let (_root, root) = root();
+        let mut of = stat("/").unwrap();
+        for (mode, expected) in [
+            (0o640, 0o600),
+            (0o660, 0o600),
+            (0o604, 0o600),
+            (0o644, 0o604),
+            (0o646, 0o604),
+            (0o664, 0o604),
+        ] {
+            let file: std::os::fd::OwnedFd = fs::File::create(root.join("new")).unwrap().into();
+            of.st_mode = mode;
+            share_as(&file, &of).unwrap();
+            let meta = fstat(&file).unwrap();
+            if meta.st_gid == of.st_gid {
+                return; // Root, or a member of its group.
+            }
+            assert_eq!(meta.st_mode & 0o7777, expected, "{mode:o}");
+        }
+    }
+
+    /// The adapter refuses a file out of the project, so nothing is made for it.
+    #[test]
+    fn no_journal_is_made_out_of_the_project() {
+        let (_root, root) = root();
+        let project = root.join("project");
+        for folder in ["project", "project-2", "other"] {
+            fs::create_dir(root.join(folder)).unwrap();
+            fs::write(root.join(folder).join("a.db"), DATABASE).unwrap();
+        }
+        let of = |folder: &str| pair(&root.join(folder).join("a.db"));
+        let start = |mounts: &[SealMount]| make_missing(mounts, &sources(mounts), &[], &project);
+        for folder in ["project-2", "other"] {
+            let mounts = of(folder);
+            assert_eq!(to_make(&mounts, &project).count(), 0);
+            start(&mounts).unwrap();
+            assert_eq!(names(&root.join(folder)), ["a.db"], "{folder}");
+        }
+        start(&of("project")).unwrap();
+        assert_eq!(names(&project), ["a.db", "a.db-journal"]);
     }
 
     #[test]
     fn only_the_journal_of_a_pair_of_written_files_is_made() {
         let (_root, root) = root();
         let database = root.join("a.db");
-        fs::write(&database, HEADER).unwrap();
+        fs::write(&database, DATABASE).unwrap();
         let change = |index: usize, change: fn(&mut SealMount)| {
             let mut mounts = pair(&database);
             change(&mut mounts[index]);
@@ -292,6 +443,21 @@ mod tests {
             let names: Vec<_> = fs::read_dir(&root).unwrap().collect();
             assert_eq!(names.len(), 1, "{why}: {names:?}");
         }
+        // The files are no database: a pair of names is not enough.
+        for content in [
+            &b"text"[..],
+            b"SQLite format 3",
+            b"SQLite format 4\0 and more",
+        ] {
+            let other = root.join("other");
+            fs::write(&other, content).unwrap();
+            made(&pair(&other), &[]).unwrap();
+            assert!(!journal(&other).exists(), "{content:?}");
+        }
+        // A new database is an empty file.
+        fs::write(root.join("empty.db"), "").unwrap();
+        made(&pair(&root.join("empty.db")), &[]).unwrap();
+        assert!(root.join("empty.db-journal").exists());
         // The database is missing: the refusal of a missing file names it.
         made(&pair(&root.join("new.db")), &[]).unwrap();
         assert!(!root.join("new.db-journal").exists());
@@ -301,20 +467,23 @@ mod tests {
     fn a_database_that_no_seal_may_grant_gets_no_journal() {
         let (_root, root) = root();
         let target = root.join("target.db");
-        fs::write(&target, HEADER).unwrap();
+        fs::write(&target, DATABASE).unwrap();
         let folder = root.join("folder");
         fs::create_dir(&folder).unwrap();
-        fs::write(folder.join("a.db"), HEADER).unwrap();
+        fs::write(folder.join("a.db"), DATABASE).unwrap();
         symlink(&target, root.join("link.db")).unwrap();
         symlink(&folder, root.join("other")).unwrap();
-        fs::write(root.join("one.db"), HEADER).unwrap();
+        fs::write(root.join("one.db"), DATABASE).unwrap();
         fs::hard_link(root.join("one.db"), root.join("two.db")).unwrap();
         fs::create_dir(root.join("no-file.db")).unwrap();
+        // Compose does not read these as a database: the checks of the start refuse them.
+        for database in ["link.db", "other/a.db", "no-file.db"] {
+            let database = root.join(database);
+            made(&pair(&database), &[]).unwrap();
+            assert!(!journal(&database).exists(), "{}", database.display());
+        }
         for (database, protected) in [
-            ("link.db", vec![]),
-            ("other/a.db", vec![]),
             ("one.db", vec![]),
-            ("no-file.db", vec![]),
             ("target.db", vec![target.clone()]),
             ("folder/a.db", vec![folder.clone()]),
         ] {
@@ -334,7 +503,7 @@ mod tests {
     fn a_refusal_of_another_grant_comes_before_the_journal() {
         let (_root, root) = root();
         let database = root.join("a.db");
-        fs::write(&database, HEADER).unwrap();
+        fs::write(&database, DATABASE).unwrap();
         fs::write(root.join("one"), "x").unwrap();
         fs::hard_link(root.join("one"), root.join("two")).unwrap();
         let of_journal = journal(&journal(&database));
@@ -359,7 +528,7 @@ mod tests {
         let folder = root.join("closed");
         fs::create_dir(&folder).unwrap();
         let database = folder.join("a.db");
-        fs::write(&database, HEADER).unwrap();
+        fs::write(&database, DATABASE).unwrap();
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
         let refused = made(&pair(&database), &[]);
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
@@ -383,7 +552,7 @@ mod tests {
             fs::write(root.join(name), content).unwrap();
             root.join(name)
         };
-        let database = file("a.db", HEADER);
+        let database = file("a.db", DATABASE);
         let note = |mounts: &[SealMount]| databases_without(mounts, &sources(mounts));
         let found = note(&[write_to(&database)]).unwrap();
         assert_eq!(
@@ -414,7 +583,7 @@ mod tests {
         }
 
         let many: Vec<_> = (0..MAX_LISTED + 2)
-            .map(|index| write_to(&file(&format!("{index}.db"), HEADER)))
+            .map(|index| write_to(&file(&format!("{index}.db"), DATABASE)))
             .collect();
         let line = note(&many).unwrap().notice().unwrap();
         assert!(line.contains("`files.7`), and 2 more. SQLite"), "{line}");

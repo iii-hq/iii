@@ -127,8 +127,9 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
         protected: &protected_text,
     };
     let mut seal = compile(&source).map_err(compile_refusal)?;
+    let project = Path::new(&compose_dir);
     let mut absent = protect::absent_files(&seal.mounts);
-    for (_, journal) in journal::to_make(&seal.mounts) {
+    for (_, journal) in journal::to_make(&seal.mounts, project) {
         absent.remove(&journal.host_path);
     }
     if !absent.is_empty() {
@@ -137,7 +138,7 @@ pub fn seal_for_start(input: &StartInput<'_>) -> Result<CompiledSeal, Refusal> {
     checks::mount_set(&seal.mounts, &input.limits)?;
     checks::network_limits(&seal.network)?;
     checks::operator_plane(&seal.network, &seal.sources, &engine, input.listener_ports)?;
-    journal::make_missing(&seal.mounts, &seal.paths, &protected)?;
+    journal::make_missing(&seal.mounts, &seal.paths, &protected, project)?;
     protect::check_exist(&seal.mounts, &seal.paths)?;
     protect::check_grants(&seal.mounts, &protected)?;
     seal.notes
@@ -591,6 +592,17 @@ mod tests {
         for data in [&data, &of_server] {
             assert!(!data.join("app.db-journal").exists());
         }
+
+        // Files of another folder: the adapter takes none out of the project.
+        let database_of_other = data.join("app.db").to_string_lossy().into_owned();
+        let journal_of_other = format!("{database_of_other}-journal");
+        let items = [
+            write("api:Db", &database_of_other),
+            write("api:Journal", &journal_of_other),
+        ];
+        let refused = start(&setup(Some(effects(json!(items))), TYPED)).unwrap_err();
+        assert!(refused.reason.contains("api:Journal"), "{refused:?}");
+        assert!(!Path::new(&journal_of_other).exists());
 
         // An entry with another place too: a default file that is not there is left out, but not
         // the journal of a database that is there.
