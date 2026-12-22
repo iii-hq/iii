@@ -732,27 +732,30 @@ after it reconnects.
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
+    import { fn } from "iii-sdk";
     import { Pool } from "pg";
 
     type RowChange = { db: string; table: string; op: "insert" | "update" | "delete"; row: unknown };
 
     const pools = new Map([["primary", new Pool({ connectionString: process.env.PRIMARY_DATABASE_URL })]]);
-    const rowChanged = worker.registerFunction(
-      "database::on-row-changed",
-      (change: RowChange) => change,
-      {
-        private: true,
-        // the args an observer of this function passes
-        args_format: {
-          type: "object",
-          properties: { db: { type: "string" }, table: { type: "string" }, op: { type: "string" } },
-          required: ["db", "table", "op"],
-        },
+
+    function onRowChanged(change: RowChange) {
+      return change;
+    }
+
+    fn(onRowChanged, {
+      function_id: "database::on-row-changed",
+      private: true,
+      // the args an observer of this function passes
+      args_format: {
+        type: "object",
+        properties: { db: { type: "string" }, table: { type: "string" }, op: { type: "string" } },
+        required: ["db", "table", "op"],
       },
-    );
+    });
 
     function rejectDroppedDatabases() {
-      for (const obs of rowChanged.observers()) {
+      for (const obs of worker.observers("database::on-row-changed")) {
         if (!pools.has(obs.args.db as string)) {
           obs.reject("UNKNOWN_DB", `no database '${obs.args.db}'`);
         }
@@ -765,6 +768,7 @@ after it reconnects.
     ```python
     import os
 
+    from iii import fn
     from psycopg_pool import ConnectionPool
 
     pools = {"primary": ConnectionPool(os.environ["PRIMARY_DATABASE_URL"])}
@@ -775,12 +779,14 @@ after it reconnects.
         "required": ["db", "table", "op"],
     }
 
-    row_changed = worker.register_function(
-        "database::on-row-changed", lambda change: change, private=True, args_format=ROW_ARGS
-    )
+
+    def on_row_changed(change):
+        return change
+
+    fn(on_row_changed, function_id="database::on-row-changed", private=True, args_format=ROW_ARGS)
 
     def reject_dropped_databases():
-        for obs in row_changed.observers():
+        for obs in worker.observers("database::on-row-changed"):
             db = obs.args["db"]
             if db not in pools:
                 obs.reject("UNKNOWN_DB", f"no database '{db}'")
@@ -791,7 +797,7 @@ after it reconnects.
     ```rust
     use std::collections::HashMap;
 
-    use iii_sdk::{Error, RegisterFunction};
+    use iii_sdk::{Error, IIIClient};
     use schemars::JsonSchema; // schemars 0.8, the version iii-sdk uses
     use serde::{Deserialize, Serialize};
     use serde_json::Value;
@@ -817,19 +823,21 @@ after it reconnects.
         op: String,
     }
 
-    let row_changed = worker.register_function(
-        "database::on-row-changed",
-        RegisterFunction::new(|change: RowChange| Ok::<_, Error>(change))
-            .private()
-            // the args an observer of this function passes
-            .args_format::<RowChangeArgs>(),
-    );
+    // args_format: the args an observer of this function passes
+    #[iii_sdk::function(
+        function_id = "database::on-row-changed",
+        args_format = RowChangeArgs,
+        private
+    )]
+    fn on_row_changed(change: RowChange) -> Result<RowChange, Error> {
+        Ok(change)
+    }
 
     fn reject_dropped_databases(
-        row_changed: &iii_sdk::runtime::FunctionRef,
+        worker: &IIIClient,
         pools: &HashMap<String, PgPool>,
     ) {
-        for obs in row_changed.observers() {
+        for obs in worker.observers("database::on-row-changed") {
             let db = obs.args_value()["db"].as_str().unwrap_or_default().to_string();
             if !pools.contains_key(&db) {
                 obs.reject("UNKNOWN_DB", format!("no database '{db}'"));
@@ -842,6 +850,7 @@ after it reconnects.
   <Tab title="Go">
     ```go
     import (
+        "context"
         "database/sql"
         "encoding/json"
         "os"
@@ -859,14 +868,19 @@ after it reconnects.
     primary, _ := sql.Open("pgx", os.Getenv("PRIMARY_DATABASE_URL"))
     pools := map[string]*sql.DB{"primary": primary}
 
-    rowChanged, _ := worker.RegisterFunction("database::on-row-changed", iii.Identity, iii.FunctionOptions{
-        Private: true,
+    func onRowChanged(_ context.Context, change rowChange) (rowChange, error) {
+        return change, nil
+    }
+
+    var _ = iii.Fn(onRowChanged, iii.RegisterFunctionOptions{
+        FunctionID: "database::on-row-changed",
+        Private:    true,
         // the args an observer of this function passes
         ArgsFormat: json.RawMessage(`{"type":"object","properties":{"db":{"type":"string"},"table":{"type":"string"},"op":{"type":"string"}},"required":["db","table","op"]}`),
     })
 
     rejectDroppedDatabases := func() {
-        for _, obs := range rowChanged.Observers() {
+        for _, obs := range worker.Observers("database::on-row-changed") {
             db, _ := obs.Args["db"].(string)
             if _, ok := pools[db]; !ok {
                 obs.Reject("UNKNOWN_DB", "no database '"+db+"'")
@@ -878,7 +892,8 @@ after it reconnects.
   </Tab>
 </Tabs>
 
-`FunctionRef.observers()` returns the active observers of the function.
+`observers(id)` on the client (`Observers` in Go) returns the active observers of a function that
+the worker hosts.
 
 ### Observation lifecycle
 
@@ -1134,12 +1149,18 @@ with the event as the payload. That second function works as the event source:
 - `private: true` keeps the calls to this worker: other workers can observe the event source, and
   only this worker can call it (see [Private functions](#private-functions)).
 
-`FunctionRef.isObserved()` returns true when the event source has at least 1 active observer. It has
-minimal overhead, so it can be used to skip events that are not being observed.
+`isObserved(id)` on the client (`is_observed` in Python and Rust, `IsObserved` in Go) returns true
+when the event source has at least 1 active observer. It has minimal overhead, so it can be used to
+skip events that are not being observed.
+
+The examples are the worker `database`. The id `database::on-row-changed` has a `-`, so the
+definition gives it as `function_id`.
 
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
+    import { fn } from "iii-sdk";
+
     type RowChange = {
       db: string;
       table: string;
@@ -1147,23 +1168,24 @@ minimal overhead, so it can be used to skip events that are not being observed.
       row: Record<string, unknown>;
     };
 
-    const rowChanged = worker.registerFunction(
-      "database::on-row-changed",
-      (change: RowChange) => change,
-      {
-        private: true,
-        // the args an observer of this function passes
-        args_format: {
-          type: "object",
-          properties: { db: { type: "string" }, table: { type: "string" }, op: { type: "string" } },
-          required: ["db", "table", "op"],
-        },
+    function onRowChanged(change: RowChange) {
+      return change;
+    }
+
+    fn(onRowChanged, {
+      function_id: "database::on-row-changed",
+      private: true,
+      // the args an observer of this function passes
+      args_format: {
+        type: "object",
+        properties: { db: { type: "string" }, table: { type: "string" }, op: { type: "string" } },
+        required: ["db", "table", "op"],
       },
-    );
+    });
 
     // called for each NOTIFY on the worker's LISTEN connection
     async function publishRowChange(db: string, table: string, op: RowChange["op"], row: RowChange["row"]) {
-      if (!rowChanged.isObserved()) return; // no observers: skip the call
+      if (!worker.isObserved("database::on-row-changed")) return; // no observers: skip the call
       await worker.call({ function_id: "database::on-row-changed", payload: { db, table, op, row } });
     }
 
@@ -1174,6 +1196,8 @@ minimal overhead, so it can be used to skip events that are not being observed.
   </Tab>
   <Tab title="Python">
     ```python
+    from iii import fn
+
     # the args an observer of this function passes
     ROW_ARGS = {
         "type": "object",
@@ -1181,13 +1205,14 @@ minimal overhead, so it can be used to skip events that are not being observed.
         "required": ["db", "table", "op"],
     }
 
-    row_changed = worker.register_function(
-        "database::on-row-changed", lambda change: change, private=True, args_format=ROW_ARGS
-    )
+    def on_row_changed(change):
+        return change
+
+    fn(on_row_changed, function_id="database::on-row-changed", private=True, args_format=ROW_ARGS)
 
     # called for each NOTIFY on the worker's LISTEN connection
     def publish_row_change(db, table, op, row):
-        if not row_changed.is_observed():
+        if not worker.is_observed("database::on-row-changed"):
             return  # no observers: skip the call
         worker.call({
             "function_id": "database::on-row-changed",
@@ -1202,7 +1227,7 @@ minimal overhead, so it can be used to skip events that are not being observed.
   <Tab title="Rust">
     ```rust
     use iii_sdk::protocol::CallRequest;
-    use iii_sdk::{runtime::FunctionRef, Error, IIIClient, RegisterFunction};
+    use iii_sdk::{Error, IIIClient};
     use schemars::JsonSchema; // schemars 0.8, the version iii-sdk uses
     use serde::{Deserialize, Serialize};
     use serde_json::{json, Value};
@@ -1216,78 +1241,32 @@ minimal overhead, so it can be used to skip events that are not being observed.
         // ... the row values
     }
 
-    fn row_key(db: &str, table: &str, op: &str) -> String {
-        format!("{db}|{table}|{op}")
-    }
-
-    // the keys an observer listens for
-    fn observer_keys(obs: &Observer) -> Keys<'_> {
-        let args: RowChangedArgs = obs.args().expect("validated against args_format");
-        let table = args.table.unwrap_or_else(|| "*".into());
-        let ops = args.ops.unwrap_or_else(|| vec!["*".into()]);
-        ops.iter().map(|op| row_key(&args.db, &table, op)).collect::<Vec<_>>().into()
-    }
-
-    // the keys a call is
-    fn call_keys(call: &Call) -> Keys<'_> {
-        let field = |name: &str| call.input[name].as_str().unwrap_or_default().to_owned();
-        let (db, table, op) = (field("db"), field("table"), field("op"));
-        [table.as_str(), "*"]
-            .into_iter()
-            .flat_map(|t| [op.as_str(), "*"].map(|o| row_key(&db, t, o)))
-            .collect::<Vec<_>>()
-            .into()
-    }
-
-    /// The database connections, their config, and the capture installed per table.
-    #[derive(Clone)]
-    struct NativeCapture { /* ... */ }
-    impl AddedHook for NativeCapture {
-        async fn on_added(&self, obs: Observer) -> Result<(), ObserveRejection> {
-            let args: RowChangedArgs = obs.args()?;
-            if !self.config.has(&args.db) {
-                let message = format!("no database '{}'", args.db);
-                return Err(ObserveRejection::new("UNKNOWN_DB", message));
-            }
-            if self.config.native(&args.db) {
-                self.install(&args.db, args.table.as_deref()).await; // CREATE TRIGGER ... pg_notify(...)
-            }
-            Ok(())
-        }
-    }
-
     #[derive(JsonSchema)]
     struct RowChangeArgs {
         db: String,
         table: String,
         op: String,
-    impl RemovedHook for NativeCapture {
-        async fn on_removed(&self, obs: Observer) {
-            if let Ok(args) = obs.args::<RowChangedArgs>() {
-                // drops the database trigger with its last observer
-                self.release(&args.db, args.table.as_deref()).await;
-            }
-        }
     }
 
-    let row_changed = worker.register_function(
-        "database::on-row-changed",
-        RegisterFunction::new(|change: RowChange| Ok::<_, Error>(change))
-            .private()
-            // the args an observer of this function passes
-            .args_format::<RowChangeArgs>(),
-    );
+    // args_format: the args an observer of this function passes
+    #[iii_sdk::function(
+        function_id = "database::on-row-changed",
+        args_format = RowChangeArgs,
+        private
+    )]
+    fn on_row_changed(change: RowChange) -> Result<RowChange, Error> {
+        Ok(change)
+    }
 
     // called for each NOTIFY on the worker's LISTEN connection
     async fn publish_row_change(
         worker: &IIIClient,
-        row_changed: &FunctionRef,
         db: &str,
         table: &str,
         op: &str,
         row: Value,
     ) -> Result<(), Error> {
-        if !row_changed.is_observed() {
+        if !worker.is_observed("database::on-row-changed") {
             return Ok(()); // no observers: skip the call
         }
         let change = json!({ "db": db, "table": table, "op": op, "row": row });
@@ -1296,7 +1275,7 @@ minimal overhead, so it can be used to skip events that are not being observed.
     }
 
     // from any handler of this worker, for each changed row
-    publish_row_change(&worker, &row_changed, "primary", "orders", "update", json!({ "id": 42, "status": "paid" }))
+    publish_row_change(&worker, "primary", "orders", "update", json!({ "id": 42, "status": "paid" }))
         .await?;
     ```
 
@@ -1315,15 +1294,20 @@ minimal overhead, so it can be used to skip events that are not being observed.
         Row   json.RawMessage `json:"row"`
     }
 
-    rowChanged, _ := worker.RegisterFunction("database::on-row-changed", iii.Identity, iii.FunctionOptions{
-        Private: true,
+    func onRowChanged(_ context.Context, change rowChange) (rowChange, error) {
+        return change, nil
+    }
+
+    var _ = iii.Fn(onRowChanged, iii.RegisterFunctionOptions{
+        FunctionID: "database::on-row-changed",
+        Private:    true,
         // the args an observer of this function passes
         ArgsFormat: json.RawMessage(`{"type":"object","properties":{"db":{"type":"string"},"table":{"type":"string"},"op":{"type":"string"}},"required":["db","table","op"]}`),
     })
 
     // called for each NOTIFY on the worker's LISTEN connection
     publishRowChange := func(ctx context.Context, change rowChange) error {
-        if !rowChanged.IsObserved() {
+        if !worker.IsObserved("database::on-row-changed") {
             return nil // no observers: skip the call
         }
         payload, _ := json.Marshal(change)
@@ -1534,10 +1518,14 @@ In one line, the call is:
     let response = iii.call(CallRequest::observer(&obs, request)).await?; // the target's result
     use iii_sdk::protocol::CallRequest;
     use iii_sdk::{
-        AddedHook, Call, DeliverHook, Error, ObserveRejection, Observer, RegisterFunction,
-        RemovedHook,
+        AddedHook, Call, DeliverHook, Error, ObserveRejection, Observer, RemovedHook,
     };
     use serde_json::{json, Value};
+
+    #[iii_sdk::function(function_id = "http::on-request", args_format = HttpRouteArgs, private)]
+    fn on_request(request: HttpRequest) -> Result<HttpRequest, Error> {
+        Ok(request)
+    }
 
     /// The route table, shared by its hooks, and the client to call targets with.
     #[derive(Clone)]
@@ -1568,17 +1556,10 @@ In one line, the call is:
         }
     }
 
-    // by id, before registering, so the hooks see every observer
+    // by id, right after the client is made, so the hooks see every observer
     worker.on_observer_added_for("http::on-request", routes.clone());
     worker.on_observer_removed_for("http::on-request", routes.clone());
     worker.on_observation_deliver_for("http::on-request", routes.clone());
-
-    worker.register_function(
-        "http::on-request",
-        RegisterFunction::new(|request: HttpRequest| Ok::<_, Error>(request))
-            .args_format::<HttpRouteArgs>()
-            .private(),
-    );
 
     // each request is a call of http::on-request, and its result is the response
     let request = json!(to_http_request(req));
@@ -1596,21 +1577,25 @@ In one line, the call is:
 
 The http worker does this for every request. `http::on-request` returns its input, one observer with
 `{ method, path }` args declares one route, and the deliver hook picks the route of the request and
-calls through that route's observer. The target's return value is the response. The full flow:
+calls through that route's observer. The target's return value is the response. The full flow, in
+the worker `http`, where `function_id` gives the id because it has a `-`:
 
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
-    import { ObserveRejection, registerWorker } from "iii-sdk";
-
-    const worker = registerWorker("ws://127.0.0.1:49134", { workerName: "http" });
+    import { fn, ObserveRejection, registerWorker } from "iii-sdk";
 
     type RouteArgs = { method: string; path: string };
     const routes = new Map<string, string>(); // "GET /orders/:id" -> observer id
     const routeKey = (args: RouteArgs) => `${args.method} ${args.path}`;
 
     // one call is one request: the handler returns its input
-    worker.registerFunction("http::on-request", (request: unknown) => request, {
+    function onRequest(request: unknown) {
+      return request;
+    }
+
+    fn(onRequest, {
+      function_id: "http::on-request",
       args_format: {
         type: "object",
         properties: { method: { type: "string" }, path: { type: "string" } },
@@ -1618,6 +1603,8 @@ calls through that route's observer. The target's return value is the response. 
       },
       private: true,
     });
+
+    const worker = registerWorker("ws://127.0.0.1:49134", { workerName: "http" });
 
     worker.onObserverAdded("http::on-request", (obs) => {
       const key = routeKey(obs.args as RouteArgs);
@@ -1649,9 +1636,7 @@ calls through that route's observer. The target's return value is the response. 
     ```python
     import os
 
-    from iii import ObserveRejection, register_worker
-
-    worker = register_worker(os.environ["III_URL"])
+    from iii import ObserveRejection, fn, register_worker
 
     routes: dict[str, str] = {}  # "GET /orders/:id" -> observer id
 
@@ -1665,7 +1650,11 @@ calls through that route's observer. The target's return value is the response. 
     }
 
     # one call is one request: the handler returns its input
-    worker.register_function("http::on-request", lambda request: request, args_format=ROUTE_ARGS, private=True)
+    @fn(function_id="http::on-request", args_format=ROUTE_ARGS, private=True)
+    def on_request(request):
+        return request
+
+    worker = register_worker(os.environ["III_URL"])
 
     @worker.on_observer_added("http::on-request")
     def add_route(obs):
@@ -1703,7 +1692,7 @@ calls through that route's observer. The target's return value is the response. 
 
     use iii_sdk::{
         AddedHook, Call, CallRequest, DeliverHook, Error, IIIClient, ObserveRejection, Observer,
-        RegisterFunction, RemovedHook,
+        RemovedHook,
     };
     use serde_json::{json, Value};
     use tokio::sync::RwLock;
@@ -1714,12 +1703,18 @@ calls through that route's observer. The target's return value is the response. 
         path: String,
     }
 
+    // one call is one request: the handler returns its input
+    #[iii_sdk::function(function_id = "http::on-request", args_format = RouteArgs, private)]
+    fn on_request(request: Value) -> Result<Value, Error> {
+        Ok(request)
+    }
+
+    #[derive(Clone)]
     struct Hooks {
         routes: Arc<RwLock<HashMap<String, String>>>, // "GET /orders/:id" -> observer id
-        iii: Arc<IIIClient>,
+        iii: IIIClient,
     }
     impl AddedHook for Hooks {
-    impl AddedHook for Subscribers {
         async fn on_added(&self, obs: Observer) -> Result<(), ObserveRejection> {
             let args: RouteArgs = obs
                 .args()
@@ -1737,13 +1732,11 @@ calls through that route's observer. The target's return value is the response. 
         }
     }
     impl RemovedHook for Hooks {
-    impl RemovedHook for Subscribers {
         async fn on_removed(&self, obs: Observer) {
             self.routes.write().await.retain(|_, id| id != obs.id());
         }
     }
     impl DeliverHook for Hooks {
-    impl DeliverHook for Subscribers {
         async fn on_deliver(&self, call: Call, observers: Vec<Observer>) -> Result<Value, Error> {
             let key = format!(
                 "{} {}",
@@ -1762,7 +1755,8 @@ calls through that route's observer. The target's return value is the response. 
         }
     }
 
-    // start-up: the hooks are set before the function registers, so they run for every observer
+    // start-up: the hooks are set right after the client is made, so they run for every observer
+    let iii = worker.clone();
     let hooks = Hooks {
         routes: Arc::new(RwLock::new(HashMap::new())),
         iii: iii.clone(),
@@ -1770,12 +1764,6 @@ calls through that route's observer. The target's return value is the response. 
     iii.on_observer_added_for("http::on-request", hooks.clone());
     iii.on_observer_removed_for("http::on-request", hooks.clone());
     iii.on_observation_deliver_for("http::on-request", hooks);
-    iii.register_function(
-        "http::on-request",
-        RegisterFunction::new(|request: Value| Ok::<_, Error>(request))
-            .args_format::<RouteArgs>()
-            .private(),
-    );
 
     // the server: one call per request, and its result is the HTTP response
     let response = iii
@@ -1803,16 +1791,21 @@ calls through that route's observer. The target's return value is the response. 
         Path   string `json:"path"`
     }
 
+    // one call is one request: the handler returns its input
+    func onRequest(_ context.Context, request json.RawMessage) (json.RawMessage, error) {
+        return request, nil
+    }
+
+    var _ = iii.Fn(onRequest, iii.RegisterFunctionOptions{
+        FunctionID: "http::on-request",
+        ArgsFormat: json.RawMessage(`{"type":"object","properties":{"method":{"type":"string"},"path":{"type":"string"}},"required":["method","path"]}`),
+        Private:    true,
+    })
+
     func main() {
         worker := iii.RegisterWorker(iii.DefaultEngineURL)
         routes := map[string]string{} // "GET /orders/:id" -> observer id
         key := func(a routeArgs) string { return a.Method + " " + a.Path }
-
-        // one call is one request: the handler returns its input
-        _, _ = worker.RegisterFunction("http::on-request", iii.Identity, iii.RegisterFunctionOptions{
-            ArgsFormat: json.RawMessage(`{"type":"object","properties":{"method":{"type":"string"},"path":{"type":"string"}},"required":["method","path"]}`),
-            Private:    true,
-        })
 
         worker.OnObserverAddedFor("http::on-request", func(ctx context.Context, obs *iii.Observer) error {
             var args routeArgs
@@ -1869,8 +1862,9 @@ metadata and the loop guard still apply.
 
 ## Registration options
 
-`registerFunction` takes the options that describe a function to the engine; the
-[SDK references](../reference/sdk-node) list them. Three of them change what observation means:
+`fn` and [`registerFunction`](./functions#register-a-function) take the options that describe a
+function to the engine; the [SDK references](../reference/sdk-node) list them. Three of them change
+what observation means:
 
 ### Private functions
 
@@ -1892,7 +1886,7 @@ Any function can be private; event sources are the common case.
 
 ### Prevent function observation
 
-Some functions must stay unobserved, for example because their input carries credentials. Register
+Some functions must stay unobserved, for example because their input carries credentials. Define
 them with `observable: false`. Every `observe` of them fails with `NOT_OBSERVABLE`.
 
 ### One host per function
