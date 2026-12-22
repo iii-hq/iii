@@ -308,6 +308,17 @@ fn a_module_in_a_macro_builds_the_value() {
     assert_eq!(says(&found), Found, "{:?}", found.unread);
 }
 
+/// The code outside the macro names that module.
+#[test]
+fn a_module_in_a_macro_is_a_module_of_the_worker() {
+    let main = "cfg_if! { if #[cfg(unix)] { mod unix; } }\n\
+         fn run(x: In) -> Out { unix::go(x) }\n\
+         fn main() { iii.register_function(\"w::run\", RegisterFunction::new(run)); }\n";
+    let unix = "pub fn go(x: In) -> Out { crate::save(x) }\n";
+    let found = scan_of("macro-mod-call", main, &[("src/unix.rs", unix)]);
+    assert_eq!(says(&found), Found, "{:?}", found.unread);
+}
+
 /// A handler that takes a struct of the worker has only the functions of the
 /// fields that its code reads: `storage::getObject` does not read a secret.
 #[test]

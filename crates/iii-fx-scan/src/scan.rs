@@ -840,6 +840,12 @@ pub(crate) fn scan(
             if node.kind() == "mod_item" {
                 s.modules.insert(text(node.field("name")));
             }
+            // `cfg_if! { if #[cfg(unix)] { mod unix; } }`
+            if node.kind() == "mod"
+                && let Some(name) = node.next_sibling().filter(|n| n.kind() == "identifier")
+            {
+                s.modules.insert(name.text());
+            }
         }
     }
     // A Rust worker with a lib and a bin: `main.rs` names the lib by its crate name, as `iii_state::boot::start`.
