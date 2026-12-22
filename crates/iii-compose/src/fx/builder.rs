@@ -1481,7 +1481,7 @@ Symbol table '.dynsym' contains 8 entries:
     #[test]
     fn the_archive_has_the_files_and_the_links_at_their_host_paths() {
         let dir = tree();
-        let root = dir.path();
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
         std::fs::create_dir_all(root.join("ws/real/m")).expect("mkdir");
         std::fs::write(root.join("ws/real/m/Cargo.toml"), "m").expect("write");
         let names = vec![(

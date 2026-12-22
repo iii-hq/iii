@@ -1026,7 +1026,9 @@ mod tests {
     fn each_upload_unpacks_as_the_user_of_the_guest() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().expect("dir");
-        let source = root.path().join("main.py");
+        // On macOS the temporary folder is behind a link.
+        let source = std::fs::canonicalize(root.path()).expect("canonical");
+        let source = source.join("main.py");
         std::fs::write(&source, "print(1)\n").expect("write");
         let bytes = archive(&[(source, "main.py".into())]).expect("archive");
         let bin = root.path().join("bin");
@@ -1090,14 +1092,15 @@ mod tests {
     #[test]
     fn the_archive_keeps_the_names_and_the_mode() {
         let dir = tempfile::tempdir().expect("dir");
-        let bin = dir.path().join("stock");
+        let folder = std::fs::canonicalize(dir.path()).expect("canonical");
+        let bin = folder.join("stock");
         std::fs::write(&bin, b"\x7fELF").expect("write");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         }
-        let interface = dir.path().join("i.json");
+        let interface = folder.join("i.json");
         std::fs::write(&interface, b"{}").expect("write");
         let bytes = archive(&[(bin, "stock".into()), (interface, "interface.json".into())])
             .expect("archive");
