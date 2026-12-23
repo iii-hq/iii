@@ -41,6 +41,10 @@ pub const NOT_SEEN_NOTE: &str = " not_seen: what the check did not see; the func
 /// The grades of an effect, the strongest first.
 pub const EFFECT_GRADES: [&str; 3] = ["seen", "ran", "in code"];
 
+/// For a file that the start command writes, and not the code of the worker.
+const NOT_THROUGH_NPM: &str =
+    "; a start through npm or tsx writes this file: start the worker with `node`";
+
 /// The keys of the place of an effect: the detail of the proof.
 const PLACE: [&str; 9] = [
     "table", "folder", "file", "memory", "env", "config", "default", "host", "port",
@@ -1223,8 +1227,12 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             item.insert("grade".into(), "seen".into());
             item.insert("error".into(), "no type on a line that ran".into());
             effects.push(Json::Object(item));
+            let of_command = is_start
+                && matches!(thing, Thing::File { path, .. }
+                    if path.contains("/.npm/_logs/") || path.starts_with("/tmp/tsx-"));
+            let hint = if of_command { NOT_THROUGH_NPM } else { "" };
             let text = format!(
-                "{function_id}: {}: seen, no type on a line that ran",
+                "{function_id}: {}: seen, no type on a line that ran{hint}",
                 thing.text()
             );
             errors.push(Fault::of(text, std::slice::from_ref(function_id)));
@@ -2058,6 +2066,52 @@ mod tests {
         // A call of its own step is an item of its own.
         run.functions["w::c"].copied.clear();
         assert!(!did_not_run(&run));
+    }
+
+    /// The ERROR of a file that npm or tsx writes at the start says what to do. The code of a
+    /// function, or another file, gets no such text.
+    #[test]
+    fn the_error_of_a_file_of_the_start_command_says_what_to_do() {
+        let file = |path: &str| Thing::File {
+            access: "write".into(),
+            path: path.into(),
+        };
+        let paths = ["/.npm/_logs/x-debug-0.log", "/tmp/tsx-0", "/tmp/x"];
+        let plan = Plan {
+            name: "w".into(),
+            ..Plan::default()
+        };
+        let mut run = RunResult::default();
+        run.start.unexplained = paths.map(file).to_vec();
+        let seen = paths.iter().map(|path| (file(path), vec![])).collect();
+        let function = super::super::run::Function {
+            cases: 1,
+            seen,
+            ..Default::default()
+        };
+        run.functions = [("w::a".to_string(), function)].into_iter().collect();
+        run.catalog = [("w::a".to_string(), Json::Object(Obj::new()))]
+            .into_iter()
+            .collect();
+        let (_, errors, _) = build_list(&plan, &run);
+        let hint = |text: &str| text.ends_with("start the worker with `node`");
+        let with: Vec<&str> = errors
+            .iter()
+            .map(|e| e.text.as_str())
+            .filter(|t| hint(t))
+            .collect();
+        assert_eq!(with.len(), 2, "{errors:?}");
+        assert!(
+            with.iter().all(|text| text.starts_with("start: ")),
+            "{with:?}"
+        );
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|e| e.text.contains("no type on a line"))
+                .count(),
+            6
+        );
     }
 
     /// A function with a file that the coverage does not have is not `confirmed`, and the list

@@ -261,7 +261,7 @@ for (const [file, entry] of Object.entries(files)) {
 if (unproved.size > 0) {
   result.notes = [...unproved].map(
     (file) =>
-`${path.relative(root, file)}: the start command gives Node another text than the one of this file, with no source map that fits, so the check does not know which of its lines ran; start the worker with \`node\`, which removes the types itself, or with \`tsx\``,
+`${path.relative(root, file)}: the start command gives Node another text than the one of this file, with no source map that fits, so the check does not know which of its lines ran; start the worker with \`node\`, which removes the types itself`,
   )
 }
 

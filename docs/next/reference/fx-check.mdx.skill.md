@@ -1308,10 +1308,15 @@ still delete with a parameter that no case uses, and in production only the data
   through a loader that changes the text, as `tsx` (`tsx watch src/index.ts`), `ts-node`, or
   `esbuild-register`: the check reads the source map that the loader gives Node. A line with only
   types is no line of code then. The type strip of Node (`node src/index.ts`) needs no source map.
-- When the loader gives Node no source map with the text of the file (`@swc-node/register`,
-  `vite-node`, `jiti`, `node --experimental-transform-types`), the coverage does not have the file. A
-  warning names it, and each function with code in it is at most `declared`. Start the worker with
-  `node` or with `tsx`.
+- When the loader gives Node no source map with the text of the file (`jiti`, `vite-node`,
+  `node --experimental-transform-types`, `@swc-node/register` with a `tsconfig.json` that has no
+  `sourceMap`), the coverage does not have the file. A warning names it, and each function with code
+  in it is at most `declared`. Start the worker with `node`.
+- Start a Node worker with `node`, as `node src/index.ts` or `node --watch src/index.ts`. A start
+  through npm or tsx (`npm run start`, `tsx watch`) writes files: the log of npm in `/.npm/_logs`,
+  and the socket and the cache of tsx in `/tmp/tsx-*`. Each one is an ERROR of the start, and each
+  function is `unknown`. For code that Node cannot run itself (an `enum`, an import of `./a.js` for
+  the file `a.ts`), `TSX_DISABLE_CACHE=1 node --import tsx src/index.ts` writes no file.
 - A worker under test with no source fails with `FX_BAD_REQUEST`.
 - The install runs with the network open, before the record starts.
 - The VM of a Rust worker under test reads its coverage. Its install adds the `llvm-tools` of the
