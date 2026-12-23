@@ -73,8 +73,7 @@ A line of the function that ran only at the start counts as run. The run include
 calls that the engine refused.
 
 `not_seen` has a text for each table that the function reads, writes, or deletes from by its own
-types, and that the check did not see, for each of its files whose lines that ran are not known, and
-for each file of `OUT_DIR` that a case of it ran.
+types, and that the check did not see, and for each of its files whose lines that ran are not known.
 Then the function is at most `declared`, also when each line ran. The report and `list` have the same
 text; `interface.json` has only the grade.
 
@@ -85,8 +84,6 @@ text; `interface.json` has only the grade.
 - The check does not know the lines of a file of the function: `src/store.ts is not in the coverage:
   the check does not know which of its lines ran`, or `the coverage of src/store.ts is not exact:
   ...` (see [Worker kinds](#worker-kinds)).
-- A case ran Rust code that the scan does not read: `a case ran code of pb/a.rs, which a build.rs wrote
-  in OUT_DIR. ...`
 - The database has a fixture, and no case showed the effect: `no case showed the delete of its table
   orders on pg:5432: add a case that deletes a row`.
 - The function is private, so only the case of another function can show it: `no case showed the read of
@@ -397,13 +394,6 @@ function: its types, its calls, and its grade.
   `vendor`) that names the type or the field, or a module that the scan does not find. The scan opens
   a file of `#[path]` only when [`source`](#source) has it: for another one, as a file out of the
   repository, the module is one that it does not find.
-- Rust: the scan does not read a file that a `build.rs` writes in `OUT_DIR`
-  (`include!(concat!(env!("OUT_DIR"), "/a.rs"))`, or the `include_proto!` of tonic). A function whose
-  case ran a line of such a file is at most `declared`, and `not_seen` names the file. For a higher
-  grade, write the file in `src` (`.out_dir("src/pb")` of tonic and prost), keep it in the repository,
-  and make it a module: the scan reads it then. A background task that runs the file during a case
-  counts for the function of that case. A constant, a plain type, or a derive in `OUT_DIR` has
-  no line that runs, so it does not change the grade.
 - A field of a type of another crate, as `client: Client`, holds a function when the scan sees one
   go in it: `Client::new(|x| save(x))`. A function that reads the field reaches that one. When the
   scan goes back through 64 values and is not at the first one, the function is `unknown`.

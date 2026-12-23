@@ -858,10 +858,6 @@ fn span_len(lines: &std::ops::RangeInclusive<u32>) -> usize {
 const GO: &str = "the Go coverage";
 const LLVM: &str = "the llvm-cov export";
 
-/// The folder of the files that a `build.rs` wrote, in the names of [`Lines`]. The snapshot has
-/// the lines of them that ran, and no line that did not run: the host does not have the files.
-pub const OUT_DIR: &str = "$OUT_DIR/";
-
 /// `kept` and `more` lines, before the host adds the `more`: an error when
 /// they are more than `budget`.
 fn count_lines(kept: usize, more: usize, budget: usize, what: &str) -> Result<usize> {
@@ -1045,11 +1041,12 @@ fn export_lines(json: &Value, bounds: &Bounds, ends: &mut Ends) -> Result<Lines>
         let Some(name) = entry.get("filename").and_then(Value::as_str) else {
             continue;
         };
-        let own = name.strip_prefix(&prefix).map(str::to_string);
-        let own = own.or_else(|| build_file(&folder, name, bounds.outside));
-        let made = own.is_none();
-        let Some(file) = own.or_else(|| made_file(name)) else {
-            continue;
+        let file = match name.strip_prefix(&prefix) {
+            Some(file) => file.to_string(),
+            None => match build_file(&folder, name, bounds.outside) {
+                Some(file) => file,
+                None => continue,
+            },
         };
         let file = file.as_str();
         worker_file(&folder, file, bounds.outside)
@@ -1061,11 +1058,7 @@ fn export_lines(json: &Value, bounds: &Bounds, ends: &mut Ends) -> Result<Lines>
             .unwrap_or_default();
         // The host reads a file only when a segment gives it a count.
         let counted = segments.iter().any(|s| s.3 && !s.5);
-        let end = match counted {
-            true if made => u32::MAX, // the host does not have the file
-            true => ends.of(file),
-            false => 0,
-        };
+        let end = if counted { ends.of(file) } else { 0 };
         let lines = out.entry(file.to_string()).or_default();
         // Each count counts toward the budget before it is added, a file
         // named again too.
@@ -1119,26 +1112,6 @@ fn build_file(folder: &Path, name: &str, outside: &BTreeSet<PathBuf>) -> Option<
         )
         .collect();
     Some(parts.join("/"))
-}
-
-/// The name `$OUT_DIR/a.rs` of a file that a `build.rs` wrote: cargo gives it the folder
-/// `<target>/build/<package>-<hash>/out`, or `<target>/build/<package>/<hash>/out` in a newer
-/// version. None for another name.
-fn made_file(name: &str) -> Option<String> {
-    let is_hash = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_hexdigit());
-    let is_part = |part: &&str| !matches!(*part, "" | "." | "..") && !part.contains('\0');
-    let made = |rest: &str| {
-        let parts: Vec<&str> = rest.split('/').collect();
-        let file = match parts.as_slice() {
-            [package, "out", file @ ..] if is_hash(package.rsplit_once('-')?.1) => file,
-            [_, hash, "out", file @ ..] if is_hash(hash) => file,
-            _ => return None,
-        };
-        let is_file = !file.is_empty() && file.iter().all(is_part);
-        is_file.then(|| format!("{OUT_DIR}{}", file.join("/")))
-    };
-    let mut builds = name.match_indices("/build/");
-    builds.find_map(|(at, build)| made(&name[at + build.len()..]))
 }
 
 /// Checks `file`, the name of a file of an export after the worker folder:
@@ -1629,31 +1602,6 @@ mod tests {
             counts(&lines, "src/main.rs"),
             [(1, vec![1]), (2, vec![1]), (3, vec![0, 1]), (4, vec![1])]
         );
-    }
-
-    /// A `build.rs` wrote the file: the host does not have it, so its lines have no end here.
-    #[test]
-    fn llvm_lines_names_a_file_of_out_dir() {
-        let work = tempfile::tempdir().unwrap();
-        let ran = "[[7,1,1,true,true,false],[9,2,0,false,false,false]]";
-        let json = export(&[
-            ("/t/w/release/build/w-1a/out/out.rs", ran),
-            ("/build/x/build/w-1a/out/pb/a.rs", ran),
-            ("/t/w/release/build/w/c1c6b14763be0c08/out/new.rs", ran),
-            ("/t/w/release/build/w-1a/out/build/b.rs", ran),
-            ("/t/w/release/build/w-1a/out/e.inc", ran),
-            // Not in the folder that cargo gives a build script.
-            ("/t/w/release/build/w-1a/out/../b.rs", ran),
-            ("/t/w/release/build/w-1a/b.rs", ran),
-            ("/t/w/build/gen/out/b.rs", ran),
-            ("/t/w/out/b.rs", ran),
-        ]);
-        let lines = llvm_lines(&json, work.path()).unwrap();
-        let names: Vec<&str> = lines.keys().map(String::as_str).collect();
-        let made = ["build/b.rs", "e.inc", "new.rs", "out.rs", "pb/a.rs"];
-        assert_eq!(names, made.map(|file| format!("{OUT_DIR}{file}")));
-        let expected = [(7, vec![1]), (8, vec![1])];
-        assert_eq!(counts(&lines, "$OUT_DIR/out.rs"), expected);
     }
 
     /// `folder/file` as a JSON string of an export, without its quotes.
