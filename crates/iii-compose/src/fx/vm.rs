@@ -33,7 +33,7 @@ use std::time::Duration;
 
 use iii_fx_coverage::{
     HostCoverage, Snapshot, Tool, confirm_command, install_command, prepare_command, read_manifest,
-    snapshot_command, snapshot_failure, start_env, vm_files, without_fx,
+    snapshot_command, snapshot_failure, start_env, vm_files,
 };
 use iii_sandbox_contract::{NetworkForward, NetworkMode, NetworkPolicy, NetworkSetRequest};
 use iii_sdk::InputStream;
@@ -857,7 +857,7 @@ impl Measure {
         if let Some(warning) = warning.filter(|warning| !self.warnings.contains(warning)) {
             self.warnings.push(warning);
         }
-        without_fx(snapshot).ok_or_else(|| note.unwrap_or_else(|| "no snapshot".into()))
+        snapshot.ok_or_else(|| note.unwrap_or_else(|| "no snapshot".into()))
     }
 }
 
@@ -1528,6 +1528,22 @@ mod tests {
         assert!(measure.took(&[good(2)]).is_ok());
         let lost = "the coverage is not whole: archive 1: a.profraw: malformed";
         assert_eq!(measure.warnings, [lost]);
+    }
+
+    /// A file of the worker in a folder `workers`, or with the name `fx`, is code as any other:
+    /// a line of it that did not run is in the snapshot.
+    #[tokio::test]
+    async fn the_snapshot_has_each_file_of_the_worker() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut measure = llvm_measure(dir.path(), &dir.path().join("coverage")).await;
+        let mut snapshot = Snapshot::default();
+        let files = ["src/fx.rs", "src/workers/a.rs"].map(String::from);
+        let total = |file: &String| (file.clone(), Default::default());
+        snapshot.total = files.iter().map(total).collect();
+        let kept = measure
+            .outcome(Some(snapshot), None, None)
+            .expect("a snapshot");
+        assert!(kept.total.keys().eq(&files));
     }
 
     /// The listing script on this host: two runs, a write, a change and a delete.

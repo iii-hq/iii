@@ -34,6 +34,14 @@ pub struct FileTotal {
     pub not_run: Vec<(u32, String)>,
 }
 
+impl FileTotal {
+    /// The run does not say of each line if it ran: a loader gave the tool another text than the
+    /// one of the file.
+    pub fn unknown(&self) -> bool {
+        self.lines as usize > self.ran as usize + self.partly.len() + self.not_run.len()
+    }
+}
+
 /// The counts of each line of each file: `{file: {line: [count]}}`. A line has
 /// one count for each block or segment on it.
 pub type Lines = BTreeMap<String, BTreeMap<u32, Vec<u64>>>;
@@ -45,8 +53,8 @@ static SKIP_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(//|/\*|\*+(\s|/|$)|#)|^[\])};,]+$").expect("SKIP_LINE"));
 
 /// The effect types of a worker (fx.ts, fx.py, fx/fx.go, src/fx.rs) and the
-/// generated bindings. They are what the iii SDK would export, so the coverage
-/// leaves them out.
+/// generated bindings, as the demo had them: validate.py left them out by name.
+/// The check does not: a worker can have code of its own with such a name.
 static FX_FILE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(^|/)(fx|workers)(/|\.\w+$)").expect("FX_FILE"));
 

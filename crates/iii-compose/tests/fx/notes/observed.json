@@ -169,6 +169,7 @@
         ]
       },
       "total": {
+        "src/fx.rs": { "lines": 0, "ran": 0, "partly": [], "not_run": [] },
         "src/main.rs": {
           "lines": 75,
           "ran": 20,
@@ -401,6 +402,7 @@
           "src/main.rs": [55, 56, 64, 65, 67, 68, 70, 71, 72, 74, 115]
         },
         "total": {
+          "src/fx.rs": { "lines": 0, "ran": 0, "partly": [], "not_run": [] },
           "src/main.rs": {
             "lines": 75,
             "ran": 29,
@@ -476,6 +478,7 @@
           "src/main.rs": [55, 56, 58, 59, 60, 62, 63, 74, 115, 201, 202, 203, 204, 206]
         },
         "total": {
+          "src/fx.rs": { "lines": 0, "ran": 0, "partly": [], "not_run": [] },
           "src/main.rs": {
             "lines": 75,
             "ran": 37,
@@ -543,6 +546,7 @@
           "src/main.rs": [41, 42, 44, 45, 48, 49, 50, 51, 53, 106]
         },
         "total": {
+          "src/fx.rs": { "lines": 0, "ran": 0, "partly": [], "not_run": [] },
           "src/main.rs": {
             "lines": 75,
             "ran": 46,
@@ -601,6 +605,7 @@
           "src/main.rs": [83, 84, 86, 87, 89, 90, 91, 92, 93, 95, 123]
         },
         "total": {
+          "src/fx.rs": { "lines": 0, "ran": 0, "partly": [], "not_run": [] },
           "src/main.rs": {
             "lines": 75,
             "ran": 55,
@@ -650,6 +655,7 @@
           "src/main.rs": [83, 84, 86, 87, 89, 90, 91, 92, 93, 95, 123]
         },
         "total": {
+          "src/fx.rs": { "lines": 0, "ran": 0, "partly": [], "not_run": [] },
           "src/main.rs": {
             "lines": 75,
             "ran": 55,
@@ -707,6 +713,7 @@
           "src/main.rs": [129, 157, 158, 159, 160, 162, 180]
         },
         "total": {
+          "src/fx.rs": { "lines": 0, "ran": 0, "partly": [], "not_run": [] },
           "src/main.rs": {
             "lines": 75,
             "ran": 61,
@@ -775,6 +782,7 @@
           "src/main.rs": [129, 157, 158, 159, 160, 163, 168, 169, 171, 173, 176, 177, 178, 180]
         },
         "total": {
+          "src/fx.rs": { "lines": 0, "ran": 0, "partly": [], "not_run": [] },
           "src/main.rs": {
             "lines": 75,
             "ran": 68,
@@ -819,6 +827,7 @@
           "src/main.rs": [129, 157, 158, 159, 160, 162, 180]
         },
         "total": {
+          "src/fx.rs": { "lines": 0, "ran": 0, "partly": [], "not_run": [] },
           "src/main.rs": {
             "lines": 75,
             "ran": 68,
@@ -874,6 +883,7 @@
           "src/main.rs": [129, 157, 158, 159, 160, 163, 164, 165, 166, 180]
         },
         "total": {
+          "src/fx.rs": { "lines": 0, "ran": 0, "partly": [], "not_run": [] },
           "src/main.rs": {
             "lines": 75,
             "ran": 71,

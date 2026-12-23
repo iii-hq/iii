@@ -130,6 +130,12 @@
   "coverage": {
     "tool": "llvm",
     "files": {
+      "src/fx.rs": {
+        "lines": 0,
+        "ran": 0,
+        "partly": [],
+        "not_run": []
+      },
       "src/main.rs": {
         "lines": 75,
         "ran": 71,

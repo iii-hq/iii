@@ -21,7 +21,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::snapshot::{Lines, Snapshot, py_splitlines, py_strip, result, source_lines};
+use crate::snapshot::{FileTotal, Lines, Snapshot, py_splitlines, py_strip, result, source_lines};
 use crate::{Archive, Tool};
 
 /// The Go counters since the start: `(file, span)` to the sum of its counts.
@@ -39,6 +39,13 @@ pub const ARCHIVE_BUDGET: u64 = 64 * 1024 * 1024;
 /// its last line on the host first; this is a backstop. An export of the
 /// `state` worker has 2392 lines.
 pub const LINES_BUDGET: usize = 1_000_000;
+
+/// What a summary of V8 says beside its snapshot: a file whose lines it does not know.
+#[derive(serde::Deserialize)]
+struct SummaryNotes {
+    #[serde(default)]
+    notes: Vec<String>,
+}
 
 /// Takes the archives of the snapshots of one worker, in order, and gives one
 /// [`Snapshot`] for each good snapshot (`HostCoverage` of validate.py, for
@@ -248,9 +255,11 @@ impl HostCoverage {
     /// that the tool rejects gets a note in `notes`.
     fn take(&mut self, seq: u64, bytes: &[u8], notes: &mut Vec<String>) -> Result<(), Failure> {
         if matches!(self.tool, Tool::V8 | Tool::CoveragePy) {
-            let summary: Snapshot = serde_json::from_slice(bytes).map_err(|error| {
-                Failure::Rejected(format!("archive {seq}: no summary JSON: {error}"))
-            })?;
+            let rejected =
+                |error| Failure::Rejected(format!("archive {seq}: no summary JSON: {error}"));
+            let summary: Snapshot = serde_json::from_slice(bytes).map_err(rejected)?;
+            let said: SummaryNotes = serde_json::from_slice(bytes).map_err(rejected)?;
+            notes.extend(said.notes);
             self.summaries = Some(match self.summaries.take() {
                 None => summary,
                 Some(mut all) => {
@@ -261,6 +270,9 @@ impl HostCoverage {
                         known.dedup();
                     }
                     all.total = summary.total;
+                    // No line of a file whose text is not known ran.
+                    all.last
+                        .retain(|file, _| !all.total.get(file).is_some_and(FileTotal::unknown));
                     all
                 }
             });
@@ -2117,6 +2129,26 @@ mod tests {
         vec![archive(host.taken() + 1, &targz(files))]
     }
 
+    /// Two summaries in one `add`. In the second one, the lines of `x.ts` are
+    /// not known: no line of it ran, also not the ones of the first summary.
+    #[test]
+    fn a_file_with_unknown_lines_has_no_line_that_ran() {
+        let work = tempfile::tempdir().unwrap();
+        let folder = work.path().join("host");
+        let mut host = HostCoverage::new(Tool::V8, work.path(), &folder).unwrap();
+        let summary = |seq, x_ran| {
+            let y = r#"{"lines":1,"ran":1,"partly":[],"not_run":[]}"#;
+            let x = format!(r#"{{"lines":2,"ran":{x_ran},"partly":[],"not_run":[]}}"#);
+            let last = if x_ran == 0 { "" } else { r#""x.ts":[1,2],"# };
+            let text =
+                format!(r#"{{"last":{{{last}"y.ts":[1]}},"total":{{"x.ts":{x},"y.ts":{y}}}}}"#);
+            archive(seq, text.as_bytes())
+        };
+        let snapshot = host.add(&[summary(1, 2), summary(2, 0)]).unwrap();
+        assert!(snapshot.total["x.ts"].unknown());
+        assert_eq!(snapshot.last.keys().collect::<Vec<_>>(), ["y.ts"]);
+    }
+
     /// The archive of a Rust snapshot, with `files` as `(name, text)`.
     fn exports(seq: u64, files: &[(&str, &str)]) -> (Archive, Vec<u8>) {
         let files: Vec<(&str, &[u8])> = files.iter().map(|(n, t)| (*n, t.as_bytes())).collect();
@@ -2478,6 +2510,20 @@ mod tests {
         assert_eq!(host.taken(), 1);
         assert!(host.add(&archives).is_some(), "{:?}", host.note());
         assert_eq!(host.taken(), 2);
+    }
+
+    /// A file whose lines the summary in the VM does not know: the check warns of it.
+    #[test]
+    fn a_note_of_the_v8_summary_is_a_part_that_is_lost() {
+        let work = tempfile::tempdir().unwrap();
+        let mut host = HostCoverage::new(Tool::V8, work.path(), &work.path().join("host")).unwrap();
+        let first = br#"{"last": {"a.ts": [1]}, "total": {}, "notes": ["b.ts: no map"]}"#;
+        let snapshot = host.add(&[archive(1, first)]).unwrap();
+        assert_eq!(snapshot.last["a.ts"], [1]);
+        assert_eq!(host.lost(), Some("b.ts: no map"));
+        host.add(&[archive(2, br#"{"last": {}, "total": {}}"#)])
+            .unwrap();
+        assert_eq!(host.lost(), None);
     }
 
     #[test]
