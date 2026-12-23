@@ -1252,6 +1252,7 @@ impl Target {
             }
         }
         plan.source = Some(source);
+        plan.folder = self.folder.clone();
         plan.warnings = warnings;
         plan.warnings.extend(self.stale_library(reads));
         plan.warnings.extend(plan.left_out.iter().map(|file| {

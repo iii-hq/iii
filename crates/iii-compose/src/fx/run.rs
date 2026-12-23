@@ -24,7 +24,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use iii_fx_coverage::{FileTotal, Snapshot, Tool};
 use iii_fx_scan::{Call, Inferred, Observer, START, Scan, Schemas, Unread};
@@ -43,6 +43,7 @@ use super::list::{Checked, Fault, build_list, called, interface_of, own_items};
 use super::places::{Given, resolve_addresses, resolve_paths};
 use super::refusals::{self, Refusals};
 use super::sealed_calls::{self, EngineCall, Own};
+use super::source::not_scanned;
 use super::stack::{CallsReader, Registered};
 use super::tiers::bound::Bound;
 
@@ -559,6 +560,8 @@ pub fn no_code_lines(folder: &Path, functions: &Handlers) -> NoCode {
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
     pub name: String,
+    /// The folder of the target.
+    pub folder: PathBuf,
     pub tool: Option<Tool>,
     pub cases: Vec<Case>,
     /// The cases have a test database (`fixtures`).
@@ -1988,6 +1991,9 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
         )));
     }
     errors.extend(plan.faults.iter().map(Fault::all));
+    let source = plan.source.as_ref();
+    let not_scanned = source.and_then(|source| not_scanned(&plan.folder, source, &run));
+    errors.extend(not_scanned.map(Fault::all));
     // The last one: it reads the grades and the ERRORs.
     warnings.extend(failed_cases(
         plan,
@@ -2282,13 +2288,11 @@ mod tests {
 
         async fn call(&mut self, run: Run<'_>) -> Result<Step, RunError> {
             let last = BTreeMap::from([("w.ts".to_string(), self.0.remove(0))]);
+            let total = BTreeMap::from([("w.ts".to_string(), FileTotal::default())]);
             Ok(Step {
                 ok: true,
                 used: if run.with_mocks { vec![0] } else { vec![] },
-                snapshot: Some(Snapshot {
-                    last,
-                    total: BTreeMap::new(),
-                }),
+                snapshot: Some(Snapshot { last, total }),
                 ..Step::default()
             })
         }
@@ -2385,6 +2389,32 @@ mod tests {
             futures::executor::block_on(check(&plan, &mut Lines(vec![], vec![]))).expect("check");
         assert_eq!(checked.errors, [Fault::all("the build reads a.md")]);
         assert_eq!(checked.grade_of("w::a", "declared".into()), "unknown");
+    }
+
+    /// The case ran `w.ts`, and the scan read no file.
+    #[test]
+    fn a_file_that_ran_and_was_not_scanned_makes_each_function_unknown() {
+        let case = Case {
+            function: "w::a".into(),
+            ..Case::default()
+        };
+        let mut plan = Plan {
+            name: "w".into(),
+            tool: Some(Tool::V8),
+            cases: vec![case],
+            source: Some(Obj::new()),
+            ..Plan::default()
+        };
+        let checked = |plan: &Plan| {
+            let mut driver = Lines(vec![vec![1]], vec![]);
+            futures::executor::block_on(check(plan, &mut driver)).expect("check")
+        };
+        let found = checked(&plan);
+        assert_eq!(found.errors.len(), 1);
+        assert!(found.errors[0].text.contains("missing: w.ts."));
+        assert_eq!(found.grade_of("w::b", "declared".into()), "unknown");
+        plan.source = Some(obj(r#"{"w.ts": "sha256:1"}"#));
+        assert_eq!(checked(&plan).errors, []);
     }
 
     /// A replay of one case for each step: `w::a`, `w::b`, `w::c`.

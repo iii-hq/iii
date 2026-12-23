@@ -126,6 +126,7 @@ mod deps;
 mod gomod;
 mod lang;
 mod local;
+mod pages;
 mod roots;
 mod scan;
 mod schema;
@@ -142,8 +143,8 @@ pub use deps::{MOST_DEPENDENCIES, path_dependency_folders};
 pub use gomod::{GoFolder, go_folders};
 pub use schema::{Derived, Schemas};
 pub use source::{
-    LANGUAGES, LocalFiles, Source, language_of, local_dependency_files, path_modules,
-    path_modules_declared, setting_files, source_files, sources, syntax_error,
+    LANGUAGES, LocalFiles, Source, generated, language_of, local_dependency_files, path_modules,
+    path_modules_declared, setting_files, source_files, sources, syntax_error, third_party,
 };
 pub use value::{EFFECT, Effect, Value};
 

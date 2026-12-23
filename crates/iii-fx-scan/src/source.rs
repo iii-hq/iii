@@ -23,11 +23,15 @@ use crate::tree::{N, text};
 
 /// The suffixes that the scan reads, and the language of each one. TypeScript
 /// is `javascript`: the two share the shapes of the scan, each with its grammar.
-pub const LANGUAGES: [(&str, &str); 7] = [
+pub const LANGUAGES: [(&str, &str); 11] = [
     (".js", "javascript"),
     (".mjs", "javascript"),
     (".cjs", "javascript"),
+    (".jsx", "javascript"),
     (".ts", "javascript"),
+    (".mts", "javascript"),
+    (".cts", "javascript"),
+    (".tsx", "javascript"),
     (".py", "python"),
     (".go", "go"),
     (".rs", "rust"),
@@ -36,8 +40,9 @@ pub const LANGUAGES: [(&str, &str); 7] = [
 /// The language and the grammar of a suffix (`.ts`), or None when the scan does not read it.
 pub fn language_of(suffix: &str) -> Option<(&'static str, Language)> {
     let grammar = match suffix {
-        ".js" | ".mjs" | ".cjs" => tree_sitter_javascript::LANGUAGE,
-        ".ts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+        ".js" | ".mjs" | ".cjs" | ".jsx" => tree_sitter_javascript::LANGUAGE,
+        ".ts" | ".mts" | ".cts" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT,
+        ".tsx" => tree_sitter_typescript::LANGUAGE_TSX,
         ".py" => tree_sitter_python::LANGUAGE,
         ".go" => tree_sitter_go::LANGUAGE,
         ".rs" => tree_sitter_rust::LANGUAGE,
@@ -61,7 +66,7 @@ const OTHERS: [&str; 7] = [
 const TESTS: [&str; 6] = ["tests", "test", "__tests__", "e2e", "benches", "examples"];
 
 /// A folder of this name has third-party code or no code.
-pub(crate) fn third_party(name: &str) -> bool {
+pub fn third_party(name: &str) -> bool {
     OTHERS.contains(&name)
 }
 
@@ -96,9 +101,10 @@ fn still_in_src(folder: &Path, name: &str, in_src: bool) -> bool {
 /// read. Rust has none: `src/handlers/test_connection.rs` is a handler.
 fn test_file(language: &str, name: &str) -> bool {
     match language {
-        "javascript" => [".test.ts", ".test.js", ".spec.ts", ".spec.js"]
+        "javascript" => [".js", ".jsx", ".ts", ".mts", ".cts", ".tsx"]
             .iter()
-            .any(|end| name.ends_with(end)),
+            .filter_map(|end| name.strip_suffix(end))
+            .any(|stem| stem.ends_with(".test") || stem.ends_with(".spec")),
         "python" => name.starts_with("test_") || name.ends_with("_test.py"),
         "go" => name.ends_with("_test.go"),
         _ => false,
@@ -184,7 +190,7 @@ fn suffix(name: &str) -> &str {
 
 /// A file that the generator wrote: its text starts with `// iii:generated`
 /// or `# iii:generated`.
-pub(crate) fn generated(code: &[u8]) -> bool {
+pub fn generated(code: &[u8]) -> bool {
     let start = code
         .iter()
         .position(|b| !b" \t\n\r\x0b\x0c".contains(b))
@@ -229,10 +235,12 @@ fn files_under(
 
 /// The source files of a worker folder that the scan reads, in the order of their
 /// paths: each file with a suffix of [`LANGUAGES`], without the tests, the hidden
-/// files and folders, the dependencies, and the modules that the generator wrote.
-/// What is a test in Rust: see [`follow_modules`].
+/// files and folders, the dependencies, the modules that the generator wrote, and the
+/// pages (see [`crate::pages`]). What is a test in Rust: see [`follow_modules`].
 pub fn sources(folder: &Path) -> Result<Vec<Source>> {
-    read_sources(folder, &[], &|_, _| true)
+    let mut files = read_sources(folder, &[], &|_, _| true)?;
+    crate::pages::leave_out(folder, &mut files);
+    Ok(files)
 }
 
 /// The files of a local dependency that the scan reads, as [`sources`] lists

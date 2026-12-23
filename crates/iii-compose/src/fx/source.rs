@@ -44,16 +44,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use iii_fx_coverage::Tool;
 use sha2::{Digest, Sha256};
 
 use super::build::source_files;
 use super::clients::generated_package;
 use super::error::FxError;
 use super::gate::{Gate, of_the_host, read_text};
-use super::generate::text::MARK;
 use super::includes::{Included, Refused, git_ignores, included, output, project_rule};
 use super::json::{Json, Obj};
 use super::postgres::{self, Fixture};
+use super::run::RunResult;
 
 /// The files at the top of a worker folder that its interface depends on:
 /// the manifest of iii, the cases, and the manifest and the lockfile of each
@@ -1006,6 +1007,43 @@ pub(crate) fn unlisted(
     )))
 }
 
+/// The ERROR of the files of the worker in `folder` that ran and that the scan did not read: a
+/// suffix that it does not know, a folder of tests, a link. The scan gives no function a line of
+/// such a file, so a line that did not run says nothing by itself.
+///
+/// Not an ERROR: a file whose lines all ran at the start, with no line in a case; code that is
+/// not of the worker, which the docs name (a folder as `dist` and `vendor`, a hidden name); a
+/// file of the generator. A Rust build has [`unlisted`].
+pub(crate) fn not_scanned(folder: &Path, source: &Obj, run: &RunResult) -> Option<String> {
+    let coverage = run.coverage.as_ref().filter(|c| c.tool != Tool::Llvm)?;
+    let others = |file: &str| {
+        let mut parts = file.split('/');
+        parts.any(|part| part.starts_with('.') || iii_fx_scan::third_party(part))
+    };
+    let in_a_case = |file: &str| {
+        let mut cases = run.functions.values().map(|function| &function.lines);
+        cases.any(|lines| lines.get(file).is_some_and(|lines| !lines.is_empty()))
+    };
+    let mut found = BTreeSet::new();
+    for (file, total) in &coverage.files {
+        let whole = total.not_run.is_empty() && total.partly.is_empty();
+        // Python lists the files that nothing imported too, as the tests.
+        let loaded = coverage.tool != Tool::CoveragePy || total.ran > 0 || !total.partly.is_empty();
+        let own = !source.contains_key(file) && !others(file) && !marked(&folder.join(file));
+        if own && loaded && !(whole && !in_a_case(file)) {
+            found.insert(file.clone());
+        }
+    }
+    (!found.is_empty()).then(|| {
+        format!(
+            "the worker ran code that the scan does not read, so a call or an effect of it can be \
+             missing: {}. The scan reads a file with a suffix of its language (`.ts`, `.py`, `.go`) \
+             that is not of tests, and a `.tsx` or `.jsx` file that other code imports.",
+            named(found)
+        )
+    })
+}
+
 const INCLUDE_ADVICE: &str =
     " Give `include_str!` or `include_bytes!` a literal path (`\"../kits/a.md\"`).";
 
@@ -1115,8 +1153,7 @@ pub(crate) fn one_line(text: &str) -> String {
 
 /// Whether the text of `file` starts with the mark of the generator, as the scan reads it.
 fn marked(file: &Path) -> bool {
-    let mark = format!("// {MARK}");
-    fs::read(file).is_ok_and(|code| code.trim_ascii_start().starts_with(mark.as_bytes()))
+    fs::read(file).is_ok_and(|code| iii_fx_scan::generated(&code))
 }
 
 /// The folders of the targets of the package in `dir` that the compiler
@@ -2814,6 +2851,68 @@ mod tests {
     }
 
     /// As `config-client` in 36 files of iii-hq/workers: a literal `#[path]` is no ERROR.
+    #[test]
+    fn a_file_that_ran_and_that_the_scan_did_not_read_is_an_error() {
+        use super::super::run::{Coverage, Function};
+        use iii_fx_coverage::FileTotal;
+        let tree = Tree::new();
+        tree.write("gen.js", "// iii:generated\n")
+            .write("gen.py", "# iii:generated\n");
+        let total = |ran, not_run: &[u32], partly: &[u32]| {
+            let rows = |lines: &[u32]| lines.iter().map(|n| (*n, String::new())).collect();
+            FileTotal {
+                lines: 3,
+                ran,
+                partly: rows(partly),
+                not_run: rows(not_run),
+            }
+        };
+        let source = Obj::from_iter([("src/a.ts".to_string(), Json::Null)]);
+        let missing = |tool, file: &str, total: &FileTotal, in_a_case: &str| {
+            let mut function = Function::default();
+            function.lines.insert(file.into(), in_a_case.into());
+            let run = RunResult {
+                coverage: Some(Coverage {
+                    tool,
+                    files: BTreeMap::from([(file.to_string(), total.clone())]),
+                }),
+                functions: [("w::a".to_string(), function)].into_iter().collect(),
+                ..RunResult::default()
+            };
+            let text = not_scanned(&tree.path(""), &source, &run);
+            text.inspect(|text| assert!(text.contains(&format!("missing: {file}. ")), "{text}"))
+                .is_some()
+        };
+        let some = total(2, &[3], &[]);
+        for file in ["src/store.es6", "bin/run", "test/a.ts", "build/a.js"] {
+            assert!(missing(Tool::V8, file, &some, ""), "{file}");
+        }
+        // In `source`, not code of the worker, or of the generator.
+        for file in [
+            "src/a.ts",
+            "dist/a.js",
+            "vendor/a.js",
+            ".pnp.cjs",
+            ".next/a.js",
+            "gen.js",
+            "gen.py",
+        ] {
+            assert!(!missing(Tool::V8, file, &some, "1"), "{file}");
+        }
+        // The start ran all of it: a case can still give it another value.
+        let all = total(3, &[], &[]);
+        assert!(!missing(Tool::V8, "bin/run", &all, ""));
+        assert!(missing(Tool::V8, "bin/run", &all, "2"));
+        assert!(missing(Tool::V8, "bin/run", &total(2, &[], &[2]), ""));
+        // Only Python lists a file that nothing imported.
+        let none = total(0, &[1, 2, 3], &[]);
+        assert!(!missing(Tool::CoveragePy, "test_a.py", &none, ""));
+        assert!(missing(Tool::CoveragePy, "test_a.py", &some, ""));
+        assert!(missing(Tool::GoCover, "examples/a.go", &none, ""));
+        // The `.d` files of rustc say it.
+        assert!(!missing(Tool::Llvm, "src/a.rs", &some, "1"));
+    }
+
     #[test]
     fn a_path_module_out_of_the_package_is_an_error_only_when_its_path_is_not_read() {
         let tree = Tree::new();

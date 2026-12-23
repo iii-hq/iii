@@ -250,8 +250,10 @@ fn effect_regex_and_languages() {
     let found = EFFECT.captures("fx.Write[Stock]").expect("an effect type");
     assert_eq!((&found[1], &found[2]), ("Write", "Stock"));
     assert!(EFFECT.captures("Idempotent").is_none());
-    assert_eq!(LANGUAGES.len(), 7);
-    assert_eq!(language_of(".ts").map(|(name, _)| name), Some("javascript"));
+    assert_eq!(LANGUAGES.len(), 11);
+    for (suffix, name) in LANGUAGES {
+        assert_eq!(language_of(suffix).map(|(name, _)| name), Some(name));
+    }
     assert!(language_of(".md").is_none());
 }
 
