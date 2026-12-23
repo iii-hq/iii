@@ -121,6 +121,13 @@ pub fn build_line(key: &str) -> String {
 /// `iii call` line. An unquoted newline, `;`, `&` or `|` ends that command; the `&` of a
 /// redirection does not.
 pub(crate) fn shell_words(command: &str) -> Vec<String> {
+    shell_scan(command).0
+}
+
+/// [`shell_words`] of `command`, and whether `sh` replaces a part of them: a `$` or a backquote
+/// that no single quote or backslash protects.
+fn shell_scan(command: &str) -> (Vec<String>, bool) {
+    let mut replaced = false;
     // Each word, and whether any of it was quoted or escaped: only an unquoted word can be a
     // redirection.
     let mut tokens: Vec<(String, bool)> = Vec::new();
@@ -137,8 +144,20 @@ pub(crate) fn shell_words(command: &str) -> Vec<String> {
                 while let Some(c) = chars.next() {
                     match c {
                         '"' => break,
-                        '\\' => word.extend(chars.next()),
-                        c => word.push(c),
+                        // In double quotes `sh` takes away only the backslash before one of
+                        // these; before another character it stays.
+                        '\\' => match chars.next() {
+                            Some('\n') => {}
+                            Some(c @ ('$' | '`' | '"' | '\\')) => word.push(c),
+                            next => {
+                                word.push('\\');
+                                word.extend(next);
+                            }
+                        },
+                        c => {
+                            replaced |= matches!(c, '$' | '`');
+                            word.push(c);
+                        }
                     }
                 }
             }
@@ -167,6 +186,7 @@ pub(crate) fn shell_words(command: &str) -> Vec<String> {
             '#' if !in_word => break,
             c => {
                 in_word = true;
+                replaced |= matches!(c, '$' | '`');
                 word.push(c);
             }
         }
@@ -186,7 +206,7 @@ pub(crate) fn shell_words(command: &str) -> Vec<String> {
             None => words.push(word),
         }
     }
-    words
+    (words, replaced)
 }
 
 /// What follows the operator when `word` starts with a redirection (`>`, `>>`, `<`, `<<`, `&>`,
@@ -242,6 +262,64 @@ fn call_worker(command: &str) -> Option<serde_json::Value> {
             .get("worker")
             .cloned()
     })
+}
+
+/// Whether `command` runs `iii` with `sandbox::start`, in any form: also one that is no
+/// [`is_sandbox_run`], which Compose runs on the host as it is.
+pub(crate) fn calls_sandbox_start(command: &str) -> bool {
+    let named = command.contains(contract::SANDBOX_START)
+        || shell_words(command)
+            .iter()
+            .any(|word| word == contract::SANDBOX_START);
+    named
+        && command
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == "iii")
+}
+
+/// What the guest of container `key` runs for its [`is_sandbox_run`] line, with the arguments as
+/// `iii call` reads them: the `command`, or `None` for the start command of the worker. `Err`
+/// says what in the line gives no such answer before the line runs.
+pub(crate) fn guest_command(key: &str, line: &str) -> std::result::Result<Option<String>, String> {
+    use serde_json::{Map, Value};
+    let (words, replaced) = shell_scan(line);
+    if !is_sandbox_run(line) || !words.iter().take(3).eq(SANDBOX_RUN.split(' ')) {
+        return Err(format!("it does not start with `{SANDBOX_RUN}`"));
+    }
+    if replaced {
+        return Err("the shell of the host replaces a `$` or a backquote in it".into());
+    }
+    let (mut payload, mut set) = (Map::new(), Map::new());
+    let mut words = words.into_iter().skip(3);
+    while let Some(word) = words.next() {
+        let json = match word.strip_prefix("--json") {
+            Some("") => words.next(),
+            Some(rest) => rest.strip_prefix('=').map(str::to_string),
+            None => None,
+        };
+        if let Some(json) = json {
+            payload = serde_json::from_str(&json)
+                .map_err(|_| "its `--json` is not a JSON object".to_string())?;
+        } else if let Some((name, value)) = word.split_once('=').filter(|_| !word.starts_with('-'))
+        {
+            set.insert(name.to_string(), cli_value(value));
+        } else {
+            return Err("an argument of it is neither `key=value` nor `--json`".into());
+        }
+    }
+    payload.extend(set);
+    let known = ["worker", "command", "stop_grace_ms"];
+    if let Some(name) = payload.keys().find(|name| !known.contains(&name.as_str())) {
+        return Err(format!("it has the argument `{name}`"));
+    }
+    if payload.get("worker").is_some_and(|worker| worker != key) {
+        return Err("its `worker` is another container".into());
+    }
+    match payload.remove("command") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(command)) if !command.trim().is_empty() => Ok(Some(command)),
+        Some(_) => Err("its `command` is empty or not a text".into()),
+    }
 }
 
 /// Why a project needs the sandbox adapter.
@@ -440,23 +518,26 @@ pub fn adapter_name(file: &ComposeFile) -> &str {
 /// name, never by its key: the key only becomes `III_WORKER_NAME`.
 pub fn adapter_key(file: &ComposeFile, adapter: &str) -> Result<Option<String>> {
     for (key, container) in &file.containers {
-        let name = match &container.worker {
-            WorkerSource::Package { reference } => Some(match &container.resolved_package {
-                Some(package) => package
-                    .alias_of
-                    .clone()
-                    .unwrap_or_else(|| package.name.clone()),
-                None => crate::registry::split_reference(reference).1,
-            }),
-            WorkerSource::Path { dir, .. } => {
-                read_manifest(dir)?.and_then(|manifest| manifest.name)
-            }
-        };
-        if name.as_deref() == Some(adapter) {
+        if runs_adapter(container, adapter)? {
             return Ok(Some(key.clone()));
         }
     }
     Ok(None)
+}
+
+/// Whether `container` runs `adapter` (see [`adapter_key`]).
+pub(crate) fn runs_adapter(container: &Container, adapter: &str) -> Result<bool> {
+    let name = match &container.worker {
+        WorkerSource::Package { reference } => Some(match &container.resolved_package {
+            Some(package) => package
+                .alias_of
+                .clone()
+                .unwrap_or_else(|| package.name.clone()),
+            None => crate::registry::split_reference(reference).1,
+        }),
+        WorkerSource::Path { dir, .. } => read_manifest(dir)?.and_then(|manifest| manifest.name),
+    };
+    Ok(name.as_deref() == Some(adapter))
 }
 
 /// The release adapter container `key` runs: what the lock selected, else an exact declared

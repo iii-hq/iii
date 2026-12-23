@@ -22,7 +22,7 @@ use iii_compose::fx::report::Progress;
 use iii_compose::fx::run::{FileChange, Observed, Replay, RunError, Step, check};
 use iii_compose::fx::sealed_calls::EngineCall;
 use iii_compose::fx::stack::Registered;
-use iii_compose::fx::{Bench, CheckRequest, Place, check_request};
+use iii_compose::fx::{Bench, CheckRequest, LiveBench, Place, check_request, target};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 
@@ -1495,6 +1495,54 @@ async fn an_unknown_value_of_fx_stale_is_refused() {
         error
             .to_string()
             .contains("is `never`: it takes `refuse`, `warn` or `ignore`."),
+        "{error}"
+    );
+}
+
+/// The check of a request, up to the sandbox: no guest gets a line that boots a VM.
+#[tokio::test]
+async fn a_request_with_a_vm_line_that_it_cannot_read_stops_before_the_sandbox() {
+    let root = tempfile::tempdir().expect("root");
+    for worker in ["caller", "math"] {
+        let folder = root.path().join(worker);
+        std::fs::create_dir_all(&folder).expect("folder");
+        let manifest = "language: python\nscripts: {start: python worker.py}\n";
+        std::fs::write(folder.join("iii.worker.yaml"), manifest).expect("manifest");
+        std::fs::write(folder.join("cases.json"), "{\"cases\": []}").expect("cases");
+    }
+    let file = root.path().join("worker-compose.yaml");
+    let compose = |line: &str| {
+        let text = format!(
+            "containers:\n  caller:\n    worker: path://./caller\n    start_after: [math]\n    \
+             scripts: {{run: iii call sandbox::start worker=caller}}\n  math:\n    \
+             worker: path://./math\n    scripts: {{run: \"{line}\"}}\n"
+        );
+        std::fs::write(&file, text).expect("compose");
+        target::load_compose(&file).expect("a compose file")
+    };
+
+    let read = compose("iii call sandbox::start worker=math 'command=python dev.py'");
+    let read = target::read_target("caller", root.path(), Some(&read)).expect("caller");
+    let starts: Vec<&str> = read
+        .members
+        .iter()
+        .map(|member| match &member.run {
+            target::Run::Source { start, .. } => start.as_str(),
+            run => panic!("{}: {run:?}", member.name),
+        })
+        .collect();
+    assert_eq!(starts, ["python dev.py", "python worker.py"]);
+
+    compose("iii call sandbox::start worker=math mounts=[]");
+    let mut asked = request("caller");
+    asked.file = Some(file.to_string_lossy().into_owned());
+    let error = run(&LiveBench::default(), &asked, &place(root.path()))
+        .await
+        .expect_err("refused");
+    assert_eq!(error.code(), "FX_BAD_REQUEST");
+    let error = error.to_string();
+    assert!(
+        error.contains("`scripts.run` of `math`") && error.contains("it has the argument `mounts`"),
         "{error}"
     );
 }
