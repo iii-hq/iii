@@ -1324,6 +1324,13 @@ still delete with a parameter that no case uses, and in production only the data
   and the socket and the cache of tsx in `/tmp/tsx-*`. Each one is an ERROR of the start, and each
   function is `unknown`. For code that Node cannot run itself (an `enum`, an import of `./a.js` for
   the file `a.ts`), `TSX_DISABLE_CACHE=1 node --import tsx src/index.ts` writes no file.
+- The coverage of a Python worker has each line of its files. The settings of the worker for
+  coverage.py (`omit`, `exclude_also`, a plugin) have no effect in a check, and a line with
+  `# pragma: no cover` is a line of code like each other. In the same way, `/* c8 ignore next */` and
+  other such comments have no effect for a Node worker.
+- The check knows the lines of a Python worker with greenlets (gevent, eventlet, SQLAlchemy) from
+  Python 3.12 on. Before it, the check does not know which lines ran: a warning says so, and each
+  function is at most `declared`. The same is true for a module whose code an import hook changes.
 - A worker under test with no source fails with `FX_BAD_REQUEST`.
 - The install runs with the network open, before the record starts.
 - The VM of a Rust worker under test reads its coverage. Its install adds the `llvm-tools` of the
