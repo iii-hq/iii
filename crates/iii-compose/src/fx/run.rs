@@ -2425,19 +2425,24 @@ mod tests {
         assert_eq!(checked(&plan).errors, []);
     }
 
-    /// The start ran a part of `run.es6`, and there is no case.
+    /// The start ran a part of `run.es6`, or the coverage does not know its lines, and there is no
+    /// case.
     #[test]
     fn a_file_that_only_the_start_ran_is_an_error_with_no_case() {
-        let total = |partly| FileTotal {
+        let total = |ran, partly| FileTotal {
             lines: 2,
-            ran: 2,
+            ran,
             partly,
             ..FileTotal::default()
         };
-        for (partly, errors) in [(vec![(2, "rare()".to_string())], 1), (vec![], 0)] {
+        for (ran, partly, errors) in [
+            (2, vec![(2, "rare()".to_string())], 1),
+            (2, vec![], 0),
+            (0, vec![], 1),
+        ] {
             let snapshot = Snapshot {
                 last: [("run.es6".to_string(), vec![1, 2])].into(),
-                total: [("run.es6".to_string(), total(partly))].into(),
+                total: [("run.es6".to_string(), total(ran, partly))].into(),
             };
             let start = Step {
                 ok: true,
