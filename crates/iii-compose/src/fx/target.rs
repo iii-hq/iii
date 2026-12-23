@@ -1961,6 +1961,9 @@ mod tests {
             "iii call sandbox::start 'command=node a.js' worker=api>out.log",
             "iii call sandbox::start 'command=node a.js'>|out.log worker=api",
             "iii call sandbox::start 'command=node a.js'&>out.log",
+            "iii call sandbox::start 'command=node a.js' >\"out.log\" 2>&1 worker=api",
+            "iii call sandbox::start 'command=node a.js' >& out.log <> in.txt worker=api",
+            "iii call sandbox::start 'command=node a.js' <<< command=x",
             "iii call sandbox::start <in.txt 2>out.log 'command=node a.js'",
         ] {
             assert_eq!(own(run).as_deref(), Some("node a.js"), "{run}");

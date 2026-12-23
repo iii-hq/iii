@@ -134,18 +134,20 @@ fn shell_scan(command: &str) -> (Vec<String>, bool) {
     }
     let mut replaced = false;
     // Each word, and whether any of it was quoted or escaped: only an unquoted word can be a
-    // redirection.
+    // redirection, whose operand can be quoted.
     let mut tokens: Vec<(String, bool)> = Vec::new();
     let (mut word, mut in_word, mut quoted) = (String::new(), false, false);
     let mut chars = command.chars();
     while let Some(c) = chars.next() {
         match c {
             '\'' => {
-                (in_word, quoted) = (true, true);
+                in_word = true;
+                quoted |= redirection(&word).is_none();
                 word.extend(chars.by_ref().take_while(|c| *c != '\''));
             }
             '"' => {
-                (in_word, quoted) = (true, true);
+                in_word = true;
+                quoted |= redirection(&word).is_none();
                 while let Some(c) = chars.next() {
                     match c {
                         '"' => break,
@@ -170,7 +172,8 @@ fn shell_scan(command: &str) -> (Vec<String>, bool) {
                 // A line continued: no character, and no word ends.
                 Some('\n') => {}
                 next => {
-                    (in_word, quoted) = (true, true);
+                    in_word = true;
+                    quoted |= redirection(&word).is_none();
                     word.extend(next);
                 }
             },
@@ -221,15 +224,16 @@ fn shell_scan(command: &str) -> (Vec<String>, bool) {
     (words, replaced)
 }
 
-/// What follows the operator when `word` starts with a redirection (`>`, `>>`, `>|`, `<`, `<<`,
-/// `&>`, with a descriptor number before it): the attached operand, `""` when the next word is it.
+/// What follows the operator when `word` starts with a redirection (`>`, `>>`, `>|`, `>&`, `<`,
+/// `<<`, `<<<`, `<>`, `<&`, `&>`, with a descriptor number before it): the attached operand, `""`
+/// when the next word is it.
 fn redirection(word: &str) -> Option<&str> {
     let rest = word.trim_start_matches(|c: char| c.is_ascii_digit());
     let rest = rest
         .strip_prefix('&')
         .filter(|rest| rest.starts_with('>'))
         .unwrap_or(rest);
-    let operator = [">>", "<<", ">|", ">", "<"]
+    let operator = ["<<<", ">>", "<<", ">|", ">&", "<>", "<&", ">", "<"]
         .into_iter()
         .find(|operator| rest.starts_with(operator))?;
     Some(&rest[operator.len()..])
