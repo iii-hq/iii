@@ -54,6 +54,43 @@ fn is_falsey(val: &str) -> bool {
     )
 }
 
+/// Whether `exe` sits in a Cargo target directory, which Cargo marks with a
+/// `CACHEDIR.TAG` of its own.
+fn is_in_cargo_target(exe: &Path) -> bool {
+    exe.ancestors().skip(1).any(|dir| {
+        std::fs::read_to_string(dir.join("CACHEDIR.TAG"))
+            .is_ok_and(|tag| tag.contains("created by cargo"))
+    })
+}
+
+/// True when this binary runs from the Cargo target directory it was built in,
+/// so it is iii under development (`cargo run`, `cargo test`, or
+/// `target/release/iii` run directly) and not an installed iii. Its usage data
+/// stays off unless `III_TELEMETRY_ENABLED` is explicitly `true`, `1`, `yes`,
+/// or `on`.
+///
+/// Decided from the path at run time rather than at compile time, so a release
+/// needs no build flag that a workflow could forget to set.
+pub fn is_source_build_optout() -> bool {
+    let opted_in = std::env::var("III_TELEMETRY_ENABLED").is_ok_and(|val| {
+        matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes" | "on"
+        )
+    });
+    !opted_in && std::env::current_exe().is_ok_and(|exe| is_in_cargo_target(&exe))
+}
+
+/// The marker file a user creates by hand, `~/.iii/telemetry_dev_optout`. Kept
+/// in sync with the engine's `telemetry::environment::is_dev_optout`.
+fn has_optout_marker() -> bool {
+    dirs::home_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".iii")
+        .join("telemetry_dev_optout")
+        .exists()
+}
+
 pub fn is_telemetry_disabled() -> bool {
     if std::env::var("III_TELEMETRY_ENABLED")
         .map(|val| is_falsey(&val))
@@ -62,6 +99,9 @@ pub fn is_telemetry_disabled() -> bool {
         return true;
     }
     if std::env::var("III_TELEMETRY_DEV").ok().as_deref() == Some("true") {
+        return true;
+    }
+    if has_optout_marker() || is_source_build_optout() {
         return true;
     }
     const CI_VARS: &[&str] = &[
@@ -650,6 +690,83 @@ mod tests {
             .mount(&mock_server)
             .await;
         mock_server
+    }
+
+    #[test]
+    fn a_binary_under_a_cargo_target_is_a_source_build_and_a_copy_elsewhere_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(
+            target.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n\
+             # This file is a cache directory tag created by cargo.\n",
+        )
+        .unwrap();
+
+        for exe in [
+            "debug/iii",
+            "release/iii",
+            "aarch64-apple-darwin/release/iii",
+        ] {
+            assert!(is_in_cargo_target(&target.join(exe)), "{exe}");
+        }
+        assert!(!is_in_cargo_target(&tmp.path().join(".local/bin/iii")));
+
+        // Another tool's cache tag says nothing about how iii was built.
+        let cache = tmp.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("CACHEDIR.TAG"), "created by another tool\n").unwrap();
+        assert!(!is_in_cargo_target(&cache.join("iii")));
+    }
+
+    #[test]
+    #[serial_test::serial(home_env)]
+    fn this_test_binary_reports_only_when_asked_to() {
+        let previous = std::env::var_os("III_TELEMETRY_ENABLED");
+        for (value, off) in [
+            (None, true),
+            (Some(""), true),
+            (Some("false"), true),
+            (Some("true"), false),
+            (Some(" ON "), false),
+        ] {
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var("III_TELEMETRY_ENABLED", value),
+                    None => std::env::remove_var("III_TELEMETRY_ENABLED"),
+                }
+            }
+            assert_eq!(is_source_build_optout(), off, "{value:?}");
+        }
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("III_TELEMETRY_ENABLED", value),
+                None => std::env::remove_var("III_TELEMETRY_ENABLED"),
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(home_env)]
+    fn the_marker_file_opts_the_scaffolder_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("HOME");
+        unsafe {
+            std::env::set_var("HOME", tmp.path());
+        }
+        let before = has_optout_marker();
+        std::fs::create_dir_all(tmp.path().join(".iii")).unwrap();
+        std::fs::write(tmp.path().join(".iii/telemetry_dev_optout"), "").unwrap();
+        let after = has_optout_marker();
+        unsafe {
+            match previous {
+                Some(home) => std::env::set_var("HOME", home),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+        assert!(!before, "no opt-out before the marker file exists");
+        assert!(after, "the marker file opts out");
     }
 
     #[tokio::test]

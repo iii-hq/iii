@@ -488,6 +488,9 @@ fn detect_timezone() -> String {
 /// The CI runner check lives in compose, which tells the registry that an
 /// install comes from CI; telemetry turns itself off on the same list.
 pub use iii_compose::ci::{CI_ENV_VARS, is_ci_environment};
+/// The source-build check lives in the scaffolder, which sends events of its
+/// own and does not depend on this crate.
+pub use scaffolder_core::telemetry::is_source_build_optout;
 
 /// True when `III_TELEMETRY_ENABLED` is set to a value that reads as off.
 /// Accepts `false`, `0`, `no`, or `off` case-insensitively, ignoring
