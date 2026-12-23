@@ -944,7 +944,7 @@ fn what_does_not_show_the_table_of_a_private_function() {
 }
 
 /// A private function with no type on a table that the case used: the check does not know which
-/// function used it, so a warning asks for the type, and the grades stay.
+/// function used it, so a warning asks for the type. It states nothing else, so it is `declared`.
 #[test]
 fn a_private_function_with_no_type_on_the_table_gets_a_warning() {
     const NONE: &str = "  await db.query(q)";
@@ -966,10 +966,9 @@ fn a_private_function_with_no_type_on_the_table_gets_a_warning() {
           does not show the table on this function."
         ]
     );
-    for id in ["w::f", "w::private"] {
-        assert_eq!(grade(&checked, id), confirmed(), "{id}");
-    }
-    assert_eq!(chain(&checked), (EarnedGrade::Confirmed, true));
+    assert_eq!(grade(&checked, "w::f"), confirmed());
+    assert_eq!(grade(&checked, "w::private").0, "declared");
+    assert_eq!(chain(&checked), (EarnedGrade::Declared, false));
     // It comes also when the private function has no case, no type and no call: no list has it.
     let mut run = with_private(WRITE, NONE, saw(PG, both));
     run.runs.remove(0);

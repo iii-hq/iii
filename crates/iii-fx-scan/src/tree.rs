@@ -80,6 +80,12 @@ impl<'a> N<'a> {
         self.node.parent().map(|n| self.wrap(n))
     }
 
+    /// The child that is `node`, or that holds it.
+    pub(crate) fn child_around(self, node: Self) -> Option<Self> {
+        let child = self.node.child_with_descendant(node.node);
+        child.map(|n| self.wrap(n))
+    }
+
     pub(crate) fn next_sibling(self) -> Option<Self> {
         self.node.next_sibling().map(|n| self.wrap(n))
     }
@@ -138,7 +144,8 @@ impl<'a> N<'a> {
         Walk {
             cursor: self.node.walk(),
             code: self.code,
-            done: false,
+            first: true,
+            into: true,
         }
     }
 }
@@ -151,29 +158,32 @@ pub(crate) fn text(node: Option<N>) -> String {
 pub(crate) struct Walk<'a> {
     cursor: TreeCursor<'a>,
     code: &'a [u8],
-    done: bool,
+    first: bool,
+    into: bool,
+}
+
+impl Walk<'_> {
+    /// The walk does not go into the node that it gave last.
+    pub(crate) fn pass(&mut self) {
+        self.into = false;
+    }
 }
 
 impl<'a> Iterator for Walk<'a> {
     type Item = N<'a>;
 
     fn next(&mut self) -> Option<N<'a>> {
-        if self.done {
-            return None;
-        }
-        let node = N::new(self.cursor.node(), self.code);
-        if !self.cursor.goto_first_child() {
-            loop {
-                if self.cursor.goto_next_sibling() {
-                    break;
-                }
+        let into = std::mem::replace(&mut self.into, true);
+        let first = std::mem::take(&mut self.first);
+        if !first && !(into && self.cursor.goto_first_child()) {
+            while !self.cursor.goto_next_sibling() {
                 if !self.cursor.goto_parent() {
-                    self.done = true;
-                    break;
+                    self.into = false;
+                    return None;
                 }
             }
         }
-        Some(node)
+        Some(N::new(self.cursor.node(), self.code))
     }
 }
 
@@ -181,7 +191,8 @@ pub(crate) fn within(node: N, ancestor: N) -> bool {
     ancestor.start() <= node.start() && node.end() <= ancestor.end()
 }
 
-/// The function of a call. The TypeScript grammar reads `await x.f<T>(1)` as
+/// The function of a call, without the parentheses, the `!` and the types around it:
+/// `save` in `save!(x)`, `iii.call` in `(iii.call as Send)(x)`. The TypeScript grammar reads `await x.f<T>(1)` as
 /// `(await x.f)<T>(1)`, and `!x.f<T>(1)` and `a + x.f<T>(1)` in the same way:
 /// with type arguments, the function is the last operand.
 pub(crate) fn called(call: N) -> Option<N> {
@@ -191,7 +202,30 @@ pub(crate) fn called(call: N) -> Option<N> {
     {
         function = function.named_without(&["comment"]).last().copied()?;
     }
-    Some(function)
+    const TYPED: [&str; 4] = [
+        "non_null_expression",
+        "as_expression",
+        "satisfies_expression",
+        "type_assertion",
+    ];
+    loop {
+        // Rust gives `(self.f)(x)` another meaning than `self.f(x)`.
+        let parentheses = function.kind() == "parenthesized_expression";
+        if !parentheses && !function.is(&TYPED) {
+            return Some(function);
+        }
+        let inner = function.named_without(&["comment", "type_arguments"]);
+        match inner.first() {
+            Some(inner)
+                if !parentheses
+                    || inner.is(&TYPED)
+                    || inner.is(&["member_expression", "subscript_expression", "attribute"]) =>
+            {
+                function = *inner;
+            }
+            _ => return Some(function),
+        }
+    }
 }
 
 /// The value of a string node, or None.

@@ -595,6 +595,8 @@ pub struct Plan {
     pub config_name: String,
     /// The registrations of the target whose code the scan cannot read.
     pub unread: Vec<Unread>,
+    /// The files of the target that the scan does not read (see [`iii_fx_scan::MOST_STEPS`]).
+    pub left_out: Vec<String>,
     /// The lines of the functions of the target that are no code.
     pub no_code: NoCode,
 }
@@ -628,6 +630,7 @@ impl Plan {
                 types,
                 sites: &worker.scan.calls,
                 functions: &worker.scan.functions,
+                unread: &worker.scan.unread,
             })
             .collect();
         let mut plan = Plan {
@@ -666,6 +669,7 @@ impl Plan {
             plan.inferred = scan.inferred.clone();
             plan.schemas = scan.schemas.clone();
             plan.unread = scan.unread.clone();
+            plan.left_out = scan.left_out.clone();
             plan.no_code = read[at].no_code.clone();
         }
         plan
@@ -730,6 +734,9 @@ pub struct Coverage {
     pub files: BTreeMap<String, FileTotal>,
 }
 
+/// {function: {file: lines}}.
+pub type ShownLines = BTreeMap<String, BTreeMap<String, BTreeSet<u32>>>;
+
 /// What the run gives to the list.
 #[derive(Clone, Debug, Default)]
 pub struct RunResult {
@@ -741,6 +748,11 @@ pub struct RunResult {
     /// The functions of the target with cases, when the engine refused each of these and no case
     /// of another function proves them (see [`Private`]), each with the reason.
     pub no_case_ran: BTreeMap<String, &'static str>,
+    /// The lines of the private functions that the cases of other functions ran and explain.
+    pub shown: ShownLines,
+    /// For each private function that ran in the case of a function that calls it, the other
+    /// functions of the target that ran in these cases.
+    pub ran_with: BTreeMap<String, BTreeSet<String>>,
     /// The functions with a case that failed, each with its first one.
     pub failed: BTreeMap<String, String>,
     /// The functions with a case that passed.
@@ -875,6 +887,19 @@ struct Private<'a> {
     doubt: BTreeMap<&'a str, &'static str>,
     /// The coverage of the start.
     start: Option<&'a Snapshot>,
+    /// The lines of each one in the steps of the cases that the engine did not refuse.
+    lines: ShownLines,
+    /// The ones of `lines` in the step of a function that calls it.
+    shown: ShownLines,
+    /// The ones of `shown` in the step of a case that passes and saw calls only.
+    no_effect: ShownLines,
+    /// The ones that have no type and no call in the code.
+    bare: BTreeSet<&'a str>,
+    /// The ones with a run of a line that no other function has, in the case of a function that
+    /// calls them. The engine has no record of such a call: the SDK makes it in the process.
+    called: BTreeSet<&'a str>,
+    /// The ones with a line in a step with a thing that has no type or no caller.
+    not_clear: BTreeSet<&'a str>,
 }
 
 struct Part<'a> {
@@ -882,6 +907,8 @@ struct Part<'a> {
     /// No other function has a line of it.
     own: bool,
     ran: bool,
+    /// It ran in a step of `Private::shown`, also when another function has its lines too.
+    seen: bool,
 }
 
 impl Part<'_> {
@@ -928,6 +955,7 @@ impl<'a> Private<'a> {
                 lines,
                 own: own(id, lines),
                 ran: false,
+                seen: false,
             };
             (id.as_str(), parts.iter().map(part).collect())
         };
@@ -938,12 +966,29 @@ impl<'a> Private<'a> {
                 .collect(),
             start: start.snapshot.as_ref(),
             doubt: BTreeMap::new(),
+            lines: BTreeMap::new(),
+            shown: BTreeMap::new(),
+            no_effect: BTreeMap::new(),
+            bare: handlers()
+                .map(|(id, _)| id.as_str())
+                .filter(|id| does(id, &plan.project).is_empty())
+                .collect(),
+            called: BTreeSet::new(),
+            not_clear: BTreeSet::new(),
         }
     }
 
     /// Adds the step of a case. `calls`: what the function of the case calls. `clear`: each thing
-    /// of the step has a type or a caller. `passes`: the case passes with it.
-    fn add(&mut self, step: &Step, calls: &BTreeSet<String>, clear: bool, passes: bool) {
+    /// of the step has a type or a caller. `effects`: the step saw more than calls. `passes`: the
+    /// case passes with it.
+    fn add(
+        &mut self,
+        step: &Step,
+        calls: &BTreeSet<String>,
+        clear: bool,
+        effects: bool,
+        passes: bool,
+    ) {
         let Some(snapshot) = &step.snapshot else {
             return;
         };
@@ -959,6 +1004,25 @@ impl<'a> Private<'a> {
             } else if !clear && parts.iter().any(|part| part.own && is_in(part)) {
                 self.doubt.entry(id).or_insert(NOT_CLEAR);
             }
+            if !clear && parts.iter().any(is_in) {
+                self.not_clear.insert(id);
+            }
+            if ran && called {
+                self.called.insert(id);
+            }
+            for part in parts.iter_mut().filter(|_| !step.refused) {
+                part.seen |= called && part.ran_in(snapshot, self.start);
+                let into = [
+                    Some(&mut self.lines),
+                    called.then_some(&mut self.shown),
+                    (called && passes && !effects).then_some(&mut self.no_effect),
+                ];
+                for into in into.into_iter().flatten() {
+                    let lines = part.lines_in(snapshot).map(|n| n as u32);
+                    let of_id = into.entry(id.to_string()).or_default();
+                    of_id.entry(part.lines.0.clone()).or_default().extend(lines);
+                }
+            }
             // A case that fails can stop before the function does what it does.
             for part in parts.iter_mut().filter(|_| ran && passes) {
                 part.ran |= if part.own {
@@ -968,6 +1032,27 @@ impl<'a> Private<'a> {
                 };
             }
         }
+    }
+
+    /// For each function with no type and no call in the code, and with no doubt: its lines in the
+    /// cases of the functions that call it, when its handler ran in them and each thing of these
+    /// steps has a type or a caller. A part that ran in full at the start, such as the statement
+    /// that registers a function by its name, shows no run: a line of its own must show it.
+    fn shown(mut self) -> ShownLines {
+        let at_start = |part: &Part| {
+            let (file, first, last) = part.lines;
+            let ran = |start| (*first..=*last).all(|n| !is_open(start, file, n));
+            self.start.is_some_and(ran)
+        };
+        self.shown.retain(|id, _| {
+            let id = id.as_str();
+            let ran = |part: &Part| part.seen || (at_start(part) && self.called.contains(id));
+            self.bare.contains(id)
+                && !self.doubt.contains_key(id)
+                && !self.not_clear.contains(id)
+                && self.parts[id].iter().all(ran)
+        });
+        self.shown
     }
 
     /// The private functions that ran in the step of a case whose function calls them.
@@ -998,7 +1083,10 @@ impl<'a> Private<'a> {
         };
         match self.doubt.get(id) {
             Some(&doubt) => Some(doubt),
-            None if parts.iter().all(|part| part.ran) => None,
+            None if parts.iter().all(|part| part.ran) => {
+                let shows_none = self.no_effect.get(id) == self.lines.get(id);
+                (self.bare.contains(id) && !shows_none).then_some(NOT_TOLD)
+            }
             None if parts.iter().all(|part| !part.own) => Some(SHARED),
             None if parts.iter().any(|part| !part.ran && at_start(part)) => Some(AT_START),
             None => Some(NO_RUN),
@@ -1008,6 +1096,8 @@ impl<'a> Private<'a> {
 
 const NOT_CALLED: &str = "it ran in the step of a function that does not call it in the code, such as through an observer, after the answer or in a loop, and then no other run shows whose it is.";
 const NOT_CLEAR: &str = "it ran in a step with a thing that has no type or no caller.";
+/// `{id}`: the function.
+const NOT_TOLD: &str = "it states no effect, and it ran in a step with an effect that a type of another function states: no run shows whose it is. Add a case of a function that calls {id} and has no effect of its own.";
 const SHARED: &str = "another function has the same lines.";
 const AT_START: &str = "the lines of its handler in the registration, or of a local function that it names, also ran at the start, so no case shows that it ran. When the registration has the whole handler, a line between its first and its last one can show it.";
 const NO_RUN: &str = "no case that passes shows that it ran: a case with mocks counts only in its run with them. Add a case of a public function that calls it.";
@@ -1133,6 +1223,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
     let mut no_answer: Vec<(String, String)> = Vec::new();
     let [mut with_case, mut case_ran] = [BTreeSet::new(), BTreeSet::new()];
 
+    let mut ran_with: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut tables_with: BTreeMap<&str, Databases> = BTreeMap::new();
     let mut untyped_tables: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
@@ -1164,7 +1255,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             .filter(|&t| keys.iter().any(|key| types[t].functions.contains(key)))
             .collect();
         with_case.extend(keys.iter().cloned());
-        let calls = does_call(&keys, &plan.project);
+        let calls = does_call(&about, &plan.project);
         let mut data = Function {
             cases: cases.len(),
             ..Function::default()
@@ -1217,11 +1308,13 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                     (&keys[..], None)
                 };
                 absent.extend(absent_of(&step, of, in_refused, &is_mine));
+                let mut in_step = BTreeSet::new();
                 if let Some(snapshot) = &step.snapshot {
+                    in_step = touched_by(plan, &snapshot.last, &is_mine);
                     touched
                         .entry(function_id.to_string())
                         .or_default()
-                        .extend(touched_by(plan, &snapshot.last, &is_mine));
+                        .extend(in_step.iter().cloned());
                     made.entry(function_id.to_string())
                         .or_default()
                         .extend(made_by(&plan.observing, &snapshot.last));
@@ -1248,7 +1341,8 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                 // planned, or pass before it needs them.
                 let is_last = with_mocks != given.is_empty();
                 let clear = typed && with_caller && told;
-                private.add(&step, &calls, clear, is_last && step.ok);
+                let effects = seen.iter().any(|thing| !matches!(thing, Thing::Call(_)));
+                private.add(&step, &calls, clear, effects, is_last && step.ok);
                 for (file, lines) in step.snapshot.iter().flat_map(|s| &s.last) {
                     if is_last || step.ok || step.refused {
                         proved.entry(file.clone()).or_default().extend(lines);
@@ -1341,7 +1435,13 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                 // shows it for a private function that it ran too, when its type is on a line that
                 // ran. Only a case that passes, with each statement explained.
                 let shows = told && step.ok && is_last;
+                // The case calls it, and an observer can call it too.
+                if !plan.observing.iter().any(|o| o.target == function_id) {
+                    in_step.remove(function_id);
+                }
                 for id in private.ran_for(&step, &calls) {
+                    let with = ran_with.entry(id.to_string()).or_default();
+                    with.extend(in_step.iter().cloned());
                     let its: Vec<usize> = (0..types.len())
                         .filter(|&t| types[t].functions.iter().any(|f| f == id))
                         .collect();
@@ -1518,6 +1618,8 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
             .into_iter()
             .filter_map(|id| private.no_proof(&id).map(|why| (id, why)))
             .collect(),
+        shown: private.shown(),
+        ran_with,
         failed,
         passed,
         unproved,
@@ -1734,6 +1836,16 @@ fn failed_cases(
         let why =
             format!("{why}. A call that fails can stop before the function does what it does.");
         note(id, false, &why);
+        // The call can be the one that ran a private function, which stopped too.
+        for called in does_call(std::slice::from_ref(id), &plan.project) {
+            if run
+                .ran_with
+                .get(&called)
+                .is_some_and(|with| with.contains(id))
+            {
+                note(&called, false, &format!("{id} calls it, and {why}"));
+            }
+        }
     }
     for (id, first) in &run.failed {
         if run.passed.contains(id) {
@@ -1825,8 +1937,9 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
         refusals::lower(&mut list, &run.mine);
     }
     // `confirmed` says that a case ran the function.
-    let mut reasons: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut reasons: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for (id, why) in &run.no_case_ran {
+        let why = why.replace("{id}", id);
         reasons.entry(why).or_default().push(id);
     }
     for (why, ids) in reasons {
@@ -1837,6 +1950,13 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
         ));
     }
     refusals::lower(&mut list, &run.no_case_ran.keys().cloned().collect());
+    let has_case = |id: &&String| run.functions.get(*id).is_some_and(|f| f.cases > 0);
+    for id in run.shown.keys().filter(|id| !has_case(id)) {
+        warnings.push(format!(
+            "{id}: {}. At most declared.",
+            super::list::NEEDS_CASE
+        ));
+    }
     let own = Own {
         entry: &plan.config_name,
         functions: &run.mine,
@@ -2756,6 +2876,7 @@ mod tests {
             types: &plan.types,
             sites: &plan.sites,
             functions: plan.handlers.as_ref().expect("handlers"),
+            unread: &[],
         };
         plan.project = project_of(&[scanned], &IndexMap::new());
         futures::executor::block_on(check(&plan, &mut Replay::new(observed))).expect("run")
@@ -2798,8 +2919,8 @@ mod tests {
         let mut warnings = checked.warnings.iter().filter(|w| w.contains(text));
         let warning = warnings.next()?;
         assert_eq!(warnings.next(), None);
-        let mut reasons = [NOT_CALLED, NOT_CLEAR, SHARED, AT_START, NO_RUN].into_iter();
-        reasons.find(|why| warning.contains(why))
+        let mut reasons = [NOT_CALLED, NOT_CLEAR, NOT_TOLD, SHARED, AT_START, NO_RUN].into_iter();
+        reasons.find(|why| warning.contains(&why.replace("{id}", "w::c")))
     }
 
     /// The case that made the worker run its private function is its proof. Its write is in the
@@ -2983,6 +3104,682 @@ mod tests {
         });
         let wrong: Vec<&str> = wrong.map(|(name, ..)| name).collect();
         assert_eq!(wrong, [""; 0]);
+    }
+
+    /// A worker in each language: `w::a` calls `w::b`, a private function registered by its name,
+    /// and `w::c`, one with its handler in the registration. Before each line: `s` it ran at the
+    /// start, `p` it ran in part then, `r` only the case of `w::a` runs it.
+    const PRIVATE: [(&str, &str, Tool); 4] = [
+        (
+            "index.ts",
+            "\
+s|import { registerWorker } from 'iii-sdk'
+s|const iii = registerWorker(process.env.III_URL!)
+r|async function named(payload: object) {
+r|  return { total: Object.keys(payload).length }
+r|}
+p|iii.registerFunction('w::a', async (payload: object) => {
+r|  await iii.trigger({ function_id: 'w::b', payload })
+r|  return await iii.trigger({ function_id: 'w::c', payload })
+p|})
+s|iii.registerFunction('w::b', named, { private: true })
+p|iii.registerFunction('w::c', async (payload: object) => {
+r|  return { total: Object.keys(payload).length }
+p|}, { private: true })
+",
+            Tool::V8,
+        ),
+        (
+            "main.py",
+            "\
+s|from iii import fn, register_worker
+s|worker = register_worker()
+s|def named(payload):
+r|    return {'total': len(payload)}
+s|def a(payload):
+r|    worker.trigger({'function_id': 'w::b', 'payload': payload})
+r|    return worker.trigger({'function_id': 'w::c', 'payload': payload})
+s|worker.register_function('w::a', a)
+s|worker.register_function(
+s|    'w::b',
+s|    named,
+s|    private=True,
+s|)
+s|@fn(private=True)
+s|def c(payload):
+r|    return {'total': len(payload)}
+",
+            Tool::CoveragePy,
+        ),
+        (
+            "src/main.rs",
+            "\
+r|async fn named(input: Value) -> Result<Value, Error> {
+r|    Ok(json!({ \"total\": input }))
+r|}
+s|#[tokio::main]
+s|async fn main() {
+s|    let iii = register_worker(\"ws://127.0.0.1:49134\", InitOptions::default());
+p|    iii.register_function(\"w::a\", RegisterFunction::new_async(|input: Value| async move {
+r|        iii.call(CallRequest::new(\"w::b\", input.clone())).await?;
+r|        iii.call(CallRequest::new(\"w::c\", input)).await
+p|    }));
+s|    iii.register_function(\"w::b\", RegisterFunction::new_async(named).private());
+s|    iii.register_function(
+s|        \"w::c\",
+p|        RegisterFunction::new_async(|input: Value| async move {
+r|            Ok::<Value, Error>(json!({ \"total\": input }))
+p|        })
+s|        .private(),
+s|    );
+s|}
+",
+            Tool::Llvm,
+        ),
+        (
+            "main.go",
+            "\
+s|package main
+r|func named(ctx context.Context, data json.RawMessage) (any, error) {
+r|	return map[string]any{\"total\": len(data)}, nil
+r|}
+r|func a(ctx context.Context, data json.RawMessage) (any, error) {
+r|	client.Trigger(ctx, iii.TriggerRequest{FunctionID: \"w::b\", Payload: data})
+r|	return client.Trigger(ctx, iii.TriggerRequest{FunctionID: \"w::c\", Payload: data})
+r|}
+s|func main() {
+s|	client = iii.RegisterWorker(\"\")
+s|	client.RegisterFunction(\"w::a\", a)
+s|	client.RegisterFunction(\"w::b\", named, iii.RegisterFunctionOptions{Private: true})
+p|	client.RegisterFunction(\"w::c\", func(ctx context.Context, data json.RawMessage) (any, error) {
+r|		return map[string]any{\"total\": len(data)}, nil
+p|	}, iii.RegisterFunctionOptions{Private: true})
+s|}
+",
+            Tool::GoCover,
+        ),
+    ];
+
+    /// The check of one of [`PRIVATE`]. `change` gets the step of `w::a` and its lines.
+    /// The private ones have a case, which the engine refuses, with `own_cases`.
+    fn with_language(
+        at: usize,
+        own_cases: bool,
+        change: impl FnOnce(&mut Plan, &mut Step, &mut Vec<u32>),
+    ) -> Checked {
+        let (file, text, tool) = PRIVATE[at];
+        let folder = tempfile::tempdir().expect("a folder");
+        let path = folder.path().join(file);
+        std::fs::create_dir_all(path.parent().expect("a folder")).expect("the folder");
+        let code: Vec<&str> = text.lines().map(|line| &line[2..]).collect();
+        std::fs::write(&path, code.join("\n")).expect("the source");
+        let scan = iii_fx_scan::scan_worker(folder.path(), None, Some("w")).expect("the scan");
+        let of = |kinds: &str| -> Vec<u32> {
+            let lines = (1..).zip(text.lines());
+            let of_kind = lines.filter(|(_, line)| kinds.contains(&line[..1]));
+            of_kind.map(|(n, _)| n).collect()
+        };
+        // The lines of a step, and the ones that no case ran until its end.
+        let snapshot = |last: Vec<u32>, ran: &[u32]| {
+            let left = |kind| {
+                let left = of(kind).into_iter().filter(|n| !ran.contains(n));
+                left.map(|n| (n, String::new())).collect()
+            };
+            let total = FileTotal {
+                not_run: left("r"),
+                partly: left("p"),
+                ..FileTotal::default()
+            };
+            Some(Snapshot {
+                last: BTreeMap::from([(file.to_string(), last)]),
+                total: BTreeMap::from([(file.to_string(), total)]),
+            })
+        };
+        let start = Step {
+            snapshot: snapshot(of("sp"), &[]),
+            ..Step::default()
+        };
+        let read = Read {
+            name: "w".into(),
+            no_code: no_code_lines(folder.path(), &scan.functions),
+            scan,
+            ..Read::default()
+        };
+        let mut plan = Plan::new("w", Some(tool), Vec::new(), &[read], &IndexMap::new());
+        let (mut of_a, mut ran) = (step(&[]), of("rp"));
+        change(&mut plan, &mut of_a, &mut ran);
+        of_a.snapshot = snapshot(ran.clone(), &ran);
+        let refused = Step {
+            snapshot: snapshot(Vec::new(), &ran),
+            ..failed(&[], true)
+        };
+        let steps = vec![of_a, refused.clone(), refused];
+        let (recorded, mut observed) = recorded(&["w::b", "w::c"], start, steps);
+        plan.cases = recorded.cases;
+        if !own_cases {
+            plan.cases.truncate(1);
+            observed.runs.truncate(1);
+        }
+        futures::executor::block_on(check(&plan, &mut Replay::new(observed))).expect("run")
+    }
+
+    /// Private functions with no effect: the case of `w::a` ran each line of them and saw nothing
+    /// with no type. That proves `w::c`. The check cannot see that the handler of `w::b` ran for
+    /// it, so it is `declared`. Without such a case, nothing says what their code does.
+    #[test]
+    fn the_case_of_its_caller_shows_a_private_function_with_no_effect() {
+        let write = || FileChange {
+            access: "write".into(),
+            path: "/work/x".into(),
+            detail: "created".into(),
+        };
+        for (at, (file, ..)) in PRIVATE.iter().enumerate() {
+            let grades =
+                |checked: &Checked| ["w::a", "w::b", "w::c"].map(|id| entry_of(checked, id).0);
+            let checked = with_language(at, true, |_, _, _| {});
+            assert_eq!(checked.error_texts(), [""; 0], "{file}");
+            assert_eq!(
+                grades(&checked),
+                ["confirmed", "declared", "confirmed"],
+                "{file}"
+            );
+            let refused = "refused each case of w::b: ";
+            let warning = checked.warnings.iter().find(|w| w.contains(refused));
+            assert!(warning.is_some_and(|w| w.contains(AT_START)), "{file}");
+            let needs = |w: &&String| w.contains("needs a case of its own");
+            assert_eq!(checked.warnings.iter().find(needs), None, "{file}");
+
+            // `confirmed` needs a case of the function.
+            let checked = with_language(at, false, |_, _, _| {});
+            assert_eq!(checked.error_texts(), [""; 0], "{file}");
+            assert_eq!(
+                grades(&checked),
+                ["confirmed", "declared", "declared"],
+                "{file}"
+            );
+
+            let of = |id: &str| format!("{id}: a private function needs a case of its own too, ");
+            for id in ["w::b", "w::c"] {
+                let has_it = checked.warnings.iter().any(|w| w.starts_with(&of(id)));
+                assert!(has_it, "{file}: {id}");
+            }
+
+            // `w::a` calls the handler of `w::b` in the code too: its run says nothing of `w::b`.
+            let checked = with_language(at, true, |plan, _, _| {
+                let handlers = plan.handlers.as_mut().expect("handlers");
+                let of_b = handlers["w::b"].clone();
+                handlers.get_mut("w::a").expect("w::a").extend(of_b);
+            });
+            assert_eq!(
+                grades(&checked),
+                ["confirmed", "unknown", "confirmed"],
+                "{file}"
+            );
+
+            // The case fails: no proof of the two.
+            let checked = with_language(at, true, |_, step, _| step.ok = false);
+            assert_eq!(checked.error_texts(), [""; 0], "{file}");
+            assert_eq!(grades(&checked), ["declared"; 3], "{file}");
+
+            // A write that no type states can be of each of them.
+            let checked = with_language(at, true, |_, step, _| step.files = vec![write()]);
+            assert_eq!(grades(&checked), ["unknown"; 3], "{file}");
+
+            // The case does not reach them.
+            for own_cases in [true, false] {
+                let checked = with_language(at, own_cases, |plan, _, ran| {
+                    let of_a = &plan.handlers.as_ref().expect("handlers")["w::a"];
+                    let is_in = |n: usize| of_a.iter().any(|(_, a, b)| (*a..=*b).contains(&n));
+                    ran.retain(|&n| is_in(n as usize));
+                });
+                let none = ["confirmed", "unknown", "unknown"];
+                assert_eq!(grades(&checked), none, "{file}");
+            }
+        }
+    }
+
+    /// `w::b` calls `w::c`, and an observer of `x::saved` calls `w::b`. Only its event can run them.
+    #[test]
+    fn the_caller_of_a_private_function_is_of_the_source_of_the_case() {
+        let mut wrong = Vec::new();
+        for (source, grade, why) in [
+            ("x::saved", "confirmed", None),
+            ("x::other", "declared", Some(NOT_CALLED)),
+            ("x::none", "declared", Some(NOT_CALLED)),
+        ] {
+            let checked = with_private(&[20, 21, 22], |plan, run| {
+                plan.sites[0].functions = vec!["w::b".into()];
+                plan.cases[0].function = source.into();
+                run.runs[0].function = source.into();
+                let to = |source: &str, target: &str| Observer {
+                    source: source.into(),
+                    target: target.into(),
+                    file: "w.ts".into(),
+                    line: 9,
+                    args: String::new(),
+                    functions: Vec::new(),
+                };
+                plan.observing = vec![to("x::saved", "w::b"), to("x::other", "w::a")];
+            });
+            if (entry_of(&checked, "w::c").0.as_str(), no_proof(&checked)) != (grade, why) {
+                wrong.push(source);
+            }
+        }
+        assert_eq!(wrong, [""; 0]);
+    }
+
+    /// The call of an observer to `w::b` fails, and the case passes: `w::c`, which `w::b` calls,
+    /// can stop before its write too. The step of `w::a`, which also calls it, has no event.
+    #[test]
+    fn a_failed_event_is_no_proof_of_what_its_target_calls() {
+        const ALL: &[u32] = &[20, 21, 22];
+        for (name, function, failed, in_a, in_event, grade) in [
+            (
+                "no event failed",
+                "x::saved",
+                None,
+                &[][..],
+                ALL,
+                "confirmed",
+            ),
+            ("the event", "x::saved", Some("w::b"), &[], ALL, "declared"),
+            (
+                "and another case",
+                "x::saved",
+                Some("w::b"),
+                ALL,
+                ALL,
+                "declared",
+            ),
+            (
+                "not in the event",
+                "x::saved",
+                Some("w::b"),
+                ALL,
+                &[],
+                "confirmed",
+            ),
+            // The case of the target, which can make the event too.
+            ("its own source", "w::b", Some("w::b"), &[], ALL, "declared"),
+            // The case of a function of the worker that makes the event, and calls it too.
+            ("an own source", "w::d", Some("w::b"), &[], ALL, "declared"),
+            (
+                "not of its caller",
+                "x::saved",
+                Some("w::d"),
+                &[],
+                ALL,
+                "confirmed",
+            ),
+        ] {
+            let checked = with_private(in_a, |plan, run| {
+                plan.sites[0].functions = ["w::a", "w::b", "w::d"].map(String::from).into();
+                let handlers = plan.handlers.as_mut().expect("handlers");
+                handlers.insert("w::d".into(), vec![("w.ts".into(), 14, 14)]);
+                run.start.mine.insert("w::d".into());
+                run.catalog.insert("w::d".into(), Json::Object(Obj::new()));
+                plan.cases[1].function = function.into();
+                run.runs[1].function = function.into();
+                also_ran(run, 1, in_event, true);
+                plan.observing = vec![Observer {
+                    source: "x::saved".into(),
+                    target: "w::b".into(),
+                    file: "w.ts".into(),
+                    line: 9,
+                    args: String::new(),
+                    functions: Vec::new(),
+                }];
+                let why = "a call of its observer failed with `E`";
+                run.refusals.events = failed
+                    .map(|id| (id.into(), why.into()))
+                    .into_iter()
+                    .collect();
+            });
+            assert_eq!(entry_of(&checked, "w::c").0, grade, "{name}");
+            let text = "w::c: w::b calls it, and a call of its observer failed with `E`. ";
+            let has_it = checked.warnings.iter().any(|w| w.starts_with(text));
+            assert_eq!(
+                has_it,
+                grade == "declared",
+                "{name}: {:?}",
+                checked.warnings
+            );
+            // `w::a` has a case that passes. Its chain has the grade of `w::c`.
+            let (of_a, items) = entry_of(&checked, "w::a");
+            assert_eq!(of_a, "confirmed", "{name}");
+            let from = format!(r#""from": {{"function": "w::c", "grade": "{grade}"}}"#);
+            assert!(items.contains(&from), "{name}: {items}");
+        }
+    }
+
+    /// `w::c` states no effect here.
+    #[test]
+    fn a_run_that_does_not_show_a_function_with_no_effect_leaves_it_unknown() {
+        type Change = fn(&mut Plan, &mut Observed);
+        const ALL: &[u32] = &[20, 21, 22];
+        /// `w::a` states the write that its step saw.
+        fn with_write(plan: &mut Plan, run: &mut Observed) {
+            plan.types.push(Found {
+                line: 13,
+                lines: (13, 13),
+                effect: Some(obj(r#"{"kind": "write", "file": "/work/x"}"#)),
+                functions: vec!["w::a".into()],
+                ..plan.types[0].clone()
+            });
+            run.runs[0].step.files = vec![FileChange {
+                access: "write".into(),
+                path: "/work/x".into(),
+                detail: "created".into(),
+            }];
+        }
+        /// `w::c` is a handler on the line 20 that calls the helper of `w::a` on 30.
+        fn shared_helper(plan: &mut Plan, run: &mut Observed) {
+            let handlers = plan.handlers.as_mut().expect("handlers");
+            let helper = ("w.ts".to_string(), 30, 30);
+            let parts = vec![("w.ts".into(), 20, 20), helper.clone()];
+            handlers.insert("w::c".into(), parts);
+            handlers.get_mut("w::a").expect("w::a").push(helper);
+            also_ran(run, 0, &[], true);
+        }
+        /// `w::c` registers an observer: an item in its list, and no call.
+        fn observer_in_c(plan: &mut Plan, _: &mut Observed) {
+            plan.observing = vec![Observer {
+                source: "x::saved".into(),
+                target: "w::b".into(),
+                file: "w.ts".into(),
+                line: 21,
+                args: String::new(),
+                functions: vec!["w::c".into()],
+            }];
+        }
+        /// The code of `w::a` runs the handler of `w::c`, and nobody calls its id.
+        fn only_in_code(plan: &mut Plan, _: &mut Observed) {
+            let handlers = plan.handlers.as_mut().expect("handlers");
+            let of_c = handlers["w::c"].clone();
+            handlers.get_mut("w::a").expect("w::a").extend(of_c);
+            plan.sites.clear();
+        }
+        fn called_by(plan: &mut Plan, ids: &[&str]) {
+            plan.sites = vec![Call {
+                file: "w.ts".into(),
+                line: 15,
+                target: Some("w::c".into()),
+                how: "fixed text".into(),
+                text: "\"w::c\"".into(),
+                functions: ids.iter().map(|id| id.to_string()).collect(),
+            }];
+        }
+        fn no_case_of_it(plan: &mut Plan, run: &mut Observed) {
+            plan.cases.truncate(2);
+            run.runs.truncate(2);
+        }
+        let cases: [(&str, &str, &[u32], Change); 22] = [
+            ("its case and its caller", "confirmed", ALL, |_, _| {}),
+            ("a write of its caller", "declared", ALL, with_write),
+            (
+                "and the run without the mocks fails before it",
+                "declared",
+                ALL,
+                |plan, run| {
+                    with_write(plan, run);
+                    plan.cases[0].mocks = vec![obj(r#"{"type": "http", "host": "x", "port": 80}"#)];
+                    let mut failed = run.runs[0].clone();
+                    failed.step.ok = false;
+                    failed.step.files.clear();
+                    run.runs[0].with_mocks = true;
+                    run.runs.insert(0, failed);
+                },
+            ),
+            (
+                "only the code of `w::a` runs it",
+                "unknown",
+                ALL,
+                only_in_code,
+            ),
+            (
+                "and it has no case of its own",
+                "unknown",
+                ALL,
+                |plan, run| {
+                    only_in_code(plan, run);
+                    no_case_of_it(plan, run);
+                },
+            ),
+            (
+                "`w::b` runs two of its lines by its id, and the code of `w::a` runs each",
+                "unknown",
+                ALL,
+                |plan, run| {
+                    only_in_code(plan, run);
+                    called_by(plan, &["w::b"]);
+                    also_ran(run, 1, &[20, 21], false);
+                },
+            ),
+            (
+                "the start ran it, the code of `w::a` runs it, and `w::b` can call it",
+                "unknown",
+                ALL,
+                |plan, run| {
+                    only_in_code(plan, run);
+                    no_case_of_it(plan, run);
+                    called_by(plan, &["w::b"]);
+                    also_ran(run, 0, &[], true);
+                    let start = run.start.step.snapshot.as_mut().expect("lines");
+                    start.last.get_mut("w.ts").expect("w.ts").extend([21, 22]);
+                },
+            ),
+            (
+                "a write with no type in another case that runs its helper",
+                "unknown",
+                &[20, 21, 22, 30],
+                |plan, run| {
+                    let handlers = plan.handlers.as_mut().expect("handlers");
+                    let helper = ("w.ts".to_string(), 30, 30);
+                    handlers.get_mut("w::c").expect("w::c").push(helper.clone());
+                    handlers.get_mut("w::b").expect("w::b").push(helper);
+                    also_ran(run, 1, &[30], false);
+                    run.runs[1].step.files = vec![FileChange {
+                        access: "write".into(),
+                        path: "/work/x".into(),
+                        detail: "created".into(),
+                    }];
+                },
+            ),
+            (
+                "a write of its caller, and another case runs its helper",
+                "declared",
+                &[20, 21, 22, 30],
+                |plan, run| {
+                    with_write(plan, run);
+                    let handlers = plan.handlers.as_mut().expect("handlers");
+                    let helper = ("w.ts".to_string(), 30, 30);
+                    handlers.get_mut("w::c").expect("w::c").push(helper.clone());
+                    handlers.get_mut("w::b").expect("w::b").push(helper);
+                    called_by(plan, &["w::a", "w::b"]);
+                    also_ran(run, 1, ALL, true);
+                    let mut case = plan.cases[1].clone();
+                    (case.function, case.name) = ("w::e".into(), "w::e".into());
+                    plan.cases.push(case);
+                    let mut other = run.runs[1].clone();
+                    (other.function, other.case) = ("w::e".into(), "w::e".into());
+                    let last = &mut other.step.snapshot.as_mut().expect("lines").last;
+                    last.insert("w.ts".into(), vec![30]);
+                    run.runs.push(other);
+                },
+            ),
+            (
+                "`w::a` calls it, and a loop runs it in the case of `w::b`",
+                "unknown",
+                ALL,
+                |_, run| {
+                    also_ran(run, 0, &[], true);
+                    also_ran(run, 1, ALL, true);
+                },
+            ),
+            (
+                "it registers an observer, and it has no case",
+                "declared",
+                ALL,
+                |plan, run| {
+                    observer_in_c(plan, run);
+                    no_case_of_it(plan, run);
+                },
+            ),
+            (
+                "and also a case with no effect",
+                "confirmed",
+                ALL,
+                |plan, run| {
+                    with_write(plan, run);
+                    plan.sites[0].functions.push("w::b".into());
+                    also_ran(run, 1, ALL, true);
+                },
+            ),
+            (
+                "which does not run each line",
+                "declared",
+                ALL,
+                |plan, run| {
+                    with_write(plan, run);
+                    plan.sites[0].functions.push("w::b".into());
+                    also_ran(run, 1, &[20, 21], true);
+                },
+            ),
+            (
+                "a loop runs it in the case of `w::b`",
+                "unknown",
+                &[],
+                |_, run| {
+                    also_ran(run, 0, &[], true);
+                    also_ran(run, 1, ALL, true);
+                },
+            ),
+            (
+                "a write with no type in another case",
+                "unknown",
+                ALL,
+                |_, run| {
+                    also_ran(run, 1, ALL, true);
+                    run.runs[1].step.files = vec![FileChange {
+                        access: "write".into(),
+                        path: "/work/x".into(),
+                        detail: "created".into(),
+                    }];
+                },
+            ),
+            (
+                "a loop runs its helper, not its handler",
+                "unknown",
+                &[30],
+                |plan, _| {
+                    let parts = vec![("w.ts".into(), 20, 20), ("w.ts".into(), 30, 30)];
+                    let handlers = plan.handlers.as_mut().expect("handlers");
+                    handlers.insert("w::c".into(), parts);
+                },
+            ),
+            (
+                "a case runs its helper, and the start ran the line of its handler",
+                "unknown",
+                &[30],
+                shared_helper,
+            ),
+            (
+                "and it has no case of its own",
+                "unknown",
+                &[30],
+                |plan, run| {
+                    shared_helper(plan, run);
+                    no_case_of_it(plan, run);
+                },
+            ),
+            (
+                "and only it has the helper",
+                "declared",
+                &[30],
+                |plan, run| {
+                    shared_helper(plan, run);
+                    let handlers = plan.handlers.as_mut().expect("handlers");
+                    handlers.get_mut("w::a").expect("w::a").pop();
+                },
+            ),
+            (
+                "and no code of `w::a` calls it",
+                "unknown",
+                &[30],
+                |plan, run| {
+                    shared_helper(plan, run);
+                    let handlers = plan.handlers.as_mut().expect("handlers");
+                    handlers.get_mut("w::a").expect("w::a").pop();
+                    plan.sites.clear();
+                },
+            ),
+            (
+                "it ran in full at the start, and no case calls it",
+                "unknown",
+                &[],
+                |plan, run| {
+                    plan.cases.truncate(2);
+                    run.runs.truncate(2);
+                    also_ran(run, 0, &[], true);
+                },
+            ),
+            (
+                "a loop runs it while the engine refuses the case of `w::b`",
+                "unknown",
+                &[],
+                |plan, run| {
+                    let private = Json::Object(obj(r#"{"private": true}"#));
+                    run.catalog.insert("w::b".into(), private);
+                    plan.cases.truncate(2);
+                    run.runs.truncate(2);
+                    also_ran(run, 1, ALL, false);
+                    let step = &mut run.runs[1].step;
+                    (step.ok, step.refused) = (false, true);
+                    let total = &mut step.snapshot.as_mut().expect("lines").total;
+                    total.insert("w.ts".into(), FileTotal::default());
+                },
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (name, grade, ran, change) in cases {
+            let checked = with_private(ran, |plan, run| {
+                plan.types.retain(|t| t.line != 21);
+                change(plan, run);
+            });
+            let of_c = |text: &&String| text.starts_with("w::c: ");
+            let needs = checked.warnings.iter().filter(of_c);
+            let needs = needs.filter(|w| w.contains(super::super::list::NEEDS_CASE));
+            let errors = checked.error_texts();
+            let found = (
+                entry_of(&checked, "w::c").0,
+                errors.iter().any(|error| error.starts_with("w::c: ")),
+                needs.count(),
+            );
+            let needs = name == "it registers an observer, and it has no case";
+            if found != (grade.into(), grade == "unknown", usize::from(needs)) {
+                wrong.push((name, found));
+                continue;
+            }
+            if ["a write of its caller", "which does not run each line"].contains(&name) {
+                assert_eq!(no_proof(&checked), Some(NOT_TOLD), "{name}");
+            }
+        }
+        assert_eq!(wrong, []);
+        // One with a call in its code keeps the ERROR of the check that cannot read it.
+        let checked = with_private(ALL, |plan, run| {
+            plan.types.clear();
+            plan.sites.push(Call {
+                line: 21,
+                target: Some("x::y".into()),
+                functions: vec!["w::c".into()],
+                ..plan.sites[0].clone()
+            });
+            no_case_of_it(plan, run);
+        });
+        assert_eq!(entry_of(&checked, "w::c").0, "unknown");
+        // One that states an effect keeps its proof.
+        let checked = with_private(ALL, with_write);
+        assert_eq!(entry_of(&checked, "w::c").0, "confirmed");
     }
 
     fn db() -> Vec<Flow> {

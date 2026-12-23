@@ -10,6 +10,8 @@
 //! ```text
 //! the code                 the files that the scan reads (no tests, no bindings)
 //! the manifests            iii.worker.yaml, cases.json, Cargo.toml, package.json, ...
+//! the settings             of the JavaScript and Python code, beside it or above it in the
+//!                          worker folder: `tsconfig.json`, `ui/package.json`
 //! the fixtures             the `setup` file of each one of cases.json
 //! the lockfile             the worker's own, at the top of its folder
 //! Rust path dependencies   their code and their Cargo.toml (not their lockfile),
@@ -23,7 +25,8 @@
 //! Rust includes            the file that `include_str!` or `include_bytes!` of that code
 //!                          names by a literal path: `../kits/a.md`
 //! Go, JavaScript, Python   the code that the scan reads of each local dependency, and
-//! local dependencies       its manifest: `../lib/index.ts`, `../lib/package.json`
+//! local dependencies       its manifest and its settings: `../lib/index.ts`,
+//!                          `../lib/package.json`
 //! ```
 //!
 //! [`build_closure`] is the other list of this module: each host file that the
@@ -116,6 +119,10 @@ fn digest(bytes: &[u8]) -> String {
 /// the path parts, and the warnings of its local path dependencies.
 pub fn source_of(folder: &Path) -> Result<(Obj, Vec<String>), FxError> {
     let mut files = code(folder, folder)?;
+    let names = files.iter().map(|(name, _)| name.as_str());
+    let settings =
+        iii_fx_scan::setting_files(folder, names.filter(|name| !name.starts_with("../")));
+    files.extend(settings);
     files.extend(top_files(folder, "", &FILES)?);
     files.extend(setup_files(folder));
     let mut seen = BTreeSet::from([folder.to_path_buf()]);
@@ -1794,6 +1801,7 @@ mod tests {
                 "iii.worker.yaml",
                 "package-lock.json",
                 "package.json",
+                "tsconfig.json",
                 "worker.ts"
             ]
         );
@@ -1895,6 +1903,34 @@ mod tests {
             ]
         );
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    /// The scan decides with these files which modules are packages: a change of one makes
+    /// `interface.json` stale. It does not read one above the worker folder.
+    #[test]
+    fn the_settings_of_the_javascript_code_are_in_the_source() {
+        let tree = Tree::repository();
+        tree.write("package.json", "{}")
+            .write("tsconfig.json", "{}")
+            .write("w/ui/src/page.ts", "export {}\n")
+            .write("w/ui/tsconfig.json", "{}")
+            .write("w/ui/package.json", "{}")
+            .write("w/.babelrc", "{}")
+            .write("w/docs/package.json", "{}")
+            .write("w/engine.config.yaml", "");
+        let source = || source_of(&tree.path("w")).expect("source").0;
+        let before = source();
+        assert_eq!(
+            keys(&before),
+            [
+                ".babelrc",
+                "ui/package.json",
+                "ui/src/page.ts",
+                "ui/tsconfig.json"
+            ]
+        );
+        tree.write("w/.babelrc", "{ }");
+        assert_ne!(source(), before);
     }
 
     /// A project with the library of each language beside its workers.

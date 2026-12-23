@@ -1254,6 +1254,18 @@ impl Target {
         plan.source = Some(source);
         plan.warnings = warnings;
         plan.warnings.extend(self.stale_library(reads));
+        plan.warnings.extend(plan.left_out.iter().map(|file| {
+            let language = match file.ends_with(".py") {
+                true => "Python",
+                false => "JavaScript and TypeScript",
+            };
+            format!(
+                "{file}: the scan does not read this file, because it needs too much work. The \
+                 {language} functions of the worker are `unknown`, and its start has an \
+                 `unknown` item. Use a smaller file. If no code of the worker loads it, put it in a folder that the scan does \
+                 not read, as `dist/`."
+            )
+        }));
         let manifest = read_manifest(&self.folder)?.unwrap_or_default();
         plan.build = Some(manifest.build.written);
         plan.databases = !self.cases.fixtures.is_empty();
@@ -2569,6 +2581,55 @@ mod tests {
         assert!(!plan.warnings.is_empty());
         let text = format!("{why:?} {:?}", plan.warnings);
         assert!(!text.contains("TOP-SECRET"), "{text}");
+    }
+
+    /// Its functions are `unknown`, and one warning names the file.
+    #[test]
+    fn a_file_that_needs_too_much_work_is_in_a_warning() {
+        let tree = demo_project(STATE_PACKAGE);
+        tree.write(
+            "orders/worker.ts",
+            "iii.registerFunction('orders::get', async () => 1)\n",
+        );
+        let filler = |at| format!("function f{at}(a) {{ return a.b{at} + {at} }}\n");
+        let built = (0..400).map(filler).collect::<String>();
+        tree.write("orders/built.js", &built);
+        let compose = ComposeFile::load(tree.path("worker-compose.yaml")).expect("compose");
+        let target = read_target("orders", &compose.base_dir, Some(&compose)).expect("orders");
+        let interfaces = target.interfaces(&HashMap::new()).expect("interfaces");
+        let mut reads = target.reads(&interfaces).expect("reads");
+        let read = reads.last_mut().expect("the target");
+        assert!(read.scan.left_out.is_empty() && read.scan.unread.is_empty());
+        // The limit of the scan is for a file of some megabytes.
+        read.scan = iii_fx_scan::scan_with_limit(&tree.path("orders"), "orders", 30_000)
+            .expect("the scan reads orders");
+        let plan = target.plan(&reads, &interfaces).expect("plan");
+        let run = super::super::run::RunResult {
+            catalog: [("orders::get".to_string(), Json::Object(Obj::new()))].into(),
+            ..Default::default()
+        };
+        let (list, errors, mut warnings) = super::super::list::build_list(&plan, &run);
+        let errors: Vec<_> = errors.iter().map(|error| &*error.text).collect();
+        assert_eq!(
+            errors,
+            [
+                "orders::get: built.js:1: the check cannot read its code: the scan does not read \
+                 this file, because it needs too much work"
+            ]
+        );
+        let list = super::super::json::dumps(&Json::Object(list));
+        assert!(list.contains("an id not known"), "{list}");
+        warnings.extend(plan.warnings);
+        warnings.retain(|warning| warning.contains("built.js"));
+        assert_eq!(
+            warnings,
+            [
+                "built.js: the scan does not read this file, because it needs too much work. The \
+                 JavaScript and TypeScript functions of the worker are `unknown`, and its start \
+                 has an `unknown` item. Use a smaller file. If no code of the worker loads it, put it in a folder that \
+                 the scan does not read, as `dist/`."
+            ]
+        );
     }
 
     // ---- the library worker-clients

@@ -143,7 +143,7 @@ pub use gomod::{GoFolder, go_folders};
 pub use schema::{Derived, Schemas};
 pub use source::{
     LANGUAGES, LocalFiles, Source, language_of, local_dependency_files, path_modules,
-    path_modules_declared, source_files, sources, syntax_error,
+    path_modules_declared, setting_files, source_files, sources, syntax_error,
 };
 pub use value::{EFFECT, Effect, Value};
 
@@ -157,6 +157,19 @@ pub const HELPER_STEPS: usize = 8;
 /// The [`Call::how`] of an id that is not known, of a request that can also have another
 /// id: `rest` of `{ function_id: 'a::b', ...rest }` can change `a::b`.
 pub const OTHER_ID: &str = "another id";
+
+/// The most work of the scan on the JavaScript and Python files of a worker, in steps: the
+/// nodes of the files, and each node that it visits again to find what a name can be. It is a
+/// count and not a time, so a worker has the same result on each computer. When it is not
+/// enough, the scan leaves out the files with the most work, and starts again.
+///
+/// The largest worker of iii needs 7 million. Most built files of 3 MB to 13 MB need 8 to 40
+/// million, and one of 8 MB needed 99 million: the form of the code counts more than its size.
+/// The limit does not bound the memory, or the time to parse a file.
+pub const MOST_STEPS: usize = 100_000_000;
+
+/// The steps of a node that the scan visits the first time, in each of its stages.
+const NODE_STEPS: usize = 8;
 
 /// A name as Python reads it: in NFKC. `ｓｔａｔｅ` is `state`.
 pub fn python_name(name: &str) -> String {
@@ -290,6 +303,11 @@ pub struct Scan {
     /// The registrations whose code the scan cannot read, in the order of the source.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unread: Vec<Unread>,
+    /// The files that need too much work (see [`MOST_STEPS`]): the scan does not read their
+    /// code. Each function with a handler in the language of one is in `unread`, and the start
+    /// has a call with no target.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
 }
 
 /// The engine calls and the effect types in the source of a worker folder.
@@ -324,5 +342,11 @@ pub fn scan_with_modules(
     worker: Option<&str>,
     modules: &BTreeSet<PathBuf>,
 ) -> anyhow::Result<Scan> {
-    scan::scan(folder, bindings, worker, modules)
+    scan::scan(folder, bindings, worker, modules, MOST_STEPS)
+}
+
+/// [`scan_worker`] with another limit than [`MOST_STEPS`]: for a test with a small file.
+#[doc(hidden)]
+pub fn scan_with_limit(folder: &Path, worker: &str, most_steps: usize) -> anyhow::Result<Scan> {
+    scan::scan(folder, None, Some(worker), &BTreeSet::new(), most_steps)
 }

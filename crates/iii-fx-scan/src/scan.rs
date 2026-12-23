@@ -7,12 +7,15 @@
 //! The scan of a worker folder.
 
 mod held;
+mod left_out;
+mod names;
 mod structs;
 
 use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use anyhow::{Context, Result, anyhow};
@@ -21,8 +24,8 @@ use regex::Regex;
 use crate::access::{Access, Places, access, parameters};
 use crate::deps::{Found, path_dependencies};
 use crate::lang::{
-    Asked, Bound, Held, Id, Key, Lang, Library, Piece, Renames, Scopes, Shapes, Site, Span,
-    module_name, module_path, varied_constants,
+    Asked, Bound, Held, Id, Key, Lang, Library, Packages, Piece, Renames, Scopes, Shapes, Site,
+    Span, Work, module_name, module_path, varied_constants,
 };
 use crate::schema::Modules;
 use crate::source::{
@@ -31,8 +34,11 @@ use crate::source::{
 use crate::tree::{N, keyed, last_part, object_of, squeeze, starts_upper, text, unquote, within};
 use crate::value::{Defined, Definition, read_laws, read_type, statement};
 use crate::{
-    Bindings, Call, HELPER_STEPS, Inferred, OTHER_ID, Observer, START, Scan, Type, Unread,
+    Bindings, Call, HELPER_STEPS, Inferred, NODE_STEPS, OTHER_ID, Observer, START, Scan, Type,
+    Unread,
 };
+use left_out::LeftOut;
+use names::{Bodies, Names, Visited};
 use structs::Named;
 
 // A private function is one that only its worker can call. Python's `\s` also has U+001C to U+001F.
@@ -172,6 +178,27 @@ fn truthy(text: &Option<String>) -> bool {
     text.as_deref().is_some_and(|t| !t.is_empty())
 }
 
+/// A parameter of a helper (see [`Scanner::passed_by`]). Two with one value have the same callers.
+#[derive(PartialEq, Eq, Hash)]
+enum Passed {
+    /// JavaScript, Python: the place of the parameter in the calls of `keys`, and its name
+    /// when a caller can give it by the name.
+    Place {
+        lang: Lang,
+        keys: Vec<Key>,
+        at: Option<usize>,
+        name: Option<String>,
+        omissible: bool,
+    },
+    Name(Span, String),
+}
+
+/// The text of a constant. None: the scan does not find one text for it.
+type Constant = Option<String>;
+
+/// A call of a helper: its file, the call, the argument, and whether it is weak.
+type Step<'a> = (usize, N<'a>, Option<N<'a>>, bool);
+
 struct Scanner<'a> {
     files: &'a [Source],
     langs: Vec<Lang>,
@@ -193,9 +220,7 @@ struct Scanner<'a> {
     /// The crates that define a trait of this name.
     traits: HashMap<String, HashSet<usize>>,
     definitions: HashMap<Key, Vec<At<'a>>>,
-    /// The calls by the keys of the name they call (see [`Lang::callee_keys`]).
-    /// With whether the scan is sure that the call names the key.
-    calls_by_key: HashMap<Key, Vec<(usize, N<'a>, bool)>>,
+    names: Names<'a>,
     /// What lets an object hold a free function, and for each file, whether
     /// another module can import its free functions (see [`Lang::definition_keys`]).
     held: Held,
@@ -208,7 +233,7 @@ struct Scanner<'a> {
     crates: HashMap<String, usize>,
     bound_names: HashSet<Span>,
     function_reach: BTreeMap<String, Vec<At<'a>>>,
-    start_reach: Vec<At<'a>>,
+    bodies: Bodies,
     /// Who can call each Rust definition, and its number of parameters.
     callable: RefCell<HashMap<Span, (Access, Option<usize>)>>,
     /// The types of the Rust code, and the code of each field that holds a
@@ -217,10 +242,33 @@ struct Scanner<'a> {
     held_fields: RefCell<held::Fields<'a>>,
     /// The functions in the values of a field whose type the scan does not know.
     given_fields: RefCell<held::Fields<'a>>,
+    /// The callers of the helpers (see [`Self::one_step`]).
+    steps: RefCell<HashMap<Passed, Rc<Vec<Step<'a>>>>>,
+    /// The parameters of the helpers that give a request, which the scan followed to their
+    /// callers, and whether a caller gives a request.
+    passed: RefCell<HashMap<Passed, bool>>,
+    /// The same of the ones that give an id: whether a caller gives one.
+    passed_ids: RefCell<HashMap<Passed, bool>>,
+    /// What each argument gives (see [`Scanner::asked`]).
+    arguments: RefCell<HashMap<(usize, usize), Vec<Asked<'a>>>>,
+    /// The keys whose kept values are calls already (see [`Self::kept_calls`]).
+    kept_keys: RefCell<HashSet<Key>>,
+    /// See [`Scanner::exported_constant`], by the file, the name and the steps.
+    exported_constants: RefCell<HashMap<(usize, String, usize), Option<Constant>>>,
 }
 
 impl<'a> Scanner<'a> {
-    fn new(files: &'a [Source]) -> Self {
+    fn new(files: &'a [Source], most_steps: usize) -> Self {
+        let work = Work::new(most_steps);
+        let scopes = |src: &'a Source| {
+            let root = N::new(src.root(), &src.code);
+            if !matches!(src.lang(), Lang::JavaScript | Lang::Python) {
+                return Scopes::new(root);
+            }
+            let scopes = Scopes::counted(root, &work);
+            scopes.step(NODE_STEPS * src.root().descendant_count());
+            scopes
+        };
         Self {
             files,
             langs: files.iter().map(Source::lang).collect(),
@@ -228,10 +276,7 @@ impl<'a> Scanner<'a> {
                 .iter()
                 .map(|src| N::new(src.root(), &src.code))
                 .collect(),
-            scopes: files
-                .iter()
-                .map(|src| Scopes::new(N::new(src.root(), &src.code)))
-                .collect(),
+            scopes: files.iter().map(scopes).collect(),
             constants: vec![HashMap::new()],
             varied: HashSet::new(),
             crate_of: vec![0; files.len()],
@@ -239,7 +284,7 @@ impl<'a> Scanner<'a> {
             places: None,
             traits: HashMap::new(),
             definitions: HashMap::new(),
-            calls_by_key: HashMap::new(),
+            names: Names::default(),
             held: Held::default(),
             exported: Vec::new(),
             shapes: Shapes::default(),
@@ -249,11 +294,17 @@ impl<'a> Scanner<'a> {
             crates: HashMap::new(),
             bound_names: HashSet::new(),
             function_reach: BTreeMap::new(),
-            start_reach: Vec::new(),
+            bodies: Bodies::default(),
             callable: RefCell::new(HashMap::new()),
             types: OnceCell::new(),
             held_fields: RefCell::new(HashMap::new()),
             given_fields: RefCell::new(HashMap::new()),
+            steps: RefCell::new(HashMap::new()),
+            passed: RefCell::new(HashMap::new()),
+            arguments: RefCell::new(HashMap::new()),
+            passed_ids: RefCell::new(HashMap::new()),
+            kept_keys: RefCell::new(HashSet::new()),
+            exported_constants: RefCell::new(HashMap::new()),
         }
     }
 
@@ -293,34 +344,116 @@ impl<'a> Scanner<'a> {
         (None, "not known")
     }
 
-    /// The constant that an import gives the name `name` in `file`: the one at the top of
-    /// the file that the import names. None for a name that no import gives, and
-    /// `Some(None)` when the scan does not find one text for it.
-    fn imported(&self, file: usize, name: &str) -> Option<Option<String>> {
-        let lang = self.langs[file];
+    /// The constant that an import gives the name `name` in `file`: the one that the file of
+    /// the import exports, which can be of another file in turn. None for a name that no import
+    /// gives, and `Some(None)` when the scan does not find one text for it.
+    fn imported(&self, file: usize, name: &str) -> Option<Constant> {
+        let from = self.langs[file].imported(&self.scopes[file], name)?;
+        Some(self.constant_from(file, name, from, HELPER_STEPS).flatten())
+    }
+
+    /// The constant that the modules `from`, each with the name there, give `name` in `file`.
+    /// None when no one has it.
+    fn constant_from(
+        &self,
+        file: usize,
+        name: &str,
+        from: &[(String, String)],
+        steps: usize,
+    ) -> Option<Constant> {
         let mut values = BTreeSet::new();
-        for (module, original) in lang.imported(&self.scopes[file], name)? {
-            let Some((path, whole)) = module_path(self.name(file), module) else {
-                return Some(None);
-            };
-            let original = if original == "*" { name } else { original };
-            let mut read = false;
-            for to in (0..self.files.len()).filter(|to| self.langs[*to] == lang) {
-                let rest = module_name(self.name(to)).strip_suffix(path.as_str());
-                if rest.is_some_and(|rest| rest.is_empty() || !whole && rest.ends_with('/')) {
-                    read = true;
-                    values.insert(match lang.at_top(&self.scopes[to], original) {
-                        Bound::Value(value, _) => unquote(Some(value)),
-                        _ => None,
-                    });
+        // Python: `from kit import *` of a package can give the name another value.
+        let stars = match self.langs[file] {
+            Lang::Python => Lang::Python.imported(&self.scopes[file], "*"),
+            _ => None,
+        };
+        let mut stars = stars.into_iter().flatten();
+        if stars.any(|(module, _)| self.files_of(file, module).is_empty()) {
+            values.insert(None);
+        }
+        for (module, original) in from {
+            let all = original == "*";
+            let original = if all { name } else { original };
+            let files = self.files_of(file, module);
+            if files.is_empty() && !all {
+                values.insert(None);
+            }
+            for to in files {
+                let value = self.exported_constant(to, original, steps);
+                // `export *` of two files: the other one can have it.
+                if value.is_some() || !all {
+                    values.insert(value.flatten());
                 }
             }
-            if !read {
-                return Some(None);
-            }
         }
-        let constant = values.pop_first().flatten();
-        Some(constant.filter(|_| values.is_empty()))
+        one_of(values)
+    }
+
+    /// The constant that `file` gives another file as `name`. None when it does not have it.
+    fn exported_constant(&self, file: usize, name: &str, steps: usize) -> Option<Constant> {
+        let (lang, scopes) = (self.langs[file], &self.scopes[file]);
+        let steps = steps.checked_sub(1).filter(|_| !scopes.over());
+        let Some(steps) = steps else {
+            return Some(None);
+        };
+        let key = (file, name.to_string(), steps);
+        if let Some(known) = self.exported_constants.borrow().get(&key) {
+            return known.clone();
+        }
+        let of_import = |name: &str| {
+            let from = lang.imported(scopes, name)?;
+            self.constant_from(file, name, from, steps)
+        };
+        let own = |name: &str| match lang.at_top(scopes, name) {
+            Bound::Value(value, _) => Some(unquote(Some(value))),
+            Bound::Outside => of_import(name),
+            _ => Some(None),
+        };
+        let (all, named): (Vec<_>, Vec<_>) =
+            (lang.exports(scopes, name).into_iter()).partition(|(_, original)| original == "*");
+        let value = if named.is_empty() {
+            let from: Vec<_> = (all.into_iter())
+                .filter_map(|(module, original)| Some((module?, original)))
+                .collect();
+            let public = from.is_empty() || lang.declares_export(scopes, name);
+            let of_all = || self.constant_from(file, name, &from, steps);
+            // A name that the file does not export can be the one of an `export *` too.
+            let of_file = || match lang.at_top(scopes, name) {
+                // JavaScript: an import is an export only in `named`.
+                Bound::Outside if lang == Lang::JavaScript => None,
+                _ => own(name),
+            };
+            (!public).then(of_all).flatten().or_else(of_file)
+        } else {
+            // `export { A as SAVE }` is `A`, also when the file has its own `SAVE`.
+            let of_export = |(module, original): (Option<String>, String)| match module {
+                Some(module) => self.constant_from(file, name, &[(module, original)], steps),
+                None => own(&original),
+            };
+            one_of(
+                named
+                    .into_iter()
+                    .map(|one| of_export(one).flatten())
+                    .collect(),
+            )
+        };
+        let mut known = self.exported_constants.borrow_mut();
+        known.insert(key, value.clone());
+        value
+    }
+
+    /// The files of the worker that `module` can be in an import of `file`.
+    fn files_of(&self, file: usize, module: &str) -> Vec<usize> {
+        self.scopes[file].step(1 + self.files.len() / 16);
+        let Some((path, whole)) = module_path(self.name(file), module) else {
+            return vec![];
+        };
+        let is_module = |to: &usize| {
+            let rest = module_name(self.name(*to)).strip_suffix(path.as_str());
+            self.langs[*to] == self.langs[file]
+                && rest.is_some_and(|rest| rest.is_empty() || !whole && rest.ends_with('/'))
+        };
+        (0..self.files.len()).filter(is_module).collect()
     }
 
     /// Whether `x.f(..)` in `file`, with this number of arguments (None: not
@@ -429,27 +562,27 @@ impl<'a> Scanner<'a> {
     /// of the helper. The argument is None when the caller leaves out a parameter that has a
     /// default value. A call with fewer arguments than a required parameter needs is a call of
     /// another function with the same name, and it is not here.
-    fn one_step(
-        &self,
-        file: usize,
-        node: N,
-        expression: Option<N>,
-    ) -> Vec<(usize, N<'a>, Option<N<'a>>, bool)> {
+    fn one_step(&self, file: usize, node: N, expression: Option<N>) -> Rc<Vec<Step<'a>>> {
         self.one_step_of(file, node, &text(self.langs[file].unwrap(expression)))
     }
 
     /// [`Self::one_step`] of the parameter `name` of the function around `node`.
-    fn one_step_of(
-        &self,
-        file: usize,
-        node: N,
-        name: &str,
-    ) -> Vec<(usize, N<'a>, Option<N<'a>>, bool)> {
-        let lang = self.langs[file];
-        let Some(helper) = enclosing_function(node, lang) else {
-            return vec![];
+    fn one_step_of(&self, file: usize, node: N, name: &str) -> Rc<Vec<Step<'a>>> {
+        let Some(helper) = self.function_around(file, node) else {
+            return Rc::default();
         };
-        let name = name.to_string();
+        let key = self.passed_by(file, helper, name.to_string());
+        if let Some(known) = self.steps.borrow().get(&key) {
+            return known.clone();
+        }
+        let steps = Rc::new(self.callers_of(file, helper, name));
+        self.steps.borrow_mut().insert(key, steps.clone());
+        steps
+    }
+
+    /// The calls of `helper`, each one with what it gives for the parameter `name`.
+    fn callers_of(&self, file: usize, helper: N, name: &str) -> Vec<Step<'a>> {
+        let lang = self.langs[file];
         let params = lang.params(helper);
         let Some(param) = params.iter().find(|param| param.name == name) else {
             return vec![];
@@ -461,11 +594,14 @@ impl<'a> Scanner<'a> {
         let mut callers: Vec<(usize, N<'a>, bool)> = Vec::new();
         for key in lang.definition_keys(helper, file, self.exported[file], &self.held) {
             let member = matches!(key, Key::Member(..) | Key::Method(..));
-            for &(f, call, sure) in self.calls_by_key.get(&key).into_iter().flatten() {
+            let found = self.callers(&key);
+            self.scopes[file].step(found.len());
+            for caller in found {
+                let (f, call) = caller.at;
                 if self.langs[f] != lang {
                     continue;
                 }
-                let weak = !sure || member && !self.langs[f].on_self(call);
+                let weak = !caller.sure || member && !self.langs[f].on_self(call);
                 callers.push((f, call, weak));
             }
         }
@@ -514,7 +650,7 @@ impl<'a> Scanner<'a> {
             // By its place, or by its name: Python `send(id="state::get")`.
             let by_name = || {
                 (param.by_name && caller_lang == Lang::Python)
-                    .then(|| crate::lang::keyword_argument(caller, &name))
+                    .then(|| crate::lang::keyword_argument(caller, name))
                     .flatten()
             };
             let argument = param.at.and_then(|at| args.get(at + shift).copied());
@@ -565,7 +701,8 @@ impl<'a> Scanner<'a> {
             } else {
                 self.one_step(file, node, expression)
             };
-            for (caller_file, caller, argument, caller_weak) in steps {
+            self.scopes[file].step(steps.len());
+            for &(caller_file, caller, argument, caller_weak) in &*steps {
                 let weak = weak || caller_weak;
                 // A parameter that the caller's function changes before the call is not passed on.
                 let changed = argument.is_some_and(|a| {
@@ -747,15 +884,19 @@ impl<'a> Scanner<'a> {
         ids
     }
 
-    /// The calls that the request `asked` of the engine call `call` gives: one
+    /// The calls that the requests of the engine calls `calls` give: one
     /// for each id, on the line of the call or of the caller that gives the id
     /// or the request. A request that the scan does not know is a call with no
-    /// target. Each one with its place: two calls on one line can be equal.
-    fn engine_call(&self, file: usize, call: N<'a>, asked: Vec<Asked<'a>>) -> Vec<(Span, Call)> {
+    /// target. Each one with its place: two calls on one line can be equal. All the calls
+    /// of a helper are followed together, the ones with the fewest helpers first: so the
+    /// scan goes to the callers of a helper one time.
+    fn engine_calls(&self, calls: Vec<(usize, N<'a>, Vec<Asked<'a>>)>) -> Vec<(Span, Call)> {
         let mut found = Vec::new();
-        let mut seen = HashSet::new();
-        let mut todo = vec![(file, call, asked, 1)];
-        while let Some((file, call, asked, depth)) = todo.pop() {
+        let first = calls.into_iter();
+        let mut todo: VecDeque<_> = first
+            .map(|(file, call, asked)| (file, call, asked, 1))
+            .collect();
+        while let Some((file, call, asked, depth)) = todo.pop_front() {
             let with_id = asked.iter().any(|part| matches!(part, Asked::Id(_)));
             let not_known = |part| {
                 let (at, mut found) = self.call(file, call, None, Some(part));
@@ -777,25 +918,32 @@ impl<'a> Scanner<'a> {
                     Asked::Text | Asked::Nothing => continue,
                     Asked::Passed(name) => name,
                 };
-                if !seen.insert((span_of(file, call), name.start())) {
-                    continue;
-                }
-                let mut read = false;
                 // The name can be in a request of another function than the call.
-                if self.one_function(file, name, call) && depth <= HELPER_STEPS {
-                    for (file, caller, argument, _) in self.one_step(file, call, Some(name)) {
+                let helper = self.function_around(file, call);
+                let helper = helper.filter(|_| self.one_function(file, name, call));
+                let key = helper.map(|helper| self.passed_by(file, helper, name.text()));
+                let known = (key.as_ref()).and_then(|key| self.passed.borrow().get(key).copied());
+                let mut read = known.unwrap_or(false);
+                if let Some(key) = key.filter(|_| known.is_none() && depth <= HELPER_STEPS) {
+                    found.extend(self.kept_calls(file, call, name, 1));
+                    let steps = self.one_step(file, call, Some(name));
+                    self.scopes[file].step(steps.len());
+                    for &(file, caller, argument, _) in &*steps {
                         let asked = match argument {
-                            Some(argument) => self.langs[file].asked(&self.scopes[file], argument),
+                            Some(argument) => self.asked(file, argument),
                             None => vec![Asked::Unread(caller)],
                         };
                         // `response.send("text")` says nothing of a wrapper `send(request)`.
-                        let id = self.resolve(file, argument).0;
                         read |= asked.iter().any(|part| match part {
-                            Asked::Text => id.as_ref().is_none_or(|id| id.contains("::")),
+                            Asked::Text => {
+                                let id = self.resolve(file, argument).0;
+                                id.is_none_or(|id| id.contains("::"))
+                            }
                             part => !matches!(part, Asked::Nothing),
                         });
-                        todo.push((file, caller, asked, depth + 1));
+                        todo.push_back((file, caller, asked, depth + 1));
                     }
+                    self.passed.borrow_mut().insert(key, read);
                 }
                 if !read {
                     found.push(not_known(name));
@@ -803,6 +951,37 @@ impl<'a> Scanner<'a> {
             }
         }
         found
+    }
+
+    /// What finds the callers that give the parameter `name` of `helper`: many functions of a
+    /// built file have one short name, and each call of that name is one of all of them.
+    fn passed_by(&self, file: usize, helper: N, name: String) -> Passed {
+        let lang = self.langs[file];
+        let of_name = matches!(lang, Lang::JavaScript | Lang::Python);
+        let mut params = lang.params(helper).into_iter();
+        let param = params.find(|param| of_name && param.name == name);
+        match param {
+            Some(param) => Passed::Place {
+                lang,
+                keys: lang.definition_keys(helper, file, self.exported[file], &self.held),
+                at: param.at,
+                name: param.by_name.then_some(name),
+                omissible: param.omissible,
+            },
+            None => Passed::Name(span_of(file, helper), name),
+        }
+    }
+
+    /// What the argument `argument` gives as a request. Many wrappers of a built file have one
+    /// name, and each call of that name is one of all of them.
+    fn asked(&self, file: usize, argument: N<'a>) -> Vec<Asked<'a>> {
+        let id = (file, argument.node.id());
+        if let Some(known) = self.arguments.borrow().get(&id) {
+            return known.clone();
+        }
+        let asked = self.langs[file].asked(&self.scopes[file], argument);
+        self.arguments.borrow_mut().insert(id, asked.clone());
+        asked
     }
 
     /// The calls of the id `expression` of a request, into `found`: the id, or
@@ -826,8 +1005,16 @@ impl<'a> Scanner<'a> {
             Some(bound) => matches!(bound, Bound::Parameter(_)),
             None => true,
         };
-        let mut read = false;
-        if parameter && self.one_function(file, expression, call) {
+        let helper = self.function_around(file, call);
+        let helper = helper.filter(|_| parameter && self.one_function(file, expression, call));
+        // JavaScript and Python have one entry for each call: the first one gives the callers.
+        let once = matches!(lang, Lang::JavaScript | Lang::Python);
+        let written = || text(lang.unwrap(Some(expression)));
+        let key = helper.map(|helper| self.passed_by(file, helper, written()));
+        let known = (key.as_ref()).and_then(|key| self.passed_ids.borrow().get(key).copied());
+        let mut read = known.unwrap_or(false);
+        if let Some(key) = key.filter(|_| known.is_none()) {
+            found.extend(self.kept_calls(file, call, expression, HELPER_STEPS));
             for (file, caller, argument, weak) in self.helper_steps(file, call, Some(expression)) {
                 let (lang, scopes) = (self.langs[file], &self.scopes[file]);
                 // `iii.call({ .. })` is no call of a wrapper `call(id, input)`: it is read by itself.
@@ -844,15 +1031,55 @@ impl<'a> Scanner<'a> {
                 let target = argument.and_then(|a| self.resolve(file, Some(a)).0);
                 found.push(self.call(file, caller, target, argument));
             }
+            if once {
+                self.passed_ids.borrow_mut().insert(key, read);
+            }
         }
         if !read {
             found.push(self.call(file, call, None, Some(expression)));
         }
     }
 
+    /// The calls that the scan cannot follow, of the helper around `call` whose parameter
+    /// `name` gives the id or the request, and of `steps` helpers that call it with their own
+    /// parameter: the code keeps the helper as a value, as `send` of `requests.map(send)`.
+    fn kept_calls(&self, file: usize, call: N<'a>, name: N<'a>, steps: usize) -> Vec<(Span, Call)> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut todo = vec![(file, call, name, steps)];
+        while let Some((file, call, name, steps)) = todo.pop() {
+            let lang = self.langs[file];
+            let written = text(lang.unwrap(Some(name)));
+            let Some(helper) = self.function_around(file, call).filter(|helper| {
+                matches!(lang, Lang::JavaScript | Lang::Python)
+                    && lang.params(*helper).iter().any(|p| p.name == written)
+                    // `copy(from, to)` can give each of the two to `send(id)`.
+                    && seen.insert(self.passed_by(file, *helper, written.clone()))
+            }) else {
+                continue;
+            };
+            for key in lang.definition_keys(helper, file, self.exported[file], &self.held) {
+                if !self.kept_keys.borrow_mut().insert(key.clone()) {
+                    continue;
+                }
+                for (file, value) in self.kept_values(&key) {
+                    out.push(self.call(file, value, None, Some(value)));
+                }
+            }
+            if steps > 1 {
+                let callers = self.one_step(file, call, Some(name));
+                self.scopes[file].step(callers.len());
+                for &(file, caller, argument, _) in &*callers {
+                    todo.extend(argument.map(|argument| (file, caller, argument, steps - 1)));
+                }
+            }
+        }
+        out
+    }
+
     /// The two nodes are directly in the same function.
     fn one_function(&self, file: usize, a: N, b: N) -> bool {
-        let function = |node| enclosing_function(node, self.langs[file]).map(|f| span_of(file, f));
+        let function = |node| self.function_around(file, node).map(|f| span_of(file, f));
         function(a) == function(b)
     }
 
@@ -926,11 +1153,16 @@ impl<'a> Scanner<'a> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         let mut todo = roots.to_vec();
+        let mut visited = Visited::default();
         while let Some((file, node)) = todo.pop() {
             if !seen.insert(span_of(file, node)) {
                 continue;
             }
             out.push((file, node));
+            if matches!(self.langs[file], Lang::JavaScript | Lang::Python) {
+                self.follow(file, node, stop, &mut visited, &mut todo);
+                continue;
+            }
             let (names, held) = self.references(file, node, stop);
             todo.extend(held);
             for (name, arguments) in names {
@@ -949,60 +1181,45 @@ impl<'a> Scanner<'a> {
         out
     }
 
-    /// The innermost handler that holds the node, or None.
-    fn handler_around(&self, file: usize, node: N) -> Option<N<'a>> {
-        let mut around: Option<N<'a>> = None;
-        for &(s, h) in self.handlers.values().flatten() {
-            if s == file
-                && self.handler_spans.contains(&span_of(s, h))
-                && within(node, h)
-                && around.is_none_or(|a| within(h, a))
-            {
-                around = Some(h);
-            }
-        }
-        around
-    }
-
     fn owners(&self, file: usize, node: N) -> Vec<String> {
-        // A line in a handler runs with that handler, and not with a function whose
-        // reach has only a body around the handler, as the function that registers it.
-        let handler = self.handler_around(file, node);
-        let mut names: Vec<String> = self
-            .function_reach
-            .iter()
-            .filter(|(_, bodies)| {
-                bodies.iter().any(|&(s, body)| {
-                    s == file && within(node, body) && handler.is_none_or(|h| within(body, h))
-                })
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        names.sort();
+        let ran = self.bodies.ran(file, node);
+        self.scopes[file].step(1 + ran.ids.len());
         // A line can run at the start and in a function too, as the build of an adapter.
-        let root = self.roots[file];
-        let at_start = self
-            .start_reach
-            .iter()
-            .any(|&(s, body)| s == file && within(node, body) && !body.same(root));
-        if handler.is_none() && at_start {
-            return std::iter::once(START.to_string()).chain(names).collect();
+        let at_start = ran.start && !ran.in_handler;
+        if at_start || ran.ids.is_empty() && self.function_around(file, node).is_none() {
+            return std::iter::once(START.to_string()).chain(ran.ids).collect();
         }
-        if !names.is_empty() {
-            return names;
-        }
-        if enclosing_function(node, self.langs[file]).is_none() {
-            vec![START.to_string()]
-        } else {
-            vec![]
-        }
+        ran.ids.into_iter().collect()
     }
+}
+
+/// The only value of `values`, `Some(None)` for more than one.
+fn one_of(mut values: BTreeSet<Constant>) -> Option<Constant> {
+    let one = values.pop_first()?;
+    Some(one.filter(|_| values.is_empty()))
 }
 
 /// What a call names. A function of the library as a value names itself.
 fn callee(call: N) -> Option<N> {
     let is_name = call.is(&["identifier", "scoped_identifier"]);
     call.field("function").or(is_name.then_some(call))
+}
+
+/// The file has its own function that registers one: it can keep the handler.
+fn own_registration(lang: Lang, root: N) -> bool {
+    const NAMES: [&str; 6] = [
+        "register_function",
+        "registerFunction",
+        "RegisterFunction",
+        "RegisterFunctionTyped",
+        "fn",
+        "Fn",
+    ];
+    let mut functions = root.walk().filter(|node| node.is(lang.function_types()));
+    functions.any(|node| {
+        let name = lang.function_name(node);
+        name.is_some_and(|name| NAMES.contains(&name.as_str()))
+    })
 }
 
 /// A registration at `call` whose id the scan cannot read.
@@ -1013,6 +1230,12 @@ fn unread_id(file: &str, call: N) -> Unread {
         id: None,
         why: "the scan cannot read its id".to_string(),
     }
+}
+
+/// The node is in the tests of the worker. Only Rust has them in the code of the worker, and
+/// to go up from each node of a large file is slow.
+fn in_tests(lang: Lang, node: N) -> bool {
+    lang == Lang::Rust && in_test_code(node)
 }
 
 /// A text of at most 80 characters, for a message.
@@ -1042,6 +1265,7 @@ pub(crate) fn scan(
     bindings: Option<&Bindings>,
     worker: Option<&str>,
     modules: &BTreeSet<PathBuf>,
+    most_steps: usize,
 ) -> Result<Scan> {
     let mut files = sources(folder)?;
     if files.is_empty() {
@@ -1062,11 +1286,81 @@ pub(crate) fn scan(
         crate_of.extend(std::iter::repeat_n(index + 1, read.len()));
         files.extend(read);
     }
-    let files = files;
-    let mut s = Scanner::new(&files);
+    let packages = Rc::new(Packages::new(files.iter().zip(&crate_of).map(
+        |(file, package)| match package.checked_sub(1) {
+            Some(dependency) => (&*dependencies[dependency].folder, file),
+            None => (folder, file),
+        },
+    )));
+    let worker = Worker {
+        folder,
+        own,
+        crate_of,
+        dependencies,
+        refused,
+        bindings,
+        name: worker,
+        modules,
+        packages,
+    };
+    let mut left_out: Vec<LeftOut> = Vec::new();
+    let mut most = most_steps;
+    for runs in 1.. {
+        let steps = match scan_files(&worker, &files, &left_out, most)? {
+            Ok(scan) => return Ok(scan),
+            Err(steps) => steps,
+        };
+        let over = left_out::too_large(&steps, &left_out, most_steps, runs);
+        if over.is_empty() {
+            most = usize::MAX; // no code is left to leave out
+        }
+        for file in over {
+            left_out.push(LeftOut::of(file, &mut files[file])?);
+        }
+    }
+    unreachable!("each scan leaves out a file, and the last one has no limit")
+}
+
+/// A worker that the scan reads.
+struct Worker<'w> {
+    folder: &'w Path,
+    /// The number of files in the folder. The ones of the path dependencies are after them.
+    own: usize,
+    crate_of: Vec<usize>,
+    dependencies: Vec<crate::deps::Dependency>,
+    refused: Vec<crate::deps::Refused>,
+    bindings: Option<&'w Bindings>,
+    name: Option<&'w str>,
+    modules: &'w BTreeSet<PathBuf>,
+    packages: Rc<Packages>,
+}
+
+/// What the files of a worker say, or the work on each file when it is too much.
+fn scan_files(
+    worker: &Worker,
+    files: &[Source],
+    left_out: &[LeftOut],
+    most_steps: usize,
+) -> Result<std::result::Result<Scan, Vec<usize>>> {
+    let Worker {
+        folder,
+        own,
+        crate_of,
+        dependencies,
+        refused,
+        bindings,
+        name: worker,
+        modules,
+        packages,
+    } = worker;
+    let (own, bindings, worker) = (*own, *bindings, *worker);
+    let mut s = Scanner::new(files, most_steps);
+    for scopes in &s.scopes {
+        scopes.tell_packages(packages);
+    }
     s.constants = vec![HashMap::new(); dependencies.len() + 1];
-    s.crate_of = crate_of;
-    s.sees = crate_sees(folder, &dependencies);
+    s.crate_of = crate_of.clone();
+    s.sees = crate_sees(folder, dependencies);
     // The constants with two values or more: the scan keeps one of them.
     let mut ambiguous = HashSet::new();
 
@@ -1083,6 +1377,9 @@ pub(crate) fn scan(
                 s.modules.insert(name.text());
             }
         }
+    }
+    if let Some(over) = s.over() {
+        return Ok(Err(over));
     }
     // A Rust worker with a lib and a bin: `main.rs` names the lib by its crate name, as `iii_state::boot::start`.
     let crate_names = |cargo: &Path| -> Result<Vec<String>> {
@@ -1104,7 +1401,7 @@ pub(crate) fn scan(
     let mut manifests = BTreeSet::new();
     for file in files[..own].iter().filter(|file| file.lang() == Lang::Rust) {
         let mut dir = folder.join(&file.name);
-        while dir.pop() && dir.starts_with(folder) && dir != folder {
+        while dir.pop() && dir.starts_with(folder) && dir != *folder {
             manifests.insert(dir.join("Cargo.toml"));
         }
     }
@@ -1114,7 +1411,7 @@ pub(crate) fn scan(
         }
     }
     // A path dependency, by the names that the code calls it: `iii_console_ui::register(..)`.
-    for dependency in &dependencies {
+    for dependency in dependencies {
         s.modules.extend(dependency.names.iter().cloned());
     }
     for (index, dependency) in dependencies.iter().enumerate() {
@@ -1124,7 +1421,7 @@ pub(crate) fn scan(
     }
     let rust: Vec<At> = s.rust_files().collect();
     s.shapes.renames = Renames::new(&rust, &s.modules);
-    s.places = Some(Places::new(&files, &s.roots, &s.crate_of, modules));
+    s.places = Some(Places::new(files, &s.roots, &s.crate_of, modules));
     // What lets an object hold a free function: the keys of the definitions need it.
     // The SDK gets the handler of a registration: no object of the worker holds it. Not
     // when the worker has its own `register_function` or `fn` (it can keep the handler),
@@ -1135,23 +1432,8 @@ pub(crate) fn scan(
         .enumerate()
         .map(|(file, &root)| s.langs[file].registrations(root))
         .collect();
-    let own_registration = s.roots.iter().enumerate().any(|(file, &root)| {
-        let lang = s.langs[file];
-        root.walk().any(|node| {
-            node.is(lang.function_types())
-                && lang.function_name(node).is_some_and(|name| {
-                    [
-                        "register_function",
-                        "registerFunction",
-                        "RegisterFunction",
-                        "RegisterFunctionTyped",
-                        "fn",
-                        "Fn",
-                    ]
-                    .contains(&name.as_str())
-                })
-        })
-    });
+    let own = |(file, &root): (usize, &N)| own_registration(s.langs[file], root);
+    let own_registration = s.roots.iter().enumerate().any(own);
     if !own_registration {
         for (file, sites) in all_sites.iter().enumerate() {
             let lang = s.langs[file];
@@ -1180,6 +1462,9 @@ pub(crate) fn scan(
             s.held.dynamic |= crate::lang::python_imports(root, &mut s.held.imported);
         }
     }
+    let scopes: Vec<_> = s.langs.iter().copied().zip(&s.scopes).collect();
+    let members = Rc::new(Lang::members(&scopes, &s.shapes));
+    s.scopes.iter().for_each(|scopes| scopes.tell(&members));
     s.exported = (0..files.len())
         .map(|file| s.langs[file].exported(s.roots[file], s.name(file), &s.held))
         .collect();
@@ -1209,17 +1494,14 @@ pub(crate) fn scan(
             }
         }
         for node in root.walk() {
-            if node.is(lang.function_types()) && !in_test_code(node) {
+            if node.is(lang.function_types()) && !in_tests(lang, node) {
                 for key in lang.definition_keys(node, file, s.exported[file], &s.held) {
                     s.definitions.entry(key).or_default().push((file, node));
                 }
             }
             // A call in a Rust `mod tests` is not a caller of a helper.
-            if node.is(lang.call_types()) && !in_test_code(node) {
-                for (key, sure) in lang.callee_keys(node, file, &s.shapes) {
-                    let calls = s.calls_by_key.entry(key).or_default();
-                    calls.push((file, node, sure));
-                }
+            if node.is(lang.call_types()) && !in_tests(lang, node) {
+                s.add_caller(file, node);
             }
         }
     }
@@ -1244,7 +1526,7 @@ pub(crate) fn scan(
         } in std::mem::take(&mut all_sites[file])
         {
             // A registration in a Rust `mod tests` is not one of the worker.
-            if in_test_code(call) {
+            if in_tests(s.langs[file], call) {
                 continue;
             }
             let mut function_id = match &id_of {
@@ -1404,7 +1686,7 @@ pub(crate) fn scan(
     }
     for (file, calls) in bound.iter_mut().enumerate() {
         // A call in a Rust `mod tests` is not one of the worker.
-        calls.retain(|(call, _)| !in_test_code(*call));
+        calls.retain(|(call, _)| !in_tests(s.langs[file], *call));
         for (call, _) in calls {
             let function = callee(*call)
                 .ok_or_else(|| anyhow!("a call through a binding without a function"))?;
@@ -1413,6 +1695,10 @@ pub(crate) fn scan(
                 s.bound_names.insert(span_of(file, function));
             }
         }
+    }
+
+    if let Some(over) = s.over() {
+        return Ok(Err(over));
     }
 
     // A function reaches its handler, and every local function the handler names. The
@@ -1458,15 +1744,22 @@ pub(crate) fn scan(
     };
     let start_stop = |file: usize, node: N| is_handler(file, node) || top_level(file, node);
     let start_reach = s.reach(&start_roots, &start_stop);
+    // The top of a file is no body: a line there with no function around it is the start's.
+    let start_reach: Vec<At> = (start_reach.into_iter())
+        .filter(|&(file, node)| !node.same(s.roots[file]))
+        .collect();
+    if let Some(over) = s.over() {
+        return Ok(Err(over));
+    }
+    s.bodies = Bodies::new(&function_reach, &start_reach, &s.handler_spans);
     s.function_reach = function_reach;
-    s.start_reach = start_reach;
 
     // A function whose reach holds no function of the worker: its handler is code that
     // the scan does not read, as `other_crate::handle`. A closure is code of the worker.
     for (id, handlers) in &s.handlers {
         let code = s.function_reach[id].iter().any(|&(file, node)| {
             let kinds = s.langs[file].function_types();
-            let is_code = |inner: N| inner.is(kinds) && !in_test_code(inner);
+            let is_code = |inner: N| inner.is(kinds) && !in_tests(s.langs[file], inner);
             node.is(kinds) || node.walk().any(is_code)
         });
         if code {
@@ -1563,27 +1856,40 @@ pub(crate) fn scan(
             });
         }
     }
+    unread.extend(s.unread_of(left_out));
     unread.sort_by(|a, b| (&a.file, a.line, &a.id).cmp(&(&b.file, b.line, &b.id)));
     unread.dedup();
 
     let mut found = Vec::new();
     let mut seen = HashSet::new();
+    let (mut once, mut others) = (Vec::new(), Vec::new());
     for file in 0..s.roots.len() {
         let lang = s.langs[file];
-        for (call, asked) in lang.engine_calls(&s.scopes[file]) {
-            if in_test_code(call) {
-                continue;
-            }
-            let calls = s.engine_call(file, call, asked);
-            // `client.call(r)` can be a call of the client and of a wrapper `call`: one entry.
-            let twice = matches!(lang, Lang::JavaScript | Lang::Python);
-            for (at, call) in calls {
-                if !twice || seen.insert((at, call.clone())) {
-                    found.push(call);
-                }
-            }
-        }
-        for (call, target) in &bound[file] {
+        let calls = match lang {
+            Lang::JavaScript | Lang::Python => &mut once,
+            Lang::Go | Lang::Rust => &mut others,
+        };
+        let engine_calls = lang.engine_calls(&s.scopes[file]).into_iter();
+        let in_worker = engine_calls.filter(|(call, _)| !in_tests(lang, *call));
+        calls.extend(in_worker.map(|(call, asked)| (file, call, asked)));
+    }
+    // `client.call(r)` can be a call of the client and of a wrapper `call`: one entry.
+    let mut once = s.engine_calls(once);
+    once.retain(|call| seen.insert(call.clone()));
+    // All of a call: the scan finds the calls of one line in an order that can change.
+    once.sort_by(|(at, a), (bt, b)| {
+        (at, &a.target, &a.how, &a.text, &a.functions).cmp(&(
+            bt,
+            &b.target,
+            &b.how,
+            &b.text,
+            &b.functions,
+        ))
+    });
+    found.extend(once.into_iter().map(|(_, call)| call));
+    found.extend(s.engine_calls(others).into_iter().map(|(_, call)| call));
+    for (file, calls) in bound.iter().enumerate() {
+        for (call, target) in calls {
             found.push(Call {
                 file: s.name(file).to_string(),
                 line: call.first_line(),
@@ -1594,6 +1900,7 @@ pub(crate) fn scan(
             });
         }
     }
+    found.extend(left_out::calls(left_out));
     // In the order of the source. The sort is stable, as Python's.
     found.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
 
@@ -1617,7 +1924,7 @@ pub(crate) fn scan(
     for (file, &root) in s.roots.iter().enumerate() {
         let lang = s.langs[file];
         for (marked, effect_type) in lang.markers(root) {
-            if in_test_code(marked) {
+            if in_tests(lang, marked) {
                 continue;
             }
             let written = squeeze(&effect_type.text());
@@ -1681,7 +1988,7 @@ pub(crate) fn scan(
                 continue;
             }
             let args = lang.call_args(node);
-            if args.len() < 2 || in_test_code(node) {
+            if args.len() < 2 || in_tests(lang, node) {
                 continue;
             }
             let first = lang.unwrap(Some(args[0])).ok_or_else(|| {
@@ -1739,7 +2046,10 @@ pub(crate) fn scan(
         })
         .collect();
 
-    Ok(Scan {
+    if let Some(over) = s.over() {
+        return Ok(Err(over));
+    }
+    Ok(Ok(Scan {
         calls: found,
         types,
         functions,
@@ -1747,7 +2057,8 @@ pub(crate) fn scan(
         private,
         laws,
         inferred: inferred_ids,
-        schemas: Modules::new(&files).schemas(&sites),
+        schemas: Modules::new(files).schemas(&sites),
         unread,
-    })
+        left_out: left_out::names(left_out),
+    }))
 }

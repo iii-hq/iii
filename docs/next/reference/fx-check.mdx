@@ -292,16 +292,25 @@ function: its types, its calls, and its grade.
 - A call in these languages whose request the scan does not know is an `unknown` item of the
   function: a name with a second value; code that writes `function_id` or a computed key of the
   request, or that gets the request (`route(request)`); a request of an `export`, an import, a field
-  (`this.request`), or the result of a call; a parameter that no caller gives. `{ ...base, payload }`
-  has the id of `base`. A spread after `function_id` that the scan cannot read adds an `unknown`
-  item to the call of that id, and a `Call` type of the call does not take it away: write
-  `function_id` after the spread. The scan does not see a change of the request in another Python
-  module: see [Limits of the detection](./fx-known-limits#limits-of-the-detection).
+  (`this.request`), or the result of a call; a parameter that no caller gives; a helper that the code
+  keeps as a value (`requests.map(send)`). `{ ...base, payload }` has the id of `base`. A spread
+  after `function_id` that the scan cannot read adds an `unknown` item to the call of that id, and a
+  `Call` type of the call does not take it away: write `function_id` after the spread. The scan does
+  not see a change of the request in another Python module: see
+  [Limits of the detection](./fx-known-limits#limits-of-the-detection).
 - JavaScript, TypeScript, and Python: the name of an id is its nearest declaration. A constant with
   the same name in another function is not the id.
   An imported name is the constant at the top of the file that the import names: `./ids.js`,
-  `@/lib/ids`, `.ids`, `app.ids`. When that file does not declare it as a fixed text (it exports the
-  name of another file), or the import is of a package, the call is an `unknown` item.
+  `@/lib/ids`, `.ids`, `app.ids`, or of the file that this one takes the name from:
+  `export * from './ids.js'`. When it is not a fixed text there, or the import is of a package, the
+  call is an `unknown` item.
+- JavaScript, TypeScript, and Python: the scan follows a function under each name that the code
+  gives it: `store.put = save`, `{ put: store.save }`, `const { save: put } = require('./store')`,
+  `export { save as put }`, `put = client.save || noop`, `put = getattr(client, "save")`. The forms
+  that it does not follow are in [Limits of the detection](./fx-known-limits#limits-of-the-detection).
+- JavaScript, TypeScript, and Python: when the files need more than 100 million steps, the scan
+  does not read the ones that need the most, and a warning names each file. Each function with a
+  handler in the language of such a file is `unknown`, and the start has an `unknown` item.
 - The id of a Rust registration can also be a `format!` of fixed texts, constants, and one
   parameter of its function, as a helper's id: `format!("{worker}::configuration-id")`, with
   `{name}`, `{}`, `{0}`, or `name = value`, and no spec (`{w:?}`). The caller's call is the handler
@@ -380,8 +389,14 @@ function: its types, its calls, and its grade.
 `<why>` is `src/store.rs:320 did not run`, `src/lazy.rs is not in the coverage`,
 `no case calls it (src/store.rs:320 did not run)`, `no case calls it`, or
 `the run measured no coverage of it`. Here a line ran when a case of the function, or the start, ran
-it: a line of code that only the case of another function ran did not run. A line that ran in part
-ran. A line with no code (blank, a comment, or only closing brackets such as `})`) is not counted.
+it: a line of code that only the case of another function ran did not run. The engine refuses each
+case of a private function. So for one that states no effect and no call, the lines that it ran in the
+cases of the functions that call it count too: when its whole handler ran in such cases, and each
+thing of their steps has a type or a caller. They do not count when it also ran in the case of a
+function that does not call it. The start can run a line of the handler, such as the registration of a
+function by its name. That is no run of it: then a line that no other function has must run in the
+case of a function that calls it. A line that ran in part ran. A line with no code (blank, a comment,
+or only closing brackets such as `})`) is not counted.
 The line is in the code that the fewest functions reach: the function's own code before a helper
 that many functions share.
 
@@ -471,6 +486,13 @@ git merge can make such a file.
   `Cargo.toml`, `Cargo.lock`, `go.mod`, `go.sum`, `go.work`, `package.json`, `package-lock.json`,
   `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, `bun.lockb`, `pyproject.toml`,
   `requirements.txt`, `setup.cfg`, `Pipfile`, `Pipfile.lock`, `uv.lock`, `poetry.lock`, `pdm.lock`.
+- Each setting that can give a JavaScript or Python file the name of a package, in a folder of the
+  code and in each folder above it up to the worker folder: `package.json`, `tsconfig*.json`,
+  `jsconfig*.json`, `deno*.json`, `import*.json`, `pnpm-workspace.yaml`, `.babelrc*`, a code or JSON
+  file with `.config.` in its name, `pyproject.toml`, `setup.cfg`, and `setup.py`. The scan opens a
+  regular file of at most 1 MiB whose real path is in the worker folder. When there is another one,
+  it takes no module for a package. With no `package.json`, only the modules of Node are packages
+  of the JavaScript code.
 - The `setup` file of each [fixture](#fixtures) of `cases.json`.
 - Each path dependency of a Rust worker, and each path dependency of those in turn: its code and its
   `Cargo.toml`, not its lockfile. The check reads `dependencies`, `build-dependencies`, and the
@@ -501,9 +523,9 @@ git merge can make such a file.
 - A key is the path from the worker folder, with `/`: `../crates/worker-paths/src/lib.rs`. The keys
   are in the order of their path parts.
 - Each local dependency of a Go, JavaScript, or Python worker that the scan reads (see
-  [The functions of the source](#the-functions-of-the-source)): its code that the scan reads and its
-  manifest (`go.mod`, `package.json`, `pyproject.toml`, `setup.py`, `setup.cfg`). One that the scan
-  cannot read is a warning, `<manifest>:<line>: <what> is a local dependency that the scan does not
+  [The functions of the source](#the-functions-of-the-source)): its code that the scan reads, its
+  settings, and its manifest (`go.mod`, `package.json`, `pyproject.toml`, `setup.py`, `setup.cfg`).
+  One that the scan cannot read is a warning, `<manifest>:<line>: <what> is a local dependency that the scan does not
   read: <why>.`
 - A path dependency on a package of the library [`worker-clients`](#the-library-worker-clients) is
   not in `source` and gives no warning, in each language. A package of the library is a folder whose
@@ -554,9 +576,9 @@ What a step sees belongs to the function of its case, with these rules:
 
 | Step                                                                                                    | Where it goes                                                                                      |
 | ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| The engine refused the call of the case: `FORBIDDEN` for a private function, so its handler did not run | The start of the worker, not the function. `interface.json` does not list the start. A type of the start or of the function can explain what it saw, each step by itself. A warning names each thing. The check reads the refusal in the record of the engine, not in the answer: when the worker gets the call and answers `FORBIDDEN`, the step belongs to the function, as in each other case. When the engine refused each case of a function, the function is at most `declared`, unless the case of another function proves it: the code of that function calls it, a line ran in its handler and in each local function that the handler names, and each thing of the step has a type or a caller. A handler that two functions have is no proof. These leave it `declared`, and the warning gives the reason: a run in the step of a function whose code does not call it, as through an observer of the worker, after the answer or in a loop; and a handler whose lines in the registration all ran at the start, such as a handler on one line that the start calls, a Python `lambda`, or the name of a function. A write of the function in a place that only a type of the other function names has no ERROR. |
+| The engine refused the call of the case: `FORBIDDEN` for a private function, so its handler did not run | The start of the worker, not the function. `interface.json` does not list the start. A type of the start or of the function can explain what it saw, each step by itself. A warning names each thing. The check reads the refusal in the record of the engine, not in the answer: when the worker gets the call and answers `FORBIDDEN`, the step belongs to the function, as in each other case. When the engine refused each case of a function, the function is at most `declared`, unless the case of another function proves it: the code of that function calls it, a line ran in its handler and in each local function that the handler names, and each thing of the step has a type or a caller. A handler that two functions have is no proof. For the case of a function of another worker, the functions that call it are the ones that an observer of that function calls, and what they call. These leave it `declared`, and the warning gives the reason: a run in the step of a function whose code does not call it, as through an observer of the worker, after the answer or in a loop; and a handler whose lines in the registration all ran at the start, such as a handler on one line that the start calls, a Python `lambda`, or the name of a function. The same for a private function with no effect type and no call, and its proof needs one thing more: each of its lines that ran also ran in the case, which passes, of a function that calls it, in a step with no effect. In a step with an effect that a type of another function states, the run cannot tell which of the two had it. With no case of its own, it is at most `declared`, with a warning. When no such case runs its handler, or when it also ran in the step of a function whose code does not call it, nothing says what its code does, and it is `unknown` (see [The functions of the source](#the-functions-of-the-source)). A write of the function in a place that only a type of the other function names has no ERROR. |
 | The call of the case fails, or gives no answer in 20 s | The function, as in each other case. When each case of the function fails, it is at most `declared`: a call that fails can stop before the function does what it does. When another case passes, the function can be `confirmed`. In both forms, a warning names the first case that failed and the code of its error, when the function has no other reason for `declared`. A case with no answer always has a warning. For a case with mocks, only the run with the mocks says if it passes. A line of the function that ran only in a run without the mocks that failed gives a warning, which names the line and the case. When no effect type and no call says what the function does, it is then at most `declared`. When the case calls a function of another worker, the case counts for each function that an observer of that function calls, when it passes and when it fails. A function with no such case is at most `declared`, with a warning. |
-| The call of an observer to a function fails | The function that the observer calls is at most `declared`, also when other calls of the observer pass, and also in the run of a case without its mocks. A warning gives the reason, when the function has no other one for `declared`. The same when the engine no longer has the observer at the end of the run, or has a new one with its id: the check cannot see how its calls ended. |
+| The call of an observer to a function fails | The function that the observer calls is at most `declared`, also when other calls of the observer pass, and also in the run of a case without its mocks. The same for a private function that it calls, when the two ran in one case. A warning gives the reason, when the function has no other one for `declared`. The same when the engine no longer has the observer at the end of the run, or has a new one with its id: the check cannot see how its calls ended. |
 | A call that has another function of the worker as its `caller.function_id`                              | Also that function. The function of the case keeps the call. The copy does not stop the ERROR of a line that did not run. |
 | A call with no `caller.function_id`                                                                     | The function of the case, or the start.                                                            |
 
@@ -1212,7 +1234,8 @@ What the check does with a table that the database saw, and with a type on a tab
     line of the type ran in it, and the database saw the same access. The check must explain each
     statement of the case. A case with mocks counts only in its run with them.
   - When the private function has no type on a table that the database saw, a warning names the private
-    function and the table. The grades stay.
+    function and the table. The grades stay, but a private function that states no effect and no call
+    is at most `declared` then.
 - A read of `pg_catalog` or `information_schema` needs no type: a driver reads them when it connects.
 - What the worker does when it starts is an effect of the start, as a file is, and needs its type there.
 - The name in a type is the name in SQL, with its schema when it is not `public`: `orders`,
@@ -1463,7 +1486,7 @@ panic, and a failure before the first log remove the check's folder.
 | A function that the code calls through a value that the handler does not name: a variable (`let f = ctx.save; f(x)`), a map of handlers, a member of an object (`ctx.save(x)` with `{ save: saveFile }` in JavaScript, Python, Go)                                                  | The scan does not follow the call: the function that it calls is not code of the function that calls it, and there is no ERROR. A function with no item whose own lines all ran is `confirmed`. The called function is code of the start when the start names it as a value (Rust: an argument, a field, `let`, an assignment, a part of an array or of a tuple, the value of a `match`, an `if` or a block). A Rust call through a field in parentheses, `(ctx.save)(x)`, is an ERROR (see [The functions of the source](#the-functions-of-the-source)).                                              |
 | An operation with no type (a file, a connection, a process) on a line that did not run, in a function with an item, in a worker that states effect types                                                                                                                            | The check does not see it, and the function stays `declared`. A case that runs the line sees it: an ERROR. A sealed run refuses what the types do not name.                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | An id that passes through more than 8 helpers                                                                                                                                                                                                                                       | The scan cannot read it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| An engine call in a Rust macro (`tokio::try_join!(iii.call(..))`), or by a method of the client that the code keeps as a value (`requests.map(iii.call)`, `this.send = iii.call`, `getattr(iii, "call")` in JavaScript or Python)                                                   | The scan does not find the call: it is not an item. The VM run records it when its line runs.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| An engine call in a Rust macro (`tokio::try_join!(iii.call(..))`), or by a method of the client that the code gives to other code (`requests.map(iii.call)` in JavaScript or Python)                                                                                                | The scan does not find the call: it is not an item. The VM run records it when its line runs.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | A name of another crate (`use other_crate::handle`) that a local function also has                                                                                                                                                                                                  | The scan finds a function by its name: the code is the local function.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | A line that ran in part, as `if rare { write(..) }` on one line                                                                                                                                                                                                                     | It counts as a line that ran: for `confirmed`, and for the ERRORs of [The functions of the source](#the-functions-of-the-source).                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | An effect on a table of a host with no fixture: `Read<Orders>`, `Write<Orders>`, `Delete<Orders>`                                                                                                                                                                                   | The run sees a connection to the host and the port, and not the SQL in it: a read and a write look the same. The function is at most `declared`, and `not_seen` says why (see [Result](#result)). With a [fixture](#fixtures), the check sees the table.                                                                                                                                                                                                                                                                                                                                               |
