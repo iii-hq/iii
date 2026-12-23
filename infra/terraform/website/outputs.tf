@@ -44,7 +44,7 @@ output "github_tf_plan_role_arn" {
 }
 
 output "github_tf_apply_role_arn" {
-  description = "Admin IAM role ARN assumed by the tf-apply GitHub Actions workflow on push to main — set as repo-level GitHub secret AWS_TF_APPLY_ROLE_ARN"
+  description = "IAM role ARN assumed by the tf-apply GitHub Actions workflow on push to main — set as repo-level GitHub secret AWS_TF_APPLY_ROLE_ARN"
   value       = aws_iam_role.github_tf_apply.arn
 }
 

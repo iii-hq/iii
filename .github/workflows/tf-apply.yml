@@ -6,12 +6,8 @@ on:
     paths:
       - 'infra/terraform/website/**'
       - '.github/workflows/tf-apply.yml'
+  # No ref input: only what is on main is applied.
   workflow_dispatch:
-    inputs:
-      ref:
-        description: 'Git ref to apply (default: current default branch)'
-        required: false
-        type: string
 
 concurrency:
   group: tf-apply-website
@@ -34,8 +30,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref || github.ref }}
 
       - uses: hashicorp/setup-terraform@v3
         with:
@@ -52,14 +46,33 @@ jobs:
         working-directory: infra/terraform/website
         run: terraform init -input=false
 
-      - name: Terraform apply
-        id: apply
+      - name: Terraform plan
         working-directory: infra/terraform/website
         env:
           TF_VAR_alarm_email: ${{ secrets.ALARM_EMAIL }}
+        run: terraform plan -input=false -no-color -out=tfplan
+
+      # This role cannot write IAM (infra/terraform/website/iam_github_policies.tf).
+      # Stop here rather than fail halfway through an apply.
+      - name: Refuse IAM changes
+        working-directory: infra/terraform/website
+        run: |
+          iam=$(terraform show -json tfplan | jq -r '
+            .resource_changes[]?
+            | select(.mode == "managed" and (.type | startswith("aws_iam_")))
+            | select(.change.actions | any(. != "no-op" and . != "read"))
+            | .address')
+          if [ -n "$iam" ]; then
+            echo "::error::A person with administrator access must apply these first, see infra/terraform/website/GITHUB_ACCESS.md: ${iam//$'\n'/, }"
+            exit 1
+          fi
+
+      - name: Terraform apply
+        id: apply
+        working-directory: infra/terraform/website
         run: |
           set -o pipefail
-          terraform apply -input=false -auto-approve -no-color 2>&1 | tee apply.txt
+          terraform apply -input=false -no-color tfplan 2>&1 | tee apply.txt
           {
             echo 'apply<<TF_APPLY_EOF'
             tail -c 60000 apply.txt
@@ -70,15 +83,11 @@ jobs:
         if: always()
         env:
           APPLY: ${{ steps.apply.outputs.apply }}
-          # Via env, not inline ${{ }}: inputs.ref is free text and would be
-          # expanded into the script body as code (template injection).
-          REF: ${{ inputs.ref || github.ref }}
         run: |
           {
             echo "## terraform apply — \`infra/terraform/website\`"
             echo
             echo "- Commit: \`${{ github.sha }}\`"
-            echo "- Ref: \`${REF}\`"
             echo
             echo '<details><summary>Apply output</summary>'
             echo
