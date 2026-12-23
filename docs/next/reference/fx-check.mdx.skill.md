@@ -2260,6 +2260,9 @@ store::on-secret  ────────────────────�
 
 - `function` mocks for the whole run, also when no case runs: see [Mocks of a run](#mocks-of-a-run).
 - An `http` mock listener that receives a TLS handshake records the request as TLS and closes it.
+- Only `GET` and `POST` have HTTP effect types. When an `http` mock records another method, the check
+  reports an ERROR and grades the function `unknown`. `Delete` describes a resource deletion and
+  `Connect` describes a connection. Neither covers a request whose method the mock records.
 - An HTTP request that no mock answers gets no response: the listener closes the connection, as for
   a refused connection.
 - A `tcp` mock answers when the bytes received start with its `request` and no mock before it in the

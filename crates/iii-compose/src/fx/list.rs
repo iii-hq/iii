@@ -1449,7 +1449,12 @@ pub fn build_list(runs: &Runs) -> (Obj, Vec<Fault>, Vec<String>) {
             };
             item.insert("type".into(), Json::Null);
             item.insert("evidence".into(), "seen".into());
-            item.insert("error".into(), "no type on a line that ran".into());
+            let reason = if thing.unsupported_http_method() {
+                "no effect type for this HTTP method"
+            } else {
+                "no type on a line that ran"
+            };
+            item.insert("error".into(), reason.into());
             effects.push(Json::Object(item));
             let of_command = is_start
                 && matches!(thing, Thing::File { path, .. } | Thing::Folder { path }
@@ -1471,10 +1476,7 @@ pub fn build_list(runs: &Runs) -> (Obj, Vec<Fault>, Vec<String>) {
                 None if of_fault => FAILED_CONNECTION.into(),
                 None => String::new(),
             };
-            let text = format!(
-                "{function_id}: {}: seen, no type on a line that ran{hint}",
-                thing.text()
-            );
+            let text = format!("{function_id}: {}: seen, {reason}{hint}", thing.text());
             let text = in_run(text, runs.untyped_in(function_id, seen));
             errors.push(Fault::of(text, std::slice::from_ref(function_id)));
         }
@@ -2196,6 +2198,47 @@ mod tests {
             ]
         );
         assert!(!called(&list, &catalog, &plan.files, &IndexMap::new()).contains("b::k"));
+    }
+
+    #[test]
+    fn an_unsupported_http_method_has_no_effect_type() {
+        let plan = Plan {
+            handlers: Some(Default::default()),
+            ..Plan::default()
+        };
+        let unsupported = "no effect type for this HTTP method";
+        let missing = "no type on a line that ran";
+        for (method, reason) in [
+            ("PUT", unsupported),
+            ("PATCH", unsupported),
+            ("DELETE", unsupported),
+            ("HEAD", unsupported),
+            ("OPTIONS", unsupported),
+            ("CONNECT", unsupported),
+            ("CUSTOM", unsupported),
+            ("GET", missing),
+            ("POST", missing),
+        ] {
+            let mut run = RunResult::default();
+            run.catalog.insert("w::f".into(), Obj::new().into());
+            let request = Thing::Http {
+                host: "carrier.mock".into(),
+                port: 8080,
+                method: method.into(),
+            };
+            let function = run.functions.entry("w::f".into()).or_default();
+            function.seen.insert(request, vec![]);
+            let (list, errors, _) = build_list(&plan, &run);
+            let expected = format!("w::f: {method} carrier.mock:8080: seen, {reason}");
+            assert_eq!(errors_of(&errors, "w::f"), [expected.as_str()]);
+            let data = list["functions"]
+                .get("w::f")
+                .and_then(Json::as_obj)
+                .expect("w::f");
+            assert_eq!(effects_of(data)[0].get("error"), Some(&Json::from(reason)));
+            let own = own_of(&list, &run.catalog, &errors);
+            assert_eq!(own["w::f"], (Json::from("unknown"), vec![]));
+        }
     }
 
     #[test]

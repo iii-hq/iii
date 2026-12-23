@@ -165,6 +165,14 @@ impl Thing {
         }
     }
 
+    /// Only Get and Post name HTTP methods. Delete and Connect have other meanings.
+    pub(super) fn unsupported_http_method(&self) -> bool {
+        let Self::Http { method, .. } = self else {
+            return false;
+        };
+        !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("POST")
+    }
+
     /// The thing in a line of an error.
     pub fn text(&self) -> String {
         match self {
@@ -386,7 +394,9 @@ pub fn covers(effect: Option<&Obj>, seen: &Thing) -> bool {
     match seen {
         // A mock sees the method: only the type of that method explains it.
         Thing::Http { host, port, method } => {
-            at(host, *port) && kind == Some(method.to_lowercase().as_str())
+            !seen.unsupported_http_method()
+                && at(host, *port)
+                && kind == Some(method.to_lowercase().as_str())
         }
         // A table is on the host of its store. Over TCP a read and a write look the same:
         // see `not_seen`.
@@ -900,13 +910,25 @@ mod tests {
     fn an_http_request_needs_the_type_of_its_method() {
         let post = obj(r#"{"kind": "post", "host": "carrier.mock", "port": 8080}"#);
         let get = obj(r#"{"kind": "get", "host": "carrier.mock", "port": 8080}"#);
-        let seen = Thing::Http {
+        let request = |method: &str| Thing::Http {
             host: "carrier.mock".into(),
             port: 8080,
-            method: "POST".into(),
+            method: method.into(),
         };
-        assert!(covers(Some(&post), &seen));
-        assert!(!covers(Some(&get), &seen));
+        assert!(covers(Some(&post), &request("POST")));
+        assert!(covers(Some(&get), &request("GET")));
+        assert!(covers(Some(&get), &request("get")));
+        assert!(!covers(Some(&get), &request("POST")));
+
+        let delete =
+            obj(r#"{"kind": "delete", "table": "orders", "host": "carrier.mock", "port": 8080}"#);
+        assert!(covers(Some(&delete), &external("carrier.mock", 8080)));
+        assert!(!covers(Some(&delete), &request("DELETE")));
+        assert!(!covers(Some(&delete), &request("delete")));
+
+        let connect = obj(r#"{"kind": "connect", "host": "carrier.mock", "port": 8080}"#);
+        assert!(covers(Some(&connect), &external("carrier.mock", 8080)));
+        assert!(!covers(Some(&connect), &request("CONNECT")));
     }
 
     #[test]
