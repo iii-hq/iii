@@ -43,7 +43,7 @@ try {
 // V8 ran for it (see `placesOf`), or null when no line can be proved; `marks`, a
 // 1 for each character of the V8 text that ran since then (a set: a report read
 // twice changes nothing), or null; `starts`, where each function starts in the
-// V8 text; `consumed`, the reports in it.
+// V8 text; `noText`, a process did not keep the text; `consumed`, the reports in it.
 const saved = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : {}
 const files = saved.files ?? {}
 const consumed = new Set(saved.consumed ?? [])
@@ -94,12 +94,18 @@ const MAP = /^\/\/[#@]\s*sourceMappingURL=data:application\/json[^,]*;base64,([\
 function placesOf(ran, text) {
   const end = /\n\n\/\/# sourceURL=(.*)$/.exec(ran)
   if (ran === text || (end?.index === text.length && ran === strip(text, end[1]))) return { length: text.length }
-  let data
   try {
-    data = JSON.parse(Buffer.from([...ran.matchAll(MAP)].at(-1)[1], 'base64').toString())
+    return placesIn(JSON.parse(Buffer.from([...ran.matchAll(MAP)].at(-1)[1], 'base64').toString()), ran, text)
   } catch {
+    // No map, or not one that Node reads.
     return null
   }
+}
+
+// An import of names that only types use: a loader makes no code of it.
+const IMPORT = /^\s*import\s[^;'"()]*\sfrom\s*(['"]).*?\1;?/gm
+
+function placesIn(data, ran, text) {
   const own = data.sourcesContent?.findIndex((content) => content?.replace(/^\uFEFF/, '') === text) ?? -1
   // A file with only types has a map with no place. In a file with one of these
   // characters, a map has more lines than the check.
@@ -118,6 +124,8 @@ function placesOf(ran, text) {
     }
     start += length + 1
   })
+  // With no place of the file, the file must have no code.
+  if (!map.some((place) => place[1] >= 0) && lines((strip(text) ?? text).replace(IMPORT, ''), []).length > 0) return null
   return { length: start - 1, map }
 }
 
@@ -247,6 +255,7 @@ const last = {}
 const gone = new Set()
 const unproved = new Map()
 const OTHER_TEXT = `the start command gives Node another text than the one of this file, with no source map that fits, so the check does not know which of its lines ran; start the worker with \`node\`, which removes the types itself`
+const NO_TEXT = 'a process of the worker could not keep the text that it ran for this file, so the check does not know which lines that process ran'
 const NO_BLOCKS = 'Node counts only the functions of this file, not their lines (the worker has a V8 coverage of its own, or a compile cache), so the check does not know which of its lines ran'
 for (const [name, report] of reports) {
   for (const script of report.result) {
@@ -265,10 +274,9 @@ for (const [name, report] of reports) {
     const entry = files[file]
     const ran = ranText(name, script)
     if (ran === undefined) {
-      if (entry.marks === undefined) {
-        unproved.set(file, OTHER_TEXT)
-        entry.marks = null
-      }
+      // The lines that another process ran stay.
+      if (entry.marks !== null && !entry.noText) unproved.set(file, NO_TEXT)
+      entry.noText = true
       continue
     }
     // Node removes the byte order mark of some files only.

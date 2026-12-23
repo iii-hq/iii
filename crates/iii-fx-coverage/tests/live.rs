@@ -2101,17 +2101,72 @@ fn v8_summary_keeps_each_position_of_the_type_strip() {
 }
 
 /// A file with only types has no line, and no note: a loader makes no code of it.
+/// A map with no place is no proof for a file with code.
 #[test]
 #[ignore = "needs node on PATH"]
-fn v8_summary_has_no_note_for_a_file_with_only_types() {
-    let (run, file, _) = loader_run("v8-types");
-    let text = "export type Note = { id: string }\n";
-    fs::write(&file, text).unwrap();
+fn v8_summary_reads_a_map_with_no_place() {
     let map =
         serde_json::json!({ "version": 3, "sources": [], "sourcesContent": [], "mappings": "" });
-    let (snapshot, notes) = v8_next(&run, &v8_report(&file, &with_map("", &map)));
+    let types = "import {\n  Id,\n} from './id'\nexport type Note = { id: Id }\n";
+    for (text, only_types) in [
+        (types.to_string(), true),
+        (format!("{types}save()\n"), false),
+    ] {
+        let (run, file, _) = loader_run("v8-types");
+        fs::write(&file, &text).unwrap();
+        let (snapshot, notes) = v8_next(&run, &v8_report(&file, &with_map("save()\n", &map)));
+        if only_types {
+            assert!(notes.is_empty(), "{notes:?}");
+            assert_eq!(snapshot.total["store.ts"], Default::default());
+        } else {
+            assert!(no_proof(&snapshot), "{snapshot:?}");
+            assert_eq!(notes.len(), 1);
+        }
+    }
+}
+
+/// A map that is no map takes the proof of its own file only.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_with_a_bad_map_keeps_the_other_files() {
+    for bad in [
+        serde_json::json!(null),
+        serde_json::json!(5),
+        serde_json::json!({ "sources": ["a"], "sourcesContent": 5, "mappings": "AAAA" }),
+    ] {
+        let (run, file, _) = loader_run("v8-bad-map");
+        fs::write(&file, "save()\n").unwrap();
+        let other = run.path("work/x.js");
+        fs::write(&other, "one()\n").unwrap();
+        let mut report = v8_report(&file, &with_map("save();\n", &bad));
+        let more = v8_report(&other, "one()\n")["result"][0].clone();
+        report["result"].as_array_mut().unwrap().push(more);
+        let (mut snapshot, notes) = v8_next(&run, &report);
+        assert_eq!(snapshot.last.remove("x.js").unwrap(), [1], "{bad}");
+        assert!(no_proof(&snapshot), "{bad}: {snapshot:?}");
+        assert_eq!(notes.len(), 1);
+    }
+}
+
+/// A process that could not write its text: a warning, once, and the lines that
+/// ran before stay.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_says_that_the_text_of_a_process_is_not_there() {
+    let (run, file, _) = loader_run("v8-no-text");
+    fs::write(&file, "save()\n").unwrap();
+    let report = v8_report(&file, "save()\n");
+    let (_, notes) = v8_next(&run, &report);
     assert!(notes.is_empty(), "{notes:?}");
-    assert_eq!(snapshot.total["store.ts"], Default::default());
+    let mut late = report.clone();
+    late["result"][0].as_object_mut().unwrap().remove("text");
+    let (snapshot, notes) = v8_next(&run, &late);
+    assert!(notes[0].contains("could not keep the text"), "{notes:?}");
+    assert_eq!(
+        (snapshot.total["store.ts"].ran, snapshot.last.len()),
+        (1, 0)
+    );
+    assert!(v8_next(&run, &late).1.is_empty());
 }
 
 /// A `)` or a `,` after a call that did not run does not prove its line. A line
