@@ -182,16 +182,20 @@ the workers' configuration back, and exits with an error that names the worker. 
 `required` and fails stays with the running copy while the others are taken over. Interrupting the
 command in step 1 also moves nothing, and so does:
 
-- losing the engine, an engine restart included: Compose kills what it started at once and exits
+- a running copy that does not answer `compose::list`, without which there is no telling which
+  functions change worker (`TAKE_OVER_UNCHECKED`).
+- losing the engine once a worker is waiting to take over, an engine restart included: Compose kills what it started at once and exits
   with `TAKE_OVER_ENGINE_LOST`. Run it again.
 - a function that one worker serves in the first copy and another in the second, as when a worker
   is renamed. Only a name moves with its functions, so Compose exits with
   `FUNCTION_CHANGES_WORKER`, which names the function and both workers. Stop the first copy, then
   start the second.
 
+With nothing to take over, losing the engine is what it is to any `--up`.
+
 Past step 1 there is no way back. Compose tries a worker that fails to move twice more. If the first
-copy keeps any, Compose says `TAKE_OVER_INCOMPLETE` and names them, keeps running what it took, and
-exits with an error once it is stopped. Do not stop the first copy while it still has a worker.
+worker still does not move, Compose says `TAKE_OVER_INCOMPLETE` and names it, keeps running what it took, and
+exits with an error once it is stopped. Check those workers before you stop the first copy.
 
 With no copy running, `--take-over` is a plain `--up`.
 
@@ -204,13 +208,14 @@ Before you use it:
 - Each worker must be able to run twice for a moment, as with
   [`order: start-first`](#restarting-a-worker-without-a-gap). A worker that listens on a fixed port
   cannot when both copies run on one machine. Data a worker keeps in its own files does not move to
-  the new process.
+  the new process: a `queue` that stores its messages there can leave one it had just accepted
+  undelivered. Give it storage that both copies share.
 - The two copies share each worker's [configuration](#configuration-precedence), so a worker that
   applies changes live gets the new values before the new process takes over.
 - Each worker must register with an SDK that reports `III_ISOLATION`, which Compose sets on the
   processes of a take-over to tell them from the running copy's. One that does not, such as a
   command that does not pass its environment on to the process that registers, cannot be taken over,
-  and nothing moves. The value replaces the worker's own `isolation` label.
+  and nothing moves. A worker started by a take-over lists no `isolation` of its own.
 - The first copy stops what was replaced if it loses the engine after it was taken over. It does not
   connect again, so what it still runs is no longer restarted.
 - A second copy that is killed with `SIGKILL` during step 1 leaves its configuration values in
