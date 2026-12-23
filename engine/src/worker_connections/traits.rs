@@ -42,8 +42,9 @@ impl Publication {
         worker: &WorkerConnection,
         function_id: &str,
         has_path: bool,
+        checked: bool,
     ) -> Result<Option<Uuid>, ErrorBody> {
-        if !has_path && !self.policy_bearing {
+        if !checked && !self.policy_bearing {
             return Ok(None);
         }
         if has_path && let Some(error) = worker.fx_transport_refusal(function_id) {
@@ -216,7 +217,9 @@ impl WorkerConnection {
 
             let current = crate::observer::InvocationCtx::current();
             let delivery = current.as_ref().and_then(|ctx| ctx.fx_delivery());
-            let publication_id = match publication.stamp(self, &function_id, delivery.is_some()) {
+            let checked = current.as_ref().is_some_and(|ctx| ctx.needs_publication());
+            let stamp = publication.stamp(self, &function_id, delivery.is_some(), checked);
+            let publication_id = match stamp {
                 Ok(id) => id,
                 Err(error) => {
                     crate::invocation::mark_fx_delivery_denied(invocation_id);

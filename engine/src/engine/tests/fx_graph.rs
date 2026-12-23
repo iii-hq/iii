@@ -6,6 +6,7 @@
 
 mod dispatch_timing;
 mod enforced;
+mod enqueue_provider;
 mod function_policy;
 mod fx_check;
 mod restricted_context;
