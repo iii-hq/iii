@@ -201,6 +201,8 @@ failed=''
 waiting=''
 for p in $(ls "$pids" | grep -E '^[0-9]+$'); do
   kill -0 $p 2>/dev/null || continue
+  # A process that ended, and that its parent did not wait for, gives no answer.
+  grep -q '^State:.*Z' "/proc/$p/status" 2>/dev/null && continue
   if [ -f "$pids/$p.pending" ] && [ ! -f "$pids/$p.ack" ] && [ ! -f "$pids/$p.fail" ]; then
     failed="$failed; $p: the signal of an earlier snapshot is still pending"; continue
   fi

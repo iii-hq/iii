@@ -30,12 +30,13 @@
 #[path = "../src/test_tools.rs"]
 mod test_tools;
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -400,7 +401,11 @@ fn ask(ask: &[&str]) -> PathBuf {
 /// A venv with coverage.py and the `.pth` file of the install command, and the
 /// env in which `python` is the one of the venv.
 fn python_env(run: &Run) -> (PathBuf, Vec<(String, String)>) {
-    let venv = match std::env::var_os("III_FX_COVERAGE_VENV") {
+    python_env_in(run, std::env::var_os("III_FX_COVERAGE_VENV"))
+}
+
+fn python_env_in(run: &Run, venv: Option<OsString>) -> (PathBuf, Vec<(String, String)>) {
+    let venv = match venv {
         // Absolute: the commands run in other folders.
         Some(venv) => fs::canonicalize(&venv)
             .unwrap_or_else(|error| panic!("III_FX_COVERAGE_VENV {venv:?}: {error}")),
@@ -421,12 +426,19 @@ fn python_env(run: &Run) -> (PathBuf, Vec<(String, String)>) {
         }
     };
     let env = run.tools.env(Some(&venv.join("bin")));
-    let install = install_command(Tool::CoveragePy, &run.state(), None).unwrap();
-    run.exec(
-        &["/bin/sh".into(), "-c".into(), install],
-        &run.path("work"),
-        &env,
-    );
+    // Once for each venv: a second install writes the `.pth` file again, and a
+    // worker of another test that starts at that moment has no coverage.
+    static INSTALLED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let mut installed = INSTALLED.lock().unwrap_or_else(|error| error.into_inner());
+    if !installed.contains(&venv) {
+        let install = install_command(Tool::CoveragePy, &run.state(), None).unwrap();
+        run.exec(
+            &["/bin/sh".into(), "-c".into(), install],
+            &run.path("work"),
+            &env,
+        );
+        installed.push(venv.clone());
+    }
     (venv, env)
 }
 
@@ -1208,6 +1220,301 @@ fn coverage_py_summary_reads_each_source_in_its_encoding() {
     );
 }
 
+/// An import hook that puts two lines before the text of a module: the lines
+/// that ran are not the lines of its file. The summary leaves it out, with a
+/// note, also when the worker reaches it through a link. A hook that changes
+/// nothing (`plain`) leaves its module as it is.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs python3 with venv and pip access to coverage (or a venv in III_FX_COVERAGE_VENV)"]
+fn coverage_py_has_no_line_of_a_module_that_an_import_hook_changed() {
+    let run = Run::empty("coverage-py-hook");
+    let module = "def f(x):\n    if x:\n        return 1\n    return 2\n";
+    fs::write(run.path("work/moved.py"), module).unwrap();
+    fs::write(run.path("work/plain.py"), module).unwrap();
+    fs::create_dir(run.path("work/src")).unwrap();
+    fs::write(run.path("work/src/linked.py"), module).unwrap();
+    std::os::unix::fs::symlink("src", run.path("work/lib")).unwrap();
+    fs::write(
+        run.path("work/main.py"),
+        "import importlib.machinery as m, os, sys\n\nsys.path[:0] = [os.getcwd(), os.getcwd() + '/lib']\n\n\n\
+         class Loader(m.SourceFileLoader):\n    def get_code(self, name):\n        \
+         text = self.get_data(self.path)\n        if name != 'plain':\n            \
+         text = b'import os\\nimport sys\\n' + text\n        \
+         return compile(text, self.path, 'exec')\n\n\n\
+         class Finder(m.PathFinder):\n    @classmethod\n    \
+         def find_spec(cls, name, path=None, target=None):\n        \
+         spec = super().find_spec(name, path, target)\n        \
+         if name in ('moved', 'linked', 'plain'):\n            \
+         spec.loader = Loader(name, spec.origin)\n        return spec\n\n\n\
+         sys.meta_path.insert(0, Finder)\nimport linked\nimport moved\nimport plain\n\n\
+         print('ready', flush=True)\nfor line in sys.stdin:\n    \
+         linked.f(0)\n    moved.f(0)\n    plain.f(0)\n    print('done', line.strip(), flush=True)\n",
+    )
+    .unwrap();
+    let (venv, env) = python_env(&run);
+    run.prepare(Tool::CoveragePy);
+    let mut host =
+        HostCoverage::new(Tool::CoveragePy, &run.path("work"), &run.path("host")).unwrap();
+    let mut python = Command::new(venv.join("bin/python"));
+    python.args(["-I", "-B", "main.py"]);
+    let mut worker = run.start(Tool::CoveragePy, python, &env);
+    worker.call("a");
+    let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
+    assert!(ok, "{output}");
+    let snapshot = run.take(&mut host, &output, None).0.unwrap();
+    let lost = host.lost().unwrap_or_default();
+    for file in ["moved.py", "src/linked.py"] {
+        assert!(!snapshot.last.contains_key(file) && snapshot.total[file].unknown());
+        assert!(lost.contains(&format!("{file}: an import hook")), "{lost}");
+    }
+    assert_eq!(numbers(&snapshot.total["plain.py"].not_run), [3]);
+}
+
+/// The snapshot after one call of the worker `main.py`, which `program` starts.
+fn coverage_py_of_a_call(run: &Run, program: &str, packages: &[&str]) -> Snapshot {
+    let (snapshot, lost) = coverage_py_with(run, program, packages, &[]);
+    assert_eq!(lost, None);
+    snapshot
+}
+
+/// The same with more env for the worker, and what the coverage lost.
+fn coverage_py_with(
+    run: &Run,
+    program: &str,
+    packages: &[&str],
+    more: &[(&str, String)],
+) -> (Snapshot, Option<String>) {
+    // A package goes into a venv of the test only.
+    let shared = std::env::var_os("III_FX_COVERAGE_VENV").filter(|_| packages.is_empty());
+    let (venv, env) = python_env_in(run, shared);
+    let python = venv.join("bin/python");
+    if !packages.is_empty() {
+        let mut pip = vec![python.display().to_string()];
+        pip.extend(["-m", "pip", "install", "-q"].map(String::from));
+        pip.extend(packages.iter().map(|package| package.to_string()));
+        run.exec(&pip, &run.path("work"), &env);
+    }
+    run.prepare(Tool::CoveragePy);
+    let mut host =
+        HostCoverage::new(Tool::CoveragePy, &run.path("work"), &run.path("host")).unwrap();
+    let mut command = Command::new(python);
+    command.args(["-B", program]);
+    let mut worker_env = env.clone();
+    worker_env.extend(
+        more.iter()
+            .map(|(key, value)| (key.to_string(), value.clone())),
+    );
+    let mut worker = run.start(Tool::CoveragePy, command, &worker_env);
+    let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
+    assert!(ok, "{output}");
+    run.take(&mut host, &output, None);
+    worker.call("a");
+    let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
+    assert!(ok, "{output}");
+    let snapshot = run.take(&mut host, &output, None).0.unwrap();
+    (snapshot, host.lost().map(String::from))
+}
+
+/// `code` in the loop of a worker, for each call.
+fn python_worker(head: &str, code: &str) -> String {
+    format!(
+        "import sys\n{head}\nprint('ready', flush=True)\nfor line in sys.stdin:\n    \
+         {code}\n    print('done', line.strip(), flush=True)\n"
+    )
+}
+
+/// The settings of the worker for coverage.py and the comments for it take no
+/// line, no branch and no file out.
+#[test]
+#[ignore = "needs python3 with venv and pip access to coverage (or a venv in III_FX_COVERAGE_VENV)"]
+fn coverage_py_has_each_line_that_the_worker_excludes() {
+    let run = Run::empty("coverage-py-exclude");
+    let module = "def f(x):\n    if x:  # pragma: no cover\n        return 1\n    \
+                  if x: return 2  # pragma: no branch\n    if x > 5:\n        return 3\n    \
+                  return save(\n        ...\n    )\n\n\ndef save(x):\n    return x\n\n\ndef idle():\n    \
+                  ...\n    ...; save(1)\n    try:\n        save(1)\n    except ValueError: ...\n    \
+                  except save(ValueError): ...\n    match save(1):\n        case 1: ...\n        \
+                  case x if save(x): ...\n";
+    fs::write(run.path("work/part.py"), module).unwrap();
+    fs::write(run.path("work/omitted.py"), module).unwrap();
+    fs::write(
+        run.path("work/pyproject.toml"),
+        "[tool.coverage.run]\nomit = ['omitted.py']\nrelative_files = true\nplugins = ['none', 'plug']\n\
+         [tool.coverage.report]\nexclude_also = ['if x > 5:']\npartial_also = ['if x > 5:']\n",
+    )
+    .unwrap();
+    let main = python_worker("import omitted\nimport part", "part.f(0), omitted.f(0)");
+    fs::write(run.path("work/main.py"), main).unwrap();
+    // A plugin that is there (`none` is not) and that leaves each file out.
+    fs::create_dir(run.path("plugins")).unwrap();
+    fs::write(
+        run.path("plugins/plug.py"),
+        "from coverage import CoveragePlugin\n\n\nclass Plug(CoveragePlugin):\n    \
+         def configure(self, config):\n        config.set_option('run:omit', ['*'])\n\n\n\
+         def coverage_init(reg, options):\n    reg.add_configurer(Plug())\n",
+    )
+    .unwrap();
+    let plugins = run.path("plugins").display().to_string();
+    let (snapshot, lost) = coverage_py_with(&run, "main.py", &[], &[("PYTHONPATH", plugins)]);
+    assert_eq!(lost, None);
+    for file in ["part.py", "omitted.py"] {
+        let total = &snapshot.total[file];
+        // Not 17, 21, 24: `...` does nothing.
+        assert_eq!(
+            numbers(&total.not_run),
+            [3, 6, 18, 19, 20, 22, 23, 25],
+            "{file}"
+        );
+        assert_eq!(numbers(&total.partly), [2, 4, 5], "{file}");
+        assert_eq!(snapshot.last[file], [2, 4, 5, 7, 8, 13], "{file}");
+    }
+}
+
+/// Each process has its own data file: the one that starts the worker
+/// (`watchfiles`), one that the call starts, one that is killed. The lines of a
+/// process that ended before the snapshot, or that is a fork, did not run.
+#[test]
+#[ignore = "needs python3 with venv and pip access to coverage (or a venv in III_FX_COVERAGE_VENV)"]
+fn coverage_py_has_the_lines_of_each_process() {
+    let run = Run::empty("coverage-py-processes");
+    let head = "import multiprocessing\nfrom subprocess import PIPE, Popen\nimport forked\n\n\n\
+                def start(file):\n    child = Popen([sys.executable, '-B', file], stdin=PIPE, stdout=PIPE)\n    \
+                child.stdout.readline()\n    return child\n\n\n\
+                early = start('early.py')\nfork = multiprocessing.get_context('fork').Process(target=forked.f)";
+    let code = "early.kill(); start('gone.py').communicate(); fork.start(); fork.join(); late = start('late.py')";
+    fs::write(run.path("work/main.py"), python_worker(head, code)).unwrap();
+    for file in ["early.py", "gone.py", "late.py"] {
+        let code = "print('up', flush=True)\ninput()\n";
+        fs::write(run.path("work").join(file), code).unwrap();
+    }
+    fs::write(run.path("work/forked.py"), "def f():\n    return 1\n").unwrap();
+    // The parent answers the signal after the worker.
+    fs::write(
+        run.path("work/parent.py"),
+        "import signal, subprocess, sys, time\n\nchild = subprocess.Popen([sys.executable, '-B', 'main.py'])\n\
+         save = signal.getsignal(signal.SIGUSR2)\n\
+         signal.signal(signal.SIGUSR2, lambda *a: (time.sleep(1), save(*a)))\nchild.wait()\n",
+    )
+    .unwrap();
+    let snapshot = coverage_py_of_a_call(&run, "parent.py", &[]);
+    for file in ["main.py", "parent.py", "early.py", "late.py"] {
+        assert!(snapshot.total[file].not_run.is_empty(), "{file}");
+    }
+    assert_eq!(snapshot.last["late.py"], [1, 2]);
+    assert!(snapshot.last["early.py"].is_empty());
+    assert_eq!(numbers(&snapshot.total["gone.py"].not_run), [1, 2]);
+    assert_eq!(numbers(&snapshot.total["forked.py"].not_run), [2]);
+}
+
+/// The run of a worker with two greenlets, each one in its own file. `head` is
+/// the first line of the worker.
+fn greenlets(head: &str) -> Run {
+    let run = Run::empty("coverage-py-greenlets");
+    let one = "import gevent\n\n\ndef f(x):\n    gevent.sleep(0)\n    if x:\n        gevent.sleep(0)\n    gevent.sleep(0)\n";
+    let two = "import gevent\n\n\ndef g():\n    gevent.sleep(0)\n    gevent.sleep(0)\n    gevent.sleep(0)\n    gevent.sleep(0)\n    return 1\n";
+    fs::write(run.path("work/one.py"), one).unwrap();
+    fs::write(run.path("work/two.py"), two).unwrap();
+    fs::write(run.path("work/test_one.py"), "import one\n").unwrap();
+    let main = python_worker(
+        &format!("{head}\nimport gevent, one, two"),
+        "gevent.joinall([gevent.spawn(one.f, 0), gevent.spawn(two.g)])",
+    );
+    fs::write(run.path("work/main.py"), main).unwrap();
+    run
+}
+
+#[test]
+#[ignore = "needs python3 with venv and pip access to coverage and gevent"]
+fn coverage_py_gives_the_lines_of_a_greenlet_to_its_file() {
+    // Before Python 3.12, no line is proof: see the tests below.
+    let monitoring = ["-c", "import sys; sys.monitoring"];
+    let status = Command::new("python3").args(monitoring).status();
+    if !status.unwrap().success() {
+        return eprintln!("SKIP: no sys.monitoring");
+    }
+    let snapshot = coverage_py_of_a_call(&greenlets(""), "main.py", &["gevent"]);
+    assert_eq!(numbers(&snapshot.total["one.py"].not_run), [7]);
+    assert_eq!(snapshot.last["one.py"], [5, 6, 8]);
+    assert_eq!(snapshot.last["two.py"], [5, 6, 7, 8, 9]);
+    assert_eq!(snapshot.last["main.py"], [5, 6, 7]);
+}
+
+/// A worker and its child, and only one of them finds greenlets at its start.
+fn two_modes(vendor: &str, child: &str) -> (Snapshot, Option<String>) {
+    let run = Run::empty("coverage-py-two-modes");
+    let f = "def f(x):\n    if x:\n        return 1\n    return 2\n";
+    fs::write(run.path("work/one.py"), f).unwrap();
+    fs::write(run.path("work/two.py"), f).unwrap();
+    let code = format!("{child}\nimport two\n\ntwo.f(1)\nprint('up', flush=True)\ninput()\n");
+    fs::write(run.path("work/child.py"), code).unwrap();
+    let main = python_worker(
+        "import os\nfrom subprocess import PIPE, Popen\nimport one",
+        &format!(
+            "one.f(0); child = Popen([sys.executable, '-B', 'child.py'], stdin=PIPE, stdout=PIPE, \
+             env={{**os.environ, 'PYTHONPATH': '{path}'}}); child.stdout.readline()",
+            path = if vendor.is_empty() { "../vendor" } else { "" }
+        ),
+    );
+    fs::write(run.path("work/main.py"), main).unwrap();
+    let packages = ["--target", "../vendor", "greenlet"];
+    let path = ("PYTHONPATH", vendor.to_string());
+    coverage_py_with(&run, "main.py", &packages, &[path])
+}
+
+#[test]
+#[ignore = "needs python3 with venv and pip access to coverage and greenlet"]
+fn coverage_py_combines_a_process_with_greenlets_and_one_without() {
+    for vendor in ["", "../vendor"] {
+        let (snapshot, lost) = two_modes(vendor, "");
+        assert_eq!(lost, None);
+        assert_eq!(numbers(&snapshot.total["one.py"].not_run), [3]);
+        assert_eq!(numbers(&snapshot.total["two.py"].not_run), [4]);
+        assert_eq!(snapshot.last["one.py"], [2, 4]);
+        assert_eq!(snapshot.last["two.py"], [1, 2, 3]);
+    }
+    // The worker decided for branches, and then greenlets come.
+    let (snapshot, lost) = two_modes("", "import greenlet");
+    assert!(lost.unwrap().starts_with("the worker has greenlets"));
+    assert!(snapshot.total["two.py"].unknown());
+}
+
+fn no_proof_with_greenlets((snapshot, lost): (Snapshot, Option<String>)) {
+    let lost = lost.unwrap_or_default();
+    assert!(
+        lost.starts_with("the worker has greenlets") && lost.contains("Python 3.12"),
+        "{lost}"
+    );
+    assert!(snapshot.last.values().all(|lines| lines.is_empty()));
+    let files = ["main.py", "one.py", "two.py"];
+    assert!(files.iter().all(|file| snapshot.total[*file].unknown()));
+    assert_eq!(numbers(&snapshot.total["test_one.py"].not_run), [1]);
+}
+
+/// The worker adds the folder of the greenlets after its start.
+#[test]
+#[ignore = "needs python3 with venv and pip access to coverage and gevent"]
+fn coverage_py_has_no_proof_with_greenlets_that_come_later() {
+    let run = greenlets("sys.path.append('../vendor')");
+    let packages = ["--target", "../vendor", "gevent"];
+    no_proof_with_greenlets(coverage_py_with(&run, "main.py", &packages, &[]));
+}
+
+/// A Python before 3.12 has no `sys.monitoring`: with greenlets, no line is proof.
+#[test]
+#[ignore = "needs python3 with venv and pip access to coverage and gevent"]
+fn coverage_py_has_no_proof_with_greenlets_on_an_old_python() {
+    let run = greenlets("");
+    let old = run.path("old.py");
+    let preload = format!("{}/coverage_preload.py", run.state());
+    let code = format!(
+        "import sys\nif hasattr(sys, 'monitoring'):\n    del sys.monitoring\nexec(open({preload:?}).read())\n"
+    );
+    fs::write(&old, code).unwrap();
+    let old = ("III_FX_COVERAGE", old.display().to_string());
+    no_proof_with_greenlets(coverage_py_with(&run, "main.py", &["gevent"], &[old]));
+}
+
 /// The coverage.py summary cannot put out its archive: the snapshot fails,
 /// and the next one has the lines of that interval. A summary that stopped
 /// after its archive was out ends its commit: no line is given twice.
@@ -1491,6 +1798,34 @@ fn v8_next(run: &Run, report: &serde_json::Value) -> (Snapshot, Vec<String>) {
     (summary_json(&output), notes)
 }
 
+/// The comments that take a line out of other coverage tools take none out here.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_has_each_line_that_a_comment_excludes() {
+    let run = Run::empty("v8-ignore");
+    run.prepare(Tool::V8);
+    let text = "/* c8 ignore next */\nif (a) put(1)\n/* istanbul ignore next */ if (a) put(2)\n\
+                /* v8 ignore start */\nif (a) put(3)\n/* v8 ignore stop */\n/* istanbul ignore file */\nb()\n/* put(4) */ put(4)\n";
+    let file = run.path("work/x.js");
+    fs::write(&file, text).unwrap();
+    let not = |part: &str| {
+        let at = text.rfind(part).unwrap();
+        serde_json::json!({ "functionName": "", "ranges": [{ "startOffset": at, "endOffset": at + part.len(), "count": 0 }] })
+    };
+    let report = serde_json::json!({ "result": [{
+        "url": format!("file://{}", file.display()),
+        "text": text,
+        "functions": [
+            { "functionName": "", "ranges": [{ "startOffset": 0, "endOffset": text.len(), "count": 1 }] },
+            not("put(1)"), not("put(2)"), not("put(3)"), not("put(4)"),
+        ],
+    }]});
+    let (snapshot, _) = v8_next(&run, &report);
+    assert_eq!(numbers(&snapshot.total["x.js"].partly), [2, 3, 5]);
+    assert_eq!(numbers(&snapshot.total["x.js"].not_run), [9]);
+    assert_eq!(snapshot.total["x.js"].ran, 1);
+}
+
 /// The snapshot has no line that ran of `store.ts`, and says that it does not know them.
 fn no_proof(snapshot: &Snapshot) -> bool {
     let total = &snapshot.total["store.ts"];
@@ -1572,6 +1907,116 @@ fn v8_summary_has_no_line_of_a_text_that_it_does_not_know() {
     }
 }
 
+/// Line 3 does not run with 0.
+const SAVE: &str =
+    "module.exports = ((a) => {\n  if (a > 5) {\n    globalThis.x = 2\n  }\n  return a\n})\n";
+
+/// The snapshot after the call `save(0)` of a Node worker that loads `save.js`
+/// after `head`. With `twice`, a first run of the worker ended before.
+fn v8_with(name: &'static str, head: &str, save: &str, twice: bool) -> (Snapshot, String) {
+    let run = Run::empty(name);
+    run.prepare(Tool::V8);
+    fs::write(run.path("work/save.js"), save).unwrap();
+    let main = format!(
+        "{head}\nconst save = require('./save.js')\nconsole.log('ready')\n\
+         require('readline').createInterface({{ input: process.stdin }})\n  \
+         .on('line', (line) => {{ save(0); console.log('done', line) }})\n"
+    );
+    fs::write(run.path("work/main.js"), main).unwrap();
+    if twice {
+        let first = ["/bin/sh", "-c", "node main.js < /dev/null"].map(String::from);
+        run.exec(&first, &run.path("work"), &[]);
+    }
+    let mut host = HostCoverage::new(Tool::V8, &run.path("work"), &run.path("host")).unwrap();
+    let mut node = Command::new("node");
+    node.arg("main.js");
+    let mut worker = run.start(Tool::V8, node, &[]);
+    worker.call("a");
+    let (ok, output) = run.snapshot(Tool::V8, &[]);
+    assert!(ok, "{output}");
+    let snapshot = run.take(&mut host, &output, None).0.unwrap();
+    (snapshot, host.lost().unwrap_or_default().to_string())
+}
+
+/// V8 has no count for the blocks of a function that it takes from a compile
+/// cache: no line of its file is proof.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_has_no_line_of_a_function_from_a_compile_cache() {
+    let head = "require('module').enableCompileCache('../cache')";
+    let (snapshot, lost) = v8_with("v8-no-cache", head, SAVE, false);
+    assert_eq!(numbers(&snapshot.total["save.js"].not_run), [3], "{lost}");
+    let (snapshot, lost) = v8_with("v8-cache", head, SAVE, true);
+    assert!(snapshot.total["save.js"].unknown(), "{snapshot:?}");
+    assert!(lost.starts_with("save.js: Node counts only"), "{lost}");
+}
+
+/// The worker ends the coverage of V8, as a coverage of its own does.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_has_no_line_of_a_worker_that_ends_the_coverage() {
+    let head = "const session = new (require('inspector').Session)()\nsession.connect()\n\
+        session.post('Profiler.enable')\n\
+        session.post('Profiler.startPreciseCoverage', { callCount: true, detailed: true })\n\
+        session.post('Profiler.stopPreciseCoverage')";
+    let (snapshot, lost) = v8_with("v8-own", head, SAVE, false);
+    assert!(snapshot.last.is_empty(), "{snapshot:?}");
+    assert!(snapshot.total.values().all(|total| total.unknown()));
+    assert!(lost.contains("Node counts only"), "{lost}");
+}
+
+/// After a `return` in an `if`, V8 gives 0 to the code only up to the end of the
+/// next `??`. It gives a count to a comment after code that did not run.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_has_the_line_after_a_return_that_did_not_run() {
+    let save = "const keep = (x) => x\nconst one = (a) => {\n  if (!a) {\n    return 1\n  }\n  \
+                keep(`${a.id} ${a.level ?? 'low'}`)\n}\nmodule.exports = keep((a) => {\n  if (a)\n    \
+                keep(a) // it\n  return one(a)\n})\n";
+    let (snapshot, lost) = v8_with("v8-return", "", save, false);
+    assert_eq!(lost, "");
+    assert_eq!(numbers(&snapshot.total["save.js"].not_run), [6, 10]);
+}
+
+/// The same with the text of a loader: the count after the `??` is no proof. A
+/// place ran in part when its first character ran, and a place in a comment
+/// before the code proves nothing. In a later call, only the arrow at the end of
+/// line 1 runs.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_reads_the_first_place_of_a_line() {
+    let (run, file, _) = loader_run("v8-first-place");
+    let text = "f(() => {\n  keep(a, b ?? c, d)\n})\nn?.f(1)\n/* c */ put(2)\n";
+    fs::write(&file, text).unwrap();
+    // Each line at its start, and lines 1, 2 and 5 also at `() =>`, `d` and `put`.
+    let map = map_of(&file, text, ";AAAA,EAAE;EACA,gBAAgB;AAClB;AACA;AACA,QAAQ");
+    let v8 = with_map(&format!("'use strict'\n{text}"), &map);
+    let at = |part: &str| v8.find(part).unwrap();
+    let mut report = serde_json::json!({ "result": [{
+        "url": format!("file://{}", file.display()),
+        "text": v8,
+        "functions": [
+            { "ranges": [
+                { "startOffset": 0, "endOffset": v8.len(), "count": 1 },
+                { "startOffset": at("?.f"), "endOffset": at("?.f") + 3, "count": 0 },
+                { "startOffset": at("put"), "endOffset": at("put") + 6, "count": 0 },
+            ] },
+            { "ranges": [
+                { "startOffset": at("() =>"), "endOffset": at("})") + 1, "count": 1 },
+                { "startOffset": at("keep"), "endOffset": at(", d"), "count": 0 },
+            ] },
+        ],
+    }]});
+    let (snapshot, notes) = v8_next(&run, &report);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(numbers(&snapshot.total["store.ts"].not_run), [2, 5]);
+    assert_eq!(numbers(&snapshot.total["store.ts"].partly), [4]);
+    let functions = report["result"][0]["functions"].as_array_mut().unwrap();
+    functions.remove(0);
+    let (snapshot, _) = v8_next(&run, &report);
+    assert_eq!(snapshot.last["store.ts"], [1]);
+}
+
 /// A loader changes the text and keeps the length of each line: the lengths do
 /// not show it, the text does.
 #[test]
@@ -1630,8 +2075,8 @@ fn v8_summary_reads_a_line_with_no_place_by_the_text_around_it() {
     }]});
     let (snapshot, notes) = v8_next(&run, &report);
     assert!(notes.is_empty(), "{notes:?}");
-    assert_eq!(snapshot.last["store.ts"], [1, 5]);
-    assert_eq!(numbers(&snapshot.total["store.ts"].not_run), [2, 3]);
+    assert_eq!(snapshot.last["store.ts"], [1, 2, 5]);
+    assert_eq!(numbers(&snapshot.total["store.ts"].not_run), [3]);
 }
 
 /// Two texts of one file, in any order, in one summary or in two: no line of it
@@ -1703,17 +2148,73 @@ fn v8_summary_keeps_each_position_of_the_type_strip() {
 }
 
 /// A file with only types has no line, and no note: a loader makes no code of it.
+/// A map with no place is no proof for a file with code.
 #[test]
 #[ignore = "needs node on PATH"]
-fn v8_summary_has_no_note_for_a_file_with_only_types() {
-    let (run, file, _) = loader_run("v8-types");
-    let text = "export type Note = { id: string }\n";
-    fs::write(&file, text).unwrap();
+fn v8_summary_reads_a_map_with_no_place() {
     let map =
         serde_json::json!({ "version": 3, "sources": [], "sourcesContent": [], "mappings": "" });
-    let (snapshot, notes) = v8_next(&run, &v8_report(&file, &with_map("", &map)));
+    let types = "/*\n  The notes.\n*/\nimport {\n  Id,\n} from './id'\nexport type Note = { id: Id }\nexport {}\n";
+    for (text, only_types) in [
+        (types.to_string(), true),
+        (format!("{types}save()\n"), false),
+        (format!("// a /*\nsave()\n{types}"), false),
+    ] {
+        let (run, file, _) = loader_run("v8-types");
+        fs::write(&file, &text).unwrap();
+        let (snapshot, notes) = v8_next(&run, &v8_report(&file, &with_map("save()\n", &map)));
+        if only_types {
+            assert!(notes.is_empty(), "{notes:?}");
+            assert_eq!(snapshot.total["store.ts"], Default::default());
+        } else {
+            assert!(no_proof(&snapshot), "{snapshot:?}");
+            assert_eq!(notes.len(), 1);
+        }
+    }
+}
+
+/// A map that is no map takes the proof of its own file only.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_with_a_bad_map_keeps_the_other_files() {
+    for bad in [
+        serde_json::json!(null),
+        serde_json::json!(5),
+        serde_json::json!({ "sources": ["a"], "sourcesContent": 5, "mappings": "AAAA" }),
+    ] {
+        let (run, file, _) = loader_run("v8-bad-map");
+        fs::write(&file, "save()\n").unwrap();
+        let other = run.path("work/x.js");
+        fs::write(&other, "one()\n").unwrap();
+        let mut report = v8_report(&file, &with_map("save();\n", &bad));
+        let more = v8_report(&other, "one()\n")["result"][0].clone();
+        report["result"].as_array_mut().unwrap().push(more);
+        let (mut snapshot, notes) = v8_next(&run, &report);
+        assert_eq!(snapshot.last.remove("x.js").unwrap(), [1], "{bad}");
+        assert!(no_proof(&snapshot), "{bad}: {snapshot:?}");
+        assert_eq!(notes.len(), 1);
+    }
+}
+
+/// A process that could not write its text: a warning, once, and the lines that
+/// ran before stay.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_says_that_the_text_of_a_process_is_not_there() {
+    let (run, file, _) = loader_run("v8-no-text");
+    fs::write(&file, "save()\n").unwrap();
+    let report = v8_report(&file, "save()\n");
+    let (_, notes) = v8_next(&run, &report);
     assert!(notes.is_empty(), "{notes:?}");
-    assert_eq!(snapshot.total["store.ts"], Default::default());
+    let mut late = report.clone();
+    late["result"][0].as_object_mut().unwrap().remove("text");
+    let (snapshot, notes) = v8_next(&run, &late);
+    assert!(notes[0].contains("could not keep the text"), "{notes:?}");
+    assert_eq!(
+        (snapshot.total["store.ts"].ran, snapshot.last.len()),
+        (1, 0)
+    );
+    assert!(v8_next(&run, &late).1.is_empty());
 }
 
 /// A `)` or a `,` after a call that did not run does not prove its line. A line

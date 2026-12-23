@@ -1,4 +1,4 @@
-import json, os, subprocess, sys, tokenize
+import ast, coverage, glob, json, os, sys, tokenize
 state, root, archive = sys.argv[1], sys.argv[2], sys.argv[3]
 # A context is the time between two snapshots. `last` is each context that no
 # summary printed yet: after a snapshot that failed, it covers that one too.
@@ -33,23 +33,61 @@ except OSError as error:
     print(f"iii-fx-coverage: snapshot failed: cannot end the commit of an earlier summary: {error}",
           file=sys.stderr)
     sys.exit(3)
-# -i: a source file that is gone is left out of the JSON, with a warning on
-# stderr, and does not fail each later summary.
-subprocess.run([sys.executable, "-m", "coverage", "json", "--data-file", f"{state}/coverage.data",
-                "--show-contexts", "-o", f"{state}/coverage.json", "-q", "-i"], cwd=root, check=True)
+os.chdir(root)  # the JSON has the files as paths from here
+cov = coverage.Coverage(data_file=f"{state}/all.data", config_file=False)
+cov.combine(glob.glob(f"{glob.escape(state)}/coverage.data.*"), strict=True, keep=True)
+# Each line and each branch is code, also after `# pragma: no cover`.
+for option in ("exclude_lines", "partial_branches"):
+    cov.set_option(f"report:{option}", [])
+# ignore_errors: a source file that is gone is left out of the JSON, with a
+# warning on stderr, and does not fail each later summary.
+cov.json_report(outfile=f"{state}/coverage.json", show_contexts=True, ignore_errors=True)
 printed = set(json.load(open(printed_file))["printed"]) if os.path.exists(printed_file) else set()
 files = json.load(open(f"{state}/coverage.json"))["files"]
 new = {c for data in files.values() for contexts in data.get("contexts", {}).values() for c in contexts} - printed
 result = {"last": {}, "total": {}}
+other_file = f"{state}/other-text"
+other = {json.loads(line) for line in open(other_file)} if os.path.exists(other_file) else set()
+greenlets = os.path.exists(f"{state}/greenlets")
+if greenlets:
+    result["notes"] = ["the worker has greenlets (gevent, eventlet, SQLAlchemy) from a folder that Python "
+                       "does not have at its start, or on a Python before 3.12, so the check does not know "
+                       "which lines ran; install them in the environment of the worker, with Python 3.12 or later"]
+
+
+def idle_lines(text):
+    # The lines with only `...` or a text as their code, as in a Protocol: it does
+    # nothing. Not `case x if save(x): ...`, and not `except kinds(): ...`.
+    lines = {}
+    names = (ast.Constant, ast.Name, ast.Attribute, ast.Tuple)
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, (ast.stmt, ast.expr)):
+            idle = isinstance(node, names) or isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+            lines[node.lineno] = lines.get(node.lineno, True) and idle
+    return {line for line, idle in lines.items() if idle}
+
+
 for file, data in files.items():
+    changed = file in other
+    if changed:
+        result.setdefault("notes", []).append(
+            f"{file}: an import hook changes the code of this file, "
+            "so the check does not know which of its lines ran")
+    # A file that nothing imported has no line that ran, also with greenlets.
+    if changed or greenlets and data["executed_lines"]:
+        lines = len(data["executed_lines"]) + len(data["missing_lines"])
+        result["total"][file] = {"lines": lines, "ran": 0, "partly": [], "not_run": []}
+        continue
     # The text in the encoding that the file declares: a coding line or a BOM.
     try:
         with tokenize.open(os.path.join(root, file)) as source:
-            text = source.read().split("\n")
+            text = source.read()
+            idle = idle_lines(text)
+            text = text.split("\n")
     except (OSError, SyntaxError, UnicodeDecodeError) as error:
         print(f"iii-fx-coverage: note: {file} is left out: {error}", file=sys.stderr)
         continue
-    executed, missing = set(data["executed_lines"]), set(data["missing_lines"])
+    executed, missing = set(data["executed_lines"]), set(data["missing_lines"]) - idle
     partly = sorted({a for a, b in data.get("missing_branches", []) if a in executed})
     line = lambda n: text[n - 1].strip() if 0 < n <= len(text) else ""
     result["last"][file] = sorted(int(n) for n, contexts in data.get("contexts", {}).items() if new & set(contexts))
