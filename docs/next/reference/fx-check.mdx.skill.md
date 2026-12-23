@@ -62,7 +62,7 @@ check ended.
 | Field         | Type    | Description                                                                                                                                                                            |
 | ------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `id`          | string  | The function id.                                                                                                                                                                       |
-| `grade`       | string  | `confirmed` when a case ran the function, each line ran in the run of the worker, the coverage has each of its files, the check knows the place of each of its effects, and `not_seen` is empty, else `declared`. `unknown` when an ERROR names it. |
+| `grade`       | string  | `confirmed` when a case ran the function, each line ran in the run of the worker, the check knows the lines that ran of each of its files, the check knows the place of each of its effects, and `not_seen` is empty, else `declared`. `unknown` when an ERROR names it. |
 | `cases`       | integer | The cases of the function. `0` when `relinked`.                                                                                                                                        |
 | `stopped`     | boolean | A call of a case failed after a refused connection, or after a request that no mock answered.                                                                                          |
 | `not_reached` | object  | The lines of the function that did not run in the run of the worker: `{ "<file>": "<line ranges>" }`.                                                                                  |
@@ -73,7 +73,7 @@ A line of the function that ran only at the start counts as run. The run include
 calls that the engine refused.
 
 `not_seen` has a text for each table that the function reads, writes, or deletes from by its own
-types, and that the check did not see, and for each of its files that the coverage does not have.
+types, and that the check did not see, and for each of its files whose lines that ran are not known.
 Then the function is at most `declared`, also when each line ran. The report and `list` have the same
 text; `interface.json` has only the grade.
 
@@ -81,8 +81,9 @@ text; `interface.json` has only the grade.
   see if the function reads or writes there. For Postgres, add a `postgres` entry to `fixtures` in
   cases.json``. The check sees the connection to the host and the port, and not the SQL in it. More
   cases do not change the grade.
-- The coverage does not have a file of the function: `src/store.ts is not in the coverage: the check
-  does not know which of its lines ran`.
+- The check does not know the lines of a file of the function: `src/store.ts is not in the coverage:
+  the check does not know which of its lines ran`, or `the text of src/store.ts is not the one that
+  ran: ...` (see [Worker kinds](#worker-kinds)).
 - The database has a fixture, and no case showed the effect: `no case showed the delete of its table
   orders on pg:5432: add a case that deletes a row`.
 - The function is private, so only the case of another function can show it: `no case showed the read of
@@ -385,6 +386,7 @@ function: its types, its calls, and its grade.
 | The same; and the function has no item, in a worker that states effect types                                                                                                        | `<id>: <why>, and the check found no effect in its code: the check cannot read what its code does`                                                                                                                   |
 
 `<why>` is `src/store.rs:320 did not run`, `src/lazy.rs is not in the coverage`,
+`the text of src/store.ts is not the one that ran`,
 `no case calls it (src/store.rs:320 did not run)`, `no case calls it`, or
 `the run measured no coverage of it`. Here a line ran when a case of the function, or the start, ran
 it: a line of code that only the case of another function ran did not run. The engine refuses each
@@ -1310,8 +1312,8 @@ still delete with a parameter that no case uses, and in production only the data
   types is no line of code then. The type strip of Node (`node src/index.ts`) needs no source map.
 - When the loader gives Node no source map with the text of the file (`jiti`, `vite-node`,
   `node --experimental-transform-types`, `@swc-node/register` with a `tsconfig.json` that has no
-  `sourceMap`), the coverage does not have the file. A warning names it, and each function with code
-  in it is at most `declared`. Start the worker with `node`.
+  `sourceMap`), the check does not know which lines of the file ran. A warning names it, and each
+  function with code in it is at most `declared`. Start the worker with `node`.
 - Start a Node worker with `node`, as `node src/index.ts` or `node --watch src/index.ts`. A start
   through npm or tsx (`npm run start`, `tsx watch`) writes files: the log of npm in `/.npm/_logs`,
   and the socket and the cache of tsx in `/tmp/tsx-*`. Each one is an ERROR of the start, and each

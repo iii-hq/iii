@@ -34,6 +34,14 @@ pub struct FileTotal {
     pub not_run: Vec<(u32, String)>,
 }
 
+impl FileTotal {
+    /// The run does not say of each line if it ran: a loader gave the tool another text than the
+    /// one of the file.
+    pub fn unknown(&self) -> bool {
+        self.lines as usize > self.ran as usize + self.partly.len() + self.not_run.len()
+    }
+}
+
 /// The counts of each line of each file: `{file: {line: [count]}}`. A line has
 /// one count for each block or segment on it.
 pub type Lines = BTreeMap<String, BTreeMap<u32, Vec<u64>>>;

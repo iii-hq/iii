@@ -248,10 +248,10 @@ for (const [file, counts] of Object.entries(last)) {
     .map((l) => l.line)
 }
 for (const [file, entry] of Object.entries(files)) {
-  if (!entry.marks) continue
-  const all = linesOf(entry, entry.marks)
+  // With no line that is proof, it has only the number of its lines.
+  const all = entry.marks ? linesOf(entry, entry.marks) : []
   result.total[path.relative(root, file)] = {
-    lines: all.length,
+    lines: entry.marks ? all.length : lines(entry.text, []).length,
     ran: all.filter((l) => l.min > 0).length,
     partly: all.filter((l) => l.min === 0 && l.max > 0).map((l) => [l.line, l.text]),
     not_run: all.filter((l) => l.max === 0).map((l) => [l.line, l.text]),

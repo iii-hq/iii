@@ -1450,6 +1450,12 @@ fn v8_next(run: &Run, report: &serde_json::Value) -> (Snapshot, Vec<String>) {
     (summary_json(&output), notes)
 }
 
+/// The snapshot has no line that ran of `store.ts`, and says that it does not know them.
+fn no_proof(snapshot: &Snapshot) -> bool {
+    let total = &snapshot.total["store.ts"];
+    snapshot.last.is_empty() && total.unknown() && total.ran == 0 && total.partly.is_empty()
+}
+
 fn numbers(rows: &[(u32, String)]) -> Vec<u32> {
     rows.iter().map(|(n, _)| *n).collect()
 }
@@ -1517,7 +1523,7 @@ fn v8_summary_has_no_line_of_a_text_that_it_does_not_know() {
         let mut report = loader_report("tsx", &file, &text);
         change(&mut report, &format!("file://{}", file.display()));
         let (snapshot, notes) = v8_next(&run, &report);
-        assert_eq!(snapshot, Snapshot::default(), "{name}");
+        assert!(no_proof(&snapshot), "{name}: {snapshot:?}");
         assert_eq!(notes.len(), 1, "{name}: {notes:?}");
         assert!(notes[0].starts_with("store.ts: "), "{name}: {notes:?}");
         // The next report of the process: the functions that a call ran.
@@ -1527,7 +1533,7 @@ fn v8_summary_has_no_line_of_a_text_that_it_does_not_know() {
             .remove(0);
         report["source-map-cache"] = serde_json::json!({});
         let (snapshot, notes) = v8_next(&run, &report);
-        assert_eq!((snapshot, notes), Default::default(), "{name}");
+        assert!(no_proof(&snapshot) && notes.is_empty(), "{name}: {notes:?}");
     }
 }
 
@@ -1598,7 +1604,7 @@ fn v8_summary_has_no_line_of_a_file_with_two_texts() {
         let (snapshot, notes) = v8_next(&run, &report(first));
         assert!(snapshot.total.contains_key("store.ts") && notes.is_empty());
         let (snapshot, notes) = v8_next(&run, &report(then));
-        assert_eq!(snapshot, Snapshot::default(), "{first}, {then}");
+        assert!(no_proof(&snapshot), "{first}, {then}: {snapshot:?}");
         assert_eq!(notes.len(), 1, "{first}, {then}");
 
         let (run, ..) = loader_run("v8-two-at-once");
@@ -1609,11 +1615,7 @@ fn v8_summary_has_no_line_of_a_file_with_two_texts() {
         };
         v8_write(&run, &to(report(first)));
         let (snapshot, notes) = v8_next(&run, &to(report(then)));
-        assert_eq!(
-            (snapshot, notes.len()),
-            (Snapshot::default(), 1),
-            "{first}, {then}"
-        );
+        assert!(no_proof(&snapshot) && notes.len() == 1, "{first}, {then}");
     }
 }
 
