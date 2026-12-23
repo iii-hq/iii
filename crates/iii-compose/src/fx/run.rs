@@ -882,6 +882,10 @@ struct Private<'a> {
     start: Option<&'a Snapshot>,
     /// The lines of each one in the steps of the cases that the engine did not refuse.
     lines: ShownLines,
+    /// The ones of `lines` in a step that saw calls only.
+    no_effect: ShownLines,
+    /// The ones that have no type and no call in the code.
+    bare: BTreeSet<&'a str>,
     /// The ones with a line in a step with a thing that has no type or no caller.
     not_clear: BTreeSet<&'a str>,
 }
@@ -951,13 +955,26 @@ impl<'a> Private<'a> {
             start: start.snapshot.as_ref(),
             doubt: BTreeMap::new(),
             lines: BTreeMap::new(),
+            no_effect: BTreeMap::new(),
+            bare: handlers()
+                .map(|(id, _)| id.as_str())
+                .filter(|id| does(id, &plan.project).is_empty())
+                .collect(),
             not_clear: BTreeSet::new(),
         }
     }
 
     /// Adds the step of a case. `calls`: what the function of the case calls. `clear`: each thing
-    /// of the step has a type or a caller. `passes`: the case passes with it.
-    fn add(&mut self, step: &Step, calls: &BTreeSet<String>, clear: bool, passes: bool) {
+    /// of the step has a type or a caller. `effects`: the step saw more than calls. `passes`: the
+    /// case passes with it.
+    fn add(
+        &mut self,
+        step: &Step,
+        calls: &BTreeSet<String>,
+        clear: bool,
+        effects: bool,
+        passes: bool,
+    ) {
         let Some(snapshot) = &step.snapshot else {
             return;
         };
@@ -978,9 +995,15 @@ impl<'a> Private<'a> {
             }
             for part in parts.iter_mut().filter(|_| !step.refused) {
                 part.seen |= part.ran_in(snapshot, self.start);
-                let lines = part.lines_in(snapshot).map(|n| n as u32);
-                let of_id = self.lines.entry(id.to_string()).or_default();
-                of_id.entry(part.lines.0.clone()).or_default().extend(lines);
+                let into = [
+                    Some(&mut self.lines),
+                    (!effects).then_some(&mut self.no_effect),
+                ];
+                for into in into.into_iter().flatten() {
+                    let lines = part.lines_in(snapshot).map(|n| n as u32);
+                    let of_id = into.entry(id.to_string()).or_default();
+                    of_id.entry(part.lines.0.clone()).or_default().extend(lines);
+                }
             }
             // A case that fails can stop before the function does what it does.
             for part in parts.iter_mut().filter(|_| ran && passes) {
@@ -1039,7 +1062,10 @@ impl<'a> Private<'a> {
         };
         match self.doubt.get(id) {
             Some(&doubt) => Some(doubt),
-            None if parts.iter().all(|part| part.ran) => None,
+            None if parts.iter().all(|part| part.ran) => {
+                let shows_none = self.no_effect.get(id) == self.lines.get(id);
+                (self.bare.contains(id) && !shows_none).then_some(NOT_TOLD)
+            }
             None if parts.iter().all(|part| !part.own) => Some(SHARED),
             None if parts.iter().any(|part| !part.ran && at_start(part)) => Some(AT_START),
             None => Some(NO_RUN),
@@ -1049,6 +1075,7 @@ impl<'a> Private<'a> {
 
 const NOT_CALLED: &str = "it ran in the step of a function that does not call it in the code, such as through an observer, after the answer or in a loop, and then no other run shows whose it is.";
 const NOT_CLEAR: &str = "it ran in a step with a thing that has no type or no caller.";
+const NOT_TOLD: &str = "it states no effect, and it ran in a step with an effect that a type of another function states: no run shows whose it is. Add a case of a function that calls it and has no effect.";
 const SHARED: &str = "another function has the same lines.";
 const AT_START: &str = "the lines of its handler in the registration, or of a local function that it names, also ran at the start, so no case shows that it ran. When the registration has the whole handler, a line between its first and its last one can show it.";
 const NO_RUN: &str = "no case that passes shows that it ran: a case with mocks counts only in its run with them. Add a case of a public function that calls it.";
@@ -1289,7 +1316,8 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                 // planned, or pass before it needs them.
                 let is_last = with_mocks != given.is_empty();
                 let clear = typed && with_caller && told;
-                private.add(&step, &calls, clear, is_last && step.ok);
+                let effects = seen.iter().any(|thing| !matches!(thing, Thing::Call(_)));
+                private.add(&step, &calls, clear, effects, is_last && step.ok);
                 for (file, lines) in step.snapshot.iter().flat_map(|s| &s.last) {
                     if is_last || step.ok || step.refused {
                         proved.entry(file.clone()).or_default().extend(lines);
@@ -2840,7 +2868,7 @@ mod tests {
         let mut warnings = checked.warnings.iter().filter(|w| w.contains(text));
         let warning = warnings.next()?;
         assert_eq!(warnings.next(), None);
-        let mut reasons = [NOT_CALLED, NOT_CLEAR, SHARED, AT_START, NO_RUN].into_iter();
+        let mut reasons = [NOT_CALLED, NOT_CLEAR, NOT_TOLD, SHARED, AT_START, NO_RUN].into_iter();
         reasons.find(|why| warning.contains(why))
     }
 
@@ -3244,8 +3272,44 @@ s|}
     fn a_run_that_does_not_show_a_function_with_no_effect_leaves_it_unknown() {
         type Change = fn(&mut Plan, &mut Observed);
         const ALL: &[u32] = &[20, 21, 22];
-        let cases: [(&str, &str, &[u32], Change); 6] = [
+        /// `w::a` states the write that its step saw.
+        fn with_write(plan: &mut Plan, run: &mut Observed) {
+            plan.types.push(Found {
+                line: 13,
+                lines: (13, 13),
+                effect: Some(obj(r#"{"kind": "write", "file": "/work/x"}"#)),
+                functions: vec!["w::a".into()],
+                ..plan.types[0].clone()
+            });
+            run.runs[0].step.files = vec![FileChange {
+                access: "write".into(),
+                path: "/work/x".into(),
+                detail: "created".into(),
+            }];
+        }
+        let cases: [(&str, &str, &[u32], Change); 9] = [
             ("its case and its caller", "confirmed", ALL, |_, _| {}),
+            ("a write of its caller", "declared", ALL, with_write),
+            (
+                "and also a case with no effect",
+                "confirmed",
+                ALL,
+                |plan, run| {
+                    with_write(plan, run);
+                    plan.sites[0].functions.push("w::b".into());
+                    also_ran(run, 1, ALL, true);
+                },
+            ),
+            (
+                "which does not run each line",
+                "declared",
+                ALL,
+                |plan, run| {
+                    with_write(plan, run);
+                    plan.sites[0].functions.push("w::b".into());
+                    also_ran(run, 1, &[20, 21], true);
+                },
+            ),
             (
                 "a loop runs it in the case of `w::b`",
                 "declared",
@@ -3311,7 +3375,16 @@ s|}
                 change(plan, run);
             });
             assert_eq!(entry_of(&checked, "w::c").0, grade, "{name}");
+            let errors = checked.error_texts();
+            let of_it = errors.iter().any(|e| e.starts_with("w::c: "));
+            assert_eq!(of_it, grade == "unknown", "{name}: {errors:?}");
+            if ["a write of its caller", "which does not run each line"].contains(&name) {
+                assert_eq!(no_proof(&checked), Some(NOT_TOLD), "{name}");
+            }
         }
+        // One that states an effect keeps its proof.
+        let checked = with_private(ALL, with_write);
+        assert_eq!(entry_of(&checked, "w::c").0, "confirmed");
     }
 
     fn db() -> Vec<Flow> {
