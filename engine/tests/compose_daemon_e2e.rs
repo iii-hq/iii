@@ -3907,6 +3907,34 @@ impl ProjectCopy {
         containers: &[(&str, &str)],
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        let file = Self::write(dir.path(), namespace, name, failing, required, containers);
+        let log = std::fs::File::create(dir.path().join("daemon.log")).unwrap();
+        let daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_iii"))
+            .args(["compose", "--up"])
+            .args(flags)
+            .args(["--engine", &format!("ws://127.0.0.1:{port}")])
+            .arg("--file")
+            .arg(&file)
+            .env_remove("III_URL")
+            .env_remove("III_NAMESPACE")
+            .env("III_TELEMETRY_ENABLED", "false")
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn iii compose");
+        Self { name, dir, daemon }
+    }
+
+    /// The compose file of one copy, in `dir`.
+    fn write(
+        dir: &std::path::Path,
+        namespace: &str,
+        name: &str,
+        failing: &str,
+        required: bool,
+        containers: &[(&str, &str)],
+    ) -> std::path::PathBuf {
         let exe = std::env::current_exe().unwrap();
         // A crash that is not restarted stops what starts after it at once.
         let condition = if namespace == "take-over-exit" || namespace == "take-over-dies-late-no" {
@@ -3934,8 +3962,8 @@ impl ProjectCopy {
                 exe = exe.display()
             )
         };
-        let file = project(
-            dir.path(),
+        project(
+            dir,
             &format!(
                 "namespace: {namespace}\nrequired_default: {required}\nstartup_timeout: 30s\n\
                  stop_timeout: 10s\ncontainers:\n{}",
@@ -3958,23 +3986,7 @@ impl ProjectCopy {
                         .unwrap_or_default(),
             ),
             &containers.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
-        );
-        let log = std::fs::File::create(dir.path().join("daemon.log")).unwrap();
-        let daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_iii"))
-            .args(["compose", "--up"])
-            .args(flags)
-            .args(["--engine", &format!("ws://127.0.0.1:{port}")])
-            .arg("--file")
-            .arg(&file)
-            .env_remove("III_URL")
-            .env_remove("III_NAMESPACE")
-            .env("III_TELEMETRY_ENABLED", "false")
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn iii compose");
-        Self { name, dir, daemon }
+        )
     }
 
     fn log(&self) -> String {
@@ -4512,6 +4524,73 @@ async fn take_over_starts_again_a_worker_that_dies_while_the_old_one_drains() {
     seen.client.shutdown_async().await;
 }
 
+/// The running workers were started by `compose::up` on a daemon that answers in another
+/// namespace than the file names: the second copy has no daemon to take over.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_refuses_workers_of_a_daemon_in_another_namespace() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let namespace = "take-over-elsewhere";
+    let seen = Observed::new(port, namespace);
+    let daemon = start_daemon_named(port, "take-over-bare").await;
+    let dir = tempfile::tempdir().unwrap();
+    let containers = [("api", "api"), ("web", "web")];
+    let file = ProjectCopy::write(dir.path(), namespace, "a", "", true, &containers);
+    let file = file.to_str().unwrap();
+    call_in(
+        port,
+        Some("take-over-bare"),
+        "compose::up",
+        json!({ "file": file }),
+    )
+    .await
+    .expect("up");
+    answer(&seen, &["api", "web"], "a", &String::new).await;
+    let mut b = ProjectCopy::start(port, namespace, "b", &["--take-over"]);
+    assert!(!b.exit().await.success(), "{}", b.log());
+    let log = b.log();
+    for said in ["TAKE_OVER_NO_DAEMON", "take-over-bare"] {
+        assert!(log.contains(said), "{said}: {log}");
+    }
+    assert!(b.starts("api").is_empty(), "{log}");
+    answer(&seen, &["api", "web"], "a", &String::new).await;
+    call_in(
+        port,
+        Some("take-over-bare"),
+        "compose::down",
+        json!({ "file": file }),
+    )
+    .await
+    .expect("down");
+    daemon.shutdown().await;
+    seen.client.shutdown_async().await;
+}
+
+/// `api` is refused `shared::who`, which `web` serves. The new copy takes it out of `web` and
+/// moves `api` first: it would be left with neither.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_refuses_a_refused_function_that_its_owner_no_longer_registers() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let namespace = "take-over-refused-owner";
+    let seen = Observed::new(port, namespace);
+    let before = [("web", "shared"), ("api", "shared")];
+    let mut a = ProjectCopy::start_with(port, namespace, "a", &[], "", true, &before);
+    answer(&seen, &["shared"], "a", &|| a.log()).await;
+    started(&a, "api").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let after = [("api", "shared"), ("web", "web")];
+    let flags = ["--take-over"];
+    let mut b = ProjectCopy::start_with(port, namespace, "b", &flags, "", true, &after);
+    assert!(!b.exit().await.success(), "{}", b.log());
+    assert!(b.log().contains("FUNCTION_CHANGES_WORKER"), "{}", b.log());
+    answer(&seen, &["shared"], "a", &|| a.log()).await;
+    a.stop().await;
+    seen.client.shutdown_async().await;
+}
+
 /// The engine restarts while the workers move and gives the second copy the daemon's name: it
 /// stops asking for it.
 #[cfg(unix)]
@@ -4573,13 +4652,17 @@ async fn a_start_first_restart_that_meets_an_engine_restart_starts_the_worker_ag
     of_old.point_at(9);
     of_daemon.point_at(restarted);
     let new = register_answering_worker(restarted, namespace, "new");
-    let second = pids(&starts)[1];
-    let new = tokio::spawn(async move {
-        while alive(second) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        new.shutdown_async().await;
-    });
+    // Each stands for a process, and leaves with it.
+    let leaves_with = |worker: iii_sdk::IIIClient, pid| {
+        tokio::spawn(async move {
+            while alive(pid) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            worker.shutdown_async().await;
+        })
+    };
+    let new = leaves_with(new, pids(&starts)[1]);
+    let old = leaves_with(old, pids(&starts)[0]);
     tokio::time::sleep(Duration::from_secs(4)).await;
     of_old.point_at(restarted);
 
@@ -4595,7 +4678,7 @@ async fn a_start_first_restart_that_meets_an_engine_restart_starts_the_worker_ag
 
     restart.abort();
     new.abort();
-    old.shutdown_async().await;
+    old.abort();
     third.shutdown_async().await;
     daemon.shutdown().await;
 }

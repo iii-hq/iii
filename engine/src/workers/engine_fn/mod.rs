@@ -505,6 +505,9 @@ pub struct WorkerHandoverResult {
     /// Calls the previous worker had not answered when `drain_timeout_ms` ended.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unfinished_calls: Option<usize>,
+    /// After `ready`: the functions the replacement registers.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<String>,
     /// After `ready`: functions the replacement registers that a third worker serves. It would
     /// be refused them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1805,7 +1808,8 @@ impl EngineFunctionsWorker {
                 .engine
                 .handover_ready(&handover_id, millis(timeout_ms))
                 .await
-                .map(|replacement| WorkerHandoverResult {
+                .map(|(replacement, functions)| WorkerHandoverResult {
+                    functions,
                     contested_functions: contested(self.engine.contested_functions(&handover_id)),
                     handover_id,
                     status: "ready".into(),

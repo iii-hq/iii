@@ -595,6 +595,13 @@ async fn a_replaced_worker_that_reconnects_does_not_take_the_name_back() {
     let mut back = Client::connect_with(t.port, "svc", true, Some(previous)).await;
     back.expect("the refusal", rejected).await;
     assert!(!holds_name(&t, &back));
+
+    // Nor on the next connection.
+    let previous = (back.worker_id, back.reattach_token.clone());
+    back.disconnect().await;
+    let mut again = Client::connect_with(t.port, "svc", true, Some(previous)).await;
+    again.expect("the refusal", rejected).await;
+    assert!(!holds_name(&t, &again));
 }
 
 /// The replacement drops and comes back: it reattaches, and replays the

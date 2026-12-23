@@ -50,6 +50,15 @@ const HANDOVER: &str = "engine::workers::handover";
 /// it gives up, so this only ends one left by a daemon that died.
 const HANDOVER_OPEN_FOR: Duration = Duration::from_secs(3600);
 
+/// A replacement that has registered all it will, as `ready` found it.
+#[derive(Default)]
+pub(crate) struct Replacement {
+    /// The functions it registers.
+    pub(crate) functions: Vec<String>,
+    /// Those of them a third worker serves, with that worker.
+    pub(crate) contested: Vec<(String, Option<String>)>,
+}
+
 pub struct EngineClient {
     client: IIIClient,
     /// Namespace this daemon registered in — the same one `compose::*` lands
@@ -458,10 +467,7 @@ impl EngineClient {
                     break;
                 }
             }
-            lost.store(true, Ordering::SeqCst);
-            signal.cancel();
-            // Well inside the SDK's wait before it dials again.
-            client.shutdown_async().await;
+            drop_lost(&client, &lost, &signal).await;
         });
         *self.watch() = Some(task);
     }
@@ -513,8 +519,9 @@ impl EngineClient {
         })
     }
 
-    pub(crate) fn mark_lost(&self) {
-        self.lost.store(true, std::sync::atomic::Ordering::SeqCst);
+    /// Ends a take-over that lost the engine: the connection does not come back.
+    pub(crate) async fn drop_lost(&self) {
+        drop_lost(&self.client, &self.lost, &self.lost_signal).await;
     }
 
     pub(crate) fn is_lost(&self) -> bool {
@@ -931,8 +938,7 @@ impl EngineClient {
             })
     }
 
-    /// Waits, within `wait`, until `child` has registered all it will. Nothing moves. Returns the
-    /// functions it registers that a third worker serves.
+    /// Waits, within `wait`, until `child` has registered all it will. Nothing moves.
     pub(crate) async fn handover_ready(
         &self,
         id: &str,
@@ -940,12 +946,20 @@ impl EngineClient {
         child: &Child,
         wait: Duration,
         log_dir: &std::path::Path,
-    ) -> Result<Vec<(String, Option<String>)>> {
+    ) -> Result<Replacement> {
         let payload = json!({ "action": "ready", "handover_id": id, "timeout_ms": millis(wait) });
         let answer = self
             .wait_for_replacement(payload, container, Some(child), wait, wait, log_dir)
             .await?;
-        Ok(contested_functions(&answer["contested_functions"]))
+        Ok(Replacement {
+            functions: answer["functions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|function| Some(function.as_str()?.to_string()))
+                .collect(),
+            contested: contested_functions(&answer["contested_functions"]),
+        })
     }
 
     /// Moves the name to `child` once it has registered, within `wait`, and gives the worker it
@@ -1098,7 +1112,7 @@ impl EngineClient {
     /// `engine::workers::list` has no namespace filter, so the grouping happens
     /// here. One call answers both questions readiness asks — is it here yet,
     /// and did it land somewhere else — so polling costs no more than before.
-    async fn registered_namespaces(&self, container: &str) -> Result<Vec<String>> {
+    pub(crate) async fn registered_namespaces(&self, container: &str) -> Result<Vec<String>> {
         Ok(self
             .list_workers()
             .await?
@@ -1240,6 +1254,17 @@ pub(crate) enum Cancelled {
     Moved,
     /// The engine did not answer.
     Unknown,
+}
+
+async fn drop_lost(
+    client: &IIIClient,
+    lost: &std::sync::atomic::AtomicBool,
+    signal: &crate::shutdown::ShutdownController,
+) {
+    lost.store(true, std::sync::atomic::Ordering::SeqCst);
+    signal.cancel();
+    // Well inside the SDK's wait before it dials again.
+    client.shutdown_async().await;
 }
 
 fn contested_functions(listed: &Value) -> Vec<(String, Option<String>)> {

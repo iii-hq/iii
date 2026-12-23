@@ -62,6 +62,9 @@ pub(crate) const REPLACEMENT_PREFIX: &str = "handover:";
 /// How long a completed handover is still told apart from one that never moved.
 const REMEMBERED_FOR: Duration = Duration::from_secs(3600);
 
+/// How many replaced connections are told apart from new workers.
+const REPLACED_REMEMBERED: usize = 1024;
+
 /// How often a completing handover looks again.
 const POLL: Duration = Duration::from_millis(20);
 /// How long the replacement's queue must stay unchanged once it holds all the
@@ -231,6 +234,26 @@ impl Engine {
             .is_some_and(|open| open.replacement == Some(worker_id))
     }
 
+    /// Whether the connection `worker_id` had its name taken by a replacement.
+    pub(super) fn was_replaced(&self, worker_id: &Uuid) -> bool {
+        self.replaced().contains(worker_id)
+    }
+
+    /// Ids of replaced connections, the oldest forgotten: nothing says a worker is gone for good.
+    pub(super) fn remember_replaced(&self, worker_id: Uuid) {
+        let mut replaced = self.replaced();
+        if replaced.len() >= REPLACED_REMEMBERED {
+            replaced.pop_front();
+        }
+        replaced.push_back(worker_id);
+    }
+
+    fn replaced(&self) -> std::sync::MutexGuard<'_, VecDeque<Uuid>> {
+        self.replaced_workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Whether handover `id` moved its name, in the last hour.
     pub(crate) fn handover_completed(&self, id: &str) -> bool {
         self.completed_handovers.contains(id)
@@ -268,16 +291,23 @@ impl Engine {
     }
 
     /// Waits, within `wait`, until the replacement of handover `id` has queued
-    /// what it registers. Nothing moves. Returns the replacement's id.
-    pub(crate) async fn handover_ready(&self, id: &str, wait: Duration) -> Result<Uuid, ErrorBody> {
+    /// what it registers. Nothing moves. Returns the replacement's id and the
+    /// functions it queued.
+    pub(crate) async fn handover_ready(
+        &self,
+        id: &str,
+        wait: Duration,
+    ) -> Result<(Uuid, Vec<String>), ErrorBody> {
         let (key, replacement) = self.replacement_ready(id, wait).await?;
-        let (_, queued) = self.queued_registrations(&replacement);
+        let (functions, queued) = self.queued_registrations(&replacement);
         if let Some(mut handover) = self.handovers.get_mut(&key)
             && handover.id == id
         {
             handover.ready = Some((replacement.id, queued));
         }
-        Ok(replacement.id)
+        let mut functions: Vec<_> = functions.into_iter().collect();
+        functions.sort();
+        Ok((replacement.id, functions))
     }
 
     /// Moves the name to the replacement once it has queued what it registers
@@ -309,7 +339,7 @@ impl Engine {
             "Handing the worker name to its replacement"
         );
         previous.replaced.store(true, Ordering::SeqCst);
-        self.replaced_workers.insert(previous.id);
+        self.remember_replaced(previous.id);
         replacement.took_over.store(true, Ordering::SeqCst);
         self.worker_names_released.notify_waiters();
         self.registrations_applied(&replacement).await;

@@ -101,6 +101,19 @@ pub enum ComposeError {
     TakeOverEngineLost,
 
     #[error(
+        "{containers} already run in namespace '{namespace}', but no compose daemon of namespace \
+         '{daemon_namespace}' was running to take over{others}: nothing was taken over. `-n` \
+         names a daemon's namespace and its project's together, so a take-over needs the running \
+         daemon to answer in '{namespace}': stop the running copy, then start this one"
+    )]
+    TakeOverNoDaemon {
+        containers: String,
+        namespace: String,
+        daemon_namespace: String,
+        others: String,
+    },
+
+    #[error(
         "function '{function}' is served by worker '{from}' in the running copy and by '{to}' in \
          this one, and a take-over moves a worker's functions with its name only: nothing was \
          taken over. Stop the running copy, then start this one"
@@ -935,6 +948,7 @@ impl ComposeError {
             Self::TakeOverNeedsEngine => "TAKE_OVER_NEEDS_ENGINE",
             Self::TakeOverEngineLost => "TAKE_OVER_ENGINE_LOST",
             Self::TakeOverUnchecked { .. } => "TAKE_OVER_UNCHECKED",
+            Self::TakeOverNoDaemon { .. } => "TAKE_OVER_NO_DAEMON",
             Self::FunctionChangesWorker { .. } => "FUNCTION_CHANGES_WORKER",
             Self::TakeOverIncomplete { .. } => "TAKE_OVER_INCOMPLETE",
             Self::BuildConflictsWithServeOptions => "BUILD_CONFLICTS_WITH_SERVE_OPTIONS",

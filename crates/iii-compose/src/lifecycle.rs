@@ -31,7 +31,7 @@ use crate::{
     config::{ComposeFile, Container, RestartOrder, RestartPolicy},
     configuration::merge,
     dag,
-    engine::{Cancelled, EngineClient, Handover},
+    engine::{Cancelled, EngineClient, Handover, Replacement},
     error::{ComposeError, Result},
     hooks,
     logs::LogStore,
@@ -442,6 +442,22 @@ async fn up_scoped(
     } else {
         TakeOver::default()
     };
+    // No handover of the daemon's name, and no other has been opened yet: there is no daemon
+    // here to take over, so nothing of the project should be running.
+    if ctx.take_over.is_some()
+        && !ctx.engine.holds_handover()
+        && let Some(error) = without_daemon(ctx, &order).await
+    {
+        report::daemon_line(&format!("{}: {error}", error.code()), true);
+        report::summary_failed("up", error.code(), began.elapsed());
+        return Some(OpResult {
+            operation_id,
+            status: OpStatus::Failed,
+            changed: false,
+            containers: results,
+            primary_error: Some(OpError::from(&error)),
+        });
+    }
     // While nothing has moved, losing the engine ends the take-over, once a handover is open
     // (the daemon watches from the moment it connects).
     let shutdown = match shutdown {
@@ -689,7 +705,7 @@ async fn up_scoped(
         let lost =
             ctx.engine.is_lost() || (ctx.engine.holds_handover() && !ctx.engine.is_connected());
         if lost {
-            ctx.engine.mark_lost();
+            ctx.engine.drop_lost().await;
         }
         let (error, interrupted) = match conflicts {
             Some(Some((key, error))) if !lost => (Some((key, error)), false),
@@ -768,6 +784,39 @@ async fn up_scoped(
     })
 }
 
+/// Why a take-over with no daemon to take over cannot go on: workers of the project are running.
+async fn without_daemon(ctx: &LifecycleCtx<'_>, order: &[String]) -> Option<ComposeError> {
+    let mut running = Vec::new();
+    for key in order {
+        if ctx
+            .engine
+            .is_registered(ctx.project_namespace, key)
+            .await
+            .unwrap_or(false)
+        {
+            running.push(key.as_str());
+        }
+    }
+    if running.is_empty() {
+        return None;
+    }
+    let mut daemons = ctx
+        .engine
+        .registered_namespaces(crate::daemon::DAEMON_WORKER_NAME)
+        .await
+        .unwrap_or_default();
+    daemons.retain(|namespace| namespace != ctx.compose_namespace);
+    Some(ComposeError::TakeOverNoDaemon {
+        containers: running.join(", "),
+        namespace: ctx.project_namespace.to_string(),
+        daemon_namespace: ctx.compose_namespace.to_string(),
+        others: match daemons.is_empty() {
+            true => String::new(),
+            false => format!(" (compose daemons answer in: {})", daemons.join(", ")),
+        },
+    })
+}
+
 /// Returns when the watch has found the engine lost.
 async fn lost(engine: &EngineClient) {
     let mut signal = engine.lost_signal();
@@ -802,8 +851,10 @@ async fn conflicts(
     if started.iter().any(|key| !take_over.held.contains_key(key)) {
         tokio::time::sleep(REGISTRATIONS_SETTLE).await;
     }
+    // What each worker was refused, and what each replacement registers.
+    let mut ready = BTreeMap::new();
     for key in started {
-        let refused = match (take_over.held.get(key), children.get(key)) {
+        let replacement = match (take_over.held.get(key), children.get(key)) {
             (Some(handover), Some(child)) => ctx
                 .engine
                 .handover_ready(
@@ -815,13 +866,18 @@ async fn conflicts(
                 )
                 .await
                 .unwrap_or_default(),
-            _ => {
-                ctx.engine
+            _ => Replacement {
+                contested: ctx
+                    .engine
                     .refused_functions(ctx.project_namespace, key)
-                    .await
-            }
+                    .await,
+                ..Default::default()
+            },
         };
-        // One the running copy's worker was refused too changes nothing.
+        ready.insert(key, replacement);
+    }
+    for key in started {
+        // What the running copy's worker was refused too.
         let already = match take_over.held.contains_key(key) {
             true => {
                 ctx.engine
@@ -830,12 +886,19 @@ async fn conflicts(
             }
             false => Vec::new(),
         };
-        let elsewhere = refused.into_iter().find_map(|(function, owner)| {
-            if already.iter().any(|(refused, _)| *refused == function) {
+        let elsewhere = ready[key].contested.iter().find_map(|(function, owner)| {
+            let owner = owner
+                .as_ref()
+                .filter(|owner| *owner != key && peers.contains(owner))?;
+            // It changes nothing while the worker that serves it goes on registering it.
+            if already.iter().any(|(refused, _)| refused == function)
+                && ready
+                    .get(owner)
+                    .is_some_and(|owner| owner.functions.contains(function))
+            {
                 return None;
             }
-            let owner = owner.filter(|owner| owner != key && peers.contains(owner))?;
-            Some((function, owner))
+            Some((function.clone(), owner.clone()))
         });
         if let Some((function, from)) = elsewhere {
             let error = ComposeError::FunctionChangesWorker {
