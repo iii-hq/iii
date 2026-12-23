@@ -308,15 +308,27 @@ impl<'a> Modules<'a> {
             }
         }
         let base = parts.join("/");
-        let candidates = if base.ends_with(".ts") {
-            vec![base]
-        } else {
-            let stem = base.strip_suffix(".js").unwrap_or(&base);
-            vec![
-                format!("{stem}.ts"),
-                format!("{stem}.d.ts"),
-                format!("{base}/index.ts"),
-            ]
+        // As TypeScript finds them: an import names the output, `./types.mjs` of `types.mts`.
+        let of = |stem: &str, ends: &[&str]| -> Vec<String> {
+            ends.iter().map(|end| format!("{stem}{end}")).collect()
+        };
+        let candidates = match base.rsplit_once('.') {
+            Some((_, "ts" | "tsx" | "mts" | "cts")) => vec![base],
+            Some((stem, "js")) => of(stem, &[".ts", ".tsx", ".d.ts"]),
+            Some((stem, "jsx")) => of(stem, &[".tsx", ".d.ts"]),
+            Some((stem, "mjs")) => of(stem, &[".mts", ".d.mts"]),
+            Some((stem, "cjs")) => of(stem, &[".cts", ".d.cts"]),
+            _ => of(
+                &base,
+                &[
+                    ".ts",
+                    ".tsx",
+                    ".d.ts",
+                    "/index.ts",
+                    "/index.tsx",
+                    "/index.d.ts",
+                ],
+            ),
         };
         candidates
             .iter()

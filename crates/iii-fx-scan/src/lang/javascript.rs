@@ -649,7 +649,7 @@ fn on_client<'a>(scopes: &Scopes<'a>, function: N<'a>) -> bool {
 }
 
 /// The value in parentheses, a type, `!` or `await`.
-fn inside(node: N) -> N {
+pub(super) fn inside(node: N) -> N {
     let mut node = node;
     while node.is(&WRAPPERS) {
         // TypeScript `<any>{ .. }` has its type first.
@@ -1043,6 +1043,20 @@ pub(super) fn required(value: Option<N>) -> Option<N> {
     (function.kind() == "import" || function.text() == "require").then_some(call)
 }
 
+/// The value is a module: `require('./x')`, `await import('./x')`. `import('./x')` is a promise.
+pub(super) fn is_module(value: N) -> bool {
+    let Some(call) = required(Some(value)) else {
+        return false;
+    };
+    let mut awaited = call.field("function").is_none_or(|f| f.kind() != "import");
+    let mut node = Some(call);
+    while let Some(part) = node.filter(|_| !awaited) {
+        awaited = part.kind() == "await_expression";
+        node = part.parent().filter(|_| !part.same(value));
+    }
+    awaited
+}
+
 /// The largest expression around `node` whose value can be the one of `node`, as
 /// `(r)`, `r!`, `p ? r : q` and `r ?? q`, and the nodes around it.
 fn whole_value<'a>(scopes: &Scopes<'a>, mut node: N<'a>) -> (N<'a>, Vec<N<'a>>) {
@@ -1122,13 +1136,39 @@ fn only_read<'a>(scopes: &Scopes<'a>, name: N<'a>) -> bool {
     }
 }
 
-pub(super) fn constants(root: N) -> Vec<(String, String)> {
+pub(super) fn constants<'a>(root: N<'a>) -> Vec<(N<'a>, String, String)> {
     root.walk()
         .filter(|node| node.kind() == "variable_declarator")
         .filter_map(|node| {
-            unquote(node.field("value")).map(|value| (text(node.field("name")), value))
+            unquote(node.field("value")).map(|value| (node, text(node.field("name")), value))
         })
         .collect()
+}
+
+/// The name that has the value of the key `name` in the object `value`: `SAVE` of
+/// `{ SAVE }`, `ID` of `{ SAVE: ID } as const`. The last part that gives the key has its value.
+/// None for another value, for a getter, and when a later part can give the key: `...all`,
+/// `[key]: ID`.
+pub(super) fn name_in<'a>(value: N<'a>, name: &str) -> Option<N<'a>> {
+    let object = inside(value);
+    if object.kind() != "object" {
+        return None;
+    }
+    let mut last = None;
+    for part in object.named_without(&["comment"]) {
+        let (key, value) = match part.kind() {
+            "shorthand_property_identifier" => (Some(part.text()), Some(part)),
+            "pair" => (part.field("key").and_then(key_name), part.field("value")),
+            // A method, a getter, or a setter.
+            _ => (part.field("name").and_then(key_name), None),
+        };
+        match key {
+            Some(key) if key != name => {}
+            Some(_) => last = value,
+            None => last = None,
+        }
+    }
+    last.filter(|last| last.is(&["identifier", "shorthand_property_identifier"]))
 }
 
 pub(super) fn function_name(node: N) -> Option<String> {

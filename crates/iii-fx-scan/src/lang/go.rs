@@ -53,7 +53,22 @@ pub(super) fn engine_calls<'a>(root: N<'a>) -> Vec<(N<'a>, Option<N<'a>>)> {
     out
 }
 
-pub(super) fn constants(root: N) -> Vec<(String, String)> {
+/// Whether an import of the file has the name `name`: its alias, or the last part of its
+/// path, `ids` of `"example.com/w/ids"` and of `"example.com/w/ids/v2"`.
+pub(crate) fn imports(root: N, name: &str) -> bool {
+    let is_version = |part: &&str| {
+        let number = part.strip_prefix('v').unwrap_or_default();
+        !number.is_empty() && number.chars().all(|c| c.is_ascii_digit())
+    };
+    let mut specs = root.walk().filter(|node| node.kind() == "import_spec");
+    specs.any(|spec| match spec.field("name") {
+        Some(alias) => alias.text() == name,
+        None => unquote(spec.field("path"))
+            .is_some_and(|path| path.rsplit('/').find(|part| !is_version(part)) == Some(name)),
+    })
+}
+
+pub(super) fn constants<'a>(root: N<'a>) -> Vec<(N<'a>, String, String)> {
     let mut out = Vec::new();
     for node in root.walk() {
         if !node.is(&["const_spec", "var_spec"]) {
@@ -63,7 +78,7 @@ pub(super) fn constants(root: N) -> Vec<(String, String)> {
         let items = node.field("value").map(|v| v.named()).unwrap_or_default();
         for (name, value) in names.into_iter().zip(items) {
             if let Some(value) = unquote(Some(value)) {
-                out.push((name.text(), value));
+                out.push((node, name.text(), value));
             }
         }
     }

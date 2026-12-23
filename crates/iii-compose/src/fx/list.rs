@@ -120,6 +120,20 @@ impl Checked {
         }
     }
 
+    /// Puts the grade of the result in the list, which has the grades without the ERRORs.
+    pub fn give_grades(&mut self) {
+        let Some(Json::Object(functions)) = self.list.get_mut("functions") else {
+            return;
+        };
+        for (id, function) in functions.iter_mut().filter(|(id, _)| *id != START) {
+            if let Json::Object(function) = function
+                && !errors_of(&self.errors, id).is_empty()
+            {
+                function.insert("grade".into(), "unknown".into());
+            }
+        }
+    }
+
     /// The bytes of `interface.json`.
     pub fn interface_text(&self) -> String {
         super::json::to_json(&Json::Object(self.interface.clone())) + "\n"
@@ -1939,6 +1953,19 @@ mod tests {
             effects_of_entry(&interface, "a::h")[1],
             r#"{"kind": "write", "name": "a:E", "place": {"file": "/work/e"}, "from": {"function": "a::f", "grade": "unknown"}}"#
         );
+        // The list of the result has the same grade.
+        let mut checked = Checked {
+            list: list.clone(),
+            errors: vec![faults[0].clone()],
+            ..Checked::default()
+        };
+        checked.give_grades();
+        let grade = |id: &str| {
+            let functions = checked.list["functions"].as_obj().expect("the functions");
+            functions[id].as_obj().expect("a function")["grade"].clone()
+        };
+        assert_eq!(grade("a::f"), Json::from("unknown"));
+        assert_eq!(grade("a::h"), Json::from("declared"));
         // An ERROR with no function, or of the start: each function.
         assert!(faults[1].names("a::h") && faults[1].names("a::f"));
         assert!(Fault::of("s".into(), &[START.to_string(), "a::f".into()]).names("a::h"));
