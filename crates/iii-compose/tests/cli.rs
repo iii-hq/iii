@@ -135,6 +135,7 @@ fn a_programmatic_file_without_up_is_refused() {
         frozen: false,
         take_over: false,
         leave_running: vec![],
+        config_function: None,
         file: Some("other.yaml".into()),
         command: None,
     }
@@ -237,6 +238,7 @@ fn build_conflicts_with_daemon_options() {
         frozen: false,
         take_over: false,
         leave_running: vec![],
+        config_function: None,
         file: None,
         command: Some(ComposeSubcommand::Build(BuildCli {
             file: "worker-compose.yaml".into(),
@@ -572,6 +574,25 @@ fn take_over_requires_up_and_reaches_the_plan() {
         panic!("expected to serve");
     };
     assert!(take_over);
+}
+
+#[test]
+fn the_config_function_reaches_the_plan() {
+    let ComposeCommand::Serve {
+        config_function, ..
+    } = parse(&[
+        "iii",
+        "compose",
+        "--up",
+        "--config-function",
+        "host::config",
+    ])
+    .plan()
+    .unwrap()
+    else {
+        panic!("expected to serve");
+    };
+    assert_eq!(config_function.as_deref(), Some("host::config"));
 }
 
 #[test]

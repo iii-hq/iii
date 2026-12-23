@@ -216,6 +216,7 @@ pub async fn run(cli: ComposeCli) -> i32 {
             frozen,
             take_over,
             leave_running,
+            config_function,
         } => match serve(
             explicit_engine_url,
             explicit_daemon_namespace,
@@ -224,6 +225,7 @@ pub async fn run(cli: ComposeCli) -> i32 {
             frozen,
             take_over,
             leave_running,
+            config_function,
         )
         .await
         {
@@ -457,6 +459,10 @@ fn print_worker_logs(
 /// may be the new binary on trial, or the old one back after a rollback. When
 /// the daemon stops, a restart the update asked for `exec`s the next binary
 /// instead of returning.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The parsed command line, as it arrived"
+)]
 async fn serve(
     explicit_engine_url: Option<String>,
     explicit_daemon_namespace: Option<String>,
@@ -465,6 +471,7 @@ async fn serve(
     frozen: bool,
     take_over: bool,
     leave_running: Vec<String>,
+    config_function: Option<String>,
 ) -> Result<()> {
     // An engine update checking this binary before it swaps it in: read what a start reads,
     // say so, and touch nothing.
@@ -477,6 +484,7 @@ async fn serve(
             frozen,
             take_over,
             leave_running,
+            config_function,
             None,
             None,
         )
@@ -500,6 +508,7 @@ async fn serve(
         frozen,
         take_over,
         leave_running,
+        config_function,
         resume.as_ref(),
         Some(shutdown),
     )
@@ -519,6 +528,7 @@ async fn serve_project(
     frozen: bool,
     take_over: bool,
     leave_running: Vec<String>,
+    config_function: Option<String>,
     resume: Option<&engine_update::Resume>,
     shutdown: Option<shutdown::ShutdownSignal>,
 ) -> Result<()> {
@@ -690,6 +700,7 @@ async fn serve_project(
             daemon_namespace,
             explicit_daemon_namespace,
             start_project,
+            config_function,
             managed_engine.as_ref(),
             engine_policy,
             shutdown,
@@ -791,11 +802,13 @@ struct InitialProject {
     resume: Option<engine_update::Resume>,
 }
 
+#[expect(clippy::too_many_arguments, reason = "What `serve_project` resolved")]
 async fn serve_daemon(
     engine_url: String,
     daemon_namespace: String,
     project_namespace_override: Option<String>,
     mut start: Option<InitialProject>,
+    config_function: Option<String>,
     managed_engine: Option<&managed_engine::ManagedEngine>,
     engine_policy: daemon::EnginePolicy,
     shutdown: shutdown::ShutdownSignal,
@@ -840,6 +853,9 @@ async fn serve_daemon(
         shutdown::ShutdownController::with_parent(shutdown.clone()),
         token.as_deref(),
     );
+    if let Some(function) = config_function {
+        daemon.engine().use_config_function(function);
+    }
     // From here on: an engine restarted while this copy prepares would give it the name.
     if token.is_some() {
         if own_handover.is_some() {
@@ -1433,9 +1449,20 @@ mod tests {
         let path = dir.path().join("worker-compose.yaml");
         std::fs::write(&path, "engine: { workers: {} }\ncontainers: {}\n").unwrap();
 
-        let error = super::serve_project(None, None, path, true, false, true, vec![], None, None)
-            .await
-            .unwrap_err();
+        let error = super::serve_project(
+            None,
+            None,
+            path,
+            true,
+            false,
+            true,
+            vec![],
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
 
         assert_eq!(error.code(), "TAKE_OVER_NEEDS_ENGINE");
     }
@@ -1451,9 +1478,10 @@ mod tests {
         .unwrap();
 
         let leave = vec!["htpp".to_string()];
-        let error = super::serve_project(None, None, path, true, false, true, leave, None, None)
-            .await
-            .unwrap_err();
+        let error =
+            super::serve_project(None, None, path, true, false, true, leave, None, None, None)
+                .await
+                .unwrap_err();
 
         assert_eq!(error.code(), "UNKNOWN_CONTAINER");
     }
@@ -1473,7 +1501,7 @@ mod tests {
         let compose_path = path.canonicalize().unwrap();
         let state = crate::state::StateStore::for_project(&namespace, &compose_path).unwrap();
 
-        let error = serve(None, None, path, true, true, false, vec![])
+        let error = serve(None, None, path, true, true, false, vec![], None)
             .await
             .unwrap_err();
 

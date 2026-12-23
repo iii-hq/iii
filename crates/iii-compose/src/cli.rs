@@ -85,6 +85,12 @@ pub struct ComposeCli {
     #[arg(long, value_name = "CONTAINER", requires = "take_over")]
     pub leave_running: Vec<String>,
 
+    /// Call this function (in the `default` namespace) with `{id, value}` before writing a
+    /// worker's configuration, and write the `value` it answers. For a host that runs the project
+    /// and sets some of it itself, such as the address a worker listens on.
+    #[arg(long, value_name = "FUNCTION_ID")]
+    pub config_function: Option<String>,
+
     /// The compose file. Only valid with `--up`. Defaults to
     /// `./worker-compose.yaml`, the same fallback `compose::up` uses when a
     /// call names no file.
@@ -187,6 +193,8 @@ pub enum ComposeCommand {
         take_over: bool,
         /// The containers the taken-over copy is left running.
         leave_running: Vec<String>,
+        /// The function with the last word on each configuration written.
+        config_function: Option<String>,
     },
     /// Read process output through the already-running daemon.
     Logs {
@@ -212,6 +220,7 @@ impl ComposeCli {
                         || self.frozen
                         || self.take_over
                         || !self.leave_running.is_empty()
+                        || self.config_function.is_some()
                         || self.file.is_some()
                     {
                         return Err(ComposeError::BuildConflictsWithServeOptions);
@@ -265,6 +274,7 @@ impl ComposeCli {
             frozen: self.frozen,
             take_over: self.take_over,
             leave_running: self.leave_running.clone(),
+            config_function: self.config_function.clone(),
         })
     }
 

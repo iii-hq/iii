@@ -80,6 +80,8 @@ pub struct EngineClient {
     /// Whether a take-over has opened a handover: from then on a lost engine ends it.
     handed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     watch: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// `--config-function`: what has the last word on a configuration before it is written.
+    config_function: std::sync::OnceLock<String>,
 }
 
 /// The last few lines a container printed, for an error that would otherwise
@@ -165,6 +167,7 @@ impl EngineClient {
             lost_signal: Default::default(),
             handed: Default::default(),
             watch: Default::default(),
+            config_function: Default::default(),
         }
     }
 
@@ -217,7 +220,13 @@ impl EngineClient {
             lost_signal: Default::default(),
             handed: Default::default(),
             watch: Default::default(),
+            config_function: Default::default(),
         }
+    }
+
+    /// From now on `function` has the last word on each configuration [`Self::set_config`] writes.
+    pub(crate) fn use_config_function(&self, function: String) {
+        let _ = self.config_function.set(function);
     }
 
     /// Whether `iii compose --up --take-over` moved this daemon's name to a later one. Sticky:
@@ -608,12 +617,38 @@ impl EngineClient {
             })
     }
 
-    /// Update active configuration before spawn without touching persistent storage.
+    /// Update active configuration before spawn without touching persistent storage. With a
+    /// `--config-function`, what is written is what it answers: a running worker that reads the
+    /// same entry never sees the value without it.
     pub async fn set_config(&self, name: &str, value: serde_yaml::Value) -> Result<()> {
-        let value = serde_json::to_value(value).map_err(|err| ComposeError::ConfigFetchFailed {
-            name: name.into(),
-            message: err.to_string(),
-        })?;
+        let mut value =
+            serde_json::to_value(value).map_err(|err| ComposeError::ConfigFetchFailed {
+                name: name.into(),
+                message: err.to_string(),
+            })?;
+        if let Some(function) = self.config_function.get() {
+            let failed = |message: String| ComposeError::ConfigFetchFailed {
+                name: name.into(),
+                message: format!("the --config-function {function} {message}"),
+            };
+            let mut answer = self
+                .client
+                .call(
+                    CallRequest {
+                        function_id: function.clone(),
+                        payload: json!({"id": name, "value": value}),
+                        action: None,
+                        timeout_ms: Some(CALL_TIMEOUT_MS),
+                    }
+                    .namespace(DEFAULT_NAMESPACE),
+                )
+                .await
+                .map_err(|err| failed(format!("failed: {err}")))?;
+            value = answer
+                .get_mut("value")
+                .map(Value::take)
+                .ok_or_else(|| failed("answered no `value`".into()))?;
+        }
         self.client
             .call(
                 CallRequest {

@@ -4881,6 +4881,67 @@ async fn take_over_leaves_running_what_it_is_told_to() {
     seen.client.shutdown_async().await;
 }
 
+/// `--config-function` has the last word on what a worker is configured with, so the running copy
+/// never sees what only the second copy's file says; and what it refuses moves nothing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_writes_the_configuration_the_config_function_answers() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    isolate_state();
+    let port = spawn_engine().await;
+    let namespace = "take-over-config";
+    let seen = Arc::new(Observed::new(port, namespace));
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let refuses = Arc::new(AtomicBool::new(false));
+    seen.client.register_function(
+        "host::config",
+        RegisterFunction::new({
+            let (asked, refuses) = (asked.clone(), refuses.clone());
+            move |input: Value| {
+                let entry = (input["id"].clone(), input["value"].clone());
+                asked.lock().unwrap().push(entry);
+                match refuses.load(SeqCst) {
+                    true => Err(iii_sdk::Error::Handler("not now".into())),
+                    false => Ok(json!({ "value": { "copy": "host" } })),
+                }
+            }
+        }),
+    );
+    let mut a = ProjectCopy::start(port, namespace, "a", &["--config-function", "host::config"]);
+    seen.wait_for(&a).await;
+
+    let done = Arc::new(AtomicBool::new(false));
+    let reads = tokio::spawn({
+        let (seen, done) = (seen.clone(), done.clone());
+        async move {
+            while !done.load(SeqCst) {
+                assert_eq!(seen.configuration("api").await, json!({ "copy": "host" }));
+            }
+        }
+    });
+    let flags = ["--take-over", "--config-function", "host::config"];
+    refuses.store(true, SeqCst);
+    let mut refused = ProjectCopy::start(port, namespace, "refused", &flags);
+    assert!(!refused.exit().await.success(), "{}", refused.log());
+    for said in ["CONFIG_FETCH_FAILED", "host::config", "not now"] {
+        assert!(refused.log().contains(said), "{said}: {}", refused.log());
+    }
+    seen.answered_by(&a).await.expect("the running copy");
+
+    refuses.store(false, SeqCst);
+    let mut b = ProjectCopy::start(port, namespace, "b", &flags);
+    seen.wait_for(&b).await;
+    done.store(true, SeqCst);
+    reads.await.expect("only what the function answered");
+    for key in ["api", "web"] {
+        let entry = (json!(format!("{namespace}-{key}")), json!({ "copy": "b" }));
+        assert!(asked.lock().unwrap().contains(&entry), "{entry:?}");
+    }
+    a.stop().await;
+    b.stop().await;
+    seen.client.shutdown_async().await;
+}
+
 /// The running copy does not stop what was replaced: the take-over goes on, and that copy stops
 /// it when it is told to stop.
 #[cfg(unix)]
