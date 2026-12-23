@@ -909,18 +909,24 @@ already in a sandbox of the check. The check starts the `command` of the line. W
 starts the worker as with no `scripts.run`: with the `scripts.start` of the manifest, or `./<bin>` for
 a `deploy: binary` worker (see [Limits](#limits)). It reads `worker`, `command` and `stop_grace_ms`,
 as `key=value` or in `--json`. A line that it cannot read fails with `FX_BAD_REQUEST`, for each worker
-of the run:
+of the run, `package://` too:
 
 - a line that does not start with `iii call sandbox::start`, such as `$III call sandbox::start`;
-- a line in which the host's shell replaces a `$` or a backquote;
+- a line in which the host's shell replaces a `$` or a backquote, or with a quote that is not closed;
 - another argument, or another container as its `worker`;
-- a `command` that is empty or not a text.
+- a `command` that is empty or not a text, or the `command` of a `package://` worker, which
+  `sandbox::start` refuses too.
 
-[The relink](#the-relink) starts no worker and does not read the line.
+A `package://` worker starts its published program: the check does not read another command in its
+`scripts.run`. [The relink](#the-relink) starts no worker, so it needs no start command and does not
+read the line.
 
 The run holds the worker, the workers in its `start_after` and in its manifest `dependencies`, the
 workers they need in turn, and the workers whose `start_after` names the worker under test. The
-sandbox adapter of the project (`sandbox-libkrun`) is not in it: the check has its own. Workers start in
+sandbox adapter of the project is not in it, because the check has its own: the first container with
+the package or manifest name of `engine.sandbox.adapter` (default: `sandbox-libkrun`). For an alias of
+a package, `worker-compose.lock` gives the name. When the `dependencies` of a manifest in the run name
+that container, the check gives a warning: a call of its functions fails. Workers start in
 `start_after` order. Each one gets `III_URL` (the check's engine), `III_WORKER_NAME`, and
 `III_CONFIG_NAME`. A dependency's `interface.json` goes beside its program in its VM. The worker
 under test gets no `interface.json`, and `III_INTERFACE` empty, after the `env` of its `cases.json`:
