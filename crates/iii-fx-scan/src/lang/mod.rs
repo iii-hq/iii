@@ -71,6 +71,8 @@ pub(crate) enum Key {
     Fn(String),
     Method(String),
     Path(Option<String>, String),
+    /// Rust: a `macro_rules!`. Its body is code of the function that uses it.
+    Macro(String),
 }
 
 /// What the code of a worker does that lets an object hold one of its free
@@ -810,6 +812,14 @@ impl Lang {
         match self {
             Lang::JavaScript => javascript::declares_class(scopes, name),
             _ => python::declared_once(scopes, name) && own(&name.text(), true),
+        }
+    }
+
+    /// The `macro_rules!` that a node uses. Rust only.
+    pub(crate) fn macro_key(self, node: N) -> Option<Key> {
+        match self {
+            Lang::Rust => rust::macro_key(node),
+            _ => None,
         }
     }
 

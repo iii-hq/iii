@@ -165,7 +165,9 @@ pub use build::{
     BuildAdditions, BuildFile, COVERAGE_CRATES, GoBuild, RustBuild, build_additions,
     without_line_directives,
 };
-pub use host::{ARCHIVE_BUDGET, GoTotals, HostCoverage, LINES_BUDGET, go_lines, llvm_lines};
+pub use host::{
+    ARCHIVE_BUDGET, GoTotals, HostCoverage, LINES_BUDGET, OUT_DIR, go_lines, llvm_lines,
+};
 pub use snapshot::{
     FileTotal, Lines, Snapshot, is_fx_file, result, skip_line, source_lines, without_fx,
 };

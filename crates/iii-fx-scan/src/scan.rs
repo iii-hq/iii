@@ -35,8 +35,8 @@ use crate::source::{
 use crate::tree::{N, keyed, last_part, object_of, squeeze, starts_upper, text, unquote, within};
 use crate::value::{Defined, Definition, read_laws, read_type, statement};
 use crate::{
-    Bindings, Call, HELPER_STEPS, Inferred, NODE_STEPS, OTHER_ID, Observer, START, Scan, Type,
-    Unread,
+    Bindings, Call, HELPER_STEPS, Inferred, Macros, NODE_STEPS, OTHER_ID, Observer, START, Scan,
+    Type, Unread,
 };
 use left_out::LeftOut;
 use names::{Bodies, Names, Visited};
@@ -1272,6 +1272,7 @@ impl<'a> Scanner<'a> {
                 let arguments = crate::access::arguments(current);
                 out.extend(keys.into_iter().map(|key| (key, arguments)));
             }
+            out.extend(lang.macro_key(current).map(|key| (key, None)));
             if lang == Lang::Rust {
                 held.extend(self.kept(file, current).flatten().into_iter().flatten());
             }
@@ -1280,8 +1281,14 @@ impl<'a> Scanner<'a> {
         (out, held)
     }
 
-    /// The definitions that the roots name, and the ones those name, and so on.
-    fn reach(&self, roots: &[At<'a>], stop: &dyn Fn(usize, N<'a>) -> bool) -> Vec<At<'a>> {
+    /// The definitions that the roots name, and the ones those name, and so on; with `macros`,
+    /// also the `macro_rules!`.
+    fn reach(
+        &self,
+        roots: &[At<'a>],
+        stop: &dyn Fn(usize, N<'a>) -> bool,
+        macros: bool,
+    ) -> Vec<At<'a>> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         let mut todo = roots.to_vec();
@@ -1298,6 +1305,9 @@ impl<'a> Scanner<'a> {
             let (names, held) = self.references(file, node, stop);
             todo.extend(held);
             for (name, arguments) in names {
+                if !macros && matches!(name, Key::Macro(_)) {
+                    continue;
+                }
                 let named: Vec<At> = (self.definitions.get(&name).into_iter().flatten())
                     .filter(|&&(to, definition)| self.can_name(file, to, definition))
                     .copied()
@@ -1652,7 +1662,8 @@ fn scan_files(
                 s.own_fields
                     .extend(fields.map(|field| text(field.field("attribute"))));
             }
-            if node.is(lang.function_types()) && !in_tests(lang, node) {
+            let defines = node.is(lang.function_types()) || node.kind() == "macro_definition";
+            if defines && !in_tests(lang, node) {
                 for key in lang.definition_keys(node, file, s.exported[file], &s.held) {
                     s.definitions.entry(key).or_default().push((file, node));
                 }
@@ -1884,7 +1895,7 @@ fn scan_files(
                 }),
             }
         }
-        function_reach.insert(id.clone(), s.reach(&roots, &is_handler));
+        function_reach.insert(id.clone(), s.reach(&roots, &is_handler, true));
     }
     // The start reaches `main`, the top level of each file, and what they name, but not the handlers.
     let mut start_roots: Vec<At> = Vec::new();
@@ -1902,7 +1913,8 @@ fn scan_files(
             && node.parent().is_some_and(|p| p.is(&["program", "module"]))
     };
     let start_stop = |file: usize, node: N| is_handler(file, node) || top_level(file, node);
-    let start_reach = s.reach(&start_roots, &start_stop);
+    // The scan does not know a handler in the body of a macro: the start reaches no body.
+    let start_reach = s.reach(&start_roots, &start_stop, false);
     // The top of a file is no body: a line there with no function around it is the start's.
     let start_reach: Vec<At> = (start_reach.into_iter())
         .filter(|&(file, node)| !node.same(s.roots[file]))
@@ -2187,23 +2199,34 @@ fn scan_files(
     }
 
     // The lines of a function: its handler, and every local function the handler names.
+    let lines_of = |&(file, node): &At| {
+        let name = s.name(file).to_string();
+        (name, node.first_line(), node.last_line())
+    };
     let functions = s
         .function_reach
         .iter()
         .map(|(id, reached)| {
-            let lines: BTreeSet<(String, usize, usize)> = reached
-                .iter()
-                .map(|&(file, node)| {
-                    (
-                        s.name(file).to_string(),
-                        node.first_line(),
-                        node.last_line(),
-                    )
-                })
-                .collect();
+            let lines: BTreeSet<(String, usize, usize)> = reached.iter().map(lines_of).collect();
             (id.clone(), lines.into_iter().collect())
         })
         .collect();
+
+    let mut macros = Macros::default();
+    for (file, root) in s.roots.iter().enumerate() {
+        let own = |node: &N| {
+            let key = s.langs[file].macro_key(*node);
+            key.is_some_and(|key| s.definitions.contains_key(&key))
+        };
+        let uses = root.walk().filter(own);
+        let lines = uses.map(|node| (s.name(file).to_string(), node.first_line()));
+        macros.uses.extend(lines);
+    }
+    for (key, of) in &s.definitions {
+        if matches!(key, Key::Macro(_)) {
+            macros.bodies.extend(of.iter().map(lines_of));
+        }
+    }
 
     if let Some(over) = s.over() {
         return Ok(Err(over));
@@ -2219,5 +2242,6 @@ fn scan_files(
         schemas: Modules::new(files).schemas(&sites),
         unread,
         left_out: left_out::names(left_out),
+        macros,
     }))
 }

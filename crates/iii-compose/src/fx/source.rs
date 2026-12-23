@@ -53,6 +53,7 @@ use super::error::FxError;
 use super::gate::{Gate, of_the_host, read_text};
 use super::includes::{Included, Refused, git_ignores, included, output, project_rule};
 use super::json::{Json, Obj};
+use super::list::Fault;
 use super::postgres::{self, Fixture};
 use super::run::{Plan, RunResult};
 
@@ -1053,6 +1054,32 @@ pub(crate) fn not_scanned(plan: &Plan, source: &Obj, run: &RunResult) -> Option<
             named(found)
         )
     })
+}
+
+/// The ERRORs of the Rust files that a `build.rs` wrote in OUT_DIR, each with the functions
+/// whose cases ran code of them: the scan does not read such a file. Code of it that only the
+/// start ran gives no ERROR.
+pub(crate) fn made_by_build(run: &RunResult) -> Vec<Fault> {
+    let mut found: BTreeMap<BTreeSet<String>, Vec<String>> = BTreeMap::new();
+    for (id, function) in &run.functions {
+        let ran = function.lines.iter().filter(|(_, lines)| !lines.is_empty());
+        let made = ran.filter_map(|(file, _)| file.strip_prefix(iii_fx_coverage::OUT_DIR));
+        let files: BTreeSet<String> = made.map(str::to_string).collect();
+        if !files.is_empty() {
+            found.entry(files).or_default().push(id.clone());
+        }
+    }
+    let fault = |(files, ids): (BTreeSet<String>, Vec<String>)| Fault {
+        text: format!(
+            "{}: a case ran code that a `build.rs` wrote in OUT_DIR: {}. The scan does not read \
+             it, so a call or an effect of it can be missing. Let the generator write it in \
+             `src`, keep it in the repository, and make it a module (`mod`).",
+            ids.join(", "),
+            named(files)
+        ),
+        functions: Some(ids),
+    };
+    found.into_iter().map(fault).collect()
 }
 
 const INCLUDE_ADVICE: &str =
