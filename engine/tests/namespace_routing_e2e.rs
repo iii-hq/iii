@@ -381,6 +381,7 @@ async fn rbac_metadata_filters_see_the_function_from_the_requested_namespace() {
             idle_timeout_ms: 60_000,
             worker_name_conflict: Default::default(),
             fx_sealed: false,
+            allowed_origins: None,
         }),
         ip_address: "127.0.0.1".to_string(),
         session_id: uuid::Uuid::new_v4(),

@@ -109,6 +109,16 @@ export function track(event: string, params?: AnalyticsParams, posthogOnlyParams
   window.iiiTrack?.(event, params, posthogOnlyParams)
 }
 
+/**
+ * The one event for every download of iii, wherever it happens: an app button (Mac, iPhone, Android), a footer link,
+ * or copying the CLI install command. `platform` is `cli`, `mac`, `ios` or `android`; `location` says where.
+ */
+export const DOWNLOAD_CLICKED = 'download_clicked'
+
+export function trackDownloadClicked(platform: 'cli' | 'mac' | 'ios' | 'android', location: string) {
+  track(DOWNLOAD_CLICKED, { platform, location })
+}
+
 /** Shorthand for the site-wide `cta_click` event. */
 export function trackCta(id: string, location: string, extra?: AnalyticsParams) {
   track('cta_click', { cta_id: id, cta_location: location, ...extra })

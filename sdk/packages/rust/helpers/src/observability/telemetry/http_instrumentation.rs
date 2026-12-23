@@ -18,9 +18,11 @@
 //! # }
 //! ```
 
+use opentelemetry::propagation::TextMapPropagator;
 use opentelemetry::trace::{SpanKind, TraceContextExt, Tracer};
 use opentelemetry::{Context as OtelContext, KeyValue};
 use opentelemetry_http::HeaderInjector;
+use opentelemetry_sdk::propagation::TraceContextPropagator;
 use reqwest::{Client, Request, Response};
 
 const SAFE_REQUEST_HEADERS: &[&str] = &["content-type", "accept"];
@@ -52,7 +54,9 @@ fn span_name(method: &str, path: Option<&str>) -> String {
 
 /// Execute a `reqwest::Request` inside an OTel CLIENT span.
 ///
-/// - Injects W3C traceparent into outgoing request headers via [`HeaderInjector`].
+/// - Injects the W3C trace context (traceparent/tracestate) into outgoing
+///   request headers via [`HeaderInjector`]. The context's baggage is not
+///   sent; a baggage header already on the request is kept.
 /// - Records HTTP semantic convention attributes on the span.
 /// - Sets `ERROR` span status for HTTP responses with status >= 400.
 /// - Records exceptions for network-level errors.
@@ -113,10 +117,11 @@ pub async fn execute_traced_request(
 
     let cx = cx.with_span(span);
 
-    // Inject W3C traceparent/tracestate using opentelemetry-http's HeaderInjector
-    opentelemetry::global::get_text_map_propagator(|propagator| {
-        propagator.inject_context(&cx, &mut HeaderInjector(request.headers_mut()));
-    });
+    // Inject the W3C trace context (traceparent/tracestate) only, not the
+    // global propagator's baggage: iii puts its own labels there (message
+    // previews, session titles), and they stay inside iii. A baggage header
+    // the caller set on the request itself is kept.
+    TraceContextPropagator::new().inject_context(&cx, &mut HeaderInjector(request.headers_mut()));
 
     // Capture safe request headers as span attributes
     for &name in SAFE_REQUEST_HEADERS {
@@ -221,5 +226,81 @@ mod tests {
     fn test_span_name_without_path() {
         assert_eq!(span_name("GET", None), "GET");
         assert_eq!(span_name("DELETE", Some("")), "DELETE");
+    }
+
+    /// Reads the request head of each of `count` connections and answers 200.
+    async fn record_request_heads(listener: tokio::net::TcpListener, count: usize) -> Vec<String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut heads = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert!(n > 0, "connection closed before the request head ended");
+                head.extend_from_slice(&buf[..n]);
+            }
+            heads.push(String::from_utf8_lossy(&head).to_ascii_lowercase());
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+        }
+        heads
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn sends_the_trace_context_but_never_the_baggage() {
+        use opentelemetry::baggage::BaggageExt;
+        use opentelemetry::propagation::TextMapCompositePropagator;
+        use opentelemetry::trace::{SpanContext, SpanId, TraceFlags, TraceId, TraceState};
+        use opentelemetry_sdk::propagation::BaggagePropagator;
+
+        // The SDK's global propagator: W3C trace context + baggage.
+        opentelemetry::global::set_text_map_propagator(TextMapCompositePropagator::new(vec![
+            Box::new(TraceContextPropagator::new()),
+            Box::new(BaggagePropagator::new()),
+        ]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/items", listener.local_addr().unwrap());
+        let server = tokio::spawn(record_request_heads(listener, 2));
+
+        let parent = SpanContext::new(
+            TraceId::from_hex("0af7651916cd43dd8448eb211c80319c").unwrap(),
+            SpanId::from_hex("b7ad6b7169203331").unwrap(),
+            TraceFlags::SAMPLED,
+            true,
+            TraceState::default(),
+        );
+        let _guard = OtelContext::new()
+            .with_remote_span_context(parent)
+            .with_baggage(vec![KeyValue::new("iii.tag.message", "a person's words")])
+            .attach();
+        let client = Client::new();
+        execute_traced_request(&client, client.get(&url).build().unwrap())
+            .await
+            .unwrap();
+        let chosen = client
+            .get(&url)
+            .header("baggage", "chosen=by-caller")
+            .build()
+            .unwrap();
+        execute_traced_request(&client, chosen).await.unwrap();
+
+        let heads = server.await.unwrap();
+        assert!(
+            heads[0].contains("traceparent: 00-0af7651916cd43dd8448eb211c80319c-"),
+            "{}",
+            heads[0]
+        );
+        assert!(!heads[0].contains("baggage:"), "{}", heads[0]);
+        // A baggage header the caller set on the request itself still goes out.
+        assert!(
+            heads[1].contains("baggage: chosen=by-caller"),
+            "{}",
+            heads[1]
+        );
     }
 }

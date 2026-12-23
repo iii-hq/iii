@@ -106,6 +106,8 @@ pub(crate) fn sealed_config(address: SocketAddr) -> WorkerManagerConfig {
             on_observer_registration_function_id: None,
         }),
         fx_sealed: true,
+        // No browser connects here. With `rbac` and no list, every origin would be admitted.
+        allowed_origins: Some(Vec::new()),
         ..WorkerManagerConfig::default()
     }
 }

@@ -10,6 +10,7 @@ export const INDEXABLE_ROUTES: RouteMeta[] = [
   { path: "/" },
   { path: "/manifesto" },
   { path: "/benchmarks" },
+  { path: "/download" },
   { path: "/privacy-policy" },
 ]
 

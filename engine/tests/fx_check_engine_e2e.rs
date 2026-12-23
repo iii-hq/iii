@@ -37,8 +37,18 @@ async fn arm(control: &IIIClient, worker: &str, token: &str) {
 }
 
 async fn status(base: &str, path: &str, token: Option<&str>) -> u16 {
+    status_from(base, path, token, None).await
+}
+
+/// [`status`] of an upgrade with `origin` as its `Origin`, as a browser sends one.
+async fn status_from(base: &str, path: &str, token: Option<&str>, origin: Option<&str>) -> u16 {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let mut request = format!("{base}{path}").into_client_request().unwrap();
+    if let Some(origin) = origin {
+        request
+            .headers_mut()
+            .insert("Origin", origin.parse().unwrap());
+    }
     if let Some(token) = token {
         request
             .headers_mut()
@@ -82,6 +92,39 @@ async fn each_listener_of_a_check_asks_for_its_own_token() {
     let events = events.unwrap()["events"].as_array().unwrap().clone();
     let refused = events.iter().filter(|event| event["action"] == "connect");
     assert_eq!(refused.count(), 8);
+    control.shutdown_async().await;
+}
+
+/// No listener of a check admits a browser, not even with the right token. And an `Origin`
+/// hides no connection without a token from the record.
+#[tokio::test]
+async fn no_listener_of_a_check_admits_an_origin_and_the_record_still_has_the_refusal() {
+    let engine = SealedEngine::start_check().await;
+    let control = guest(&engine.main, "iii-fx-check", "default", CHECK_TOKEN);
+    arm(&control, "orders", "token-of-orders").await;
+    let sealed = engine.sealed_url();
+    for (base, token) in [(&engine.main, CHECK_TOKEN), (&sealed, "token-of-orders")] {
+        for path in ["/", "/otel", "/ws/channels/some-channel"] {
+            for origin in ["https://example.com", "http://127.0.0.1:8000", "null"] {
+                let status = status_from(base, path, Some(token), Some(origin)).await;
+                assert_eq!(status, 403, "{base}{path} from {origin}");
+            }
+        }
+        assert_eq!(status(base, "/", Some(token)).await, 101, "{base}");
+    }
+
+    let refused = async || {
+        let events = call(&control, "engine::calls::events", json!({"after": 0})).await;
+        let events = events.unwrap()["events"].as_array().unwrap().clone();
+        let refused = events.iter().filter(|event| event["action"] == "connect");
+        refused.count()
+    };
+    assert_eq!(refused().await, 0);
+    for (count, base) in [&engine.main, &sealed].into_iter().enumerate() {
+        let status = status_from(base, "/", None, Some("https://example.com")).await;
+        assert_eq!(status, 401, "{base}");
+        assert_eq!(refused().await, count + 1, "{base}");
+    }
     control.shutdown_async().await;
 }
 
