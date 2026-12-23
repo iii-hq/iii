@@ -162,6 +162,7 @@ async fn check_in(
     progress.phase("reading the worker").await;
     let compose = compose.map(target::load_compose).transpose()?;
     let mut target = target::read_target(&folder.to_string_lossy(), folder, compose.as_ref())?;
+    target.can_start()?;
     let host = Host::current()?;
     let cache = crate::state::StateStore::package_cache()
         .map_err(|error| FxError::NoSandbox(format!("the package cache: {error}")))?;
@@ -1960,6 +1961,7 @@ mod tests {
                 start: "./w".into(),
                 path: folder.join("w"),
             },
+            unread: None,
             interface: Some(interface.clone()),
         };
         let built = || {

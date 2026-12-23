@@ -40,6 +40,7 @@ use super::source::{admitted, unquoted};
 use super::verify::Stale;
 use crate::config::{ComposeFile, Container, WorkerSource};
 use crate::registry::{Payload, Platform};
+use crate::sandbox;
 
 pub use crate::manifest::MANIFEST_FILE;
 
@@ -512,6 +513,9 @@ pub struct Member {
     /// `start_after`, then the `dependencies` of its manifest.
     pub needs: Vec<String>,
     pub run: Run,
+    /// Why the check cannot start it: its `scripts.run` boots a VM in a form that the check
+    /// cannot read. A check that starts no worker does not need it.
+    pub unread: Option<String>,
     /// The `interface.json` of a `path://` worker that is not the target: it
     /// goes beside its program, and its SDK reads it.
     pub interface: Option<PathBuf>,
@@ -570,6 +574,7 @@ fn describe(
             reference: String::new(),
             version: String::new(),
         },
+        unread: None,
         interface: None,
     };
     match &container.worker {
@@ -590,7 +595,12 @@ fn describe(
             member.needs.extend(manifest.dependencies.iter().cloned());
             let interface = folder.join(INTERFACE_FILE);
             member.interface = (!is_target && interface.is_file()).then_some(interface);
-            member.run = run_of(name, &folder, &manifest, container.scripts.run.as_deref())?;
+            let line = container.scripts.run.as_deref();
+            let start = guest_run(name, line).unwrap_or_else(|unread| {
+                member.unread = Some(unread);
+                line.map(str::to_string)
+            });
+            member.run = run_of(name, &folder, &manifest, start.as_deref())?;
             member.folder = Some(folder);
         }
     }
@@ -608,11 +618,30 @@ fn alone(name: &str, folder: &Path, manifest: &WorkerManifest) -> Result<Member,
         config: Json::Object(Obj::new()),
         needs: Vec::new(),
         run: run_of(name, folder, manifest, None)?,
+        unread: None,
         interface: None,
     })
 }
 
-/// How a `path://` worker runs. `run`: the compose `scripts.run`.
+/// The command that the compose `scripts.run` gives the guest. The check starts the VM, so of a
+/// line that boots one (`iii call sandbox::start`) it runs what that VM runs: its `command`, or
+/// `None` for the start of the worker. A form of that line that it cannot read is an error: the
+/// guest has no `iii`. Any other line is the command.
+fn guest_run(name: &str, run: Option<&str>) -> Result<Option<String>, String> {
+    match run {
+        Some(line) if sandbox::calls_sandbox_start(line) => sandbox::guest_command(name, line)
+            .map_err(|why| {
+                format!(
+                    "the check cannot read the `scripts.run` of `{name}` in the compose file: {why}. \
+                     It reads `{}`, with or without `'command=<command>'`.",
+                    sandbox::start_line(name, None)
+                )
+            }),
+        line => Ok(line.map(str::to_string)),
+    }
+}
+
+/// How a `path://` worker runs. `run`: the command of the compose file ([`guest_run`]).
 fn run_of(
     name: &str,
     folder: &Path,
@@ -694,7 +723,9 @@ fn needs_of(container: &Container) -> Result<Vec<String>, FxError> {
 
 /// The target, the workers it needs, and the workers that need it, in the
 /// order of the start. A worker that needs the target starts after it: it can
-/// observe a function of it.
+/// observe a function of it. The sandbox adapter of the project, which Compose
+/// puts in the `start_after` of a worker in a VM, is not in the run: the check
+/// has its own.
 pub fn load_project(compose: &ComposeFile, target: &str) -> Result<Vec<Member>, FxError> {
     let containers = &compose.containers;
     let mut workers: IndexMap<String, Option<Member>> = IndexMap::new();
@@ -709,6 +740,11 @@ pub fn load_project(compose: &ComposeFile, target: &str) -> Result<Vec<Member>, 
             return Ok(());
         };
         if workers.contains_key(name) {
+            return Ok(());
+        }
+        // A manifest that Compose cannot read is not known as the adapter's: `describe` reads it.
+        let adapter = sandbox::adapter_name(compose);
+        if name != target && sandbox::runs_adapter(container, adapter).unwrap_or(false) {
             return Ok(());
         }
         // Two workers can need each other: one calls, the other observes.
@@ -997,6 +1033,12 @@ impl Target {
             }
             _ => None,
         }
+    }
+
+    /// An error when the check cannot start a worker of the run.
+    pub fn can_start(&self) -> Result<(), FxError> {
+        let unread = self.members.iter().find_map(|member| member.unread.clone());
+        unread.map_or(Ok(()), |why| Err(bad(why)))
     }
 
     /// The `package://` workers of the run: each needs the Linux build of its
@@ -1863,6 +1905,295 @@ mod tests {
             refused(run_of("x", &tree.path("rs"), &no_bin, None)),
             "`x` is a binary worker (`deploy: binary`), and its manifest has no `bin`."
         );
+    }
+
+    // ---- a `scripts.run` that boots a VM
+
+    #[test]
+    fn a_line_that_boots_a_vm_gives_the_command_of_its_guest() {
+        let own = |run: &str| guest_run("api", Some(run)).unwrap();
+        // The start of the worker.
+        for run in [
+            "iii call sandbox::start",
+            "iii call sandbox::start worker=api",
+            "iii  call sandbox::start 'worker=api'\n",
+            "iii call sandbox::start \\\n  worker=\"api\"",
+            "iii call sandbox::start --json '{\"worker\":\"api\"}' stop_grace_ms=5000",
+            "iii call sandbox::start command=null",
+            "iii call sandbox::start worker=api 2>&1 # command=x",
+            "iii call sandbox::start worker=api && echo $HOME",
+        ] {
+            assert_eq!(own(run), None, "{run}");
+        }
+        // Its command, in each form that `sh` and `iii call` read.
+        for (run, command) in [
+            (
+                "iii call sandbox::start worker=api 'command=python src/dev.py'",
+                "python src/dev.py",
+            ),
+            (
+                "iii call sandbox::start command=\"npm run dev\" worker=api",
+                "npm run dev",
+            ),
+            (
+                "iii call sandbox::start command=npm\\ run\\ dev",
+                "npm run dev",
+            ),
+            (
+                "iii call sandbox::start 'command=PORT=$PORT node a.js'",
+                "PORT=$PORT node a.js",
+            ),
+            ("iii call sandbox::start 'command=\"true\"'", "true"),
+            (
+                r#"iii call sandbox::start "command=printf 'a\n' \"\$HOME\"""#,
+                r#"printf 'a\n' "$HOME""#,
+            ),
+            ("iii call sandbox::start --json='{\"command\":\"a\"}'", "a"),
+            (
+                "iii call sandbox::start command=b --json '{\"command\":\"a\"}'",
+                "b",
+            ),
+        ] {
+            assert_eq!(own(run).as_deref(), Some(command), "{run}");
+        }
+        // What Compose writes reads back.
+        for command in [
+            "node a.js",
+            "it's $HOME",
+            "true",
+            "a\nb",
+            "node a.js > out.log 2>&1",
+            "node_modules/.bin/nodemon --watch src --exec 'exec node' src/index.ts",
+        ] {
+            let line = sandbox::start_line("api", Some(command));
+            assert_eq!(own(&line).as_deref(), Some(command), "{line}");
+        }
+        // A redirection is of the call on the host, with or without a space before it.
+        for run in [
+            "iii call sandbox::start worker=api 'command=node a.js' >>out.log",
+            "iii call sandbox::start worker=api 'command=node a.js'>>out.log 2>&1",
+            "iii call sandbox::start 'command=node a.js' worker=api>out.log",
+            "iii call sandbox::start 'command=node a.js'>|out.log worker=api",
+            "iii call sandbox::start 'command=node a.js'&>out.log",
+            "iii call sandbox::start 'command=node a.js' >\"out.log\" 2>&1 worker=api",
+            "iii call sandbox::start 'command=node a.js' >& out.log <> in.txt worker=api",
+            "iii call sandbox::start 'command=node a.js' <<< command=x",
+            "iii call sandbox::start <in.txt 2>out.log 'command=node a.js'",
+        ] {
+            assert_eq!(own(run).as_deref(), Some("node a.js"), "{run}");
+        }
+        // Any other line is the command: also one that only names the function.
+        for run in [
+            "node a.js",
+            "sh start.sh $PORT",
+            "# iii call sandbox::start worker=api\nnode a.js",
+            "node a.js # was: iii call sandbox::start worker=api",
+            "python -m iii_watch sandbox::start",
+            "node a.js --watch sandbox::started --from ./iii/log",
+            "node a.js#1 call",
+        ] {
+            assert_eq!(own(run).as_deref(), Some(run));
+        }
+        assert_eq!(guest_run("api", None), Ok(None));
+    }
+
+    #[test]
+    fn a_line_that_boots_a_vm_in_an_unread_form_is_an_error() {
+        for (run, why) in [
+            (
+                "exec iii call sandbox::start worker=api",
+                "it does not start with `iii call sandbox::start`",
+            ),
+            (
+                "cd .. && /usr/bin/iii call sandbox::start worker=api",
+                "it does not start with `iii call sandbox::start`",
+            ),
+            (
+                "iii call 'sandbox::start' worker=api",
+                "it does not start with `iii call sandbox::start`",
+            ),
+            (
+                "$III call sandbox::start worker=api",
+                "it does not start with `iii call sandbox::start`",
+            ),
+            (
+                "${III_CALL} sandbox::start worker=api",
+                "it does not start with `iii call sandbox::start`",
+            ),
+            (
+                "`which iii` call sandbox::start worker=api",
+                "it does not start with `iii call sandbox::start`",
+            ),
+            (
+                "sh -c 'exec iii call sandbox::start worker=api'",
+                "it does not start with `iii call sandbox::start`",
+            ),
+            (
+                "# the VM\niii call sandbox::start worker=api",
+                "it does not start with `iii call sandbox::start`",
+            ),
+            (
+                "iii\ncall sandbox::start",
+                "it does not start with `iii call sandbox::start`",
+            ),
+            (
+                "iii call sandbox::start \"command=node $FILE\"",
+                "the shell of the host replaces a `$` or a backquote in it",
+            ),
+            (
+                "iii call sandbox::start worker=`hostname`",
+                "the shell of the host replaces a `$` or a backquote in it",
+            ),
+            (
+                "iii call sandbox::start command=node a.js",
+                "an argument of it is neither `key=value` nor `--json`",
+            ),
+            (
+                "iii call sandbox::start --engine=ws://127.0.0.1:1",
+                "an argument of it is neither `key=value` nor `--json`",
+            ),
+            (
+                "iii call sandbox::start --json '[1]'",
+                "its `--json` is not a JSON object",
+            ),
+            (
+                "iii call sandbox::start --json",
+                "an argument of it is neither `key=value` nor `--json`",
+            ),
+            (
+                "iii call sandbox::start env='{\"A\":\"1\"}'",
+                "it has the argument `env`",
+            ),
+            (
+                "iii call sandbox::start worker=other",
+                "its `worker` is another container",
+            ),
+            (
+                "iii call sandbox::start command=1",
+                "its `command` is empty or not a text",
+            ),
+            (
+                "iii call sandbox::start command=",
+                "its `command` is empty or not a text",
+            ),
+            (
+                "iii call sandbox::'start' worker=api",
+                "it does not start with `iii call sandbox::start`",
+            ),
+        ] {
+            assert_eq!(
+                guest_run("api", Some(run)).unwrap_err(),
+                format!(
+                    "the check cannot read the `scripts.run` of `api` in the compose file: {why}. \
+                     It reads `iii call sandbox::start worker=api`, with or without \
+                     `'command=<command>'`."
+                ),
+                "{run}"
+            );
+        }
+    }
+
+    /// The compose file as Compose writes it for workers in a VM: the target, a worker that it
+    /// needs and one that needs it, source and binary. No guest runs `iii`.
+    #[test]
+    fn each_worker_of_a_project_in_vms_runs_the_command_of_its_guest() {
+        let tree = Tree::new();
+        let mut text = "\
+containers:
+  sandbox-libkrun: {worker: package://sandbox-libkrun, version: 0.5.0}
+  caller:
+    worker: path://./caller
+    runtime: {base_image: node}
+    start_after: [math]
+  math:
+    worker: path://./math
+    runtime: {base_image: python}
+    scripts:
+      run: watchfiles 'python math.py'
+  tool:
+    worker: path://./tool
+    runtime: {base_image: debian}
+    start_after: [math]
+  flags:
+    worker: path://./tool2
+    runtime: {base_image: debian}
+    start_after: [math]
+    scripts: {run: './tool --port ${FX_TEST_NO_PORT:-80}'}
+"
+        .to_string();
+        for key in ["caller", "math", "tool", "flags"] {
+            let written = crate::edit::explicit_vm_mode(&text, key, "sandbox-libkrun").unwrap();
+            text = written.expect("a rewrite").text;
+        }
+        assert_eq!(
+            text.matches("run: iii call sandbox::start").count(),
+            4,
+            "{text}"
+        );
+        for (folder, manifest) in [
+            (
+                "caller",
+                "language: javascript\nscripts: {start: npm run start}\n",
+            ),
+            (
+                "math",
+                "language: python\nscripts: {start: python math.py}\n",
+            ),
+            ("tool", "language: rust\ndeploy: binary\nbin: bin/tool\n"),
+            ("tool2", "language: rust\ndeploy: binary\nbin: bin/tool\n"),
+        ] {
+            tree.write(&format!("{folder}/iii.worker.yaml"), manifest)
+                .write(&format!("{folder}/Cargo.toml"), "");
+        }
+        let compose = tree.compose(&text);
+        // The adapter is not in the run: the check has its own.
+        let starts: Vec<(String, String)> = load_project(&compose, "math")
+            .unwrap()
+            .into_iter()
+            .map(|member| match member.run {
+                Run::Source { start, .. } | Run::Build { start, .. } => (member.name, start),
+                run => panic!("{}: {run:?}", member.name),
+            })
+            .collect();
+        let expected = [
+            ("math", "watchfiles 'python math.py'"),
+            ("caller", "npm run start"),
+            ("tool", "./tool"),
+            ("flags", "./tool --port 80"),
+        ];
+        assert_eq!(
+            starts,
+            expected.map(|(name, start)| (name.to_string(), start.to_string()))
+        );
+        let own = load_project(&compose, "sandbox-libkrun").unwrap();
+        assert_eq!(own[0].name, "sandbox-libkrun");
+        // The adapter by its name in a folder, and by the name that the project gives.
+        tree.write("dev/iii.worker.yaml", "name: sandbox-libkrun\n");
+        let own = "package://sandbox-libkrun, version: 0.5.0";
+        for (adapter, engine) in [
+            ("path://./dev", ""),
+            (
+                "package://my-sandbox, version: 1.0.0",
+                "engine: {url: 'ws://127.0.0.1:1', sandbox: {adapter: my-sandbox}}\n",
+            ),
+        ] {
+            let compose = tree.compose(&(engine.to_string() + &text.replace(own, adapter)));
+            let run = load_project(&compose, "math").unwrap();
+            assert!(
+                !run.iter().any(|member| member.name == "sandbox-libkrun"),
+                "{adapter}"
+            );
+            assert_eq!(run.len(), 4, "{adapter}");
+        }
+        // Another worker of the run with a line that the check cannot read: `can_start` says it.
+        let compose = tree.compose(&text.replace("worker=tool", "worker=tool env='{}'"));
+        let unread: Vec<String> = load_project(&compose, "math")
+            .unwrap()
+            .into_iter()
+            .filter_map(|member| member.unread)
+            .collect();
+        assert_eq!(unread.len(), 1, "{unread:?}");
+        assert!(unread[0].contains("`scripts.run` of `tool`"), "{unread:?}");
     }
 
     // ---- the project of the demo
