@@ -15,6 +15,7 @@ use crate::{
     workers::{engine_fn::EngineFunctionsWorker, traits::Worker},
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
+use uuid::Uuid;
 
 const NS: &str = "shop";
 type Inbox = mpsc::Receiver<Outbound>;
@@ -58,11 +59,21 @@ async fn orders(engine: &Engine) -> (WorkerConnection, Inbox) {
 }
 
 /// A queue worker, with the effects that its provider declares.
-async fn queue(engine: &Engine, evidence: Option<Value>) -> (WorkerConnection, Inbox) {
-    let (queue, mut rx) = connect(engine, NS).await;
-    enable_fx_delivery(&queue);
-    register_fx(engine, &queue, &mut rx, PROVIDER, evidence).await;
-    (queue, rx)
+struct Queue {
+    worker: WorkerConnection,
+    inbox: Inbox,
+    publication: Uuid,
+}
+
+async fn queue(engine: &Engine, evidence: Option<Value>) -> Queue {
+    let (worker, mut inbox) = connect(engine, NS).await;
+    enable_fx_delivery(&worker);
+    let publication = register_fx(engine, &worker, &mut inbox, PROVIDER, evidence).await;
+    Queue {
+        worker,
+        inbox,
+        publication,
+    }
 }
 
 /// A provider in the engine's process that counts its jobs.
@@ -102,30 +113,32 @@ async fn denied(rx: &mut Inbox, target: &str) -> (ErrorBody, serde_json::Map<Str
 }
 
 /// The job reaches the provider with no path of the caller, and the caller gets its receipt.
+/// `checked`: the caller has limits, and the call names the publication that they let through.
 async fn queued(
     engine: &Engine,
-    (worker, rx): (&WorkerConnection, &mut Inbox),
+    queue: &mut Queue,
     replies: &mut Inbox,
     target: &str,
+    checked: bool,
 ) {
     let Message::InvokeFunction {
         invocation_id: Some(id),
         function_id,
+        publication_id,
         fx_context: None,
         data,
         ..
-    } = next_protocol_frame(rx).await
+    } = next_protocol_frame(&mut queue.inbox).await
     else {
         panic!("expected a call of the provider with no path")
     };
-    assert_eq!(
-        (function_id.as_str(), &data["function_id"]),
-        (PROVIDER, &json!(target))
-    );
+    assert_eq!(function_id, PROVIDER);
+    assert_eq!(data["function_id"], json!(target));
+    assert_eq!(publication_id, checked.then_some(queue.publication));
     let reply =
         json!({"type":"invocationresult","invocation_id":id,"function_id":PROVIDER,"result":null});
     let reply = serde_json::from_value(reply).unwrap();
-    engine.router_msg(worker, &reply).await.unwrap();
+    engine.router_msg(&queue.worker, &reply).await.unwrap();
     let receipt = answer(replies, target).await.unwrap().unwrap();
     assert_eq!(receipt["messageReceiptId"], data["messageReceiptId"]);
 }
@@ -147,7 +160,7 @@ async fn a_tier_holds_the_write_of_the_job_as_a_direct_call() {
         .register_functions(engine.clone());
     let (support, mut replies) = connect(&engine, NS).await;
     let (_orders, mut delivered) = orders(&engine).await;
-    let (queue, mut inbox) = queue(&engine, jobs()).await;
+    let mut queue = queue(&engine, jobs()).await;
     set_tier(&engine, &support, reads(), json!([]));
 
     // The target is allowed. The write of the job is not, and says why as the direct call does.
@@ -189,17 +202,17 @@ async fn a_tier_holds_the_write_of_the_job_as_a_direct_call() {
         *invocation_id = None;
     }
     engine.router_msg(&support, &unanswered).await.unwrap();
-    silent(&mut inbox).await;
+    silent(&mut queue.inbox).await;
     assert!(replies.try_recv().is_err());
 
     // A tier that grants the write of the queue, and no other write.
     let grants = json!({"read":"all","write":["queue:Jobs"],"connects":"all"});
     set_tier(&engine, &support, grants, json!([]));
     engine.router_msg(&support, &get).await.unwrap();
-    queued(&engine, (&queue, &mut inbox), &mut replies, "orders::get").await;
+    queued(&engine, &mut queue, &mut replies, "orders::get", true).await;
     engine.router_msg(&support, &create).await.unwrap();
     denied(&mut replies, "orders::create").await;
-    silent(&mut inbox).await;
+    silent(&mut queue.inbox).await;
     assert!(delivered.try_recv().is_err());
 }
 
@@ -214,12 +227,12 @@ async fn a_caller_with_no_tier_queues_also_a_function_with_a_bound() {
         *bound = Some(json!("read-only"));
     }
     publish_fx(&engine, &orders, &mut delivered, bounded).await;
-    let (queue, mut inbox) = queue(&engine, jobs()).await;
+    let mut queue = queue(&engine, jobs()).await;
     // The bound limits the function when it runs, not the caller that queues it.
     for target in ["orders::create", "orders::list"] {
         let message = enqueue(target, NS);
         engine.router_msg(&client, &message).await.unwrap();
-        queued(&engine, (&queue, &mut inbox), &mut replies, target).await;
+        queued(&engine, &mut queue, &mut replies, target, false).await;
     }
 }
 
@@ -229,7 +242,7 @@ async fn a_provider_with_no_effects_needs_an_unknown_grant() {
     let engine = Engine::new();
     let (support, mut replies) = connect(&engine, NS).await;
     let (_orders, _delivered) = orders(&engine).await;
-    let (queue, mut inbox) = queue(&engine, None).await;
+    let mut queue = queue(&engine, None).await;
     let get = enqueue("orders::get", NS);
 
     set_tier(
@@ -242,11 +255,11 @@ async fn a_provider_with_no_effects_needs_an_unknown_grant() {
     let (error, details) = denied(&mut replies, "orders::get").await;
     assert!(error.message.contains(PROVIDER), "{error:?}");
     assert_eq!(details["path"], json!([PROVIDER]));
-    silent(&mut inbox).await;
+    silent(&mut queue.inbox).await;
 
     set_tier(&engine, &support, reads(), json!([PROVIDER]));
     engine.router_msg(&support, &get).await.unwrap();
-    queued(&engine, (&queue, &mut inbox), &mut replies, "orders::get").await;
+    queued(&engine, &mut queue, &mut replies, "orders::get", true).await;
 }
 
 #[tokio::test]
@@ -309,7 +322,7 @@ async fn the_tier_of_the_first_caller_holds_a_job_of_a_later_function() {
         effects(json!([])),
     )
     .await;
-    let (queue, mut inbox) = queue(&engine, jobs()).await;
+    let mut queue = queue(&engine, jobs()).await;
 
     let grants = json!({"read":"all","write":["queue"],"connects":"all"});
     for (tier, allowed) in [(reads(), false), (grants, true)] {
@@ -330,12 +343,12 @@ async fn the_tier_of_the_first_caller_holds_a_job_of_a_later_function() {
         }
         engine.router_msg(&helper, &child).await.unwrap();
         if allowed {
-            queued(&engine, (&queue, &mut inbox), &mut at_helper, "orders::get").await;
+            queued(&engine, &mut queue, &mut at_helper, "orders::get", true).await;
         } else {
             let (_, details) = denied(&mut at_helper, "orders::get").await;
             assert_eq!(details["tier_from"], json!({"worker":"support"}));
             assert_eq!(details["path"], json!(["helper::run", PROVIDER]));
-            silent(&mut inbox).await;
+            silent(&mut queue.inbox).await;
         }
         let done = json!({"type":"invocationresult","invocation_id":delivery,"function_id":"helper::run","result":true});
         let done = serde_json::from_value(done).unwrap();
@@ -344,27 +357,135 @@ async fn the_tier_of_the_first_caller_holds_a_job_of_a_later_function() {
     }
 }
 
+/// A worker of one function with a bound. With one in the engine, it checks each call.
+async fn bounded(engine: &Engine, bound: Value, name: &str, list: Option<Value>) -> Queue {
+    let (worker, mut inbox) = connect(engine, NS).await;
+    enable_fx_delivery(&worker);
+    let mut message = registration(name, list);
+    if let Message::RegisterFunction { bound: field, .. } = &mut message {
+        *field = Some(bound);
+    }
+    let publication = publish_fx(engine, &worker, &mut inbox, message).await;
+    Queue {
+        worker,
+        inbox,
+        publication,
+    }
+}
+
 /// The engine calls the provider in a task: another one can take its place before that.
 #[tokio::test]
 async fn the_provider_that_was_checked_is_the_one_that_is_called() {
     ensure_default_meter();
+    for policies in [false, true] {
+        let engine = Engine::new();
+        let (support, mut replies) = connect(&engine, NS).await;
+        let (_orders, _delivered) = orders(&engine).await;
+        if policies {
+            bounded(
+                &engine,
+                json!("read-only"),
+                "notes::list",
+                effects(json!([])),
+            )
+            .await;
+        }
+        set_tier(&engine, &support, reads(), json!([]));
+        let get = enqueue("orders::get", NS);
+
+        engine.router_msg(&support, &get).await.unwrap();
+        let late = host_provider(&engine, NS);
+        let error = answer(&mut replies, "orders::get").await.unwrap_err();
+        assert!(error.message.contains("No queue provider is installed"));
+        assert_eq!(late.load(Ordering::Relaxed), 0);
+
+        engine.router_msg(&support, &get).await.unwrap();
+        let next = host_provider(&engine, NS);
+        answer(&mut replies, "orders::get").await.unwrap();
+        let calls = || (late.load(Ordering::Relaxed), next.load(Ordering::Relaxed));
+        assert_eq!(calls(), (1, 0), "policies: {policies}");
+
+        // With no limits, the call goes to the provider of that time.
+        let (client, mut replies) = connect(&engine, NS).await;
+        engine.router_msg(&client, &get).await.unwrap();
+        let last = host_provider(&engine, NS);
+        answer(&mut replies, "orders::get").await.unwrap();
+        assert_eq!((calls(), last.load(Ordering::Relaxed)), ((1, 0), 1));
+    }
+}
+
+/// The SDK runs only the registration that the frame names: a newer one on the same connection
+/// does not get the job.
+#[tokio::test]
+async fn a_job_names_the_registration_that_was_checked() {
+    ensure_default_meter();
+    for policies in [false, true] {
+        let engine = Engine::new();
+        let (support, mut replies) = connect(&engine, NS).await;
+        let (_orders, _delivered) = orders(&engine).await;
+        if policies {
+            bounded(
+                &engine,
+                json!("read-only"),
+                "notes::list",
+                effects(json!([])),
+            )
+            .await;
+        }
+        let mut queue = queue(&engine, jobs()).await;
+        let grants = json!({"read":"all","write":["queue:Jobs"],"connects":"all"});
+        set_tier(&engine, &support, grants, json!([]));
+        let get = enqueue("orders::get", NS);
+        engine.router_msg(&support, &get).await.unwrap();
+        let mut newer = registration(
+            PROVIDER,
+            effects(json!([{"kind":"delete","name":"orders:Orders"}])),
+        );
+        if let Message::RegisterFunction { publication_id, .. } = &mut newer {
+            *publication_id = Some(Uuid::new_v4());
+        }
+        engine.router_msg(&queue.worker, &newer).await.unwrap();
+        let mut names = Vec::new();
+        for _ in 0..2 {
+            match next_protocol_frame(&mut queue.inbox).await {
+                Message::InvokeFunction { publication_id, .. } => names.push(publication_id),
+                Message::FunctionRegistered { .. } => (),
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        assert_eq!(names, [Some(queue.publication)]);
+        engine.router_msg(&support, &get).await.unwrap();
+        denied(&mut replies, "orders::get").await;
+    }
+}
+
+/// The provider runs under its own bound, and never under the limits of the caller.
+#[tokio::test]
+async fn a_bound_of_the_provider_stays_the_only_limit_of_its_call() {
+    ensure_default_meter();
     let engine = Engine::new();
-    let (support, mut replies) = connect(&engine, NS).await;
+    let (support, _replies) = connect(&engine, NS).await;
     let (_orders, _delivered) = orders(&engine).await;
-    set_tier(&engine, &support, reads(), json!([]));
+    let bound = json!({"grade":"declared","effects":{"write":["queue:Jobs"],"connects":"all"}});
+    let mut queue = bounded(&engine, bound, PROVIDER, jobs()).await;
+    let grants = json!({"read":"all","write":"all","connects":"all"});
+    set_tier(&engine, &support, grants, json!([]));
     let get = enqueue("orders::get", NS);
-
     engine.router_msg(&support, &get).await.unwrap();
-    let late = host_provider(&engine, NS);
-    let error = answer(&mut replies, "orders::get").await.unwrap_err();
-    assert!(error.message.contains("No queue provider is installed"));
-    assert_eq!(late.load(Ordering::Relaxed), 0);
-
-    engine.router_msg(&support, &get).await.unwrap();
-    let next = host_provider(&engine, NS);
-    answer(&mut replies, "orders::get").await.unwrap();
-    assert_eq!(late.load(Ordering::Relaxed), 1);
-    assert_eq!(next.load(Ordering::Relaxed), 0);
+    let Message::InvokeFunction {
+        publication_id: Some(publication),
+        fx_context: Some(reference),
+        ..
+    } = next_protocol_frame(&mut queue.inbox).await
+    else {
+        panic!("expected a call under the bound")
+    };
+    assert_eq!(publication, queue.publication);
+    let bindings = &queue.worker.fx_bindings;
+    let path = bindings.resolve(Some(reference), NS).unwrap().unwrap();
+    assert_eq!(path.calls(), &[PROVIDER.to_owned()]);
+    assert_eq!(path.as_ref().len(), 1);
+    assert_eq!(json!(path.as_ref()[0].origin()), json!({"bound":PROVIDER}));
 }
 
 /// A rule that reads the payload gets the input of the provider, not the data of the caller.
@@ -374,8 +495,8 @@ async fn a_function_reference_of_the_provider_is_read_in_its_own_input() {
     let engine = Engine::new();
     let (support, mut replies) = connect(&engine, NS).await;
     let (_orders, _delivered) = orders(&engine).await;
-    let (queue, mut inbox) = connect(&engine, NS).await;
-    enable_fx_delivery(&queue);
+    let (worker, mut inbox) = connect(&engine, NS).await;
+    enable_fx_delivery(&worker);
     let mut provider = registration(PROVIDER, jobs());
     if let Message::RegisterFunction { request_format, .. } = &mut provider {
         *request_format = Some(
@@ -384,10 +505,15 @@ async fn a_function_reference_of_the_provider_is_read_in_its_own_input() {
             }}),
         );
     }
-    publish_fx(&engine, &queue, &mut inbox, provider).await;
+    let publication = publish_fx(&engine, &worker, &mut inbox, provider).await;
+    let mut queue = Queue {
+        worker,
+        inbox,
+        publication,
+    };
     let grants = json!({"read":"all","write":["queue:Jobs"],"connects":"all"});
     set_tier(&engine, &support, grants, json!([]));
     let get = enqueue("orders::get", NS);
     engine.router_msg(&support, &get).await.unwrap();
-    queued(&engine, (&queue, &mut inbox), &mut replies, "orders::get").await;
+    queued(&engine, &mut queue, &mut replies, "orders::get", true).await;
 }

@@ -1736,7 +1736,33 @@ run to determine the outcome, not that the policy denied the call. The check inv
 learns no call edges, and issues no authorization token. Dispatch always checks again.
 
 A request has no `action`. To preview the limits of an `enqueue`, send two requests in the same
-namespace: one for the named function, and one for `engine::queue::enqueue`. The preview applies the
+namespace: one for the named function with its data, and one for `engine::queue::enqueue` with the
+input that the engine gives to the provider. For example, for an `enqueue` of `orders::get` on the
+queue `orders`:
+
+```json
+{
+  "calls": [
+    { "function_id": "orders::get", "namespace": "shop", "payload": { "id": "o-1" } },
+    {
+      "function_id": "engine::queue::enqueue",
+      "namespace": "shop",
+      "payload": {
+        "queue": "orders",
+        "function_id": "orders::get",
+        "namespace": "shop",
+        "data": { "id": "o-1" },
+        "messageReceiptId": "preview",
+        "traceparent": null,
+        "baggage": null
+      }
+    }
+  ]
+}
+```
+
+For a real `enqueue`, the engine makes `messageReceiptId` and fills in `traceparent` and `baggage`.
+In the namespace `default`, the input of the provider has no `namespace`. The preview applies the
 access control of the session to both. An `enqueue` applies it only to the named function: for a
 session that cannot call the provider, the preview gives `FORBIDDEN`, and the `enqueue` can pass.
 
