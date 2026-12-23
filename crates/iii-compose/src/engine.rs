@@ -266,7 +266,7 @@ impl EngineClient {
         Some(project["file"].as_str()?.to_string())
     }
 
-    /// `compose::down` of one container, on the daemon that holds the name `compose` here.
+    /// `compose::down-alone`, on the daemon that holds the name `compose` here.
     pub(crate) async fn stop_peer_container(
         &self,
         container: &str,
@@ -277,7 +277,7 @@ impl EngineClient {
         if let Some(file) = file {
             payload["file"] = json!(file);
         }
-        self.call_daemon("compose::down", payload, within)
+        self.call_daemon("compose::down-alone", payload, within)
             .await
             .map(drop)
     }

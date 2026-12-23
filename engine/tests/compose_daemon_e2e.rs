@@ -4101,6 +4101,35 @@ async fn taken_over_twice(port: u16, namespace: &str) {
     seen.client.shutdown_async().await;
 }
 
+/// What was replaced is stopped as soon as it has moved, whatever a worker that starts after it
+/// is still answering, and that call is answered.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_stops_a_worker_before_a_call_on_one_after_it_ends() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let namespace = "take-over-busy";
+    let seen = Arc::new(Observed::new(port, namespace));
+    let mut a = ProjectCopy::start(port, namespace, "a", &[]);
+    seen.wait_for(&a).await;
+    let held = tokio::spawn({
+        let seen = seen.clone();
+        async move { seen.call("web::who", json!({ "ms": 9_000 })).await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let mut b = ProjectCopy::start(port, namespace, "b", &["--take-over"]);
+    eventually_dead(a.starts("api")[0]).await;
+    assert!(!held.is_finished(), "{}", b.log());
+    assert!(alive(a.starts("web")[0]), "{}", a.log());
+    assert_eq!(held.await.unwrap(), Ok(json!("a")));
+    eventually_dead(a.starts("web")[0]).await;
+    seen.wait_for(&b).await;
+    a.stop().await;
+    b.stop().await;
+    seen.client.shutdown_async().await;
+}
+
 /// What `--leave-running` names is replaced and goes on running: it is not stopped, and one that
 /// dies afterwards is not started again over the copy that has its name.
 #[cfg(unix)]
@@ -4138,7 +4167,7 @@ async fn take_over_leaves_running_what_it_is_told_to() {
 #[tokio::test(flavor = "multi_thread")]
 async fn take_over_goes_on_when_the_replaced_worker_is_not_stopped() {
     isolate_state();
-    let port = spawn_engine_listening(true, None, Some(&["compose::down"])).await;
+    let port = spawn_engine_listening(true, None, Some(&["compose::down-alone"])).await;
     let namespace = "take-over-refused";
     let seen = Observed::new(port, namespace);
     let mut a = ProjectCopy::start(port, namespace, "a", &[]);
@@ -4282,13 +4311,13 @@ async fn take_over_goes_on_without_a_failing_worker_that_is_not_required() {
     assert_eq!(seen.call("web::who", json!({})).await, Ok(json!("a")));
     assert_eq!(seen.configuration("web").await, json!({ "copy": "a" }));
     assert_eq!(seen.configuration("api").await, json!({ "copy": "b" }));
-    // `api` is not stopped in `a`, as that would stop `web` with it, which `a` still supervises.
+    // `api` is stopped in `a` alone: `web`, which starts after it, stays and is supervised.
+    eventually_dead(a.starts("api")[0]).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while !a.log().contains("took this one over") {
         assert!(tokio::time::Instant::now() < deadline, "{}", a.log());
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(alive(a.starts("api")[0]), "{}", a.log());
     kill9(a.starts("web")[0]);
     while a.starts("web").len() < 2 || seen.call("web::who", json!({})).await != Ok(json!("a")) {
         assert!(tokio::time::Instant::now() < deadline, "{}", a.log());

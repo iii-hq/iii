@@ -3172,6 +3172,28 @@ impl Daemon {
         container: Option<&str>,
         operation_id: String,
     ) -> Result<OpResult> {
+        self.stop_containers(file, container, false, operation_id)
+            .await
+    }
+
+    /// `down` of one container that leaves those starting after it running.
+    pub async fn down_alone(
+        &self,
+        file: Option<&Path>,
+        container: &str,
+        operation_id: String,
+    ) -> Result<OpResult> {
+        self.stop_containers(file, Some(container), true, operation_id)
+            .await
+    }
+
+    async fn stop_containers(
+        &self,
+        file: Option<&Path>,
+        container: Option<&str>,
+        alone: bool,
+        operation_id: String,
+    ) -> Result<OpResult> {
         let path = self.resolve_file(file).await?;
         let path = path.as_path();
         let gate = self.build_gate(path).await;
@@ -3211,7 +3233,10 @@ impl Daemon {
             Some(project) => project,
             None => self.project(path).await?,
         };
-        Ok(project.down(container, operation_id).await)
+        Ok(match container {
+            Some(key) if alone => project.down_alone(key, operation_id).await,
+            _ => project.down(container, operation_id).await,
+        })
     }
 
     /// The file a call meant: the one it named, else the project this daemon

@@ -514,6 +514,7 @@ fn register_matching(daemon: &Arc<Daemon>, include: impl Fn(Operation) -> bool) 
 enum Operation {
     Up,
     Down,
+    DownAlone,
     List,
     Status,
     Ps,
@@ -589,6 +590,7 @@ impl Operation {
             self,
             Self::Up
                 | Self::Down
+                | Self::DownAlone
                 | Self::Add
                 | Self::Remove
                 | Self::Restart
@@ -650,6 +652,7 @@ fn named_container(request: &ComposeRequest) -> Option<&str> {
 const REGISTERED_OPERATIONS: &[(&str, Operation)] = &[
     ("up", Operation::Up),
     ("down", Operation::Down),
+    ("down-alone", Operation::DownAlone),
     ("list", Operation::List),
     ("status", Operation::Status),
     ("ps", Operation::Ps),
@@ -1010,6 +1013,18 @@ async fn dispatch(
             });
             report.finish(&ending).await;
             answer
+        }
+        Operation::DownAlone => {
+            // Without a container this must not fall back to the whole project.
+            let container = named_container(&request)
+                .ok_or_else(|| Error::Handler("container is required".into()))?;
+            match daemon
+                .down_alone(file.as_deref(), container, operation_id())
+                .await
+            {
+                Ok(result) => Ok(to_value(&result)),
+                Err(err) => Err(compose_error(&err)),
+            }
         }
         Operation::Down => {
             let container = named_container(&request).map(str::to_string);
@@ -2138,6 +2153,10 @@ fn op_description(function_id: &str) -> &'static str {
             "Stop a compose project, or one container and its dependents, in \
              reverse dependency order. With a `stderr` stream, draws the progress into it."
         }
+        "compose::down-alone" => {
+            "Stop one container of a compose project and leave the containers that start after \
+             it running."
+        }
         "compose::list" => {
             "List every project loaded by this compose daemon, and the target \
              triples this host resolves packages for. Waits for current per-project \
@@ -2240,7 +2259,7 @@ fn op_description(function_id: &str) -> &'static str {
 fn op_metadata(function_id: &str) -> (u64, bool) {
     match function_id {
         "compose::up" => (600_000, true),
-        "compose::down" => (60_000, true),
+        "compose::down" | "compose::down-alone" => (60_000, true),
         "compose::list" => (10_000, true),
         "compose::status" => (10_000, true),
         "compose::ps" => (10_000, true),
@@ -2275,6 +2294,11 @@ fn schema_table() -> &'static [SchemaTriple] {
             (
                 "compose::down",
                 with_progress(schema_for_value::<LifecycleOptions>()),
+                schema_for_value::<MutationOutcome>(),
+            ),
+            (
+                "compose::down-alone",
+                schema_for_value::<LifecycleOptions>(),
                 schema_for_value::<MutationOutcome>(),
             ),
             (

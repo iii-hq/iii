@@ -280,8 +280,6 @@ enum Beside<'a> {
 struct TakeOver {
     /// Containers started beside the worker that holds their name, with the handover's id.
     held: BTreeMap<String, String>,
-    /// Containers the other copy goes on running: named by `--leave-running`, or not taken over.
-    stays: BTreeSet<String>,
     /// Each container's configuration as the running copy had it: the two share the entries.
     configured: BTreeMap<String, Option<(String, serde_yaml::Value)>>,
 }
@@ -294,7 +292,6 @@ impl TakeOver {
         }
         Self {
             held: BTreeMap::new(),
-            stays: ctx.take_over.cloned().unwrap_or_default(),
             configured,
         }
     }
@@ -540,7 +537,6 @@ async fn up_scoped(
                     // Its name stays where it is, whatever becomes of the others.
                     ctx.engine.cancel_handover(&handover).await;
                     take_over.restore(ctx, key).await;
-                    take_over.stays.insert(key.clone());
                 } else {
                     take_over.held.insert(key.clone(), handover);
                 }
@@ -1332,11 +1328,12 @@ pub async fn down(
     children: &mut Children,
     records: &mut BTreeMap<String, ChildRecord>,
     target: Option<&str>,
+    alone: bool,
     operation_id: String,
 ) -> OpResult {
     report::in_project_scope(
         &ctx.file.path,
-        down_scoped(ctx, children, records, target, operation_id),
+        down_scoped(ctx, children, records, target, alone, operation_id),
     )
     .await
 }
@@ -1346,6 +1343,7 @@ async fn down_scoped(
     children: &mut Children,
     records: &mut BTreeMap<String, ChildRecord>,
     target: Option<&str>,
+    alone: bool,
     operation_id: String,
 ) -> OpResult {
     let began = Instant::now();
@@ -1360,11 +1358,15 @@ async fn down_scoped(
     // Both branches must end up dependents-first: nothing may stop while
     // something that depends on it is still running.
     match target {
-        // A single target takes its local dependents with it.
+        // A single target takes its local dependents with it, unless it goes `alone`.
         // `transitive_dependents` returns them in stop order, so the target
         // goes last and the list needs no reversing.
         Some(target) => {
-            let mut with_dependents = dag::transitive_dependents(ctx.file, target);
+            let mut with_dependents = if alone {
+                Vec::new()
+            } else {
+                dag::transitive_dependents(ctx.file, target)
+            };
             with_dependents.push(target.to_string());
             order = with_dependents;
         }
@@ -1955,17 +1957,11 @@ struct Retire {
     client: std::sync::Arc<EngineClient>,
     /// The project as that copy names it: its own compose file.
     file: Option<String>,
-    /// Containers started beside one of its own.
-    held: BTreeSet<String>,
-    /// Containers it still has to run: not moved yet, or staying there.
-    needed: BTreeSet<String>,
-    /// Containers a stop was asked for.
-    asked: BTreeSet<String>,
     stops: tokio::task::JoinSet<(String, Result<()>)>,
 }
 
 impl Retire {
-    async fn new(ctx: &LifecycleCtx<'_>, take_over: &TakeOver) -> Self {
+    async fn new(ctx: &LifecycleCtx<'_>) -> Self {
         // A connection of its own: this daemon answers some of `compose::*` itself by now.
         let name = format!("compose-take-over:{}", uuid::Uuid::new_v4().simple());
         let client = EngineClient::connect(ctx.engine_url, &name, ctx.compose_namespace);
@@ -1973,68 +1969,27 @@ impl Retire {
         Self {
             client: std::sync::Arc::new(client),
             file,
-            held: take_over.held.keys().cloned().collect(),
-            needed: take_over
-                .held
-                .keys()
-                .chain(&take_over.stays)
-                .cloned()
-                .collect(),
-            asked: BTreeSet::new(),
             stops: tokio::task::JoinSet::new(),
         }
     }
 
-    /// `key` has moved. Stops what nothing needs any more, without waiting for it: a stop takes
-    /// the container's dependents with it, so it waits for them to have moved too.
-    fn moved(&mut self, ctx: &LifecycleCtx<'_>, order: &[String], key: &str) {
-        if !ctx.take_over.is_some_and(|leave| leave.contains(key)) {
-            self.needed.remove(key);
+    /// `key` has moved: stops it there, alone, without waiting for it.
+    fn moved(&mut self, ctx: &LifecycleCtx<'_>, key: &str) {
+        if ctx.take_over.is_some_and(|leave| leave.contains(key)) {
+            return;
         }
-        for key in order {
-            if self.asked.contains(key) || self.needed.contains(key) || !self.held.contains(key) {
-                continue;
-            }
-            let dependents = dag::transitive_dependents(ctx.file, key);
-            if dependents
-                .iter()
-                .any(|dependent| self.needed.contains(dependent))
-            {
-                continue;
-            }
-            let within = ctx
-                .file
-                .stop_timeout
-                .saturating_mul(u32::try_from(dependents.len() + 1).unwrap_or(u32::MAX))
-                .saturating_add(std::time::Duration::from_secs(30));
-            self.asked.insert(key.clone());
-            self.asked.extend(dependents);
-            let (client, file, key) = (self.client.clone(), self.file.clone(), key.clone());
-            self.stops.spawn(async move {
-                let stopped = client.stop_peer_container(&key, file, within).await;
-                (key, stopped)
-            });
-        }
+        let within = ctx
+            .file
+            .stop_timeout
+            .saturating_add(std::time::Duration::from_secs(30));
+        let (client, file, key) = (self.client.clone(), self.file.clone(), key.to_string());
+        self.stops.spawn(async move {
+            let stopped = client.stop_peer_container(&key, file, within).await;
+            (key, stopped)
+        });
     }
 
-    async fn finish(mut self, ctx: &LifecycleCtx<'_>, order: &[String]) {
-        for key in order {
-            if !self.held.contains(key) || self.asked.contains(key) || self.needed.contains(key) {
-                continue;
-            }
-            let needed = dag::transitive_dependents(ctx.file, key)
-                .into_iter()
-                .filter(|dependent| self.needed.contains(dependent))
-                .collect::<Vec<_>>()
-                .join(", ");
-            report::daemon_line(
-                &format!(
-                    "{key}: replaced, and still running in the other copy until that is stopped, \
-                     since stopping it there would stop {needed} too"
-                ),
-                false,
-            );
-        }
+    async fn finish(mut self) {
         while let Some(joined) = self.stops.join_next().await {
             if let Ok((key, Err(error))) = joined {
                 report::daemon_line(
@@ -2063,7 +2018,7 @@ async fn complete_take_over(
     if take_over.held.is_empty() {
         return;
     }
-    let mut retire = Retire::new(ctx, take_over).await;
+    let mut retire = Retire::new(ctx).await;
     for key in order {
         let (Some(handover), Some(child), Some(container)) = (
             take_over.held.get(key),
@@ -2087,7 +2042,7 @@ async fn complete_take_over(
             Ok(unfinished) => {
                 report_unfinished(key, unfinished);
                 report::starting(key, "took over");
-                retire.moved(ctx, order, key);
+                retire.moved(ctx, key);
                 continue;
             }
             Err(error) => error,
@@ -2124,7 +2079,7 @@ async fn complete_take_over(
             }
         }
         if moved {
-            retire.moved(ctx, order, key);
+            retire.moved(ctx, key);
             continue;
         }
         take_over.restore(ctx, key).await;
@@ -2142,7 +2097,7 @@ async fn complete_take_over(
             result.error = Some(OpError::from(&error));
         }
     }
-    retire.finish(ctx, order).await;
+    retire.finish().await;
 }
 
 /// Stops a child whose start did not finish.

@@ -2056,6 +2056,20 @@ impl Project {
     }
 
     pub async fn down(&self, target: Option<&str>, operation_id: String) -> OpResult {
+        self.stop_containers(target, false, operation_id).await
+    }
+
+    /// `down` of `key` that leaves the containers starting after it running.
+    pub(crate) async fn down_alone(&self, key: &str, operation_id: String) -> OpResult {
+        self.stop_containers(Some(key), true, operation_id).await
+    }
+
+    async fn stop_containers(
+        &self,
+        target: Option<&str>,
+        alone: bool,
+        operation_id: String,
+    ) -> OpResult {
         let package_cache = self.package_cache();
         let empty_env_diagnostics = crate::config::EmptyEnvDiagnostics::default();
         let mut inner = self.inner.lock().await;
@@ -2082,8 +2096,8 @@ impl Project {
             take_over: None,
         };
 
-        let result =
-            lifecycle::down(&ctx, children, &mut state.containers, target, operation_id).await;
+        let records = &mut state.containers;
+        let result = lifecycle::down(&ctx, children, records, target, alone, operation_id).await;
 
         let snapshot = state.clone();
         drop(inner);

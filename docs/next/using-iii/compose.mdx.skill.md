@@ -142,10 +142,12 @@ of the second copy fails with `CONTAINER_NAME_TAKEN`.
 1. For each worker the running copy holds, Compose starts its own process beside it and waits until
    it has registered. Nothing has moved yet. Workers nobody holds start as usual.
 2. Compose moves each worker's name, functions, and observers to the new process, in `start_after`
-   order. Each old process gets up to `stop_timeout` to answer the calls it already has.
-3. As workers move, Compose asks the first copy to stop the processes they replaced, so a schedule
-   does not keep firing there. Stopping a worker stops the workers that start after it, so one is
-   stopped once those have moved too.
+   order. Each old process gets up to `stop_timeout` to answer the calls it already has. A
+   call still unanswered when that process stops fails for its caller with `invocation_stopped`; the
+   engine does not run it again.
+3. As each worker moves, Compose asks the first copy to stop the process it replaced
+   (`compose::down-alone`), so a schedule does not keep firing there. A first copy whose Compose does
+   not have that function keeps its processes until it is stopped, and Compose says so.
 4. The daemon's own name, `compose`, moves last, so `compose::*` answers from the copy that is
    running the project at every moment.
 5. The first copy says that it was taken over. It does not restart what it stopped, and it goes on
@@ -160,11 +162,10 @@ iii compose --up --take-over --leave-running http --engine ws://127.0.0.1:49134
 ```
 
 It is replaced on the engine like the others, but its old process runs until the first copy is
-stopped. So do the workers it starts after, when stopping one would stop it too. Stop the first copy
-as soon as your traffic has moved. A name that is not in the compose file is refused before
-anything starts. If the first copy does not stop a worker, Compose says so and carries on, and the
-first copy stops it when you stop that copy. While the first copy still runs a replaced process,
-stopping the second one leaves that name unserved, and another start fails with
+stopped. Stop the first copy as soon as your traffic has moved. A name that is not in the compose
+file is refused before anything starts. If the first copy does not stop a worker, Compose says so
+and carries on, and the first copy stops it when you stop that copy. While the first copy still runs
+a replaced process, stopping the second one leaves that name unserved, and another start fails with
 `CONTAINER_NAME_TAKEN` until the first copy is stopped.
 
 If a `required` worker fails to start in step 1, nothing moves: Compose stops what it started, puts
@@ -223,6 +224,7 @@ iii call compose::stop    --namespace dev
 | ------------------------ | ----------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | `compose::up`            | `file`, `container`, `frozen`, `stderr`                                                   | An operation result; with `stderr`, its progress first.                                         |
 | `compose::down`          | `file`, `container`, `stderr`                                                             | An operation result; with `stderr`, its progress first.                                         |
+| `compose::down-alone`    | `file`, `container` (required)                                                            | An operation result. Containers that start after `container` keep running.                      |
 | `compose::status`        | `file`                                                                                    | Namespace, file, state directory, daemon pid, host targets, worker states.                      |
 | `compose::ps`            | `file`                                                                                    | The daemon pid and the operating-system processes of its projects.                              |
 | `compose::logs`          | `file`, `container`, `cursors`, `tail`, `stream`, `wait_ms`, `follow`, `stdout`, `stderr` | Bounded stdout/stderr entries and one cursor per worker; with streams, the lines as text.       |
