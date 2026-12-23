@@ -287,16 +287,25 @@ function: its types, its calls, and its grade.
 - A call in these languages whose request the scan does not know is an `unknown` item of the
   function: a name with a second value; code that writes `function_id` or a computed key of the
   request, or that gets the request (`route(request)`); a request of an `export`, an import, a field
-  (`this.request`), or the result of a call; a parameter that no caller gives. `{ ...base, payload }`
-  has the id of `base`. A spread after `function_id` that the scan cannot read adds an `unknown`
-  item to the call of that id, and a `Call` type of the call does not take it away: write
-  `function_id` after the spread. The scan does not see a change of the request in another Python
-  module: see [Limits of the detection](./fx-known-limits#limits-of-the-detection).
+  (`this.request`), or the result of a call; a parameter that no caller gives; a helper that the code
+  keeps as a value (`requests.map(send)`). `{ ...base, payload }` has the id of `base`. A spread
+  after `function_id` that the scan cannot read adds an `unknown` item to the call of that id, and a
+  `Call` type of the call does not take it away: write `function_id` after the spread. The scan does
+  not see a change of the request in another Python module: see
+  [Limits of the detection](./fx-known-limits#limits-of-the-detection).
 - JavaScript, TypeScript, and Python: the name of an id is its nearest declaration. A constant with
   the same name in another function is not the id.
   An imported name is the constant at the top of the file that the import names: `./ids.js`,
-  `@/lib/ids`, `.ids`, `app.ids`. When that file does not declare it as a fixed text (it exports the
-  name of another file), or the import is of a package, the call is an `unknown` item.
+  `@/lib/ids`, `.ids`, `app.ids`, or of the file that this one takes the name from:
+  `export * from './ids.js'`. When it is not a fixed text there, or the import is of a package, the
+  call is an `unknown` item.
+- JavaScript, TypeScript, and Python: the scan follows a function under each name that the code
+  gives it: `store.put = save`, `{ put: store.save }`, `const { save: put } = require('./store')`,
+  `export { save as put }`, `put = client.save || noop`, `put = getattr(client, "save")`. The forms
+  that it does not follow are in [Limits of the detection](./fx-known-limits#limits-of-the-detection).
+- JavaScript, TypeScript, and Python: when the files need more than 100 million steps, the scan
+  does not read the ones that need the most, and a warning names each file. Each function with a
+  handler in the language of such a file is `unknown`, and the start has an `unknown` item.
 - The id of a Rust registration can also be a `format!` of fixed texts, constants, and one
   parameter of its function, as a helper's id: `format!("{worker}::configuration-id")`, with
   `{name}`, `{}`, `{0}`, or `name = value`, and no spec (`{w:?}`). The caller's call is the handler
@@ -466,6 +475,13 @@ git merge can make such a file.
   `Cargo.toml`, `Cargo.lock`, `go.mod`, `go.sum`, `go.work`, `package.json`, `package-lock.json`,
   `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, `bun.lockb`, `pyproject.toml`,
   `requirements.txt`, `setup.cfg`, `Pipfile`, `Pipfile.lock`, `uv.lock`, `poetry.lock`, `pdm.lock`.
+- Each setting that can give a JavaScript or Python file the name of a package, in a folder of the
+  code and in each folder above it up to the worker folder: `package.json`, `tsconfig*.json`,
+  `jsconfig*.json`, `deno*.json`, `import*.json`, `pnpm-workspace.yaml`, `.babelrc*`, a code or JSON
+  file with `.config.` in its name, `pyproject.toml`, `setup.cfg`, and `setup.py`. The scan opens a
+  regular file of at most 1 MiB whose real path is in the worker folder. When there is another one,
+  it takes no module for a package. With no `package.json`, only the modules of Node are packages
+  of the JavaScript code.
 - The `setup` file of each [fixture](#fixtures) of `cases.json`.
 - Each path dependency of a Rust worker, and each path dependency of those in turn: its code and its
   `Cargo.toml`, not its lockfile. The check reads `dependencies`, `build-dependencies`, and the
@@ -496,9 +512,9 @@ git merge can make such a file.
 - A key is the path from the worker folder, with `/`: `../crates/worker-paths/src/lib.rs`. The keys
   are in the order of their path parts.
 - Each local dependency of a Go, JavaScript, or Python worker that the scan reads (see
-  [The functions of the source](#the-functions-of-the-source)): its code that the scan reads and its
-  manifest (`go.mod`, `package.json`, `pyproject.toml`, `setup.py`, `setup.cfg`). One that the scan
-  cannot read is a warning, `<manifest>:<line>: <what> is a local dependency that the scan does not
+  [The functions of the source](#the-functions-of-the-source)): its code that the scan reads, its
+  settings, and its manifest (`go.mod`, `package.json`, `pyproject.toml`, `setup.py`, `setup.cfg`).
+  One that the scan cannot read is a warning, `<manifest>:<line>: <what> is a local dependency that the scan does not
   read: <why>.`
 - A path dependency on a package of the library [`worker-clients`](#the-library-worker-clients) is
   not in `source` and gives no warning, in each language. A package of the library is a folder whose
@@ -1458,7 +1474,7 @@ panic, and a failure before the first log remove the check's folder.
 | A function that the code calls through a value that the handler does not name: a variable (`let f = ctx.save; f(x)`), a map of handlers, a member of an object (`ctx.save(x)` with `{ save: saveFile }` in JavaScript, Python, Go)                                                  | The scan does not follow the call: the function that it calls is not code of the function that calls it, and there is no ERROR. A function with no item whose own lines all ran is `confirmed`. The called function is code of the start when the start names it as a value (Rust: an argument, a field, `let`, an assignment, a part of an array or of a tuple, the value of a `match`, an `if` or a block). A Rust call through a field in parentheses, `(ctx.save)(x)`, is an ERROR (see [The functions of the source](#the-functions-of-the-source)).                                              |
 | An operation with no type (a file, a connection, a process) on a line that did not run, in a function with an item, in a worker that states effect types                                                                                                                            | The check does not see it, and the function stays `declared`. A case that runs the line sees it: an ERROR. A sealed run refuses what the types do not name.                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | An id that passes through more than 8 helpers                                                                                                                                                                                                                                       | The scan cannot read it.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| An engine call in a Rust macro (`tokio::try_join!(iii.call(..))`), or by a method of the client that the code keeps as a value (`requests.map(iii.call)`, `this.send = iii.call`, `getattr(iii, "call")` in JavaScript or Python)                                                   | The scan does not find the call: it is not an item. The VM run records it when its line runs.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| An engine call in a Rust macro (`tokio::try_join!(iii.call(..))`), or by a method of the client that the code gives to other code (`requests.map(iii.call)` in JavaScript or Python)                                                                                                | The scan does not find the call: it is not an item. The VM run records it when its line runs.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | A name of another crate (`use other_crate::handle`) that a local function also has                                                                                                                                                                                                  | The scan finds a function by its name: the code is the local function.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | A line that ran in part, as `if rare { write(..) }` on one line                                                                                                                                                                                                                     | It counts as a line that ran: for `confirmed`, and for the ERRORs of [The functions of the source](#the-functions-of-the-source).                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | An effect on a table of a host with no fixture: `Read<Orders>`, `Write<Orders>`, `Delete<Orders>`                                                                                                                                                                                   | The run sees a connection to the host and the port, and not the SQL in it: a read and a write look the same. The function is at most `declared`, and `not_seen` says why (see [Result](#result)). With a [fixture](#fixtures), the check sees the table.                                                                                                                                                                                                                                                                                                                                               |

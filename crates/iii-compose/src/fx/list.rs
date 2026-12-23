@@ -1100,6 +1100,10 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                     "kind" => "unknown", "function" => "an id not known", "type" => Json::Null,
                     "at" => at.clone(), "grade" => "in code",
                 }));
+                let left_out = |file: &String| at.as_deref() == Some(format!("{file}:1").as_str());
+                if plan.left_out.iter().any(left_out) {
+                    continue; // the warning of the plan names the file
+                }
                 let more = match typed {
                     Some(typed) => format!(
                         "{} says one id, and a part of the request can give another one: write `function_id` after it.",
