@@ -105,10 +105,10 @@ pub(super) fn unwrap(node: Option<N>) -> Option<N> {
     node
 }
 
-pub(super) fn constants(root: N) -> Vec<(String, String)> {
+pub(super) fn constants<'a>(root: N<'a>) -> Vec<(N<'a>, String, String)> {
     constant_items(root)
         .filter_map(|node| {
-            unquote(node.field("value")).map(|value| (text(node.field("name")), value))
+            unquote(node.field("value")).map(|value| (node, text(node.field("name")), value))
         })
         .collect()
 }

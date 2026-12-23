@@ -649,7 +649,7 @@ fn on_client<'a>(scopes: &Scopes<'a>, function: N<'a>) -> bool {
 }
 
 /// The value in parentheses, a type, `!` or `await`.
-fn inside(node: N) -> N {
+pub(super) fn inside(node: N) -> N {
     let mut node = node;
     while node.is(&WRAPPERS) {
         // TypeScript `<any>{ .. }` has its type first.
@@ -1122,13 +1122,31 @@ fn only_read<'a>(scopes: &Scopes<'a>, name: N<'a>) -> bool {
     }
 }
 
-pub(super) fn constants(root: N) -> Vec<(String, String)> {
+pub(super) fn constants<'a>(root: N<'a>) -> Vec<(N<'a>, String, String)> {
     root.walk()
         .filter(|node| node.kind() == "variable_declarator")
         .filter_map(|node| {
-            unquote(node.field("value")).map(|value| (text(node.field("name")), value))
+            unquote(node.field("value")).map(|value| (node, text(node.field("name")), value))
         })
         .collect()
+}
+
+/// The name that has the value of the key `name` in the object `value`: `SAVE` of
+/// `{ SAVE }`, `ID` of `{ SAVE: ID } as const`. None for another value, and for an object with
+/// a `...` in it.
+pub(super) fn name_in<'a>(value: N<'a>, name: &str) -> Option<N<'a>> {
+    let object = inside(value);
+    let parts = object.named_without(&["comment"]);
+    if object.kind() != "object" || parts.iter().any(|part| part.kind() == "spread_element") {
+        return None;
+    }
+    let mut found = parts.into_iter().filter_map(|part| match part.kind() {
+        "shorthand_property_identifier" => (part.text() == name).then_some(part),
+        _ => (key_name(part.field("key")?)? == name).then(|| part.field("value"))?,
+    });
+    let last = found.next_back()?;
+    last.is(&["identifier", "shorthand_property_identifier"])
+        .then_some(last)
 }
 
 pub(super) fn function_name(node: N) -> Option<String> {

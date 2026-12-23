@@ -908,7 +908,7 @@ fn only_read<'a>(scopes: &Scopes<'a>, name: N<'a>) -> bool {
     }
 }
 
-pub(super) fn constants(root: N) -> Vec<(String, String)> {
+pub(super) fn constants<'a>(root: N<'a>) -> Vec<(N<'a>, String, String)> {
     let mut out = Vec::new();
     for node in root.walk() {
         if node.kind() != "assignment" {
@@ -919,7 +919,7 @@ pub(super) fn constants(root: N) -> Vec<(String, String)> {
         if let (Some(value), Some(left)) = (value, left)
             && left.kind() == "identifier"
         {
-            out.push((left.text(), value));
+            out.push((node, left.text(), value));
         }
     }
     out

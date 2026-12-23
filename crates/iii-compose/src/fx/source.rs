@@ -1013,12 +1013,14 @@ pub(crate) fn unlisted(
 ///
 /// Not an ERROR: a file whose lines all ran at the start, with no line in a case; code that is
 /// not of the worker, which the docs name (a folder as `dist` and `vendor`, a hidden name); a
-/// file of the generator. A Rust build has [`unlisted`].
+/// file of the generator; JSON, which a loader gives to node as code. A Rust build has
+/// [`unlisted`].
 pub(crate) fn not_scanned(folder: &Path, source: &Obj, run: &RunResult) -> Option<String> {
     let coverage = run.coverage.as_ref().filter(|c| c.tool != Tool::Llvm)?;
     let others = |file: &str| {
         let mut parts = file.split('/');
-        parts.any(|part| part.starts_with('.') || iii_fx_scan::third_party(part))
+        file.ends_with(".json")
+            || parts.any(|part| part.starts_with('.') || iii_fx_scan::third_party(part))
     };
     let in_a_case = |file: &str| {
         let mut cases = run.functions.values().map(|function| &function.lines);
@@ -2890,6 +2892,8 @@ mod tests {
         // In `source`, not code of the worker, or of the generator.
         for file in [
             "src/a.ts",
+            "package.json",
+            "src/names.json",
             "dist/a.js",
             "vendor/a.js",
             ".pnp.cjs",

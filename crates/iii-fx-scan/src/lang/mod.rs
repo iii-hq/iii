@@ -14,6 +14,7 @@ mod packages;
 mod python;
 mod scopes;
 
+pub(crate) use go::imports as go_imports;
 pub(crate) use javascript::string_value;
 pub(crate) use python::imports as python_imports;
 pub(crate) use python::nfkc as python_name;
@@ -336,8 +337,40 @@ impl Lang {
         around.iter().any(|p| p.kind() == "export_statement")
     }
 
-    /// The constants of a file with a text value, in the order of the source.
-    pub(crate) fn constants(self, root: N) -> Vec<(String, String)> {
+    /// The object and the name of a member, `ids.SAVE`. Not of Rust.
+    pub(crate) fn member<'a>(self, node: N<'a>) -> Option<(N<'a>, String)> {
+        match (self, node.kind()) {
+            (Lang::JavaScript, "member_expression") => Some((
+                javascript::inside(node.field("object")?),
+                javascript::member(node)?,
+            )),
+            (Lang::Python, "attribute") => {
+                let name = python::nfkc(&text(node.field("attribute")));
+                Some((node.field("object")?, name))
+            }
+            (Lang::Go, "selector_expression") => {
+                Some((node.field("operand")?, text(node.field("field"))))
+            }
+            _ => None,
+        }
+    }
+
+    /// The value is a module: `require('./ids')`, `await import('./ids')`.
+    pub(crate) fn required(self, value: N) -> bool {
+        self == Lang::JavaScript && javascript::required(Some(value)).is_some()
+    }
+
+    /// The name that has the value of a key of an object (see [`javascript::name_in`]).
+    pub(crate) fn name_in<'a>(self, value: N<'a>, name: &str) -> Option<N<'a>> {
+        match self {
+            Lang::JavaScript => javascript::name_in(value, name),
+            _ => None,
+        }
+    }
+
+    /// The constants of a file with a text value, in the order of the source: the
+    /// declaration, the name and the value.
+    pub(crate) fn constants<'a>(self, root: N<'a>) -> Vec<(N<'a>, String, String)> {
         match self {
             Lang::JavaScript => javascript::constants(root),
             Lang::Python => python::constants(root),
