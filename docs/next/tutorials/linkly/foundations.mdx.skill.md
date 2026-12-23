@@ -130,6 +130,9 @@ for each part of the command.
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "scripts": {
+    "start": "nodemon --no-update-notifier --watch src --exec node src/index.ts"
+  },
   "engines": {
     "node": ">=22.18"
   },

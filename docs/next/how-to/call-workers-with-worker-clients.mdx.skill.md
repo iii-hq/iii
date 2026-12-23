@@ -126,7 +126,7 @@ library exists for JavaScript and TypeScript, Python, Rust, and Go.
     [`/worker-clients` in a VM](../reference/fx-check#worker-clients-in-a-vm).
 
     A worker that `nodemon` starts does not start again when only the library changes. Restart it, or
-    save one of its files.
+    save a file in its `src` folder.
 
     A VM can read the old files of the library for up to 5 seconds after `fx::generate`. If the
     worker fails with `does not provide an export named` in that time, save its file again.

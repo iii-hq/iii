@@ -1318,7 +1318,8 @@ still delete with a parameter that no case uses, and in production only the data
 - A file that the start writes with no type is an ERROR of the start, so each function gets
   `unknown`. `tsx` writes a cache and a folder at the start, and `npm run` or `npx` writes a log. A
   Node worker that starts with `node`, not through npm or `tsx`, has none of these files. For a
-  worker that uses `tsx watch`, set the start command to `node src/index.ts` for the check. See
+  worker that uses `tsx watch`, set the start command for the check to `node` with the same entry
+  file, for example `node src/index.ts`. See
   [TypeScript workers](../creating-workers/worker-manifest#typescript-workers) for the TypeScript
   that Node cannot run.
 
