@@ -1341,6 +1341,13 @@ still delete with a parameter that no case uses, and in production only the data
   `llvm-cov export -format=text` of the snapshot and of the whole run. A raw profile that
   `llvm-profdata` rejects is left out.
 - Each VM of a worker has 2048 MiB of memory and the network on.
+- A file that the start writes with no type is an ERROR of the start, so each function gets
+  `unknown`. `tsx` writes a cache and a folder at the start, and `npm run` or `npx` writes a log. A
+  Node worker that starts with `node`, not through npm or `tsx`, has none of these files. For a
+  worker that uses `tsx watch`, set the start command for the check to `node` with the same entry
+  file, for example `node src/index.ts`. See
+  [TypeScript workers](../creating-workers/worker-manifest#typescript-workers) for the TypeScript
+  that Node cannot run.
 
 ### Rust builds
 

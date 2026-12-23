@@ -406,8 +406,8 @@ A worker has effects only when its package has an `interface.json`. Workers on i
 | Limit | Effect |
 |---|---|
 | `compose::up` removes a worker that the file no longer declares. | Unlike `docker compose up` with no `--remove-orphans`. |
-| An upgrade from release 0.28.0 | One "no author" warning per registry package, until `compose::update`. A function with no effects shows no grade (not `unknown`). |
-| A project after `compose::update` wrote `author:` to the lock, or after an `fx:` key in the file | Release 0.28.0 refuses it: `INVALID_COMPOSE_LOCK` or `INVALID_COMPOSE_FILE`. |
+| An upgrade from release 0.28.0 or 0.28.1 | One "no author" warning per registry package, until `compose::update`. A function with no effects shows no grade (not `unknown`). |
+| A project after `compose::update` wrote `author:` to the lock, or after an `fx:` key in the file | Releases 0.28.0 and 0.28.1 refuse it: `INVALID_COMPOSE_LOCK` or `INVALID_COMPOSE_FILE`. |
 | A worker that ends with an error | `compose::status` shows `failed` at once, with its reason. |
 | `compose::status` while a change (an up, a restart) holds the project | Waits 2 s, then answers `PROJECT_BUSY` with no rows. |
 
