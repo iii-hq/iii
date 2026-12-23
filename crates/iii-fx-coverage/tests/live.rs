@@ -1228,13 +1228,10 @@ fn coverage_py_has_no_line_of_a_module_that_an_import_hook_changed() {
     let (ok, output) = run.snapshot(Tool::CoveragePy, &env);
     assert!(ok, "{output}");
     let snapshot = run.take(&mut host, &output, None).0.unwrap();
-    assert_eq!(
-        snapshot.total.keys().collect::<Vec<_>>(),
-        ["main.py", "plain.py"]
-    );
+    assert!(!snapshot.last.contains_key("moved.py") && snapshot.total["moved.py"].unknown());
     assert_eq!(numbers(&snapshot.total["plain.py"].not_run), [3]);
     let lost = host.lost().unwrap_or_default();
-    assert!(lost.starts_with("`moved.py`: an import hook"), "{lost}");
+    assert!(lost.starts_with("moved.py: an import hook"), "{lost}");
 }
 
 /// The coverage.py summary cannot put out its archive: the snapshot fails,

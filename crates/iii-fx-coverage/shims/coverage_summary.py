@@ -45,8 +45,10 @@ other_file = f"{state}/other-text"
 other = {json.loads(line) for line in open(other_file)} if os.path.exists(other_file) else set()
 for file, data in files.items():
     if os.path.join(root, file) in other:
+        lines = len(data["executed_lines"]) + len(data["missing_lines"])
+        result["total"][file] = {"lines": lines, "ran": 0, "partly": [], "not_run": []}
         result.setdefault("notes", []).append(
-            f"`{file}`: an import hook changes the code of this file, "
+            f"{file}: an import hook changes the code of this file, "
             "so the check does not know which of its lines ran")
         continue
     # The text in the encoding that the file declares: a coding line or a BOM.
