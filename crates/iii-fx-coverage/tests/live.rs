@@ -1758,7 +1758,7 @@ fn v8_summary_has_each_line_that_a_comment_excludes() {
     let run = Run::empty("v8-ignore");
     run.prepare(Tool::V8);
     let text = "/* c8 ignore next */\nif (a) put(1)\n/* istanbul ignore next */ if (a) put(2)\n\
-                /* v8 ignore start */\nif (a) put(3)\n/* v8 ignore stop */\n/* istanbul ignore file */\nb()\n";
+                /* v8 ignore start */\nif (a) put(3)\n/* v8 ignore stop */\n/* istanbul ignore file */\nb()\n/* c8 ignore next */ put(4)\n";
     let file = run.path("work/x.js");
     fs::write(&file, text).unwrap();
     let not = |part: &str| {
@@ -1770,15 +1770,13 @@ fn v8_summary_has_each_line_that_a_comment_excludes() {
         "text": text,
         "functions": [
             { "functionName": "", "ranges": [{ "startOffset": 0, "endOffset": text.len(), "count": 1 }] },
-            not("put(1)"), not("put(2)"), not("put(3)"),
+            not("put(1)"), not("put(2)"), not("put(3)"), not("put(4)"),
         ],
     }]});
     let (snapshot, _) = v8_next(&run, &report);
     assert_eq!(numbers(&snapshot.total["x.js"].partly), [2, 3, 5]);
-    assert_eq!(
-        (snapshot.total["x.js"].lines, snapshot.total["x.js"].ran),
-        (4, 1)
-    );
+    assert_eq!(numbers(&snapshot.total["x.js"].not_run), [9]);
+    assert_eq!(snapshot.total["x.js"].ran, 1);
 }
 
 /// The snapshot has no line that ran of `store.ts`, and says that it does not know them.
@@ -1862,13 +1860,15 @@ fn v8_summary_has_no_line_of_a_text_that_it_does_not_know() {
     }
 }
 
-/// The snapshot after one call of a Node worker that loads `save.js`, whose line
-/// 3 does not run, after `head`. With `twice`, a first run of it ended before.
-fn v8_with(name: &'static str, head: &str, twice: bool) -> (Snapshot, String) {
+/// Line 3 does not run with 0.
+const SAVE: &str =
+    "module.exports = ((a) => {\n  if (a > 5) {\n    globalThis.x = 2\n  }\n  return a\n})\n";
+
+/// The snapshot after the call `save(0)` of a Node worker that loads `save.js`
+/// after `head`. With `twice`, a first run of the worker ended before.
+fn v8_with(name: &'static str, head: &str, save: &str, twice: bool) -> (Snapshot, String) {
     let run = Run::empty(name);
     run.prepare(Tool::V8);
-    let save =
-        "module.exports = ((a) => {\n  if (a > 5) {\n    globalThis.x = 2\n  }\n  return a\n})\n";
     fs::write(run.path("work/save.js"), save).unwrap();
     let main = format!(
         "{head}\nconst save = require('./save.js')\nconsole.log('ready')\n\
@@ -1897,9 +1897,9 @@ fn v8_with(name: &'static str, head: &str, twice: bool) -> (Snapshot, String) {
 #[ignore = "needs node on PATH"]
 fn v8_has_no_line_of_a_function_from_a_compile_cache() {
     let head = "require('module').enableCompileCache('../cache')";
-    let (snapshot, lost) = v8_with("v8-no-cache", head, false);
+    let (snapshot, lost) = v8_with("v8-no-cache", head, SAVE, false);
     assert_eq!(numbers(&snapshot.total["save.js"].not_run), [3], "{lost}");
-    let (snapshot, lost) = v8_with("v8-cache", head, true);
+    let (snapshot, lost) = v8_with("v8-cache", head, SAVE, true);
     assert!(snapshot.total["save.js"].unknown(), "{snapshot:?}");
     assert!(lost.starts_with("save.js: Node counts only"), "{lost}");
 }
@@ -1912,10 +1912,60 @@ fn v8_has_no_line_of_a_worker_that_ends_the_coverage() {
         session.post('Profiler.enable')\n\
         session.post('Profiler.startPreciseCoverage', { callCount: true, detailed: true })\n\
         session.post('Profiler.stopPreciseCoverage')";
-    let (snapshot, lost) = v8_with("v8-own", head, false);
+    let (snapshot, lost) = v8_with("v8-own", head, SAVE, false);
     assert!(snapshot.last.is_empty(), "{snapshot:?}");
     assert!(snapshot.total.values().all(|total| total.unknown()));
     assert!(lost.contains("Node counts only"), "{lost}");
+}
+
+/// After a `return` in an `if`, V8 gives 0 to the code only up to the end of the
+/// next `??`. It gives a count to a comment after code that did not run.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_has_the_line_after_a_return_that_did_not_run() {
+    let save = "const keep = (x) => x\nconst one = (a) => {\n  if (!a) {\n    return 1\n  }\n  \
+                keep(`${a.id} ${a.level ?? 'low'}`)\n}\nmodule.exports = keep((a) => {\n  if (a)\n    \
+                keep(a) // it\n  return one(a)\n})\n";
+    let (snapshot, lost) = v8_with("v8-return", "", save, false);
+    assert_eq!(lost, "");
+    assert_eq!(numbers(&snapshot.total["save.js"].not_run), [6, 10]);
+}
+
+/// The same with the text of a loader: the count after the `??` is no proof. A
+/// place ran in part when its first character ran. In a later call, only the
+/// arrow at the end of line 1 runs.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_reads_the_first_place_of_a_line() {
+    let (run, file, _) = loader_run("v8-first-place");
+    let text = "f(() => {\n  keep(a, b ?? c, d)\n})\nn?.f(1)\n";
+    fs::write(&file, text).unwrap();
+    // Each line at its start, and lines 1 and 2 also at `() =>` and `d`.
+    let map = map_of(&file, text, ";AAAA,EAAE;EACA,gBAAgB;AAClB;AACA");
+    let v8 = with_map(&format!("'use strict'\n{text}"), &map);
+    let at = |part: &str| v8.find(part).unwrap();
+    let mut report = serde_json::json!({ "result": [{
+        "url": format!("file://{}", file.display()),
+        "text": v8,
+        "functions": [
+            { "ranges": [
+                { "startOffset": 0, "endOffset": v8.len(), "count": 1 },
+                { "startOffset": at("?.f"), "endOffset": at("?.f") + 3, "count": 0 },
+            ] },
+            { "ranges": [
+                { "startOffset": at("() =>"), "endOffset": at("})") + 1, "count": 1 },
+                { "startOffset": at("keep"), "endOffset": at(", d"), "count": 0 },
+            ] },
+        ],
+    }]});
+    let (snapshot, notes) = v8_next(&run, &report);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(numbers(&snapshot.total["store.ts"].not_run), [2]);
+    assert_eq!(numbers(&snapshot.total["store.ts"].partly), [4]);
+    let functions = report["result"][0]["functions"].as_array_mut().unwrap();
+    functions.remove(0);
+    let (snapshot, _) = v8_next(&run, &report);
+    assert_eq!(snapshot.last["store.ts"], [1]);
 }
 
 /// A loader changes the text and keeps the length of each line: the lengths do
@@ -1976,8 +2026,8 @@ fn v8_summary_reads_a_line_with_no_place_by_the_text_around_it() {
     }]});
     let (snapshot, notes) = v8_next(&run, &report);
     assert!(notes.is_empty(), "{notes:?}");
-    assert_eq!(snapshot.last["store.ts"], [1, 5]);
-    assert_eq!(numbers(&snapshot.total["store.ts"].not_run), [2, 3]);
+    assert_eq!(snapshot.last["store.ts"], [1, 2, 5]);
+    assert_eq!(numbers(&snapshot.total["store.ts"].not_run), [3]);
 }
 
 /// Two texts of one file, in any order, in one summary or in two: no line of it

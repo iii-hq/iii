@@ -267,6 +267,7 @@ seal holds its connections and files, whatever its grade is.
 |---|---|
 | The scan reads the effects of the code that it can follow. | An effect on a path that the scan cannot read and that no case runs is not in `interface.json`. On a sealed run, the boundary refuses it when it is a connection or a file; on an unsealed run, nothing stops it. |
 | A function with a line that the coverage shows as not run | Its grade stays `declared`. |
+| Code of a Node worker that did not run, and that V8 counts as run: code after a call that throws in the same function (`parse(text); save(text)` in a `try`), an argument on its own line in `note?.save(..)` when `note` is not there, the value of `||=` on its own line, or the condition of a `do` loop after a `break` | The function can be `confirmed`. Add a case where the code runs. |
 | A line that ran in part, or a line that only the start or the case of another function ran | It counts as run: the function can be `confirmed`. |
 | A file of the function that the coverage does not have | The function is at most `declared`, also when its cases ran each line. |
 | A Node worker whose start command changes the text of its files and puts no source map of the file in the text that Node runs (`jiti`, `vite-node`, `node --experimental-transform-types`, `@swc-node/register` with a `tsconfig.json` that has no `sourceMap`) | The check does not know which lines of the file ran: a function with code in it is at most `declared`, with a warning. Start the worker with `node`, which removes the types itself. |

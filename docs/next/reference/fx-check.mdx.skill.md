@@ -395,8 +395,9 @@ cases of the functions that call it count too: when its whole handler ran in suc
 thing of their steps has a type or a caller. They do not count when it also ran in the case of a
 function that does not call it. The start can run a line of the handler, such as the registration of a
 function by its name. That is no run of it: then a line that no other function has must run in the
-case of a function that calls it. A line that ran in part ran. A line with no code (blank, a comment,
-or only closing brackets such as `})`) is not counted.
+case of a function that calls it. A line that ran in part ran; in a Node worker, its first code or a
+function that starts on it must run. A line with no code (blank, a comment, or only closing brackets
+such as `})`) is not counted.
 The line is in the code that the fewest functions reach: the function's own code before a helper
 that many functions share.
 
