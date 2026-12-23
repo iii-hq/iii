@@ -281,34 +281,20 @@ fn call_worker(command: &str) -> Option<serde_json::Value> {
 }
 
 /// The text of `command` with quotes, backslashes and comments taken away, and whether a quote in
-/// it is not closed. A quoted text stays one word, unless a shell runs it (`sh -c '...'`).
+/// it is not closed.
 fn unquoted(command: &str) -> (String, bool) {
-    let runs = |word: &str| {
-        matches!(word, "eval" | "--exec" | "--command")
-            || (word.starts_with('-') && !word.starts_with("--") && word.ends_with('c'))
-    };
-    let (mut text, mut quote, mut script) = (String::new(), None, false);
+    let (mut text, mut quote) = (String::new(), None);
     let mut chars = command.chars();
     while let Some(c) = chars.next() {
         match c {
-            '\'' | '"' if quote.is_none() => {
-                script |= text.split_whitespace().next_back().is_some_and(runs);
-                quote = Some(c);
-            }
+            '\'' | '"' if quote.is_none() => quote = Some(c),
             c if quote == Some(c) => quote = None,
-            '\\' if quote != Some('\'') => match chars.next() {
-                None | Some('\n') => {}
-                Some(c) => text.push(if script || !ends_word(c) { c } else { '\0' }),
-            },
+            '\\' if quote != Some('\'') => text.extend(chars.next().filter(|c| *c != '\n')),
             '#' if quote.is_none() && text.chars().next_back().is_none_or(ends_word) => {
                 chars.by_ref().find(|c| *c == '\n');
                 text.push('\n');
             }
-            c if quote.is_some() && !script && ends_word(c) => text.push('\0'),
-            c => {
-                script &= quote.is_some() || !ends_word(c);
-                text.push(c);
-            }
+            c => text.push(c),
         }
     }
     (text, quote.is_some())
@@ -319,18 +305,25 @@ fn ends_word(c: char) -> bool {
     c.is_whitespace() || ";&|()<>`".contains(c)
 }
 
-/// Whether `command` calls `sandbox::start`, in any form that `sh` runs: also in a script for
-/// another shell, with another path to `iii`, or with a variable in its place. The words of a
-/// comment do not count, and a quoted text is one argument.
+/// Whether `command` calls `sandbox::start`, in any form that `sh` runs: the words `iii`, `call`
+/// and `sandbox::start` in this order, also in a quoted script for another program, with another
+/// path to `iii`, or with a variable in its place. The words of a comment do not count.
 pub(crate) fn calls_sandbox_start(command: &str) -> bool {
     let (text, _) = unquoted(command);
-    // `call`, or a variable that can hold it, before the function.
-    let (mut called, mut before) = (false, "");
-    for word in text.split(ends_word).filter(|word| !word.is_empty()) {
+    // `iii` and then `call`, or a variable that can hold them, before the function.
+    let (mut iii, mut called, mut before) = (false, false, "");
+    for word in text
+        .split(ends_word)
+        .map(|word| word.trim_matches(['\'', '"']))
+    {
+        if word.is_empty() {
+            continue;
+        }
         if word == contract::SANDBOX_START && (called || before.contains('$')) {
             return true;
         }
-        called |= word == "call";
+        called |= iii && word == "call";
+        iii |= word.contains('$') || word.rsplit(['/', '=']).next() == Some("iii");
         before = word;
     }
     false

@@ -585,7 +585,7 @@ fn describe(
                 version: container.version.clone().unwrap_or_else(|| "*".into()),
             };
             member.no_start = match line.filter(|line| sandbox::calls_sandbox_start(line)) {
-                Some(line) => match guest_run(name, Some(line)) {
+                Some(line) => match guest_run(name, Some(line), false) {
                     Ok(None) => None,
                     // `sandbox::start` refuses it too.
                     Ok(Some(_)) => Some(format!(
@@ -642,7 +642,7 @@ fn start_of(
     line: Option<&str>,
 ) -> (Option<String>, Option<String>) {
     let own = manifest.start.is_some() || manifest.deploy.as_deref() == Some("binary");
-    match guest_run(name, line) {
+    match guest_run(name, line, true) {
         Ok(None) if !own => (Some(String::new()), Some(no_command(name))),
         Ok(start) => (start, None),
         Err(why) => (Some(String::new()), Some(why)),
@@ -656,14 +656,19 @@ fn no_command(name: &str) -> String {
 /// The command that the compose `scripts.run` gives the guest. The check starts the VM, so of a
 /// line that boots one (`iii call sandbox::start`) it runs what that VM runs: its `command`, or
 /// `None` for the start of the worker. A form of that line that it cannot read is an error: the
-/// guest has no `iii`. Any other line is the command.
-fn guest_run(name: &str, run: Option<&str>) -> Result<Option<String>, String> {
+/// guest has no `iii`. Any other line is the command. `takes_command`: not a `package://` worker.
+fn guest_run(name: &str, run: Option<&str>, takes_command: bool) -> Result<Option<String>, String> {
+    let or_command = if takes_command {
+        ", with or without `'command=<command>'`"
+    } else {
+        ""
+    };
     match run {
         Some(line) if sandbox::calls_sandbox_start(line) => sandbox::guest_command(name, line)
             .map_err(|why| {
                 format!(
                     "the check cannot read the `scripts.run` of `{name}` in the compose file: {why}. \
-                     It reads `{}`, with or without `'command=<command>'`.",
+                     It reads `{}`{or_command}.",
                     sandbox::start_line(name, None)
                 )
             }),
@@ -753,8 +758,8 @@ fn needs_of(container: &Container) -> Result<Vec<String>, FxError> {
 
 /// The container that Compose takes as the sandbox adapter of the project
 /// ([`sandbox::adapter_key`]). The check reads a manifest only with its own rules
-/// for the folder and its links. One that it does not read gives no name: a
-/// worker out of the run does not stop the check.
+/// for the folder and its links. One that it does not read gives no name, and
+/// does not stop this search.
 fn adapter_of(compose: &ComposeFile) -> Option<String> {
     let name = |dir: &Path| {
         let folder = gate::worker_folder(&compose.base_dir, dir).ok()?;
@@ -1100,8 +1105,8 @@ impl Target {
         Some(format!(
             "`{member}` has `{adapter}` in the `dependencies` of its manifest. `{adapter}` is the \
              sandbox adapter of the project, and the check does not start it: it has its own. A \
-             call of a function of `{adapter}` fails. If it is not the adapter, change its name or \
-             `engine.sandbox.adapter` in the compose file."
+             call of a function of `{adapter}` fails. If it is not the adapter, change the `name` in \
+             its manifest, or `engine.sandbox.adapter` in the compose file."
         ))
     }
 
@@ -1975,7 +1980,7 @@ mod tests {
 
     #[test]
     fn a_line_that_boots_a_vm_gives_the_command_of_its_guest() {
-        let own = |run: &str| guest_run("api", Some(run)).unwrap();
+        let own = |run: &str| guest_run("api", Some(run), true).unwrap();
         // The start of the worker.
         for run in [
             "iii call sandbox::start",
@@ -2062,7 +2067,7 @@ mod tests {
         ] {
             assert_eq!(own(run).as_deref(), Some(run));
         }
-        assert_eq!(guest_run("api", None), Ok(None));
+        assert_eq!(guest_run("api", None, true), Ok(None));
     }
 
     #[test]
@@ -2102,6 +2107,34 @@ mod tests {
             ),
             (
                 "nodemon --exec 'iii call sandbox::start worker=api' --watch src",
+                "it does not start with `iii call sandbox::start`",
+            ),
+            (
+                "npx concurrently 'iii call sandbox::start worker=api' 'node b.js'",
+                "it does not start with `iii call sandbox::start`",
+            ),
+            (
+                "watchfiles 'iii call sandbox::start worker=api'",
+                "it does not start with `iii call sandbox::start`",
+            ),
+            (
+                "nodemon -x 'iii call sandbox::start worker=api'",
+                "it does not start with `iii call sandbox::start`",
+            ),
+            (
+                "nodemon --exec='iii call sandbox::start worker=api'",
+                "it does not start with `iii call sandbox::start`",
+            ),
+            (
+                "bash -ce 'iii call sandbox::start worker=api'",
+                "it does not start with `iii call sandbox::start`",
+            ),
+            (
+                "VM=\"$(iii call sandbox::start worker=api)\" node a.js",
+                "it does not start with `iii call sandbox::start`",
+            ),
+            (
+                "sh -c \"iii 'call' sandbox::start worker=api\"",
                 "it does not start with `iii call sandbox::start`",
             ),
             (
@@ -2174,7 +2207,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                guest_run("api", Some(run)).unwrap_err(),
+                guest_run("api", Some(run), true).unwrap_err(),
                 format!(
                     "the check cannot read the `scripts.run` of `api` in the compose file: {why}. \
                      It reads `iii call sandbox::start worker=api`, with or without \
@@ -2371,8 +2404,8 @@ containers:
             warning.unwrap(),
             "`asks` has `mine` in the `dependencies` of its manifest. `mine` is the sandbox adapter \
              of the project, and the check does not start it: it has its own. A call of a function \
-             of `mine` fails. If it is not the adapter, change its name or `engine.sandbox.adapter` \
-             in the compose file."
+             of `mine` fails. If it is not the adapter, change the `name` in its manifest, \
+             or `engine.sandbox.adapter` in the compose file."
         );
     }
 
@@ -2427,6 +2460,10 @@ containers:
             let message = refused(read(line));
             assert!(
                 message.contains("cannot read the `scripts.run` of `http`"),
+                "{message}"
+            );
+            assert!(
+                message.ends_with("It reads `iii call sandbox::start worker=http`."),
                 "{message}"
             );
         }
