@@ -201,6 +201,8 @@ fn a_member_that_the_code_writes_is_not_known() {
             &*format!("{own}\n    def f(self):\n        self.SAVE = 1"),
             "db::a",
         ),
+        (&*format!("{own}\ncache[Ids.SAVE] = 'db::b'"), "db::a"),
+        (&*format!("{own}\ncache[0], Ids.SAVE = 'ab'"), "?"),
         (&*format!("{own}\nIds.SAVE = 'db::b'"), "?"),
         (&*format!("{own}\nsetattr(Ids, 'SAVE', 'db::b')"), "?"),
         (&*format!("{own}\nsetattr(Ids, key, 'db::b')"), "?"),

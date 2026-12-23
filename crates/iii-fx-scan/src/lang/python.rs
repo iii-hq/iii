@@ -401,10 +401,17 @@ pub(super) fn member_writes(root: N) -> HashSet<String> {
     let mut out = HashSet::new();
     for node in root.walk() {
         if node.is(&WRITES) {
-            let left = node.field("left").map(N::walk).into_iter().flatten();
-            let members = left
-                .filter(|part| part.kind() == "attribute" && text(part.field("object")) != "self");
-            out.extend(members.map(|member| text(member.field("attribute"))));
+            let mut todo: Vec<N> = node.field("left").into_iter().collect();
+            while let Some(part) = todo.pop() {
+                match part.kind() {
+                    "attribute" if text(part.field("object")) == "self" => {}
+                    "attribute" => {
+                        out.insert(text(part.field("attribute")));
+                    }
+                    "subscript" => {} // `cache[ids.SAVE] = ..` reads `ids.SAVE`
+                    _ => todo.extend(part.named()),
+                }
+            }
         } else if node.kind() == "call" && text(node.field("function")) == "setattr" {
             let args = node.field("arguments").map(N::named).unwrap_or_default();
             out.extend(unquote(args.get(1).copied()));
