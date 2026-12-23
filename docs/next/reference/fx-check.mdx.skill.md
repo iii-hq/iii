@@ -111,7 +111,13 @@ These add no text:
   [Limits of the detection](./fx-known-limits#limits-of-the-detection).
 - A `connect` effect: it states nothing of reads and writes.
 - An effect of a called function: the caller keeps its own grade, and the engine takes the lowest
-  grade of the chain.
+  grade of the chain when it checks a call against a tier. A called function that is not registered,
+  or that registered no list, makes the chain `unknown`. A function of the engine does not count.
+  `engine::functions::info` shows the grade of the function alone, so it can still show `declared`.
+- A call with an id not known: the list has the item
+  `{ "kind": "unknown", "function": "an id not known" }`. The engine cannot read this id, so the
+  function itself counts as `unknown`, and so does each function whose list has a copy of the item
+  (with `from`). The file can say `declared`, and `engine::functions::info` shows `unknown`.
 
 `coverage`:
 
