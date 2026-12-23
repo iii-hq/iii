@@ -30,6 +30,7 @@
 #[path = "../src/test_tools.rs"]
 mod test_tools;
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -400,7 +401,11 @@ fn ask(ask: &[&str]) -> PathBuf {
 /// A venv with coverage.py and the `.pth` file of the install command, and the
 /// env in which `python` is the one of the venv.
 fn python_env(run: &Run) -> (PathBuf, Vec<(String, String)>) {
-    let venv = match std::env::var_os("III_FX_COVERAGE_VENV") {
+    python_env_in(run, std::env::var_os("III_FX_COVERAGE_VENV"))
+}
+
+fn python_env_in(run: &Run, venv: Option<OsString>) -> (PathBuf, Vec<(String, String)>) {
+    let venv = match venv {
         // Absolute: the commands run in other folders.
         Some(venv) => fs::canonicalize(&venv)
             .unwrap_or_else(|error| panic!("III_FX_COVERAGE_VENV {venv:?}: {error}")),
@@ -1236,7 +1241,9 @@ fn coverage_py_has_no_line_of_a_module_that_an_import_hook_changed() {
 
 /// The snapshot after one call of the worker `main.py`, which `program` starts.
 fn coverage_py_of_a_call(run: &Run, program: &[&str], packages: &[&str]) -> Snapshot {
-    let (venv, env) = python_env(run);
+    // A package goes into a venv of the test only.
+    let shared = std::env::var_os("III_FX_COVERAGE_VENV").filter(|_| packages.is_empty());
+    let (venv, env) = python_env_in(run, shared);
     let python = venv.join("bin/python");
     if !packages.is_empty() {
         let mut pip = vec![python.display().to_string()];
@@ -1277,7 +1284,8 @@ fn coverage_py_has_each_line_that_the_worker_excludes() {
     let run = Run::empty("coverage-py-exclude");
     let module = "def f(x):\n    if x:  # pragma: no cover\n        return 1\n    \
                   if x: return 2  # pragma: no branch\n    if x > 5:\n        return 3\n    \
-                  return save(\n        ...\n    )\n\n\ndef save(x):\n    return x\n";
+                  return save(\n        ...\n    )\n\n\ndef save(x):\n    return x\n\n\ndef idle():\n    \
+                  ...\n    ...; save(1)\n";
     fs::write(run.path("work/part.py"), module).unwrap();
     fs::write(run.path("work/omitted.py"), module).unwrap();
     fs::write(
@@ -1291,7 +1299,7 @@ fn coverage_py_has_each_line_that_the_worker_excludes() {
     let snapshot = coverage_py_of_a_call(&run, &["main.py"], &[]);
     for file in ["part.py", "omitted.py"] {
         let total = &snapshot.total[file];
-        assert_eq!(numbers(&total.not_run), [3, 6], "{file}");
+        assert_eq!(numbers(&total.not_run), [3, 6, 18], "{file}");
         assert_eq!(numbers(&total.partly), [2, 4, 5], "{file}");
         assert_eq!(snapshot.last[file], [2, 4, 5, 7, 8, 13], "{file}");
     }
@@ -1303,7 +1311,16 @@ fn coverage_py_has_each_line_that_the_worker_excludes() {
 #[ignore = "needs python3 with venv and pip access to coverage (or a venv in III_FX_COVERAGE_VENV)"]
 fn coverage_py_has_the_lines_of_each_process() {
     let run = Run::empty("coverage-py-processes");
-    fs::write(run.path("work/main.py"), python_worker("", "x = 1")).unwrap();
+    let main = python_worker(
+        "from subprocess import PIPE, Popen",
+        "Popen([sys.executable, '-B', 'late.py'], stdin=PIPE, stdout=PIPE).stdout.readline()",
+    );
+    fs::write(run.path("work/main.py"), main).unwrap();
+    fs::write(
+        run.path("work/late.py"),
+        "print('up', flush=True)\ninput()\n",
+    )
+    .unwrap();
     // The parent answers the signal after the worker.
     fs::write(
         run.path("work/parent.py"),
@@ -1314,8 +1331,10 @@ fn coverage_py_has_the_lines_of_each_process() {
     .unwrap();
     let snapshot = coverage_py_of_a_call(&run, &["parent.py"], &[]);
     assert_eq!(snapshot.last["main.py"], [4, 5, 6]);
-    assert_eq!(snapshot.total["main.py"].ran, 4);
+    assert_eq!(snapshot.total["main.py"].ran, 5);
     assert!(snapshot.total["parent.py"].not_run.is_empty());
+    // A process that the call starts: its first lines are of the call.
+    assert_eq!(snapshot.last["late.py"], [1, 2]);
 }
 
 /// Two greenlets, each one in its own file: each line goes to its file.
@@ -1336,6 +1355,7 @@ fn coverage_py_knows_the_greenlets() {
     assert_eq!(numbers(&snapshot.total["one.py"].not_run), [7]);
     assert_eq!(snapshot.last["one.py"], [5, 6, 8]);
     assert_eq!(snapshot.last["two.py"], [5, 6, 7, 8, 9]);
+    assert_eq!(snapshot.last["main.py"], [6, 7, 8]);
 }
 
 /// The coverage.py summary cannot put out its archive: the snapshot fails,
@@ -1596,6 +1616,35 @@ fn v8_next(run: &Run, report: &serde_json::Value) -> (Snapshot, Vec<String>) {
     let json: serde_json::Value = serde_json::from_str(line.unwrap()).unwrap();
     let notes = serde_json::from_value(json["notes"].clone()).unwrap_or_default();
     (summary_json(&output), notes)
+}
+
+/// The comments that take a line out of other coverage tools take none out here.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_has_each_line_that_a_comment_excludes() {
+    let run = Run::empty("v8-ignore");
+    run.prepare(Tool::V8);
+    let text = "/* c8 ignore next */\nif (a) put(1)\n/* istanbul ignore next */ if (a) put(2)\n\
+                /* v8 ignore start */\nif (a) put(3)\n/* v8 ignore stop */\n/* istanbul ignore file */\nb()\n";
+    let file = run.path("work/x.js");
+    fs::write(&file, text).unwrap();
+    let not = |part: &str| {
+        let at = text.find(part).unwrap();
+        serde_json::json!({ "functionName": "", "ranges": [{ "startOffset": at, "endOffset": at + part.len(), "count": 0 }] })
+    };
+    let report = serde_json::json!({ "result": [{
+        "url": format!("file://{}", file.display()),
+        "functions": [
+            { "functionName": "", "ranges": [{ "startOffset": 0, "endOffset": text.len(), "count": 1 }] },
+            not("put(1)"), not("put(2)"), not("put(3)"),
+        ],
+    }]});
+    let (snapshot, _) = v8_next(&run, &report);
+    assert_eq!(numbers(&snapshot.total["x.js"].partly), [2, 3, 5]);
+    assert_eq!(
+        (snapshot.total["x.js"].lines, snapshot.total["x.js"].ran),
+        (4, 1)
+    );
 }
 
 /// The snapshot has no line that ran of `store.ts`, and says that it does not know them.

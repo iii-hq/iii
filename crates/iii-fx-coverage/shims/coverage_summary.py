@@ -1,4 +1,4 @@
-import coverage, glob, json, os, sys, tokenize
+import ast, coverage, glob, json, os, sys, tokenize
 state, root, archive = sys.argv[1], sys.argv[2], sys.argv[3]
 # A context is the time between two snapshots. `last` is each context that no
 # summary printed yet: after a snapshot that failed, it covers that one too.
@@ -48,22 +48,42 @@ new = {c for data in files.values() for contexts in data.get("contexts", {}).val
 result = {"last": {}, "total": {}}
 other_file = f"{state}/other-text"
 other = {json.loads(line) for line in open(other_file)} if os.path.exists(other_file) else set()
+greenlets = os.path.exists(f"{state}/greenlets")
+if greenlets:
+    result["notes"] = ["the worker uses greenlets (gevent, eventlet, SQLAlchemy) on a Python before 3.12, "
+                       "so the check does not know which lines ran"]
+
+
+def idle_lines(text):
+    # The lines with only `...` or a text as their code, as in a Protocol: it does nothing.
+    lines = {}
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.stmt):
+            idle = isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+            lines[node.lineno] = lines.get(node.lineno, True) and idle
+    return {line for line, idle in lines.items() if idle}
+
+
 for file, data in files.items():
-    if os.path.join(root, file) in other:
-        lines = len(data["executed_lines"]) + len(data["missing_lines"])
-        result["total"][file] = {"lines": lines, "ran": 0, "partly": [], "not_run": []}
+    changed = os.path.join(root, file) in other
+    if changed:
         result.setdefault("notes", []).append(
             f"{file}: an import hook changes the code of this file, "
             "so the check does not know which of its lines ran")
+    if changed or greenlets:
+        lines = len(data["executed_lines"]) + len(data["missing_lines"])
+        result["total"][file] = {"lines": lines, "ran": 0, "partly": [], "not_run": []}
         continue
     # The text in the encoding that the file declares: a coding line or a BOM.
     try:
         with tokenize.open(os.path.join(root, file)) as source:
-            text = source.read().split("\n")
+            text = source.read()
+            idle = idle_lines(text)
+            text = text.split("\n")
     except (OSError, SyntaxError, UnicodeDecodeError) as error:
         print(f"iii-fx-coverage: note: {file} is left out: {error}", file=sys.stderr)
         continue
-    executed, missing = set(data["executed_lines"]), set(data["missing_lines"])
+    executed, missing = set(data["executed_lines"]), set(data["missing_lines"]) - idle
     partly = sorted({a for a, b in data.get("missing_branches", []) if a in executed})
     line = lambda n: text[n - 1].strip() if 0 < n <= len(text) else ""
     result["last"][file] = sorted(int(n) for n, contexts in data.get("contexts", {}).items() if new & set(contexts))
