@@ -24,6 +24,7 @@ required-features = ["bindgen"]
 bindgen = ["uniffi/cli", "uniffi/cargo-metadata"]
 
 [dependencies]
+iii-helpers.workspace = true
 iii-sdk.workspace = true
 async-trait = "0.1.92"
 futures-util = "0.3"
@@ -36,6 +37,10 @@ uniffi = { version = "0.33", default-features = false, features = ["tokio", "mac
 # may find none. Add Mozilla roots there, keeping native roots elsewhere.
 [target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["rustls-tls-webpki-roots"] }
+
+# The engine double in tests/trace_context.rs.
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "net"] }
 
 # Exercise the same trust store in host tests, without changing host builds.
 # Mobile tests must still get the feature from the production dependency.

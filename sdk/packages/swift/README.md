@@ -112,9 +112,21 @@ Every failure is an `IiiError`, a payload or result that does not encode or deco
 
 ### Calls from a handler
 
-The typed `call` and `callVoid` helpers use `Invocation.current` by default inside a `register` handler. This preserves the caller and the observer depth that the engine counts to limit loops.
+The typed `call` and `callVoid` helpers use `Invocation.current` by default inside a `register` handler. This preserves the caller, the trace, and the observer depth that the engine counts to limit loops.
 
 When using the generated `call`, `callVoid` or `enqueue` methods inside a handler, pass `CallOptions(within: invocation)` with the invocation the handler received. The generated methods cannot infer that context. For a queued call this supplies context to the enqueue request.
+
+### Tracing
+
+An app that traces its own work can pass the W3C `traceparent` of the current span on each call:
+
+```swift
+let order: Order = try await worker.call("orders::create", cart, traceparent: traceparent)
+```
+
+`callVoid` takes it too. The generated `call`, `callVoid` and `enqueue` methods take `CallOptions(traceparent:)`. Read the value from the span of each action, so that concurrent actions stay in separate traces. An invalid value leaves the call without a parent.
+
+Without `traceparent`, a call made within an invocation joins the invocation's trace. Any other call has no parent and starts a trace of its own.
 
 ## Apps
 

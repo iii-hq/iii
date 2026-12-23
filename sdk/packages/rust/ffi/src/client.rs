@@ -4,6 +4,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use iii_helpers::observability::{
+    extract_context,
+    opentelemetry::{Context as OtelContext, trace::FutureExt as _},
+};
 use iii_sdk::{
     CallAction, CallRequest, IIIClient, InitOptions, InvocationCtx, RegisterFunction,
     WorkerIdentityMode,
@@ -70,10 +74,15 @@ pub struct CallOptions {
     #[uniffi(default)]
     pub metadata: Option<String>,
     /// Inside a handler, pass its invocation to generated call, callVoid
-    /// and enqueue methods. This carries the caller and observe depth to
-    /// the SDK. Only the typed call and callVoid helpers infer it.
+    /// and enqueue methods. This carries the caller, observe depth and
+    /// trace to the SDK. Only the typed call and callVoid helpers infer it.
     #[uniffi(default)]
     pub within: Option<Arc<Invocation>>,
+    /// The W3C `traceparent` of the app's span the call belongs to. Absent:
+    /// the trace of `within`, if any. An invalid one leaves the call without
+    /// a parent.
+    #[uniffi(default)]
+    pub traceparent: Option<String>,
 }
 
 /// The worker's connection to the engine.
@@ -458,12 +467,26 @@ impl Worker {
         let context = options
             .within
             .and_then(|invocation| invocation.context.clone());
-        let call = self.client.call(request);
+        let parent = trace_parent(options.traceparent.as_deref(), context.as_ref());
+        let call = self.client.call(request).with_context(parent);
         Ok(match context {
             Some(context) => iii_sdk::scope(context, call).await?,
             None => call.await?,
         })
     }
+}
+
+/// The trace a call belongs to: `traceparent`, else the invocation's.
+///
+/// The SDK reads it from the thread's OpenTelemetry context. A call from Swift
+/// or Kotlin is polled on their threads, which do not have the handler's.
+fn trace_parent(traceparent: Option<&str>, invocation: Option<&InvocationCtx>) -> OtelContext {
+    // Extraction starts from the thread's context: never another call's.
+    let _root = OtelContext::new().attach();
+    extract_context(
+        traceparent.or_else(|| invocation?.traceparent.as_deref()),
+        invocation.and_then(|invocation| invocation.baggage.as_deref()),
+    )
 }
 
 #[cfg(test)]

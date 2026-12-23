@@ -103,8 +103,10 @@ public extension Worker {
     ///   - namespace: Where `functionId` is looked up. `nil`: this worker's.
     ///   - timeout: Fails with code `TIMEOUT` after this long. `nil`: 30 s.
     ///   - within: The invocation the call is made from. Inside a handler it
-    ///     defaults to that handler's, so the call names it as its caller and
-    ///     the engine's loop guard sees the chain.
+    ///     defaults to that handler's, so the call names it as its caller,
+    ///     joins its trace, and the engine's loop guard sees the chain.
+    ///   - traceparent: The W3C `traceparent` of the app's span the call
+    ///     belongs to. `nil`: the trace of `within`, if any.
     func call<Output: Decodable>(
         _ functionId: String,
         _ input: some Encodable,
@@ -112,6 +114,7 @@ public extension Worker {
         timeout: Duration? = nil,
         metadata: String? = nil,
         within: Invocation? = Invocation.current,
+        traceparent: String? = nil,
         as _: Output.Type = Output.self
     ) async throws -> Output {
         let result = try await call(
@@ -121,7 +124,8 @@ public extension Worker {
                 namespace: namespace,
                 timeoutMs: timeout.map(\.milliseconds),
                 metadata: metadata,
-                within: within
+                within: within,
+                traceparent: traceparent
             )
         )
         return try JSON.decode(Output.self, from: result)
@@ -134,12 +138,14 @@ public extension Worker {
         _ input: some Encodable,
         namespace: String? = nil,
         metadata: String? = nil,
-        within: Invocation? = Invocation.current
+        within: Invocation? = Invocation.current,
+        traceparent: String? = nil
     ) async throws {
         try await callVoid(
             functionId: functionId,
             payload: try JSON.encode(input),
-            options: CallOptions(namespace: namespace, metadata: metadata, within: within)
+            options: CallOptions(
+                namespace: namespace, metadata: metadata, within: within, traceparent: traceparent)
         )
     }
 

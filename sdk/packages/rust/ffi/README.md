@@ -2,7 +2,7 @@
 
 [UniFFI](https://mozilla.github.io/uniffi-rs/) bindings of the [Rust SDK](../iii/README.md): the core of the [Swift](../../swift/README.md) and [Kotlin](../../kotlin/README.md) SDKs.
 
-The Rust SDK owns the connection, reconnection, registration replay, observers, streams and local dispatch. Swift and Kotlin handlers run in their own async contexts. When calling generated methods from a handler, set `CallOptions.within` to its invocation so the SDK can carry the caller and observe depth. The typed `call` and `callVoid` helpers do this automatically inside the native registration helpers.
+The Rust SDK owns the connection, reconnection, registration replay, observers, streams and local dispatch. Swift and Kotlin handlers run in their own async contexts. When calling generated methods from a handler, set `CallOptions.within` to its invocation so the SDK can carry the caller, observe depth and trace. The typed `call` and `callVoid` helpers do this automatically inside the native registration helpers.
 
 ## Registration limits
 
@@ -20,6 +20,7 @@ This version keeps the native API focused on app handlers and subscriptions. It 
 - **JSON as text.** Payloads, results, metadata, filters and schemas cross as JSON strings, so each language uses its own JSON types (`Codable` in Swift, `kotlinx.serialization` in Kotlin). The Swift and Kotlin layers add typed helpers on top.
 - **Handlers are foreign async callbacks.** A Swift `async` function or a Kotlin `suspend` function implements `FunctionHandler`; the Rust SDK calls it on its connection thread and awaits it.
 - **Async calls** (`call`, `callVoid`, `pipe`, stream reads and writes) are Swift `async` and Kotlin `suspend` functions, driven by Tokio.
+- **Trace context is explicit.** Swift and Kotlin tasks have no Rust OpenTelemetry context. A call joins the trace of `CallOptions.traceparent`, else that of `CallOptions.within`. With neither it has no parent.
 - **Lifetimes, as in the Rust SDK.** A worker stays connected until `shutdown`; releasing the object does not disconnect it (on the JVM a release happens at garbage collection, which must not change behaviour). A state listener stays until its subscription's `unsubscribe`.
 - **No panics cross.** A blank namespace, and registering an id twice, which the Rust SDK refuses with a panic, are `IiiError`s here; `connect` is the one constructor that can fail.
 

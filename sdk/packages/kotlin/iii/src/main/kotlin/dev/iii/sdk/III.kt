@@ -162,12 +162,14 @@ fun callOptions(
     timeout: Duration? = null,
     metadata: JsonElement? = null,
     within: Invocation? = null,
+    traceparent: String? = null,
 ): CallOptions =
     CallOptions(
         namespace = namespace,
         timeoutMs = timeout?.inWholeMilliseconds?.coerceAtLeast(0)?.toULong(),
         metadata = metadata?.toString(),
         within = within,
+        traceparent = traceparent,
     )
 
 /**
@@ -176,8 +178,10 @@ fun callOptions(
  * @param namespace where [functionId] is looked up. `null`: this worker's.
  * @param timeout fails with code `TIMEOUT` after this long. `null`: 30 s.
  * @param within the invocation the call is made from. `null` (the default) means the running
- *   handler's, if any, so a call from a handler names it as its caller and the engine's loop guard
- *   sees the chain.
+ *   handler's, if any, so a call from a handler names it as its caller, joins its trace, and the
+ *   engine's loop guard sees the chain.
+ * @param traceparent the W3C `traceparent` of the app's span the call belongs to. `null`: the trace
+ *   of [within], if any.
  */
 suspend inline fun <reified I, reified O> Worker.call(
     functionId: String,
@@ -186,10 +190,15 @@ suspend inline fun <reified I, reified O> Worker.call(
     timeout: Duration? = null,
     metadata: JsonElement? = null,
     within: Invocation? = null,
+    traceparent: String? = null,
 ): O {
     val payload = jsonOrFail { III.json.encodeToString(input) }
     val result =
-        call(functionId, payload, callOptions(namespace, timeout, metadata, within ?: currentInvocation()))
+        call(
+            functionId,
+            payload,
+            callOptions(namespace, timeout, metadata, within ?: currentInvocation(), traceparent),
+        )
     return jsonOrFail { III.json.decodeFromString<O>(result) }
 }
 
@@ -203,9 +212,14 @@ suspend inline fun <reified I> Worker.callVoid(
     namespace: String? = null,
     metadata: JsonElement? = null,
     within: Invocation? = null,
+    traceparent: String? = null,
 ) {
     val payload = jsonOrFail { III.json.encodeToString(input) }
-    callVoid(functionId, payload, callOptions(namespace, null, metadata, within ?: currentInvocation()))
+    callVoid(
+        functionId,
+        payload,
+        callOptions(namespace, null, metadata, within ?: currentInvocation(), traceparent),
+    )
 }
 
 /**
