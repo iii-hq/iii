@@ -38,8 +38,8 @@ pub(crate) struct Packages {
     /// The names of the files and the folders of the code, and for JavaScript the words of
     /// the settings and the names of the local packages.
     own: HashSet<String>,
-    /// JavaScript: what each `package.json` takes from a registry. None: there is no setting.
-    registry: Option<HashSet<String>>,
+    /// JavaScript: what each `package.json` takes from a registry.
+    registry: HashSet<String>,
     /// Python: a setting gives a folder the name of another module.
     renamed: bool,
     /// The scan cannot read a setting, or a file is a link out of its package: no module is
@@ -95,7 +95,6 @@ impl Packages {
                 self.renamed |= has("hatch") && has("sources");
             }
             _ => {
-                self.registry.get_or_insert_default();
                 let word = |c: char| c.is_alphanumeric() || "_$-.".contains(c);
                 let words = text.split(|c| !word(c)).filter(|word| !word.is_empty());
                 self.own.extend(words.map(str::to_string));
@@ -105,7 +104,6 @@ impl Packages {
 
     fn add_package(&mut self, package: &Json) {
         const LOCAL: [&str; 7] = ["file:", "link:", "portal:", "workspace:", ".", "/", "~/"];
-        let registry = self.registry.get_or_insert_default();
         self.own.extend(package["name"].as_str().map(last_part));
         let mut todo = vec![("", package)];
         while let Some((of, table)) = todo.pop() {
@@ -116,7 +114,7 @@ impl Packages {
                         self.own.insert(last_part(name));
                     }
                     Some(_) if of.ends_with("ependencies") => {
-                        registry.insert(name.clone());
+                        self.registry.insert(name.clone());
                     }
                     _ => todo.push((name, value)),
                 }
@@ -139,11 +137,9 @@ impl Packages {
         }
         let parts = if module.starts_with('@') { 2 } else { 1 };
         let name = module.split('/').take(parts).collect::<Vec<_>>().join("/");
-        let known =
-            |all: &HashSet<String>| all.contains(&name) || NODE.split(' ').any(|node| node == name);
-        !module.starts_with("@/")
-            && !self.own.contains(&last_part(&name))
-            && self.registry.as_ref().is_none_or(known)
+        // With no `package.json` in the worker, one above it can give the name to a file.
+        let known = self.registry.contains(&name) || NODE.split(' ').any(|node| node == name);
+        !module.starts_with("@/") && !self.own.contains(&last_part(&name)) && known
     }
 }
 

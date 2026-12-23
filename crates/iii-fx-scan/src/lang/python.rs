@@ -331,12 +331,23 @@ fn own_method<'a>(scopes: &Scopes<'a>, function: N<'a>) -> Option<Own<'a>> {
     (!methods.is_empty()).then_some(Own { methods, sure })
 }
 
-/// What the function `code` of a call starts at: `http` of `http.server.serve`. And whether
-/// `code` is a method that the file writes.
-pub(super) fn callee_start<'a>(scopes: &Scopes<'a>, code: N<'a>) -> (N<'a>, bool) {
+/// What the function `code` of a call starts at, and the number of the names after it: `http`
+/// and 2 of `http.server.serve`. And whether `code` is a method that the file writes.
+pub(super) fn callee<'a>(scopes: &Scopes<'a>, code: N<'a>) -> (N<'a>, usize, bool) {
     let code = inside(code);
-    let start = attributes(Some(code)).0.map_or(code, inside);
-    (start, own_method(scopes, code).is_some())
+    let (start, names) = attributes(Some(code));
+    let start = start.map_or(code, inside);
+    (start, names.len(), own_method(scopes, code).is_some())
+}
+
+/// The scope that gives `name` its value declares it one time.
+pub(super) fn declared_once<'a>(scopes: &Scopes<'a>, name: N<'a>) -> bool {
+    let text = nfkc(&name.text());
+    let declared = scopes.of(bound_in(scopes, name, &text).1, declared_in);
+    declared
+        .bindings
+        .get(&text)
+        .is_some_and(|all| all.len() == 1)
 }
 
 /// The function of a call only reads the object of its first argument: it is the client, or
@@ -515,6 +526,12 @@ pub(super) fn imported<'s>(scopes: &'s Scopes, name: &str) -> Option<&'s [(Strin
     let imports = &scopes.uses(uses).imports;
     let from = imports.get(&nfkc(name)).or_else(|| imports.get("*"));
     from.map(Vec::as_slice)
+}
+
+/// An import of the file has the name `name`, and not only a `*`.
+pub(super) fn imports_name(scopes: &Scopes, name: N) -> bool {
+    let imports = &scopes.uses(uses).imports;
+    imports.contains_key(&nfkc(&name.text()))
 }
 
 /// The value in parentheses or `await`.

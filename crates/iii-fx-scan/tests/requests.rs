@@ -901,6 +901,8 @@ fn an_imported_id_is_the_one_of_its_file() {
         "run.js | import { SAVE } from './all' | all.js | const SAVE = 'db::x'; export * from './z' | z.js | db::other",
         "run.js | import { SAVE } from './all' | all.js | export const SAVE = 'db::a'; export * from './z' | z.js | db::a",
         "run.js | import { SAVE } from './all' | all.js | const SAVE = 'db::a'; export { SAVE }; export * from './z' | z.js | db::a",
+        "run.js | import { SAVE } from './all' | all.js | export let SAVE; SAVE = 'db::a'; export * from './z' | z.js | ?",
+        "run.js | import { SAVE } from './all' | all.js | export const { SAVE } = all; export * from './z' | z.js | ?",
         "run.js | const { SAVE } = require('./all') | all.js | const SAVE = 'db::x'; const A = 'db::a'; module.exports = { SAVE: A } | z.js | db::a",
         // The scan does not know the value.
         "run.ts | import { SAVE } from './ids' | ids.ts | export const SAVE = make('a') | z.ts | ?",
@@ -1512,12 +1514,14 @@ fn a_function_of_a_package_is_no_function_of_the_worker() {
             "{import}\ndef run(p):\n    return {name}(p)\niii.register_function('w::run', run)\n"
         )
     };
-    let registry = r#"{ "name": "w", "dependencies": { "dayjs": "^1.11.0" } }"#;
+    let registry = r#"{ "name": "w", "dependencies": {
+        "dayjs": "^1.11.0", "lodash": "^4.17.0", "node-fetch": "^3.3.0" } }"#;
     let local = r#"{ "name": "w", "dependencies": { "dayjs": "file:./lib" } }"#;
     let paths = r#"{ "compilerOptions": { "paths": { "dayjs": ["./lib/clock.ts"] } } }"#;
     let dayjs = run("import dayjs from 'dayjs'", "dayjs");
     let cases: Vec<(Vec<(&str, &str)>, &str)> = vec![
-        (vec![("lib/a.ts", js), ("w.ts", &dayjs)], ""),
+        // With no setting in the worker, one above it can give the name to a file.
+        (vec![("lib/a.ts", js), ("w.ts", &dayjs)], "db::a"),
         (
             vec![
                 ("lib/a.ts", js),
@@ -1580,7 +1584,8 @@ fn a_function_of_a_package_is_no_function_of_the_worker() {
     ];
     for (file, code, run, expected) in &imports {
         let index = format!("w.{}", file.rsplit('.').next().expect("a suffix"));
-        assert_eq!(called(&[(file, code), (&index, run)]), *expected, "{run}");
+        let files = [(*file, *code), (&index, run), ("package.json", registry)];
+        assert_eq!(called(&files), *expected, "{run}");
     }
     // The method of the client comes from a package too.
     let call = "import { call as send } from 'iii-sdk'\n\
@@ -1718,6 +1723,13 @@ fn a_package_that_gets_a_wrapper_can_call_it() {
         ),
         ("const { serve } = require('http-kit')", "serve(", "? db::b"),
         ("", "context.serve(", "? db::b"),
+        ("import { serve } from 'a'", "serve(", "? db::b"),
+        // The scan does not know what the object of another file is.
+        (
+            "import { server } from './a.js'",
+            "server.serve(",
+            "? db::b",
+        ),
         ("import { serve } from './a.js'", "serve(", "db::b"),
         ("import * as a from './a.js'", "a.serve(", "db::b"),
         ("const a = require('./a.js')", "a.serve(", "db::b"),
@@ -1743,6 +1755,7 @@ fn a_package_that_gets_a_wrapper_can_call_it() {
     let cases = [
         ("import http_kit", "http_kit.serve(", "?"),
         ("from http_kit import Store", "Store(", "?"),
+        ("from a import server", "server.serve(", "? db::b"),
         ("import a", "a.serve(", "db::b"),
         ("from a import serve", "serve(", "db::b"),
         (

@@ -160,6 +160,12 @@ impl<'a> Scanner<'a> {
                 let mut files = found.flatten().map(|(to, _)| *to).chain(of_class);
                 files.any(|to| !here || to == file)
             };
+            // A bare name of JavaScript can be a package, also with a file of that name.
+            let module = |module: &str| {
+                self.scopes[file].step(1 + self.files.len() / 16);
+                (lang == Lang::Python || module.starts_with('.'))
+                    && !self.files_of(file, module).is_empty()
+            };
             let mut callees = HashSet::new();
             for node in root.walk() {
                 if node.is(lang.call_types()) {
@@ -168,7 +174,7 @@ impl<'a> Scanner<'a> {
                 if callees.contains(&span_of(file, node)) {
                     continue;
                 }
-                for key in lang.kept_keys(&self.scopes[file], node, own) {
+                for key in lang.kept_keys(&self.scopes[file], node, &own, &module) {
                     out.entry(key).or_default().push((file, node));
                 }
             }

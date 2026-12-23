@@ -480,7 +480,8 @@ git merge can make such a file.
   `jsconfig*.json`, `deno*.json`, `import*.json`, `pnpm-workspace.yaml`, `.babelrc*`, a code or JSON
   file with `.config.` in its name, `pyproject.toml`, `setup.cfg`, and `setup.py`. The scan opens a
   regular file of at most 1 MiB whose real path is in the worker folder. When there is another one,
-  it takes no module for a package.
+  it takes no module for a package. With no `package.json`, only the modules of Node are packages
+  of the JavaScript code.
 - The `setup` file of each [fixture](#fixtures) of `cases.json`.
 - Each path dependency of a Rust worker, and each path dependency of those in turn: its code and its
   `Cargo.toml`, not its lockfile. The check reads `dependencies`, `build-dependencies`, and the

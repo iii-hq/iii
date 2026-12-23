@@ -488,12 +488,24 @@ fn own_method<'a>(scopes: &Scopes<'a>, function: N<'a>) -> Option<Own<'a>> {
     (!methods.is_empty()).then_some(Own { methods, sure })
 }
 
-/// What the function `code` of a call starts at: `http` of `http.server.serve`. And whether
-/// `code` is a method that the file writes.
-pub(super) fn callee_start<'a>(scopes: &Scopes<'a>, code: N<'a>) -> (N<'a>, bool) {
+/// What the function `code` of a call starts at, and the number of the names after it: `http`
+/// and 2 of `http.server.serve`. And whether `code` is a method that the file writes.
+pub(super) fn callee<'a>(scopes: &Scopes<'a>, code: N<'a>) -> (N<'a>, usize, bool) {
     let code = inside(code);
-    let start = chain(Some(code)).0.map_or(code, inside);
-    (start, own_method(scopes, code).is_some())
+    let (start, names) = chain(Some(code));
+    let start = start.map_or(code, inside);
+    (start, names.len(), own_method(scopes, code).is_some())
+}
+
+/// The only declaration of `name` at its place is a class of the file.
+pub(super) fn declares_class<'a>(scopes: &Scopes<'a>, name: N<'a>) -> bool {
+    let text = name.text();
+    let declared = scopes.of(declaring(scopes, name, &text), declared_in);
+    let once = declared
+        .bindings
+        .get(&text)
+        .is_some_and(|all| all.len() == 1);
+    once && scopes.uses(uses).classes.contains_key(&text)
 }
 
 /// The function of a call only reads the object of its first argument: it is the client, or

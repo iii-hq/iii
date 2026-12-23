@@ -325,9 +325,12 @@ impl Lang {
     }
 
     /// The statement at the top of a file that declares `name` exports it: `export const SAVE`.
+    /// Also when the scan does not know the statement: `export const { SAVE } = all`.
     pub(crate) fn declares_export(self, scopes: &Scopes, name: &str) -> bool {
-        let Bound::Value(value, _) = self.at_top(scopes, name) else {
-            return false;
+        let value = match self.at_top(scopes, name) {
+            Bound::Value(value, _) => value,
+            Bound::Outside => return false,
+            _ => return true,
         };
         let around = scopes.around(value);
         around.iter().any(|p| p.kind() == "export_statement")
@@ -630,12 +633,14 @@ impl Lang {
     /// another name (`const s = send`) and a member (`store.send = send`): they keep nothing
     /// here. But not the field of an object that code outside the worker can get:
     /// `serve({ send })`, when `serve` is not surely of the worker (see [`Lang::of_worker`]).
-    /// `own`: the worker has a function or a class of the name, or the file has it.
+    /// `own`: the worker has a function or a class of the name, or the file has it. `module`: a
+    /// module of an import is a file of the worker.
     pub(crate) fn kept_keys<'a>(
         self,
         scopes: &Scopes<'a>,
         node: N<'a>,
-        own: impl Fn(&str, bool) -> bool,
+        own: &dyn Fn(&str, bool) -> bool,
+        module: &dyn Fn(&str) -> bool,
     ) -> Vec<Key> {
         let (data, gets) = match (self, node.kind()) {
             (
@@ -654,8 +659,7 @@ impl Lang {
             _ => return vec![],
         };
         let of_worker = |code: N<'a>| {
-            own(&last_name(code), false)
-                && self.of_worker(scopes, code, &|name| own(name, true), HELPER_STEPS)
+            own(&last_name(code), false) && self.of_worker(scopes, code, own, module, HELPER_STEPS)
         };
         if data || gets.is_some_and(|gets| gets.is_none_or(of_worker)) {
             return vec![];
@@ -668,50 +672,76 @@ impl Lang {
         keys
     }
 
-    /// The function that the code calls as `code` is surely of the worker, by the name that it
-    /// starts at: a function or a class of the file (`in_file`), an import of a module that is
-    /// no package, or an object that such a function makes.
+    /// The function that the code calls as `code` is surely of the worker: a function or a class
+    /// of the file, a method that the file writes for the object, or `serve` of
+    /// `import { serve } from './a'` and `a.serve` of `import * as a from './a'`. The scan does
+    /// not know another object: `server` of `import { server } from './a'` can be of a package.
     fn of_worker<'a>(
         self,
         scopes: &Scopes<'a>,
         code: N<'a>,
-        in_file: &dyn Fn(&str) -> bool,
+        own: &dyn Fn(&str, bool) -> bool,
+        module: &dyn Fn(&str) -> bool,
         steps: usize,
     ) -> bool {
-        let (start, own_method) = match self {
-            Lang::JavaScript => javascript::callee_start(scopes, code),
-            Lang::Python => python::callee_start(scopes, code),
+        let (start, names, own_method) = match self {
+            Lang::JavaScript => javascript::callee(scopes, code),
+            Lang::Python => python::callee(scopes, code),
             Lang::Go | Lang::Rust => return false,
         };
-        if own_method {
-            return true;
-        }
-        let Some(steps) = steps.checked_sub(1) else {
-            return false;
+        let Some(steps) = steps.checked_sub(1).filter(|_| !own_method) else {
+            return own_method;
         };
-        let own = |module: &str| scopes.own_module(self, module);
-        let again = |code: N<'a>| self.of_worker(scopes, code, in_file, steps);
-        match start.kind() {
-            "call_expression" | "new_expression" | "call" => {
-                if let Some(call) = javascript::required(Some(start)) {
-                    let module = self.call_args(call).first().copied();
-                    return javascript::string_value(module).is_some_and(|module| own(&module));
-                }
-                let made = ["function", "constructor"]
-                    .iter()
-                    .find_map(|f| start.field(f));
-                made.is_some_and(again)
+        let required = |value| match self {
+            Lang::JavaScript => javascript::required(Some(value)),
+            _ => None,
+        };
+        if let Some(call) = required(start) {
+            let from = self.call_args(call).first().copied();
+            let from = javascript::string_value(from);
+            return names < 2 && from.is_some_and(|from| module(&from));
+        }
+        let whole = names == 0;
+        match self.bound(scopes, start) {
+            None => whole && start.is(self.function_types()),
+            Some(Bound::Value(value, _)) if whole => {
+                value.is(self.function_types()) || self.of_worker(scopes, value, own, module, steps)
             }
-            "identifier" => match self.bound(scopes, start) {
-                Some(Bound::Value(value, _)) => value.is(self.function_types()) || again(value),
-                Some(Bound::Outside) => {
-                    let from = self.imported(scopes, &start.text()).unwrap_or_default();
-                    !from.is_empty() && from.iter().all(|(module, _)| own(module))
-                }
-                Some(Bound::Other) => in_file(&start.text()),
-                _ => false,
-            },
-            _ => false,
+            Some(Bound::Value(value, _)) => {
+                names < 2
+                    && required(value).is_some()
+                    && self.of_worker(scopes, value, own, module, steps)
+            }
+            Some(Bound::Outside) => {
+                let from = self.imported(scopes, &start.text()).unwrap_or_default();
+                // A name of `from a import *` is no module.
+                let of_star = self == Lang::Python && !python::imports_name(scopes, start);
+                let sure = |(from, name): &(String, String)| match self {
+                    _ if whole => module(from),
+                    Lang::Python if name != "*" => {
+                        // `from app import store`: the file `app/store.py`.
+                        let dot = if from.ends_with('.') { "" } else { "." };
+                        names < 2 && module(&format!("{from}{dot}{name}"))
+                    }
+                    _ => names < 2 && name == "*" && !of_star && module(from),
+                };
+                !from.is_empty() && from.iter().all(sure)
+            }
+            Some(Bound::Other) => whole && self.declares_code(scopes, start, own),
+            Some(Bound::Parameter(_) | Bound::Field(_)) => false,
+        }
+    }
+
+    /// The only declaration of `name` is a class of the file, or a function of Python.
+    fn declares_code<'a>(
+        self,
+        scopes: &Scopes<'a>,
+        name: N<'a>,
+        own: &dyn Fn(&str, bool) -> bool,
+    ) -> bool {
+        match self {
+            Lang::JavaScript => javascript::declares_class(scopes, name),
+            _ => python::declared_once(scopes, name) && own(&name.text(), true),
         }
     }
 
