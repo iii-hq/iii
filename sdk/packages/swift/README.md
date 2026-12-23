@@ -2,7 +2,13 @@
 
 Swift SDK for the [iii engine](https://iii.dev), for macOS 14+ and iOS 17+. An app connects as a worker: it registers functions others can call, calls functions, observes functions (subscribes to events), and streams bytes.
 
-It is a Swift layer over the [Rust SDK](../rust/iii/README.md), bound with UniFFI ([`../rust/ffi`](../rust/ffi/README.md)), so it connects, reconnects and re-registers exactly as the Rust SDK does.
+It is a Swift layer over the [Rust SDK](../rust/iii/README.md), bound with UniFFI ([`../rust/ffi`](../rust/ffi/README.md)), which handles the connection, reconnection and registration replay.
+
+## Registration limits
+
+The native API covers app handlers and subscriptions. Functions use the Rust defaults of `private: false` and `observable: true`. The binding omits `args_format` and the host's observation match and delivery hooks. A subscriber can still send arguments and filters. See the [registration limits](../rust/ffi/README.md#registration-limits) for custom event sources.
+
+[API reference](../../../docs/next/reference/sdk-swift.mdx)
 
 ## Install
 
@@ -102,7 +108,7 @@ A handler can return a stream too: make a pipe, return the reader's ref, and kee
 
 ### Errors
 
-Every failure is an `IiiError`, a payload or result that does not encode or decode included (`.Json`). `error.code` is the wire code: `TIMEOUT`, `function_not_found`, `FORBIDDEN`, `STREAM_ABORTED`, or a handler's own. A handler throws `IiiError.Remote(code:detail:stacktrace:)` to answer with a code of its own; any other error answers `invocation_failed`.
+Every failure is an `IiiError`, a payload or result that does not encode or decode included (`.Json`). `error.code` is the wire code: `TIMEOUT`, `function_not_found`, `FORBIDDEN`, `STREAM_ABORTED`, or a handler's own. A handler throws `IiiError.Remote(code:detail:stacktrace:)` to answer with a code of its own. Stream errors retain their codes. Ordinary application errors return `invocation_failed`.
 
 ### Calls from a handler
 
@@ -141,4 +147,4 @@ III_URL=ws://127.0.0.1:49134 swift test     # and the engine tests
 
 ## License
 
-[Apache License 2.0](../../../LICENSE)
+[Apache License 2.0](../../LICENSE)

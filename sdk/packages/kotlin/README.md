@@ -2,7 +2,13 @@
 
 Kotlin SDK for the [iii engine](https://iii.dev), as an Android library (minSdk 26). An app connects as a worker: it registers functions others can call, calls functions, observes functions (subscribes to events), and streams bytes.
 
-It is a Kotlin layer over the [Rust SDK](../rust/iii/README.md), bound with UniFFI ([`../rust/ffi`](../rust/ffi/README.md)), so it connects, reconnects and re-registers exactly as the Rust SDK does. Calls are `suspend` functions.
+It is a Kotlin layer over the [Rust SDK](../rust/iii/README.md), bound with UniFFI ([`../rust/ffi`](../rust/ffi/README.md)), which handles the connection, reconnection and registration replay. Calls are `suspend` functions.
+
+## Registration limits
+
+The native API covers app handlers and subscriptions. Functions use the Rust defaults of `private: false` and `observable: true`. The binding omits `args_format` and the host's observation match and delivery hooks. A subscriber can still send arguments and filters. See the [registration limits](../rust/ffi/README.md#registration-limits) for custom event sources.
+
+[API reference](../../../docs/next/reference/sdk-kotlin.mdx)
 
 ## Install
 
@@ -106,7 +112,7 @@ On the receiving side, `worker.reader(input.stream)` gives a `StreamReader`: col
 
 ### Errors
 
-Every failure is an `IiiException`, a payload or result that does not encode or decode included (`IiiException.Json`). `error.code` is the wire code: `TIMEOUT`, `function_not_found`, `FORBIDDEN`, `STREAM_ABORTED`, or a handler's own. A handler throws `IiiException.Remote(code, detail, stacktrace)` to answer with a code of its own; any other exception answers `invocation_failed`.
+Every failure is an `IiiException`, a payload or result that does not encode or decode included (`IiiException.Json`). `error.code` is the wire code: `TIMEOUT`, `function_not_found`, `FORBIDDEN`, `STREAM_ABORTED`, or a handler's own. A handler throws `IiiException.Remote(code, detail, stacktrace)` to answer with a code of its own. Stream errors retain their codes. Ordinary application exceptions return `invocation_failed`.
 
 ### Calls from a handler
 
@@ -139,4 +145,4 @@ The JVM tests load the core built for this machine (`iii.hostLibDir`). The gener
 
 ## License
 
-[Apache License 2.0](../../../LICENSE)
+[Apache License 2.0](../../LICENSE)

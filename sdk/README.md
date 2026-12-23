@@ -1,6 +1,6 @@
 # iii SDKs
 
-The SDKs connect a program to the [iii engine](https://iii.dev) as a worker. A worker registers functions, calls functions, and observes functions. Every SDK has the same API and speaks the same JSON-over-WebSocket protocol.
+The SDKs connect a program to the [iii engine](https://iii.dev) as a worker. A worker registers functions, calls functions, and observes functions. The SDKs share the JSON-over-WebSocket protocol. The available registration options vary by language.
 
 ## Packages
 
@@ -14,9 +14,11 @@ The SDKs connect a program to the [iii engine](https://iii.dev) as a worker. A w
 | Swift (macOS, iOS) | `III` | Swift package, built from source | [`packages/swift`](packages/swift/README.md) |
 | Kotlin (Android) | `dev.iii:iii-sdk-android` | Android library, built from source | [`packages/kotlin`](packages/kotlin/README.md) |
 
-The Swift and Kotlin SDKs are bindings of the Rust SDK ([`packages/rust/ffi`](packages/rust/ffi/README.md)), generated with [UniFFI](https://mozilla.github.io/uniffi-rs/): one core, so they behave as the Rust SDK does.
+The Swift and Kotlin SDKs are bindings of the Rust SDK ([`packages/rust/ffi`](packages/rust/ffi/README.md)), generated with [UniFFI](https://mozilla.github.io/uniffi-rs/). Rust handles the connection, registration replay and wire messages.
 
-Each package README has the full API, options, and examples.
+The native APIs cover app handlers and subscriptions. They keep the Rust registration defaults (`private: false`, `observable: true`, no `args_format`) and omit host-side observation match and delivery hooks. Functions that need custom access, observer argument schemas or delivery policy require a host with those controls. See the [Swift reference](../docs/next/reference/sdk-swift.mdx) and [Kotlin reference](../docs/next/reference/sdk-kotlin.mdx).
+
+Each package README covers setup and examples.
 
 ## The API
 

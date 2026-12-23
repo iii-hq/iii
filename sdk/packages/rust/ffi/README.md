@@ -4,6 +4,14 @@
 
 The Rust SDK owns the connection, reconnection, registration replay, observers, streams and local dispatch. Swift and Kotlin handlers run in their own async contexts. When calling generated methods from a handler, set `CallOptions.within` to its invocation so the SDK can carry the caller and observe depth. The typed `call` and `callVoid` helpers do this automatically inside the native registration helpers.
 
+## Registration limits
+
+The bindings cover app handlers and subscriptions. They leave policy for functions that act as event sources to hosts with the full registration API.
+
+- `FunctionOptions` omits `private` and `observable`. Registrations use the Rust defaults of `private: false` and `observable: true`. The binding cannot restrict calls to the registering worker or turn off observation.
+- A function registered here has no `args_format` for observer arguments. An observer can still pass `args` to a source that declares a schema.
+- The bindings omit Rust's `on_observation_match` and `on_observation_deliver` hooks. The host uses the standard matching and delivery behavior. A subscriber can still specify filters and capture fields.
+
 ## What crosses the boundary
 
 - **JSON as text.** Payloads, results, metadata, filters and schemas cross as JSON strings, so each language uses its own JSON types (`Codable` in Swift, `kotlinx.serialization` in Kotlin). The Swift and Kotlin layers add typed helpers on top.
