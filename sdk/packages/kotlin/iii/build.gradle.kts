@@ -46,6 +46,9 @@ android {
         if (hostLibDir.isNotEmpty()) {
             it.inputs.files(fileTree(hostLibDir) { include("libiii_ffi.*") })
         }
+        val fixtures = rootDir.resolve("../../fixtures/protocol/observe")
+        it.inputs.dir(fixtures)
+        it.systemProperty("iii.observeFixtures", fixtures.absolutePath)
         val engineUrl = System.getenv("III_URL") ?: ""
         it.environment("III_URL", engineUrl)
         // A different engine (or none) is a different run.

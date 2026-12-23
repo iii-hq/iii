@@ -59,8 +59,7 @@ jobs:
             benches:
               - 'engine/benches/**'
               - 'engine/Cargo.toml'
-            # The Kotlin SDK runs the engine tests of the shared core, so
-            # engine changes run it too, as they run every SDK's.
+            # Both native SDKs run against the engine built from this checkout.
             sdk_kotlin:
               - 'sdk/packages/rust/**'
               - 'sdk/packages/kotlin/**'
@@ -68,14 +67,18 @@ jobs:
               - 'engine/**'
               - 'sdk/fixtures/**'
               - 'scripts/start-iii.sh'
+              - 'scripts/stop-iii.sh'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.github/workflows/ci.yml'
-            # The Swift SDK on a macOS runner: its own code and the core.
             sdk_swift:
               - 'sdk/packages/rust/**'
               - 'sdk/packages/swift/**'
-              - 'crates/iii-filter/**'
+              - 'crates/**'
+              - 'engine/**'
+              - 'sdk/fixtures/**'
+              - 'scripts/start-iii.sh'
+              - 'scripts/stop-iii.sh'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.github/workflows/ci.yml'
@@ -855,16 +858,27 @@ jobs:
         working-directory: sdk/packages/swift
         run: PROFILE=debug scripts/build-xcframework.sh
 
-      # sdk-kotlin-ci runs the engine tests of the shared core; this job does
-      # not run the Swift layer against an engine. It links the package (the
-      # example executable) for an iOS device and the tests for the iOS
-      # Simulator, and runs the unit tests on macOS.
       - name: Link for iOS
         working-directory: sdk/packages/swift
         run: |
           xcodebuild build -scheme iii-sdk-Package -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO -quiet
           xcodebuild build-for-testing -scheme iii-sdk-Package -destination 'generic/platform=iOS Simulator' -quiet
 
-      - name: Unit tests
+      # The engine-build artifact is for Linux. Build the same revision for macOS.
+      - name: Build and start III Engine
+        run: |
+          cargo build --locked -p iii
+          bash scripts/start-iii.sh \
+            --binary target/debug/iii \
+            --config sdk/fixtures/config-native.yaml \
+            --port 49199
+
+      - name: Tests (unit and engine)
         working-directory: sdk/packages/swift
+        env:
+          III_URL: ws://127.0.0.1:49199
         run: swift test
+
+      - name: Stop III Engine
+        if: always()
+        run: bash scripts/stop-iii.sh /tmp/iii-engine.pid

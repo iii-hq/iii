@@ -3,6 +3,7 @@ package dev.iii.sdk
 import dev.iii.sdk.ffi.IiiException
 import dev.iii.sdk.ffi.StreamFrame
 import dev.iii.sdk.ffi.Worker
+import java.io.File
 import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -22,6 +23,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.Assume.assumeTrue
 
@@ -73,6 +75,13 @@ class WireTest {
  * `III_URL=ws://127.0.0.1:49134 ./gradlew test -Piii.hostLibDir=...`.
  */
 class EngineTest {
+    @Serializable private data class Order(val sku: String, val qty: Int)
+
+    private fun fixture(name: String): JsonObject {
+        val file = File(System.getProperty("iii.observeFixtures"), name)
+        return III.json.parseToJsonElement(file.readText()).jsonObject
+    }
+
     private val url = System.getenv("III_URL").orEmpty()
 
     private suspend fun connect(name: String, namespace: String? = null): Worker {
@@ -112,15 +121,35 @@ class EngineTest {
     }
 
     @Test
+    fun sharedInvocationPayloadSurvivesATypedHandler() = engine {
+        val data = fixture("invokefunction-legacy.json").getValue("data")
+        val host = connect("kotlin-host")
+        val caller = connect("kotlin-caller")
+        try {
+            val echo = id("order")
+            host.registerTyped<Order, Order>(echo) { order, _ -> order }
+            waitForFunction(caller, echo)
+            val result = caller.call(echo, data.toString(), callOptions())
+            assertEquals(data, III.json.parseToJsonElement(result))
+        } finally {
+            host.shutdown()
+            caller.shutdown()
+        }
+    }
+
+    @Test
     fun aHandlersCodeReachesTheCaller() = engine {
         val host = connect("kotlin-host")
         val caller = connect("kotlin-caller")
         val fail = id("fail")
-        host.register(fail) { throw IiiException.Remote("OUT_OF_STOCK", "none left", null) }
+        val failure = fixture("invocationresult-matched-error.json").getValue("error").jsonObject
+        val code = failure.getValue("code").jsonPrimitive.content
+        val message = failure.getValue("message").jsonPrimitive.content
+        host.register(fail) { throw IiiException.Remote(code, message, null) }
         waitForFunction(caller, fail)
 
         val error = assertFailsWith<IiiException> { caller.call<EmptyPayload, EmptyPayload>(fail, EmptyPayload()) }
-        assertEquals("OUT_OF_STOCK", error.code)
+        assertEquals(code, error.code)
         host.shutdown()
         caller.shutdown()
     }

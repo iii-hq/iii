@@ -44,6 +44,14 @@ import Testing
 
 private let engineURL = ProcessInfo.processInfo.environment["III_URL"]
 
+// Rust owns the wire envelope. Exercise the fields passed to native handlers.
+private func fixture(_ name: String) throws -> [String: Any] {
+    let directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        .appendingPathComponent("../../../../fixtures/protocol/observe")
+    let bytes = try Data(contentsOf: directory.appendingPathComponent(name))
+    return try #require(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+}
+
 private struct Pair: Codable, Equatable { let a: Int; let b: Int }
 private struct Sum: Codable, Equatable { let c: Int }
 private struct Upload: Codable { let body: StreamRef }
@@ -86,17 +94,36 @@ struct Engine {
         #expect(sum == Sum(c: 5))
     }
 
+    @Test func sharedInvocationPayloadSurvivesATypedHandler() async throws {
+        struct Order: Codable { let sku: String; let qty: Int }
+        let message = try fixture("invokefunction-legacy.json")
+        let data = try #require(message["data"] as? NSDictionary)
+        let payload = String(decoding: try JSONSerialization.data(withJSONObject: data), as: UTF8.self)
+        let host = try await connect("swift-host")
+        let caller = try await connect("swift-caller")
+        defer { Task { await host.shutdown(); await caller.shutdown() } }
+        let echo = id("order")
+        try host.register(echo) { (order: Order, _) in order }
+        try await waitForFunction(caller, echo)
+        let reply = try await caller.call(functionId: echo, payload: payload, options: CallOptions())
+        let result = try JSONSerialization.jsonObject(with: Data(reply.utf8)) as? NSDictionary
+        #expect(result == data)
+    }
+
     @Test func aHandlersCodeReachesTheCaller() async throws {
         let host = try await connect("swift-host")
         let caller = try await connect("swift-caller")
         defer { Task { await host.shutdown(); await caller.shutdown() } }
         let fail = id("fail")
-        try host.register(fail) { _ in throw IiiError.Remote(code: "OUT_OF_STOCK", detail: "none left", stacktrace: nil) }
+        let fixtureError = try #require(try fixture("invocationresult-matched-error.json")["error"] as? [String: String])
+        let code = try #require(fixtureError["code"])
+        let message = try #require(fixtureError["message"])
+        try host.register(fail) { _ in throw IiiError.Remote(code: code, detail: message, stacktrace: nil) }
         try await waitForFunction(caller, fail)
 
         await #expect {
             let _: EmptyPayload = try await caller.call(fail, EmptyPayload())
-        } throws: { ($0 as? IiiError)?.code == "OUT_OF_STOCK" }
+        } throws: { ($0 as? IiiError)?.code == code }
     }
 
     @Test func anyOtherErrorIsInvocationFailed() async throws {
