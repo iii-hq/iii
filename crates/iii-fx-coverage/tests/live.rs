@@ -804,7 +804,7 @@ fn v8_summary_puts_out_its_archive_before_it_commits() {
     let next_file = run.path("state/coverage-state.json.next");
     let (x, text) = (run.path("work/x.js"), "let a = 1\nlet b = 2\n");
     fs::write(&x, text).unwrap();
-    fs::write(reports.join("r1.json"), v8_report(&x, text)).unwrap();
+    v8_put(&reports, 1, v8_report(&x, text));
     let blocked = run.path("state/blocked.json");
     fs::create_dir_all(blocked.join("in")).unwrap();
     let (ok, output) = v8_summary_to(&run, &blocked);
@@ -815,7 +815,7 @@ fn v8_summary_puts_out_its_archive_before_it_commits() {
     );
     assert!(!state_file.exists() && !next_file.exists());
     assert!(!run.path("state/blocked.json.tmp").exists());
-    assert!(reports.join("r1.json").exists());
+    assert!(reports.join(v8_name(1)).exists());
     let (ok, output) = v8_summary(&run);
     assert!(ok, "{output}");
     let first = summary_json(&output);
@@ -823,29 +823,29 @@ fn v8_summary_puts_out_its_archive_before_it_commits() {
 
     // Stopped after its archive was out, before its commit.
     let old_state = fs::read(&state_file).unwrap();
-    fs::write(reports.join("r2.json"), v8_report(&x, text)).unwrap();
+    v8_put(&reports, 2, v8_report(&x, text));
     let (ok, output) = v8_summary(&run);
     assert!(ok, "{output}");
     assert_eq!(summary_json(&output).last["x.js"], [1, 2]);
     fs::rename(&state_file, &next_file).unwrap();
     fs::write(&state_file, &old_state).unwrap();
-    fs::write(reports.join("r2.json"), v8_report(&x, text)).unwrap();
+    v8_put(&reports, 2, v8_report(&x, text));
     let (ok, output) = v8_summary_to(&run, &run.path("state/s3.json"));
     assert!(ok, "{output}");
     let third = summary_json(&output);
     assert!(third.last.is_empty(), "given twice: {:?}", third.last);
     assert_eq!(third.total, first.total);
-    assert!(!next_file.exists() && !reports.join("r2.json").exists());
+    assert!(!next_file.exists() && !reports.join(v8_name(2)).exists());
 
     // Stopped before its archive was out.
     let old_state = fs::read(&state_file).unwrap();
-    fs::write(reports.join("r4.json"), v8_report(&x, text)).unwrap();
+    v8_put(&reports, 4, v8_report(&x, text));
     let (ok, output) = v8_summary_to(&run, &run.path("state/s4.json"));
     assert!(ok, "{output}");
     fs::rename(run.path("state/s4.json"), run.path("state/s4.json.tmp")).unwrap();
     fs::rename(&state_file, &next_file).unwrap();
     fs::write(&state_file, &old_state).unwrap();
-    fs::write(reports.join("r4.json"), v8_report(&x, text)).unwrap();
+    v8_put(&reports, 4, v8_report(&x, text));
     let (ok, output) = v8_summary_to(&run, &run.path("state/s5.json"));
     assert!(ok, "{output}");
     assert_eq!(summary_json(&output).last["x.js"], [1, 2], "lost");
@@ -870,7 +870,7 @@ fn v8_summary_drops_its_temp_archive_last() {
     let next_file = run.path("state/coverage-state.json.next");
     let (x, text) = (run.path("work/x.js"), "let a = 1\nlet b = 2\n");
     fs::write(&x, text).unwrap();
-    fs::write(reports.join("r1.json"), v8_report(&x, text)).unwrap();
+    v8_put(&reports, 1, v8_report(&x, text));
     let hook = run.path("hook.cjs");
     fs::write(&hook, V8_NEXT_STAYS).unwrap();
     let require = format!("--require {}", hook.display());
@@ -934,7 +934,7 @@ fn v8_summary_maps_a_report_on_the_text_of_now() {
     let x = run.path("work/x.js");
     let old = "let a = 1\nlet b = 2\n";
     fs::write(&x, old).unwrap();
-    fs::write(reports.join("r1.json"), v8_report(&x, old)).unwrap();
+    v8_put(&reports, 1, v8_report(&x, old));
     let (ok, output) = v8_summary(&run);
     assert!(ok, "{output}");
     assert_eq!(summary_json(&output).total["x.js"].ran, 2);
@@ -943,12 +943,13 @@ fn v8_summary_maps_a_report_on_the_text_of_now() {
     fs::write(&x, new).unwrap();
     let report = serde_json::json!({ "result": [{
         "url": format!("file://{}", x.display()),
+        "text": new,
         "functions": [{ "ranges": [
             { "startOffset": 0, "endOffset": new.len(), "count": 0 },
             { "startOffset": 0, "endOffset": 9, "count": 1 },
         ] }],
     }]});
-    fs::write(reports.join("r2.json"), report.to_string()).unwrap();
+    v8_put(&reports, 2, report);
     let (ok, output) = v8_summary(&run);
     assert!(ok, "{output}");
     let second = summary_json(&output);
@@ -976,37 +977,38 @@ fn v8_summary_commits_its_state_before_it_removes_a_report() {
     let state_file = run.path("state/coverage-state.json");
     let report = serde_json::json!({ "result": [{
         "url": format!("file://{}", source.display()),
+        "text": text,
         "functions": [{ "ranges": [{ "startOffset": 0, "endOffset": text.len(), "count": 1 }] }],
-    }]})
-    .to_string();
+    }]});
     let summary = || v8_summary(&run);
-    fs::write(reports.join("r1.json"), &report).unwrap();
-    fs::write(reports.join("r2.json"), "{\"result\": [").unwrap();
+    v8_put(&reports, 1, report.clone());
+    fs::write(reports.join(v8_name(2)), "{\"result\": [").unwrap();
     let (ok, output) = summary();
     assert!(!ok, "{output}");
     assert!(
-        snapshot_failure(&output).is_some_and(|l| l.contains("cannot read the V8 report r2.json")),
+        snapshot_failure(&output)
+            .is_some_and(|l| l.contains("cannot read the V8 report coverage-2-")),
         "{output}"
     );
-    assert!(reports.join("r1.json").exists() && reports.join("r2.json").exists());
+    assert!(reports.join(v8_name(1)).exists() && reports.join(v8_name(2)).exists());
     assert!(!state_file.exists());
 
-    fs::remove_file(reports.join("r2.json")).unwrap();
+    fs::remove_file(reports.join(v8_name(2))).unwrap();
     let (ok, output) = summary();
     assert!(ok, "{output}");
     let first = summary_json(&output);
     assert_eq!(first.last["x.js"], [1, 2, 3]);
     assert_eq!(first.total["x.js"].lines, 3);
-    assert!(!reports.join("r1.json").exists() && state_file.exists());
+    assert!(!reports.join(v8_name(1)).exists() && state_file.exists());
 
     // The same report again, as after a stop between the commit and the removal.
-    fs::write(reports.join("r1.json"), &report).unwrap();
+    v8_put(&reports, 1, report.clone());
     let (ok, output) = summary();
     assert!(ok, "{output}");
     let again = summary_json(&output);
     assert!(again.last.is_empty(), "{:?}", again.last);
     assert_eq!(again.total, first.total);
-    assert!(!reports.join("r1.json").exists());
+    assert!(!reports.join(v8_name(1)).exists());
 }
 
 /// The V8 summary commits its state, then cannot remove the report: it still
@@ -1024,9 +1026,10 @@ fn v8_summary_prints_when_it_cannot_remove_a_report() {
     let reports = run.path("state/coverage");
     let report = serde_json::json!({ "result": [{
         "url": format!("file://{}", source.display()),
+        "text": text,
         "functions": [{ "ranges": [{ "startOffset": 0, "endOffset": text.len(), "count": 1 }] }],
     }]});
-    fs::write(reports.join("r1.json"), report.to_string()).unwrap();
+    v8_put(&reports, 1, report);
     let mode = |m| fs::set_permissions(&reports, fs::Permissions::from_mode(m)).unwrap();
     mode(0o555);
     let probe = reports.join("probe");
@@ -1042,7 +1045,7 @@ fn v8_summary_prints_when_it_cannot_remove_a_report() {
     assert!(ok, "{output}");
     let first = summary_json(&output);
     assert_eq!(first.last["x.js"], [1, 2]);
-    assert!(reports.join("r1.json").exists());
+    assert!(reports.join(v8_name(1)).exists());
     let (ok, output) = second;
     assert!(ok, "{output}");
     let second = summary_json(&output);
@@ -1051,16 +1054,39 @@ fn v8_summary_prints_when_it_cannot_remove_a_report() {
     // With the folder writable again, the next summary removes the report.
     let (ok, output) = v8_summary(&run);
     assert!(ok, "{output}");
-    assert!(!reports.join("r1.json").exists());
+    assert!(!reports.join(v8_name(1)).exists());
 }
 
-/// A V8 report of one script that ran in full.
-fn v8_report(file: &Path, text: &str) -> String {
+/// A V8 report of one script that ran in full, and the text that V8 ran.
+fn v8_report(file: &Path, text: &str) -> serde_json::Value {
     serde_json::json!({ "result": [{
         "url": format!("file://{}", file.display()),
+        "text": text,
         "functions": [{ "ranges": [{ "startOffset": 0, "endOffset": text.len(), "count": 1 }] }],
     }]})
-    .to_string()
+}
+
+/// The name of report `n`: of process `n`, thread 0.
+fn v8_name(n: usize) -> String {
+    format!("coverage-{n}-1700000000000-0.json")
+}
+
+/// Writes report `n`, and as the preload does, the `text` of each script in it.
+fn v8_put(reports: &Path, n: usize, mut report: serde_json::Value) {
+    for (id, script) in report["result"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        let script = script.as_object_mut().unwrap();
+        script.insert("scriptId".into(), id.to_string().into());
+        if let Some(text) = script.remove("text") {
+            let name = format!("{n}-0-{id}.text");
+            fs::write(reports.join(name), text.as_str().unwrap()).unwrap();
+        }
+    }
+    fs::write(reports.join(v8_name(n)), report.to_string()).unwrap();
 }
 
 /// The worker removes a file after it loaded it: the summary maps its marks
@@ -1076,12 +1102,8 @@ fn v8_summary_keeps_the_text_of_a_removed_source() {
     let (generated, generated_text) = (run.path("work/gen.js"), "let g = 1\nlet h = 2\n");
     fs::write(&x, x_text).unwrap();
     fs::write(&generated, generated_text).unwrap();
-    fs::write(reports.join("r1.json"), v8_report(&x, x_text)).unwrap();
-    fs::write(
-        reports.join("r2.json"),
-        v8_report(&generated, generated_text),
-    )
-    .unwrap();
+    v8_put(&reports, 1, v8_report(&x, x_text));
+    v8_put(&reports, 2, v8_report(&generated, generated_text));
     let (ok, output) = v8_summary(&run);
     assert!(ok, "{output}");
     let first = summary_json(&output);
@@ -1089,14 +1111,10 @@ fn v8_summary_keeps_the_text_of_a_removed_source() {
 
     // V8 reports each loaded script again, a removed one too.
     fs::remove_file(&generated).unwrap();
-    fs::write(reports.join("r3.json"), v8_report(&x, x_text)).unwrap();
+    v8_put(&reports, 3, v8_report(&x, x_text));
     let late = run.path("work/late.js");
-    fs::write(reports.join("r4.json"), v8_report(&late, "let l = 1\n")).unwrap();
-    fs::write(
-        reports.join("r5.json"),
-        v8_report(&generated, generated_text),
-    )
-    .unwrap();
+    v8_put(&reports, 4, v8_report(&late, "let l = 1\n"));
+    v8_put(&reports, 5, v8_report(&generated, generated_text));
     let (ok, output) = v8_summary(&run);
     assert!(ok, "{output}");
     let second = summary_json(&output);
@@ -1413,30 +1431,53 @@ fn loader_run(name: &'static str) -> (Run, PathBuf, String) {
     (run, file, text)
 }
 
-/// The report of `loader` for that file, as Node wrote it, with its source map
-/// of `text`: `save` ran but for its `if`, `always` ran, `quiet` did not, and
-/// `each` ran with an empty list.
-fn loader_report(loader: &str, file: &Path, text: &str) -> serde_json::Value {
+/// `code` with `map` in a comment at its end, as a loader gives it to V8.
+fn with_map(code: &str, map: &serde_json::Value) -> String {
+    use base64::Engine;
+    let map = base64::engine::general_purpose::STANDARD.encode(map.to_string());
+    format!("{code}//# sourceMappingURL=data:application/json;charset=utf-8;base64,{map}")
+}
+
+/// A source map of `text`, the text of `file`.
+fn map_of(file: &Path, text: &str, mappings: &str) -> serde_json::Value {
+    let url = format!("file://{}", file.display());
+    serde_json::json!({
+        "version": 3, "names": [], "sources": [url], "sourcesContent": [text], "mappings": mappings,
+    })
+}
+
+/// What `loader` gives V8 for that file (its code and its mappings), and the
+/// functions that Node reported: `save` ran but for its `if`, `always` ran,
+/// `quiet` did not, and `each` ran with an empty list.
+fn loader_part(loader: &str, part: &str) -> serde_json::Value {
     let all = fs::read_to_string(fixtures().join("v8-loader/reports.json")).unwrap();
     let all: serde_json::Value = serde_json::from_str(&all).unwrap();
-    let (one, url) = (&all[loader], format!("file://{}", file.display()));
-    serde_json::json!({
-        "result": [{ "url": url, "functions": one["functions"] }],
-        "source-map-cache": { &url: { "lineLengths": one["lineLengths"], "data": {
-            "version": 3, "names": [], "sources": [url], "sourcesContent": [text],
-            "mappings": one["mappings"],
-        } } },
-    })
+    all[loader][part].clone()
+}
+
+/// The report of `loader` for that file with the V8 text `ran`.
+fn loader_report_of(loader: &str, file: &Path, ran: &str) -> serde_json::Value {
+    let mut functions = loader_part(loader, "functions");
+    // The function of the module ends where the text ends.
+    functions[0]["ranges"][0]["endOffset"] = ran.encode_utf16().count().into();
+    serde_json::json!({ "result": [{
+        "url": format!("file://{}", file.display()),
+        "text": ran,
+        "functions": functions,
+    }]})
+}
+
+fn loader_report(loader: &str, file: &Path, text: &str) -> serde_json::Value {
+    let (code, mappings) = (loader_part(loader, "code"), loader_part(loader, "mappings"));
+    let map = map_of(file, text, mappings.as_str().unwrap());
+    loader_report_of(loader, file, &with_map(code.as_str().unwrap(), &map))
 }
 
 /// Writes one more report. A summary reads no name twice, and removes what it read.
 fn v8_write(run: &Run, report: &serde_json::Value) {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let name = format!(
-        "state/coverage/{:04}.json",
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    );
-    fs::write(run.path(&name), report.to_string()).unwrap();
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    v8_put(&run.path("state/coverage"), n, report.clone());
 }
 
 /// The snapshot and the notes of the V8 summary after one more report.
@@ -1496,51 +1537,70 @@ fn v8_summary_reads_the_text_of_a_loader_by_its_map() {
 #[test]
 #[ignore = "needs node on PATH"]
 fn v8_summary_has_no_line_of_a_text_that_it_does_not_know() {
-    let none = |report: &mut serde_json::Value, _: &str| {
-        report["source-map-cache"] = serde_json::json!({});
-    };
-    let other = |report: &mut serde_json::Value, url: &str| {
-        report["source-map-cache"][url]["data"]["sourcesContent"][0] = "other".into();
-    };
-    let missing = |report: &mut serde_json::Value, url: &str| {
-        let data = &mut report["source-map-cache"][url]["data"];
-        data.as_object_mut().unwrap().remove("sourcesContent");
-    };
-    // A map ends a line at this character, and the check does not.
-    let separator = |report: &mut serde_json::Value, url: &str| {
-        let text = "// \u{2028}\n".to_string() + &fs::read_to_string(&url[7..]).unwrap();
-        fs::write(&url[7..], &text).unwrap();
-        report["source-map-cache"][url]["data"]["sourcesContent"][0] = text.into();
-    };
-    // The map is of another script of the same file.
-    let script = |report: &mut serde_json::Value, _: &str| {
-        let range = &mut report["result"][0]["functions"][0]["ranges"][0];
-        range["endOffset"] = (range["endOffset"].as_u64().unwrap() + 1).into();
-    };
-    type Change<'a> = &'a dyn Fn(&mut serde_json::Value, &str);
-    for (name, change) in [
-        ("none", &none as Change),
-        ("other", &other),
-        ("missing", &missing),
-        ("separator", &separator),
-        ("script", &script),
-    ] {
-        let (run, file, text) = loader_run("v8-no-map");
-        let mut report = loader_report("tsx", &file, &text);
-        change(&mut report, &format!("file://{}", file.display()));
+    for name in ["no map", "other", "missing", "separator", "no text"] {
+        let (run, file, mut text) = loader_run("v8-no-map");
+        if name == "separator" {
+            // A map ends a line at this character, and the check does not.
+            text = format!("// \u{2028}\n{text}");
+            fs::write(&file, &text).unwrap();
+        }
+        let part = |part| loader_part("tsx", part).as_str().unwrap().to_string();
+        let mut map = map_of(&file, &text, &part("mappings"));
+        match name {
+            "other" => map["sourcesContent"][0] = "other".into(),
+            "missing" => map["sourcesContent"] = serde_json::Value::Null,
+            _ => {}
+        }
+        let ran = match name {
+            "no map" => part("code"),
+            _ => with_map(&part("code"), &map),
+        };
+        let mut report = loader_report_of("tsx", &file, &ran);
+        if name == "no text" {
+            report["result"][0].as_object_mut().unwrap().remove("text");
+        }
         let (snapshot, notes) = v8_next(&run, &report);
         assert!(no_proof(&snapshot), "{name}: {snapshot:?}");
         assert_eq!(notes.len(), 1, "{name}: {notes:?}");
         assert!(notes[0].starts_with("store.ts: "), "{name}: {notes:?}");
         // The next report of the process: the functions that a call ran.
-        report["result"][0]["functions"]
-            .as_array_mut()
-            .unwrap()
-            .remove(0);
-        report["source-map-cache"] = serde_json::json!({});
+        let functions = report["result"][0]["functions"].as_array_mut().unwrap();
+        functions.remove(0);
         let (snapshot, notes) = v8_next(&run, &report);
-        assert!(no_proof(&snapshot) && notes.is_empty(), "{name}: {notes:?}");
+        assert!(no_proof(&snapshot), "{name}: {snapshot:?}");
+        assert!(notes.is_empty(), "{name}: {notes:?}");
     }
+}
+
+/// A loader changes the text and keeps the length of each line: the lengths do
+/// not show it, the text does.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_compares_the_text_and_not_its_length() {
+    let (text, ran) = ("one();\ntwo();\n", "two();\none();\n");
+    // `two()` ran, and threw.
+    let report = |file: &Path, ran: &str| {
+        serde_json::json!({ "result": [{
+            "url": format!("file://{}", file.display()),
+            "text": ran,
+            "functions": [{ "functionName": "", "ranges": [
+                { "startOffset": 0, "endOffset": ran.len(), "count": 1 },
+                { "startOffset": 7, "endOffset": ran.len(), "count": 0 },
+            ] }],
+        }]})
+    };
+    let (run, file, _) = loader_run("v8-same-length");
+    fs::write(&file, text).unwrap();
+    let (snapshot, notes) = v8_next(&run, &report(&file, ran));
+    assert!(no_proof(&snapshot) && notes.len() == 1, "{snapshot:?}");
+
+    let (run, file, _) = loader_run("v8-same-length-map");
+    fs::write(&file, text).unwrap();
+    let ran = with_map(ran, &map_of(&file, text, "AACA;AADA"));
+    let (snapshot, notes) = v8_next(&run, &report(&file, &ran));
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(snapshot.last["store.ts"], [2]);
+    assert_eq!(numbers(&snapshot.total["store.ts"].not_run), [1]);
 }
 
 /// The text of a loader with a map that has few places: line 3, which did not
@@ -1558,17 +1618,16 @@ fn v8_summary_reads_a_line_with_no_place_by_the_text_around_it() {
     let url = format!("file://{}", file.display());
     let v8 = "'use strict'\nlet n = 0\nif (n) {\n  n = 1\n}\nn = 2\n";
     let at = |part: &str| v8.find(part).unwrap();
-    let report = serde_json::json!({
-        "result": [{ "url": url, "functions": [{ "functionName": "", "ranges": [
-            { "startOffset": 0, "endOffset": v8.len(), "count": 1 },
+    // Lines 1, 2, and 5 of the file, each at its first column.
+    let ran = with_map(v8, &map_of(&file, text, ";AAAA;AACA;;;AAGA"));
+    let report = serde_json::json!({ "result": [{
+        "url": url,
+        "text": ran,
+        "functions": [{ "functionName": "", "ranges": [
+            { "startOffset": 0, "endOffset": ran.len(), "count": 1 },
             { "startOffset": at("{\n"), "endOffset": at("\nn = 2"), "count": 0 },
-        ] }] }],
-        "source-map-cache": { &url: { "lineLengths": [12, 9, 8, 7, 1, 5, 0], "data": {
-            "version": 3, "names": [], "sources": [url], "sourcesContent": [text],
-            // Lines 1, 2, and 5 of the file, each at its first column.
-            "mappings": ";AAAA;AACA;;;AAGA",
-        } } },
-    });
+        ] }],
+    }]});
     let (snapshot, notes) = v8_next(&run, &report);
     assert!(notes.is_empty(), "{notes:?}");
     assert_eq!(snapshot.last["store.ts"], [1, 5]);
@@ -1576,29 +1635,15 @@ fn v8_summary_reads_a_line_with_no_place_by_the_text_around_it() {
 }
 
 /// Two texts of one file, in any order, in one summary or in two: no line of it
-/// is proof. A report of a loader always has its map.
+/// is proof.
 #[test]
 #[ignore = "needs node on PATH"]
 fn v8_summary_has_no_line_of_a_file_with_two_texts() {
-    let pairs = [
-        ("tsx", "ts-node"),
-        ("tsx", "node"),
-        ("node", "tsx"),
-        ("tsx", "no word"),
-    ];
+    let pairs = [("tsx", "ts-node"), ("tsx", "node"), ("node", "tsx")];
     for (first, then) in pairs {
         let (run, file, text) = loader_run("v8-two");
         let report = |by: &str| match by {
-            "node" => serde_json::from_str(&v8_report(&file, &text)).unwrap(),
-            "no word" => {
-                let mut report = loader_report("tsx", &file, &text);
-                report.as_object_mut().unwrap().remove("source-map-cache");
-                report["result"][0]["functions"]
-                    .as_array_mut()
-                    .unwrap()
-                    .remove(0);
-                report
-            }
+            "node" => v8_report(&file, &text),
             by => loader_report(by, &file, &text),
         };
         let (snapshot, notes) = v8_next(&run, &report(first));
@@ -1620,26 +1665,40 @@ fn v8_summary_has_no_line_of_a_file_with_two_texts() {
 }
 
 /// Node's own type strip puts spaces for the types, and adds a comment at the
-/// end: each position stays. Node also removes a byte order mark.
+/// end: each position stays. Node also removes a byte order mark, but not of
+/// each file. A text that only looks so is another text.
 #[test]
 #[ignore = "needs node on PATH"]
 fn v8_summary_keeps_each_position_of_the_type_strip() {
-    for mark in ["", "\u{feff}"] {
-        let (run, file, text) = loader_run("v8-strip");
-        fs::write(&file, format!("{mark}{text}")).unwrap();
+    let text = "type A = 1\nlet a: A = 1\nif (a > 1) {\n  a = 1\n}\n";
+    let ran = "          \nlet a    = 1\nif (a > 1) {\n  a = 1\n}\n";
+    let mark = "\u{feff}";
+    for (own, v8, ran, known) in [
+        ("", "", ran, true),
+        (mark, "", ran, true),
+        (mark, mark, ran, true),
+        ("", "", &ran.replace("a > 1", "a < 1"), false),
+    ] {
+        let (run, file, _) = loader_run("v8-strip");
+        fs::write(&file, format!("{own}{text}")).unwrap();
         let url = format!("file://{}", file.display());
-        let end = text.len() + format!("\n\n//# sourceURL={url}").len();
-        let at = |part: &str| text.find(part).unwrap();
-        let (from, to) = (at("{\n    append"), at("  return note.id"));
-        let report = serde_json::json!({ "result": [{ "url": url, "functions": [
-            { "functionName": "", "ranges": [{ "startOffset": 0, "endOffset": end, "count": 1 }] },
-            { "functionName": "save", "ranges": [{ "startOffset": from, "endOffset": to, "count": 0 }] },
+        // V8 counts the mark as one character.
+        let from = ran.find("{\n").unwrap() + v8.chars().count();
+        let ran = format!("{v8}{ran}\n\n//# sourceURL={url}");
+        let report = serde_json::json!({ "result": [{ "url": url, "text": ran, "functions": [
+            { "functionName": "", "ranges": [
+                { "startOffset": 0, "endOffset": ran.chars().count(), "count": 1 },
+                { "startOffset": from, "endOffset": from + 11, "count": 0 },
+            ] },
         ] }] });
         let (snapshot, notes) = v8_next(&run, &report);
-        assert!(notes.is_empty(), "{notes:?}");
-        let total = &snapshot.total["store.ts"];
-        assert_eq!(numbers(&total.partly), [9]);
-        assert_eq!(numbers(&total.not_run), [10]);
+        assert_eq!(notes.is_empty(), known, "{notes:?}");
+        assert_eq!(no_proof(&snapshot), !known);
+        if known {
+            let total = &snapshot.total["store.ts"];
+            assert_eq!(numbers(&total.partly), [3]);
+            assert_eq!(numbers(&total.not_run), [4]);
+        }
     }
 }
 
@@ -1650,13 +1709,9 @@ fn v8_summary_has_no_note_for_a_file_with_only_types() {
     let (run, file, _) = loader_run("v8-types");
     let text = "export type Note = { id: string }\n";
     fs::write(&file, text).unwrap();
-    let mut report = loader_report("tsx", &file, text);
-    let url = format!("file://{}", file.display());
-    let functions = report["result"][0]["functions"].as_array_mut().unwrap();
-    functions.truncate(1);
-    report["source-map-cache"][url]["data"] =
+    let map =
         serde_json::json!({ "version": 3, "sources": [], "sourcesContent": [], "mappings": "" });
-    let (snapshot, notes) = v8_next(&run, &report);
+    let (snapshot, notes) = v8_next(&run, &v8_report(&file, &with_map("", &map)));
     assert!(notes.is_empty(), "{notes:?}");
     assert_eq!(snapshot.total["store.ts"], Default::default());
 }
@@ -1675,6 +1730,7 @@ fn v8_summary_does_not_count_what_only_closes_a_call() {
     let not = |from: usize, to: usize| serde_json::json!({ "ranges": [{ "startOffset": from, "endOffset": to, "count": 0 }] });
     let report = serde_json::json!({ "result": [{
         "url": format!("file://{}", file.display()),
+        "text": text,
         "functions": [
             { "functionName": "", "ranges": [{ "startOffset": 0, "endOffset": text.len(), "count": 1 }] },
             not(at("(x) =>"), at(",\n")),

@@ -1,5 +1,5 @@
 const fs = require('fs')
-const { SourceMap } = require('module')
+const { SourceMap, stripTypeScriptTypes } = require('module')
 const path = require('path')
 const { fileURLToPath } = require('url')
 const [covDir, root, stateFile, archive] = process.argv.slice(2)
@@ -39,10 +39,10 @@ try {
   fail(`cannot end the commit of an earlier summary: ${error.message}`)
 }
 
-// The state: for each file, `text`, its text; `ran`, the text that V8 ran for
-// it (see `textOf`), or null when no line can be proved; `marks`, a 1 for each
-// character of the V8 text that ran since then (a set: a report read twice
-// changes nothing); `consumed`, the reports in it.
+// The state: for each file, `text`, its text; `ran`, the places of the text that
+// V8 ran for it (see `placesOf`), or null when no line can be proved; `marks`, a
+// 1 for each character of the V8 text that ran since then (a set: a report read
+// twice changes nothing), or null; `consumed`, the reports in it.
 const saved = fs.existsSync(stateFile) ? JSON.parse(fs.readFileSync(stateFile, 'utf8')) : {}
 const files = saved.files ?? {}
 const consumed = new Set(saved.consumed ?? [])
@@ -68,36 +68,44 @@ function source(file) {
 
 const lengthsOf = (text) => text.split(/[\n\u2028\u2029]/).map((line) => line.length)
 
-// The text that V8 ran for a script of a file: its `length`, and when a loader
-// changed it, `map`: for each place of its source map, in the order of the V8
-// text, `[offset, line, column]` (line -1: not a place of the file). Null:
-// another text than the one of the file, with no map that fits. Undefined: the
-// report does not say (only the first one of a process has the whole script).
-//
-//   V8 text  == file, or file + the comment of Node's type strip  each offset stays
-//            != file, a map that has the text of the file         by the map
-//            != file, no such map                                 no line is proof
-function textOf(script, cached, text) {
-  const lengths = cached?.lineLengths
-  const end = script.functions.find((f) => !f.functionName && f.ranges[0].startOffset === 0)?.ranges[0].endOffset
-  if (!lengths) {
-    if (end === undefined) return undefined
-    const stripped = `${text}\n\n//# sourceURL=${script.url}`
-    return [text.length, stripped.length].includes(end) ? { length: text.length } : null
+// The text that Node makes of a TypeScript file: spaces for the types, and a
+// comment with `url` at the end.
+function strip(text, url) {
+  try {
+    return stripTypeScriptTypes(text, { sourceUrl: url })
+  } catch {
+    return undefined
   }
-  // A file can be two scripts (tsx has a text for `import` and one for `require`):
-  // Node gives one map, the one of the last.
-  if (end !== undefined && end !== lengths.reduce((all, length) => all + length + 1, -1)) return null
-  if (`${lengths}` === `${lengthsOf(text)}`) return { length: text.length }
-  const { data } = cached
-  const own = data?.sourcesContent?.findIndex((content) => content?.replace(/^\uFEFF/, '') === text) ?? -1
+}
+process.removeAllListeners('warning') // `strip` is an experimental function
+
+const MAP = /^\/\/[#@]\s*sourceMappingURL=data:application\/json[^,]*;base64,([\w+/=]+)\s*$/gm
+
+// Where the text that V8 ran for a script of a file (`ran`) has the lines of
+// the file: its `length`, and when a loader changed it, `map`: for each place of
+// the source map in it, in the order of the V8 text, `[offset, line, column]`
+// (line -1: not a place of the file). Null: no map that fits.
+//
+//   the V8 text is the file, or the type strip of Node   each offset stays
+//   another one, with a map of the text of the file      by the map
+//   another one, with no such map                        no line is proof
+function placesOf(ran, text) {
+  const end = /\n\n\/\/# sourceURL=(.*)$/.exec(ran)
+  if (ran === text || (end?.index === text.length && ran === strip(text, end[1]))) return { length: text.length }
+  let data
+  try {
+    data = JSON.parse(Buffer.from([...ran.matchAll(MAP)].at(-1)[1], 'base64').toString())
+  } catch {
+    return null
+  }
+  const own = data.sourcesContent?.findIndex((content) => content?.replace(/^\uFEFF/, '') === text) ?? -1
   // A file with only types has a map with no place. In a file with one of these
   // characters, a map has more lines than the check.
-  if ((own < 0 && data?.mappings !== '') || /[\u2028\u2029]|\r(?!\n)/.test(text)) return null
+  if ((own < 0 && data.mappings !== '') || /[\u2028\u2029]|\r(?!\n)/.test(text)) return null
   const places = new SourceMap(data)
   const map = []
   let start = 0
-  lengths.forEach((length, line) => {
+  lengthsOf(ran).forEach((length, line) => {
     for (let column = 0; column <= length; column++) {
       const at = places.findEntry(line, column)
       if (at.generatedLine !== line || at.generatedColumn !== column) continue
@@ -194,16 +202,27 @@ const fresh = names.filter((n) => !consumed.has(n))
 const reports = []
 for (const name of fresh) {
   try {
-    reports.push(JSON.parse(fs.readFileSync(path.join(covDir, name), 'utf8')))
+    reports.push([name, JSON.parse(fs.readFileSync(path.join(covDir, name), 'utf8'))])
   } catch (error) {
     fail(`cannot read the V8 report ${name}: ${error.message}`)
+  }
+}
+
+// The text that V8 ran for a script of a report (`coverage-<pid>-<time>-<thread>.json`),
+// or undefined: the process could not write it.
+function ranText(report, script) {
+  const [, pid, thread] = /^coverage-(\d+)-\d+-(\d+)\.json$/.exec(report) ?? []
+  try {
+    return fs.readFileSync(path.join(covDir, `${pid}-${thread}-${script.scriptId}.text`), 'utf8')
+  } catch {
+    return undefined
   }
 }
 
 const last = {}
 const gone = new Set()
 const unproved = new Set()
-for (const report of reports) {
+for (const [name, report] of reports) {
   for (const script of report.result) {
     let file
     try {
@@ -218,19 +237,28 @@ for (const report of reports) {
       continue
     }
     const entry = files[file]
-    const ran = textOf(script, report['source-map-cache']?.[script.url], text)
-    // A report that does not say it is of the text of the reports before it. A
-    // file with two texts has no line that is proof.
-    if (entry.ran === undefined) entry.ran = ran ?? null
-    else if (ran !== undefined && JSON.stringify(ran) !== JSON.stringify(entry.ran)) entry.ran = null
-    else if (ran === undefined && entry.ran?.map) entry.ran = null
+    const ran = ranText(name, script)
+    if (ran === undefined) {
+      if (entry.marks === undefined) {
+        unproved.add(file)
+        entry.marks = null
+      }
+      continue
+    }
+    // Node removes the byte order mark of some files only.
+    const bom = ran.startsWith('\uFEFF') ? 1 : 0
+    const places = placesOf(ran.slice(bom), text)
+    // A file with two texts has no line that is proof (tsx has one for `import`
+    // and one for `require`).
+    if (entry.ran === undefined) entry.ran = places
+    else if (JSON.stringify(places) !== JSON.stringify(entry.ran)) entry.ran = null
     if (!entry.ran) {
       if (entry.marks !== null) unproved.add(file)
       entry.marks = null
       delete last[file]
       continue
     }
-    const counts = paint(script.functions, entry.ran.length)
+    const counts = paint(script.functions, bom + entry.ran.length).slice(bom)
     entry.marks ??= new Array(counts.length).fill(0)
     last[file] ??= new Array(counts.length).fill(0)
     const marks = entry.marks
