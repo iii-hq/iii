@@ -114,6 +114,70 @@ async fn a_save_leaves_an_unparsable_file_untouched() {
     assert_eq!(f.value("open").await, json!({"n": 1}));
 }
 
+async fn next_change(rx: &mut mpsc::UnboundedReceiver<ExternalChange>) -> ExternalChange {
+    tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("watcher event")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn saves_preserve_incomplete_edits_and_the_last_writer_list() {
+    let f = fixture().await;
+    let mut billing = f.connect(None, Some("billing"));
+    owned_entry(&f, &mut billing).await;
+    let path = f.dir.path().join("billing.yaml");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    f.worker.store.adapter().watch(tx).await.unwrap();
+    for (index, edit) in [
+        "",
+        "# editing",
+        "name: billing\ndescription: test\nvalue: 1\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        std::fs::write(&path, edit).unwrap();
+        for (function, input) in [
+            ("configuration::set", set("billing", 2, true)),
+            (
+                "configuration::register",
+                register("billing", 2, Some(json!(["self"]))),
+            ),
+            ("configuration::ensure", ensure("billing", None)),
+        ] {
+            let err = f
+                .call(&mut billing, function, input)
+                .await
+                .expect_err("incomplete file");
+            assert_eq!(err.code, "ADAPTER_ERROR", "{}", err.message);
+            assert!(err.message.contains("billing.yaml"));
+            assert_eq!(std::fs::read(&path).unwrap(), edit.as_bytes());
+        }
+        // A different id gives us a positive signal for each completed scan.
+        let marker = format!("scan-{index}");
+        std::fs::write(
+            f.dir.path().join(format!("{marker}.yaml")),
+            format!("id: {marker}\nname: marker\ndescription: test\nvalue: 0\n"),
+        )
+        .unwrap();
+        let event = next_change(&mut rx).await;
+        assert_eq!(event.id(), marker);
+        let cached = f
+            .worker
+            .store
+            .adapter()
+            .get("billing")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cached.writers, Some(vec!["billing".into()]));
+        assert_eq!(f.writers("billing").await, cached.writers);
+        assert_eq!(f.value("billing").await, json!({"n": 1}));
+    }
+    f.worker.destroy().await.unwrap();
+}
+
 #[tokio::test]
 async fn watcher_keeps_cached_entries_until_broken_files_are_repaired_or_removed() {
     let dir = tempfile::tempdir().unwrap();
@@ -135,13 +199,7 @@ async fn watcher_keeps_cached_entries_until_broken_files_are_repaired_or_removed
     }
     // A separate valid edit confirms the watcher scanned both broken files.
     write_open_file(&f, "open.yaml");
-    async fn next(rx: &mut mpsc::UnboundedReceiver<ExternalChange>) -> ExternalChange {
-        tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .expect("watcher event")
-            .unwrap()
-    }
-    let event = next(&mut rx).await;
+    let event = next_change(&mut rx).await;
     assert_eq!(event.id(), "open");
     f.worker.handle_external_change(event).await;
     for id in ["billing", "moved"] {
@@ -157,13 +215,13 @@ async fn watcher_keeps_cached_entries_until_broken_files_are_repaired_or_removed
     assert!(err.message.contains("billing.yaml"));
 
     std::fs::write(&legacy, document(2)).unwrap();
-    let event = next(&mut rx).await;
+    let event = next_change(&mut rx).await;
     assert_eq!(event.id(), "moved");
     f.worker.handle_external_change(event).await;
     assert_eq!(f.value("moved").await, json!(2));
 
     std::fs::remove_file(&path).unwrap();
-    let event = next(&mut rx).await;
+    let event = next_change(&mut rx).await;
     assert_eq!(event.id(), "billing");
     f.worker.handle_external_change(event).await;
     assert!(f.worker.store.get("billing").await.is_none());

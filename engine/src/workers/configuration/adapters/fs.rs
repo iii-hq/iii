@@ -87,6 +87,22 @@ pub struct FsAdapter {
     migration_failure: std::sync::Mutex<Option<&'static str>>,
 }
 
+// Loading and saving require the same complete entry. A partial edit
+// cannot tell us whether the operator meant to remove the writer list.
+#[derive(serde::Deserialize)]
+struct FileEntry {
+    id: String,
+    name: String,
+    description: String,
+    #[serde(default)]
+    schema: Value,
+    #[serde(default)]
+    value: Value,
+    metadata: Option<Value>,
+    #[serde(default)]
+    writers: FileWriters,
+}
+
 // Decode only this field as raw YAML. Otherwise null looks like an absent
 // field and YAML numbers and booleans can become worker names.
 #[derive(Default, serde::Deserialize)]
@@ -284,21 +300,6 @@ impl FsAdapter {
     }
 
     fn parse_entry(bytes: &[u8]) -> anyhow::Result<ConfigurationEntry> {
-        // Decode the other fields directly from YAML as before. Going through
-        // a YAML Value changes how scalars in string fields are interpreted.
-        #[derive(serde::Deserialize)]
-        struct FileEntry {
-            id: String,
-            name: String,
-            description: String,
-            #[serde(default)]
-            schema: Value,
-            #[serde(default)]
-            value: Value,
-            metadata: Option<Value>,
-            #[serde(default)]
-            writers: FileWriters,
-        }
         let file: FileEntry = serde_yaml::from_slice(bytes)?;
         let writers = match file.writers {
             FileWriters::Absent => None,
@@ -342,14 +343,9 @@ impl FsAdapter {
 
     /// None means there is no file. An existing file can omit `writers`.
     async fn file_writers(&self, id: &str) -> anyhow::Result<Option<FileWriters>> {
-        #[derive(serde::Deserialize)]
-        struct ExistingFile {
-            #[serde(default)]
-            writers: FileWriters,
-        }
         let path = self.entry_path(id);
         match tokio::fs::read(&path).await {
-            Ok(bytes) => serde_yaml::from_slice::<ExistingFile>(&bytes)
+            Ok(bytes) => serde_yaml::from_slice::<FileEntry>(&bytes)
                 .map(|file| Some(file.writers))
                 .map_err(|e| anyhow::anyhow!("failed to parse {id}.{FILE_EXTENSION}: {e}")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
