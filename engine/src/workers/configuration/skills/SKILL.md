@@ -30,6 +30,12 @@ The default `fs` adapter persists one YAML file per id under `./config` and watc
 
 ## Migration and runtime overrides
 
+For restricted entries that Compose manages directly, list its daemon as a writer. Use the
+daemon's registered namespace and name, for example `laptop/compose` or `compose` in
+`default`. Without `config_name`, restart checks migration even with no legacy source.
+Compose also writes a non-null merged value with `flush: false` even without an override.
+A refusal stops startup.
+
 Compose defaults to `<namespace>-<container-key>` without a hash (for example,
 `default-harness`). Invalid or over-64-character generated names require explicit `config_name`.
 Compose migrates only the exact previous namespace/key hash before starting a stopped worker.

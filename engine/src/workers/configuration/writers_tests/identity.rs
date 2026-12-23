@@ -172,3 +172,68 @@ async fn self_qualifies_literal_names_in_default() {
         );
     }
 }
+
+#[tokio::test]
+async fn compose_restart_needs_the_daemon_on_the_writer_list() {
+    let f = fixture().await;
+    let id = "default-billing";
+    let mut billing = f.connect(None, Some("billing"));
+    let mut daemon = f.connect(Some("laptop"), Some("compose"));
+    f.call(
+        &mut billing,
+        "configuration::register",
+        register(id, 1, Some(json!(["self"]))),
+    )
+    .await
+    .unwrap();
+
+    // Compose checks legacy names on restart, then injects the current
+    // non-null value even when the project supplies no override.
+    for (function, input) in [
+        ("configuration::migrate", migrate("billing", id)),
+        ("configuration::set", set(id, 1, false)),
+    ] {
+        refused(
+            f.call(&mut daemon, function, input).await,
+            "NOT_A_WRITER",
+            id,
+        );
+    }
+    assert!(!f.worker.store.is_injected(id).await);
+
+    f.call(
+        &mut billing,
+        "configuration::ensure",
+        ensure(id, Some(json!(["self", "laptop/compose"]))),
+    )
+    .await
+    .unwrap();
+    let result = f
+        .call(
+            &mut daemon,
+            "configuration::migrate",
+            migrate("billing", id),
+        )
+        .await
+        .expect("destination listed the daemon");
+    assert_eq!(result["action"], "preserved");
+    let current = f
+        .call(
+            &mut daemon,
+            "configuration::get",
+            json!({"id": id, "raw": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(current["value"], json!({"n": 1}));
+    let before = f.file(id);
+    f.call(
+        &mut daemon,
+        "configuration::set",
+        json!({"id": id, "value": current["value"], "flush": false}),
+    )
+    .await
+    .expect("inject the current value");
+    assert!(f.worker.store.is_injected(id).await);
+    assert_eq!(f.file(id), before);
+}

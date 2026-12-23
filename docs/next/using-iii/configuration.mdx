@@ -147,6 +147,7 @@ value:
 writers:
   - billing        # the billing worker in the default namespace
   - laptop/billing # the billing worker in the laptop namespace
+  - laptop/compose # the Compose daemon in the laptop namespace
 ```
 
 While an entry has `writers`, `configuration::register`, `configuration::ensure`,
@@ -159,6 +160,14 @@ includes its CLI name. An entry without `writers` accepts every caller. An empty
 The list applies from the moment the store accepts it. If a memory-only override was already
 active, creating the entry with `register` or `ensure` keeps that override. The list governs
 subsequent writes. To cover startup overrides, define the list in the entry's file before startup.
+
+For an entry that Compose manages directly, include the daemon's registered name and namespace
+in the list, for example `laptop/compose` or `compose` in `default`. The daemon's namespace
+can differ from the project's. Without an explicit `config_name`, Compose calls
+`configuration::migrate` on restart even when the legacy source is missing. It also sends
+a non-null merged value with `flush: false`, even without a `config_override`. A refusal
+stops the worker from starting. Listing the daemon grants it the same write access as any
+other listed worker.
 
 A worker can set the list when it creates an entry. In a call, `self` stands for the calling
 worker. The engine stores the worker's name, including the namespace when needed. In `default`,
@@ -174,7 +183,7 @@ await worker.call({
     name: "Billing",
     description: "Billing settings",
     schema: { type: "object" },
-    writers: ["self"],
+    writers: ["self", "laptop/compose"],
   },
 });
 ```
@@ -198,8 +207,9 @@ await worker.call({
   Check `configuration::schema` to see which list is in force.
 - Saves preserve pending list edits on disk. After a persistent `set` corrects a rejected value,
   the watcher checks the saved list again. A conflicting replacement or a malformed list on
-  disk makes the save fail with `ADAPTER_ERROR`. So does an existing file the adapter cannot
-  read or parse: fix or remove that file, then save again. Avoid editing the file during a save.
+  disk makes the save fail with `ADAPTER_ERROR`. This also happens when the adapter cannot
+  read or parse an existing file, even for entries without `writers`. Fix or remove that file,
+  then save again. Avoid editing the file during a save.
 - `configuration::migrate` needs a caller that is a writer of each entry that has `writers`. The
   destination takes the source's list. If both entries are in the store, a move that would
   add or remove `writers` on the destination returns `WRITERS_MISMATCH`.
