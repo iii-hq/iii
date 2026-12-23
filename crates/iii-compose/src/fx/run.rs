@@ -43,6 +43,7 @@ use super::list::{Checked, Fault, build_list, called, interface_of, own_items};
 use super::places::{Given, resolve_addresses, resolve_paths};
 use super::refusals::{self, Refusals};
 use super::sealed_calls::{self, EngineCall, Own};
+use super::source::not_scanned;
 use super::stack::{CallsReader, Registered};
 use super::tiers::bound::Bound;
 
@@ -597,6 +598,9 @@ pub struct Plan {
     pub unread: Vec<Unread>,
     /// The files of the target that the scan does not read (see [`iii_fx_scan::MOST_STEPS`]).
     pub left_out: Vec<String>,
+    /// The files of the target that the generator wrote, read before the run: the scan and
+    /// `source` do not have them.
+    pub generated: BTreeSet<String>,
     /// The lines of the functions of the target that are no code.
     pub no_code: NoCode,
 }
@@ -692,6 +696,8 @@ pub struct Start {
     pub ran: BTreeSet<usize>,
     /// The lines that ran at the start, or None without coverage.
     pub lines: Option<RanLines>,
+    /// The coverage of the files at the start.
+    pub files: BTreeMap<String, FileTotal>,
     /// The engine refused a second client of the target.
     pub refused: bool,
     /// What the test databases saw.
@@ -1204,6 +1210,11 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
         seen: judged,
         ran: active.into_iter().collect(),
         lines: ran.cloned(),
+        files: started
+            .step
+            .snapshot
+            .as_ref()
+            .map_or_else(BTreeMap::new, |s| s.total.clone()),
         refused: false,
         databases,
     };
@@ -1988,6 +1999,9 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
         )));
     }
     errors.extend(plan.faults.iter().map(Fault::all));
+    let source = plan.source.as_ref();
+    let not_scanned = source.and_then(|source| not_scanned(plan, source, &run));
+    errors.extend(not_scanned.map(Fault::all));
     // The last one: it reads the grades and the ERRORs.
     warnings.extend(failed_cases(
         plan,
@@ -2282,13 +2296,11 @@ mod tests {
 
         async fn call(&mut self, run: Run<'_>) -> Result<Step, RunError> {
             let last = BTreeMap::from([("w.ts".to_string(), self.0.remove(0))]);
+            let total = BTreeMap::from([("w.ts".to_string(), FileTotal::default())]);
             Ok(Step {
                 ok: true,
                 used: if run.with_mocks { vec![0] } else { vec![] },
-                snapshot: Some(Snapshot {
-                    last,
-                    total: BTreeMap::new(),
-                }),
+                snapshot: Some(Snapshot { last, total }),
                 ..Step::default()
             })
         }
@@ -2385,6 +2397,62 @@ mod tests {
             futures::executor::block_on(check(&plan, &mut Lines(vec![], vec![]))).expect("check");
         assert_eq!(checked.errors, [Fault::all("the build reads a.md")]);
         assert_eq!(checked.grade_of("w::a", "declared".into()), "unknown");
+    }
+
+    /// The case ran `w.ts`, and the scan read no file.
+    #[test]
+    fn a_file_that_ran_and_was_not_scanned_makes_each_function_unknown() {
+        let case = Case {
+            function: "w::a".into(),
+            ..Case::default()
+        };
+        let mut plan = Plan {
+            name: "w".into(),
+            tool: Some(Tool::V8),
+            cases: vec![case],
+            source: Some(Obj::new()),
+            ..Plan::default()
+        };
+        let checked = |plan: &Plan| {
+            let mut driver = Lines(vec![vec![1]], vec![]);
+            futures::executor::block_on(check(plan, &mut driver)).expect("check")
+        };
+        let found = checked(&plan);
+        assert_eq!(found.errors.len(), 1);
+        assert!(found.errors[0].text.contains("missing: w.ts."));
+        assert_eq!(found.grade_of("w::b", "declared".into()), "unknown");
+        plan.source = Some(obj(r#"{"w.ts": "sha256:1"}"#));
+        assert_eq!(checked(&plan).errors, []);
+    }
+
+    /// The start ran a part of `run.es6`, and there is no case.
+    #[test]
+    fn a_file_that_only_the_start_ran_is_an_error_with_no_case() {
+        let total = |partly| FileTotal {
+            lines: 2,
+            ran: 2,
+            partly,
+            ..FileTotal::default()
+        };
+        for (partly, errors) in [(vec![(2, "rare()".to_string())], 1), (vec![], 0)] {
+            let snapshot = Snapshot {
+                last: [("run.es6".to_string(), vec![1, 2])].into(),
+                total: [("run.es6".to_string(), total(partly))].into(),
+            };
+            let start = Step {
+                ok: true,
+                snapshot: Some(snapshot),
+                ..Step::default()
+            };
+            let (mut plan, observed) = recorded(&[], start, vec![]);
+            plan.cases.clear();
+            plan.tool = Some(Tool::V8);
+            plan.source = Some(Obj::new());
+            let found = futures::executor::block_on(check(&plan, &mut Replay::new(observed)));
+            let found = found.expect("check");
+            assert_eq!(found.errors.len(), errors);
+            assert!(found.run.coverage.is_none());
+        }
     }
 
     /// A replay of one case for each step: `w::a`, `w::b`, `w::c`.

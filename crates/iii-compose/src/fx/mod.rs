@@ -443,8 +443,9 @@ fn result_of(
     path: PathBuf,
     interface: PathBuf,
     changed: bool,
-    checked: Checked,
+    mut checked: Checked,
 ) -> CheckResult {
+    checked.give_grades();
     let functions = checked
         .list
         .get("functions")
@@ -456,7 +457,7 @@ fn result_of(
             let data = data.as_obj()?;
             Some(FunctionResult {
                 id: id.clone(),
-                grade: checked.grade_of(id, data.get("grade").map(py_str).unwrap_or_default()),
+                grade: data.get("grade").map(py_str).unwrap_or_default(),
                 cases: number(data.get("cases")),
                 stopped: data.get("stopped").is_some_and(Json::truthy),
                 not_reached: to_value(data.get("not_reached").unwrap_or(&Json::Null)),

@@ -225,7 +225,8 @@ function: its types, its calls, and its grade.
   folder at or above the worker with a `.git`. A worker in no repository reads no path dependency. A
   Cargo.toml that links out of the repository is not read. A dependency in the worker folder is code
   of the worker; its path dependencies are read. At most 64 dependency folders. A constant has the
-  value of its own crate first. Code of a dependency reaches the code of its own crate and of its
+  value of its own crate first, and counts only for code of its own language (TypeScript and
+  JavaScript are one). Code of a dependency reaches the code of its own crate and of its
   path dependencies, and a method of an `impl` of a trait that it can see; not the worker's other
   code. A dependency that uses a crate that the scan does not read reaches all code. A file of a
   dependency has the path of its real file from the real worker folder:
@@ -243,8 +244,25 @@ function: its types, its calls, and its grade.
   `tests/`. The name of a file or of a module says
   nothing: `src/handlers/test_connection.rs`, `src/foo_test.rs`, `mod tests;` with no
   `#[cfg(test)]`, and `src/examples/` are code of the worker. In the other languages, the names are
-  the ones that the test tools read: `*.test.ts`, `*.spec.ts` (and `.js`), `test_*.py`, `*_test.py`,
-  `*_test.go`, and each folder named `tests`, `test`, `__tests__`, `e2e`, `benches` or `examples`.
+  the ones that the test tools read: `*.test.ts`, `*.spec.ts` (and `.js`, `.jsx`, `.tsx`, `.mts`,
+  `.cts`), `test_*.py`, `*_test.py`, `*_test.go`, and each folder named `tests`, `test`,
+  `__tests__`, `e2e`, `benches` or `examples`.
+- The scan reads the files with these suffixes: `.rs`, `.go`, `.py`, `.js`, `.mjs`, `.cjs`, `.ts`,
+  `.mts`, and `.cts`. It reads a `.tsx` or a `.jsx` file of the worker folder only when code of the
+  package of the worker imports the file, also through other files: `import`, `export .. from`,
+  `require(..)`, or `import(..)`, by the path of the file or by a name with the end of its path
+  (`@/mail/order`). The code in a folder with its own `package.json` (`ui/package.json`) is of
+  another package: the scan does not read its files with JSX, also when code of the worker imports
+  them. Another file with JSX is a page, which runs in a browser: its functions are not functions of
+  the worker.
+- A file of the worker folder that a Go, JavaScript, or Python worker ran in the check, and that the
+  scan does not read, is an ERROR of each function, with the name of the file: a file with another
+  suffix or with none (`bin/run`), a page, a file with the name of a test, a file that a build in the
+  VM made. Not an ERROR: a file with `dist`, `vendor`, `node_modules`, `target`, `.venv`,
+  `__pycache__`, or a hidden name on its path; a file of the worker folder with the `iii:generated`
+  mark, not one that a build in the VM made; a file whose lines all ran at the start, with none in a
+  case; a Python file with no line that ran. For a Rust worker, see `Files that rustc read` in
+  [Rust builds](#rust-builds).
 - The code of a Go, JavaScript, or Python worker is the code of its folder and of its local
   dependencies, in the same bounds. Go: a `replace` to a local folder in `go.mod`, and each `use`
   other than `.` and each local `replace` of the nearest `go.work` at or above the worker (its paths
@@ -253,7 +271,8 @@ function: its types, its calls, and its grade.
   (the package of that name in the pnpm workspace, `pnpm-workspace.yaml` `packages`, or the npm or
   yarn workspace, `package.json` `workspaces`, at or above the worker) in `dependencies`,
   `optionalDependencies`, or `peerDependencies`, and theirs in turn; the scan reads the `.js`,
-  `.mjs`, `.cjs`, and `.ts` files of the package, not a package in a folder below it. Python: `-e`
+  `.mjs`, `.cjs`, `.jsx`, `.ts`, `.mts`, `.cts`, and `.tsx` files of the package, not a package in a
+  folder below it. Python: `-e`
   or a local folder in `requirements.txt` and in each file that its `-r` lines name (at most 16
   files), with no extras or markers; `path` or `workspace = true` (the member of that name in the
   uv workspace, `tool.uv.workspace`, at or above the worker) in `tool.uv.sources`; `path` in
@@ -303,6 +322,16 @@ function: its types, its calls, and its grade.
   `@/lib/ids`, `.ids`, `app.ids`, or of the file that this one takes the name from:
   `export * from './ids.js'`. When it is not a fixed text there, or the import is of a package, the
   call is an `unknown` item.
+- JavaScript, TypeScript, Python, and Go: an id with a dot, `ids.SAVE`, is a constant when `ids` is a
+  module of the worker (`import * as ids`, `import app.ids`, a Go package), a Python class of the
+  file or of an import, or an object of the file that names constants: `const ids = { SAVE }`. In
+  the object, the last part that can give the name decides: a getter, a `...all`, or a `[key]: ID`
+  is an `unknown` item.
+  `self.SAVE` is the constant of its class, when no other class has another value for the name, no
+  code writes the field (`self.SAVE = ..`), and the class gives it no type: `SAVE: str = ..` can be
+  a parameter of a dataclass. All other forms are an `unknown` item, as a field of the payload:
+  `p.target`. A name that the file does not declare or import, and a Go constant, is an `unknown`
+  item when the worker has two values for it.
 - JavaScript, TypeScript, and Python: the scan follows a function under each name that the code
   gives it: `store.put = save`, `{ put: store.save }`, `const { save: put } = require('./store')`,
   `export { save as put }`, `put = client.save || noop`, `put = getattr(client, "save")`. The forms
@@ -569,6 +598,7 @@ an item.
 | A refused client                                                                                                 | Each function.                                                         |
 | The worker stopped: at the end of the run, and 5 s later, the engine has none of its functions                                  | Each function.                                                         |
 | A file that rustc read and `source` does not have (see [Rust builds](#rust-builds))                              | Each function.                                                         |
+| A file that the worker ran and that the scan does not read (see [The functions of the source](#the-functions-of-the-source)) | Each function.                                                         |
 | A `#[path]`, a manifest, or a link that names a file or a folder that the upload leaves out                      | Each function.                                                         |
 | Code of the function that the scan cannot read (see [The functions of the source](#the-functions-of-the-source)) | The function.                                                          |
 
@@ -595,8 +625,7 @@ What a step sees belongs to the function of its case, with these rules:
 - The handler is the one of a `registerFunction` call whose id is a fixed text or a constant: a
   function in the call, or the name of a function of the worker (a `function`, or a `const` with a
   function) in a scope around the call or in a relative import. The first such call of an id with a
-  type counts. A constant that the worker declares with two values gives no schema: the scan keeps
-  one of its values.
+  type counts. A constant that the worker declares with two values gives no schema.
 - An `fn` definition is the same as a call: its handler is the function that the scan finds for it
   (see [The functions of the source](#the-functions-of-the-source)), and its id is `function_id` or
   the inferred id. An `fn` definition whose id the scan does not know gives no schema, and no ERROR.
