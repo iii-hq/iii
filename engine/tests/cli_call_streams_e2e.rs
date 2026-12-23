@@ -233,6 +233,13 @@ async fn start() -> TestEngine {
                 Err::<Value, _>(Error::Runtime("it failed".into()))
             }),
         ),
+        sdk.register_function(
+            "cli-streams::slow",
+            RegisterFunction::new_async(|_: Value| async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok::<_, Error>(json!({}))
+            }),
+        ),
     ];
     let seen = stopped.clone();
     functions.push(sdk.register_function(
@@ -588,6 +595,26 @@ async fn a_failed_call_prints_its_error_on_one_line() {
             .is_some_and(|message| message.contains("it failed")),
         "{error}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_function_times_out_without_blaming_the_engine() {
+    let engine = start().await;
+    let cwd = tempfile::tempdir().unwrap();
+    let out = output(iii_call(
+        &engine.url,
+        cwd.path(),
+        &["cli-streams::slow", "--timeout-ms", "300"],
+    ))
+    .await;
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("Timed out: cli-streams::slow did not answer within 300 ms")
+            && stderr.contains("The engine is connected"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Is the engine running"), "{stderr}");
 }
 
 /// Arguments that cannot make a call exit with 2 before anything is sent: no engine listens at
