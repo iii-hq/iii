@@ -16,7 +16,7 @@
 //! worker can broadcast `configuration::on-updated` events without depending
 //! on the source of the change.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,12 +56,32 @@ pub(crate) const FILE_EXTENSION: &str = "yaml";
 /// store from empty. An explicit `directory:` override is never touched.
 const LEGACY_DEFAULT_DIRECTORY: &str = "./data/configuration";
 
+/// Keep the source path with each cached id. Legacy files can declare a
+/// different id, so a filename alone cannot identify an unreadable edit.
+#[derive(Default)]
+struct DirectoryCache {
+    entries: HashMap<String, ConfigurationEntry>,
+    sources: HashMap<String, PathBuf>,
+}
+
+impl DirectoryCache {
+    fn record(&mut self, path: PathBuf, entry: ConfigurationEntry) {
+        self.sources.insert(entry.id.clone(), path);
+        self.entries.insert(entry.id.clone(), entry);
+    }
+
+    fn remove(&mut self, id: &str) -> Option<ConfigurationEntry> {
+        self.sources.remove(id);
+        self.entries.remove(id)
+    }
+}
+
 pub struct FsAdapter {
     directory: PathBuf,
     /// In-adapter cache, used by the watcher loop to diff disk state.
     /// The store holds its own cache too — they are intentionally redundant
     /// so the watcher can detect "what changed" without locking the worker.
-    cache: Arc<RwLock<HashMap<String, ConfigurationEntry>>>,
+    cache: Arc<RwLock<DirectoryCache>>,
     watcher: TokioMutex<Option<RecommendedWatcher>>,
     #[cfg(test)]
     migration_failure: std::sync::Mutex<Option<&'static str>>,
@@ -114,10 +134,10 @@ impl FsAdapter {
             Self::migrate_legacy_default(&directory).await;
         }
 
-        let cache = Self::load_directory(&directory).await?;
+        let cache = Self::load_directory(&directory, None).await?;
         tracing::info!(
             directory = %directory.display(),
-            entries = cache.len(),
+            entries = cache.entries.len(),
             "FsAdapter initialised"
         );
 
@@ -212,31 +232,55 @@ impl FsAdapter {
         name.ends_with(".yaml") && !name.ends_with(".bak.yaml") && !name.ends_with(".bkup.yaml")
     }
 
-    async fn load_directory(dir: &Path) -> anyhow::Result<HashMap<String, ConfigurationEntry>> {
-        let mut entries = HashMap::new();
+    async fn load_directory(
+        dir: &Path,
+        previous: Option<&DirectoryCache>,
+    ) -> anyhow::Result<DirectoryCache> {
+        let mut snapshot = DirectoryCache::default();
+        let mut unreadable = HashSet::new();
         let mut read_dir = tokio::fs::read_dir(dir).await?;
         while let Some(dir_entry) = read_dir.next_entry().await? {
             let path = dir_entry.path();
-            if !path.is_file() {
-                continue;
-            }
             if !Self::is_config_path(&path) {
                 continue;
             }
-            match Self::read_entry(&path).await {
-                Ok(entry) => {
-                    entries.insert(entry.id.clone(), entry);
+            match tokio::fs::metadata(&path).await {
+                Ok(metadata) if metadata.is_file() => {}
+                Ok(_) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    tracing::warn!(path = %path.display(), error = %err, "Could not inspect configuration file");
+                    unreadable.insert(path);
+                    continue;
                 }
+            }
+            match Self::read_entry(&path).await {
+                Ok(entry) => snapshot.record(path, entry),
                 Err(err) => {
                     tracing::warn!(
                         path = %path.display(),
                         error = %err,
-                        "Skipping configuration file with invalid YAML"
+                        "Could not load configuration file"
                     );
+                    unreadable.insert(path);
                 }
             }
         }
-        Ok(entries)
+        // Keep the last entry for a broken edit. A valid replacement
+        // for the same id wins regardless of directory order.
+        if !unreadable.is_empty()
+            && let Some(previous) = previous
+        {
+            for (id, path) in &previous.sources {
+                if unreadable.contains(path)
+                    && !snapshot.entries.contains_key(id)
+                    && let Some(entry) = previous.entries.get(id)
+                {
+                    snapshot.record(path.clone(), entry.clone());
+                }
+            }
+        }
+        Ok(snapshot)
     }
 
     fn parse_entry(bytes: &[u8]) -> anyhow::Result<ConfigurationEntry> {
@@ -303,12 +347,13 @@ impl FsAdapter {
             #[serde(default)]
             writers: FileWriters,
         }
-        match tokio::fs::read(self.entry_path(id)).await {
-            Ok(bytes) => Ok(Some(
-                serde_yaml::from_slice::<ExistingFile>(&bytes)?.writers,
-            )),
+        let path = self.entry_path(id);
+        match tokio::fs::read(&path).await {
+            Ok(bytes) => serde_yaml::from_slice::<ExistingFile>(&bytes)
+                .map(|file| Some(file.writers))
+                .map_err(|e| anyhow::anyhow!("failed to parse {id}.{FILE_EXTENSION}: {e}")),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(anyhow::anyhow!("failed to read {id}.{FILE_EXTENSION}: {e}")),
         }
     }
 
@@ -433,7 +478,7 @@ impl FsAdapter {
                 "configuration filename/internal id mismatch for '{id}'"
             );
             if entry.schema.is_null()
-                && let Some(cached) = cache.get(id)
+                && let Some(cached) = cache.entries.get(id)
             {
                 entry.schema = cached.schema.clone();
             }
@@ -446,14 +491,14 @@ impl FsAdapter {
         if let Some(entry) = &prior
             && from_id == to_id
         {
-            cache.insert(to_id.to_string(), entry.clone());
+            cache.record(target, entry.clone());
             return Ok(ConfigurationMigrateResult {
                 action: MigrateAction::Preserved,
                 entry: Some(entry.clone()),
             });
         }
         anyhow::ensure!(
-            prior.is_some() || !cache.contains_key(to_id),
+            prior.is_some() || !cache.entries.contains_key(to_id),
             "configuration destination disappeared from disk; retry after reconciliation"
         );
         let original = match std::fs::read(&source) {
@@ -463,11 +508,11 @@ impl FsAdapter {
                     check_writers(from_id, None, accepted.source)?;
                 }
                 anyhow::ensure!(
-                    !cache.contains_key(from_id),
+                    !cache.entries.contains_key(from_id),
                     "configuration source disappeared from disk; refusing to discard cached state"
                 );
                 if let Some(entry) = &prior {
-                    cache.insert(to_id.to_string(), entry.clone());
+                    cache.record(target, entry.clone());
                 }
                 return Ok(ConfigurationMigrateResult {
                     action: if prior.is_some() {
@@ -486,7 +531,7 @@ impl FsAdapter {
             "configuration filename/internal id mismatch for '{from_id}'"
         );
         if entry.schema.is_null()
-            && let Some(cached) = cache.get(&entry.id)
+            && let Some(cached) = cache.entries.get(&entry.id)
         {
             entry.schema = cached.schema.clone();
         }
@@ -519,10 +564,10 @@ impl FsAdapter {
         }
         // A legacy source can already carry the destination ID.
         if entry.id == from_id {
-            cache.insert(from_id.to_string(), entry.clone());
+            cache.record(source.clone(), entry.clone());
         }
         let entry = self.publish_destination(to_id, &original, entry)?;
-        cache.insert(to_id.to_string(), entry.clone());
+        cache.record(target, entry.clone());
         self.archive_source(&source, &original).map_err(|err| {
             anyhow::anyhow!("configuration destination published, source cleanup failed: {err}")
         })?;
@@ -638,7 +683,7 @@ impl ConfigurationAdapter for FsAdapter {
         // failed I/O would leave readers observing a value that disappears
         // on restart.
         let mut cache = self.cache.write().await;
-        let cached = cache.get(&entry.id);
+        let cached = cache.entries.get(&entry.id);
         let kind = if cached.is_some() {
             RegisterKind::Replaced
         } else {
@@ -657,7 +702,7 @@ impl ConfigurationAdapter for FsAdapter {
             }
         }
         self.write_from(&entry, previous_writers, disk).await?;
-        cache.insert(entry.id.clone(), entry.clone());
+        cache.record(self.entry_path(&entry.id), entry.clone());
         Ok(RegisterOutcome { kind, entry })
     }
 
@@ -702,6 +747,7 @@ impl ConfigurationAdapter for FsAdapter {
         // I/O is in flight, which is acceptable for a configuration store.
         let mut cache = self.cache.write().await;
         let mut entry = cache
+            .entries
             .get(id)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("configuration '{}' not registered", id))?;
@@ -713,17 +759,17 @@ impl ConfigurationAdapter for FsAdapter {
             entry.writers.clone_from(&accepted.writers);
         }
         self.write_entry(&entry).await?;
-        cache.insert(id.to_string(), entry.clone());
+        cache.record(self.entry_path(id), entry.clone());
         Ok(SetOutcome { entry, old_value })
     }
 
     async fn get(&self, id: &str) -> anyhow::Result<Option<ConfigurationEntry>> {
-        Ok(self.cache.read().await.get(id).cloned())
+        Ok(self.cache.read().await.entries.get(id).cloned())
     }
 
     async fn delete(&self, id: &str) -> anyhow::Result<Option<ConfigurationEntry>> {
         let mut cache = self.cache.write().await;
-        let removed = cache.get(id).cloned();
+        let removed = cache.entries.get(id).cloned();
         if removed.is_some() {
             let path = self.entry_path(id);
             match tokio::fs::remove_file(&path).await {
@@ -743,7 +789,7 @@ impl ConfigurationAdapter for FsAdapter {
     }
 
     async fn list(&self) -> anyhow::Result<Vec<ConfigurationEntry>> {
-        Ok(self.cache.read().await.values().cloned().collect())
+        Ok(self.cache.read().await.entries.values().cloned().collect())
     }
 
     async fn watch(&self, sender: ExternalChangeSender) -> anyhow::Result<()> {
@@ -797,7 +843,7 @@ impl ConfigurationAdapter for FsAdapter {
                 // before reading the directory so the snapshot and cache always
                 // describe the same point in the internal write sequence.
                 let mut cache_guard = cache.write().await;
-                let snapshot = match Self::load_directory(&directory).await {
+                let snapshot = match Self::load_directory(&directory, Some(&cache_guard)).await {
                     Ok(s) => s,
                     Err(err) => {
                         tracing::warn!(
@@ -811,8 +857,8 @@ impl ConfigurationAdapter for FsAdapter {
 
                 let mut events: Vec<ExternalChange> = Vec::new();
 
-                for (id, fresh) in snapshot.iter() {
-                    match cache_guard.get(id) {
+                for (id, fresh) in &snapshot.entries {
+                    match cache_guard.entries.get(id) {
                         None => {
                             // New file with no cached entry; its schema stays
                             // null until the owning worker registers it.
@@ -834,8 +880,9 @@ impl ConfigurationAdapter for FsAdapter {
                     }
                 }
                 let removed_ids: Vec<String> = cache_guard
+                    .entries
                     .keys()
-                    .filter(|id| !snapshot.contains_key(*id))
+                    .filter(|id| !snapshot.entries.contains_key(*id))
                     .cloned()
                     .collect();
                 for id in removed_ids {
@@ -847,11 +894,12 @@ impl ConfigurationAdapter for FsAdapter {
                     match event {
                         ExternalChange::Registered(e)
                         | ExternalChange::Updated { entry: e, .. } => {
-                            cache_guard.insert(e.id.clone(), e.clone());
+                            cache_guard.entries.insert(e.id.clone(), e.clone());
                         }
                         ExternalChange::Deleted { .. } => {}
                     }
                 }
+                cache_guard.sources = snapshot.sources;
                 drop(cache_guard);
 
                 for event in events {
@@ -1518,14 +1566,14 @@ mod tests {
         // it can retain the old disk value and restore it after this simulated
         // internal write updates both disk and cache.
         let mut cache = adapter.cache.write().await;
-        let current = cache.get("race").unwrap().clone();
+        let current = cache.entries.get("race").unwrap().clone();
         adapter.write_entry(&current).await.unwrap();
         tokio::time::sleep(Duration::from_millis(750)).await;
 
         let mut updated = current;
         updated.value = json!({ "port": 4242 });
         adapter.write_entry(&updated).await.unwrap();
-        cache.insert(updated.id.clone(), updated);
+        cache.record(adapter.entry_path(&updated.id), updated);
         drop(cache);
 
         let echoed = tokio::time::timeout(Duration::from_millis(1500), rx.recv()).await;

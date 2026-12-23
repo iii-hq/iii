@@ -4,6 +4,7 @@
 // This software is patent protected. We welcome discussions - reach out at team@iii.dev
 // See LICENSE and PATENTS files for details.
 
+use super::super::adapters::ExternalChange;
 use super::*;
 
 #[tokio::test]
@@ -108,6 +109,63 @@ async fn a_save_leaves_an_unparsable_file_untouched() {
         .await
         .expect_err("refused");
     assert_eq!(err.code, "ADAPTER_ERROR", "{}", err.message);
+    assert!(err.message.contains("open.yaml"), "{}", err.message);
     assert_eq!(std::fs::read(&path).unwrap(), broken);
     assert_eq!(f.value("open").await, json!({"n": 1}));
+}
+
+#[tokio::test]
+async fn watcher_keeps_cached_entries_until_broken_files_are_repaired_or_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = dir.path().join("old.yaml");
+    let document = |n: i64| {
+        format!("id: moved\nname: moved\ndescription: test\nvalue: {n}\nwriters: [billing]\n")
+    };
+    std::fs::write(&legacy, document(1)).unwrap();
+    let f = fixture_in(dir).await;
+    f.worker.store.prime_from_adapter().await.unwrap();
+    let mut billing = f.connect(None, Some("billing"));
+    owned_entry(&f, &mut billing).await;
+    let path = f.dir.path().join("billing.yaml");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    f.worker.store.adapter().watch(tx).await.unwrap();
+
+    for file in [&path, &legacy] {
+        std::fs::write(file, "value: [unclosed\n").unwrap();
+    }
+    // A separate valid edit confirms the watcher scanned both broken files.
+    write_open_file(&f, "open.yaml");
+    async fn next(rx: &mut mpsc::UnboundedReceiver<ExternalChange>) -> ExternalChange {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("watcher event")
+            .unwrap()
+    }
+    let event = next(&mut rx).await;
+    assert_eq!(event.id(), "open");
+    f.worker.handle_external_change(event).await;
+    for id in ["billing", "moved"] {
+        let cached = f.worker.store.adapter().get(id).await.unwrap().unwrap();
+        assert_eq!(cached.writers, Some(vec!["billing".into()]));
+        assert_eq!(cached.value, f.value(id).await);
+    }
+    let err = f
+        .call(&mut billing, "configuration::set", set("billing", 2, true))
+        .await
+        .expect_err("unparsable edit");
+    assert_eq!(err.code, "ADAPTER_ERROR");
+    assert!(err.message.contains("billing.yaml"));
+
+    std::fs::write(&legacy, document(2)).unwrap();
+    let event = next(&mut rx).await;
+    assert_eq!(event.id(), "moved");
+    f.worker.handle_external_change(event).await;
+    assert_eq!(f.value("moved").await, json!(2));
+
+    std::fs::remove_file(&path).unwrap();
+    let event = next(&mut rx).await;
+    assert_eq!(event.id(), "billing");
+    f.worker.handle_external_change(event).await;
+    assert!(f.worker.store.get("billing").await.is_none());
+    f.worker.destroy().await.unwrap();
 }

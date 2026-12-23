@@ -73,6 +73,10 @@ worker has registered a schema, the engine validates the queued edit against it.
 fails, the engine logs a warning and skips that edit. If two edits are queued, applying the
 first can install the adapter's current entry, including the second edit's value and writers.
 
+If the watcher cannot read or parse an existing file, it keeps the cached entry, including
+its writer list, until you fix or remove the file. At startup there is no cached copy.
+The adapter logs a warning and skips the broken file.
+
 ### Use the console
 
 The **Configuration** page of the [console](./ade) (ADE) lists every
