@@ -27,14 +27,12 @@ sys.addaudithook(_check)
 # first save of a process removes the file of that name.
 #
 # A trace function gives lines of a greenlet (gevent, eventlet, SQLAlchemy) to
-# the file of another one. sys.monitoring (Python 3.12) does not; it has the
-# branches from Python 3.14 on. Before 3.12, no line is proof with greenlets.
-_monitor, _branch = hasattr(sys, "monitoring"), True
-if _monitor and importlib.util.find_spec("greenlet"):
-    _branch = sys.version_info >= (3, 14)
+# the file of another one. The core on sys.monitoring does not, but it has no
+# branches before Python 3.14.
+_greenlets = importlib.util.find_spec("greenlet") is not None
 _cov = coverage.Coverage(data_file=f"{_state}/coverage.data", data_suffix=True, config_file=False,
-                         branch=_branch, source=[_root])
-if _monitor and (not _branch or sys.version_info >= (3, 14)):
+                         branch=not _greenlets, source=[_root])
+if _greenlets:
     _cov.set_option("run:core", "sysmon")
 _cov.start()
 _cov.switch_context(f"{os.getpid()}.0")
@@ -42,12 +40,10 @@ _n = [0]
 os.makedirs(_pids, exist_ok=True)
 open(f"{_pids}/{os.getpid()}", "w").close()
 def _snapshot(signum, frame):
-    if not _monitor and "greenlet" in sys.modules:
-        open(f"{_state}/greenlets", "w").close()
     _cov.save()
     _n[0] += 1
     _cov.switch_context(f"{os.getpid()}.{_n[0]}")
-    if _monitor:
+    if hasattr(sys, "monitoring"):
         sys.monitoring.restart_events()  # else it gives each line only once
     with open(f"{_pids}/{os.getpid()}.ack", "w") as ack:
         ack.write(str(_n[0]))

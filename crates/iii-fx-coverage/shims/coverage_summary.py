@@ -48,10 +48,6 @@ new = {c for data in files.values() for contexts in data.get("contexts", {}).val
 result = {"last": {}, "total": {}}
 other_file = f"{state}/other-text"
 other = {json.loads(line) for line in open(other_file)} if os.path.exists(other_file) else set()
-greenlets = os.path.exists(f"{state}/greenlets")
-if greenlets:
-    result["notes"] = ["the worker uses greenlets (gevent, eventlet, SQLAlchemy) on a Python before 3.12, "
-                       "so the check does not know which lines ran"]
 
 
 def idle_lines(text):
@@ -65,14 +61,12 @@ def idle_lines(text):
 
 
 for file, data in files.items():
-    changed = os.path.join(root, file) in other
-    if changed:
+    if os.path.join(root, file) in other:
+        lines = len(data["executed_lines"]) + len(data["missing_lines"])
+        result["total"][file] = {"lines": lines, "ran": 0, "partly": [], "not_run": []}
         result.setdefault("notes", []).append(
             f"{file}: an import hook changes the code of this file, "
             "so the check does not know which of its lines ran")
-    if changed or greenlets:
-        lines = len(data["executed_lines"]) + len(data["missing_lines"])
-        result["total"][file] = {"lines": lines, "ran": 0, "partly": [], "not_run": []}
         continue
     # The text in the encoding that the file declares: a coding line or a BOM.
     try:
