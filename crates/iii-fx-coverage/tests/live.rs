@@ -1401,3 +1401,203 @@ fn v8_archive_cut_in_transfer_is_in_the_next_snapshot() {
     assert!(!Path::new(&archive.path).exists());
     assert_eq!(host.taken(), 3);
 }
+
+/// The file of `tests/fixtures/v8-loader`, in a new run of the summary.
+fn loader_run(name: &'static str) -> (Run, PathBuf, String) {
+    let run = Run::empty(name);
+    run.prepare(Tool::V8);
+    let file = run.path("work/store.ts");
+    let text = fs::read_to_string(fixtures().join("v8-loader/store.ts")).unwrap();
+    fs::write(&file, &text).unwrap();
+    (run, file, text)
+}
+
+/// The report of `loader` for that file, as Node wrote it, with its source map
+/// of `text`: `save` ran but for its `if`, `always` ran, `quiet` did not, and
+/// `each` ran with an empty list.
+fn loader_report(loader: &str, file: &Path, text: &str) -> serde_json::Value {
+    let all = fs::read_to_string(fixtures().join("v8-loader/reports.json")).unwrap();
+    let all: serde_json::Value = serde_json::from_str(&all).unwrap();
+    let (one, url) = (&all[loader], format!("file://{}", file.display()));
+    serde_json::json!({
+        "result": [{ "url": url, "functions": one["functions"] }],
+        "source-map-cache": { &url: { "lineLengths": one["lineLengths"], "data": {
+            "version": 3, "names": [], "sources": [url], "sourcesContent": [text],
+            "mappings": one["mappings"],
+        } } },
+    })
+}
+
+/// The snapshot and the notes of the V8 summary after one more report.
+fn v8_next(run: &Run, report: &serde_json::Value) -> (Snapshot, Vec<String>) {
+    // A summary reads no name twice.
+    let name = (1..)
+        .map(|n| run.path(&format!("state/r{n}")))
+        .find(|path| !path.exists());
+    let name = name.unwrap();
+    fs::write(&name, "").unwrap();
+    let file = Path::new("state/coverage").join(name.file_name().unwrap());
+    fs::write(
+        run.dir.path().join(file).with_extension("json"),
+        report.to_string(),
+    )
+    .unwrap();
+    let (ok, output) = v8_summary(run);
+    assert!(ok, "{output}");
+    let line = output.lines().find(|line| line.starts_with("{\"last\":"));
+    let json: serde_json::Value = serde_json::from_str(line.unwrap()).unwrap();
+    let notes = serde_json::from_value(json["notes"].clone()).unwrap_or_default();
+    (summary_json(&output), notes)
+}
+
+fn numbers(rows: &[(u32, String)]) -> Vec<u32> {
+    rows.iter().map(|(n, _)| *n).collect()
+}
+
+/// Each loader gives V8 another text than the one of the file, with a source
+/// map. The lines of the types are no lines that ran.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_reads_the_text_of_a_loader_by_its_map() {
+    for loader in ["tsx", "ts-node", "esbuild-register"] {
+        let (run, file, text) = loader_run("v8-loader");
+        let (snapshot, notes) = v8_next(&run, &loader_report(loader, &file, &text));
+        assert!(notes.is_empty(), "{loader}: {notes:?}");
+        let last = &snapshot.last["store.ts"];
+        for ran in [8, 9, 12, 22, 23, 24, 29, 30] {
+            assert!(last.contains(&ran), "{loader}: {ran} of {last:?}");
+        }
+        for not in [3, 4, 5, 10, 16, 17, 19, 20, 31] {
+            assert!(!last.contains(&not), "{loader}: {not} of {last:?}");
+        }
+        let total = &snapshot.total["store.ts"];
+        // `save` keeps line 10, `each` keeps line 31, and `always` has no line.
+        let not_run = numbers(&total.not_run);
+        let functions: Vec<u32> = not_run.into_iter().filter(|n| *n > 7).collect();
+        assert_eq!(functions, [10, 31], "{loader}");
+        assert!(numbers(&total.partly).contains(&27), "{loader}: {total:?}");
+    }
+}
+
+/// With no map of the text of the file, no line of it is proof: one note says
+/// it, once, also when a later report of the process has only some functions.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_has_no_line_of_a_text_that_it_does_not_know() {
+    let none = |report: &mut serde_json::Value, _: &str| {
+        report["source-map-cache"] = serde_json::json!({});
+    };
+    let other = |report: &mut serde_json::Value, url: &str| {
+        report["source-map-cache"][url]["data"]["sourcesContent"][0] = "other".into();
+    };
+    let missing = |report: &mut serde_json::Value, url: &str| {
+        let data = &mut report["source-map-cache"][url]["data"];
+        data.as_object_mut().unwrap().remove("sourcesContent");
+    };
+    type Change<'a> = &'a dyn Fn(&mut serde_json::Value, &str);
+    for (name, change) in [
+        ("none", &none as Change),
+        ("other", &other),
+        ("missing", &missing),
+    ] {
+        let (run, file, text) = loader_run("v8-no-map");
+        let mut report = loader_report("tsx", &file, &text);
+        change(&mut report, &format!("file://{}", file.display()));
+        let (snapshot, notes) = v8_next(&run, &report);
+        assert_eq!(snapshot, Snapshot::default(), "{name}");
+        assert_eq!(notes.len(), 1, "{name}: {notes:?}");
+        assert!(notes[0].starts_with("store.ts: "), "{name}: {notes:?}");
+        // The next report of the process: the functions that a call ran.
+        report["result"][0]["functions"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        report["source-map-cache"] = serde_json::json!({});
+        let (snapshot, notes) = v8_next(&run, &report);
+        assert_eq!((snapshot, notes), Default::default(), "{name}");
+    }
+}
+
+/// Two texts of one file, in any order: no line of it is proof.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_has_no_line_of_a_file_with_two_texts() {
+    for (first, then) in [("tsx", "ts-node"), ("tsx", "node"), ("node", "tsx")] {
+        let (run, file, text) = loader_run("v8-two");
+        let report = |by: &str| match by {
+            "node" => serde_json::from_str(&v8_report(&file, &text)).unwrap(),
+            by => loader_report(by, &file, &text),
+        };
+        let (snapshot, notes) = v8_next(&run, &report(first));
+        assert!(snapshot.total.contains_key("store.ts") && notes.is_empty());
+        let (snapshot, notes) = v8_next(&run, &report(then));
+        assert_eq!(snapshot, Snapshot::default(), "{first}, {then}");
+        assert_eq!(notes.len(), 1, "{first}, {then}");
+    }
+}
+
+/// Node's own type strip puts spaces for the types, and adds a comment at the
+/// end: each position stays. Node also removes a byte order mark.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_keeps_each_position_of_the_type_strip() {
+    for mark in ["", "\u{feff}"] {
+        let (run, file, text) = loader_run("v8-strip");
+        fs::write(&file, format!("{mark}{text}")).unwrap();
+        let url = format!("file://{}", file.display());
+        let end = text.len() + format!("\n\n//# sourceURL={url}").len();
+        let at = |part: &str| text.find(part).unwrap();
+        let (from, to) = (at("{\n    append"), at("  return note.id"));
+        let report = serde_json::json!({ "result": [{ "url": url, "functions": [
+            { "functionName": "", "ranges": [{ "startOffset": 0, "endOffset": end, "count": 1 }] },
+            { "functionName": "save", "ranges": [{ "startOffset": from, "endOffset": to, "count": 0 }] },
+        ] }] });
+        let (snapshot, notes) = v8_next(&run, &report);
+        assert!(notes.is_empty(), "{notes:?}");
+        let total = &snapshot.total["store.ts"];
+        assert_eq!(numbers(&total.partly), [9]);
+        assert_eq!(numbers(&total.not_run), [10]);
+    }
+}
+
+/// A file with only types has no line, and no note: a loader makes no code of it.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_has_no_note_for_a_file_with_only_types() {
+    let (run, file, _) = loader_run("v8-types");
+    let text = "export type Note = { id: string }\n";
+    fs::write(&file, text).unwrap();
+    let mut report = loader_report("tsx", &file, text);
+    let url = format!("file://{}", file.display());
+    let functions = report["result"][0]["functions"].as_array_mut().unwrap();
+    functions.truncate(1);
+    report["source-map-cache"][url]["data"] =
+        serde_json::json!({ "version": 3, "sources": [], "sourcesContent": [], "mappings": "" });
+    let (snapshot, notes) = v8_next(&run, &report);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(snapshot.total["store.ts"], Default::default());
+}
+
+/// A `)` or a `,` after a call that did not run does not prove its line.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_does_not_count_what_only_closes_a_call() {
+    let run = Run::empty("v8-closes");
+    run.prepare(Tool::V8);
+    let file = run.path("work/x.js");
+    let text = "list.map((x) =>\n  put(x),\n)\nif (a) {\n  b()\n} else {\n  c()\n}\n";
+    fs::write(&file, text).unwrap();
+    let at = |part: &str| text.find(part).unwrap();
+    let not = |from: usize, to: usize| serde_json::json!({ "ranges": [{ "startOffset": from, "endOffset": to, "count": 0 }] });
+    let report = serde_json::json!({ "result": [{
+        "url": format!("file://{}", file.display()),
+        "functions": [
+            { "functionName": "", "ranges": [{ "startOffset": 0, "endOffset": text.len(), "count": 1 }] },
+            not(at("(x) =>"), at(",\n")),
+            not(at("{\n  b"), at(" else")),
+        ],
+    }]});
+    let (snapshot, _) = v8_next(&run, &report);
+    assert_eq!(snapshot.last["x.js"], [1, 4, 6, 7]);
+    assert_eq!(numbers(&snapshot.total["x.js"].not_run), [2, 5]);
+}

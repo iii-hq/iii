@@ -2060,6 +2060,58 @@ mod tests {
         assert!(!did_not_run(&run));
     }
 
+    /// A function with a file that the coverage does not have is not `confirmed`, and the list
+    /// says why: no line of that file is known to have run.
+    #[test]
+    fn a_function_with_a_file_out_of_the_coverage_is_not_confirmed() {
+        use iii_fx_coverage::{FileTotal, Tool};
+        let ran = |name: &str| {
+            let total = FileTotal {
+                lines: 3,
+                ran: 3,
+                ..Default::default()
+            };
+            (name.to_string(), total)
+        };
+        let entry = |files: Vec<(String, FileTotal)>| {
+            let spans = vec![
+                ("src/a.ts".to_string(), 1, 3),
+                ("src/b.ts".to_string(), 1, 3),
+            ];
+            let plan = Plan {
+                name: "w".into(),
+                handlers: Some([("w::b".to_string(), spans)].into_iter().collect()),
+                ..Plan::default()
+            };
+            let function = super::super::run::Function {
+                cases: 1,
+                ..Default::default()
+            };
+            let run = RunResult {
+                functions: [("w::b".to_string(), function)].into_iter().collect(),
+                coverage: Some(Coverage {
+                    tool: Tool::V8,
+                    files: files.into_iter().collect(),
+                }),
+                catalog: [("w::b".to_string(), Json::Object(Obj::new()))]
+                    .into_iter()
+                    .collect(),
+                ..RunResult::default()
+            };
+            let (list, _, _) = build_list(&plan, &run);
+            list["functions"].as_obj().unwrap()["w::b"].clone()
+        };
+        let whole = entry(vec![ran("src/a.ts"), ran("src/b.ts")]);
+        let whole = whole.as_obj().unwrap();
+        assert_eq!(whole["grade"].as_str(), Some("confirmed"));
+        assert!(!whole.contains_key("not_seen"));
+        let part = entry(vec![ran("src/a.ts")]);
+        let part = part.as_obj().unwrap();
+        assert_eq!(part["grade"].as_str(), Some("declared"));
+        let why = format!("{:?}", part["not_seen"]);
+        assert!(why.contains("src/b.ts is not in the coverage"), "{why}");
+    }
+
     /// A function with no case is not `confirmed`, also when the run holds calls of
     /// its handler and each of its lines ran.
     #[test]

@@ -255,9 +255,8 @@ impl HostCoverage {
     /// that the tool rejects gets a note in `notes`.
     fn take(&mut self, seq: u64, bytes: &[u8], notes: &mut Vec<String>) -> Result<(), Failure> {
         if matches!(self.tool, Tool::V8 | Tool::CoveragePy) {
-            let rejected = |error| {
-                Failure::Rejected(format!("archive {seq}: no summary JSON: {error}"))
-            };
+            let rejected =
+                |error| Failure::Rejected(format!("archive {seq}: no summary JSON: {error}"));
             let summary: Snapshot = serde_json::from_slice(bytes).map_err(rejected)?;
             let said: SummaryNotes = serde_json::from_slice(bytes).map_err(rejected)?;
             notes.extend(said.notes);
@@ -2488,6 +2487,20 @@ mod tests {
         assert_eq!(host.taken(), 1);
         assert!(host.add(&archives).is_some(), "{:?}", host.note());
         assert_eq!(host.taken(), 2);
+    }
+
+    /// A file whose lines the summary in the VM does not know: the check warns of it.
+    #[test]
+    fn a_note_of_the_v8_summary_is_a_part_that_is_lost() {
+        let work = tempfile::tempdir().unwrap();
+        let mut host = HostCoverage::new(Tool::V8, work.path(), &work.path().join("host")).unwrap();
+        let first = br#"{"last": {"a.ts": [1]}, "total": {}, "notes": ["b.ts: no map"]}"#;
+        let snapshot = host.add(&[archive(1, first)]).unwrap();
+        assert_eq!(snapshot.last["a.ts"], [1]);
+        assert_eq!(host.lost(), Some("b.ts: no map"));
+        host.add(&[archive(2, br#"{"last": {}, "total": {}}"#)])
+            .unwrap();
+        assert_eq!(host.lost(), None);
     }
 
     #[test]
