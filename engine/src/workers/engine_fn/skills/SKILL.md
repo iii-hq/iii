@@ -92,6 +92,39 @@ iii call -n <compose-namespace> compose::add worker=<worker>
 
 **3. Build a worker.** Only when steps 1 and 2 both come up empty. Author it with the SDK (below), then deploy it. Discover the deployment/runtime surface the same way as any other capability — `directory::registry::workers::list` / `::info` and its skill — rather than assuming a worker name. Add local code as a `path://` container in `worker-compose.yaml`; relative paths resolve on the Compose daemon host.
 
+A local worker is a folder with your code and an `iii.worker.yaml`. Each link is a README with a full example:
+
+| SDK | Set up once, in the worker's folder | Connect, then register | `scripts.build` | `scripts.start` |
+|---|---|---|---|---|
+| [Node](https://github.com/iii-hq/iii/blob/main/sdk/packages/node/iii/README.md) | `npm init -y && npm install iii-sdk` | `registerWorker()`, `iii.registerFunction(id, handler)` | `npm install` | `node worker.mjs` |
+| [Python](https://github.com/iii-hq/iii/blob/main/sdk/packages/python/iii/README.md), `python3` 3.10+ | none: the build does it | `register_worker()`, `iii.register_function(id, handler)` | `python3 -m venv .venv && .venv/bin/pip install iii-sdk` | `.venv/bin/python worker.py` |
+| [Rust](https://github.com/iii-hq/iii/blob/main/sdk/packages/rust/iii/README.md) | `cargo init && cargo add iii-sdk serde_json tokio -F tokio/full` | `register_worker_from_env(InitOptions::default())`, `iii.register_function(id, RegisterFunction::new_async(handler))` | `cargo build` | `cargo run` |
+| [Go](https://github.com/iii-hq/iii/blob/main/sdk/packages/go/iii/README.md) 1.26+ | `go mod init worker && go get github.com/iii-hq/iii/sdk/packages/go/iii` | `iii.RegisterWorker("")`, `client.RegisterFunction(id, handler)` | `go build -o worker .` | `./worker` |
+
+`iii.worker.yaml`:
+
+```yaml
+name: greeter
+scripts:
+  start: node worker.mjs
+```
+
+`worker-compose.yaml`, where the build runs before the first start:
+
+```yaml
+containers:
+  greeter:
+    worker: path://./workers/greeter
+    scripts:
+      build: npm install
+```
+
+- On the host, Compose ignores the manifest's `scripts.install`; use the container's `scripts.build`.
+- Compose sets `III_URL` and these connect calls read it: pass no address, even where an example does.
+- In Rust and Go, block at the end of `main`, or the worker exits.
+- After the project's first start, `compose::up` ignores hand edits to its file. Call `compose::add` with `{ workers: [{ worker: './workers/greeter', scripts: { build: 'npm install' } }] }` instead: it writes and starts the container, and unchanged workers keep running.
+- After a code change, run `compose::build` with `worker=greeter`, wait for it to finish, then `compose::restart` it: a restart never rebuilds.
+
 > Discover in order. Don't jump to a worker you remember; the registry may hold a better fit, and the right surface is whatever the live engine and registry report — not training-data recall.
 
 ## The TypeScript SDK in brief
