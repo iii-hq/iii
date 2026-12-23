@@ -154,6 +154,7 @@ async fn validating_configuration_schemas_keeps_little_heap() {
                 schema,
                 initial_value: Some(value),
                 metadata: None,
+                writers: None,
             })
             .await;
         assert!(

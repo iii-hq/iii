@@ -31,6 +31,12 @@ pub struct ConfigurationEntry {
     /// Optional caller-supplied metadata (owner team, change ticket, etc.).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
+    /// The workers that may write this entry: a worker name for the default
+    /// namespace, `namespace/name` for another. While set, `register`,
+    /// `ensure`, `set` and `migrate` refuse any other worker. Absent: any
+    /// caller may write it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writers: Option<Vec<String>>,
 }
 
 /// Subset of a [`ConfigurationEntry`] returned from `list` / `schema` —
@@ -43,6 +49,9 @@ pub struct ConfigurationSchemaView {
     pub schema: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<Value>,
+    /// The workers that may write the entry, when it names them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writers: Option<Vec<String>>,
 }
 
 impl From<&ConfigurationEntry> for ConfigurationSchemaView {
@@ -53,6 +62,7 @@ impl From<&ConfigurationEntry> for ConfigurationSchemaView {
             description: entry.description.clone(),
             schema: entry.schema.clone(),
             metadata: entry.metadata.clone(),
+            writers: entry.writers.clone(),
         }
     }
 }
@@ -97,6 +107,12 @@ pub struct ConfigurationRegisterInput {
     pub initial_value: Option<Value>,
     /// Optional opaque metadata stored alongside the entry.
     pub metadata: Option<Value>,
+    /// The workers that may write this entry, set when this call creates it:
+    /// worker names, `namespace/name` outside the default namespace, and
+    /// `self` for the caller. Omitted: an existing entry keeps its list. A
+    /// list sent for an existing entry that has none is ignored.
+    #[serde(default)]
+    pub writers: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -119,6 +135,12 @@ pub struct ConfigurationEnsureInput {
     pub initial_value: Option<Value>,
     /// Optional opaque metadata stored alongside the entry.
     pub metadata: Option<Value>,
+    /// The workers that may write this entry, set when this call creates it:
+    /// worker names, `namespace/name` outside the default namespace, and
+    /// `self` for the caller. Omitted: an existing entry keeps its list. A
+    /// list sent for an existing entry that has none is ignored.
+    #[serde(default)]
+    pub writers: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -240,6 +262,7 @@ mod tests {
             schema: json!({ "type": "object" }),
             value: json!({ "port": 3112 }),
             metadata: None,
+            writers: None,
         };
         let view = ConfigurationSchemaView::from(&entry);
         let serialized = serde_json::to_value(view).unwrap();

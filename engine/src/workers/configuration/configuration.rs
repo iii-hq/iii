@@ -24,7 +24,7 @@ use crate::{
             adapters::{ConfigurationAdapter, ExternalChange, RegisterKind},
             config::ConfigurationModuleConfig,
             store::{
-                ConfigurationStore, ExternalApply, StoreError, expand_value,
+                ConfigurationStore, ExternalApply, Registration, StoreError, expand_value,
                 validate_against_schema,
             },
             structs::{
@@ -35,6 +35,7 @@ use crate::{
                 ConfigurationSchemaInput, ConfigurationSchemaView, ConfigurationSetInput,
                 ConfigurationSetResult, MigrateAction,
             },
+            writers::WriteCaller,
         },
         traits::{AdapterFactory, ConfigurableWorker, Worker},
     },
@@ -169,6 +170,11 @@ impl ConfigurableWorker for ConfigurationWorker {
 }
 
 impl ConfigurationWorker {
+    /// The caller of the running write, for its entry's `writers`.
+    fn write_caller(&self) -> WriteCaller {
+        WriteCaller::current(&self.engine.worker_registry)
+    }
+
     /// Construct a worker with explicit pieces — used by tests so they don't
     /// have to round-trip through `create_with_adapters`. Exposed publicly
     /// (with `#[doc(hidden)]`) so integration tests in `engine/tests/` can
@@ -311,6 +317,9 @@ fn store_error_to_failure(err: StoreError) -> ErrorBody {
         StoreError::InvalidId(_) => "INVALID_ID",
         StoreError::SchemaInvalid(_) => "SCHEMA_INVALID",
         StoreError::SchemaUnavailable(_) => "SCHEMA_UNAVAILABLE",
+        StoreError::NotAWriter { .. } => "NOT_A_WRITER",
+        StoreError::InvalidWriters(_) => "INVALID_WRITERS",
+        StoreError::WritersMismatch { .. } => "WRITERS_MISMATCH",
         StoreError::Adapter(_) => "ADAPTER_ERROR",
     };
     ErrorBody {
@@ -335,7 +344,7 @@ impl ConfigurationWorker {
 
     #[function(
         id = "configuration::migrate",
-        description = "Move an exact legacy configuration id at the authority, replacing the destination with the source and archiving the source as .yaml.bak. Active memory follows a successful move without being persisted. An absent persisted source leaves the destination unchanged and retires orphan source memory. The response contains the persisted entry. Stop consumers before migrating."
+        description = "Move an exact legacy configuration id at the authority, replacing the destination with the source and archiving the source as .yaml.bak. Active memory follows a successful move without being persisted. An absent persisted source leaves the destination unchanged and retires orphan source memory. The response contains the persisted entry. Stop consumers before migrating. The caller must be a writer of each entry that names writers (NOT_A_WRITER). The destination takes the source's writers. Adding or removing writers on an existing destination is refused (WRITERS_MISMATCH for accepted entries, ADAPTER_ERROR for a conflict detected on disk)."
     )]
     pub async fn migrate_fn(
         &self,
@@ -343,7 +352,7 @@ impl ConfigurationWorker {
     ) -> FunctionResult<ConfigurationMigrateResult, ErrorBody> {
         let outcome = match self
             .store
-            .migrate_with_active(&input.from_id, &input.to_id)
+            .migrate_with_active(&self.write_caller(), &input.from_id, &input.to_id)
             .await
         {
             Ok(outcome) => outcome,
@@ -366,7 +375,7 @@ impl ConfigurationWorker {
 
     #[function(
         id = "configuration::register",
-        description = "Register a configuration id with a name, description, and JSON Schema. Idempotent — re-registering replaces metadata and (when initial_value is provided) the value. Validates initial_value against the schema."
+        description = "Register a configuration id with a name, description, and JSON Schema. Idempotent — re-registering replaces metadata and (when initial_value is provided) the value. Validates initial_value against the schema. writers, on the call that creates the entry, names the workers that may write it (self for the caller); an entry with writers refuses other callers (NOT_A_WRITER)."
     )]
     /// Apply explicit legacy registration semantics and notify subscribers after the store commits.
     pub async fn register_fn(
@@ -375,13 +384,17 @@ impl ConfigurationWorker {
     ) -> FunctionResult<ConfigurationEntry, ErrorBody> {
         let outcome = match self
             .store
-            .register(
-                input.id,
-                input.name,
-                input.description,
-                input.schema,
-                input.initial_value,
-                input.metadata,
+            .register_by(
+                &self.write_caller(),
+                Registration {
+                    id: input.id,
+                    name: input.name,
+                    description: input.description,
+                    schema: input.schema,
+                    value: input.initial_value,
+                    metadata: input.metadata,
+                    writers: input.writers,
+                },
             )
             .await
         {
@@ -403,7 +416,7 @@ impl ConfigurationWorker {
 
     #[function(
         id = "configuration::ensure",
-        description = "Atomically ensure a configuration id exists with a schema, name, description, and metadata, seeding initial_value ONLY when no non-null value is stored yet. An existing non-null value (including false, 0, or empty string) is preserved verbatim and the candidate seed is ignored (and not validated). Unlike configuration::register, ensure never overwrites a stored value, so it is the race-free way for one or many workers to seed a default. Fires configuration:registered on first creation or configuration:updated when an existing entry is refreshed."
+        description = "Atomically ensure a configuration id exists with a schema, name, description, and metadata, seeding initial_value ONLY when no non-null value is stored yet. An existing non-null value (including false, 0, or empty string) is preserved verbatim and the candidate seed is ignored (and not validated). Unlike configuration::register, ensure never overwrites a stored value, so it is the race-free way for one or many workers to seed a default. Fires configuration:registered on first creation or configuration:updated when an existing entry is refreshed. writers, on the call that creates the entry, names the workers that may write it (self for the caller); an entry with writers refuses other callers (NOT_A_WRITER)."
     )]
     /// Initialize conditionally at the authoritative store and emit only locally owned events.
     pub async fn ensure_fn(
@@ -412,13 +425,17 @@ impl ConfigurationWorker {
     ) -> FunctionResult<ConfigurationEnsureResult, ErrorBody> {
         let outcome = match self
             .store
-            .ensure(
-                input.id,
-                input.name,
-                input.description,
-                input.schema,
-                input.initial_value,
-                input.metadata,
+            .ensure_by(
+                &self.write_caller(),
+                Registration {
+                    id: input.id,
+                    name: input.name,
+                    description: input.description,
+                    schema: input.schema,
+                    value: input.initial_value,
+                    metadata: input.metadata,
+                    writers: input.writers,
+                },
             )
             .await
         {
@@ -449,16 +466,19 @@ impl ConfigurationWorker {
 
     #[function(
         id = "configuration::set",
-        description = "Replace the active configuration and notify consumers. flush=true (default) validates and persists the complete value for a registered id. flush=false updates memory only and may precede registration; validation uses the schema when available. No automatic later flush."
+        description = "Replace the active configuration and notify consumers. flush=true (default) validates and persists the complete value for a registered id. flush=false updates memory only and may precede registration; validation uses the schema when available. No automatic later flush. An entry with writers refuses callers it does not name, flush=false included (NOT_A_WRITER)."
     )]
     pub async fn set_fn(
         &self,
         input: ConfigurationSetInput,
     ) -> FunctionResult<ConfigurationSetResult, ErrorBody> {
+        let caller = self.write_caller();
         let result = if input.flush {
-            self.store.set(&input.id, input.value).await
+            self.store.set_by(&caller, &input.id, input.value).await
         } else {
-            self.store.set_memory(&input.id, input.value).await
+            self.store
+                .set_memory_by(&caller, &input.id, input.value)
+                .await
         };
         let outcome = match result {
             Ok(o) => o,
@@ -615,6 +635,7 @@ mod tests {
             schema: schema_object_required_port(),
             initial_value: initial,
             metadata: None,
+            writers: None,
         }
     }
 
@@ -913,6 +934,7 @@ mod tests {
                 schema: schema_object_required_port(),
                 initial_value: Some(json!({"port": 3112})),
                 metadata: None,
+                writers: None,
             })
             .await;
         match worker
@@ -1004,6 +1026,7 @@ mod tests {
                 schema: Value::Null,
                 initial_value: None,
                 metadata: None,
+                writers: None,
             })
             .await;
         let result = worker
@@ -1127,6 +1150,7 @@ mod tests {
             schema: schema_object_required_port(),
             value: json!({ "port": "${CFG_GET_BADPORT:notaport}" }),
             metadata: None,
+            writers: None,
         };
         // The watcher updates the adapter's authoritative state before surfacing
         // the change; mirror that so `apply_external` reconciles against it.
@@ -1169,6 +1193,7 @@ mod tests {
             schema: schema_object_required_port(),
             value: json!({ "port": "${CFG_GET_REQUIRED}" }),
             metadata: None,
+            writers: None,
         };
         // The watcher updates the adapter's authoritative state before surfacing
         // the change; mirror that so `apply_external` reconciles against it.
@@ -1207,6 +1232,7 @@ mod tests {
                 schema: schema_object_required_port(),
                 value,
                 metadata: None,
+                writers: None,
             },
         }
     }
@@ -1295,6 +1321,7 @@ mod tests {
             schema: Value::Null,
             value: json!({ "port": "anything" }),
             metadata: None,
+            writers: None,
         };
         // The watcher creates the adapter entry before surfacing the change, so
         // `apply_external` reconciles against an adapter that already holds it.
@@ -1458,6 +1485,7 @@ mod tests {
                 schema: schema_object_required_port(),
                 initial_value: Some(json!({ "port": 3112 })),
                 metadata: None,
+                writers: None,
             })
             .await;
         match result {
@@ -1485,6 +1513,7 @@ mod tests {
                 schema: schema_object_required_port(),
                 initial_value: Some(json!({ "port": 9999 })),
                 metadata: None,
+                writers: None,
             })
             .await;
         match result {
@@ -1511,6 +1540,7 @@ mod tests {
                 schema: schema_object_required_port(),
                 initial_value: Some(json!({ "port": "nope" })),
                 metadata: None,
+                writers: None,
             })
             .await;
         match result {

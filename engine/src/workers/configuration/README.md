@@ -51,7 +51,7 @@ config:
 
 The default location was previously `./data/configuration`. When running on the default `./config`, the adapter performs a one-time soft migration on boot: every `<id>.yaml` still in `./data/configuration` is moved across (logged at INFO). If a file with the same name already exists in `./config`, that file is **skipped with a WARNING** and the legacy copy is left untouched for you to reconcile. An explicit `directory:` override disables the migration.
 
-External writes / edits / removals to the watched directory are debounced (500 ms) and replayed as `configuration:registered`, `configuration:updated`, or `configuration:deleted` events through the same fan-out as SDK calls. A hand-edit that fails schema validation (after `${VAR}` expansion) is **rejected with a WARNING** — the previous good value is kept rather than loaded.
+External writes / edits / removals to the watched directory are debounced (500 ms) and replayed as `configuration:registered`, `configuration:updated`, or `configuration:deleted` events through the same fan-out as SDK calls. If a queued edit fails schema validation after `${VAR}` expansion, the engine logs a warning and skips it. When two edits are queued, applying the first can install the adapter's current entry, including the second edit's value and writers.
 
 ### bridge
 
@@ -71,15 +71,43 @@ The `bridge` adapter cannot delete configurations on the remote engine; delete t
 
 `configuration::ensure` over the `bridge` is forwarded to the remote engine's own `configuration::ensure` — the original seed candidate is sent to the remote and the seed-vs-preserve decision is made at the authoritative engine, so a stale local cache can never overwrite an operator value on the remote engine. If the remote engine does not expose `configuration::ensure` (an older engine), the call fails closed with `ADAPTER_ERROR`; the bridge deliberately does **not** fall back to a legacy `configuration::register`, which would risk overwriting remote state.
 
+## Writers
+
+An optional `writers` list names the workers that may write an entry. The engine compares the caller's registered namespace and name separately. A bare name means the `default` namespace. The first `/` separates namespace and name. For example, `laptop/billing` names `billing` in `laptop`, while `default/laptop/billing` names `laptop/billing` in `default`. A namespace containing `/` cannot be represented.
+
+```yaml config/billing.yaml
+id: billing
+name: Billing
+description: Billing settings
+value:
+  currency: EUR
+writers:
+  - billing
+  - laptop/billing
+```
+
+While an entry has `writers`, `configuration::register`, `configuration::ensure`, `configuration::set` (`flush: false` included) and `configuration::migrate` refuse a caller it does not name with `NOT_A_WRITER`. The check uses the caller of the current invocation. Calls without a recorded caller count as engine calls and are always allowed. This includes `EngineTrait::call`, even inside another operation. A recorded caller without a leased worker name, including a CLI name, is never a writer. An entry without `writers` takes every caller. An empty list lets no worker write it.
+
+- **Setting them.** The call that creates an entry (`register` or `ensure`) sets its `writers`. In a call, `self` stands for the calling worker. The engine stores a qualified name outside `default`, and also in `default` when the name contains `/` or is literally `self` (`default/self`). A bare `self` in a file names no worker.
+- **Startup overrides.** A new list applies to subsequent writes. When `register` or `ensure` creates an entry, it keeps any earlier memory-only override active and stores the base value separately. To cover startup overrides, define the list in the entry's file before startup.
+- **Changing them.** A later `register` or `ensure` that omits `writers` keeps the list. One that sends a list replaces it, and only a caller already in it may send one. If an existing entry has no list, the engine ignores a supplied list without validating it and logs a warning. An entry exists when the store holds it, a file is named for its id, or the watcher has scanned a file under another name that declares that id. Such a file added after startup counts once the watcher has scanned it. Add `writers` to the file to restrict that entry.
+- **Malformed lists.** At startup and on file edits, the file adapter logs a warning naming the entry and loads `writers: []` if the field is present but is not a list of strings. For example, `writers: billing` allows no worker. Use `writers: [billing]` to allow that worker.
+- **File edits.** A file edit's `writers` take effect when the store adopts the entry. This usually happens through the watcher. With a registered schema, the watcher checks the value even when only the list changed and skips an invalid edit. After a file read or publication error during migration, the store refreshes both entries from the file adapter. That can apply a scanned value and its writers before the watcher processes the edit. Check `configuration::schema` to see the accepted list. A save preserves pending list edits on disk. After a persistent `set` corrects a rejected value, the watcher checks the saved list again. A conflicting replacement or a malformed list on disk makes the save fail with `ADAPTER_ERROR`, and so does an existing file the adapter cannot read or parse: fix or remove that file, then save again. Avoid editing the file during a save.
+- **`migrate`.** The caller must be a writer of each of the two entries that has `writers`. The destination takes the source's list. If both entries are in the store, a move that would add or remove `writers` on the destination returns `WRITERS_MISMATCH`.
+- **Pending edits.** The store checks the caller (`NOT_A_WRITER`) and migration compatibility (`WRITERS_MISMATCH`) first. Once both checks pass, the file adapter compares `writers` on disk with the accepted lists. If either list differs, even for the same ID or a missing source, the adapter refuses the migration. When both files exist, it also checks that both have `writers` or both omit it, even if the store has yet to accept one file. Either refusal returns `ADAPTER_ERROR` without moving files or refreshing the store. Changes to values, metadata or schemas alone do not block migration.
+- **Legacy files.** A source file can already contain the destination ID. If there is no separate source entry, the legacy file keeps priority only if its writer list matches the accepted destination list, including when both lists are absent.
+
+`configuration::list` and `configuration::schema` show an entry's `writers` when it has them. With the `bridge` adapter, `register` and `ensure` discard a supplied list without validating it and log one warning per call, even when the local mirror is empty. The mirror keeps no list. Set `writers` on the engine that stores the entry. It checks forwarded calls and the bridge returns a refusal as `ADAPTER_ERROR` with the authority's message. Memory-only writes on the delegated engine stay local. The remote list does not apply to them.
+
 ## Functions
 
 ### `configuration::register`
 
 Declare a configuration id with a JSON Schema, name, description, and optional initial value. Idempotent — re-registering replaces the schema, name, description, and metadata; the stored value is kept unless `initial_value` is supplied. Validates `initial_value` against `schema` before persisting. Fires `configuration:registered` on first registration or `configuration:updated` on subsequent calls.
 
-Parameters: `id` (string), `name` (string), `description` (string), `schema` (object — JSON Schema), `initial_value` (any, optional), `metadata` (any, optional)
+Parameters: `id` (string), `name` (string), `description` (string), `schema` (object — JSON Schema), `initial_value` (any, optional), `metadata` (any, optional), `writers` (array of strings, optional; see [Writers](#writers))
 
-Returns: the stored entry `{ id, name, description, schema, value, metadata }`. Templates inside `value` are stored verbatim; expansion happens on read.
+Returns: the stored entry `{ id, name, description, schema, value, metadata, writers }` (`writers` only when set). Templates inside `value` are stored verbatim; expansion happens on read.
 
 ### `configuration::ensure`
 
@@ -87,9 +115,9 @@ Atomically ensure an id exists with a schema, name, description, and metadata, s
 
 `register`, `ensure`, `set`, and `delete` are linearized per store (one engine process — the `fs` adapter's on-disk store), so with the `fs` adapter a seed can never clobber a concurrent `set` and two racing seeds resolve to a single winner without a lost write. This lock guards the LOCAL store only: with the `bridge` adapter the authoritative store is the remote engine and its own linearization applies (the local cache is a best-effort mirror), so `configuration::ensure` is decided remotely (see the `bridge` adapter above), never against the local cache. External direct edits to an `fs` file are surfaced by the directory watcher and reconciled into the in-memory cache against the adapter's CURRENT authoritative state under the write path's lock — a watcher event is a hint, not a trusted snapshot. The event is captured and queued before it is applied, so a newer local `register`/`ensure`/`set`/`delete` can commit in between; the reconcile re-reads the adapter and adopts its current value, so a stale event never reverts an internal write and a stale delete never drops a locally recreated entry (a failed authoritative read keeps the last-known cache rather than deleting). This matters because the watcher echo-suppresses a superseded edit, so no later corrective event would repair a cache a trusted-verbatim snapshot had reverted. Genuine concurrent external edits remain last-writer-wins. The `bridge` adapter's authority is the remote engine's ordered event stream, so its relayed events are applied directly, without a reconciling round-trip. Fan-out happens after each mutation commits, is suppressed for an external event a newer local mutation superseded, and is not strictly ordered across concurrent callers.
 
-Parameters: `id` (string), `name` (string), `description` (string), `schema` (object — JSON Schema), `initial_value` (any, optional — the seed candidate), `metadata` (any, optional)
+Parameters: `id` (string), `name` (string), `description` (string), `schema` (object — JSON Schema), `initial_value` (any, optional — the seed candidate), `metadata` (any, optional), `writers` (array of strings, optional; see [Writers](#writers))
 
-Returns: `action` (one of `seeded`, `preserved`, `registered`) and `entry` (the stored `{ id, name, description, schema, value, metadata }`). `seeded` means the candidate was installed; `preserved` means an existing value was kept; `registered` means the entry was created or refreshed with a null value because no seed was supplied.
+Returns: `action` (one of `seeded`, `preserved`, `registered`) and `entry` (the stored `{ id, name, description, schema, value, metadata, writers }`, `writers` only when set). `seeded` means the candidate was installed; `preserved` means an existing value was kept; `registered` means the entry was created or refreshed with a null value because no seed was supplied.
 
 ### `configuration::set`
 
@@ -111,7 +139,7 @@ Returns: `id` (string), `value` (any). When `raw` is `false`, `${VAR:default}` p
 
 Enumerate every registered configuration. Never returns the stored value — pair with `configuration::get` once you have the id you want.
 
-Returns: `configurations` (array of `{ id, name, description, schema, metadata }`), sorted lexicographically by `id`.
+Returns: `configurations` (array of `{ id, name, description, schema, metadata, writers }`, `writers` only when set), sorted lexicographically by `id`.
 
 ### `configuration::schema`
 
@@ -119,7 +147,7 @@ Read the schema, name, description, and metadata for one id without exposing the
 
 Parameters: `id` (string)
 
-Returns: `id` (string), `name` (string), `description` (string), `schema` (object), `metadata` (any, optional)
+Returns: `id` (string), `name` (string), `description` (string), `schema` (object), `metadata` (any, optional), `writers` (array of strings, optional)
 
 ### Error Codes
 
@@ -130,7 +158,10 @@ Returns: `id` (string), `name` (string), `description` (string), `schema` (objec
 | `SCHEMA_INVALID` | The supplied value does not satisfy the registered JSON Schema. The error message lists each violation. |
 | `SCHEMA_UNAVAILABLE` | `set` was called for an id whose schema is not yet known — the owning worker has not registered it this session. The `fs` adapter does not persist the schema, so it is absent until a worker re-registers after boot. |
 | `NOT_FOUND` | `get` or `schema` was called against an id that is not registered. |
-| `ADAPTER_ERROR` | The adapter failed to persist the change (disk error, bridge unreachable, etc.). |
+| `NOT_A_WRITER` | The entry names its writers and the caller is not one of them. The message names the entry. |
+| `INVALID_WRITERS` | A writer has an empty namespace or name, or `self` has no representable leased worker name. |
+| `WRITERS_MISMATCH` | The accepted entries show that the move would add or remove `writers` on the destination. |
+| `ADAPTER_ERROR` | The adapter refused a conflicting file edit or could not complete the operation. A migration can report a cleanup failure after publishing its destination. |
 
 ## Engine-hosted source: `configuration::on-updated`
 

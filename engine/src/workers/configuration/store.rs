@@ -22,12 +22,13 @@ use tokio::sync::{Mutex as TokioMutex, RwLock};
 
 use crate::workers::configuration::adapters::{
     AdapterEnsureOutcome, ConfigurationAdapter, EnsureCandidate, EnsureSupport, ExternalChange,
-    RegisterKind, RegisterOutcome, SetOutcome,
+    PendingWriterChange, RegisterKind, RegisterOutcome, SetOutcome,
 };
 use crate::workers::configuration::structs::{
     ConfigurationEntry, ConfigurationMigrateResult, ConfigurationSchemaView, EnsureAction,
     MigrateAction,
 };
+use crate::workers::configuration::writers::WriteCaller;
 
 /// Regex matching a single `${VAR}` / `${VAR:default}` reference. The class
 /// `[^}:]+` / `[^}]*` mirrors `EngineConfig::expand_env_vars`
@@ -166,11 +167,39 @@ pub enum StoreError {
         "configuration '{0}' has no schema available yet; the owning worker must register before values can be set"
     )]
     SchemaUnavailable(String),
+    #[error(
+        "configuration '{id}' names the workers that may write it, and {caller} is not one of them"
+    )]
+    NotAWriter { id: String, caller: String },
+    #[error("invalid writers: {0}")]
+    InvalidWriters(String),
+    #[error(
+        "migrating '{from}' to '{to}' would {change} `writers` on '{to}'; give both entries `writers` in their files, or neither"
+    )]
+    WritersMismatch {
+        from: String,
+        to: String,
+        change: &'static str,
+    },
     #[error(transparent)]
     Adapter(#[from] anyhow::Error),
 }
 
-/// Outcome of [`ConfigurationStore::ensure`]. `action` reports what happened to
+/// What a `register` or `ensure` sends for one entry.
+#[derive(Debug, Clone)]
+pub struct Registration {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub schema: Value,
+    /// `register`'s `initial_value` or `ensure`'s seed candidate.
+    pub value: Option<Value>,
+    pub metadata: Option<Value>,
+    /// The `writers` the call sent, `self` not yet replaced.
+    pub writers: Option<Vec<String>>,
+}
+
+/// Outcome of [`ConfigurationStore::ensure_by`]. `action` reports what happened to
 /// the stored value. `register_kind` is `Some` when THIS store owns the event
 /// fan-out (a `Local` adapter, e.g. `fs`): it mirrors the created-vs-replaced
 /// signal so the worker picks the right `configuration:*` event. It is `None`
@@ -260,8 +289,17 @@ impl ConfigurationStore {
         Ok(())
     }
 
-    /// Refresh schema and metadata, preserving the current value unless an explicit
-    /// initial value requests replacement. Serialize storage and cache mutations.
+    fn discard_delegated_writers(id: &str, writers: Option<Vec<String>>) {
+        if writers.is_some() {
+            tracing::warn!(
+                configuration_id = %id,
+                "This configuration adapter does not forward `writers`; set them where the entry is stored"
+            );
+        }
+    }
+
+    /// Test shorthand: [`Self::register_by`] as engine code, sending no `writers`.
+    #[cfg(test)]
     pub async fn register(
         &self,
         id: String,
@@ -271,6 +309,38 @@ impl ConfigurationStore {
         initial_value: Option<Value>,
         metadata: Option<Value>,
     ) -> Result<RegisterOutcome, StoreError> {
+        self.register_by(
+            &WriteCaller::Engine,
+            Registration {
+                id,
+                name,
+                description,
+                schema,
+                value: initial_value,
+                metadata,
+                writers: None,
+            },
+        )
+        .await
+    }
+
+    /// Refresh schema and metadata, preserving the current value unless an explicit
+    /// initial value requests replacement. Serialize storage and cache mutations.
+    /// An entry with `writers` refuses a caller not in them.
+    pub async fn register_by(
+        &self,
+        caller: &WriteCaller,
+        registration: Registration,
+    ) -> Result<RegisterOutcome, StoreError> {
+        let Registration {
+            id,
+            name,
+            description,
+            schema,
+            value: initial_value,
+            metadata,
+            writers,
+        } = registration;
         Self::validate_id(&id)?;
 
         // Linearize with every other mutation on this store: hold the write
@@ -284,6 +354,13 @@ impl ConfigurationStore {
         // Existing entries keep their value unless `initial_value` is supplied.
         // New entries default to `Value::Null`.
         let prior = self.entries.read().await.get(&id).cloned();
+        let writers = match self.adapter.ensure_support() {
+            EnsureSupport::Local => caller.writers_after(&id, prior.as_ref(), writers)?,
+            EnsureSupport::Delegated => {
+                Self::discard_delegated_writers(&id, writers);
+                None
+            }
+        };
         let (value, validate) = match (initial_value, prior.as_ref()) {
             // A caller-supplied value is always validated against the schema.
             (Some(v), _) => (v, true),
@@ -322,13 +399,47 @@ impl ConfigurationStore {
             schema,
             value,
             metadata,
+            writers,
         };
-        let outcome = self.adapter.register(entry.clone()).await?;
+        let outcome = self
+            .adapter
+            .register_from(
+                entry,
+                prior.as_ref().and_then(|p| p.writers.as_deref()),
+                caller,
+            )
+            .await?;
         self.entries.write().await.insert(id, outcome.entry.clone());
         Ok(outcome)
     }
 
-    /// Idempotent seed-if-absent. Unlike [`register`], which overwrites the
+    /// Test shorthand: [`Self::ensure_by`] as engine code, sending no `writers`.
+    #[cfg(test)]
+    pub async fn ensure(
+        &self,
+        id: String,
+        name: String,
+        description: String,
+        schema: Value,
+        candidate: Option<Value>,
+        metadata: Option<Value>,
+    ) -> Result<EnsureOutcome, StoreError> {
+        self.ensure_by(
+            &WriteCaller::Engine,
+            Registration {
+                id,
+                name,
+                description,
+                schema,
+                value: candidate,
+                metadata,
+                writers: None,
+            },
+        )
+        .await
+    }
+
+    /// Idempotent seed-if-absent. Unlike [`register_by`], which overwrites the
     /// stored value whenever `initial_value` is supplied, `ensure` writes the
     /// `candidate` seed ONLY when there is no non-null value stored yet. A value
     /// that already exists (including `false`, `0`, or `""` — these are real
@@ -348,27 +459,20 @@ impl ConfigurationStore {
     ///   The store never decides against a possibly stale local cache and never
     ///   falls back to a legacy register.
     ///
+    /// An entry with `writers` refuses a caller not in them.
+    ///
+    /// [`register_by`]: ConfigurationStore::register_by
     /// [`ensure_local`]: ConfigurationStore::ensure_local
     /// [`ensure_delegated`]: ConfigurationStore::ensure_delegated
-    pub async fn ensure(
+    pub async fn ensure_by(
         &self,
-        id: String,
-        name: String,
-        description: String,
-        schema: Value,
-        candidate: Option<Value>,
-        metadata: Option<Value>,
+        caller: &WriteCaller,
+        registration: Registration,
     ) -> Result<EnsureOutcome, StoreError> {
-        Self::validate_id(&id)?;
+        Self::validate_id(&registration.id)?;
         match self.adapter.ensure_support() {
-            EnsureSupport::Local => {
-                self.ensure_local(id, name, description, schema, candidate, metadata)
-                    .await
-            }
-            EnsureSupport::Delegated => {
-                self.ensure_delegated(id, name, description, schema, candidate, metadata)
-                    .await
-            }
+            EnsureSupport::Local => self.ensure_local(caller, registration).await,
+            EnsureSupport::Delegated => self.ensure_delegated(registration).await,
         }
     }
 
@@ -380,16 +484,22 @@ impl ConfigurationStore {
     /// `ensure` racing a `set` never clobbers the newer value.
     async fn ensure_local(
         &self,
-        id: String,
-        name: String,
-        description: String,
-        schema: Value,
-        candidate: Option<Value>,
-        metadata: Option<Value>,
+        caller: &WriteCaller,
+        registration: Registration,
     ) -> Result<EnsureOutcome, StoreError> {
+        let Registration {
+            id,
+            name,
+            description,
+            schema,
+            value: candidate,
+            metadata,
+            writers,
+        } = registration;
         let _write = self.write_lock.lock().await;
 
         let prior = self.entries.read().await.get(&id).cloned();
+        let writers = caller.writers_after(&id, prior.as_ref(), writers)?;
         let has_stored_value = prior.as_ref().is_some_and(|p| !p.value.is_null());
 
         // Decide the value to install and whether it needs validation.
@@ -434,8 +544,16 @@ impl ConfigurationStore {
             schema,
             value,
             metadata,
+            writers,
         };
-        let outcome = self.adapter.register(entry).await?;
+        let outcome = self
+            .adapter
+            .register_from(
+                entry,
+                prior.as_ref().and_then(|p| p.writers.as_deref()),
+                caller,
+            )
+            .await?;
         self.entries.write().await.insert(id, outcome.entry.clone());
 
         Ok(EnsureOutcome {
@@ -457,13 +575,18 @@ impl ConfigurationStore {
     /// fallback to a legacy read-then-register seed.
     async fn ensure_delegated(
         &self,
-        id: String,
-        name: String,
-        description: String,
-        schema: Value,
-        candidate: Option<Value>,
-        metadata: Option<Value>,
+        registration: Registration,
     ) -> Result<EnsureOutcome, StoreError> {
+        let Registration {
+            id,
+            name,
+            description,
+            schema,
+            value: candidate,
+            metadata,
+            writers,
+        } = registration;
+        Self::discard_delegated_writers(&id, writers);
         let _write = self.write_lock.lock().await;
         let outcome: AdapterEnsureOutcome = self
             .adapter
@@ -487,19 +610,32 @@ impl ConfigurationStore {
         })
     }
 
+    /// Test shorthand: [`Self::set_memory_by`] as engine code.
+    #[cfg(test)]
+    pub async fn set_memory(&self, id: &str, value: Value) -> Result<SetOutcome, StoreError> {
+        self.set_memory_by(&WriteCaller::Engine, id, value).await
+    }
+
     /// Replace active memory without writing or scheduling a flush. A worker
     /// may register later; get validates again once its schema is available.
-    pub async fn set_memory(&self, id: &str, value: Value) -> Result<SetOutcome, StoreError> {
+    /// An entry with `writers` refuses a caller not in them.
+    pub async fn set_memory_by(
+        &self,
+        caller: &WriteCaller,
+        id: &str,
+        value: Value,
+    ) -> Result<SetOutcome, StoreError> {
         Self::validate_id(id)?;
         let _write = self.write_lock.lock().await;
-        if let Some(entry) = self.entries.read().await.get(id)
-            && !entry.schema.is_null()
-        {
-            let (applied, missing) = expand_value(&value);
-            if missing.is_empty()
-                && let Err(errs) = validate_against_schema(&applied, &entry.schema)
-            {
-                return Err(StoreError::SchemaInvalid(errs.join("; ")));
+        if let Some(entry) = self.entries.read().await.get(id) {
+            caller.check(entry)?;
+            if !entry.schema.is_null() {
+                let (applied, missing) = expand_value(&value);
+                if missing.is_empty()
+                    && let Err(errs) = validate_against_schema(&applied, &entry.schema)
+                {
+                    return Err(StoreError::SchemaInvalid(errs.join("; ")));
+                }
             }
         }
         let old_value = self.active_entry(id).await.map(|entry| entry.value);
@@ -539,14 +675,27 @@ impl ConfigurationStore {
                     schema: Value::Null,
                     value: Value::Null,
                     metadata: None,
+                    writers: None,
                 })
             }),
         }
     }
 
+    /// Test shorthand: [`Self::set_by`] as engine code.
+    #[cfg(test)]
+    pub async fn set(&self, id: &str, value: Value) -> Result<SetOutcome, StoreError> {
+        self.set_by(&WriteCaller::Engine, id, value).await
+    }
+
     /// Validate the applied value and persist its raw template without losing a
     /// concurrent registration or leaving the cache ahead of failed storage.
-    pub async fn set(&self, id: &str, value: Value) -> Result<SetOutcome, StoreError> {
+    /// An entry with `writers` refuses a caller not in them.
+    pub async fn set_by(
+        &self,
+        caller: &WriteCaller,
+        id: &str,
+        value: Value,
+    ) -> Result<SetOutcome, StoreError> {
         Self::validate_id(id)?;
         let _write = self.write_lock.lock().await;
 
@@ -555,6 +704,7 @@ impl ConfigurationStore {
             Some(e) => e,
             None => return Err(StoreError::NotRegistered(id.to_string())),
         };
+        caller.check(&entry)?;
 
         // No schema cached yet (the owning worker hasn't re-registered this
         // session) — reject rather than validate against a null schema.
@@ -570,7 +720,10 @@ impl ConfigurationStore {
             return Err(StoreError::SchemaInvalid(errs.join("; ")));
         }
 
-        let mut outcome = self.adapter.set(id, value).await?;
+        let mut outcome = self.adapter.set_from(id, value, Some(&entry)).await?;
+        // The adapter may already have scanned an edit still awaiting validation.
+        // A value-only save cannot accept that edit's writers.
+        outcome.entry.writers = entry.writers;
         // Only a successful explicit save supersedes execution-time injection.
         if let Some(active) = self.runtime_values.write().await.remove(id) {
             outcome.old_value = Some(active);
@@ -588,14 +741,21 @@ impl ConfigurationStore {
         from_id: &str,
         to_id: &str,
     ) -> Result<ConfigurationMigrateResult, StoreError> {
-        Ok(self.migrate_with_active(from_id, to_id).await?.persisted)
+        Ok(self
+            .migrate_with_active(&WriteCaller::Engine, from_id, to_id)
+            .await?
+            .persisted)
     }
 
     /// Move persistence and active memory under one mutation lock. Source
     /// priority applies to both, but only the adapter's base reaches disk.
     /// Failed/partial commits retain runtime values for a safe retry.
+    /// `caller` must be a writer of each entry that has `writers`; the
+    /// destination takes the source's, and a move that would add or remove
+    /// them on an existing destination is refused.
     pub async fn migrate_with_active(
         &self,
+        caller: &WriteCaller,
         from_id: &str,
         to_id: &str,
     ) -> Result<MigrateOutcome, StoreError> {
@@ -605,8 +765,12 @@ impl ConfigurationStore {
         // Acquire both guards BEFORE the adapter commit. No cancellation point
         // may separate a successful migration from reconciling its two caches.
         let mut cache = self.entries.write().await;
+        caller.check_migration(cache.get(from_id), cache.get(to_id))?;
         let mut runtime = self.runtime_values.write().await;
-        let result = self.adapter.migrate(from_id, to_id).await;
+        let result = self
+            .adapter
+            .migrate_from(from_id, to_id, cache.get(from_id), cache.get(to_id))
+            .await;
         match &result {
             Ok(outcome) => {
                 if from_id != to_id {
@@ -630,8 +794,10 @@ impl ConfigurationStore {
                     cache.remove(to_id);
                 }
             }
+            // A refused writer edit must not become accepted through reconciliation.
+            Err(error) if error.is::<PendingWriterChange>() => {}
             Err(_) if self.adapter.ensure_support() == EnsureSupport::Local => {
-                // A destination may have committed before source cleanup failed.
+                // The watcher may have scanned an edit even if publication never began.
                 // Reconcile the bases, but preserve both active values until a
                 // retry confirms success. Never guess absence on a read error.
                 for id in [from_id, to_id] {
@@ -1743,12 +1909,13 @@ mod tests {
     }
 
     /// Delegated adapter that RECORDS the candidate the store forwards to
-    /// `ensure` and returns a canned outcome. `register` panics: a delegated
-    /// ensure must NEVER fall back to `register`, so any register call is a bug.
+    /// `ensure` and returns a canned outcome. Only explicit registration tests
+    /// allow `register`, so a fallback in delegated ensure still panics.
     struct RecordingDelegatedAdapter {
         recorded: std::sync::Mutex<Option<EnsureCandidate>>,
         reply: ConfigurationEntry,
         reply_action: EnsureAction,
+        allow_register: bool,
         fail: AtomicBool,
     }
 
@@ -1759,6 +1926,7 @@ mod tests {
                 recorded: std::sync::Mutex::new(None),
                 reply,
                 reply_action,
+                allow_register: false,
                 fail: AtomicBool::new(false),
             })
         }
@@ -1781,9 +1949,19 @@ mod tests {
                 entry: self.reply.clone(),
             })
         }
-        /// Any legacy registration is an unsafe fallback and must fail this fixture immediately.
-        async fn register(&self, _entry: ConfigurationEntry) -> anyhow::Result<RegisterOutcome> {
-            panic!("delegated ensure must never fall back to register");
+        async fn register(&self, entry: ConfigurationEntry) -> anyhow::Result<RegisterOutcome> {
+            assert!(
+                self.allow_register,
+                "delegated ensure must never fall back to register"
+            );
+            assert!(
+                entry.writers.is_none(),
+                "writers must stay at the authority"
+            );
+            Ok(RegisterOutcome {
+                kind: RegisterKind::Replaced,
+                entry,
+            })
         }
         /// Initialization is not allowed to use unconditional set as an alternative write path.
         async fn set(&self, _id: &str, _value: Value) -> anyhow::Result<SetOutcome> {
@@ -1816,7 +1994,76 @@ mod tests {
             schema: any_object_schema(),
             value,
             metadata: None,
+            writers: None,
         }
+    }
+
+    async fn check_delegated_writers(populated: bool) {
+        use std::io::{Read, Seek};
+        for ensure in [false, true] {
+            let mut adapter = RecordingDelegatedAdapter::new(
+                mk_entry("demo", Value::Null),
+                EnsureAction::Registered,
+            );
+            Arc::get_mut(&mut adapter).unwrap().allow_register = !ensure;
+            let store = ConfigurationStore::new(adapter);
+            if populated {
+                store
+                    .apply_external(&ExternalChange::Registered(mk_entry("demo", Value::Null)))
+                    .await;
+            }
+            let mut log = tempfile::tempfile().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(log.try_clone().unwrap())
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            let input = Registration {
+                id: "demo".into(),
+                name: "demo".into(),
+                description: String::new(),
+                schema: any_object_schema(),
+                value: None,
+                metadata: None,
+                writers: Some(vec!["self".into(), "".into()]),
+            };
+            if ensure {
+                store.ensure_by(&WriteCaller::Unnamed, input).await.unwrap();
+            } else {
+                store
+                    .register_by(&WriteCaller::Unnamed, input)
+                    .await
+                    .unwrap();
+            }
+            let base = store.get("demo").await.unwrap();
+            assert!(base.writers.is_none());
+            let local = json!({"port": 4242});
+            store
+                .set_memory_by(&WriteCaller::Unnamed, "demo", local.clone())
+                .await
+                .expect("memory-only update stays on the mirror");
+            assert_eq!(store.get_active("demo").await.unwrap().value, local);
+            assert_eq!(store.get("demo").await.unwrap().value, base.value);
+            log.rewind().unwrap();
+            let mut messages = String::new();
+            log.read_to_string(&mut messages).unwrap();
+            assert_eq!(
+                messages.matches("does not forward `writers`").count(),
+                1,
+                "{messages}"
+            );
+            assert_eq!(messages.matches("WARN").count(), 1, "{messages}");
+        }
+    }
+
+    #[tokio::test]
+    async fn delegated_writers_are_discarded_with_an_empty_mirror() {
+        check_delegated_writers(false).await;
+    }
+
+    #[tokio::test]
+    async fn delegated_writers_are_discarded_with_a_populated_mirror() {
+        check_delegated_writers(true).await;
     }
 
     /// Preserve the remote decision even when the local cache contains a conflicting stale value.

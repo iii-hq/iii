@@ -54,6 +54,11 @@ pub(crate) fn sanitize_worker_text(raw: String) -> Option<String> {
     }
 }
 
+/// CLI names describe commands and do not participate in worker name leases.
+pub(crate) fn leases_worker_name(name: &str) -> bool {
+    !name.starts_with(crate::workers::telemetry::collector::CLI_WORKER_NAME_PREFIX)
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct EmptyInput {}
 
@@ -1575,8 +1580,7 @@ impl EngineFunctionsWorker {
             self.engine.release_worker_names(uuid, Some(&moved));
         }
         if let Some(worker_name) = &worker_name
-            && !worker_name
-                .starts_with(crate::workers::telemetry::collector::CLI_WORKER_NAME_PREFIX)
+            && leases_worker_name(worker_name)
             && let Ok(uuid) = uuid::Uuid::parse_str(&worker_id)
             && let Err(conflict) = self
                 .engine

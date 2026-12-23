@@ -7,7 +7,7 @@
 //! File-system adapter — one YAML file per configuration id.
 //!
 //! Layout: `<directory>/<id>.yaml` holding the entry's id/name/description,
-//! `value`, and optional `metadata`. The JSON Schema is deliberately NOT
+//! `value`, and optional `metadata` and `writers`. The JSON Schema is deliberately NOT
 //! persisted on ordinary writes. Migration retains any available schema for
 //! restart; workers re-register it on every boot. Normally the
 //! disk file stays focused on the value a human edits. The adapter watches the
@@ -28,8 +28,8 @@ use tokio::sync::{Mutex as TokioMutex, RwLock};
 
 use crate::engine::Engine;
 use crate::workers::configuration::adapters::{
-    ConfigurationAdapter, EnsureSupport, ExternalChange, ExternalChangeSender, RegisterKind,
-    RegisterOutcome, SetOutcome,
+    ConfigurationAdapter, EnsureSupport, ExternalChange, ExternalChangeSender, PendingWriterChange,
+    RegisterKind, RegisterOutcome, SetOutcome,
 };
 use crate::workers::configuration::registry::{
     ConfigurationAdapterFuture, ConfigurationAdapterRegistration,
@@ -37,6 +37,7 @@ use crate::workers::configuration::registry::{
 use crate::workers::configuration::structs::{
     ConfigurationEntry, ConfigurationMigrateResult, MigrateAction,
 };
+use crate::workers::configuration::{store::StoreError, writers::WriteCaller};
 
 /// Registered name of the file-backed configuration adapter, and the default
 /// adapter the configuration worker selects when none is configured. Exposed so
@@ -64,6 +65,29 @@ pub struct FsAdapter {
     watcher: TokioMutex<Option<RecommendedWatcher>>,
     #[cfg(test)]
     migration_failure: std::sync::Mutex<Option<&'static str>>,
+}
+
+// Decode only this field as raw YAML. Otherwise null looks like an absent
+// field and YAML numbers and booleans can become worker names.
+#[derive(Default, serde::Deserialize)]
+#[serde(from = "serde_yaml::Value")]
+enum FileWriters {
+    #[default]
+    Absent,
+    List(Vec<String>),
+    Invalid,
+}
+
+impl From<serde_yaml::Value> for FileWriters {
+    fn from(raw: serde_yaml::Value) -> Self {
+        if raw.is_sequence()
+            && let Ok(names) = serde_yaml::from_value(raw)
+        {
+            Self::List(names)
+        } else {
+            Self::Invalid
+        }
+    }
 }
 
 impl FsAdapter {
@@ -215,20 +239,120 @@ impl FsAdapter {
         Ok(entries)
     }
 
+    fn parse_entry(bytes: &[u8]) -> anyhow::Result<ConfigurationEntry> {
+        // Decode the other fields directly from YAML as before. Going through
+        // a YAML Value changes how scalars in string fields are interpreted.
+        #[derive(serde::Deserialize)]
+        struct FileEntry {
+            id: String,
+            name: String,
+            description: String,
+            #[serde(default)]
+            schema: Value,
+            #[serde(default)]
+            value: Value,
+            metadata: Option<Value>,
+            #[serde(default)]
+            writers: FileWriters,
+        }
+        let file: FileEntry = serde_yaml::from_slice(bytes)?;
+        let writers = match file.writers {
+            FileWriters::Absent => None,
+            FileWriters::List(names) => Some(names),
+            FileWriters::Invalid => {
+                tracing::warn!(
+                    id = %file.id,
+                    "Expected a list of strings for writers, treating it as an empty list"
+                );
+                Some(vec![])
+            }
+        };
+        Ok(ConfigurationEntry {
+            id: file.id,
+            name: file.name,
+            description: file.description,
+            schema: file.schema,
+            value: file.value,
+            metadata: file.metadata,
+            writers,
+        })
+    }
+
     async fn read_entry(path: &Path) -> anyhow::Result<ConfigurationEntry> {
         let bytes = tokio::fs::read(path).await?;
-        let entry: ConfigurationEntry = serde_yaml::from_slice(&bytes)
+        let entry = Self::parse_entry(&bytes)
             .map_err(|e| anyhow::anyhow!("failed to parse {}: {}", path.display(), e))?;
+        if entry
+            .writers
+            .iter()
+            .flatten()
+            .any(|writer| writer == crate::workers::configuration::writers::SELF)
+        {
+            tracing::warn!(
+                path = %path.display(),
+                "`self` in a configuration file's `writers` names no worker; write the worker's name"
+            );
+        }
         Ok(entry)
     }
 
+    /// None means there is no file. An existing file can omit `writers`.
+    async fn file_writers(&self, id: &str) -> anyhow::Result<Option<FileWriters>> {
+        #[derive(serde::Deserialize)]
+        struct ExistingFile {
+            #[serde(default)]
+            writers: FileWriters,
+        }
+        match tokio::fs::read(self.entry_path(id)).await {
+            Ok(bytes) => Ok(Some(
+                serde_yaml::from_slice::<ExistingFile>(&bytes)?.writers,
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     async fn write_entry(&self, entry: &ConfigurationEntry) -> anyhow::Result<()> {
+        let disk = self.file_writers(&entry.id).await?;
+        self.write_from(entry, entry.writers.as_deref(), disk).await
+    }
+
+    async fn write_from(
+        &self,
+        entry: &ConfigurationEntry,
+        previous_writers: Option<&[String]>,
+        disk: Option<FileWriters>,
+    ) -> anyhow::Result<()> {
         // schema omitted — see module doc; rebuilt from re-registration.
         let path = self.entry_path(&entry.id);
         let mut doc = serde_yaml::to_value(entry)
             .map_err(|e| anyhow::anyhow!("failed to serialise entry: {}", e))?;
         if let Some(map) = doc.as_mapping_mut() {
             map.remove("schema");
+            // Preserve an operator's edit even before the watcher scans it.
+            // Only the serialized document gets the pending list. Saving
+            // the value leaves the store's accepted writers unchanged.
+            if let Some(disk) = disk {
+                let disk = match disk {
+                    FileWriters::Absent => None,
+                    FileWriters::List(names) => Some(names),
+                    FileWriters::Invalid => {
+                        anyhow::bail!("configuration '{}' has invalid writers on disk", entry.id)
+                    }
+                };
+                if disk.as_deref() != previous_writers && disk != entry.writers {
+                    anyhow::ensure!(
+                        entry.writers.as_deref() == previous_writers,
+                        "configuration '{}' has a conflicting writers edit on disk",
+                        entry.id
+                    );
+                    if let Some(writers) = disk {
+                        map.insert("writers".into(), serde_yaml::to_value(writers)?);
+                    } else {
+                        map.remove("writers");
+                    }
+                }
+            }
         }
         let yaml = serde_yaml::to_string(&doc)
             .map_err(|e| anyhow::anyhow!("failed to serialise entry: {}", e))?;
@@ -255,13 +379,43 @@ impl FsAdapter {
     }
 }
 
+// The fields the watcher can apply. Ordinary saves omit the live schema.
+fn same_document(a: &ConfigurationEntry, b: &ConfigurationEntry) -> bool {
+    a.id == b.id
+        && a.name == b.name
+        && a.description == b.description
+        && a.metadata == b.metadata
+        && a.value == b.value
+        && a.writers == b.writers
+}
+
+struct AcceptedEntries<'a> {
+    source: Option<&'a ConfigurationEntry>,
+    destination: Option<&'a ConfigurationEntry>,
+}
+
+fn check_writers(
+    id: &str,
+    disk: Option<&ConfigurationEntry>,
+    accepted: Option<&ConfigurationEntry>,
+) -> anyhow::Result<()> {
+    fn writers(entry: &ConfigurationEntry) -> Option<&[String]> {
+        entry.writers.as_deref()
+    }
+    anyhow::ensure!(
+        disk.and_then(writers) == accepted.and_then(writers),
+        PendingWriterChange::Edited(id.to_owned())
+    );
+    Ok(())
+}
+
 impl FsAdapter {
     async fn migrate_entry(
         &self,
         from_id: &str,
         to_id: &str,
+        accepted: Option<AcceptedEntries<'_>>,
     ) -> anyhow::Result<ConfigurationMigrateResult> {
-        use std::io::Write;
         let mut cache = self.cache.write().await;
         let source = self.entry_path(from_id);
         let target = self.entry_path(to_id);
@@ -273,7 +427,7 @@ impl FsAdapter {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(e.into()),
             };
-            let mut entry: ConfigurationEntry = serde_yaml::from_slice(&bytes)?;
+            let mut entry = Self::parse_entry(&bytes)?;
             anyhow::ensure!(
                 entry.id == id,
                 "configuration filename/internal id mismatch for '{id}'"
@@ -286,6 +440,9 @@ impl FsAdapter {
             Ok(Some(entry))
         };
         let prior = read(&target, to_id)?;
+        if let Some(accepted) = &accepted {
+            check_writers(to_id, prior.as_ref(), accepted.destination)?;
+        }
         if let Some(entry) = &prior
             && from_id == to_id
         {
@@ -302,6 +459,9 @@ impl FsAdapter {
         let original = match std::fs::read(&source) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(accepted) = &accepted {
+                    check_writers(from_id, None, accepted.source)?;
+                }
                 anyhow::ensure!(
                     !cache.contains_key(from_id),
                     "configuration source disappeared from disk; refusing to discard cached state"
@@ -320,7 +480,7 @@ impl FsAdapter {
             }
             Err(e) => return Err(e.into()),
         };
-        let mut entry: ConfigurationEntry = serde_yaml::from_slice(&original)?;
+        let mut entry = Self::parse_entry(&original)?;
         anyhow::ensure!(
             entry.id == from_id || entry.id == to_id,
             "configuration filename/internal id mismatch for '{from_id}'"
@@ -330,12 +490,57 @@ impl FsAdapter {
         {
             entry.schema = cached.schema.clone();
         }
-        // A partially migrated file may already carry the destination id.
-        // Do not invent a source cache entry with a mismatched internal id.
+        if let Some(accepted) = &accepted {
+            // A legacy source can already name the destination and have no
+            // separate accepted entry. In that case compare with the destination.
+            let expected = if entry.id == to_id && accepted.source.is_none() {
+                accepted.destination
+            } else {
+                accepted.source
+            };
+            check_writers(from_id, Some(&entry), expected)?;
+            // A newly discovered file without writers looks like a missing
+            // entry to check_writers. Check the two files as a pair too.
+            if let Some(target) = &prior {
+                anyhow::ensure!(
+                    entry.writers.is_some() == target.writers.is_some(),
+                    PendingWriterChange::IncompatibleFiles {
+                        from: from_id.to_owned(),
+                        to: to_id.to_owned(),
+                    }
+                );
+            }
+        } else if let Some(target) = &prior {
+            // A direct adapter call has no accepted lists to authorize a replacement.
+            anyhow::ensure!(
+                target.writers == entry.writers,
+                "configuration '{to_id}' has a conflicting writers edit on disk"
+            );
+        }
+        // A legacy source can already carry the destination ID.
         if entry.id == from_id {
             cache.insert(from_id.to_string(), entry.clone());
         }
-        let mut document: serde_yaml::Value = serde_yaml::from_slice(&original)?;
+        let entry = self.publish_destination(to_id, &original, entry)?;
+        cache.insert(to_id.to_string(), entry.clone());
+        self.archive_source(&source, &original).map_err(|err| {
+            anyhow::anyhow!("configuration destination published, source cleanup failed: {err}")
+        })?;
+        cache.remove(from_id);
+        Ok(ConfigurationMigrateResult {
+            action: MigrateAction::Migrated,
+            entry: Some(entry),
+        })
+    }
+
+    fn publish_destination(
+        &self,
+        to_id: &str,
+        original: &[u8],
+        mut entry: ConfigurationEntry,
+    ) -> anyhow::Result<ConfigurationEntry> {
+        use std::io::Write;
+        let mut document: serde_yaml::Value = serde_yaml::from_slice(original)?;
         let map = document
             .as_mapping_mut()
             .ok_or_else(|| anyhow::anyhow!("configuration must be a mapping"))?;
@@ -364,18 +569,21 @@ impl FsAdapter {
             file.sync_all()?;
             #[cfg(test)]
             self.fail_migration_at("publish")?;
-            std::fs::rename(&temporary, &target)?;
+            std::fs::rename(&temporary, self.entry_path(to_id))?;
             Ok(())
         })();
         let _ = std::fs::remove_file(&temporary);
         persist?;
-        cache.insert(to_id.to_string(), entry.clone());
+        Ok(entry)
+    }
+
+    fn archive_source(&self, source: &Path, original: &[u8]) -> anyhow::Result<()> {
         #[cfg(unix)]
         std::fs::File::open(&self.directory)?.sync_all()?;
-        // Once target publication succeeds, any cleanup error leaves TWO valid
-        // copies. Report failure (never first boot) and reconcile both caches.
+        // The destination is already published. Leave the source in place
+        // if it changed or cannot be archived.
         anyhow::ensure!(
-            std::fs::read(&source)? == original,
+            std::fs::read(source)? == original,
             "configuration source changed during migration; both copies retained"
         );
         let backup = source.with_extension("yaml.bak");
@@ -383,7 +591,7 @@ impl FsAdapter {
         self.fail_migration_at("backup")?;
         // Publish the original bytes without replacing any previous backup.
         // An identical backup permits recovery after interrupted cleanup.
-        match std::fs::hard_link(&source, &backup) {
+        match std::fs::hard_link(source, &backup) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 anyhow::ensure!(
@@ -397,12 +605,8 @@ impl FsAdapter {
         std::fs::File::open(&self.directory)?.sync_all()?;
         #[cfg(test)]
         self.fail_migration_at("delete")?;
-        std::fs::remove_file(&source)?;
-        cache.remove(from_id);
-        Ok(ConfigurationMigrateResult {
-            action: MigrateAction::Migrated,
-            entry: Some(entry),
-        })
+        std::fs::remove_file(source)?;
+        Ok(())
     }
 }
 
@@ -418,17 +622,41 @@ impl ConfigurationAdapter for FsAdapter {
 
     /// Persist a complete legacy registration and refresh the filesystem cache used for echo suppression.
     async fn register(&self, entry: ConfigurationEntry) -> anyhow::Result<RegisterOutcome> {
+        Ok(self
+            .register_from(entry, None, &WriteCaller::Engine)
+            .await?)
+    }
+
+    async fn register_from(
+        &self,
+        mut entry: ConfigurationEntry,
+        previous_writers: Option<&[String]>,
+        caller: &WriteCaller,
+    ) -> Result<RegisterOutcome, StoreError> {
         // Hold the write lock across the disk write so a `write_entry`
         // failure leaves the in-memory cache untouched. Without this, a
         // failed I/O would leave readers observing a value that disappears
         // on restart.
         let mut cache = self.cache.write().await;
-        let kind = if cache.contains_key(&entry.id) {
+        let cached = cache.get(&entry.id);
+        let kind = if cached.is_some() {
             RegisterKind::Replaced
         } else {
             RegisterKind::Created
         };
-        self.write_entry(&entry).await?;
+        let disk = self.file_writers(&entry.id).await?;
+        if previous_writers.is_none() {
+            // The watcher indexes legacy files by their declared id, which
+            // can differ from the filename checked by file_writers.
+            if cached.is_some_and(|prior| prior.writers.is_none())
+                || matches!(disk, Some(FileWriters::Absent))
+            {
+                WriteCaller::ignore_writers(&entry.id, entry.writers.take());
+            } else {
+                entry.writers = caller.resolve(entry.writers)?;
+            }
+        }
+        self.write_from(&entry, previous_writers, disk).await?;
         cache.insert(entry.id.clone(), entry.clone());
         Ok(RegisterOutcome { kind, entry })
     }
@@ -438,10 +666,37 @@ impl ConfigurationAdapter for FsAdapter {
         from_id: &str,
         to_id: &str,
     ) -> anyhow::Result<ConfigurationMigrateResult> {
-        self.migrate_entry(from_id, to_id).await
+        self.migrate_entry(from_id, to_id, None).await
+    }
+
+    async fn migrate_from(
+        &self,
+        from_id: &str,
+        to_id: &str,
+        source: Option<&ConfigurationEntry>,
+        destination: Option<&ConfigurationEntry>,
+    ) -> anyhow::Result<ConfigurationMigrateResult> {
+        self.migrate_entry(
+            from_id,
+            to_id,
+            Some(AcceptedEntries {
+                source,
+                destination,
+            }),
+        )
+        .await
     }
 
     async fn set(&self, id: &str, value: Value) -> anyhow::Result<SetOutcome> {
+        self.set_from(id, value, None).await
+    }
+
+    async fn set_from(
+        &self,
+        id: &str,
+        value: Value,
+        accepted: Option<&ConfigurationEntry>,
+    ) -> anyhow::Result<SetOutcome> {
         // Same ordering as `register` — disk first, cache second, both under
         // the same write lock. Read traffic blocks on this lock while the
         // I/O is in flight, which is acceptable for a configuration store.
@@ -452,6 +707,11 @@ impl ConfigurationAdapter for FsAdapter {
             .ok_or_else(|| anyhow::anyhow!("configuration '{}' not registered", id))?;
         let old_value = Some(entry.value.clone());
         entry.value = value;
+        // A rejected edit can still be in the watcher cache. Keep its list on
+        // disk, but diff against the accepted list so the next scan retries it.
+        if let Some(accepted) = accepted {
+            entry.writers.clone_from(&accepted.writers);
+        }
         self.write_entry(&entry).await?;
         cache.insert(id.to_string(), entry.clone());
         Ok(SetOutcome { entry, old_value })
@@ -562,12 +822,7 @@ impl ConfigurationAdapter for FsAdapter {
                         // longer lives on disk, so an external edit can't change
                         // it. Comparing it would flag every write as changed
                         // (cached real schema vs disk's null).
-                        Some(existing)
-                            if existing.value != fresh.value
-                                || existing.name != fresh.name
-                                || existing.description != fresh.description
-                                || existing.metadata != fresh.metadata =>
-                        {
+                        Some(existing) if !same_document(existing, fresh) => {
                             // Carry the cached schema forward so the event (and
                             // the cache update below) keep the real schema rather
                             // than blanking it to the disk's null.
@@ -642,6 +897,7 @@ mod tests {
             schema: json!({ "type": "object" }),
             value: json!({ "port": 3112 }),
             metadata: None,
+            writers: None,
         }
     }
 
@@ -771,6 +1027,27 @@ mod tests {
                 source.value
             );
         }
+    }
+
+    #[tokio::test]
+    async fn direct_migration_cannot_replace_destination_writers() {
+        let dir = temp_dir();
+        let adapter = FsAdapter::new(Some(json!({"directory": dir.path()})))
+            .await
+            .unwrap();
+        adapter.register(sample_entry("old")).await.unwrap();
+        let mut target = sample_entry("new");
+        target.writers = Some(vec!["owner".into()]);
+        adapter.register(target.clone()).await.unwrap();
+        assert!(adapter.migrate("old", "new").await.is_err());
+        assert!(adapter.entry_path("old").exists());
+        assert_eq!(
+            FsAdapter::read_entry(&adapter.entry_path("new"))
+                .await
+                .unwrap()
+                .writers,
+            target.writers
+        );
     }
 
     #[tokio::test]

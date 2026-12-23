@@ -13,6 +13,7 @@ use serde_json::Value;
 use crate::workers::configuration::structs::{
     ConfigurationEntry, ConfigurationMigrateResult, EnsureAction,
 };
+use crate::workers::configuration::{store::StoreError, writers::WriteCaller};
 
 /// Persistent change report returned by `register`.
 ///
@@ -35,6 +36,17 @@ pub enum RegisterKind {
 pub struct SetOutcome {
     pub entry: ConfigurationEntry,
     pub old_value: Option<Value>,
+}
+
+/// Writer checks refused a migration before either entry moved.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PendingWriterChange {
+    #[error(
+        "configuration '{0}' has a pending change to writers on disk. Retry after it is accepted"
+    )]
+    Edited(String),
+    #[error("moving configuration '{from}' to '{to}' would add or remove writers on disk")]
+    IncompatibleFiles { from: String, to: String },
 }
 
 /// How the configuration store must implement `configuration::ensure` for a
@@ -120,6 +132,20 @@ pub trait ConfigurationAdapter: Send + Sync {
     /// when supplied — adapters should NOT inspect it separately.
     async fn register(&self, entry: ConfigurationEntry) -> anyhow::Result<RegisterOutcome>;
 
+    /// With no accepted list, any supplied writers are still unresolved.
+    /// A file adapter checks for an existing open file before resolving them.
+    async fn register_from(
+        &self,
+        mut entry: ConfigurationEntry,
+        previous_writers: Option<&[String]>,
+        caller: &WriteCaller,
+    ) -> Result<RegisterOutcome, StoreError> {
+        if previous_writers.is_none() {
+            entry.writers = caller.resolve(entry.writers)?;
+        }
+        Ok(self.register(entry).await?)
+    }
+
     /// Declares how the store must implement `configuration::ensure` for this
     /// adapter. The default is [`EnsureSupport::Delegated`], paired with the
     /// fail-closed default [`ConfigurationAdapter::ensure`] below: a custom
@@ -157,9 +183,31 @@ pub trait ConfigurationAdapter: Send + Sync {
         )
     }
 
+    /// Check for pending writer changes against the store's accepted entries before
+    /// moving either file. A delegated adapter checks at the authority.
+    async fn migrate_from(
+        &self,
+        from_id: &str,
+        to_id: &str,
+        _source: Option<&ConfigurationEntry>,
+        _destination: Option<&ConfigurationEntry>,
+    ) -> anyhow::Result<ConfigurationMigrateResult> {
+        self.migrate(from_id, to_id).await
+    }
+
     /// Replace the value of an existing entry. Returns `None` from `get`
     /// if the id is unknown — `set` itself does not implicitly create.
     async fn set(&self, id: &str, value: Value) -> anyhow::Result<SetOutcome>;
+
+    /// Give a file watcher the accepted writers to compare against after a save.
+    async fn set_from(
+        &self,
+        id: &str,
+        value: Value,
+        _accepted: Option<&ConfigurationEntry>,
+    ) -> anyhow::Result<SetOutcome> {
+        self.set(id, value).await
+    }
 
     /// Return a single entry, or `None` if absent.
     async fn get(&self, id: &str) -> anyhow::Result<Option<ConfigurationEntry>>;

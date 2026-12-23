@@ -72,10 +72,10 @@ the file; the worker re-registers it on every boot.
 
 ### Edit the file
 
-Edit the fields under `value:` and save. The `fs` adapter watches the directory: the change is
-validated against the worker's registered schema and applied through exactly the same path as
-`configuration::set`. An edit that fails validation is rejected with a warning in the engine logs
-and the previous good value stays in effect, so a typo can't take a worker down.
+Edit the fields under `value:` and save. The `fs` adapter watches the directory. When the
+worker has registered a schema, the engine validates the queued edit against it. If validation
+fails, the engine logs a warning and skips that edit. If two edits are queued, applying the
+first can install the adapter's current entry, including the second edit's value and writers.
 
 ### Use the console
 
@@ -130,6 +130,95 @@ Unsaved values remain until replaced, deleted, or the configuration service rest
 values are never included in the list), and `configuration::schema` returns the schema for one id.
 See the [configuration worker docs](https://workers.iii.dev/workers/configuration) for the full
 function reference and error codes.
+
+## Who may write an entry
+
+An optional `writers` list names the workers that may write an entry. The engine checks the
+calling worker's registered namespace and name. A bare name means the `default` namespace.
+The first `/` separates the namespace from the name. For example, `laptop/billing` names
+`billing` in `laptop`, while `default/laptop/billing` names `laptop/billing` in `default`.
+
+```yaml config/billing.yaml
+id: billing
+name: Billing
+description: Billing settings
+value:
+  currency: EUR
+writers:
+  - billing        # the billing worker in the default namespace
+  - laptop/billing # the billing worker in the laptop namespace
+```
+
+While an entry has `writers`, `configuration::register`, `configuration::ensure`,
+`configuration::set` (including `flush: false`), and `configuration::migrate` refuse unlisted
+workers with `NOT_A_WRITER`, naming the entry. The check uses the caller recorded for this
+invocation. A call without a recorded caller counts as an engine call and is always allowed.
+A recorded caller without a leased worker name cannot write a listed entry, even if the list
+includes its CLI name. An entry without `writers` accepts every caller. An empty list allows no worker.
+
+The list applies from the moment the store accepts it. If a memory-only override was already
+active, creating the entry with `register` or `ensure` keeps that override. The list governs
+subsequent writes. To cover startup overrides, define the list in the entry's file before startup.
+
+A worker can set the list when it creates an entry. In a call, `self` stands for the calling
+worker. The engine stores the worker's name, including the namespace when needed. In `default`,
+it qualifies names containing `/` and the literal name `self` (stored as `default/self`).
+A namespace containing `/` cannot be represented. An empty namespace or name, or `self` without
+a representable leased name, returns `INVALID_WRITERS`.
+
+```typescript
+await worker.call({
+  function_id: "configuration::register",
+  payload: {
+    id: "billing",
+    name: "Billing",
+    description: "Billing settings",
+    schema: { type: "object" },
+    writers: ["self"],
+  },
+});
+```
+
+- A later `register` or `ensure` that omits `writers` keeps the list. Only a caller already in the
+  list can send a new one.
+- If an existing entry has no list, the engine ignores a supplied list without validating it
+  and logs a warning. An entry exists when the store holds it, a file is named for its id, or
+  the watcher has scanned a file under another name that declares that id. To restrict that
+  entry, add `writers` to its file.
+  A bare `self` in a file names no worker.
+- If a file contains `writers` with anything other than a list of strings, the file adapter
+  logs a warning naming the entry and loads `writers: []`. This applies at startup and on
+  file edits. For example, `writers: billing` allows no worker. Use `writers: [billing]` to
+  allow that worker.
+- A file edit's `writers` take effect when the store adopts the entry. This usually happens
+  through the watcher. With a registered schema, the watcher checks the value even when only
+  the list changed and skips an invalid edit. After a file read or publication error during
+  migration, the store refreshes both entries from the file adapter. That can apply a scanned
+  value and its writers before the watcher processes the edit.
+  Check `configuration::schema` to see which list is in force.
+- Saves preserve pending list edits on disk. After a persistent `set` corrects a rejected value,
+  the watcher checks the saved list again. A conflicting replacement or a malformed list on
+  disk makes the save fail with `ADAPTER_ERROR`. So does an existing file the adapter cannot
+  read or parse: fix or remove that file, then save again. Avoid editing the file during a save.
+- `configuration::migrate` needs a caller that is a writer of each entry that has `writers`. The
+  destination takes the source's list. If both entries are in the store, a move that would
+  add or remove `writers` on the destination returns `WRITERS_MISMATCH`.
+- After the store checks the caller and the accepted entries, the file adapter compares
+  `writers` on disk with the accepted lists. If either list differs, even for the same ID
+  or a missing source, the adapter refuses the migration. When both files exist, it also
+  checks that both have `writers` or both omit it, even if the store has yet to accept one
+  file. Either refusal returns `ADAPTER_ERROR` without moving files or refreshing the store.
+  Changes to values, metadata or schemas alone do not block migration.
+- A legacy source file can already contain the destination ID. If there is no separate source
+  entry, the legacy file keeps priority only if its writer list matches the accepted destination
+  list, including when both lists are absent.
+
+`configuration::list` and `configuration::schema` show an entry's `writers` when it has them.
+On a delegated engine, `register` and `ensure` discard a supplied list without validating it
+and log one warning per call. The bridge keeps no local list. Set `writers` on the engine
+that stores the entry. That engine checks forwarded calls and the bridge returns a refusal
+as `ADAPTER_ERROR`. The remote list does not apply to memory-only writes on the delegated
+engine. Those writes stay local.
 
 ## Environment variables in values
 
