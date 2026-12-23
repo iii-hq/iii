@@ -71,7 +71,7 @@ dependencies. A run never repeats them. `start` runs the worker process, and it 
 scripts:
   setup: "apt-get update && apt-get install -y build-essential"
   install: "npm install"
-  start: "node_modules/.bin/nodemon --watch src --exec 'exec node' src/index.ts"
+  start: "node_modules/.bin/nodemon --no-update-notifier --watch src --exec 'exec node' src/index.ts"
 ```
 
 ```yaml Python
@@ -112,6 +112,7 @@ tab above starts the worker with `node`, and starts it again after each save in 
 | Part                        | Effect                                                                                                                                               |
 | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `node_modules/.bin/nodemon` | Starts the `nodemon` that the `package.json` of the worker installs. A start through `npm run` or `npx` writes a log file, which `fx::check` counts. |
+| `--no-update-notifier`      | `nodemon` does not ask the npm registry for a new version at the start.                                                                              |
 | `--watch src`               | A save in `src` starts the worker again. `node --watch` of Node 24 misses each save of a file after the first one in a VM.                           |
 | `--exec 'exec node'`        | The worker takes the place of the shell that `nodemon` opens, so a stop signal reaches the worker.                                                   |
 
