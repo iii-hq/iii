@@ -408,7 +408,7 @@ impl<'a> Scanner<'a> {
         }
         match lang.bound(scopes, first)? {
             Bound::Outside => {}
-            Bound::Value(value, _) if lang.required(value) => {}
+            Bound::Value(value, _) if lang.is_module(value) => {}
             Bound::Value(value, _) if first.same(object) => {
                 return self.resolve(file, Some(lang.name_in(value, name)?)).0;
             }

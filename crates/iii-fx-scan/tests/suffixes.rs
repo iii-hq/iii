@@ -151,15 +151,17 @@ fn a_page_is_not_read() {
     assert_eq!(scan.functions.keys().collect::<Vec<_>>(), ["w::run"]);
 }
 
-/// The page is a package of its own: what its code imports is a page too, and what the code of
-/// the worker imports is not.
+/// The page is a package of its own: its files with JSX are pages, also when an import of the
+/// worker has their path or the end of it.
 #[test]
-fn the_imports_of_another_package_do_not_count() {
+fn a_file_with_jsx_of_another_package_is_not_read() {
     for (main, package, read) in [
         ("run()", true, false),
-        ("import '../ui/mail'", true, true),
-        ("import { rows } from '../ui/rows'", true, true),
+        ("import '../ui/mail'", true, false),
+        ("import '@/mail'", true, false),
+        ("import { rows } from '../ui/rows'", true, false),
         ("run()", false, true),
+        ("import '@/mail'", false, true),
     ] {
         let mut files = vec![
             ("src/index.ts", main),
@@ -189,6 +191,7 @@ fn an_import_reaches_a_file_with_jsx() {
         "export * from './mail/order'",
         "const { Order } = require('./mail/order')",
         "const load = () => import('./mail/order')",
+        "const load = () => import(/* webpackChunkName: \"mail\" */ './mail/order')",
         "import { Order } from '@/mail/order'",
     ] {
         let folder = worker(&[

@@ -248,15 +248,17 @@ function: its types, its calls, and its grade.
   package of the worker imports the file, also through other files: `import`, `export .. from`,
   `require(..)`, or `import(..)`, by the path of the file or by a name with the end of its path
   (`@/mail/order`). The code in a folder with its own `package.json` (`ui/package.json`) is of
-  another package. Another file with JSX is a page, which runs in a browser: its functions are not
-  functions of the worker.
+  another package: the scan does not read its files with JSX, also when code of the worker imports
+  them. Another file with JSX is a page, which runs in a browser: its functions are not functions of
+  the worker.
 - A file of the worker folder that a Go, JavaScript, or Python worker ran in the check, and that the
   scan does not read, is an ERROR of each function, with the name of the file: a file with another
   suffix or with none (`bin/run`), a page, a file with the name of a test, a file that a build in the
   VM made. Not an ERROR: a file with `dist`, `vendor`, `node_modules`, `target`, `.venv`,
-  `__pycache__`, or a hidden name on its path; a file with the `iii:generated` mark; a file whose
-  lines all ran at the start, with none in a case; a Python file with no line that ran. For a Rust
-  worker, see `Files that rustc read` in [Rust builds](#rust-builds).
+  `__pycache__`, or a hidden name on its path; a file of the worker folder with the `iii:generated`
+  mark, not one that a build in the VM made; a file whose lines all ran at the start, with none in a
+  case; a Python file with no line that ran. For a Rust worker, see `Files that rustc read` in
+  [Rust builds](#rust-builds).
 - The code of a Go, JavaScript, or Python worker is the code of its folder and of its local
   dependencies, in the same bounds. Go: a `replace` to a local folder in `go.mod`, and each `use`
   other than `.` and each local `replace` of the nearest `go.work` at or above the worker (its paths
@@ -318,7 +320,9 @@ function: its types, its calls, and its grade.
   call is an `unknown` item.
 - JavaScript, TypeScript, Python, and Go: an id with a dot, `ids.SAVE`, is a constant when `ids` is a
   module of the worker (`import * as ids`, `import app.ids`, a Go package), a Python class of the
-  file or of an import, or an object of the file that names constants: `const ids = { SAVE }`.
+  file or of an import, or an object of the file that names constants: `const ids = { SAVE }`. In
+  the object, the last part that can give the name decides: a getter, a `...all`, or a `[key]: ID`
+  is an `unknown` item.
   `self.SAVE` is the constant of its class, when no other class has another value for the name, no
   code writes the field (`self.SAVE = ..`), and the class gives it no type: `SAVE: str = ..` can be
   a parameter of a dataclass. All other forms are an `unknown` item, as a field of the payload:

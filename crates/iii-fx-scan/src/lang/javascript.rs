@@ -1043,6 +1043,20 @@ pub(super) fn required(value: Option<N>) -> Option<N> {
     (function.kind() == "import" || function.text() == "require").then_some(call)
 }
 
+/// The value is a module: `require('./x')`, `await import('./x')`. `import('./x')` is a promise.
+pub(super) fn is_module(value: N) -> bool {
+    let Some(call) = required(Some(value)) else {
+        return false;
+    };
+    let mut awaited = call.field("function").is_none_or(|f| f.kind() != "import");
+    let mut node = Some(call);
+    while let Some(part) = node.filter(|_| !awaited) {
+        awaited = part.kind() == "await_expression";
+        node = part.parent().filter(|_| !part.same(value));
+    }
+    awaited
+}
+
 /// The largest expression around `node` whose value can be the one of `node`, as
 /// `(r)`, `r!`, `p ? r : q` and `r ?? q`, and the nodes around it.
 fn whole_value<'a>(scopes: &Scopes<'a>, mut node: N<'a>) -> (N<'a>, Vec<N<'a>>) {
@@ -1132,21 +1146,29 @@ pub(super) fn constants<'a>(root: N<'a>) -> Vec<(N<'a>, String, String)> {
 }
 
 /// The name that has the value of the key `name` in the object `value`: `SAVE` of
-/// `{ SAVE }`, `ID` of `{ SAVE: ID } as const`. None for another value, and for an object with
-/// a `...` in it.
+/// `{ SAVE }`, `ID` of `{ SAVE: ID } as const`. The last part that gives the key has its value.
+/// None for another value, for a getter, and when a later part can give the key: `...all`,
+/// `[key]: ID`.
 pub(super) fn name_in<'a>(value: N<'a>, name: &str) -> Option<N<'a>> {
     let object = inside(value);
-    let parts = object.named_without(&["comment"]);
-    if object.kind() != "object" || parts.iter().any(|part| part.kind() == "spread_element") {
+    if object.kind() != "object" {
         return None;
     }
-    let mut found = parts.into_iter().filter_map(|part| match part.kind() {
-        "shorthand_property_identifier" => (part.text() == name).then_some(part),
-        _ => (key_name(part.field("key")?)? == name).then(|| part.field("value"))?,
-    });
-    let last = found.next_back()?;
-    last.is(&["identifier", "shorthand_property_identifier"])
-        .then_some(last)
+    let mut last = None;
+    for part in object.named_without(&["comment"]) {
+        let (key, value) = match part.kind() {
+            "shorthand_property_identifier" => (Some(part.text()), Some(part)),
+            "pair" => (part.field("key").and_then(key_name), part.field("value")),
+            // A method, a getter, or a setter.
+            _ => (part.field("name").and_then(key_name), None),
+        };
+        match key {
+            Some(key) if key != name => {}
+            Some(_) => last = value,
+            None => last = None,
+        }
+    }
+    last.filter(|last| last.is(&["identifier", "shorthand_property_identifier"]))
 }
 
 pub(super) fn function_name(node: N) -> Option<String> {

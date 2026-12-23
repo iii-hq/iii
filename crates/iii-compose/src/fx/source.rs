@@ -54,7 +54,7 @@ use super::gate::{Gate, of_the_host, read_text};
 use super::includes::{Included, Refused, git_ignores, included, output, project_rule};
 use super::json::{Json, Obj};
 use super::postgres::{self, Fixture};
-use super::run::RunResult;
+use super::run::{Plan, RunResult};
 
 /// The files at the top of a worker folder that its interface depends on:
 /// the manifest of iii, the cases, and the manifest and the lockfile of each
@@ -1007,16 +1007,19 @@ pub(crate) fn unlisted(
     )))
 }
 
-/// The ERROR of the files of the worker in `folder` that ran and that the scan did not read: a
-/// suffix that it does not know, a folder of tests, a link. The scan gives no function a line of
-/// such a file, so a line that did not run says nothing by itself.
+/// The ERROR of the files of the worker that ran and that the scan did not read: a suffix that
+/// it does not know, a folder of tests, a link. The scan gives no function a line of such a
+/// file, so a line that did not run says nothing by itself. The names are of the VM: the host
+/// opens no file by them.
 ///
 /// Not an ERROR: a file whose lines all ran at the start, with no line in a case; code that is
 /// not of the worker, which the docs name (a folder as `dist` and `vendor`, a hidden name); a
 /// file of the generator; JSON, which a loader gives to node as code. A Rust build has
 /// [`unlisted`].
-pub(crate) fn not_scanned(folder: &Path, source: &Obj, run: &RunResult) -> Option<String> {
-    let coverage = run.coverage.as_ref().filter(|c| c.tool != Tool::Llvm)?;
+pub(crate) fn not_scanned(plan: &Plan, source: &Obj, run: &RunResult) -> Option<String> {
+    let tool = plan.tool.filter(|tool| *tool != Tool::Llvm)?;
+    // With no case, only the start ran.
+    let files = run.coverage.as_ref().map_or(&run.start.files, |c| &c.files);
     let others = |file: &str| {
         let mut parts = file.split('/');
         file.ends_with(".json")
@@ -1027,11 +1030,11 @@ pub(crate) fn not_scanned(folder: &Path, source: &Obj, run: &RunResult) -> Optio
         cases.any(|lines| lines.get(file).is_some_and(|lines| !lines.is_empty()))
     };
     let mut found = BTreeSet::new();
-    for (file, total) in &coverage.files {
+    for (file, total) in files {
         let whole = total.not_run.is_empty() && total.partly.is_empty();
         // Python lists the files that nothing imported too, as the tests.
-        let loaded = coverage.tool != Tool::CoveragePy || total.ran > 0 || !total.partly.is_empty();
-        let own = !source.contains_key(file) && !others(file) && !marked(&folder.join(file));
+        let loaded = tool != Tool::CoveragePy || total.ran > 0 || !total.partly.is_empty();
+        let own = !source.contains_key(file) && !others(file) && !plan.generated.contains(file);
         if own && loaded && !(whole && !in_a_case(file)) {
             found.insert(file.clone());
         }
@@ -1040,7 +1043,8 @@ pub(crate) fn not_scanned(folder: &Path, source: &Obj, run: &RunResult) -> Optio
         format!(
             "the worker ran code that the scan does not read, so a call or an effect of it can be \
              missing: {}. The scan reads a file with a suffix of its language (`.ts`, `.py`, `.go`) \
-             that is not of tests, and a `.tsx` or `.jsx` file that other code imports.",
+             that is not of tests, and a `.tsx` or `.jsx` file that other code of its package \
+             imports.",
             named(found)
         )
     })
@@ -2856,9 +2860,6 @@ mod tests {
     fn a_file_that_ran_and_that_the_scan_did_not_read_is_an_error() {
         use super::super::run::{Coverage, Function};
         use iii_fx_coverage::FileTotal;
-        let tree = Tree::new();
-        tree.write("gen.js", "// iii:generated\n")
-            .write("gen.py", "# iii:generated\n");
         let total = |ran, not_run: &[u32], partly: &[u32]| {
             let rows = |lines: &[u32]| lines.iter().map(|n| (*n, String::new())).collect();
             FileTotal {
@@ -2880,7 +2881,12 @@ mod tests {
                 functions: [("w::a".to_string(), function)].into_iter().collect(),
                 ..RunResult::default()
             };
-            let text = not_scanned(&tree.path(""), &source, &run);
+            let plan = Plan {
+                tool: Some(tool),
+                generated: ["gen.js".to_string()].into(),
+                ..Plan::default()
+            };
+            let text = not_scanned(&plan, &source, &run);
             text.inspect(|text| assert!(text.contains(&format!("missing: {file}. ")), "{text}"))
                 .is_some()
         };
@@ -2898,7 +2904,6 @@ mod tests {
             ".pnp.cjs",
             ".next/a.js",
             "gen.js",
-            "gen.py",
         ] {
             assert!(!missing(Tool::V8, file, &some, "1"), "{file}");
         }
@@ -2914,6 +2919,53 @@ mod tests {
         assert!(missing(Tool::GoCover, "examples/a.go", &none, ""));
         // The `.d` files of rustc say it.
         assert!(!missing(Tool::Llvm, "src/a.rs", &some, "1"));
+    }
+
+    /// The names of a coverage come from the VM. The mark of the generator counts only for a
+    /// file that the scan found in the worker folder: the host opens no file by such a name.
+    #[test]
+    #[cfg(unix)]
+    fn the_mark_of_a_file_is_the_one_that_the_scan_read() {
+        let tree = Tree::new();
+        let mark = "// iii:generated\n";
+        tree.write("w/src/index.js", "run()\n")
+            .write("w/src/gen.js", mark)
+            .write("w/gen.py", "# iii:generated\n")
+            .write("w/node_modules/gen.js", mark)
+            .write("w/run.es6", mark)
+            .write("out/gen.js", mark);
+        let folder = tree.path("w");
+        std::os::unix::fs::symlink(tree.path("out/gen.js"), folder.join("link.es6")).unwrap();
+        // A read of a pipe does not end.
+        let made = std::process::Command::new("mkfifo")
+            .args([folder.join("pipe.es6"), folder.join("pipe.js")])
+            .status();
+        assert!(made.expect("mkfifo").success());
+        let generated = iii_fx_scan::generated_files(&folder).expect("the files");
+        assert_eq!(generated, ["gen.py", "src/gen.js"].map(String::from).into());
+        let plan = Plan {
+            tool: Some(Tool::V8),
+            generated,
+            ..Plan::default()
+        };
+        let source = Obj::from_iter([("src/index.js".to_string(), Json::Null)]);
+        let of = |file: &str| {
+            let total = iii_fx_coverage::FileTotal {
+                lines: 1,
+                not_run: vec![(1, String::new())],
+                ..Default::default()
+            };
+            let mut run = RunResult::default();
+            run.start.files.insert(file.to_string(), total);
+            not_scanned(&plan, &source, &run)
+        };
+        assert_eq!(of("src/gen.js"), None);
+        assert_eq!(of("gen.py"), None);
+        for file in ["link.es6", "pipe.es6", "pipe.js", "run.es6", "/dev/zero"] {
+            assert!(of(file).is_some(), "{file}");
+        }
+        // No file of the worker folder.
+        assert_eq!(of("../out/gen.js"), None);
     }
 
     /// As `config-client` in 36 files of iii-hq/workers: a literal `#[path]` is no ERROR.

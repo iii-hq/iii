@@ -198,6 +198,24 @@ pub fn generated(code: &[u8]) -> bool {
     code[start..].starts_with(b"// iii:generated") || code[start..].starts_with(b"# iii:generated")
 }
 
+/// The files of a worker folder that the generator wrote (see [`generated`]), of the languages
+/// and the folders that the scan reads, by their names.
+pub fn generated_files(folder: &Path) -> Result<BTreeSet<String>> {
+    let mut paths = Vec::new();
+    files_under(folder, false, &[], &mut paths)?;
+    let mut out = BTreeSet::new();
+    for path in paths {
+        let name = parts_of(path.strip_prefix(folder).unwrap_or(&path)).join("/");
+        if language_of(suffix(&name)).is_some() && path.is_file() {
+            let code = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+            if generated(&code) {
+                out.insert(name);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Every path under `folder`, as Python's `folder.rglob("*")` lists them: it does
 /// not go into a link to a folder. The folders that the scan skips are not read;
 /// a folder of tests in `src` is read, for its Rust files. A folder or an entry

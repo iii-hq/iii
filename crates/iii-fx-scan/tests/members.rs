@@ -102,6 +102,35 @@ fn javascript_names_the_module_or_the_object() {
         ("import { Fn } from './ids'", "Fn.SAVE", "?"),
         ("import * as ids from './ids'", "ids.db.SAVE", "?"),
         ("const ids = { ...all, SAVE: other() }", "ids.SAVE", "?"),
+        // The last part that gives the key has its value.
+        (
+            "const ID = 'db::b'\nconst ids = { ...all, [key]: 1, SAVE: ID, run() {} }",
+            "ids.SAVE",
+            "db::b",
+        ),
+        (
+            "const ID = 'db::b'\nconst ids = { SAVE: ID, ...all }",
+            "ids.SAVE",
+            "?",
+        ),
+        (
+            "const ID = 'db::b'\nconst ids = { SAVE: ID, get SAVE() { return 'db::c' } }",
+            "ids.SAVE",
+            "?",
+        ),
+        (
+            "const ID = 'db::b'\nconst ids = { SAVE: ID, [key]: 'db::c' }",
+            "ids.SAVE",
+            "?",
+        ),
+        (
+            "const ID = 'db::b'\nconst ids = { SAVE: ID, get [key]() { return 'db::c' } }",
+            "ids.SAVE",
+            "?",
+        ),
+        // A promise has no name of the module.
+        ("const ids = import('./ids')", "ids.SAVE", "?"),
+        ("const ids = (await import('./ids'))", "ids.SAVE", "db::a"),
         ("const opts = await read()", "opts.id", "?"),
         ("", "p.target", "?"),
         ("", "p.input.target", "?"),

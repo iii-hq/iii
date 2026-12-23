@@ -12,14 +12,14 @@
 //! ```text
 //! src/index.ts      import { Order } from './mail/order'    src/mail/order.tsx is read
 //! ui/page.tsx       no import of it                         not read
-//! ui/package.json   another package                         its imports do not count
+//! ui/package.json   another package                         its files with JSX are not read
 //! ```
 //!
 //! A worker that runs a file that is not read gets an ERROR of the check.
 
 use std::path::Path;
 
-use crate::lang::{module_name, module_path};
+use crate::lang::{Lang, module_name, module_path};
 use crate::source::Source;
 use crate::tree::{N, unquote};
 
@@ -35,8 +35,12 @@ pub(crate) fn leave_out(folder: &Path, files: &mut Vec<Source>) {
         below.any(|dir| folder.join(dir).join("package.json").is_file())
     };
     let code = (0..files.len()).filter(|&at| files[at].language == "javascript");
-    let (mut todo, mut left): (Vec<usize>, Vec<usize>) =
+    let (mut todo, left): (Vec<usize>, Vec<usize>) =
         code.partition(|&at| !jsx(&files[at]) && !in_a_package(&files[at]));
+    // The ones of another package stay out, also when an import has their name.
+    let (pages, mut left): (Vec<usize>, Vec<usize>) = left
+        .into_iter()
+        .partition(|&at| jsx(&files[at]) && in_a_package(&files[at]));
     while let Some(at) = todo.pop() {
         for module in modules(&files[at]) {
             let Some((path, whole)) = module_path(&files[at].name, &module) else {
@@ -54,7 +58,9 @@ pub(crate) fn leave_out(folder: &Path, files: &mut Vec<Source>) {
     }
     let mut at = 0..;
     files.retain(|src| {
-        let left = at.next().is_some_and(|at| left.contains(&at));
+        let left = at
+            .next()
+            .is_some_and(|at| left.contains(&at) || pages.contains(&at));
         !(left && jsx(src))
     });
 }
@@ -71,8 +77,8 @@ fn modules(src: &Source) -> Vec<String> {
                 let function = node.field("function")?;
                 let loads = function.kind() == "import"
                     || function.kind() == "identifier" && function.text() == "require";
-                let given = loads.then(|| node.field("arguments"))??;
-                unquote(given.named().first().copied())
+                let given = loads.then(|| Lang::JavaScript.call_args(node))?;
+                unquote(given.first().copied())
             }
             _ => None,
         })

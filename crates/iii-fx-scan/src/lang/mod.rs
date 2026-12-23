@@ -356,9 +356,9 @@ impl Lang {
         }
     }
 
-    /// The value is a module: `require('./ids')`, `await import('./ids')`.
-    pub(crate) fn required(self, value: N) -> bool {
-        self == Lang::JavaScript && javascript::required(Some(value)).is_some()
+    /// The value is a module (see [`javascript::is_module`]).
+    pub(crate) fn is_module(self, value: N) -> bool {
+        self == Lang::JavaScript && javascript::is_module(value)
     }
 
     /// The name that has the value of a key of an object (see [`javascript::name_in`]).

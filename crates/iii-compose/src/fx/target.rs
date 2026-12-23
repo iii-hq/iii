@@ -1252,7 +1252,8 @@ impl Target {
             }
         }
         plan.source = Some(source);
-        plan.folder = self.folder.clone();
+        plan.generated = iii_fx_scan::generated_files(&self.folder)
+            .map_err(|error| bad(unquoted(&format!("{error:#}"))))?;
         plan.warnings = warnings;
         plan.warnings.extend(self.stale_library(reads));
         plan.warnings.extend(plan.left_out.iter().map(|file| {
