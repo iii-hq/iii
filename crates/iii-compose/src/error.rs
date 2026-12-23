@@ -94,6 +94,28 @@ pub enum ComposeError {
     )]
     TakeOverNeedsEngine,
 
+    #[error(
+        "lost the engine before anything was taken over: what was started for it is stopped, and \
+         the running copy keeps the project"
+    )]
+    TakeOverEngineLost,
+
+    #[error(
+        "function '{function}' is served by worker '{from}' in the running copy and by '{to}' in \
+         this one, and a take-over moves a worker's functions with its name only: nothing was \
+         taken over. Stop the running copy, then start this one"
+    )]
+    FunctionChangesWorker {
+        function: String,
+        from: String,
+        to: String,
+    },
+
+    #[error(
+        "the take-over is incomplete: the other copy still runs {containers}, so do not stop it"
+    )]
+    TakeOverIncomplete { containers: String },
+
     #[error("`iii compose build` cannot be combined with daemon options")]
     BuildConflictsWithServeOptions,
 
@@ -904,6 +926,9 @@ impl ComposeError {
             Self::TakeOverRequiresUp => "TAKE_OVER_REQUIRES_UP",
             Self::LeaveRunningRequiresTakeOver => "LEAVE_RUNNING_REQUIRES_TAKE_OVER",
             Self::TakeOverNeedsEngine => "TAKE_OVER_NEEDS_ENGINE",
+            Self::TakeOverEngineLost => "TAKE_OVER_ENGINE_LOST",
+            Self::FunctionChangesWorker { .. } => "FUNCTION_CHANGES_WORKER",
+            Self::TakeOverIncomplete { .. } => "TAKE_OVER_INCOMPLETE",
             Self::BuildConflictsWithServeOptions => "BUILD_CONFLICTS_WITH_SERVE_OPTIONS",
             Self::EngineSectionRequiresManagedStart { .. } => {
                 "ENGINE_SECTION_REQUIRES_MANAGED_START"

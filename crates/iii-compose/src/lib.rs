@@ -809,8 +809,12 @@ async fn serve_daemon(
     // operator waits through is the number worth reporting.
     let started = std::time::Instant::now();
     // Before the daemon connects: its own name is held by the copy it takes over.
-    let own_handover = match start.as_ref().filter(|project| project.take_over.is_some()) {
-        Some(project) => {
+    let token = start
+        .as_ref()
+        .is_some_and(|project| project.take_over.is_some())
+        .then(|| uuid::Uuid::new_v4().simple().to_string());
+    let own_handover = match start.as_ref().zip(token.as_deref()) {
+        Some((project, token)) => {
             let wait = project.startup_timeout;
             match shutdown
                 .clone()
@@ -818,10 +822,11 @@ async fn serve_daemon(
                     &engine_url,
                     &daemon_namespace,
                     wait,
+                    token,
                 ))
                 .await
             {
-                Some(handover) => handover,
+                Some(handover) => handover.map(|handover| (handover, token.to_string())),
                 None => return Ok(()),
             }
         }
@@ -833,6 +838,7 @@ async fn serve_daemon(
         project_namespace_override,
         engine_policy,
         shutdown::ShutdownController::with_parent(shutdown.clone()),
+        token.as_deref(),
     );
 
     // Announce only once the engine has accepted this daemon. A rejection
@@ -961,6 +967,12 @@ async fn serve_daemon(
     if let Some(leave_running) = start.as_ref().and_then(|project| project.take_over.clone()) {
         daemon.set_take_over(own_handover, leave_running);
     }
+    // Set when a take-over ends with workers still with the other copy: this one keeps what it
+    // took, and its exit says so.
+    let mut incomplete = None;
+    // Whether this copy runs workers it took from another: it does not drop them because the
+    // engine, restarted, gave that copy the daemon's name.
+    let mut took_over = false;
     // A failed initial project still ends the command. Cancellation rolls its
     // partial startup back but leaves the daemon available for later calls.
     if let (Some(project), Some(operation)) = (&mut start, startup_operation) {
@@ -1115,6 +1127,42 @@ async fn serve_daemon(
                     )
                     .await;
             }
+            Ok(Some(result))
+                if result
+                    .primary_error
+                    .as_ref()
+                    .is_some_and(|error| error.code == "TAKE_OVER_INCOMPLETE") =>
+            {
+                project.progress.finish(false, "Incomplete");
+                took_over = true;
+                let message = result
+                    .primary_error
+                    .as_ref()
+                    .map(|error| error.message.clone())
+                    .unwrap_or_default();
+                report_up(
+                    project,
+                    telemetry::UpOutcome::Failed,
+                    &daemon,
+                    started,
+                    Some(&result),
+                    Some("TAKE_OVER_INCOMPLETE"),
+                    true,
+                )
+                .await;
+                operation
+                    .finish(operation::OperationStatus::Failed, message)
+                    .await;
+                incomplete = Some(
+                    result
+                        .containers
+                        .iter()
+                        .filter(|container| container.state == state::ChildStatus::Failed)
+                        .map(|container| container.container.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                );
+            }
             Ok(Some(result)) if result.status == lifecycle::OpStatus::Failed => {
                 project.progress.finish(false, "Failed");
                 let error = ComposeError::ProjectDidNotStart { path: file.clone() };
@@ -1140,6 +1188,7 @@ async fn serve_daemon(
                 return Err(error);
             }
             Ok(Some(result)) => {
+                took_over = project.take_over.is_some();
                 ready_in_up = engine_update::ready_in(&result);
                 project.progress.finish(true, "Ready");
                 report_up(
@@ -1192,6 +1241,7 @@ async fn serve_daemon(
 
     // Serve until asked to stop, or until the engine refuses this identity.
     //
+    let mut refused = false;
     loop {
         let mut interrupted = shutdown.clone();
         let stop = tokio::select! {
@@ -1217,6 +1267,19 @@ async fn serve_daemon(
         }
 
         if let Some(error) = daemon.fatal_error() {
+            if took_over {
+                if !refused {
+                    refused = true;
+                    report::daemon_line(
+                        &format!(
+                            "the engine gave compose::* to the other copy: what this one runs \
+                             stays, unsupervised, until it is stopped: {error}"
+                        ),
+                        true,
+                    );
+                }
+                continue;
+            }
             // Not `shutdown`: children recorded under these ids may belong to
             // the daemon that already holds them.
             daemon.abandon().await;
@@ -1226,7 +1289,10 @@ async fn serve_daemon(
 
     println!("{}", "stopping every project...".dimmed());
     daemon.shutdown().await;
-    Ok(())
+    match incomplete {
+        Some(containers) => Err(ComposeError::TakeOverIncomplete { containers }),
+        None => Ok(()),
+    }
 }
 
 async fn engine_exited(

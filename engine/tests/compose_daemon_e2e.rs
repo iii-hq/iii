@@ -3833,7 +3833,18 @@ async fn take_over_fixture_worker() {
         .unwrap();
     writeln!(starts, "{pid}").unwrap();
     let failing = std::env::var("FIXTURE_FAIL").unwrap_or_default();
-    if failing == name {
+    let starts_here = std::fs::read_to_string("starts").unwrap().lines().count();
+    if failing == name || (failing.strip_prefix("once:") == Some(name.as_str()) && starts_here > 1)
+    {
+        std::process::exit(3);
+    }
+    // Long enough for a test to disturb a take-over before anything can move.
+    let slow = failing.strip_prefix("slow:") == Some(name.as_str());
+    let dies = failing.strip_prefix("dies:") == Some(name.as_str());
+    if slow || dies {
+        tokio::time::sleep(Duration::from_secs(8)).await;
+    }
+    if dies {
         std::process::exit(3);
     }
     if failing.strip_prefix("hang:") == Some(name.as_str()) {
@@ -3841,8 +3852,10 @@ async fn take_over_fixture_worker() {
     }
     let port = var("III_URL").rsplit(':').next().unwrap().parse().unwrap();
     let client = register_test_worker(port, &var("III_NAMESPACE"), &name);
+    let function = std::env::var("FIXTURE_FUNCTION").ok();
+    let function = function.filter(|function| !function.is_empty());
     client.register_function(
-        format!("{name}::who"),
+        format!("{}::who", function.unwrap_or(name)),
         RegisterFunction::new_async(move |input: Value| {
             let copy = copy.clone();
             async move {
@@ -3878,9 +3891,29 @@ impl ProjectCopy {
         failing: &str,
         required: bool,
     ) -> Self {
+        let containers = [("api", "api"), ("web", "web")];
+        Self::start_with(port, namespace, name, flags, failing, required, &containers)
+    }
+
+    /// `containers` are `(key, function prefix)`; each starts after the first.
+    fn start_with(
+        port: u16,
+        namespace: &str,
+        name: &'static str,
+        flags: &[&str],
+        failing: &str,
+        required: bool,
+        containers: &[(&str, &str)],
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let exe = std::env::current_exe().unwrap();
-        let container = |key: &str, more: &str| {
+        // A crash that is not restarted stops what starts after it at once.
+        let condition = if namespace == "take-over-exit" {
+            "\"no\""
+        } else {
+            "on-failure"
+        };
+        let container = |key: &str, function: &str, more: &str| {
             format!(
                 r#"  {key}:
     worker: path://./workers/{key}
@@ -3888,11 +3921,12 @@ impl ProjectCopy {
     config_override:
       copy: {name}
 {more}    restart:
-      condition: on-failure
+      condition: {condition}
       max_attempts: 1
     environment:
       FIXTURE_COPY: {name}
       FIXTURE_FAIL: "{failing}"
+      FIXTURE_FUNCTION: "{function}"
     scripts:
       run: "'{exe}' --exact take_over_fixture_worker --nocapture"
 "#,
@@ -3903,11 +3937,17 @@ impl ProjectCopy {
             dir.path(),
             &format!(
                 "namespace: {namespace}\nrequired_default: {required}\nstartup_timeout: 30s\n\
-                 stop_timeout: 10s\ncontainers:\n{}{}",
-                container("api", ""),
-                container("web", "    start_after: [api]\n"),
+                 stop_timeout: 10s\ncontainers:\n{}",
+                containers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (key, function))| {
+                        let after = format!("    start_after: [{}]\n", containers[0].0);
+                        container(key, function, if i == 0 { "" } else { &after })
+                    })
+                    .collect::<String>(),
             ),
-            &["api", "web"],
+            &containers.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
         );
         let log = std::fs::File::create(dir.path().join("daemon.log")).unwrap();
         let daemon = tokio::process::Command::new(env!("CARGO_BIN_EXE_iii"))
@@ -3961,6 +4001,381 @@ impl ProjectCopy {
             .unwrap();
         assert!(self.exit().await.success(), "{}", self.log());
     }
+}
+
+/// Stands between a copy and the engine, so that a test can drop what goes through it, or put
+/// another engine behind it.
+struct Proxy {
+    port: u16,
+    upstream: tokio::sync::watch::Sender<(u16, u32)>,
+}
+
+impl Proxy {
+    async fn to(engine: u16) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (upstream, watched) = tokio::sync::watch::channel((engine, 0));
+        tokio::spawn(async move {
+            while let Ok((mut from, _)) = listener.accept().await {
+                let mut watched = watched.clone();
+                tokio::spawn(async move {
+                    let (engine, _) = *watched.borrow_and_update();
+                    let Ok(mut to) = tokio::net::TcpStream::connect(("127.0.0.1", engine)).await
+                    else {
+                        return;
+                    };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut from, &mut to) => {}
+                        _ = watched.changed() => {}
+                    }
+                });
+            }
+        });
+        Self { port, upstream }
+    }
+
+    /// Drops every connection; they may dial again.
+    fn cut(&self) {
+        self.upstream.send_modify(|(_, cuts)| *cuts += 1);
+    }
+
+    /// The engine restarts: a new one, that knows nothing of the last.
+    async fn restart_engine(&self) {
+        let engine = spawn_engine().await;
+        self.upstream.send_modify(|to| *to = (engine, to.1 + 1));
+    }
+}
+
+/// Waits until `copy` has started a process for `container`.
+async fn started(copy: &ProjectCopy, container: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while copy.starts(container).is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "{}", copy.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Every one of `functions` is answered by `copy` within the minute.
+async fn answer(seen: &Observed, functions: &[&str], copy: &str, log: &dyn Fn() -> String) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    for function in functions {
+        loop {
+            let answered = seen.call(&format!("{function}::who"), json!({})).await;
+            if answered == Ok(json!(copy)) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{function}: {answered:?}\n{}",
+                log()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// `a`'s connections drop while `b` is still starting: `a` comes back and goes on, whether `b`
+/// then takes over or gives up.
+async fn dropped_in_phase_one(namespace: &str, failing: &str) {
+    let port = spawn_engine().await;
+    let through = Proxy::to(port).await;
+    let seen = Observed::new(port, namespace);
+    let mut a = ProjectCopy::start(through.port, namespace, "a", &[]);
+    seen.wait_for(&a).await;
+    let mut b = ProjectCopy::start_failing(port, namespace, "b", &["--take-over"], failing, true);
+    started(&b, "web").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    through.cut();
+    // Back, and still the one serving, well before `b` is ready.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let logs = || format!("--- a\n{}\n--- b\n{}", a.log(), b.log());
+    for worker in ["api", "web"] {
+        let who = seen.call(&format!("{worker}::who"), json!({})).await;
+        assert_eq!(who, Ok(json!("a")), "{}", logs());
+    }
+    if failing.starts_with("dies") {
+        assert!(!b.exit().await.success(), "{}", b.log());
+        seen.wait_for(&a).await;
+        a.stop().await;
+    } else {
+        seen.wait_for(&b).await;
+        a.stop().await;
+        seen.wait_for(&b).await;
+        b.stop().await;
+    }
+    seen.client.shutdown_async().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_waits_while_the_first_copy_reconnects_and_then_succeeds() {
+    isolate_state();
+    dropped_in_phase_one("take-over-drop", "slow:web").await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_that_fails_after_the_first_copy_reconnected_leaves_it_serving() {
+    isolate_state();
+    dropped_in_phase_one("take-over-drop-fail", "dies:web").await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_gives_up_when_the_engine_restarts_before_anything_moves() {
+    isolate_state();
+    let namespace = "take-over-restart";
+    let through = Proxy::to(spawn_engine().await).await;
+    let seen = Observed::new(through.port, namespace);
+    let mut a = ProjectCopy::start(through.port, namespace, "a", &[]);
+    seen.wait_for(&a).await;
+    let mut b = ProjectCopy::start_failing(
+        through.port,
+        namespace,
+        "b",
+        &["--take-over"],
+        "slow:web",
+        true,
+    );
+    started(&b, "web").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    through.restart_engine().await;
+    assert!(!b.exit().await.success(), "{}", b.log());
+    assert!(b.log().contains("TAKE_OVER_ENGINE_LOST"), "{}", b.log());
+    seen.wait_for(&a).await;
+    a.stop().await;
+    seen.client.shutdown_async().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_leaves_no_worker_unserved_when_the_engine_restarts_while_moving() {
+    isolate_state();
+    let namespace = "take-over-restart-late";
+    let through = Proxy::to(spawn_engine().await).await;
+    let seen = Arc::new(Observed::new(through.port, namespace));
+    let mut a = ProjectCopy::start(through.port, namespace, "a", &[]);
+    seen.wait_for(&a).await;
+    // `api` hands over only once this call is answered: `web` is still waiting.
+    let held = tokio::spawn({
+        let seen = seen.clone();
+        async move { seen.call("api::who", json!({ "ms": 8_000 })).await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut b = ProjectCopy::start(through.port, namespace, "b", &["--take-over"]);
+    let logs = || format!("--- a\n{}\n--- b\n{}", a.log(), b.log());
+    answer(&seen, &["api"], "b", &logs).await;
+    through.restart_engine().await;
+    let _ = held.await;
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let logs = format!("--- a\n{}\n--- b\n{}", a.log(), b.log());
+    for worker in ["api", "web"] {
+        let who = seen.call(&format!("{worker}::who"), json!({})).await;
+        assert!(who.is_ok(), "{worker}: {who:?}\n{logs}");
+    }
+    let _ = a.daemon.kill().await;
+    let _ = b.daemon.kill().await;
+    seen.client.shutdown_async().await;
+}
+
+/// `web` is now called `site`, and still registers `web::who`: moving it would take two names at
+/// once, so nothing moves.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_refuses_a_function_that_changes_worker() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let namespace = "take-over-renamed";
+    let seen = Observed::new(port, namespace);
+    let mut a = ProjectCopy::start(port, namespace, "a", &[]);
+    seen.wait_for(&a).await;
+    let containers = [("api", "api"), ("site", "web")];
+    let mut b = ProjectCopy::start_with(
+        port,
+        namespace,
+        "b",
+        &["--take-over"],
+        "",
+        true,
+        &containers,
+    );
+    assert!(!b.exit().await.success(), "{}", b.log());
+    let log = b.log();
+    for said in ["FUNCTION_CHANGES_WORKER", "web::who", "site", "web"] {
+        assert!(log.contains(said), "{said}: {log}");
+    }
+    seen.answered_by(&a).await.expect("the running copy");
+    a.stop().await;
+    seen.client.shutdown_async().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_keeps_what_only_one_copy_has() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let namespace = "take-over-differs";
+    let seen = Observed::new(port, namespace);
+    let first = [("api", "api"), ("web", "web"), ("old", "old")];
+    let mut a = ProjectCopy::start_with(port, namespace, "a", &[], "", true, &first);
+    let logs = || a.log();
+    answer(&seen, &["api", "web", "old"], "a", &logs).await;
+    let second = [("api", "api"), ("web", "web"), ("new", "new")];
+    let mut b = ProjectCopy::start_with(port, namespace, "b", &["--take-over"], "", true, &second);
+    let logs = || format!("--- a\n{}\n--- b\n{}", a.log(), b.log());
+    answer(&seen, &["api", "web", "new"], "b", &logs).await;
+    answer(&seen, &["old"], "a", &logs).await;
+    a.stop().await;
+    answer(&seen, &["api", "web", "new"], "b", &|| b.log()).await;
+    b.stop().await;
+    seen.client.shutdown_async().await;
+}
+
+/// A worker of the second copy that crashes is started again, whatever the first one still runs
+/// of the same name.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_restarts_a_crashed_worker_beside_the_one_left_running() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let namespace = "take-over-crash";
+    let seen = Observed::new(port, namespace);
+    let mut a = ProjectCopy::start(port, namespace, "a", &[]);
+    seen.wait_for(&a).await;
+    let flags = ["--take-over", "--leave-running", "api"];
+    let mut b = ProjectCopy::start(port, namespace, "b", &flags);
+    seen.wait_for(&b).await;
+    kill9(b.starts("api")[0]);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(b.starts("api").len(), 2, "{}", b.log());
+    seen.answered_by(&b).await.expect("restarted");
+    a.stop().await;
+    b.stop().await;
+    seen.client.shutdown_async().await;
+}
+
+/// `web` cannot be moved once `api` has been: the take-over ends failed, says which worker the
+/// other copy keeps, and that copy goes on running it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_that_cannot_move_every_worker_says_so() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let namespace = "take-over-incomplete";
+    let seen = Arc::new(Observed::new(port, namespace));
+    let mut a = ProjectCopy::start(port, namespace, "a", &[]);
+    seen.wait_for(&a).await;
+    let held = tokio::spawn({
+        let seen = seen.clone();
+        async move { seen.call("api::who", json!({ "ms": 8_000 })).await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut b =
+        ProjectCopy::start_failing(port, namespace, "b", &["--take-over"], "once:web", true);
+    let logs = || b.log();
+    answer(&seen, &["api"], "b", &logs).await;
+    kill9(b.starts("web")[0]);
+    let _ = held.await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while !b.log().contains("TAKE_OVER_INCOMPLETE") {
+        assert!(tokio::time::Instant::now() < deadline, "{}", b.log());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    answer(&seen, &["web"], "a", &|| b.log()).await;
+    answer(&seen, &["api"], "b", &|| b.log()).await;
+    a.stop().await;
+    let pid = b.daemon.id().unwrap().to_string();
+    std::process::Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .unwrap();
+    assert!(!b.exit().await.success(), "{}", b.log());
+    seen.client.shutdown_async().await;
+}
+
+/// The first copy, taken over, loses the engine for a moment: what did not move stays.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_taken_over_keeps_what_did_not_move_when_it_loses_the_engine() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let namespace = "take-over-cut-kept";
+    let through = Proxy::to(port).await;
+    let seen = Observed::new(port, namespace);
+    let mut a = ProjectCopy::start(through.port, namespace, "a", &[]);
+    seen.wait_for(&a).await;
+    let mut b = ProjectCopy::start_failing(port, namespace, "b", &["--take-over"], "web", false);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while !a.log().contains("took this one over") {
+        assert!(tokio::time::Instant::now() < deadline, "{}", b.log());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    through.cut();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(alive(a.starts("web")[0]), "{}", a.log());
+    answer(&seen, &["web"], "a", &|| a.log()).await;
+    answer(&seen, &["api"], "b", &|| b.log()).await;
+    a.stop().await;
+    b.stop().await;
+    seen.client.shutdown_async().await;
+}
+
+/// A replacement that dies after its name moved, while the old process drains: the old one is
+/// stopped all the same.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_stops_the_old_worker_when_the_new_one_dies_while_it_drains() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let namespace = "take-over-dies-late";
+    let seen = Arc::new(Observed::new(port, namespace));
+    let mut a = ProjectCopy::start(port, namespace, "a", &[]);
+    seen.wait_for(&a).await;
+    let held = tokio::spawn({
+        let seen = seen.clone();
+        async move { seen.call("api::who", json!({ "ms": 8_000 })).await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut b = ProjectCopy::start(port, namespace, "b", &["--take-over"]);
+    answer(&seen, &["api"], "b", &|| b.log()).await;
+    kill9(b.starts("api")[0]);
+    assert_eq!(held.await.unwrap(), Ok(json!("a")));
+    answer(&seen, &["api", "web"], "b", &|| b.log()).await;
+    eventually_dead(a.starts("api")[0]).await;
+    a.stop().await;
+    b.stop().await;
+    seen.client.shutdown_async().await;
+}
+
+/// A replaced process left running that exits before the first copy knows it was taken over
+/// does not take down the workers that start after it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_worker_that_exits_takes_nothing_with_it() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let namespace = "take-over-exit";
+    let seen = Arc::new(Observed::new(port, namespace));
+    let mut a = ProjectCopy::start(port, namespace, "a", &[]);
+    seen.wait_for(&a).await;
+    // `web` hands over only once this is answered, so `compose` has not moved.
+    let held = tokio::spawn({
+        let seen = seen.clone();
+        async move { seen.call("web::who", json!({ "ms": 9_000 })).await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let flags = ["--take-over", "--leave-running", "api"];
+    let mut b = ProjectCopy::start(port, namespace, "b", &flags);
+    answer(&seen, &["api"], "b", &|| b.log()).await;
+    kill9(a.starts("api")[0]);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(!held.is_finished(), "{}", b.log());
+    assert!(alive(a.starts("web")[0]), "{}", a.log());
+    assert_eq!(held.await.unwrap(), Ok(json!("a")), "{}", a.log());
+    seen.wait_for(&b).await;
+    a.stop().await;
+    b.stop().await;
+    seen.client.shutdown_async().await;
 }
 
 fn kill9(pid: i32) {

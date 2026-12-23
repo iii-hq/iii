@@ -577,7 +577,11 @@ impl Project {
         if self.inner.lock().await.restarts.replaced.contains(key) {
             return true;
         }
-        let held = self
+        // Refused this daemon's name: it can no longer tell, nor start anything.
+        if self.engine.fatal_error().is_some() {
+            return true;
+        }
+        let mut held = self
             .engine
             .successor_holds(
                 crate::daemon::DAEMON_WORKER_NAME,
@@ -585,12 +589,31 @@ impl Project {
                 key,
             )
             .await;
+        // A take-over moves the daemon's name last: a worker's may have gone before.
+        if held == Some(false)
+            && self
+                .engine
+                .name_was_handed_on(&self.project_namespace, key)
+                .await
+        {
+            held = Some(true);
+        }
         if held == Some(true) {
             let mut inner = self.inner.lock().await;
             inner.restarts.operator_took_control(Some(key));
             inner.restarts.replaced.insert(key.to_string());
         }
         held != Some(false)
+    }
+
+    /// Stops the containers whose names a later copy of this project had taken, and no other.
+    pub(crate) async fn stop_taken(&self) {
+        let containers: Vec<String> = self.file.read().await.containers.keys().cloned().collect();
+        for key in containers.iter().rev() {
+            if self.engine.was_taken(&self.project_namespace, key) {
+                self.down_alone(key, "retired".to_string()).await;
+            }
+        }
     }
 
     async fn drive_restarts_scoped(&self) {

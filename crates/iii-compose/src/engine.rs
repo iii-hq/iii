@@ -62,6 +62,11 @@ pub struct EngineClient {
     description: String,
     /// When the daemon that took this one over connected: it has this one's name. Zero until then.
     successor_since: std::sync::atomic::AtomicU64,
+    /// `(namespace, name)` of the workers the successor had taken when it showed.
+    taken: std::sync::Mutex<std::collections::BTreeSet<(String, String)>>,
+    /// The engine was lost while a take-over had nothing moved yet: what was started for it
+    /// is stopped at once.
+    lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The last few lines a container printed, for an error that would otherwise
@@ -142,6 +147,8 @@ impl EngineClient {
             exited: Default::default(),
             description: String::new(),
             successor_since: Default::default(),
+            taken: Default::default(),
+            lost: Default::default(),
         }
     }
 
@@ -152,6 +159,16 @@ impl EngineClient {
     /// and the engine rejects it fatally — see [`EngineClient::fatal_error`].
     /// Two copies of one project are a duplicate, not two projects.
     pub fn connect(address: &str, daemon_id: &str, namespace: &str) -> Self {
+        Self::connect_replacing(address, daemon_id, namespace, None)
+    }
+
+    /// As [`Self::connect`]; with `token`, for the handover of `daemon_id` opened with it.
+    pub(crate) fn connect_replacing(
+        address: &str,
+        daemon_id: &str,
+        namespace: &str,
+        token: Option<&str>,
+    ) -> Self {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let description = format!("compose daemon {}", &id[..8]);
         let mut metadata = iii_sdk::iii::WorkerMetadata {
@@ -160,6 +177,9 @@ impl EngineClient {
             ..Default::default()
         };
         metadata.namespace = Some(namespace.to_string());
+        if let Some(token) = token {
+            metadata.isolation = Some(replacement_isolation(token));
+        }
 
         let client = register_worker(
             address,
@@ -176,6 +196,8 @@ impl EngineClient {
             exited: Default::default(),
             description,
             successor_since: Default::default(),
+            taken: Default::default(),
+            lost: Default::default(),
         }
     }
 
@@ -218,6 +240,14 @@ impl EngineClient {
             .swap(successor, std::sync::atomic::Ordering::SeqCst)
             == 0
         {
+            let taken = workers
+                .iter()
+                .filter(|worker| worker["replaced"] == true)
+                .filter_map(|worker| {
+                    let namespace = worker["namespace"].as_str()?;
+                    Some((namespace.to_string(), worker["name"].as_str()?.to_string()))
+                });
+            self.taken().extend(taken);
             crate::report::daemon_line(
                 "another copy of compose took this one over; it stops here the workers it \
                  replaced, and what it did not replace stays supervised",
@@ -249,8 +279,83 @@ impl EngineClient {
         }))
     }
 
-    /// The compose file the daemon being taken over has for the project of `namespace`.
-    pub(crate) async fn peer_project_file(&self, namespace: &str) -> Option<String> {
+    fn taken(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<(String, String)>> {
+        self.taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the successor had taken `container`'s name when it showed.
+    pub(crate) fn was_taken(&self, namespace: &str, container: &str) -> bool {
+        self.taken()
+            .contains(&(namespace.to_string(), container.to_string()))
+    }
+
+    /// Whether a handover gave `container`'s name to a worker that is connected. Looked at twice,
+    /// apart: a process that has just exited may still be listed.
+    pub(crate) async fn name_was_handed_on(&self, namespace: &str, container: &str) -> bool {
+        let listed = async || {
+            self.worker_entries().await.is_ok_and(|workers| {
+                workers.iter().any(|worker| {
+                    worker["name"] == container
+                        && worker["namespace"] == namespace
+                        && worker["took_over"] == true
+                        && worker["replaced"] != true
+                })
+            })
+        };
+        if !listed().await {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        listed().await
+    }
+
+    /// The functions the worker `container` was refused, with the worker that serves each.
+    pub(crate) async fn refused_functions(
+        &self,
+        namespace: &str,
+        container: &str,
+    ) -> Vec<(String, Option<String>)> {
+        let workers = self.worker_entries().await.unwrap_or_default();
+        workers
+            .iter()
+            .filter(|worker| {
+                worker["name"] == container
+                    && worker["namespace"] == namespace
+                    && worker["replaced"] != true
+            })
+            .flat_map(|worker| contested_functions(&worker["refused_functions"]))
+            .collect()
+    }
+
+    /// Waits, within `within`, until the workers `container`'s name was taken from have answered
+    /// the calls they are running.
+    pub(crate) async fn wait_for_replaced(
+        &self,
+        namespace: &str,
+        container: &str,
+        within: Duration,
+    ) {
+        let deadline = tokio::time::Instant::now() + within;
+        while tokio::time::Instant::now() < deadline {
+            let busy = self.worker_entries().await.is_ok_and(|workers| {
+                workers.iter().any(|worker| {
+                    worker["name"] == container
+                        && worker["namespace"] == namespace
+                        && worker["replaced"] == true
+                        && worker["active_invocations"].as_u64().unwrap_or_default() > 0
+                })
+            });
+            if !busy {
+                return;
+            }
+            tokio::time::sleep(READINESS_POLL_INTERVAL).await;
+        }
+    }
+
+    /// The project of `namespace` as the daemon that answers `compose::list` has it.
+    async fn peer_project(&self, namespace: &str) -> Option<Value> {
         let listed = self
             .call_daemon(
                 "compose::list",
@@ -259,11 +364,33 @@ impl EngineClient {
             )
             .await
             .ok()?;
-        let project = listed["projects"]
+        listed["projects"]
             .as_array()?
             .iter()
-            .find(|project| project["namespace"] == namespace)?;
-        Some(project["file"].as_str()?.to_string())
+            .find(|project| project["namespace"] == namespace)
+            .cloned()
+    }
+
+    /// The compose file the daemon being taken over has for the project of `namespace`.
+    pub(crate) async fn peer_project_file(&self, namespace: &str) -> Option<String> {
+        Some(
+            self.peer_project(namespace).await?["file"]
+                .as_str()?
+                .to_string(),
+        )
+    }
+
+    /// The containers that daemon declares for the project of `namespace`.
+    pub(crate) async fn peer_containers(&self, namespace: &str) -> Vec<String> {
+        let project = self.peer_project(namespace).await;
+        let containers = project
+            .as_ref()
+            .and_then(|project| project["containers"].as_array());
+        containers
+            .into_iter()
+            .flatten()
+            .filter_map(|container| Some(container["container"].as_str()?.to_string()))
+            .collect()
     }
 
     /// `compose::down-alone`, on the daemon that holds the name `compose` here.
@@ -284,6 +411,18 @@ impl EngineClient {
 
     pub fn client(&self) -> &IIIClient {
         &self.client
+    }
+
+    pub(crate) fn mark_lost(&self) {
+        self.lost.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn lost_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.lost.clone()
+    }
+
+    pub(crate) fn is_lost(&self) -> bool {
+        self.lost.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Records that the managed engine exited, so teardown stops asking it.
@@ -644,13 +783,35 @@ impl EngineClient {
             .await
     }
 
-    /// Lets a second worker named `container` start and wait for the name. Returns the handover's
-    /// id, or why this engine cannot do it: it is older, it does not let this daemon, or no worker
-    /// of that name is connected ([`nobody_holds_it`]).
+    /// Lets a second worker named `container` start and wait for the name, or why this engine
+    /// cannot do it: it is older, it does not let this daemon, or no worker of that name is
+    /// connected ([`nobody_holds_it`]).
     pub(crate) async fn open_handover(
         &self,
         namespace: &str,
         container: &str,
+    ) -> std::result::Result<Handover, iii_sdk::Error> {
+        self.open(namespace, container, None)
+            .await
+            .map(|id| Handover { id, token: None })
+    }
+
+    /// As [`Self::open_handover`], for the replacement that says `token`. Opening again with the
+    /// same token keeps the handover open longer. Returns its id.
+    pub(crate) async fn open_handover_as(
+        &self,
+        namespace: &str,
+        container: &str,
+        token: &str,
+    ) -> std::result::Result<String, iii_sdk::Error> {
+        self.open(namespace, container, Some(token)).await
+    }
+
+    async fn open(
+        &self,
+        namespace: &str,
+        container: &str,
+        token: Option<&str>,
     ) -> std::result::Result<String, iii_sdk::Error> {
         let answer = self
             .handover(
@@ -658,6 +819,7 @@ impl EngineClient {
                     "action": "open",
                     "name": container,
                     "namespace": namespace,
+                    "replacement": token,
                     "timeout_ms": u64::try_from(HANDOVER_OPEN_FOR.as_millis()).unwrap_or(u64::MAX),
                 }),
                 Duration::from_millis(CALL_TIMEOUT_MS),
@@ -672,7 +834,8 @@ impl EngineClient {
             })
     }
 
-    /// Waits, within `wait`, until `child` has registered all it will. Nothing moves.
+    /// Waits, within `wait`, until `child` has registered all it will. Nothing moves. Returns the
+    /// functions it registers that a third worker serves.
     pub(crate) async fn handover_ready(
         &self,
         id: &str,
@@ -680,11 +843,12 @@ impl EngineClient {
         child: &Child,
         wait: Duration,
         log_dir: &std::path::Path,
-    ) -> Result<()> {
+    ) -> Result<Vec<(String, Option<String>)>> {
         let payload = json!({ "action": "ready", "handover_id": id, "timeout_ms": millis(wait) });
-        self.wait_for_replacement(payload, container, Some(child), wait, wait, log_dir)
-            .await
-            .map(drop)
+        let answer = self
+            .wait_for_replacement(payload, container, Some(child), wait, wait, log_dir)
+            .await?;
+        Ok(contested_functions(&answer["contested_functions"]))
     }
 
     /// Moves the name to `child` once it has registered, within `wait`, and gives the worker it
@@ -780,15 +944,23 @@ impl EngineClient {
         }
     }
 
-    /// Gives up a handover. `true` only when the engine says that nothing moved: with no answer
-    /// the name may be the replacement's, and stopping and starting the worker is right either way.
-    pub(crate) async fn cancel_handover(&self, id: &str) -> bool {
-        self.handover(
-            json!({ "action": "cancel", "handover_id": id }),
-            Duration::from_millis(CALL_TIMEOUT_MS),
-        )
-        .await
-        .is_ok()
+    /// Gives up a handover.
+    pub(crate) async fn cancel_handover(&self, id: &str) -> Cancelled {
+        let answer = self
+            .handover(
+                json!({ "action": "cancel", "handover_id": id }),
+                Duration::from_millis(CALL_TIMEOUT_MS),
+            )
+            .await;
+        match answer {
+            Ok(answer) if answer["status"] == "completed" => Cancelled::Moved,
+            Ok(_) => Cancelled::NothingMoved,
+            // The engine restarted, or the handover ran out.
+            Err(iii_sdk::Error::Remote { code, .. }) if code == "HANDOVER_NOT_FOUND" => {
+                Cancelled::NothingMoved
+            }
+            Err(_) => Cancelled::Unknown,
+        }
     }
 
     /// Whether a worker named `container` is connected in `namespace`.
@@ -890,6 +1062,8 @@ impl EngineClient {
             .worker_entries()
             .await?
             .iter()
+            // One whose name a handover moved on is there only to be stopped.
+            .filter(|worker| worker["replaced"] != true)
             .filter_map(|worker| {
                 let name = worker.get("name").and_then(|n| n.as_str())?;
                 let namespace = worker
@@ -929,6 +1103,43 @@ impl EngineClient {
     pub async fn shutdown(&self) {
         self.client.shutdown_async().await;
     }
+}
+
+/// An open `engine::workers::handover`.
+pub(crate) struct Handover {
+    pub(crate) id: String,
+    /// What its replacement says it is; with none, the first newcomer is it.
+    pub(crate) token: Option<String>,
+}
+
+/// What a worker declares as its `isolation` (`III_ISOLATION` in its environment) to be the
+/// replacement of the handover opened with `token`.
+pub(crate) fn replacement_isolation(token: &str) -> String {
+    format!("handover:{token}")
+}
+
+/// What giving up a handover found.
+pub(crate) enum Cancelled {
+    NothingMoved,
+    /// The name is the replacement's: `complete` went through and its answer was lost, or the
+    /// replacement died before the old worker had answered its calls.
+    Moved,
+    /// The engine did not answer.
+    Unknown,
+}
+
+fn contested_functions(listed: &Value) -> Vec<(String, Option<String>)> {
+    listed
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|function| {
+            Some((
+                function["function_id"].as_str()?.to_string(),
+                function["worker_name"].as_str().map(str::to_string),
+            ))
+        })
+        .collect()
 }
 
 /// First function that appeared outside `expected` while this container was

@@ -367,6 +367,9 @@ impl WorkerFeatures {
     }
 }
 
+/// `(function, worker that serves it)`, for each function a connection was refused.
+pub type RefusedFunctions = Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>;
+
 #[derive(Clone)]
 pub struct WorkerConnection {
     pub id: Uuid,
@@ -429,6 +432,12 @@ pub struct WorkerConnection {
     pub reattach_token: Uuid,
     /// Protocol features declared on `engine::workers::register`.
     pub features: Arc<WorkerFeatures>,
+    /// A handover gave this connection's name to another: it stays only to be stopped.
+    pub replaced: Arc<AtomicBool>,
+    /// It has its name because a handover moved it here.
+    pub took_over: Arc<AtomicBool>,
+    /// Functions it registered and the engine refused, with the worker that serves each.
+    pub refused_functions: RefusedFunctions,
     /// The removed message types (`REMOVED_MESSAGES` in the engine) this
     /// connection was warned about, one bit each.
     pub removed_messages_warned: Arc<AtomicU8>,
@@ -506,6 +515,9 @@ impl WorkerConnection {
             cleanup_done: Arc::new(watch::channel(false).0),
             reattach_token: Uuid::new_v4(),
             features: Arc::new(WorkerFeatures::default()),
+            replaced: Arc::default(),
+            took_over: Arc::default(),
+            refused_functions: Arc::default(),
             removed_messages_warned: Arc::new(AtomicU8::new(0)),
             removed_messages_pending: Arc::default(),
             inflight_depths: Arc::default(),
@@ -549,6 +561,9 @@ impl WorkerConnection {
             receive_sdk_version: Arc::new(StdRwLock::new(None)),
             reattach_token: Uuid::new_v4(),
             features: Arc::new(WorkerFeatures::default()),
+            replaced: Arc::default(),
+            took_over: Arc::default(),
+            refused_functions: Arc::default(),
             removed_messages_warned: Arc::new(AtomicU8::new(0)),
             removed_messages_pending: Arc::default(),
             inflight_depths: Arc::default(),

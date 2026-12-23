@@ -721,7 +721,7 @@ pub struct Daemon {
     /// The next whole-project `up` takes over another copy of it (`--take-over`).
     take_over: std::sync::Mutex<Option<BTreeSet<String>>>,
     /// The open handover of this daemon's own name, until the name is moved.
-    own_handover: std::sync::Mutex<Option<String>>,
+    own_handover: std::sync::Mutex<Option<(String, String)>>,
     shutdown: crate::shutdown::ShutdownController,
     /// Joined before project state is cleared; supervision must not write later.
     supervisor: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -982,6 +982,7 @@ impl Daemon {
             project_namespace_override,
             engine_policy,
             crate::shutdown::ShutdownController::default(),
+            None,
         )
     }
 
@@ -991,6 +992,8 @@ impl Daemon {
         project_namespace_override: Option<String>,
         engine_policy: EnginePolicy,
         shutdown: crate::shutdown::ShutdownController,
+        // Says which handover of its own name this daemon is the replacement of.
+        token: Option<&str>,
     ) -> Arc<Self> {
         // A managed file is the sole engine source. Public callers receive the
         // same guarantee as the CLI: workers and policy checks cannot point at
@@ -1002,10 +1005,11 @@ impl Daemon {
         // The name stays fixed and the *namespace* carries the identity, so
         // the lease is `(daemon_namespace, compose)`: two machines coexist, and two
         // daemons claiming to be the same machine cannot.
-        let engine = Arc::new(EngineClient::connect(
+        let engine = Arc::new(EngineClient::connect_replacing(
             &engine_url,
             DAEMON_WORKER_NAME,
             &daemon_namespace,
+            token,
         ));
 
         let daemon = Arc::new(Self {
@@ -1059,10 +1063,10 @@ impl Daemon {
     }
 
     /// Makes the next whole-project `up` take over another copy of the project. `own_handover`
-    /// is that of the daemon's name, when another daemon holds it.
+    /// is that of the daemon's name and its token, when another daemon holds it.
     pub(crate) fn set_take_over(
         &self,
-        own_handover: Option<String>,
+        own_handover: Option<(String, String)>,
         leave_running: BTreeSet<String>,
     ) {
         *self.take_over() = Some(leave_running);
@@ -1075,17 +1079,54 @@ impl Daemon {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn own_handover(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+    fn own_handover(&self) -> std::sync::MutexGuard<'_, Option<(String, String)>> {
         self.own_handover
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Moves this daemon's name from the copy it took over to this one.
-    pub(crate) async fn take_own_name_over(&self) {
-        let Some(handover) = self.own_handover().take() else {
+    /// Moves this daemon's name from the copy it took over to this one. Keeps trying, and
+    /// keeps the handover open meanwhile: one that runs out refuses this daemon the name.
+    pub(crate) async fn take_own_name_over(self: &Arc<Self>) {
+        if self.move_own_name().await {
             return;
+        }
+        let daemon = self.clone();
+        tokio::spawn(async move {
+            let shutdown = daemon.shutdown.signal();
+            loop {
+                if shutdown
+                    .clone()
+                    .run(tokio::time::sleep(OWN_HANDOVER_RETRY))
+                    .await
+                    .is_none()
+                    || daemon.engine.fatal_error().is_some()
+                    || daemon.move_own_name().await
+                {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Whether there is nothing left to move.
+    async fn move_own_name(&self) -> bool {
+        let Some((mut handover, token)) = self.own_handover().clone() else {
+            return true;
         };
+        match self
+            .engine
+            .open_handover_as(&self.daemon_namespace, &self.worker_name, &token)
+            .await
+        {
+            Ok(renewed) => {
+                handover = renewed;
+                *self.own_handover() = Some((handover.clone(), token));
+            }
+            // Gone with a restart of the engine: the name is whoever asked for it first.
+            Err(error) if crate::engine::nobody_holds_it(&error) => {}
+            Err(error) => crate::report::daemon_line(&format!("compose::*: {error}"), true),
+        }
         let moved = self
             .engine
             .complete_handover(
@@ -1097,12 +1138,18 @@ impl Daemon {
                 Path::new(""),
             )
             .await;
-        // Left open: whenever the other copy stops, the name is this one's.
-        if let Err(error) = moved {
-            crate::report::daemon_line(
-                &format!("compose::* still answers from the other copy until it stops: {error}"),
-                true,
-            );
+        match moved {
+            Ok(_) => {
+                self.own_handover().take();
+                true
+            }
+            Err(error) => {
+                crate::report::daemon_line(
+                    &format!("compose::* still answers from the other copy, trying again: {error}"),
+                    true,
+                );
+                false
+            }
         }
     }
 
@@ -3402,7 +3449,7 @@ impl Daemon {
         }
         // Not moved yet: a take-over that failed leaves the other daemon as it was.
         let own_handover = self.own_handover().take();
-        if let Some(handover) = own_handover {
+        if let Some((handover, _)) = own_handover {
             self.engine.cancel_handover(&handover).await;
         }
         self.engine.shutdown().await;
@@ -3424,13 +3471,14 @@ impl Daemon {
     /// connect again. The process stays until it is told to stop.
     async fn retire(&self) {
         crate::report::daemon_line(
-            "lost the engine after being taken over: stopping the workers left here",
+            "lost the engine after being taken over: stopping the workers that were replaced; \
+             the others stay, and are not restarted any more",
             false,
         );
         self.engine.mark_exited();
         self.engine.shutdown().await;
         for project in self.loaded().await {
-            project.down(None, "retired".to_string()).await;
+            project.stop_taken().await;
         }
     }
 
@@ -3655,6 +3703,8 @@ pub const DAEMON_WORKER_NAME: &str = "compose";
 const TAKEN_OVER_CHECK_EVERY: u32 = 4;
 /// How long moving the daemon's own name may take.
 const OWN_HANDOVER_WAIT: Duration = Duration::from_secs(30);
+/// How long before trying again to move it.
+const OWN_HANDOVER_RETRY: Duration = Duration::from_secs(5);
 
 /// Opens the handover of the daemon name `compose` in `namespace`, for a daemon about to connect
 /// with `--take-over`. `None` when nobody holds the name, or after waiting up to `wait` for the
@@ -3663,11 +3713,15 @@ pub(crate) async fn open_own_handover(
     engine_url: &str,
     namespace: &str,
     wait: Duration,
+    token: &str,
 ) -> Option<String> {
     // Under a name of its own: the daemon's is what is being handed over.
     let name = format!("compose-take-over:{}", uuid::Uuid::new_v4().simple());
     let engine = EngineClient::connect(engine_url, &name, namespace);
-    let handover = match engine.open_handover(namespace, DAEMON_WORKER_NAME).await {
+    let handover = match engine
+        .open_handover_as(namespace, DAEMON_WORKER_NAME, token)
+        .await
+    {
         Ok(handover) => Some(handover),
         Err(error) if crate::engine::nobody_holds_it(&error) => None,
         Err(error) => {

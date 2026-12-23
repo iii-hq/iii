@@ -145,6 +145,19 @@ struct LifecycleOptions {
     worker: Option<String>,
 }
 
+/// Request fields of `compose::down-alone`.
+#[allow(dead_code)]
+#[derive(JsonSchema)]
+struct DownAloneOptions {
+    /// Optional daemon guard. Use the `iii call --namespace` flag to route.
+    namespace: Option<String>,
+    /// Compose file on the daemon host. Defaults to the project this daemon
+    /// serves, else `worker-compose.yaml` in the daemon working directory.
+    file: Option<String>,
+    /// The container to stop. Those that start after it keep running.
+    container: String,
+}
+
 /// Request fields used by `compose::up`.
 #[allow(dead_code)]
 #[derive(JsonSchema)]
@@ -2298,8 +2311,8 @@ fn schema_table() -> &'static [SchemaTriple] {
             ),
             (
                 "compose::down-alone",
-                schema_for_value::<LifecycleOptions>(),
-                schema_for_value::<MutationOutcome>(),
+                schema_for_value::<DownAloneOptions>(),
+                schema_for_value::<crate::lifecycle::OpResult>(),
             ),
             (
                 "compose::list",
