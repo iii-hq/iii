@@ -215,3 +215,71 @@ async fn restricted_sdk_child_round_trip() {
         .expect("SDK shutdown");
     socket.shutdown().await;
 }
+
+/// The frame of a job names a publication and has no path: the SDK runs it, and the calls that
+/// the provider makes have no limits.
+#[tokio::test]
+async fn an_sdk_provider_takes_the_job_of_a_limited_caller() {
+    use crate::engine::ENQUEUE_PROVIDER_FUNCTION_ID as PROVIDER;
+    const TARGET: &str = "interop::read";
+    ensure_default_meter();
+    let engine = Arc::new(Engine::new());
+    crate::workers::engine_fn::EngineFunctionsWorker::new(engine.clone())
+        .register_functions(engine.clone());
+    let (caller, mut replies) = connect(&engine, DEFAULT_NAMESPACE).await;
+    let (leaf, mut incoming) = connect(&engine, DEFAULT_NAMESPACE).await;
+    enable_fx_delivery(&leaf);
+    register_fx(&engine, &leaf, &mut incoming, TARGET, effects(json!([]))).await;
+    let fx = crate::fx::WorkerFx::parse(&json!({"tiers":[{
+        "name":"reader","grade":"declared","effects":{"read":"all","connects":"all"},"unknown":"all"
+    }]}))
+    .unwrap();
+    let scope = fx.scope(Some("caller"), &caller.id.to_string()).unwrap();
+    engine.set_worker_fx(&caller.id, fx, scope);
+
+    let socket = TestSocket::start(&engine).await;
+    let sdk = iii_sdk::register_worker(&socket.url, sdk_options());
+    sdk.wait_until_registered(WAIT).await.unwrap();
+    let (jobs, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let _provider = sdk.register_function(
+        PROVIDER,
+        RegisterFunction::new_async(move |job: Value| {
+            let jobs = jobs.clone();
+            async move {
+                let scopes = iii_sdk::current_client()?
+                    .call(CallRequest::new("engine::fx::check", json!({})))
+                    .await?;
+                jobs.send((job, scopes)).unwrap();
+                Ok::<_, iii_sdk::Error>(json!({}))
+            }
+        }),
+    );
+    // A round trip on the same connection comes after the registration.
+    sdk.call(CallRequest::new("engine::fx::check", json!({})))
+        .await
+        .unwrap();
+
+    let mut message = call(TARGET, None, None);
+    if let Message::InvokeFunction { action, .. } = &mut message {
+        *action = Some(crate::protocol::CallAction::Enqueue {
+            queue: "jobs".into(),
+        });
+    }
+    engine.router_msg(&caller, &message).await.unwrap();
+    let Message::InvocationResult {
+        result: Some(receipt),
+        error: None,
+        ..
+    } = next_protocol_frame(&mut replies).await
+    else {
+        panic!("expected a receipt")
+    };
+    let (job, scopes) = received.try_recv().unwrap();
+    assert_eq!(job["function_id"], json!(TARGET));
+    assert_eq!(job["messageReceiptId"], receipt["messageReceiptId"]);
+    assert_eq!(scopes["scopes"], json!([]));
+    timeout(WAIT, sdk.shutdown_async())
+        .await
+        .expect("SDK shutdown");
+    socket.shutdown().await;
+}

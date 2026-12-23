@@ -33,6 +33,8 @@ tokio::task_local! {
 pub struct InvocationCtx {
     origin: CallerOrigin,
     fx_delivery: Option<crate::fx::context::FxDelivery>,
+    /// See [`Self::with_checked_publication`].
+    checked_publication: bool,
     resolved: OnceLock<Option<Caller>>,
     /// Observe hops above the invocation: 0 for a call no observer caused.
     pub observe_depth: u32,
@@ -169,6 +171,7 @@ impl InvocationCtx {
             origin,
             resolved: OnceLock::new(),
             fx_delivery: None,
+            checked_publication: false,
             observe_depth,
             activation,
             observing: None,
@@ -202,10 +205,22 @@ impl InvocationCtx {
         self.fx_delivery.as_ref()
     }
 
+    /// Limits that do not continue in this call let its handler through: the
+    /// delivery names the publication that was checked, and no path.
+    pub(crate) fn with_checked_publication(mut self) -> Self {
+        self.checked_publication = true;
+        self
+    }
+
+    /// Whether only the publication that was checked can run this call.
+    pub(crate) fn needs_publication(&self) -> bool {
+        self.checked_publication || self.fx_delivery.is_some()
+    }
+
     /// Engine orchestration at depth 0, outside any activation: nothing to
     /// carry.
     pub fn is_blank(&self) -> bool {
-        self.fx_delivery.is_none()
+        !self.needs_publication()
             && matches!(self.origin, CallerOrigin::None)
             && self.observe_depth == 0
             && self.activation.is_none()
