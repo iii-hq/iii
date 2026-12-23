@@ -31,8 +31,9 @@ pub const NOTE: &str = "Written by the boundary test. Each effect comes from a t
     laws: what the author states on the registration; no test proves a law. \
     not_reached: the lines of the function that no case ran.";
 
-/// The text for a private function with a type on a table, and no case.
-const NEEDS_CASE: &str = "a private function needs a case of its own too, which the engine refuses";
+/// The text for a private function with no case: with a type on a table, or with no effect.
+pub const NEEDS_CASE: &str =
+    "a private function needs a case of its own too, which the engine refuses";
 /// After [`NOTE`] in a list with a `not_seen`.
 pub const NOT_SEEN_NOTE: &str = " not_seen: what the check did not see; the function is at most declared, \
     also when the cases ran each line of it.";
