@@ -2107,10 +2107,11 @@ fn v8_summary_keeps_each_position_of_the_type_strip() {
 fn v8_summary_reads_a_map_with_no_place() {
     let map =
         serde_json::json!({ "version": 3, "sources": [], "sourcesContent": [], "mappings": "" });
-    let types = "import {\n  Id,\n} from './id'\nexport type Note = { id: Id }\n";
+    let types = "/*\n  The notes.\n*/\nimport {\n  Id,\n} from './id'\nexport type Note = { id: Id }\nexport {}\n";
     for (text, only_types) in [
         (types.to_string(), true),
         (format!("{types}save()\n"), false),
+        (format!("// a /*\nsave()\n{types}"), false),
     ] {
         let (run, file, _) = loader_run("v8-types");
         fs::write(&file, &text).unwrap();

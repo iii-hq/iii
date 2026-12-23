@@ -102,8 +102,9 @@ function placesOf(ran, text) {
   }
 }
 
-// An import of names that only types use: a loader makes no code of it.
-const IMPORT = /^\s*import\s[^;'"()]*\sfrom\s*(['"]).*?\1;?/gm
+// What a loader makes no code of: a comment, an import of names that only types
+// use, and `export {}`.
+const NO_CODE = /\/\/.*|\/\*[^]*?\*\/|^\s*import\s[^;'"()]*\sfrom\s*(['"]).*?\1;?|^\s*export\s*\{\s*\};?/gm
 
 function placesIn(data, ran, text) {
   const own = data.sourcesContent?.findIndex((content) => content?.replace(/^\uFEFF/, '') === text) ?? -1
@@ -125,7 +126,7 @@ function placesIn(data, ran, text) {
     start += length + 1
   })
   // With no place of the file, the file must have no code.
-  if (!map.some((place) => place[1] >= 0) && lines((strip(text) ?? text).replace(IMPORT, ''), []).length > 0) return null
+  if (!map.some((place) => place[1] >= 0) && lines((strip(text) ?? text).replace(NO_CODE, ''), []).length > 0) return null
   return { length: start - 1, map }
 }
 
