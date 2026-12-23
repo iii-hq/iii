@@ -1657,16 +1657,26 @@ hops. A refusal returns `FX_DENIED` before delivery; policy diagnostics can incl
 change, and `graph_version`. When a tier requires `enforced` and the chain is `confirmed`, the
 refusal says that a function on the chain does not run under a live seal. The engine exempts its
 own hosted functions, not any ID prefix, and
-still applies existing access control. The same rules apply to `void` calls. For enqueue, the check
-happens before admission and is not a continuation at dequeue. Observer creation checks read access
-for an available source worker (not merely a resource type) and coverage for an available target.
-An absent or still-publishing endpoint can stay pending; a known denial refuses creation. If a
-pending observer's endpoint becomes available but does not pass FX, it stays pending with an
-`FX_DENIED` reason until the endpoint or creator policy changes. Before queueing and again before
-delivery, the engine checks the creator's current limit against the target and the worker that
-actually produced the event, not a later owner of the same source function. The target contributes
-no effects to the source function's graph. Worker middleware and legacy executors that cannot
-preserve a restricted delivery are refused; unrestricted calls remain compatible.
+still applies existing access control. The same rules apply to `void` calls.
+
+When a call with the `enqueue` action has limits on its path, the engine checks the named function
+against them, and then the queue provider that writes the job (`engine::queue::enqueue`, in the
+namespace of the named function). Both must pass before the provider gets the job. A caller whose
+tiers do not admit the write of the provider cannot queue a function, as it cannot call the provider
+itself. A provider with no declared effects is `unknown`: the caller needs an `unknown` grant for it.
+The limits of the caller stop at the queue: the call that the queue makes later starts a new chain.
+If the worker of the provider registers it again between this check and the job, the `enqueue` can
+fail with the code `enqueue_error` and a message that starts with `FX_DENIED`. The provider then does
+not get the job, and a new `enqueue` is checked against the new registration.
+
+Observer creation checks read access for an available source worker (not merely a resource type) and
+coverage for an available target. An absent or still-publishing endpoint can stay pending; a known
+denial refuses creation. If a pending observer's endpoint becomes available but does not pass FX, it
+stays pending with an `FX_DENIED` reason until the endpoint or creator policy changes. Before
+queueing and again before delivery, the engine checks the creator's current limit against the target
+and the worker that actually produced the event, not a later owner of the same source function. The
+target contributes no effects to the source function's graph. Worker middleware and legacy executors
+that cannot preserve a restricted delivery are refused; unrestricted calls remain compatible.
 
 ### Function bounds and payload references
 
@@ -1725,6 +1735,37 @@ check uses the caller's actual context and existing access controls. For a polic
 the same structured error the routed call would see. `route_undetermined` means middleware must
 run to determine the outcome, not that the policy denied the call. The check invokes no target,
 learns no call edges, and issues no authorization token. Dispatch always checks again.
+
+A request has no `action`. To preview the limits of an `enqueue`, send two requests in the same
+namespace: one for the named function with its data, and one for `engine::queue::enqueue` with the
+input that the engine gives to the provider. For example, for an `enqueue` of `orders::get` on the
+queue `orders`:
+
+```json
+{
+  "calls": [
+    { "function_id": "orders::get", "namespace": "shop", "payload": { "id": "o-1" } },
+    {
+      "function_id": "engine::queue::enqueue",
+      "namespace": "shop",
+      "payload": {
+        "queue": "orders",
+        "function_id": "orders::get",
+        "namespace": "shop",
+        "data": { "id": "o-1" },
+        "messageReceiptId": "preview",
+        "traceparent": null,
+        "baggage": null
+      }
+    }
+  ]
+}
+```
+
+For a real `enqueue`, the engine makes `messageReceiptId` and fills in `traceparent` and `baggage`.
+In the namespace `default`, the input of the provider has no `namespace`. The preview applies the
+access control of the session to both. An `enqueue` applies it only to the named function: for a
+session that cannot call the provider, the preview gives `FORBIDDEN`, and the `enqueue` can pass.
 
 `fx::tiers` is the offline counterpart served by Compose. For example:
 

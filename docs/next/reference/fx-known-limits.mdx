@@ -258,7 +258,7 @@ The door runs only a payload that a trusted key signed for its role (`jail`: `ii
 | `self-declared` | The author of the worker says so. | Nothing that a tool checked. |
 | `declared` | The check read every effect of the function in its code. | Mistakes on the paths that the scan can read. |
 | `confirmed` | `declared`, a case of `cases.json` calls the function, the coverage of the run shows no line of the function that did not run, and a case showed each table of a database that a type of the function names. | Mistakes on the paths that the run took. |
-| `enforced` | `confirmed`, from a trusted package, and its worker runs under a live seal now. | A worker that does more than it declares: the boundary refuses it. |
+| `enforced` | `confirmed`, from a trusted package, and its worker runs under a live seal now. | A worker that opens a connection or a file that it does not declare: the boundary refuses it. A call to a function of another worker is not held by the boundary: the seal opens the worker functions of its namespace, and does not read `interface.json` for them. Only the tiers and the bounds on the path of the call hold it, at each hop; with none, no limit on effects holds it. See [A sealed worker](../using-iii/compose#a-sealed-worker). |
 | `proven` | Reserved. No function reaches it. | A tier that requires `proven` admits no function. |
 
 A worker whose author hides on purpose what it does can get `confirmed`: it can act in the check in
@@ -269,7 +269,7 @@ seal holds its connections and files, whatever its grade is.
 
 | Limit | Effect |
 |---|---|
-| The scan reads the effects of the code that it can follow. | An effect on a path that the scan cannot read and that no case runs is not in `interface.json`. On a sealed run, the boundary refuses it; on an unsealed run, nothing stops it. |
+| The scan reads the effects of the code that it can follow. | An effect on a path that the scan cannot read and that no case runs is not in `interface.json`. On a sealed run, the boundary refuses it when it is a connection or a file; on an unsealed run, nothing stops it. |
 | A function with a line that the coverage shows as not run | Its grade stays `declared`. |
 | A file of the function that the coverage does not have, a line that ran in part, or a line that only the start or the case of another function ran | It counts as run: the function can be `confirmed`. |
 | A function with one case that passes and one that fails, or with a case that fails only in its run without its mocks | The lines that ran before the error count as run: the function can be `confirmed`, also when the error came before an effect that no type states. A warning names a case that failed with its mocks, or that has none. For a run without the mocks, there is a warning only when that run ran a line of the function that no other run ran. When the case calls a function of another worker, which calls this one, and that call fails, there is no warning. |
