@@ -8,6 +8,7 @@ export const links = {
   blog: '/blog',
   roadmap: '/roadmap',
   benchmarks: '/benchmarks',
+  download: '/download',
   github: 'https://github.com/iii-hq/iii',
   workers: 'https://github.com/iii-hq/workers',
   discord: 'https://discord.gg/iiidev',

@@ -634,3 +634,124 @@ describe('Fetch span attributes', () => {
     expect(spanMock.setStatus).toHaveBeenCalledWith({ code: SpanStatusCode.ERROR })
   })
 })
+
+describe('Fetch trace context', () => {
+  const nativeFetch = globalThis.fetch
+  let unpatch: () => void
+
+  afterEach(async () => {
+    unpatch?.()
+    globalThis.fetch = nativeFetch
+    const { context, propagation } = await import('@opentelemetry/api')
+    propagation.disable()
+    context.disable()
+  })
+
+  it('sends the trace context to an outside host but never the baggage', async () => {
+    const { context, propagation, trace } = await import('@opentelemetry/api')
+    const { AsyncLocalStorageContextManager } = await import('@opentelemetry/context-async-hooks')
+    context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable())
+    // Writes both headers, as the SDK's W3C trace context + baggage propagator does.
+    propagation.setGlobalPropagator({
+      inject(ctx, carrier, setter) {
+        setter.set(carrier, 'traceparent', '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01')
+        const baggage = propagation.getBaggage(ctx)
+        if (baggage) {
+          setter.set(
+            carrier,
+            'baggage',
+            baggage
+              .getAllEntries()
+              .map(([k, v]) => `${k}=${encodeURIComponent(v.value)}`)
+              .join(','),
+          )
+        }
+      },
+      extract: ctx => ctx,
+      fields: () => ['traceparent', 'baggage'],
+    })
+
+    const spanMock = { setAttribute: vi.fn(), setStatus: vi.fn(), recordException: vi.fn(), end: vi.fn() }
+    const tracerMock = {
+      startActiveSpan: vi
+        .fn()
+        .mockImplementation(
+          (_name: string, _opts: unknown, _ctx: unknown, fn: (span: typeof spanMock) => unknown) =>
+            fn(spanMock),
+        ),
+    }
+    const { patchGlobalFetch, unpatchGlobalFetch } = await import('@iii-dev/helpers/observability')
+    unpatch = unpatchGlobalFetch
+    const fakeFetch = vi.fn().mockResolvedValue(new Response('ok', { status: 200 }))
+    // Another test's OTel setup may have left fetch patched; patch afresh.
+    unpatchGlobalFetch()
+    globalThis.fetch = fakeFetch
+    patchGlobalFetch(tracerMock as unknown as Tracer)
+
+    const withBaggage = propagation.setBaggage(
+      trace.setSpanContext(context.active(), {
+        traceId: '0af7651916cd43dd8448eb211c80319c',
+        spanId: 'b7ad6b7169203331',
+        traceFlags: 1,
+      }),
+      propagation.createBaggage({ 'iii.tag.message': { value: 'a person\'s words' } }),
+    )
+    await context.with(withBaggage, () => globalThis.fetch('https://api.example.com/v1/items'))
+    await context.with(withBaggage, () =>
+      globalThis.fetch('https://api.example.com/v1/items', { headers: { baggage: 'chosen=by-caller' } }),
+    )
+
+    const sent = (call: number) => new Headers((fakeFetch.mock.calls[call][1] as RequestInit).headers)
+    expect(sent(0).get('traceparent')).toBe('00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01')
+    expect(sent(0).get('baggage')).toBeNull()
+    // A baggage header the caller set itself still goes out.
+    expect(sent(1).get('baggage')).toBe('chosen=by-caller')
+  })
+
+  it('executeTracedRequest sends the trace context but never the baggage', async () => {
+    const { context, propagation, trace } = await import('@opentelemetry/api')
+    const { AsyncLocalStorageContextManager } = await import('@opentelemetry/context-async-hooks')
+    context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable())
+    // Writes both headers, as the SDK's W3C trace context + baggage propagator does.
+    propagation.setGlobalPropagator({
+      inject(ctx, carrier, setter) {
+        setter.set(carrier, 'traceparent', '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01')
+        const baggage = propagation.getBaggage(ctx)
+        if (baggage) {
+          setter.set(
+            carrier,
+            'baggage',
+            baggage
+              .getAllEntries()
+              .map(([k, v]) => k + '=' + encodeURIComponent(v.value))
+              .join(','),
+          )
+        }
+      },
+      extract: ctx => ctx,
+      fields: () => ['traceparent', 'baggage'],
+    })
+    const fakeFetch = vi.fn().mockResolvedValue(new Response('ok', { status: 200 }))
+    globalThis.fetch = fakeFetch
+    const { executeTracedRequest } = await import('@iii-dev/helpers/observability')
+
+    const withBaggage = propagation.setBaggage(
+      trace.setSpanContext(context.active(), {
+        traceId: '0af7651916cd43dd8448eb211c80319c',
+        spanId: 'b7ad6b7169203331',
+        traceFlags: 1,
+      }),
+      propagation.createBaggage({ 'iii.tag.message': { value: "a person's words" } }),
+    )
+    await context.with(withBaggage, () => executeTracedRequest('https://api.example.com/v1/items'))
+    await context.with(withBaggage, () =>
+      executeTracedRequest('https://api.example.com/v1/items', { headers: { baggage: 'chosen=by-caller' } }),
+    )
+
+    const sent = (call: number) => new Headers((fakeFetch.mock.calls[call][1] as RequestInit).headers)
+    expect(sent(0).get('traceparent')).toBe('00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01')
+    expect(sent(0).get('baggage')).toBeNull()
+    // A baggage header the caller set itself still goes out.
+    expect(sent(1).get('baggage')).toBe('chosen=by-caller')
+  })
+})

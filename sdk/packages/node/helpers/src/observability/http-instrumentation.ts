@@ -64,6 +64,10 @@ export async function executeTracedRequest(
         }
         const carrier: Record<string, string> = {}
         propagation.inject(otelContext.active(), carrier)
+        // Baggage is for the engine and its workers: callers put titles,
+        // message previews and ids in it. Outside hosts get the trace
+        // context only. A baggage header the caller set itself is kept.
+        delete carrier.baggage
         for (const [k, v] of Object.entries(carrier)) headers.set(k, v)
 
         for (const h of SAFE_REQUEST_HEADERS) {

@@ -1,0 +1,88 @@
+/*
+ * The header's Download button draws the eye once per page load: about a second in, the arrow lifts out through the
+ * top of its icon, drops back into the tray (which dips as it lands) and the button pops once. Nothing loops; hover
+ * replays a small nudge. Reduced motion: no movement at all.
+ */
+
+.cta {
+  animation: pop 420ms var(--motion-ease-out) 1.78s;
+}
+
+/* Outer group: the one-shot lift and drop. The icon's viewBox clips the arrow while it is above the top edge. */
+.drop {
+  animation: drop 900ms 1.2s;
+}
+
+/* Inner group: the hover nudge, separate so ending a hover never replays the drop. */
+@media (hover: hover) {
+  .cta:hover .nudge {
+    animation: nudge 360ms var(--motion-ease-out);
+  }
+}
+
+.tray {
+  animation: dip 900ms var(--motion-ease-out) 1.2s;
+}
+
+@keyframes drop {
+  0% {
+    translate: 0 0;
+    animation-timing-function: cubic-bezier(0.5, 0, 0.75, 0);
+  }
+  28% {
+    translate: 0 -18px;
+    animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  65% {
+    translate: 0 2px;
+    animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1);
+  }
+  82% {
+    translate: 0 -1px;
+  }
+  100% {
+    translate: 0 0;
+  }
+}
+
+@keyframes dip {
+  0%,
+  58% {
+    translate: 0 0;
+  }
+  68% {
+    translate: 0 1.5px;
+  }
+  100% {
+    translate: 0 0;
+  }
+}
+
+@keyframes pop {
+  0%,
+  100% {
+    scale: 1;
+  }
+  40% {
+    scale: 1.06;
+  }
+}
+
+@keyframes nudge {
+  0%,
+  100% {
+    translate: 0 0;
+  }
+  45% {
+    translate: 0 2.5px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cta,
+  .drop,
+  .tray,
+  .cta:hover .nudge {
+    animation: none;
+  }
+}

@@ -23,8 +23,22 @@ fn code(error: iii_sdk::Error) -> String {
 }
 
 async fn upgrade_status(address: std::net::SocketAddr, token: Option<&str>) -> u16 {
+    upgrade_status_from(address, token, None).await
+}
+
+/// [`upgrade_status`] with `origin` as the `Origin` of the upgrade, as a browser sends one.
+async fn upgrade_status_from(
+    address: std::net::SocketAddr,
+    token: Option<&str>,
+    origin: Option<&str>,
+) -> u16 {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let mut request = format!("ws://{address}/").into_client_request().unwrap();
+    if let Some(origin) = origin {
+        request
+            .headers_mut()
+            .insert("Origin", origin.parse().unwrap());
+    }
     if let Some(token) = token {
         request
             .headers_mut()
@@ -47,6 +61,14 @@ async fn the_sealed_listener_accepts_only_an_armed_run_token() {
     let start = Start::new("orders", "orders");
     start.arm(&control, None).await.unwrap();
     assert_eq!(upgrade_status(engine.sealed, Some(&start.token)).await, 101);
+    // Its session has `rbac`, and it admits no browser, as the main listener without `rbac`.
+    let main = engine.main.trim_start_matches("ws://").parse().unwrap();
+    for (address, token) in [(engine.sealed, Some(start.token.as_str())), (main, None)] {
+        for origin in ["https://example.com", "http://127.0.0.1:8000", "null"] {
+            let status = upgrade_status_from(address, token, Some(origin)).await;
+            assert_eq!(status, 403, "{address} from {origin}");
+        }
+    }
     start.revoke(&control, "stop").await.unwrap();
     assert_eq!(upgrade_status(engine.sealed, Some(&start.token)).await, 401);
     control.shutdown_async().await;

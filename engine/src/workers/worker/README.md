@@ -49,6 +49,7 @@ engine:
 | `handshake_timeout_ms` | integer | Deadline for an accepted connection to complete the WebSocket upgrade. Defaults to `10000`. |
 | `idle_timeout_ms` | integer | A worker session that sends nothing for this long is closed and cleaned up like a disconnect, freeing its worker name, functions and observers. The engine pings a session quiet for a third of it, so a client that answers pings stays. Defaults to `60000`; `0` turns it off; otherwise at least `1000`. |
 | `worker_name_conflict` | `reject` \| `wait` | What `engine::workers::register` does when another live connection holds the same `(namespace, worker_name)`. `reject` (default) refuses it with `WORKER_NAMESPACE_CONFLICT`. `wait` keeps it connected, with its registrations queued, until the holder's connection closes, then grants it the name. For legacy connections, `wait` applies to a register that arrives within `registration_namespace_grace_ms`. A waiting connection queues at most 64 MiB of registrations; past that, the engine closes it. |
+| `allowed_origins` | string[] | Browser origins admitted on this listener (`https://app.example.com`, `"null"`, or `"*"`, quoted in YAML). An upgrade without `Origin` (every native SDK) is always admitted. Unset, a listener with `rbac` admits any origin and one without refuses every origin with `403`. An empty list refuses every origin. |
 
 ## Namespace on connect and reconnect
 
@@ -82,7 +83,7 @@ registrations instead of continuing in the wrong namespace.
 An engine that Compose manages can open one more listener, the sealed listener, from the private
 bootstrap line on its stdin. It has no `config.yaml` key. Only sealed workers connect to it, each
 with the run token of a sealed run as `Authorization: Bearer`. A request without such a token gets
-HTTP 401 `FX_SEAL_UNBOUND`. The session of a bound connection allows only its own namespace, the
+HTTP 401 `FX_SEAL_UNBOUND`, and one with a token and an `Origin` gets 403. The session of a bound connection allows only its own namespace, the
 SDK functions in `default`, `engine::workers::list`, `engine::observers::list` for a function that
 its run registered, and its own configuration entry (read, seed, and observe). See "Engine evidence
 path" in `engine/src/workers/sandbox/README.md`.

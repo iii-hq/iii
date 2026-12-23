@@ -387,7 +387,7 @@ namespace, unless a local node of the namespace holds that id.
 | A function with no `interface.json` (a package built without one) | Its grade is `unknown`. A tier counts it as `unknown`. |
 | A caller under a tier that calls such a function | `FX_DENIED`, unless the tier lists the function under `unknown`. |
 | A restricted delivery to a worker whose SDK lacks the capability `fx.context.v1` (every SDK before iii fx) | Refused, also when the tier lists the function under `unknown`: "Upgrade the worker hosting X: restricted deliveries require fx.context.v1". |
-| An SDK before iii fx (the public Node, Python, Rust and Go SDKs 0.27 and 0.28.0) | It ignores `III_FX`: the worker sends no tiers. |
+| An SDK before iii fx (the public Node, Python, Rust and Go SDKs 0.27, 0.28.0 and 0.28.1) | It ignores `III_FX`: the worker sends no tiers. |
 | A worker with `fx.tiers` and an SDK that ignores `III_FX` | Compose stops it with `FX_TIERS_NOT_APPLIED` and starts it again for no `restart:` attempt. The worker runs without its tiers from its registration until the stop: one readiness poll (200 ms), two engine calls (each up to 10 s on a busy engine), and the stop (up to `stop_timeout`, then again for the other processes). See [Compose worker tiers](../using-iii/compose#worker-tiers). |
 | A worker without `fx.tiers` | Compose does not check it. |
 | An engine before iii fx | Holds no tiers: each worker with `fx.tiers` fails with `FX_TIERS_NOT_APPLIED`. |
@@ -432,4 +432,4 @@ visible in `compose::status` (`boundary: jail`, `vm_unavailable`) and in the Com
 | SDKs that read `III_FX` and send `interface.json` | The Node, Python, Rust and Go SDKs of an iii fx build. Public SDKs before it do neither. |
 | Python, Rust and Go register each function once per connection, after the hello of the engine. | A call made before the hello waits for it. When the hello does not arrive within 10 s of the connection, the Node, Python, Rust and Go SDKs log a warning. |
 | Go: an offline void call to a later own function | Dropped at connect when its timeout passed. The SDK logs it. |
-| Handler errors of a Rust crate `iii-sdk` released without this fix (0.28.1-rc.2 and earlier, and 0.28.0-alpha.1) | Carry a Rust backtrace. |
+| Handler errors of a Rust crate `iii-sdk` released without this fix (0.28.1 and earlier, and 0.28.0-alpha.1) | Carry a Rust backtrace. |
