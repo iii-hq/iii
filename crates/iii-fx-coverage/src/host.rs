@@ -21,7 +21,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::snapshot::{Lines, Snapshot, py_splitlines, py_strip, result, source_lines};
+use crate::snapshot::{FileTotal, Lines, Snapshot, py_splitlines, py_strip, result, source_lines};
 use crate::{Archive, Tool};
 
 /// The Go counters since the start: `(file, span)` to the sum of its counts.
@@ -270,6 +270,9 @@ impl HostCoverage {
                         known.dedup();
                     }
                     all.total = summary.total;
+                    // No line of a file whose text is not known ran.
+                    all.last
+                        .retain(|file, _| !all.total.get(file).is_some_and(FileTotal::unknown));
                     all
                 }
             });
@@ -2124,6 +2127,26 @@ mod tests {
     /// The next archive of the host, a tar.gz of `files`.
     fn next(host: &HostCoverage, files: &[(&str, &[u8])]) -> Vec<(Archive, Vec<u8>)> {
         vec![archive(host.taken() + 1, &targz(files))]
+    }
+
+    /// Two summaries in one `add`. In the second one, the lines of `x.ts` are
+    /// not known: no line of it ran, also not the ones of the first summary.
+    #[test]
+    fn a_file_with_unknown_lines_has_no_line_that_ran() {
+        let work = tempfile::tempdir().unwrap();
+        let folder = work.path().join("host");
+        let mut host = HostCoverage::new(Tool::V8, work.path(), &folder).unwrap();
+        let summary = |seq, x_ran| {
+            let y = r#"{"lines":1,"ran":1,"partly":[],"not_run":[]}"#;
+            let x = format!(r#"{{"lines":2,"ran":{x_ran},"partly":[],"not_run":[]}}"#);
+            let last = if x_ran == 0 { "" } else { r#""x.ts":[1,2],"# };
+            let text =
+                format!(r#"{{"last":{{{last}"y.ts":[1]}},"total":{{"x.ts":{x},"y.ts":{y}}}}}"#);
+            archive(seq, text.as_bytes())
+        };
+        let snapshot = host.add(&[summary(1, 2), summary(2, 0)]).unwrap();
+        assert!(snapshot.total["x.ts"].unknown());
+        assert_eq!(snapshot.last.keys().collect::<Vec<_>>(), ["y.ts"]);
     }
 
     /// The archive of a Rust snapshot, with `files` as `(name, text)`.

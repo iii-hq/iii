@@ -1308,9 +1308,10 @@ still delete with a parameter that no case uses, and in production only the data
   configuration applies. The `bin` of a Rust or Go build is a file name.
 - The coverage of a Node worker has the lines of its files, also when the start command runs them
   through a loader that changes the text, as `tsx` (`tsx watch src/index.ts`), `ts-node`, or
-  `esbuild-register`: the check reads the source map that the loader gives Node. A line with only
-  types is no line of code then. The type strip of Node (`node src/index.ts`) needs no source map.
-- When the loader gives Node no source map with the text of the file (`jiti`, `vite-node`,
+  `esbuild-register`: the check compares the text that Node ran with the file, and reads the source
+  map in that text when it is another one. A line with only types is no line of code then. The type
+  strip of Node (`node src/index.ts`) needs no source map.
+- When that text has no source map of the file (`jiti`, `vite-node`,
   `node --experimental-transform-types`, `@swc-node/register` with a `tsconfig.json` that has no
   `sourceMap`), the check does not know which lines of the file ran. A warning names it, and each
   function with code in it is at most `declared`. Start the worker with `node`.
