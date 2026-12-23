@@ -1598,9 +1598,8 @@ impl EngineFunctionsWorker {
     )]
     pub async fn register_worker(
         &self,
-        input: RegisterWorkerInput,
+        mut input: RegisterWorkerInput,
     ) -> FunctionResult<RegisterWorkerResult, ErrorBody> {
-        let mut input = input;
         let worker_id = input.worker_id.clone();
 
         // Refused rather than read as absent. This is the namespace the whole
@@ -1697,6 +1696,13 @@ impl EngineFunctionsWorker {
             self.engine.cancel_namespace_grace_timer(&uuid);
             self.engine.reject_worker_registration(uuid, conflict).await;
             return FunctionResult::Success(RegisterWorkerResult { success: false });
+        }
+        // The token in a replacement's `isolation` was for the claim: it is not listed, where
+        // people read `docker` or `libkrun`.
+        if input.isolation.as_deref().is_some_and(|isolation| {
+            isolation.starts_with(crate::engine::handover::REPLACEMENT_PREFIX)
+        }) {
+            input.isolation = None;
         }
         let features_fixed = self.register_worker_metadata(input).await;
 

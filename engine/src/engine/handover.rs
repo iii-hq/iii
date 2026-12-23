@@ -309,6 +309,7 @@ impl Engine {
             "Handing the worker name to its replacement"
         );
         previous.replaced.store(true, Ordering::SeqCst);
+        self.replaced_workers.insert(previous.id);
         replacement.took_over.store(true, Ordering::SeqCst);
         self.worker_names_released.notify_waiters();
         self.registrations_applied(&replacement).await;
@@ -353,21 +354,19 @@ impl Engine {
         if open.get().id != id {
             return Err(not_found(id));
         }
-        // Nobody else may claim the name between the two: the owner is set under its own entry.
-        let previous = self
-            .live_name_holder(key)
-            .filter(|holder| holder.id != replacement.id);
-        if previous.is_none() {
-            self.worker_name_owners.insert(key.clone(), replacement.id);
-        }
+        // One entry for the read and the write: nobody claims the name in between.
+        let mut owner = self
+            .worker_name_owners
+            .entry(key.clone())
+            .or_insert(replacement.id);
+        let previous = (*owner != replacement.id && !self.is_connection_tearing_down(&owner))
+            .then(|| self.worker_registry.get_worker(&owner))
+            .flatten();
+        *owner = replacement.id;
+        drop(owner);
         if let Some(previous) = &previous {
             self.abort_namespace_resolution(previous);
             self.observers.hand_over(previous.id, replacement.id);
-            if let Some(mut owner) = self.worker_name_owners.get_mut(key)
-                && *owner == previous.id
-            {
-                *owner = replacement.id;
-            }
         }
         open.remove();
         let (completed, id) = (self.completed_handovers.clone(), id.to_string());

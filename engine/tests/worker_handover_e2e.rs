@@ -85,7 +85,8 @@ async fn replaces_with(mut next: Client, name: &str, features: &[&str]) -> Clien
         "function_id": "engine::workers::register",
         "data": {
             "runtime": "test", "version": "0.25.0", "name": name,
-            "isolation": "handover:next",
+            // Only a worker with a process is listed.
+            "pid": std::process::id(), "isolation": "handover:next",
             "features": features,
         },
         "action": { "type": "void" },
@@ -527,6 +528,73 @@ async fn a_worker_that_comes_back_during_the_handover_is_still_the_one_replaced(
     let asked = supervisor.call(HANDOVER, cancel).await;
     let answer = supervisor.result(asked).await;
     assert_eq!(answer["result"]["status"], "completed", "{answer}");
+}
+
+/// With no token, as a `start-first` restart opens it, the next worker of the name is the
+/// replacement, on a listener that refuses a second worker.
+#[tokio::test]
+async fn a_handover_with_no_token_takes_the_next_worker_of_the_name() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let old = connect(&t, "svc", true).await;
+    assert!(eventually(|| holds_name(&t, &old)).await);
+    let open = json!({ "action": "open", "name": "svc", "timeout_ms": 30_000 });
+    let asked = supervisor.call(HANDOVER, open).await;
+    let answer = supervisor.result(asked).await;
+    let id = answer["result"]["handover_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Its `register` is answered only once the name is its own.
+    let mut next = Client::open(t.port, "svc").await;
+    next.announce(true).await;
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["worker_id"], next.worker_id.to_string());
+    assert!(holds_name(&t, &next));
+}
+
+/// The token is for the engine alone: the worker is listed as it would be without it.
+#[tokio::test]
+async fn a_replacement_is_not_listed_with_its_token() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let old = connect(&t, "svc", true).await;
+    assert!(eventually(|| holds_name(&t, &old)).await);
+    let id = opened(&mut supervisor, "svc").await;
+    let next = replacement(&t, &[]).await;
+    let completing = complete(&mut supervisor, &id, 0).await;
+    supervisor.result(completing).await;
+    let listed = supervisor.call("engine::workers::list", json!({})).await;
+    let listed = supervisor.result(listed).await;
+    let worker = listed["result"]["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|worker| worker["id"] == next.worker_id.to_string())
+        .unwrap_or_else(|| panic!("{listed}"));
+    assert_eq!(worker["isolation"], Value::Null, "{worker}");
+}
+
+/// A replaced worker that reconnects stays replaced: it does not take the name back while its
+/// replacement is away.
+#[tokio::test]
+async fn a_replaced_worker_that_reconnects_does_not_take_the_name_back() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let old = connect(&t, "svc", true).await;
+    assert!(eventually(|| holds_name(&t, &old)).await);
+    let id = opened(&mut supervisor, "svc").await;
+    let next = replacement(&t, &[]).await;
+    let completing = complete(&mut supervisor, &id, 0).await;
+    supervisor.result(completing).await;
+
+    next.disconnect().await;
+    let previous = (old.worker_id, old.reattach_token.clone());
+    old.disconnect().await;
+    let mut back = Client::connect_with(t.port, "svc", true, Some(previous)).await;
+    back.expect("the refusal", rejected).await;
+    assert!(!holds_name(&t, &back));
 }
 
 /// The replacement drops and comes back: it reattaches, and replays the

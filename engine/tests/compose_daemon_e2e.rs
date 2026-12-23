@@ -101,6 +101,7 @@ async fn spawn_engine_listening(
                         "default": ["*"],
                         "take-over-rbac": ["*"],
                         "take-over-refused": ["*"],
+                        "take-over-no-list": ["*"],
                     },
                     "forbidden_functions": forbidden,
                 })))
@@ -3908,7 +3909,7 @@ impl ProjectCopy {
         let dir = tempfile::tempdir().unwrap();
         let exe = std::env::current_exe().unwrap();
         // A crash that is not restarted stops what starts after it at once.
-        let condition = if namespace == "take-over-exit" {
+        let condition = if namespace == "take-over-exit" || namespace == "take-over-dies-late-no" {
             "\"no\""
         } else {
             "on-failure"
@@ -3945,7 +3946,16 @@ impl ProjectCopy {
                         let after = format!("    start_after: [{}]\n", containers[0].0);
                         container(key, function, if i == 0 { "" } else { &after })
                     })
-                    .collect::<String>(),
+                    .collect::<String>()
+                    + &failing
+                        .strip_prefix("package:")
+                        .map(|host| {
+                            format!(
+                                "  never:\n    worker: package://{host}/never\n    \
+                                 version: \"1.0.0\"\n"
+                            )
+                        })
+                        .unwrap_or_default(),
             ),
             &containers.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
         );
@@ -4037,6 +4047,11 @@ impl Proxy {
     /// Drops every connection; they may dial again.
     fn cut(&self) {
         self.upstream.send_modify(|(_, cuts)| *cuts += 1);
+    }
+
+    /// Puts `engine` behind, dropping every connection to the last. Port 9 is no engine at all.
+    fn point_at(&self, engine: u16) {
+        self.upstream.send_modify(|to| *to = (engine, to.1 + 1));
     }
 
     /// The engine restarts: a new one, that knows nothing of the last.
@@ -4376,6 +4391,213 @@ async fn a_replaced_worker_that_exits_takes_nothing_with_it() {
     a.stop().await;
     b.stop().await;
     seen.client.shutdown_async().await;
+}
+
+/// The engine restarts while the second copy is still installing: it has no worker yet, and it
+/// takes nothing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_gives_up_when_the_engine_restarts_while_it_prepares() {
+    isolate_state();
+    let namespace = "take-over-restart-early";
+    let engine = spawn_engine().await;
+    let through = Proxy::to(engine).await;
+    let other = Proxy::to(engine).await;
+    let seen = Observed::new(through.port, namespace);
+    let mut a = ProjectCopy::start(through.port, namespace, "a", &[]);
+    seen.wait_for(&a).await;
+    // Accepts, and says nothing.
+    let registry = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let never = format!("package:{}", registry.local_addr().unwrap());
+    let flags = ["--take-over"];
+    let mut b = ProjectCopy::start_failing(other.port, namespace, "b", &flags, &never, true);
+    let _asked = tokio::time::timeout(Duration::from_secs(30), registry.accept())
+        .await
+        .expect("b asks for its package");
+    // The second copy is back first.
+    let restarted = spawn_engine().await;
+    through.point_at(9);
+    other.point_at(restarted);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    through.point_at(restarted);
+    assert!(!b.exit().await.success(), "{}", b.log());
+    assert!(b.log().contains("TAKE_OVER_ENGINE_LOST"), "{}", b.log());
+    seen.wait_for(&a).await;
+    a.stop().await;
+    seen.client.shutdown_async().await;
+}
+
+/// With nothing to take over, losing the engine for a moment is what it is to any `--up`.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_with_nothing_running_survives_losing_the_engine() {
+    isolate_state();
+    let namespace = "take-over-cold-blip";
+    let port = spawn_engine().await;
+    let through = Proxy::to(port).await;
+    let seen = Observed::new(port, namespace);
+    let flags = ["--take-over"];
+    let mut b = ProjectCopy::start_failing(through.port, namespace, "b", &flags, "slow:web", true);
+    started(&b, "web").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    through.cut();
+    seen.wait_for(&b).await;
+    b.stop().await;
+    seen.client.shutdown_async().await;
+}
+
+/// Without `compose::list` there is no telling which functions change worker.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_refuses_to_go_on_without_the_running_copy_list() {
+    isolate_state();
+    let namespace = "take-over-no-list";
+    let port = spawn_engine_listening(true, None, Some(&["compose::list"])).await;
+    let seen = Observed::new(port, namespace);
+    let mut a = ProjectCopy::start(port, namespace, "a", &[]);
+    // Not `wait_for`, which asks `compose::list` too.
+    answer(&seen, &["api", "web"], "a", &|| a.log()).await;
+    let mut b = ProjectCopy::start(port, namespace, "b", &["--take-over"]);
+    assert!(!b.exit().await.success(), "{}", b.log());
+    assert!(b.log().contains("TAKE_OVER_UNCHECKED"), "{}", b.log());
+    answer(&seen, &["api", "web"], "a", &|| a.log()).await;
+    a.stop().await;
+    seen.client.shutdown_async().await;
+}
+
+/// A function the running copy's own worker was refused changes nothing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_of_a_file_whose_workers_register_the_same_function() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let namespace = "take-over-same-function";
+    let seen = Observed::new(port, namespace);
+    let containers = [("api", "api"), ("web", "api")];
+    let mut a = ProjectCopy::start_with(port, namespace, "a", &[], "", true, &containers);
+    answer(&seen, &["api"], "a", &|| a.log()).await;
+    started(&a, "web").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let flags = ["--take-over"];
+    let mut b = ProjectCopy::start_with(port, namespace, "b", &flags, "", true, &containers);
+    answer(&seen, &["api"], "b", &|| b.log()).await;
+    a.stop().await;
+    b.stop().await;
+    seen.client.shutdown_async().await;
+}
+
+/// As [`take_over_stops_the_old_worker_when_the_new_one_dies_while_it_drains`], with no restart
+/// policy to start the new one again.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_starts_again_a_worker_that_dies_while_the_old_one_drains() {
+    isolate_state();
+    let port = spawn_engine().await;
+    let namespace = "take-over-dies-late-no";
+    let seen = Arc::new(Observed::new(port, namespace));
+    let mut a = ProjectCopy::start(port, namespace, "a", &[]);
+    seen.wait_for(&a).await;
+    let held = tokio::spawn({
+        let seen = seen.clone();
+        async move { seen.call("api::who", json!({ "ms": 8_000 })).await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut b = ProjectCopy::start(port, namespace, "b", &["--take-over"]);
+    answer(&seen, &["api"], "b", &|| b.log()).await;
+    kill9(b.starts("api")[0]);
+    assert_eq!(held.await.unwrap(), Ok(json!("a")));
+    answer(&seen, &["api", "web"], "b", &|| b.log()).await;
+    a.stop().await;
+    b.stop().await;
+    seen.client.shutdown_async().await;
+}
+
+/// The engine restarts while the workers move and gives the second copy the daemon's name: it
+/// stops asking for it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn take_over_stops_asking_for_the_name_it_has() {
+    isolate_state();
+    let namespace = "take-over-has-name";
+    let engine = spawn_engine().await;
+    let through = Proxy::to(engine).await;
+    let other = Proxy::to(engine).await;
+    let seen = Arc::new(Observed::new(through.port, namespace));
+    let mut a = ProjectCopy::start(through.port, namespace, "a", &[]);
+    seen.wait_for(&a).await;
+    let held = tokio::spawn({
+        let seen = seen.clone();
+        async move { seen.call("api::who", json!({ "ms": 8_000 })).await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut b = ProjectCopy::start(other.port, namespace, "b", &["--take-over"]);
+    answer(&seen, &["api"], "b", &|| b.log()).await;
+    let restarted = spawn_engine().await;
+    through.point_at(9);
+    other.point_at(restarted);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    through.point_at(restarted);
+    let _ = held.await;
+    tokio::time::sleep(Duration::from_secs(50)).await;
+    assert!(!b.log().contains("still answers"), "{}", b.log());
+    answer(&seen, &["api", "web"], "b", &|| b.log()).await;
+    let _ = a.daemon.kill().await;
+    b.stop().await;
+    seen.client.shutdown_async().await;
+}
+
+/// The engine restarts while a `start-first` replacement is starting, and the replacement is
+/// back first: the running worker is refused from then on, so both are started again.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_first_restart_that_meets_an_engine_restart_starts_the_worker_again() {
+    isolate_state();
+    let namespace = "start-first-restarted";
+    let engine = spawn_engine().await;
+    let of_daemon = Proxy::to(engine).await;
+    let of_old = Proxy::to(engine).await;
+    let daemon = start_daemon(of_daemon.port).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let (file, starts, old) =
+        start_first_project(of_old.port, &daemon, tmp.path(), namespace, "true").await;
+    let restart = tokio::spawn(call_in(
+        of_old.port,
+        None,
+        "compose::restart",
+        json!({ "file": file.to_str().unwrap(), "worker": "api" }),
+    ));
+    wait_for_attempts(&starts, 2).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let restarted = spawn_engine().await;
+    of_old.point_at(9);
+    of_daemon.point_at(restarted);
+    let new = register_answering_worker(restarted, namespace, "new");
+    let second = pids(&starts)[1];
+    let new = tokio::spawn(async move {
+        while alive(second) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        new.shutdown_async().await;
+    });
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    of_old.point_at(restarted);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    while pids(&starts).len() < 3 {
+        assert!(tokio::time::Instant::now() < deadline, "not started again");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let third = register_answering_worker(restarted, namespace, "third");
+    wait_for_worker_state(&daemon, namespace, "api", true).await;
+    let who = call_in(restarted, Some(namespace), "api::who", json!({})).await;
+    assert_eq!(who, Ok(json!("third")));
+
+    restart.abort();
+    new.abort();
+    old.shutdown_async().await;
+    third.shutdown_async().await;
+    daemon.shutdown().await;
 }
 
 fn kill9(pid: i32) {

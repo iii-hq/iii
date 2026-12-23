@@ -67,6 +67,10 @@ pub struct EngineClient {
     /// The engine was lost while a take-over had nothing moved yet: what was started for it
     /// is stopped at once.
     lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    lost_signal: std::sync::Arc<crate::shutdown::ShutdownController>,
+    /// Whether a take-over has opened a handover: from then on a lost engine ends it.
+    handed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    watch: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 /// The last few lines a container printed, for an error that would otherwise
@@ -149,6 +153,9 @@ impl EngineClient {
             successor_since: Default::default(),
             taken: Default::default(),
             lost: Default::default(),
+            lost_signal: Default::default(),
+            handed: Default::default(),
+            watch: Default::default(),
         }
     }
 
@@ -198,6 +205,9 @@ impl EngineClient {
             successor_since: Default::default(),
             taken: Default::default(),
             lost: Default::default(),
+            lost_signal: Default::default(),
+            handed: Default::default(),
+            watch: Default::default(),
         }
     }
 
@@ -355,42 +365,39 @@ impl EngineClient {
     }
 
     /// The project of `namespace` as the daemon that answers `compose::list` has it.
-    async fn peer_project(&self, namespace: &str) -> Option<Value> {
+    async fn peer_project(&self, namespace: &str) -> Result<Option<Value>> {
         let listed = self
             .call_daemon(
                 "compose::list",
                 json!({}),
                 Duration::from_millis(CALL_TIMEOUT_MS),
             )
-            .await
-            .ok()?;
-        listed["projects"]
-            .as_array()?
-            .iter()
+            .await?;
+        Ok(listed["projects"]
+            .as_array()
+            .into_iter()
+            .flatten()
             .find(|project| project["namespace"] == namespace)
-            .cloned()
+            .cloned())
     }
 
     /// The compose file the daemon being taken over has for the project of `namespace`.
     pub(crate) async fn peer_project_file(&self, namespace: &str) -> Option<String> {
-        Some(
-            self.peer_project(namespace).await?["file"]
-                .as_str()?
-                .to_string(),
-        )
+        let project = self.peer_project(namespace).await.ok()??;
+        Some(project["file"].as_str()?.to_string())
     }
 
     /// The containers that daemon declares for the project of `namespace`.
-    pub(crate) async fn peer_containers(&self, namespace: &str) -> Vec<String> {
-        let project = self.peer_project(namespace).await;
+    pub(crate) async fn peer_containers(&self, namespace: &str) -> Result<Vec<String>> {
+        let project = self.peer_project(namespace).await?;
         let containers = project
             .as_ref()
             .and_then(|project| project["containers"].as_array());
-        containers
+        Ok(containers
             .into_iter()
             .flatten()
             .filter_map(|container| Some(container["container"].as_str()?.to_string()))
-            .collect()
+            .collect())
     }
 
     /// `compose::down-alone`, on the daemon that holds the name `compose` here.
@@ -413,12 +420,101 @@ impl EngineClient {
         &self.client
     }
 
-    pub(crate) fn mark_lost(&self) {
-        self.lost.store(true, std::sync::atomic::Ordering::SeqCst);
+    /// Another connection opened a handover for the take-over this one runs.
+    pub(crate) fn mark_handover(&self) {
+        self.handed.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    pub(crate) fn lost_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-        self.lost.clone()
+    pub(crate) fn holds_handover(&self) -> bool {
+        self.handed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Until [`Self::disarm_watch`], losing the engine with a handover open drops this
+    /// connection for good: whatever comes back would take names before the copy that holds
+    /// them does. With none open, it reconnects as ever.
+    pub(crate) fn watch_for_loss(&self) {
+        use std::sync::atomic::Ordering;
+        let (client, lost, handed, signal) = (
+            self.client.clone(),
+            self.lost.clone(),
+            self.handed.clone(),
+            self.lost_signal.clone(),
+        );
+        let task = tokio::spawn(async move {
+            let connected = || {
+                matches!(
+                    client.get_connection_state(),
+                    iii_sdk::runtime::IIIConnectionState::Connected
+                )
+            };
+            loop {
+                while !connected() {
+                    tokio::time::sleep(WATCH_INTERVAL).await;
+                }
+                while connected() {
+                    tokio::time::sleep(WATCH_INTERVAL).await;
+                }
+                if handed.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+            lost.store(true, Ordering::SeqCst);
+            signal.cancel();
+            // Well inside the SDK's wait before it dials again.
+            client.shutdown_async().await;
+        });
+        *self.watch() = Some(task);
+    }
+
+    /// Ends the watch: what follows handles a lost engine itself.
+    pub(crate) fn disarm_watch(&self) {
+        // A watch that has fired is let finish dropping the connection.
+        if let Some(task) = self.watch().take()
+            && !self.is_lost()
+        {
+            task.abort();
+        }
+    }
+
+    fn watch(&self) -> std::sync::MutexGuard<'_, Option<tokio::task::JoinHandle<()>>> {
+        self.watch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Fires when the watch has found the engine lost.
+    pub(crate) fn lost_signal(&self) -> crate::shutdown::ShutdownSignal {
+        self.lost_signal.signal()
+    }
+
+    /// Waits, a moment past the reconnect, for the engine to be back and to say whether it
+    /// still takes this daemon.
+    async fn reconnected(&self) {
+        let deadline = tokio::time::Instant::now() + RECONNECT_WITHIN;
+        while !self.is_connected()
+            && !self.is_lost()
+            && self.fatal_error().is_none()
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(READINESS_POLL_INTERVAL).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    /// Whether this connection holds the daemon name it registered.
+    pub(crate) async fn holds_name(&self, daemon_name: &str) -> bool {
+        self.worker_entries().await.is_ok_and(|workers| {
+            workers.iter().any(|worker| {
+                worker["name"] == daemon_name
+                    && worker["namespace"] == self.namespace.as_str()
+                    && worker["description"] == self.description.as_str()
+                    && worker["replaced"] != true
+            })
+        })
+    }
+
+    pub(crate) fn mark_lost(&self) {
+        self.lost.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub(crate) fn is_lost(&self) -> bool {
@@ -825,6 +921,7 @@ impl EngineClient {
                 Duration::from_millis(CALL_TIMEOUT_MS),
             )
             .await?;
+        self.mark_handover();
         answer
             .get("handover_id")
             .and_then(Value::as_str)
@@ -922,7 +1019,18 @@ impl EngineClient {
                 tokio::time::sleep(READINESS_POLL_INTERVAL).await;
             }
         };
+        // Nor does one come for a call in flight when the engine restarts.
+        let dropped = async {
+            while self.is_connected() {
+                tokio::time::sleep(READINESS_POLL_INTERVAL).await;
+            }
+            self.reconnected().await;
+        };
         tokio::select! {
+            () = dropped => Err(ComposeError::EngineCallFailed {
+                function: HANDOVER.to_string(),
+                message: "lost the engine".to_string(),
+            }),
             answer = answer => match answer {
                 Ok(answer) => Ok(answer),
                 Err(iii_sdk::Error::Remote { code, .. }) if code == "HANDOVER_TIMEOUT" => {
@@ -955,9 +1063,8 @@ impl EngineClient {
         match answer {
             Ok(answer) if answer["status"] == "completed" => Cancelled::Moved,
             Ok(_) => Cancelled::NothingMoved,
-            // The engine restarted, or the handover ran out.
             Err(iii_sdk::Error::Remote { code, .. }) if code == "HANDOVER_NOT_FOUND" => {
-                Cancelled::NothingMoved
+                Cancelled::NotFound
             }
             Err(_) => Cancelled::Unknown,
         }
@@ -1105,6 +1212,10 @@ impl EngineClient {
     }
 }
 
+const WATCH_INTERVAL: Duration = Duration::from_millis(20);
+/// How long a call to an engine that was lost waits for it.
+const RECONNECT_WITHIN: Duration = Duration::from_secs(30);
+
 /// An open `engine::workers::handover`.
 pub(crate) struct Handover {
     pub(crate) id: String,
@@ -1121,6 +1232,9 @@ pub(crate) fn replacement_isolation(token: &str) -> String {
 /// What giving up a handover found.
 pub(crate) enum Cancelled {
     NothingMoved,
+    /// The engine does not know the handover: it restarted, or the handover ran out. Who holds
+    /// the name now is not known.
+    NotFound,
     /// The name is the replacement's: `complete` went through and its answer was lost, or the
     /// replacement died before the old worker had answered its calls.
     Moved,

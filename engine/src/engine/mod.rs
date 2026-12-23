@@ -505,6 +505,8 @@ pub struct Engine {
     handovers: Arc<DashMap<(String, String), handover::Handover>>,
     /// The handovers that moved their name, so that a lost answer can be told apart.
     completed_handovers: Arc<dashmap::DashSet<String>>,
+    /// The connections a handover replaced: one that reconnects is replaced still.
+    replaced_workers: Arc<dashmap::DashSet<Uuid>>,
     /// Namespace resolution state per WS connection, seeded by
     /// `begin_namespace_resolution` when the connection is accepted and dropped
     /// by `cleanup_worker`. A connection with no entry here (in-process
@@ -583,6 +585,7 @@ impl Engine {
             worker_names_released: Arc::new(tokio::sync::Notify::new()),
             handovers: Arc::new(DashMap::new()),
             completed_handovers: Default::default(),
+            replaced_workers: Default::default(),
             namespace_states: Arc::new(DashMap::new()),
             namespace_grace_tasks: Arc::new(DashMap::new()),
             active_scope,
@@ -2749,6 +2752,13 @@ impl Engine {
                 if prev == worker.id {
                     return Ok(());
                 }
+                // A replaced worker stays one across its connections. Ids are public, so this
+                // is taken on its word: claiming it only costs the claimant its name.
+                if self.replaced_workers.contains(&prev) {
+                    worker
+                        .replaced
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 let Some(old) = self.worker_registry.get_worker(&prev) else {
                     // The previous connection is already torn down; its
                     // observers may still be in their grace period, and the
@@ -3899,6 +3909,11 @@ impl Engine {
             name: worker_name.to_string(),
             owner_worker_id: owner,
         };
+        if let Some(worker) = self.worker_registry.get_worker(&worker_id)
+            && worker.replaced.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(refused(String::new()));
+        }
         let mut replacing = false;
         let mut logged = false;
         loop {

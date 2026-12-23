@@ -442,12 +442,12 @@ async fn up_scoped(
     } else {
         TakeOver::default()
     };
-    // While nothing has moved, losing the engine ends the take-over: whatever comes back to it
-    // would take names before the copy that holds them does.
-    let watch = ctx.take_over.map(|_| EngineWatch::start(ctx.engine));
-    let shutdown = match &watch {
-        Some(watch) => Some(watch.signal(shutdown)),
-        None => shutdown,
+    // While nothing has moved, losing the engine ends the take-over, once a handover is open
+    // (the daemon watches from the moment it connects).
+    let shutdown = match shutdown {
+        Some(shutdown) if ctx.take_over.is_some() => Some(shutdown.or(ctx.engine.lost_signal())),
+        None if ctx.take_over.is_some() => Some(ctx.engine.lost_signal()),
+        shutdown => shutdown,
     };
 
     // Everything this operation will touch, drawn before any of it moves, so an
@@ -536,7 +536,25 @@ async fn up_scoped(
         // the already-launched wave before rollback so no child is orphaned.
         let mut failure: Option<(String, ComposeError)> = None;
         let mut interrupted = false;
-        while let Some((key, took, outcome, handover)) = outcomes.next().await {
+        // What is up already does not wait for the rest of the wave to be stopped.
+        let mut killed = ctx.take_over.is_none();
+        loop {
+            let next = tokio::select! {
+                biased;
+                () = lost(ctx.engine), if !killed => {
+                    for key in &started {
+                        if let Some(child) = children.get(key) {
+                            child.stop(std::time::Duration::ZERO).await;
+                        }
+                    }
+                    killed = true;
+                    continue;
+                }
+                next = outcomes.next() => next,
+            };
+            let Some((key, took, outcome, handover)) = next else {
+                break;
+            };
             let key = &key;
             let beside = handover.is_some();
             if let Some(handover) = handover {
@@ -565,6 +583,9 @@ async fn up_scoped(
                         report::starting(key, "ready to take over");
                     } else {
                         report::ready(key, took);
+                    }
+                    if ctx.engine.is_lost() {
+                        child.stop(std::time::Duration::ZERO).await;
                     }
                     records.insert(key.clone(), record);
                     children.insert(key.clone(), *child);
@@ -657,15 +678,16 @@ async fn up_scoped(
         }
     }
 
-    if let Some(watch) = watch {
+    if ctx.take_over.is_some() {
         let conflicts = conflicts(ctx, children, &started, &take_over);
         let conflicts = match shutdown.clone() {
             Some(signal) => signal.run(conflicts).await,
             None => Some(conflicts.await),
         };
-        // Stopped before the last look: nothing shuts this connection down from here.
-        drop(watch);
-        let lost = ctx.engine.is_lost() || !ctx.engine.is_connected();
+        // Ended before the last look: nothing drops the connection from here.
+        ctx.engine.disarm_watch();
+        let lost =
+            ctx.engine.is_lost() || (ctx.engine.holds_handover() && !ctx.engine.is_connected());
         if lost {
             ctx.engine.mark_lost();
         }
@@ -746,52 +768,10 @@ async fn up_scoped(
     })
 }
 
-/// Cancels `lost`'s signal and drops the connection as soon as the engine is lost.
-struct EngineWatch {
-    lost: std::sync::Arc<crate::shutdown::ShutdownController>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl EngineWatch {
-    fn start(engine: &EngineClient) -> Self {
-        let lost = std::sync::Arc::new(crate::shutdown::ShutdownController::default());
-        let (client, flag, cancel) = (engine.client().clone(), engine.lost_flag(), lost.clone());
-        let task = tokio::spawn(async move {
-            let connected = || {
-                matches!(
-                    client.get_connection_state(),
-                    iii_sdk::runtime::IIIConnectionState::Connected
-                )
-            };
-            while !connected() {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-            while connected() {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            cancel.cancel();
-            // Well inside the SDK's wait before it dials again.
-            client.shutdown_async().await;
-        });
-        Self { lost, task }
-    }
-
-    fn signal(
-        &self,
-        shutdown: Option<crate::shutdown::ShutdownSignal>,
-    ) -> crate::shutdown::ShutdownSignal {
-        match shutdown {
-            Some(shutdown) => shutdown.or(self.lost.signal()),
-            None => self.lost.signal(),
-        }
-    }
-}
-
-impl Drop for EngineWatch {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+/// Returns when the watch has found the engine lost.
+async fn lost(engine: &EngineClient) {
+    let mut signal = engine.lost_signal();
+    signal.wait().await;
 }
 
 /// How long a worker started under a new name is given to have its registrations answered.
@@ -805,10 +785,20 @@ async fn conflicts(
     started: &[String],
     take_over: &TakeOver,
 ) -> Option<(String, ComposeError)> {
-    let peers = ctx.engine.peer_containers(ctx.project_namespace).await;
-    if peers.is_empty() {
+    // Nothing to take over, nothing to compare with.
+    if !ctx.engine.holds_handover() {
         return None;
     }
+    let peers = match ctx.engine.peer_containers(ctx.project_namespace).await {
+        Ok(peers) => peers,
+        Err(error) => {
+            let key = started.first()?.clone();
+            let error = ComposeError::TakeOverUnchecked {
+                message: error.to_string(),
+            };
+            return Some((key, error));
+        }
+    };
     if started.iter().any(|key| !take_over.held.contains_key(key)) {
         tokio::time::sleep(REGISTRATIONS_SETTLE).await;
     }
@@ -831,7 +821,19 @@ async fn conflicts(
                     .await
             }
         };
+        // One the running copy's worker was refused too changes nothing.
+        let already = match take_over.held.contains_key(key) {
+            true => {
+                ctx.engine
+                    .refused_functions(ctx.project_namespace, key)
+                    .await
+            }
+            false => Vec::new(),
+        };
         let elsewhere = refused.into_iter().find_map(|(function, owner)| {
+            if already.iter().any(|(refused, _)| *refused == function) {
+                return None;
+            }
             let owner = owner.filter(|owner| owner != key && peers.contains(owner))?;
             Some((function, owner))
         });
@@ -2178,9 +2180,6 @@ async fn open_for_take_over(
     })
 }
 
-/// How long a take-over waits for an engine lost while it moved workers.
-const RECONNECT_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// How many more times one worker's take-over is tried once others have moved.
 const TAKE_OVER_RETRIES: u32 = 2;
 
@@ -2265,25 +2264,17 @@ async fn complete_take_over(
         ) else {
             continue;
         };
-        let completing = ctx.engine.complete_handover(
-            &handover.id,
-            key,
-            Some(child),
-            container.startup_timeout,
-            ctx.file.stop_timeout,
-            ctx.logs.dir(),
-        );
-        let moved = tokio::select! {
-            moved = completing => moved,
-            _ = disconnected(ctx.engine) => Err(ComposeError::EngineCallFailed {
-                function: "engine::workers::handover".to_string(),
-                message: "lost the engine".to_string(),
-            }),
-        };
-        if !ctx.engine.is_connected() {
-            dropped = true;
-            reconnected(ctx.engine).await;
-        }
+        let moved = ctx
+            .engine
+            .complete_handover(
+                &handover.id,
+                key,
+                Some(child),
+                container.startup_timeout,
+                ctx.file.stop_timeout,
+                ctx.logs.dir(),
+            )
+            .await;
         let mut error = match moved {
             Ok(unfinished) => {
                 report_unfinished(key, unfinished);
@@ -2301,9 +2292,12 @@ async fn complete_take_over(
                     .wait_for_replaced(ctx.project_namespace, key, within)
                     .await;
                 retire.moved(ctx, key);
-                continue;
+                if matches!(child.poll(), Outcome::Running | Outcome::Unknown) {
+                    continue;
+                }
             }
             Cancelled::NothingMoved if ctx.engine.fatal_error().is_none() => {}
+            Cancelled::NotFound if ctx.engine.fatal_error().is_none() => dropped = true,
             // The name may be this process's, so it stays.
             _ => {
                 report::daemon_line(&format!("{key}: may not have taken over: {error}"), true);
@@ -2353,10 +2347,7 @@ async fn complete_take_over(
         left.push(key.clone());
         take_over.restore(ctx, key).await;
         report::daemon_line(
-            &format!(
-                "{key}: did not take over and the other copy keeps it, so do not stop that \
-                 one yet: {error}"
-            ),
+            &format!("{key}: did not take over, so do not stop the other copy yet: {error}"),
             true,
         );
         record_start_failure(ctx, records, key, &error);
@@ -2412,22 +2403,6 @@ async fn held_again(ctx: &LifecycleCtx<'_>, key: &str) -> bool {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     false
-}
-
-/// Returns when the connection to the engine is lost.
-async fn disconnected(engine: &EngineClient) {
-    while engine.is_connected() {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-}
-
-/// Waits for the engine to be back, and to say whether it still takes this daemon.
-async fn reconnected(engine: &EngineClient) {
-    let deadline = Instant::now() + RECONNECT_WITHIN;
-    while !engine.is_connected() && engine.fatal_error().is_none() && Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 }
 
 /// Stops a child whose start did not finish.

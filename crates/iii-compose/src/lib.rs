@@ -840,6 +840,13 @@ async fn serve_daemon(
         shutdown::ShutdownController::with_parent(shutdown.clone()),
         token.as_deref(),
     );
+    // From here on: an engine restarted while this copy prepares would give it the name.
+    if token.is_some() {
+        if own_handover.is_some() {
+            daemon.engine().mark_handover();
+        }
+        daemon.engine().watch_for_loss();
+    }
 
     // Announce only once the engine has accepted this daemon. A rejection
     // arrives within a round trip, and printing "serving" before hearing it
@@ -980,9 +987,12 @@ async fn serve_daemon(
         report::line("");
         project.progress.downloads_starting();
         let operation_id = operation.id().to_string();
-        let startup_shutdown = shutdown.clone().or(shutdown::ShutdownSignal::from_receiver(
+        let mut startup_shutdown = shutdown.clone().or(shutdown::ShutdownSignal::from_receiver(
             operation.cancellation(),
         ));
+        if project.take_over.is_some() {
+            startup_shutdown = startup_shutdown.or(daemon.engine().lost_signal());
+        }
         let up = daemon.up_until_shutdown(
             Some(file),
             None,
@@ -1053,6 +1063,25 @@ async fn serve_daemon(
                 "{}",
                 "managed engine exited; stopping every project...".dimmed()
             );
+            daemon.shutdown().await;
+            return Err(error);
+        }
+        if daemon.engine().is_lost() {
+            project.progress.finish(false, "Failed");
+            let error = ComposeError::TakeOverEngineLost;
+            report_up(
+                project,
+                telemetry::UpOutcome::Failed,
+                &daemon,
+                started,
+                None,
+                Some(error.code()),
+                true,
+            )
+            .await;
+            operation
+                .finish(operation::OperationStatus::Failed, error.to_string())
+                .await;
             daemon.shutdown().await;
             return Err(error);
         }

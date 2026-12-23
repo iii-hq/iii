@@ -112,7 +112,14 @@ pub enum ComposeError {
     },
 
     #[error(
-        "the take-over is incomplete: the other copy still runs {containers}, so do not stop it"
+        "nothing was taken over: the running copy did not say what it runs (compose::list), so \
+         there is no telling which functions change worker: {message}"
+    )]
+    TakeOverUnchecked { message: String },
+
+    #[error(
+        "the take-over is incomplete: {containers} did not move to this copy, so check them \
+         before you stop the other one"
     )]
     TakeOverIncomplete { containers: String },
 
@@ -927,6 +934,7 @@ impl ComposeError {
             Self::LeaveRunningRequiresTakeOver => "LEAVE_RUNNING_REQUIRES_TAKE_OVER",
             Self::TakeOverNeedsEngine => "TAKE_OVER_NEEDS_ENGINE",
             Self::TakeOverEngineLost => "TAKE_OVER_ENGINE_LOST",
+            Self::TakeOverUnchecked { .. } => "TAKE_OVER_UNCHECKED",
             Self::FunctionChangesWorker { .. } => "FUNCTION_CHANGES_WORKER",
             Self::TakeOverIncomplete { .. } => "TAKE_OVER_INCOMPLETE",
             Self::BuildConflictsWithServeOptions => "BUILD_CONFLICTS_WITH_SERVE_OPTIONS",

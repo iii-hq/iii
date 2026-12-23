@@ -1114,6 +1114,12 @@ impl Daemon {
         let Some((mut handover, token)) = self.own_handover().clone() else {
             return true;
         };
+        // An engine that restarted gave it to whoever asked first. Opening a handover then
+        // would be against itself, and in the way of the next copy's.
+        if self.engine.holds_name(&self.worker_name).await {
+            self.own_handover().take();
+            return true;
+        }
         match self
             .engine
             .open_handover_as(&self.daemon_namespace, &self.worker_name, &token)
