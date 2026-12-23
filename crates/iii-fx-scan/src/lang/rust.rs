@@ -197,9 +197,6 @@ pub(crate) fn impl_trait_path(node: N) -> Option<String> {
 //   T::f(x)    the function f of `impl T`; Self is the impl around: Path(T, f)
 // So `Vec::new()` or a variable named `update` finds no function of the worker.
 pub(super) fn definition_keys(node: N) -> Vec<Key> {
-    if node.kind() == "macro_definition" {
-        return vec![Key::Macro(text(node.field("name")))];
-    }
     let name = match Lang::Rust.function_name(node) {
         Some(name) if !name.is_empty() => name,
         _ => return vec![],
@@ -230,21 +227,6 @@ fn path_key(owner: &str, name: String, at: N) -> Key {
         return Key::Path(Some(owner.to_string()), name);
     }
     Key::Fn(name)
-}
-
-/// The macro that `node` uses, `save!(..)`, `crate::save!(..)`, also in the tokens of a
-/// macro. A `macro_rules!` of any module with that name can be it.
-pub(super) fn macro_key(node: N) -> Option<Key> {
-    let name = match node.kind() {
-        "macro_invocation" => text(node.field("macro")),
-        "identifier" => {
-            let mark = node.next_sibling().filter(|mark| mark.kind() == "!")?;
-            mark.next_sibling().filter(|n| n.kind() == "token_tree")?;
-            node.text()
-        }
-        _ => return None,
-    };
-    Some(Key::Macro(last_part(&name, "::").to_string()))
 }
 
 /// A call in the tokens of a macro: `f(`, `.f(` or `T::f(`. A name alone is a variable.

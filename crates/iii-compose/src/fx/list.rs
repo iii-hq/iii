@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use iii_fx_scan::{Derived, Macros, START};
+use iii_fx_scan::{Derived, START};
 use indexmap::{IndexMap, IndexSet};
 
 use super::databases::Databases;
@@ -172,16 +172,9 @@ pub fn not_reached(
         .collect()
 }
 
-/// The lines of a function in a file: (file, first, last).
-type Span = (String, usize, usize);
-
-/// Why no line of the file of `span` is known to have run, or `None`.
-///
-/// A file with only `macro_rules!` is not in the coverage: see [`Macros`].
-fn not_measured(span: &Span, macros: &Macros, coverage: &Coverage) -> Option<String> {
-    let file = &span.0;
+/// Why no line of `file` is known to have run, or `None`.
+fn not_measured(file: &str, coverage: &Coverage) -> Option<String> {
     match coverage.files.get(file) {
-        None if macros.bodies.contains(span) => None,
         None => Some(format!("{file} is not in the coverage")),
         Some(total) if total.unknown() => Some(format!("the coverage of {file} is not exact")),
         Some(_) => None,
@@ -938,7 +931,6 @@ fn unread_faults(plan: &Plan, run: &RunResult, listed: &Obj, errors: &[Fault]) -
                 .collect();
             let first = first_unrun(
                 lines,
-                &plan.macros,
                 run.coverage.as_ref(),
                 &elsewhere,
                 &plan.no_code,
@@ -970,7 +962,6 @@ fn unread_faults(plan: &Plan, run: &RunResult, listed: &Obj, errors: &[Fault]) -
 /// (`elsewhere`) and it has code. A line that ran in part ran.
 fn first_unrun(
     lines: &[(String, usize, usize)],
-    macros: &Macros,
     coverage: Option<&Coverage>,
     elsewhere: &BTreeMap<&str, BTreeSet<u32>>,
     no_code: &super::run::NoCode,
@@ -979,11 +970,10 @@ fn first_unrun(
     let coverage = coverage?;
     let mut spans: Vec<&(String, usize, usize)> = lines.iter().collect();
     spans.sort_by_key(|span| (owners.get(span).copied().unwrap_or_default(), *span));
-    spans.into_iter().find_map(|span| {
-        if let Some(why) = not_measured(span, macros, coverage) {
+    spans.into_iter().find_map(|(file, first, last)| {
+        if let Some(why) = not_measured(file, coverage) {
             return Some(why);
         }
-        let (file, first, last) = span;
         let total = coverage.files.get(file)?;
         let in_span = |n: &u32| (*first..=*last).contains(&(*n as usize));
         // A line with no code (`})`) is no line of the totals, and a case that
@@ -1314,12 +1304,10 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             let coverage = run.coverage.as_ref().filter(|_| tried.is_some());
+            let files: BTreeSet<&str> = lines.iter().map(|(file, ..)| file.as_str()).collect();
             let not_measured = coverage
                 .into_iter()
-                .flat_map(|coverage| {
-                    let why = |span| not_measured(span, &plan.macros, coverage);
-                    lines.iter().filter_map(why)
-                })
+                .flat_map(|coverage| files.iter().filter_map(|file| not_measured(file, coverage)))
                 .map(|why| format!("{why}: the check does not know which of its lines ran"));
             // What the types of the function say, and the check did not see: each text once.
             let blind: IndexSet<String> = own
@@ -2169,17 +2157,13 @@ mod tests {
             };
             (name.to_string(), total)
         };
-        let of = |files: Vec<(String, FileTotal)>, bodies: BTreeSet<Span>| {
+        let entry = |files: Vec<(String, FileTotal)>| {
             let spans = vec![
                 ("src/a.ts".to_string(), 1, 3),
                 ("src/b.ts".to_string(), 1, 3),
             ];
             let plan = Plan {
                 name: "w".into(),
-                macros: Macros {
-                    bodies,
-                    ..Macros::default()
-                },
                 handlers: Some([("w::b".to_string(), spans)].into_iter().collect()),
                 ..Plan::default()
             };
@@ -2201,7 +2185,6 @@ mod tests {
             let (list, _, _) = build_list(&plan, &run);
             list["functions"].as_obj().unwrap()["w::b"].clone()
         };
-        let entry = |files| of(files, BTreeSet::new());
         let whole = entry(vec![ran("src/a.ts"), ran("src/b.ts")]);
         let whole = whole.as_obj().unwrap();
         assert_eq!(whole["grade"].as_str(), Some("confirmed"));
@@ -2220,18 +2203,6 @@ mod tests {
             assert_eq!(part["grade"].as_str(), Some("declared"));
             let seen = format!("{:?}", part["not_seen"]);
             assert!(seen.contains(why), "{seen}");
-        }
-        // The body of a `macro_rules!`: only a closure of it can be in the coverage.
-        let body = BTreeSet::from([("src/b.ts".to_string(), 1, 3)]);
-        let mut closure = ran("src/b.ts");
-        closure.1.ran = 2;
-        closure.1.not_run = vec![(2, "|e| save(e)".into())];
-        for (files, grade) in [
-            (vec![ran("src/a.ts")], "confirmed"),
-            (vec![ran("src/a.ts"), closure], "declared"),
-        ] {
-            let grade_of = of(files, body.clone());
-            assert_eq!(grade_of.as_obj().unwrap()["grade"].as_str(), Some(grade));
         }
     }
 

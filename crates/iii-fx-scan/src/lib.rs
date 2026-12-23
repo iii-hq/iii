@@ -310,19 +310,6 @@ pub struct Scan {
     /// has a call with no target.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<String>,
-    /// The `macro_rules!` of the worker.
-    #[serde(skip)]
-    pub macros: Macros,
-}
-
-/// Where LLVM has the code of a `macro_rules!`: at the line of its use, and a closure or a function
-/// of the body at its own lines.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Macros {
-    /// (file, line)
-    pub uses: BTreeSet<(String, usize)>,
-    /// (file, first, last), also in [`Scan::functions`].
-    pub bodies: BTreeSet<(String, usize, usize)>,
 }
 
 /// The engine calls and the effect types in the source of a worker folder.

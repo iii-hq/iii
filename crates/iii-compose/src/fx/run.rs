@@ -27,7 +27,7 @@ use std::future::Future;
 use std::path::Path;
 
 use iii_fx_coverage::{FileTotal, Snapshot, Tool};
-use iii_fx_scan::{Call, Inferred, Macros, Observer, START, Scan, Schemas, Unread};
+use iii_fx_scan::{Call, Inferred, Observer, START, Scan, Schemas, Unread};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -598,8 +598,6 @@ pub struct Plan {
     pub unread: Vec<Unread>,
     /// The files of the target that the scan does not read (see [`iii_fx_scan::MOST_STEPS`]).
     pub left_out: Vec<String>,
-    /// The `macro_rules!` of the target.
-    pub macros: Macros,
     /// The files of the target that the generator wrote, read before the run: the scan and
     /// `source` do not have them.
     pub generated: BTreeSet<String>,
@@ -676,7 +674,6 @@ impl Plan {
             plan.schemas = scan.schemas.clone();
             plan.unread = scan.unread.clone();
             plan.left_out = scan.left_out.clone();
-            plan.macros = scan.macros.clone();
             plan.no_code = read[at].no_code.clone();
         }
         plan
@@ -1620,22 +1617,7 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
         }
     }
     let coverage = match (plan.tool, total) {
-        (Some(tool), Some(mut files)) if !files.is_empty() => {
-            // LLVM gives the code of a macro the line of its use: when only a part of the line
-            // ran, code of the macro did not run.
-            for (file, total) in &mut files {
-                let of_use = |row: &(u32, String)| {
-                    let place = (file.clone(), row.0 as usize);
-                    plan.macros.uses.contains(&place)
-                };
-                let partly = std::mem::take(&mut total.partly).into_iter();
-                let (uses, partly): (Vec<_>, Vec<_>) = partly.partition(of_use);
-                total.partly = partly;
-                total.not_run.extend(uses);
-                total.not_run.sort();
-            }
-            Some(Coverage { tool, files })
-        }
+        (Some(tool), Some(files)) if !files.is_empty() => Some(Coverage { tool, files }),
         _ => None,
     };
     Ok(RunResult {
@@ -2442,38 +2424,6 @@ mod tests {
         assert_eq!(found.grade_of("w::b", "declared".into()), "unknown");
         plan.source = Some(obj(r#"{"w.ts": "sha256:1"}"#));
         assert_eq!(checked(&plan).errors, []);
-    }
-
-    /// The line of a use of a macro of the worker ran only in part: code of the macro did not run.
-    #[test]
-    fn a_macro_that_ran_in_part_did_not_run() {
-        let step = |partly| {
-            let total = FileTotal {
-                lines: 3,
-                ran: 2,
-                partly,
-                ..FileTotal::default()
-            };
-            let snapshot = Snapshot {
-                last: [("w.rs".to_string(), vec![1, 2, 3])].into(),
-                total: [("w.rs".to_string(), total)].into(),
-            };
-            Step {
-                ok: true,
-                snapshot: Some(snapshot),
-                ..Step::default()
-            }
-        };
-        let rows = vec![(2, "maybe!(x);".to_string())];
-        let uses = [("w.rs".to_string(), 2)].into();
-        for (uses, not_run) in [(BTreeSet::new(), vec![]), (uses, rows.clone())] {
-            let (mut plan, observed) = recorded(&[], step(vec![]), vec![step(rows.clone()); 3]);
-            plan.tool = Some(Tool::Llvm);
-            plan.macros.uses = uses;
-            let run = futures::executor::block_on(run_cases(&plan, &mut Replay::new(observed)));
-            let coverage = run.expect("run").coverage.expect("coverage");
-            assert_eq!(coverage.files["w.rs"].not_run, not_run);
-        }
     }
 
     /// Only the functions whose cases ran the file that the build made are unknown.

@@ -394,16 +394,6 @@ function: its types, its calls, and its grade.
   `vendor`) that names the type or the field, or a module that the scan does not find. The scan opens
   a file of `#[path]` only when [`source`](#source) has it: for another one, as a file out of the
   repository, the module is one that it does not find.
-- Rust: the body of a `macro_rules!` of the worker is code of each function that uses the macro, also
-  through another macro of the worker, and in the tokens of a macro (`info!("{}", total!(x))`). The
-  coverage gives this code the line of the use, `total!(x)`. When only a part of that line ran, as
-  with an `if` in the body, the line is one that did not run: it is in `not_reached`, and the function
-  is not `confirmed`. A `?` on the line or in the body does the same when no case took the error. A
-  closure in the body has its own line in the coverage, the one in the `macro_rules!`: it is a line of
-  each function that uses the macro. The function reaches the functions that the body calls by name.
-  When two modules have a macro with the name, it reaches the ones of both. An engine call and an
-  effect type in the body are not items: see
-  [Limits of the detection](./fx-known-limits#limits-of-the-detection).
 - Rust: the scan does not read a file that a `build.rs` writes in `OUT_DIR`
   (`include!(concat!(env!("OUT_DIR"), "/a.rs"))`, or the `include_proto!` of tonic). A function whose
   case ran a line of such a file is `unknown`, with an ERROR that names the file. Write the file in
