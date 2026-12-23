@@ -332,7 +332,10 @@ function: its types, its calls, and its grade.
   module of the worker (`import * as ids`, `import app.ids`, a Go package), a Python class of the
   file or of an import, or an object of the file that names constants: `const ids = { SAVE }`. In
   the object, the last part that can give the name decides: a getter, a `...all`, or a `[key]: ID`
-  is an `unknown` item.
+  is an `unknown` item. The id is also an `unknown` item when code of the worker writes the member
+  (`ids.SAVE = ..`, `ids[key] = ..`, `setattr(Ids, "SAVE", ..)`), when other code gets the object of
+  the file (`fill(ids)`, `export const ids = ..`), and when a Python parameter or variable has the
+  name of the class.
   `self.SAVE` is the constant of its class, when no other class has another value for the name, no
   code writes the field (`self.SAVE = ..`), and the class gives it no type: `SAVE: str = ..` can be
   a parameter of a dataclass. All other forms are an `unknown` item, as a field of the payload:

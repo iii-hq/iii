@@ -25,7 +25,8 @@ use crate::access::{Access, Places, access, parameters};
 use crate::deps::{Found, path_dependencies};
 use crate::lang::{
     Asked, Bound, Held, Id, Key, Lang, Library, Packages, Piece, Renames, Scopes, Shapes, Site,
-    Span, Work, go_imports, imports_name, module_name, module_path, varied_constants,
+    Span, Work, binds_once, go_imports, imports_name, module_name, module_path, names_class,
+    varied_constants,
 };
 use crate::schema::Modules;
 use crate::source::{
@@ -216,6 +217,9 @@ struct Scanner<'a> {
     /// The Python names that an object can have its own value for: `self.SAVE = ..`, and
     /// `SAVE: str = ..` in a class, which a dataclass takes as a parameter.
     own_fields: HashSet<String>,
+    /// The members of objects that the worker writes, `ids.SAVE = ..`, each with its files (see
+    /// [`Lang::written_members`]).
+    written: HashMap<(Lang, String), HashSet<usize>>,
     /// The Rust constants with another value in another build, with their crate:
     /// the value is not known.
     varied: HashSet<(usize, String)>,
@@ -290,6 +294,7 @@ impl<'a> Scanner<'a> {
             ambiguous: HashSet::new(),
             in_classes: HashMap::new(),
             own_fields: HashSet::new(),
+            written: HashMap::new(),
             varied: HashSet::new(),
             crate_of: vec![0; files.len()],
             sees: vec![HashSet::from([0])],
@@ -383,6 +388,13 @@ impl<'a> Scanner<'a> {
             let imported = go_imports(self.roots[file], &written);
             return imported.then(|| self.constant(file, name)).flatten();
         }
+        let member = (lang, name.to_string());
+        let writers = self.written.get(&member);
+        let any_written = || self.written.contains_key(&(lang, "*".to_string()));
+        let changed = || writers.is_some() || any_written() || lang.writes_any_of(scopes, &written);
+        if lang == Lang::Python && changed() {
+            return None;
+        }
         let of_class = |file: usize, class: String| {
             let key = (file, class, name.to_string());
             self.in_classes.get(&key).cloned()
@@ -392,13 +404,12 @@ impl<'a> Scanner<'a> {
             let class = around.iter().find(|part| part.kind() == "class_definition");
             if let Some(class) = class.filter(|_| ["self", "cls"].contains(&&*written)) {
                 // The object, or a class that extends this one, can have another value.
-                let one = !self.ambiguous.contains(&(lang, name.to_string()))
-                    && !self.own_fields.contains(name);
+                let one = !self.ambiguous.contains(&member) && !self.own_fields.contains(name);
                 let own = of_class(file, text(class.field("name")));
                 return own.flatten().filter(|_| one);
             }
-            if let Some(constant) = of_class(file, written.clone()) {
-                return constant;
+            if object.kind() == "identifier" && names_class(scopes, object) {
+                return of_class(file, written).flatten();
             }
         }
         // `app.ids` of `import app.ids` starts with a name too.
@@ -407,9 +418,17 @@ impl<'a> Scanner<'a> {
             return None; // of a `from ids import *`, or not known
         }
         match lang.bound(scopes, first)? {
+            // JavaScript: no code can write a member of `import * as ids`.
             Bound::Outside => {}
-            Bound::Value(value, _) if lang.is_module(value) => {}
-            Bound::Value(value, _) if first.same(object) => {
+            Bound::Value(value, _) if lang.is_module(value) => {
+                if changed() {
+                    return None;
+                }
+            }
+            Bound::Value(value, of) if first.same(object) && !lang.gives(scopes, of, first) => {
+                if writers.is_some_and(|files| files.contains(&file)) {
+                    return None;
+                }
                 return self.resolve(file, Some(lang.name_in(value, name)?)).0;
             }
             _ => return None,
@@ -1596,6 +1615,9 @@ fn scan_files(
             let names = varied_constants(root).into_iter();
             s.varied.extend(names.map(|name| (s.crate_of[file], name)));
         }
+        for name in lang.written_members(&s.scopes[file]) {
+            s.written.entry((lang, name)).or_default().insert(file);
+        }
         for (node, name, value) in lang.constants(root) {
             if lang == Lang::Python {
                 let around = s.scopes[file].around(node);
@@ -1606,10 +1628,11 @@ fn scan_files(
                     if node.field("type").is_some() {
                         s.own_fields.insert(name.clone());
                     }
+                    let once = binds_once(&s.scopes[file], *class, &name);
                     let class = text(class.field("name"));
                     let known = s.in_classes.entry((file, class, name.clone()));
                     let known = known.or_insert_with(|| Some(value.clone()));
-                    if known.as_ref() != Some(&value) {
+                    if !once || known.as_ref() != Some(&value) {
                         *known = None;
                     }
                 }

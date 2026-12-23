@@ -1305,7 +1305,8 @@ impl Target {
             // The VM has it as a folder, also when it is a link here.
             let files = generated(&library.folder)?;
             let place = place.join(crate::vm_call::WORKER_CLIENTS_DIR);
-            let names = files.iter().map(|f| format!("{}/{f}", place.display()));
+            let place = super::builder::slash_path(&place);
+            let names = files.iter().map(|file| format!("{place}/{file}"));
             plan.generated.extend(names);
         }
         plan.warnings = warnings;
@@ -3106,12 +3107,31 @@ containers:
         assert_eq!(web.bindings(&IndexMap::new()), Bindings::default());
     }
 
+    /// The compose file is in a folder of the worker: the names have `/` on each host.
+    #[test]
+    fn the_names_of_the_generated_files_have_slashes() {
+        let tree = Tree::new();
+        let compose = "containers:\n  web:\n    worker: path://..\n";
+        tree.write("app/worker-compose.yaml", compose)
+            .write("app/worker-clients/javascript/a.js", "// iii:generated\n")
+            .write("iii.worker.yaml", &format!("name: web\n{NODE}"))
+            .write("worker.ts", "")
+            .write("cases.json", CASES);
+        let compose = ComposeFile::load(tree.path("app/worker-compose.yaml")).expect("compose");
+        let target = read_target("..", &compose.base_dir, Some(&compose)).expect("the worker");
+        let plan = target.plan(&[], &IndexMap::new()).expect("plan");
+        let name = "app/worker-clients/javascript/a.js".to_string();
+        assert_eq!(plan.generated, [name].into());
+    }
+
     /// The coverage names a file of the library by its place in the VM, also when
     /// `worker-clients` is a link on the host. A worker in `workers/<w>` has the library out of
     /// its folder.
     #[cfg(unix)]
     #[test]
     fn the_generated_files_of_a_worker_have_the_names_of_the_vm() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
         let mark = "// iii:generated\n";
         for (link, library) in [(false, "worker-clients"), (true, "shared/clients")] {
             let tree = Tree::new();
@@ -3131,8 +3151,12 @@ containers:
                 .write(&format!("{folder}cases.json"), CASES);
             }
             if link {
-                std::os::unix::fs::symlink(library, tree.path("worker-clients")).expect("a link");
+                symlink(library, tree.path("worker-clients")).expect("a link");
             }
+            // The scan does not read a test: the check does not need it.
+            tree.write("a.test.ts", "");
+            let closed = fs::Permissions::from_mode(0o000);
+            fs::set_permissions(tree.path("a.test.ts"), closed).expect("close the file");
             let compose =
                 tree.compose(&fs::read_to_string(tree.path("worker-compose.yaml")).expect("read"));
             let generated = |path: &str| {

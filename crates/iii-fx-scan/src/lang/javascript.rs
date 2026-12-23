@@ -635,6 +635,38 @@ fn written_members(node: N, out: &mut Uses) {
     }
 }
 
+/// The members of objects that the file writes. Not a field that a class gives its objects,
+/// `this.save = f`, and not an export, `exports.SAVE = SAVE`: [`exports`] has its values.
+pub(super) fn member_writes(scopes: &Scopes) -> HashSet<String> {
+    let mut out = Uses::default();
+    for node in scopes.root.walk() {
+        if node.kind() == "call_expression" {
+            written_members(node, &mut out);
+        }
+        let left = match node.kind() {
+            "assignment_expression" | "augmented_assignment_expression" | "for_in_statement" => {
+                node.field("left")
+            }
+            _ => continue,
+        };
+        let (start, names) = chain(left);
+        let own = match (text(start).as_str(), names.as_slice()) {
+            ("exports", [_]) => true,
+            ("module", [exports, _]) => exports == "exports",
+            ("this", [_]) => {
+                let mut around = scopes.around(node).into_iter();
+                let of = around.find(|part| part.is(&["class_body", "object"]));
+                of.is_some_and(|of| of.kind() == "class_body")
+            }
+            _ => false,
+        };
+        if let Some(left) = left.filter(|_| !own) {
+            written_members(left, &mut out);
+        }
+    }
+    out.members
+}
+
 /// The call is on a client that the file makes: `const iii = registerWorker(..)`.
 fn on_client<'a>(scopes: &Scopes<'a>, function: N<'a>) -> bool {
     let Some(object) = function.field("object").map(inside) else {
@@ -793,7 +825,7 @@ fn id_of<'a>(scopes: &Scopes<'a>, object: N<'a>, steps: usize) -> Vec<Asked<'a>>
 /// Code in `scope` can change the object that a name holds: it writes
 /// `function_id` or a computed field, or gives the object to other code. Not
 /// the use `at`, which the scan follows.
-fn changed<'a>(scopes: &Scopes<'a>, scope: N<'a>, at: N<'a>) -> bool {
+pub(super) fn changed<'a>(scopes: &Scopes<'a>, scope: N<'a>, at: N<'a>) -> bool {
     let name = at.text();
     scopes.changed(scope, &name, at, || {
         let uses = scopes.uses(uses).named(&name, scope);

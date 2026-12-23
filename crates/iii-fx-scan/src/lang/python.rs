@@ -387,6 +387,32 @@ fn written_members(target: N) -> Vec<String> {
     attributes.map(|name| nfkc(&name.text())).collect()
 }
 
+/// The statements that write a member. The parser reads `type(self).SAVE = ..` as `type X = ..`.
+const WRITES: [&str; 4] = [
+    "assignment",
+    "augmented_assignment",
+    "for_statement",
+    "type_alias_statement",
+];
+
+/// The members of objects that the file writes: `SAVE` of `ids.SAVE = ..` and of
+/// `setattr(ids, "SAVE", ..)`. Not `self.SAVE = ..`, which only the one object has.
+pub(super) fn member_writes(root: N) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for node in root.walk() {
+        if node.is(&WRITES) {
+            let left = node.field("left").map(N::walk).into_iter().flatten();
+            let members = left
+                .filter(|part| part.kind() == "attribute" && text(part.field("object")) != "self");
+            out.extend(members.map(|member| text(member.field("attribute"))));
+        } else if node.kind() == "call" && text(node.field("function")) == "setattr" {
+            let args = node.field("arguments").map(N::named).unwrap_or_default();
+            out.extend(unquote(args.get(1).copied()));
+        }
+    }
+    out
+}
+
 /// The names that an import gives, each with its module and its name there (`*` for all of
 /// it): (`a`, `.ids`, `A`) of `from .ids import A as a`. The name `*`: all the names there.
 pub(super) fn import_names(node: N) -> Vec<(String, String, String)> {
@@ -532,6 +558,29 @@ pub(super) fn imported<'s>(scopes: &'s Scopes, name: &str) -> Option<&'s [(Strin
 pub(crate) fn imports_name(scopes: &Scopes, name: N) -> bool {
     let imports = &scopes.uses(uses).imports;
     imports.contains_key(&nfkc(&name.text()))
+}
+
+/// The body of the class has one value for the name `name`.
+pub(crate) fn binds_once<'a>(scopes: &Scopes<'a>, class: N<'a>, name: &str) -> bool {
+    let declared = scopes.of(class, declared_in);
+    declared.bindings.get(&nfkc(name)).map_or(0, Vec::len) == 1
+}
+
+/// The name `node` is a class of the file: no parameter, variable or import has it there.
+pub(crate) fn names_class<'a>(scopes: &Scopes<'a>, node: N<'a>) -> bool {
+    let name = nfkc(&node.text());
+    let (_, scope) = bound_in(scopes, node, &name);
+    let declared = scopes.of(scope, declared_in);
+    let bodies = scopes.uses(uses).classes.get(&name).into_iter().flatten();
+    let of_scope = |body: &&N<'a>| {
+        let class = body.parent().and_then(scope_of);
+        class.unwrap_or(scopes.root).same(scope)
+    };
+    let classes = bodies.filter(of_scope).count();
+    let bound = declared.bindings.get(&name).map_or(0, Vec::len);
+    // `global Ids` in a function can give the name another value.
+    let other = declared.parameters.contains_key(&name) || declared.shared.contains(&name);
+    classes > 0 && classes == bound && !other
 }
 
 /// The value in parentheses or `await`.
