@@ -7,7 +7,7 @@ check "compose file has no iii-stream or pubsub" 'absent' \
 
 # A listener observes click-streamer::on-click, the way watch.ts does in the chapter.
 watch_log="$(mktemp)"
-(cd "$PROJECT/click-streamer" && exec node --import tsx watch.ts) >"$watch_log" 2>&1 &
+(cd "$PROJECT/click-streamer" && exec node watch.ts) >"$watch_log" 2>&1 &
 watcher=$!
 sleep 8
 check "watcher read the starting total" 'recorded so far' "$(cat "$watch_log")"
@@ -81,7 +81,7 @@ await new Promise((r) => setTimeout(r, 2000));
 console.log(JSON.stringify({ code: (click as { code: string }).code, received }));
 process.exit(0);
 EOF
-filter_out="$(cd "$PROJECT/click-streamer" && perl -e 'alarm shift; exec @ARGV' 60 node --import tsx filter-check.ts 2>&1)"
+filter_out="$(cd "$PROJECT/click-streamer" && perl -e 'alarm shift; exec @ARGV' 60 node filter-check.ts 2>&1)"
 echo "       filter check: $filter_out"
 check "a filter on input.code selects clicks, no filter hears every click" \
   '{"code":"other","received":{"empty":[],"none":["other"]}}' "$filter_out"

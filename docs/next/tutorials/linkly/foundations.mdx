@@ -109,7 +109,7 @@ runtime:
   base_image: docker.io/iiidev/node:latest
 scripts:
   install: 'npm install'
-  start: 'npm run start'
+  start: "node node_modules/nodemon/bin/nodemon.js --no-update-notifier --watch src --exec node src/index.ts"
 ```
 
 <Info>
@@ -121,8 +121,12 @@ scripts:
   </p>
 </Info>
 
-`link/package.json` declares the dependencies. Its `start` script uses `tsx watch`, which runs the
-TypeScript source directly and reloads the worker whenever you save a change.
+`start` runs the TypeScript source with `node`, and `nodemon` starts the worker again whenever you
+save a change. See
+[Worker manifest / TypeScript workers](../../creating-workers/worker-manifest#typescript-workers)
+for each part of the command.
+
+`link/package.json` declares the dependencies. It also has a `start` script with the same options.
 
 ```json package.json
 {
@@ -131,12 +135,15 @@ TypeScript source directly and reloads the worker whenever you save a change.
   "private": true,
   "type": "module",
   "scripts": {
-    "start": "tsx watch src/index.ts"
+    "start": "nodemon --no-update-notifier --watch src --exec node src/index.ts"
+  },
+  "engines": {
+    "node": ">=22.18"
   },
   "dependencies": {
     "iii-sdk": "0.27.0",
     "@iii-dev/helpers": "0.27.0",
-    "tsx": "^4.22.3",
+    "nodemon": "3.1.11",
     "worker-clients": "file:../worker-clients/javascript"
   },
   "devDependencies": {

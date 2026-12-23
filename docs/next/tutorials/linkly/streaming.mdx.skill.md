@@ -209,10 +209,10 @@ console.log(`watching clicks, ${summary.total} recorded so far`);
 
 `ready()` resolves once the observer is active, so every click after that line reaches the watcher.
 
-Run it from the `click-streamer` folder and leave it running:
+Run it from the `click-streamer` folder with Node 22.18 or later, and leave it running:
 
 ```bash
-cd click-streamer && npm install && npx tsx watch.ts
+cd click-streamer && npm install && node watch.ts
 ```
 
 In a second terminal, create a few links and follow each:
