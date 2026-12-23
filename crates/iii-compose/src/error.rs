@@ -82,6 +82,15 @@ pub enum ComposeError {
     #[error("--frozen requires --up")]
     FrozenRequiresUp,
 
+    #[error("--take-over requires --up")]
+    TakeOverRequiresUp,
+
+    #[error(
+        "--take-over needs an engine neither copy runs: this compose file starts its own \
+         (`engine:`), so pass --engine <URL> or set III_URL to the one the running copy uses"
+    )]
+    TakeOverNeedsEngine,
+
     #[error("`iii compose build` cannot be combined with daemon options")]
     BuildConflictsWithServeOptions,
 
@@ -889,6 +898,8 @@ impl ComposeError {
             Self::InvalidManagedEngineUrl => "INVALID_MANAGED_ENGINE_URL",
             Self::FileRequiresUp => "FILE_REQUIRES_UP",
             Self::FrozenRequiresUp => "FROZEN_REQUIRES_UP",
+            Self::TakeOverRequiresUp => "TAKE_OVER_REQUIRES_UP",
+            Self::TakeOverNeedsEngine => "TAKE_OVER_NEEDS_ENGINE",
             Self::BuildConflictsWithServeOptions => "BUILD_CONFLICTS_WITH_SERVE_OPTIONS",
             Self::EngineSectionRequiresManagedStart { .. } => {
                 "ENGINE_SECTION_REQUIRES_MANAGED_START"

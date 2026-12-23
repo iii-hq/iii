@@ -214,12 +214,14 @@ pub async fn run(cli: ComposeCli) -> i32 {
             file,
             start,
             frozen,
+            take_over,
         } => match serve(
             explicit_engine_url,
             explicit_daemon_namespace,
             file,
             start,
             frozen,
+            take_over,
         )
         .await
         {
@@ -459,6 +461,7 @@ async fn serve(
     file: std::path::PathBuf,
     start: bool,
     frozen: bool,
+    take_over: bool,
 ) -> Result<()> {
     // An engine update checking this binary before it swaps it in: read what a start reads,
     // say so, and touch nothing.
@@ -469,6 +472,7 @@ async fn serve(
             file,
             start,
             frozen,
+            take_over,
             None,
             None,
         )
@@ -490,6 +494,7 @@ async fn serve(
         file,
         start,
         frozen,
+        take_over,
         resume.as_ref(),
         Some(shutdown),
     )
@@ -497,12 +502,17 @@ async fn serve(
     engine_update::after_serve(resume.as_ref(), result)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The parsed command line, as it arrived"
+)]
 async fn serve_project(
     explicit_engine_url: Option<String>,
     explicit_daemon_namespace: Option<String>,
     file: std::path::PathBuf,
     start: bool,
     frozen: bool,
+    take_over: bool,
     resume: Option<&engine_update::Resume>,
     shutdown: Option<shutdown::ShutdownSignal>,
 ) -> Result<()> {
@@ -529,6 +539,10 @@ async fn serve_project(
         explicit_engine_url.as_deref(),
         environment_engine_url.as_deref(),
     );
+    // A second engine would share nothing with the copy to take over.
+    if take_over && matches!(engine_mode, EngineMode::Managed { .. }) {
+        return Err(ComposeError::TakeOverNeedsEngine);
+    }
     let engine_url = match &engine_mode {
         EngineMode::Managed { url } | EngineMode::External { url } => url.clone(),
     };
@@ -580,6 +594,18 @@ async fn serve_project(
     let mut start_project = start.then(|| InitialProject {
         file: file.clone(),
         frozen,
+        // An engine update's restart is this same copy coming back.
+        take_over: take_over && resume.is_none(),
+        // How long the copy being taken over may take to leave, when it cannot hand over.
+        startup_timeout: initial_file
+            .as_ref()
+            .and_then(|file| {
+                file.containers
+                    .values()
+                    .map(|container| container.startup_timeout)
+                    .max()
+            })
+            .unwrap_or_default(),
         progress: report::StartupProgress::start(
             matches!(engine_mode, EngineMode::Managed { .. }),
             &file,
@@ -739,6 +765,8 @@ fn load_invocation_file(file: &std::path::Path, required: bool) -> Result<Option
 struct InitialProject {
     file: std::path::PathBuf,
     frozen: bool,
+    take_over: bool,
+    startup_timeout: std::time::Duration,
     progress: report::StartupProgress,
     /// Counted from the file before anything starts, so a startup that fails
     /// on its first container still reports what the project declared.
@@ -764,6 +792,25 @@ async fn serve_daemon(
     // Times the whole foreground startup, connection included: what an
     // operator waits through is the number worth reporting.
     let started = std::time::Instant::now();
+    // Before the daemon connects: its own name is held by the copy it takes over.
+    let own_handover = match start.as_ref().filter(|project| project.take_over) {
+        Some(project) => {
+            let wait = project.startup_timeout;
+            match shutdown
+                .clone()
+                .run(daemon::open_own_handover(
+                    &engine_url,
+                    &daemon_namespace,
+                    wait,
+                ))
+                .await
+            {
+                Some(handover) => handover,
+                None => return Ok(()),
+            }
+        }
+        None => None,
+    };
     let daemon = daemon::Daemon::start_with_shutdown(
         engine_url.clone(),
         daemon_namespace,
@@ -895,6 +942,9 @@ async fn serve_daemon(
     // The workers the initial up saw register with the engine: on a new engine, those the
     // update's verification takes for connected even if they have exited cleanly since.
     let mut ready_in_up = std::collections::BTreeSet::new();
+    if start.as_ref().is_some_and(|project| project.take_over) {
+        daemon.set_take_over(own_handover);
+    }
     // A failed initial project still ends the command. Cancellation rolls its
     // partial startup back but leaves the daemon available for later calls.
     if let (Some(project), Some(operation)) = (&mut start, startup_operation) {
@@ -1003,6 +1053,11 @@ async fn serve_daemon(
                         "{}",
                         "startup interrupted; stopping every project...".dimmed()
                     );
+                    daemon.shutdown().await;
+                    return Ok(());
+                }
+                if project.take_over {
+                    // Nothing moved: the other copy is the project's daemon still.
                     daemon.shutdown().await;
                     return Ok(());
                 }
@@ -1116,6 +1171,8 @@ async fn serve_daemon(
     // remote mutation during initial --up would replace that block and interleave
     // two operations' cursor movement.
     remote::register_mutations(&daemon);
+    // The last name to move, so `compose::*` answers from the copy running the project.
+    daemon.take_own_name_over().await;
 
     // Serve until asked to stop, or until the engine refuses this identity.
     //
@@ -1258,6 +1315,20 @@ mod tests {
         assert!(loaded.is_none());
     }
 
+    /// A second engine would share nothing with the copy to take over.
+    #[tokio::test]
+    async fn take_over_refuses_a_file_that_starts_its_own_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker-compose.yaml");
+        std::fs::write(&path, "engine: { workers: {} }\ncontainers: {}\n").unwrap();
+
+        let error = super::serve_project(None, None, path, true, false, true, None, None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.code(), "TAKE_OVER_NEEDS_ENGINE");
+    }
+
     #[tokio::test]
     async fn frozen_start_checks_the_lock_before_starting_a_managed_engine() {
         let dir = tempfile::tempdir().unwrap();
@@ -1273,7 +1344,9 @@ mod tests {
         let compose_path = path.canonicalize().unwrap();
         let state = crate::state::StateStore::for_project(&namespace, &compose_path).unwrap();
 
-        let error = serve(None, None, path, true, true).await.unwrap_err();
+        let error = serve(None, None, path, true, true, false)
+            .await
+            .unwrap_err();
 
         assert_eq!(error.code(), "COMPOSE_LOCK_REQUIRED");
         assert!(!state.dir().exists());

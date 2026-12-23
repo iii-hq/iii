@@ -72,6 +72,13 @@ pub struct ComposeCli {
     #[arg(long, requires = "up")]
     pub frozen: bool,
 
+    /// Start beside a running copy of this project on the same engine
+    /// (another directory, machine or pod) and take its workers over without a
+    /// gap. All of them move or none does. With nothing running, a plain
+    /// `--up`.
+    #[arg(long, requires = "up")]
+    pub take_over: bool,
+
     /// The compose file. Only valid with `--up`. Defaults to
     /// `./worker-compose.yaml`, the same fallback `compose::up` uses when a
     /// call names no file.
@@ -170,6 +177,8 @@ pub enum ComposeCommand {
         start: bool,
         /// Whether initial startup must use an existing, current lock.
         frozen: bool,
+        /// Whether initial startup takes over a running copy of the project.
+        take_over: bool,
     },
     /// Read process output through the already-running daemon.
     Logs {
@@ -193,6 +202,7 @@ impl ComposeCli {
                         || self.ns.is_some()
                         || self.up
                         || self.frozen
+                        || self.take_over
                         || self.file.is_some()
                     {
                         return Err(ComposeError::BuildConflictsWithServeOptions);
@@ -220,6 +230,9 @@ impl ComposeCli {
         if !self.up && self.frozen {
             return Err(ComposeError::FrozenRequiresUp);
         }
+        if !self.up && self.take_over {
+            return Err(ComposeError::TakeOverRequiresUp);
+        }
 
         let explicit_daemon_namespace = self.validated_namespace()?;
 
@@ -238,6 +251,7 @@ impl ComposeCli {
             file,
             start: self.up,
             frozen: self.frozen,
+            take_over: self.take_over,
         })
     }
 

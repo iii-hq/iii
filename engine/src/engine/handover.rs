@@ -13,17 +13,19 @@
 //!    any listener, as `worker_name_conflict: wait` makes every newcomer do.
 //!    What it registers is queued. It has to be the same principal as the
 //!    holder: a client that only knows the name is refused, as always.
-//! 2. Completing moves the name, and the replacement takes over each function
+//! 2. `ready` waits until it has queued them and moves nothing, for a supervisor
+//!    that moves several workers only once every replacement is there.
+//! 3. Completing moves the name, and the replacement takes over each function
 //!    and each observer as its own registration of it is applied: a call or an
 //!    event finds one of the two workers, never both and never none. An
 //!    observer it takes over is the same one, so the worker that hosts the
 //!    observed function hears nothing. What the replacement did not register
 //!    again leaves last.
-//! 3. The old connection stays open and routes nothing new. The call returns
+//! 4. The old connection stays open and routes nothing new. The call returns
 //!    once the calls it was running are answered, and the supervisor can stop
 //!    its process.
 //!
-//! Nothing changes until step 2: a replacement that never arrives, or fails,
+//! Nothing changes until step 3: a replacement that never arrives, or fails,
 //! leaves the worker as it was.
 
 use std::{
@@ -68,6 +70,9 @@ pub(super) struct Handover {
     pub(super) holder: Uuid,
     /// The connection waiting for the name. The first to ask is the one.
     replacement: Option<Uuid>,
+    /// The replacement and how much it had queued when `ready` found it
+    /// complete: completing does not wait for it to settle again.
+    ready: Option<(Uuid, usize)>,
 }
 
 /// What [`Engine::complete_handover`] did.
@@ -108,6 +113,7 @@ impl Engine {
                     id: id.clone(),
                     holder: holder.id,
                     replacement: None,
+                    ready: None,
                 });
             }
             dashmap::mapref::entry::Entry::Occupied(_) => {
@@ -121,6 +127,7 @@ impl Engine {
                     id: id.clone(),
                     holder: holder.id,
                     replacement: None,
+                    ready: None,
                 });
             }
         }
@@ -172,6 +179,19 @@ impl Engine {
                 true
             }
         }
+    }
+
+    /// Waits, within `wait`, until the replacement of handover `id` has queued
+    /// what it registers. Nothing moves. Returns the replacement's id.
+    pub(crate) async fn handover_ready(&self, id: &str, wait: Duration) -> Result<Uuid, ErrorBody> {
+        let (key, replacement) = self.replacement_ready(id, wait).await?;
+        let (_, queued) = self.queued_registrations(&replacement);
+        if let Some(mut handover) = self.handovers.get_mut(&key)
+            && handover.id == id
+        {
+            handover.ready = Some((replacement.id, queued));
+        }
+        Ok(replacement.id)
     }
 
     /// Moves the name to the replacement once it has queued what it registers
@@ -272,11 +292,14 @@ impl Engine {
         let deadline = Instant::now() + wait;
         let mut seen = (Uuid::nil(), 0, Instant::now());
         loop {
-            let Some((key, replaced, replacement)) = self
+            let Some((key, replaced, replacement, ready)) = self
                 .handovers
                 .iter()
                 .find(|entry| entry.id == id)
-                .map(|entry| (entry.key().clone(), entry.holder, entry.replacement))
+                .map(|entry| {
+                    let key = entry.key().clone();
+                    (key, entry.holder, entry.replacement, entry.ready)
+                })
             else {
                 return Err(not_found(id));
             };
@@ -298,7 +321,9 @@ impl Engine {
                     Some(holder) => self.settles_after(&holder, &functions, queued).await,
                     None => Some(SETTLED),
                 };
-                if settled.is_some_and(|settled| seen.2.elapsed() >= settled) {
+                if ready == Some((replacement.id, queued))
+                    || settled.is_some_and(|settled| seen.2.elapsed() >= settled)
+                {
                     return Ok((key, replacement));
                 }
             }

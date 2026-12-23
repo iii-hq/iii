@@ -410,6 +410,43 @@ async fn a_handover_that_does_not_complete_changes_nothing() {
     assert_eq!(caller.result(call).await["result"]["by"], "old");
 }
 
+/// `ready` waits for the replacement and moves nothing; completing then does not wait for it
+/// again, even for one that registers less than the worker it replaces.
+#[tokio::test]
+async fn ready_waits_for_the_replacement_and_moves_nothing() {
+    let t = engine().await;
+    let mut supervisor = connect(&t, "supervisor", true).await;
+    let mut old = connect(&t, "svc", true).await;
+    old.register_function("svc::run").await;
+    old.register_function("svc::dropped").await;
+    registered(&t.engine, "default", "svc::dropped").await;
+    let id = opened(&mut supervisor, "svc").await;
+    let ready = json!({ "action": "ready", "handover_id": id, "timeout_ms": 200 });
+    let nobody = supervisor.call(HANDOVER, ready).await;
+    let nobody = supervisor.result(nobody).await;
+    assert_eq!(nobody["error"]["code"], "HANDOVER_TIMEOUT", "{nobody}");
+
+    let next = replacement(&t, &["svc::run"]).await;
+    let ready = json!({ "action": "ready", "handover_id": id, "timeout_ms": 5_000 });
+    let call = supervisor.call(HANDOVER, ready).await;
+    let answer = supervisor.result(call).await;
+    assert_eq!(answer["result"]["status"], "ready", "{answer}");
+    assert_eq!(answer["result"]["worker_id"], next.worker_id.to_string());
+    assert!(holds_name(&t, &old));
+    let call = supervisor.call("svc::run", json!({})).await;
+    let invoke = old.invoked("svc::run").await;
+    old.reply(&invoke, json!({ "by": "old" })).await;
+    assert_eq!(supervisor.result(call).await["result"]["by"], "old");
+
+    let started = std::time::Instant::now();
+    let completing = complete(&mut supervisor, &id, 0).await;
+    let done = supervisor.result(completing).await;
+    assert_eq!(done["result"]["status"], "completed", "{done}");
+    // Without the answer `ready` got, a smaller worker is watched for 2 s.
+    assert!(started.elapsed() < Duration::from_secs(1), "{started:?}");
+    assert!(holds_name(&t, &next));
+}
+
 /// The worker dies while its replacement is starting: the replacement has the
 /// name already, and completing says so.
 #[tokio::test]

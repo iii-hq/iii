@@ -223,6 +223,9 @@ pub struct LifecycleCtx<'a> {
     /// The VMs a 0.26 daemon left running, by container: each is stopped when its container
     /// next starts (spec 7.3, step 2).
     pub(crate) legacy_vms: &'a std::sync::Mutex<BTreeMap<String, crate::state::VmRecord>>,
+    /// `--up --take-over`: the workers another copy of this project runs are replaced, all of
+    /// them or none.
+    pub(crate) take_over: bool,
 }
 
 impl LifecycleCtx<'_> {
@@ -260,6 +263,51 @@ struct RetryRecovery {
     attempt: u32,
     total_attempts: u32,
     elapsed: Duration,
+}
+
+/// A start beside the process that holds the container's name, under an open handover.
+#[derive(Clone, Copy)]
+enum Beside<'a> {
+    None,
+    /// Ready is having taken the name over.
+    Complete(&'a str),
+    /// Ready is having registered all it will, still waiting for the name.
+    Ready(&'a str),
+}
+
+/// What a `--take-over` has to move, and to put back when it gives up.
+#[derive(Default)]
+struct TakeOver {
+    /// Containers started beside the worker that holds their name, with the handover's id.
+    held: BTreeMap<String, String>,
+    /// Each container's configuration as the running copy had it: the two share the entries.
+    configured: BTreeMap<String, Option<(String, serde_yaml::Value)>>,
+}
+
+impl TakeOver {
+    async fn read(ctx: &LifecycleCtx<'_>, order: &[String]) -> Self {
+        let mut configured = BTreeMap::new();
+        for key in order {
+            configured.insert(key.clone(), active_config(ctx, key).await);
+        }
+        Self {
+            held: BTreeMap::new(),
+            configured,
+        }
+    }
+
+    /// Ends every handover, so nothing of the other copy moves.
+    async fn cancel(&self, ctx: &LifecycleCtx<'_>) {
+        for handover in self.held.values() {
+            ctx.engine.cancel_handover(handover).await;
+        }
+    }
+
+    /// Puts back the configuration the other copy had for `key`.
+    async fn restore(&self, ctx: &LifecycleCtx<'_>, key: &str) {
+        let configured = self.configured.get(key).cloned().flatten();
+        restore_config(ctx, key, configured).await;
+    }
 }
 
 enum StartFailure {
@@ -389,6 +437,11 @@ async fn up_scoped(
     // operation. Named so the closing line reports the partial project.
     let mut not_required_failures = Vec::new();
     let max_parallel_workers = crate::parallelism::max_parallel_workers();
+    let mut take_over = if ctx.take_over {
+        TakeOver::read(ctx, &order).await
+    } else {
+        TakeOver::default()
+    };
 
     // Everything this operation will touch, drawn before any of it moves, so an
     // operator sees the shape rather than a line at a time.
@@ -419,6 +472,7 @@ async fn up_scoped(
                 children,
                 records,
                 &started,
+                &take_over,
                 &mut results,
                 &operation_id,
             )
@@ -458,9 +512,15 @@ async fn up_scoped(
             let start_operation_id = operation_id.clone();
             async move {
                 let began = Instant::now();
-                let outcome =
-                    start_one_with_retries(ctx, &key, shutdown, Some(&start_operation_id)).await;
-                (key, began.elapsed(), outcome)
+                let (outcome, handover) = if ctx.take_over {
+                    start_beside(ctx, &key, shutdown, &start_operation_id).await
+                } else {
+                    let operation = Some(start_operation_id.as_str());
+                    let outcome =
+                        start_one_with_retries(ctx, &key, shutdown, operation, Beside::None);
+                    (outcome.await, None)
+                };
+                (key, began.elapsed(), outcome, handover)
             }
         }))
         .buffer_unordered(max_parallel_workers);
@@ -469,8 +529,18 @@ async fn up_scoped(
         // the already-launched wave before rollback so no child is orphaned.
         let mut failure: Option<(String, ComposeError)> = None;
         let mut interrupted = false;
-        while let Some((key, took, outcome)) = outcomes.next().await {
+        while let Some((key, took, outcome, handover)) = outcomes.next().await {
             let key = &key;
+            let beside = handover.is_some();
+            if let Some(handover) = handover {
+                if matches!(outcome, StartAttempt::Failed(_)) {
+                    // Its name stays where it is, whatever becomes of the others.
+                    ctx.engine.cancel_handover(&handover).await;
+                    take_over.restore(ctx, key).await;
+                } else {
+                    take_over.held.insert(key.clone(), handover);
+                }
+            }
             match outcome {
                 StartAttempt::Ready {
                     record,
@@ -484,6 +554,8 @@ async fn up_scoped(
                             recovery.total_attempts,
                             recovery.elapsed,
                         );
+                    } else if beside {
+                        report::starting(key, "ready to take over");
                     } else {
                         report::ready(key, took);
                     }
@@ -491,9 +563,12 @@ async fn up_scoped(
                     children.insert(key.clone(), *child);
                     started.push(key.clone());
                     if let Some(operation) = crate::operation::active(&operation_id) {
-                        operation
-                            .emit(Some(key), "ready", "registered with engine")
-                            .await;
+                        let detail = if beside {
+                            "ready to take over"
+                        } else {
+                            "registered with engine"
+                        };
+                        operation.emit(Some(key), "ready", detail).await;
                         operation.completed_one().await;
                     }
                     results.push(ContainerResult {
@@ -544,6 +619,7 @@ async fn up_scoped(
                 children,
                 records,
                 &started,
+                &take_over,
                 &mut results,
                 &operation_id,
             )
@@ -558,6 +634,7 @@ async fn up_scoped(
                 children,
                 records,
                 &started,
+                &take_over,
                 &mut results,
                 &operation_id,
             )
@@ -572,6 +649,8 @@ async fn up_scoped(
             });
         }
     }
+
+    complete_take_over(ctx, children, records, &order, &take_over, &mut results).await;
 
     // Declaration order, whatever order they finished in: the JSON is a
     // contract, and a caller diffing two runs should not see the machine's
@@ -874,7 +953,7 @@ async fn restart_one_scoped(
         key,
         Some(replacement_shutdown),
         Some(&operation_id),
-        None,
+        Beside::None,
     )
     .await;
     let took = started.elapsed();
@@ -982,7 +1061,7 @@ async fn open_handover(ctx: &LifecycleCtx<'_>, children: &Children, key: &str) -
     } else {
         match ctx.engine.open_handover(ctx.project_namespace, key).await {
             Ok(handover) => return Some(handover),
-            Err(reason) => reason,
+            Err(reason) => reason.to_string(),
         }
     };
     report::daemon_line(
@@ -1018,8 +1097,14 @@ async fn replace_running(
     .await;
     let started = Instant::now();
     let configured = active_config(ctx, key).await;
-    let outcome =
-        start_one_attempt(ctx, key, Some(shutdown), Some(operation_id), Some(handover)).await;
+    let outcome = start_one_attempt(
+        ctx,
+        key,
+        Some(shutdown),
+        Some(operation_id),
+        Beside::Complete(handover),
+    )
+    .await;
     match outcome {
         StartAttempt::Ready { record, child, .. } => {
             let took = started.elapsed();
@@ -1348,6 +1433,7 @@ async fn start_one_with_retries(
     key: &str,
     mut shutdown: Option<crate::shutdown::ShutdownSignal>,
     operation_id: Option<&str>,
+    beside: Beside<'_>,
 ) -> StartAttempt {
     let restart_config = ctx
         .file
@@ -1355,7 +1441,8 @@ async fn start_one_with_retries(
         .get(key)
         .map(|container| container.restart.clone())
         .unwrap_or_default();
-    let mut error = match start_one_attempt(ctx, key, shutdown.clone(), operation_id, None).await {
+    let first = start_one_attempt(ctx, key, shutdown.clone(), operation_id, beside).await;
+    let mut error = match first {
         StartAttempt::Failed(error) if retries_start_failure(restart_config.condition, &error) => {
             error
         }
@@ -1378,7 +1465,7 @@ async fn start_one_with_retries(
         }
 
         let began = Instant::now();
-        match start_one_attempt(ctx, key, shutdown.clone(), operation_id, None).await {
+        match start_one_attempt(ctx, key, shutdown.clone(), operation_id, beside).await {
             StartAttempt::Ready {
                 record,
                 child,
@@ -1461,9 +1548,9 @@ async fn start_one_attempt(
     key: &str,
     shutdown: Option<crate::shutdown::ShutdownSignal>,
     operation_id: Option<&str>,
-    handover: Option<&str>,
+    beside: Beside<'_>,
 ) -> StartAttempt {
-    match start_one_until_shutdown(ctx, key, shutdown, operation_id, handover).await {
+    match start_one_until_shutdown(ctx, key, shutdown, operation_id, beside).await {
         Ok((record, child)) => StartAttempt::Ready {
             record,
             child: Box::new(child),
@@ -1474,14 +1561,14 @@ async fn start_one_attempt(
     }
 }
 
-/// `handover` is open when the container's running process is to be replaced by this one: the name
-/// is then expected to be held, and readiness is taking it over.
+/// With a handover open (`beside`) the container's running process is to be replaced by this one:
+/// the name is then expected to be held.
 async fn start_one_until_shutdown(
     ctx: &LifecycleCtx<'_>,
     key: &str,
     mut shutdown: Option<crate::shutdown::ShutdownSignal>,
     operation_id: Option<&str>,
-    handover: Option<&str>,
+    beside: Beside<'_>,
 ) -> std::result::Result<(ChildRecord, Child), StartFailure> {
     macro_rules! wait_or_interrupt {
         ($future:expr) => {{
@@ -1526,7 +1613,7 @@ async fn start_one_until_shutdown(
     // Refuse instead, and say who is holding the name. The guest of a VM that
     // outlived its `iii call sandbox::start` is no stranger: the command started below
     // reattaches to it, and that registration is the readiness it is after.
-    if handover.is_none()
+    if matches!(beside, Beside::None)
         && wait_or_interrupt!(ctx.engine.is_registered(ctx.project_namespace, key))?
         && wait_or_interrupt!(crate::sandbox::own_vm_running(ctx, key)).is_none()
     {
@@ -1734,26 +1821,29 @@ async fn start_one_until_shutdown(
     }
 
     let ready = async {
-        if let Some(handover) = handover {
-            let unfinished = ctx
-                .engine
-                .complete_handover(
-                    handover,
-                    key,
-                    &child,
-                    container.startup_timeout,
-                    ctx.file.stop_timeout,
-                    ctx.logs.dir(),
-                )
-                .await?;
-            if unfinished > 0 {
-                report::daemon_line(
-                    &format!(
-                        "{key}: calls still running when its stop_timeout ended: {unfinished}"
-                    ),
-                    false,
-                );
+        match beside {
+            Beside::Ready(handover) => {
+                let wait = container.startup_timeout;
+                return ctx
+                    .engine
+                    .handover_ready(handover, key, &child, wait, ctx.logs.dir())
+                    .await;
             }
+            Beside::Complete(handover) => {
+                let unfinished = ctx
+                    .engine
+                    .complete_handover(
+                        handover,
+                        key,
+                        Some(&child),
+                        container.startup_timeout,
+                        ctx.file.stop_timeout,
+                        ctx.logs.dir(),
+                    )
+                    .await?;
+                report_unfinished(key, unfinished);
+            }
+            Beside::None => {}
         }
         ctx.engine
             .wait_until_ready(
@@ -1790,6 +1880,157 @@ async fn start_one_until_shutdown(
 
     let record = ChildRecord::from_child(&child, ChildStatus::Ready);
     Ok((record, child))
+}
+
+fn report_unfinished(key: &str, unfinished: u64) {
+    if unfinished > 0 {
+        report::daemon_line(
+            &format!("{key}: calls still running when its stop_timeout ended: {unfinished}"),
+            false,
+        );
+    }
+}
+
+/// Starts a container beside the copy of this project that runs it, if one does: under a
+/// handover, so it takes nothing yet, and returns the handover's id. A name nobody holds is
+/// started as usual. One that is held and cannot be handed over is waited for.
+async fn start_beside(
+    ctx: &LifecycleCtx<'_>,
+    key: &str,
+    mut shutdown: Option<crate::shutdown::ShutdownSignal>,
+    operation_id: &str,
+) -> (StartAttempt, Option<String>) {
+    let held = async {
+        let container = ctx.file.containers.get(key)?;
+        let registered = async || {
+            ctx.engine
+                .is_registered(ctx.project_namespace, key)
+                .await
+                .unwrap_or(false)
+        };
+        if !registered().await {
+            return None;
+        }
+        let refused = if crate::sandbox::runs_in_vm(container) {
+            "it runs in a VM".to_string()
+        } else {
+            match ctx.engine.open_handover(ctx.project_namespace, key).await {
+                Ok(handover) => return Some(handover),
+                Err(error) if crate::engine::nobody_holds_it(&error) => return None,
+                Err(error) => error.to_string(),
+            }
+        };
+        let waiting = format!("waiting for the worker that holds its name to stop: {refused}");
+        report::daemon_line(&format!("{key}: {waiting}"), false);
+        emit(operation_id, key, "starting", &waiting).await;
+        // Past it, the start refuses the name.
+        let deadline = Instant::now() + container.startup_timeout;
+        while registered().await && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        None
+    };
+    let handover = match shutdown.as_mut() {
+        Some(signal) => match signal.run(held).await {
+            Some(handover) => handover,
+            None => return (StartAttempt::Interrupted, None),
+        },
+        None => held.await,
+    };
+    let beside = handover.as_deref().map_or(Beside::None, Beside::Ready);
+    let outcome = start_one_with_retries(ctx, key, shutdown, Some(operation_id), beside).await;
+    (outcome, handover)
+}
+
+/// How many more times one worker's take-over is tried once others have moved.
+const TAKE_OVER_RETRIES: u32 = 2;
+
+/// Moves each name taken over to the process started for it, dependencies first. Past the first
+/// there is no way back, so it goes to the end whatever fails or asks to stop.
+async fn complete_take_over(
+    ctx: &LifecycleCtx<'_>,
+    children: &mut Children,
+    records: &mut BTreeMap<String, ChildRecord>,
+    order: &[String],
+    take_over: &TakeOver,
+    results: &mut [ContainerResult],
+) {
+    for key in order {
+        let (Some(handover), Some(child), Some(container)) = (
+            take_over.held.get(key),
+            children.get(key),
+            ctx.file.containers.get(key),
+        ) else {
+            continue;
+        };
+        let moved = ctx
+            .engine
+            .complete_handover(
+                handover,
+                key,
+                Some(child),
+                container.startup_timeout,
+                ctx.file.stop_timeout,
+                ctx.logs.dir(),
+            )
+            .await;
+        let mut error = match moved {
+            Ok(unfinished) => {
+                report_unfinished(key, unfinished);
+                report::starting(key, "took over");
+                continue;
+            }
+            Err(error) => error,
+        };
+        // No answer to the cancel: the name may be this process's, so it stays.
+        if !ctx.engine.cancel_handover(handover).await {
+            report::daemon_line(&format!("{key}: may not have taken over: {error}"), true);
+            continue;
+        }
+        stop_one(ctx, children, records, key).await;
+        let mut moved = false;
+        for attempt in 1..=TAKE_OVER_RETRIES {
+            report::daemon_line(
+                &format!("{key}: did not take over, trying again ({attempt}): {error}"),
+                true,
+            );
+            let Ok(handover) = ctx.engine.open_handover(ctx.project_namespace, key).await else {
+                break;
+            };
+            let beside = Beside::Complete(&handover);
+            match start_one_attempt(ctx, key, None, None, beside).await {
+                StartAttempt::Ready { record, child, .. } => {
+                    records.insert(key.clone(), record);
+                    children.insert(key.clone(), *child);
+                    report::starting(key, "took over");
+                    moved = true;
+                    break;
+                }
+                StartAttempt::Failed(next) => {
+                    ctx.engine.cancel_handover(&handover).await;
+                    error = next;
+                }
+                StartAttempt::Interrupted => break,
+            }
+        }
+        if moved {
+            continue;
+        }
+        take_over.restore(ctx, key).await;
+        report::daemon_line(
+            &format!(
+                "{key}: did not take over and the other copy keeps it, so do not stop that \
+                 one yet: {error}"
+            ),
+            true,
+        );
+        record_start_failure(ctx, records, key, &error);
+        if let Some(result) = results.iter_mut().find(|result| &result.container == key) {
+            result.state = ChildStatus::Failed;
+            result.changed = false;
+            result.error = Some(OpError::from(&error));
+        }
+    }
 }
 
 /// Stops a child whose start did not finish.
@@ -2014,15 +2255,19 @@ async fn emit(operation_id: &str, key: &str, phase: &str, detail: &str) {
     }
 }
 
-/// Undoes one failed `up`: stops what this operation started, in reverse.
+/// Undoes one failed `up`: stops what this operation started, in reverse. Under `--take-over`
+/// the handovers are cancelled first and the configuration put back last, so the other copy
+/// never moved.
 async fn rollback(
     ctx: &LifecycleCtx<'_>,
     children: &mut Children,
     records: &mut BTreeMap<String, ChildRecord>,
     started: &[String],
+    take_over: &TakeOver,
     results: &mut [ContainerResult],
     operation_id: &str,
 ) {
+    take_over.cancel(ctx).await;
     for key in started.iter().rev() {
         stop_one(ctx, children, records, key).await;
         report::rolled_back(key);
@@ -2031,6 +2276,9 @@ async fn rollback(
             result.state = ChildStatus::Stopped;
             result.changed = false;
         }
+    }
+    for key in take_over.configured.keys() {
+        take_over.restore(ctx, key).await;
     }
 }
 

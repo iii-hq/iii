@@ -393,7 +393,7 @@ impl Project {
     /// the two are the same outage.
     pub(crate) async fn reconcile_after_reconnect(&self) {
         let shutdown = self.shutdown.signal();
-        if shutdown.requested() {
+        if shutdown.requested() || self.engine.is_taken_over() {
             return;
         }
         daemon_line(
@@ -518,6 +518,17 @@ impl Project {
                 .collect()
         };
 
+        // The workers of a project another copy took over are not restarted nor reported: its
+        // names are that copy's now.
+        if !dead.is_empty()
+            && self
+                .engine
+                .check_taken_over(crate::daemon::DAEMON_WORKER_NAME)
+                .await
+        {
+            return;
+        }
+
         for (key, status) in dead {
             let clean_exit = status.success();
             let reason = if clean_exit {
@@ -565,6 +576,9 @@ impl Project {
     }
 
     async fn drive_restarts_scoped(&self) {
+        if self.engine.is_taken_over() {
+            return;
+        }
         let now = Instant::now();
         let due: Vec<String> = {
             let inner = self.inner.lock().await;
@@ -1064,8 +1078,20 @@ impl Project {
             target.as_ref().map(std::slice::from_ref),
             operation_id,
             shutdown,
+            false,
         )
         .await
+    }
+
+    /// `up` of the whole project beside another copy of it on the same engine, taking its
+    /// workers over.
+    pub(crate) async fn take_over_until_shutdown(
+        &self,
+        operation_id: String,
+        shutdown: crate::shutdown::ShutdownSignal,
+    ) -> Option<OpResult> {
+        self.up_planned_until_shutdown(None, operation_id, shutdown, true)
+            .await
     }
 
     /// Starts `targets` with the containers they depend on, in one plan: see
@@ -1077,7 +1103,7 @@ impl Project {
         shutdown: crate::shutdown::ShutdownSignal,
     ) -> Option<OpResult> {
         let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
-        self.up_planned_until_shutdown(Some(&targets), operation_id, shutdown)
+        self.up_planned_until_shutdown(Some(&targets), operation_id, shutdown, false)
             .await
     }
 
@@ -1087,6 +1113,7 @@ impl Project {
         targets: Option<&[&str]>,
         operation_id: String,
         shutdown: crate::shutdown::ShutdownSignal,
+        take_over: bool,
     ) -> Option<OpResult> {
         let shutdown = shutdown.or(self.shutdown.signal());
         let package_cache = self.package_cache();
@@ -1132,6 +1159,7 @@ impl Project {
             sandbox_token: &self.sandbox_token,
             empty_env_diagnostics: &empty_env_diagnostics,
             legacy_vms: &self.legacy_vms,
+            take_over,
         };
 
         let result = match targets {
@@ -1203,6 +1231,7 @@ impl Project {
             sandbox_token: &self.sandbox_token,
             empty_env_diagnostics: &empty_env_diagnostics,
             legacy_vms: &self.legacy_vms,
+            take_over: false,
         };
 
         let operation = crate::operation::active(&operation_id);
@@ -1301,6 +1330,7 @@ impl Project {
                 sandbox_token: &self.sandbox_token,
                 empty_env_diagnostics: &empty_env_diagnostics,
                 legacy_vms: &self.legacy_vms,
+                take_over: false,
             };
             // Removing an adapter that a VM still needs generates it again: as in
             // `reconcile_file`, its VMs stop first and the `up` below boots them on it.
@@ -1344,6 +1374,7 @@ impl Project {
             sandbox_token: &self.sandbox_token,
             empty_env_diagnostics: &empty_env_diagnostics,
             legacy_vms: &self.legacy_vms,
+            take_over: false,
         };
         let up = lifecycle::up(
             &ctx,
@@ -1494,6 +1525,7 @@ impl Project {
             sandbox_token: &self.sandbox_token,
             empty_env_diagnostics: &empty_env_diagnostics,
             legacy_vms: &self.legacy_vms,
+            take_over: false,
         };
         lifecycle::fail_vms_of_lost_adapter(
             &ctx,
@@ -1560,6 +1592,7 @@ impl Project {
             sandbox_token: &self.sandbox_token,
             empty_env_diagnostics: &empty_env_diagnostics,
             legacy_vms: &self.legacy_vms,
+            take_over: false,
         };
 
         let result = if let Some(shutdown) = shutdown {
@@ -1701,6 +1734,7 @@ impl Project {
             sandbox_token: &self.sandbox_token,
             empty_env_diagnostics: &empty_env_diagnostics,
             legacy_vms: &self.legacy_vms,
+            take_over: false,
         };
         let mut results = Vec::with_capacity(targets.len());
         for key in targets {
@@ -1812,6 +1846,7 @@ impl Project {
             sandbox_token: &self.sandbox_token,
             empty_env_diagnostics: &empty_env_diagnostics,
             legacy_vms: &self.legacy_vms,
+            take_over: false,
         };
         let result = lifecycle::up_until_shutdown(
             &ctx,
@@ -1857,6 +1892,7 @@ impl Project {
             sandbox_token: &self.sandbox_token,
             empty_env_diagnostics: &empty_env_diagnostics,
             legacy_vms: &self.legacy_vms,
+            take_over: false,
         };
         let mut rebuilt = lifecycle::Rebuilt::default();
         for key in keys {
@@ -2024,6 +2060,7 @@ impl Project {
             sandbox_token: &self.sandbox_token,
             empty_env_diagnostics: &empty_env_diagnostics,
             legacy_vms: &self.legacy_vms,
+            take_over: false,
         };
 
         let result =

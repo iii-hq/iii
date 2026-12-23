@@ -32,6 +32,7 @@ iii compose --up --namespace dev -f worker-compose.dev.yaml
 | `-n, --namespace <NS>` | Namespace this daemon answers `compose::*` in and applies to every project it loads. Several daemons attach to one engine; this is what tells them apart |
 | `--up`                 | Serve with one project brought up first, starting its declared engine unless `--engine` selects an existing one                                          |
 | `--frozen`             | With `--up`, require the compose file and existing lock to match and skip package resolution                                                             |
+| `--take-over`          | With `--up`, start beside a running copy of the project and [take its workers over](#replacing-a-running-copy-of-a-project)                              |
 | `-f, --file <PATH>`    | The compose file. Only valid with `--up`. Defaults to `./worker-compose.yaml`, the same fallback `compose::up` uses when a call names no file            |
 
 `Ctrl^C`, `SIGINT`, `SIGTERM`, and `SIGHUP` stop the daemon, its workers, and the engine it started
@@ -125,6 +126,60 @@ WantedBy=multi-user.target
   Use `Type=simple`. `Type=notify` waits for an `sd_notify` readiness message, which compose does
   not send.
 </Warning>
+
+### Replacing a running copy of a project
+
+```bash
+iii compose --up --take-over --engine ws://127.0.0.1:49134
+```
+
+Use `--take-over` to replace a deployment, a machine, or a pod without failing a request. A second
+copy of the project starts beside the running one, in another directory or on another machine, and
+takes its workers over. The two copies share nothing but the engine. Without the flag, every worker
+of the second copy fails with `CONTAINER_NAME_TAKEN`.
+
+1. For each worker the running copy holds, Compose starts its own process beside it and waits until
+   it has registered. Nothing has moved yet. Workers nobody holds start as usual.
+2. Compose moves each worker's name, functions, and observers to the new process, in `start_after`
+   order. Each old process gets up to `stop_timeout` to answer the calls it already has.
+3. The daemon's own name, `compose`, moves last, so `compose::*` answers from the copy that is
+   running the project at every moment.
+4. The first copy says that it was taken over and keeps its processes. They have no name,
+   functions, or observers any more, so the engine sends them nothing. Stop it when you are ready:
+   it stops them as usual, and does not restart them or take their names back.
+
+Stop the first copy as soon as your traffic has moved. A worker that acts on its own, such as `cron`
+on its schedules, keeps doing so in the first copy until it is stopped, so those runs happen twice.
+
+If a `required` worker fails to start in step 1, nothing moves: Compose stops what it started, puts
+the workers' configuration back, and exits with an error that names the worker. A worker that is not
+`required` and fails stays with the running copy while the others are taken over. Interrupting the
+command in step 1 also moves nothing. Past step 1 there is no way back: Compose tries a worker that
+fails to move twice more, then reports it and keeps running. Do not stop the first copy while it
+still has that worker.
+
+With no copy running, `--take-over` is a plain `--up`.
+
+Before you use it:
+
+- Point both copies at an engine that neither of them runs, with `--engine` or `III_URL`. A compose
+  file with an `engine:` section is refused without one (`TAKE_OVER_NEEDS_ENGINE`).
+- Use the same daemon namespace in both. With another `-n`, the first copy does not learn that it
+  was taken over.
+- Each worker must be able to run twice for a moment, as with
+  [`order: start-first`](#restarting-a-worker-without-a-gap). A worker that listens on a fixed port
+  cannot when both copies run on one machine. Data a worker keeps in its own files does not move to
+  the new process.
+- The two copies share each worker's [configuration](#configuration-precedence), so a worker that
+  applies changes live gets the new values before the new process takes over.
+- If the engine restarts while both copies run, the first one stops its workers and stays
+  disconnected, but a worker process of it that reconnects first can still claim a name.
+- A worker that runs in a VM cannot run twice. Neither can any worker on an engine without
+  `engine::workers::handover`, or behind a listener whose `rbac` does not expose it. Compose says
+  what it is waiting for, waits up to `startup_timeout` for the running copy to be stopped, and then
+  starts.
+- On a listener with `rbac`, the auth function must return the same non-empty `context` for both
+  copies.
 
 ## The `compose::*` functions
 
@@ -1649,7 +1704,7 @@ argument, answers `invocation_failed` with a message that starts `handler error:
 | Managed engine      | `ENGINE_SECTION_REQUIRES_MANAGED_START`, `ENGINE_ALREADY_OWNED`, `ENGINE_RESTART_REQUIRED`, `ENGINE_WORKER_IS_INJECTED`, `UNSUPPORTED_ENGINE_WORKER`, `INVALID_ENGINE_WORKER_CONFIG`, `INVALID_MANAGED_ENGINE_URL`, `MANAGED_ENGINE_ENDPOINT_MISMATCH`, `MANAGED_ENGINE_LISTENER_UNAVAILABLE`, `ENGINE_SPAWN_FAILED`, `ENGINE_STARTUP_TIMEOUT`, `ENGINE_EXITED`                                                                                                                                                            |
 | Daemon and project  | `NO_COMPOSE_FILE`, `COMPOSE_FILE_AMBIGUOUS`, `WRONG_DAEMON`, `INVALID_NAMESPACE`, `UNKNOWN_CONTAINER`, `UNKNOWN_PROJECT`, `INVALID_STATE_FILE`, `STATE_DIR_UNAVAILABLE`, `DAEMON_ALREADY_SERVING`, `DAEMON_NAMESPACE_TAKEN`, `IO_ERROR`                                                                                                                                                                                                                                                                                    |
 | VM workers          | `VM_SCRIPTS_MISSING`, `SANDBOX_ADAPTER_NOT_DECLARED`, `SANDBOX_ADAPTER_TOO_OLD`, `SANDBOX_BUILD_UNSUPPORTED`, `SANDBOX_BINARY_UNSUPPORTED`, `SANDBOX_RUN_NOT_A_VM_WORKER`, `SANDBOX_BINARY_WITHOUT_BASE_IMAGE`, `SANDBOX_BUILD_WITHOUT_RUN`, `SANDBOX_RUN_WITHOUT_BUILD`, `SANDBOX_WORKER_MISMATCH`, `SANDBOX_UNSUPPORTED_PLATFORM`, `SANDBOX_CONTRACT_UNSUPPORTED`, `BUILD_INPUT_CHANGED`, `BUILD_FAILED`, `OPERATION_CANCELLED` |
-| Command line        | `FILE_REQUIRES_UP`, `BUILD_CONFLICTS_WITH_SERVE_OPTIONS`, `BUILD_PLAN_STALE`                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Command line        | `FILE_REQUIRES_UP`, `TAKE_OVER_REQUIRES_UP`, `TAKE_OVER_NEEDS_ENGINE`, `BUILD_CONFLICTS_WITH_SERVE_OPTIONS`, `BUILD_PLAN_STALE`                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 
 These are literal diagnostic identifiers emitted by Compose, not worker categories.
 `ENGINE_WORKER_IS_BUILTIN` reports that a worker declared under `containers` is already supplied by

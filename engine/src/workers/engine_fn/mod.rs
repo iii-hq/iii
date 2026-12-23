@@ -449,6 +449,14 @@ pub enum WorkerHandoverInput {
         #[serde(default = "default_handover_timeout_ms")]
         timeout_ms: u64,
     },
+    /// Once it has started: waits until it has queued all it registers, and moves nothing.
+    Ready {
+        /// The id `open` answered.
+        handover_id: String,
+        /// How long to wait for the replacement, in milliseconds.
+        #[serde(default = "default_handover_timeout_ms")]
+        timeout_ms: u64,
+    },
     /// Once it has started: waits for its registrations, moves the name, the functions and the
     /// observers to it, and answers when the previous worker finished the calls it was running.
     Complete {
@@ -471,12 +479,12 @@ pub enum WorkerHandoverInput {
 #[derive(Debug, Clone, Default, Serialize, JsonSchema)]
 pub struct WorkerHandoverResult {
     pub handover_id: String,
-    /// `open`, `completed` or `cancelled`.
+    /// `open`, `ready`, `completed` or `cancelled`.
     pub status: String,
     /// Connection id of the worker that held the name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_worker_id: Option<String>,
-    /// Connection id of the worker that holds it now.
+    /// Connection id of the worker that holds it now; after `ready`, of the one that will.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_id: Option<String>,
     /// Calls the previous worker had not answered when `drain_timeout_ms` ended.
@@ -1690,7 +1698,7 @@ impl EngineFunctionsWorker {
 
     #[function(
         id = "engine::workers::handover",
-        description = "Replace a connected worker with one started beside it, without a gap: open, start the replacement, complete."
+        description = "Replace a connected worker with one started beside it, without a gap: open, start the replacement, complete. `ready` waits for the replacement and moves nothing."
     )]
     pub async fn worker_handover(
         &self,
@@ -1730,6 +1738,19 @@ impl EngineFunctionsWorker {
                         ..Default::default()
                     })
             }
+            WorkerHandoverInput::Ready {
+                handover_id,
+                timeout_ms,
+            } => self
+                .engine
+                .handover_ready(&handover_id, millis(timeout_ms))
+                .await
+                .map(|replacement| WorkerHandoverResult {
+                    handover_id,
+                    status: "ready".into(),
+                    worker_id: Some(replacement.to_string()),
+                    ..Default::default()
+                }),
             WorkerHandoverInput::Complete {
                 handover_id,
                 timeout_ms,

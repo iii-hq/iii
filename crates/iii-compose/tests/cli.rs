@@ -133,6 +133,7 @@ fn a_programmatic_file_without_up_is_refused() {
         ns: None,
         up: false,
         frozen: false,
+        take_over: false,
         file: Some("other.yaml".into()),
         command: None,
     }
@@ -233,6 +234,7 @@ fn build_conflicts_with_daemon_options() {
         ns: None,
         up: true,
         frozen: false,
+        take_over: false,
         file: None,
         command: Some(ComposeSubcommand::Build(BuildCli {
             file: "worker-compose.yaml".into(),
@@ -556,4 +558,16 @@ fn the_namespace_reads_the_same_on_either_side_of_the_up_flag() {
         assert_eq!(explicit_daemon_namespace.as_deref(), Some("orders"));
         assert!(start, "{args:?} should still enable --up");
     }
+}
+
+#[test]
+fn take_over_requires_up_and_reaches_the_plan() {
+    assert!(Wrapper::try_parse_from(["iii", "compose", "--take-over"]).is_err());
+    let ComposeCommand::Serve { take_over, .. } = parse(&["iii", "compose", "--up", "--take-over"])
+        .plan()
+        .unwrap()
+    else {
+        panic!("expected to serve");
+    };
+    assert!(take_over);
 }
