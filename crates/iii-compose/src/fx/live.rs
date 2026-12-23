@@ -188,11 +188,13 @@ async fn check_in(
     let aliases = aliases(&target, &binaries)?;
     let interfaces = target.interfaces(&folders)?;
     let (files, unread) = target.files(&folders);
+    let adapter = target.adapter_warning(compose.as_ref());
     let (target, mut plan) = tokio::task::spawn_blocking(move || {
         let reads = target.reads(&interfaces)?;
         let mut plan = target.plan(&reads, &interfaces)?;
         plan.files = files;
         plan.warnings.extend(unread);
+        plan.warnings.extend(adapter);
         Ok::<_, FxError>((target, plan))
     })
     .await
@@ -1961,7 +1963,7 @@ mod tests {
                 start: "./w".into(),
                 path: folder.join("w"),
             },
-            unread: None,
+            no_start: None,
             interface: Some(interface.clone()),
         };
         let built = || {

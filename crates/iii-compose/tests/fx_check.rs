@@ -1599,9 +1599,9 @@ fn project_place(compose: &Path) -> Place {
     }
 }
 
-/// A relink starts no worker, so it does not need the line that boots its VM.
+/// A relink starts no worker, so it needs no start command and no line that boots a VM.
 #[tokio::test]
-async fn a_relink_does_not_read_the_line_of_a_vm() {
+async fn a_relink_needs_no_start_command() {
     let root = tempfile::tempdir().expect("root");
     let (compose, orders, text) = relink_project(root.path(), "");
     let plain = std::fs::read_to_string(&compose).expect("compose");
@@ -1618,6 +1618,9 @@ async fn a_relink_does_not_read_the_line_of_a_vm() {
             "orders",
             "iii call sandbox::start worker=notes mounts=[]",
         ),
+        // `notes` and `stock` have no start command.
+        ("notes", "orders", "iii call sandbox::start worker=notes"),
+        ("orders", "stock", "iii call sandbox::start worker=orders"),
     ] {
         let entry = format!("    worker: path://./{worker}\n");
         let more = format!("{entry}    start_after: [{after}]\n    scripts: {{run: \"{line}\"}}\n");
