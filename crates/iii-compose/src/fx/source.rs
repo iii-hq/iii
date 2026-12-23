@@ -1031,7 +1031,7 @@ pub(crate) fn not_scanned(plan: &Plan, source: &Obj, run: &RunResult) -> Option<
     };
     let mut found = BTreeSet::new();
     for (file, total) in files {
-        let whole = total.not_run.is_empty() && total.partly.is_empty();
+        let whole = !total.unknown() && total.not_run.is_empty() && total.partly.is_empty();
         // Python lists the files that nothing imported too, as the tests.
         let loaded = tool != Tool::CoveragePy || total.ran > 0 || !total.partly.is_empty();
         let own = !source.contains_key(file) && !others(file) && !plan.generated.contains(file);
