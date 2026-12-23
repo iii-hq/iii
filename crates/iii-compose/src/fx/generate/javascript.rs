@@ -51,6 +51,11 @@ const INTERNAL: &str = "__iii_";
 const CALLS: &str = "__iii_calls";
 const CURRENT: &str = "__iii_currentClient";
 
+/// The function of the index that puts the calls of workers in one object,
+/// and the start of the name of each such object.
+const MERGED: &str = "__iii_merged";
+const SHARED: &str = "__iii_shared";
+
 /// The `Client` type of a `.d.ts`: what a call needs of an iii client.
 const CLIENT_TYPE: &str = "interface Client {\n  call(request: { function_id: string; payload: unknown }): Promise<unknown>\n}";
 
@@ -219,21 +224,23 @@ impl Writer for JavaScript {
         };
         let [js, ts] = files_of(worker);
         let (js, ts) = (read(&js)?, read(&ts)?);
-        Ok(exports_on_disk(Some(&js), Some(&ts)))
+        Ok(exports_on_disk(&js, &ts))
     }
 
-    fn clash(&self, first: &str, worker: &str, name: &str) -> String {
-        format!("`{first}` and `{worker}` both give `{name}`: the index exports one name once.")
+    fn clash(&self, first: &str, worker: &str, names: &[String]) -> String {
+        format!(
+            "`{first}` and `{worker}` both give `{}`: the index exports one name once.",
+            names.join(".")
+        )
     }
 
     fn common_files(
         &self,
-        _compose: &ComposeFile,
+        compose: &ComposeFile,
         _folder: &Path,
         workers: &[(String, Exports)],
     ) -> Result<(Vec<File>, Vec<String>), FxError> {
-        let names: Vec<String> = workers.iter().map(|(worker, _)| worker.clone()).collect();
-        Ok((common_files(&names), Vec::new()))
+        Ok((common_files(workers), super::sdk::node_warnings(compose)))
     }
 
     fn marker(&self) -> &'static str {
@@ -287,7 +294,7 @@ pub fn worker_files(interface: &Interface) -> Result<(Vec<File>, Exports), FxErr
         }
     }
     let mut exports = Exports {
-        calls: tree.keys().cloned().collect(),
+        calls: calls::paths(&tree),
         types: Vec::new(),
     };
     let head: Vec<String> = header(&[interface])
@@ -412,51 +419,53 @@ fn ts_members(node: &IndexMap<String, Node>, pad: &str, out: &mut Vec<String>) {
         match item {
             Node::Function { entry, names } => {
                 let base = type_base(names);
+                // `new(..)` in a type is a constructor, and `'new'(..)` a method.
+                let name = match key.as_str() {
+                    "new" => js_string(key),
+                    _ => property(key),
+                };
                 out.extend(doc_block(&function_doc(entry), pad));
                 out.push(format!(
-                    "{pad}{}(input: {base}Input): Promise<{base}Output>",
-                    property(key)
+                    "{pad}{name}(input: {base}Input): Promise<{base}Output>;"
                 ));
             }
             Node::Group(children) => {
                 out.push(format!("{pad}{}: {{", property(key)));
                 ts_members(children, &format!("{pad}  "), out);
-                out.push(format!("{pad}}}"));
+                out.push(format!("{pad}}};"));
             }
         }
     }
 }
 
-/// The export of a call in a `.d.ts`, and of a type.
-static DECLARED_CALL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^export declare const ([A-Za-z_$][A-Za-z0-9_$]*):").expect("a valid regex")
+/// The id of a call in a `.js`, as [`js_members`] writes it. A line of a
+/// comment starts with `*` or `/`. Git on Windows can end a line with `\r\n`.
+static CALLED_ID: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^ *[^ */].*: async \(input\) => client\(\)\.call\(\{ function_id: '(.*)', payload: input \}\),\r?$")
+        .expect("a valid regex")
 });
-/// A type name is any name of [`type_base`]: letters and digits of each
-/// language (`ShopCaféInput`), and `_`.
+/// The export of a type in a `.d.ts`. A type name is any name of
+/// [`type_base`]: letters and digits of each language (`ShopCaféInput`), and `_`.
 static DECLARED_TYPE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^export type (\w+) =").expect("a valid regex"));
-/// The export of the calls in a `.js`: `export const { state, http } = ...`.
-static EXPORTED_CALLS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^export const \{ ([^}]*) \} =").expect("a valid regex"));
 
 /// The names that the files of a worker on the disk export, as the generator
 /// wrote them: a file that a call keeps is not made again.
-pub fn exports_on_disk(js: Option<&str>, ts: Option<&str>) -> Exports {
-    let mut calls = BTreeSet::new();
-    let mut types = BTreeSet::new();
-    if let Some(ts) = ts {
-        calls.extend(DECLARED_CALL.captures_iter(ts).map(|c| c[1].to_string()));
-        types.extend(DECLARED_TYPE.captures_iter(ts).map(|c| c[1].to_string()));
-    }
-    if let Some(js) = js {
-        for list in EXPORTED_CALLS.captures_iter(js) {
-            calls.extend(list[1].split(',').map(|name| name.trim().to_string()));
-        }
-    }
-    calls.remove("");
+pub fn exports_on_disk(js: &str, ts: &str) -> Exports {
+    let id = |text: &str| {
+        // A string of `js_string` is a string of JSON, but for its quotes.
+        let json = text.replace("\\'", "'").replace('"', "\\\"");
+        serde_json::from_str::<String>(&format!("\"{json}\"")).unwrap_or_else(|_| text.into())
+    };
     Exports {
-        calls: calls.into_iter().collect(),
-        types: types.into_iter().collect(),
+        calls: CALLED_ID
+            .captures_iter(js)
+            .map(|found| binding_names(&id(&found[1]), NAMES))
+            .collect(),
+        types: DECLARED_TYPE
+            .captures_iter(ts)
+            .map(|found| found[1].to_string())
+            .collect(),
     }
 }
 
@@ -465,7 +474,20 @@ pub fn exports_on_disk(js: Option<&str>, ts: Option<&str>) -> Exports {
 // ---------------------------------------------------------------------------
 
 /// `package.json`, `client.js`, `index.js` and `index.d.ts`, for these workers.
-pub fn common_files(workers: &[String]) -> Vec<File> {
+///
+/// A name that more than one worker gives (`cron` of `cron` and of `state`,
+/// with `cron::state::get`) is one object with the calls of each one. Its
+/// export in the index is there for both `export *`.
+pub fn common_files(workers: &[(String, Exports)]) -> Vec<File> {
+    // {the first name of a call: the workers that give it}
+    let mut givers: IndexMap<&str, BTreeSet<usize>> = IndexMap::new();
+    for (at, (_, exports)) in workers.iter().enumerate() {
+        for names in &exports.calls {
+            givers.entry(&names[0]).or_default().insert(at);
+        }
+    }
+    givers.retain(|_, workers| workers.len() > 1);
+    let workers: Vec<&String> = workers.iter().map(|(worker, _)| worker).collect();
     let package = format!(
         "{{\n  \"//\": {},\n  \"name\": \"worker-clients\",\n  \"version\": \"0.0.0\",\n  \"private\": true,\n  \
          \"type\": \"module\",\n  \"main\": \"./index.js\",\n  \"types\": \"./index.d.ts\",\n  \"exports\": {{\n    \
@@ -485,7 +507,7 @@ pub fn common_files(workers: &[String]) -> Vec<File> {
         "  const current = globalThis[CURRENT_CLIENT]".into(),
         "  if (typeof current !== 'function') {".into(),
         "    throw new Error(".into(),
-        "      'worker-clients: no iii SDK of this process gives its client. Call registerWorker of iii-sdk first, or use withClient(client).',".into(),
+        "      'worker-clients: no iii SDK of this process gives its client. Call registerWorker of iii-sdk first, or use withClient(client). An iii-sdk with no currentClient gives this error too: install the iii-sdk of your version of iii.',".into(),
         "    )".into(),
         "  }".into(),
         "  return current()".into(),
@@ -505,13 +527,48 @@ pub fn common_files(workers: &[String]) -> Vec<File> {
         index.push(format!("import calls{at} from {}", module(worker)));
         types.push(format!("import type calls{at} from {}", module(worker)));
     }
+    if !givers.is_empty() {
+        index.push(format!(
+            "import {{ currentClient as {CURRENT} }} from './client.js'"
+        ));
+    }
     if !workers.is_empty() {
         index.push(String::new());
         types.push(String::new());
     }
-    for worker in workers {
+    for worker in &workers {
         index.push(format!("export * from {}", module(worker)));
         types.push(format!("export * from {}", module(worker)));
+    }
+    if !givers.is_empty() {
+        index.extend([
+            String::new(),
+            "// The calls of the workers in one object: a name of two workers has the calls of both.".into(),
+            format!("function {MERGED}(...workers) {{"),
+            "  const all = {}".into(),
+            "  for (const [name, calls] of workers.flatMap(Object.entries)) {".into(),
+            format!("    all[name] = Object.hasOwn(all, name) ? {MERGED}(all[name], calls) : calls"),
+            "  }".into(),
+            "  return all".into(),
+            "}".into(),
+            String::new(),
+        ]);
+        types.push(String::new());
+    }
+    for (at, (name, workers)) in givers.iter().enumerate() {
+        let join = |each: &dyn Fn(&usize) -> String, by: &str| {
+            workers.iter().map(each).collect::<Vec<_>>().join(by)
+        };
+        let calls = join(&|worker| format!("calls{worker}({CURRENT})"), ", ");
+        let shape = join(
+            &|worker| format!("ReturnType<typeof calls{worker}>['{name}']"),
+            " & ",
+        );
+        index.push(format!("const {SHARED}{at} = {MERGED}({calls}).{name}"));
+        types.push(format!("declare const {SHARED}{at}: {shape}"));
+        let export = format!("export {{ {SHARED}{at} as {name} }}");
+        index.push(export.clone());
+        types.push(export);
     }
     let with_client = "/** The calls of each worker with this client, and no other: `withClient(client).state.set(input)`. */";
     index.extend([
@@ -522,6 +579,10 @@ pub fn common_files(workers: &[String]) -> Vec<File> {
     ]);
     if workers.is_empty() {
         index.push("  return {}".into());
+    } else if !givers.is_empty() {
+        index.push(format!("  return {MERGED}("));
+        index.extend((0..workers.len()).map(|at| format!("    calls{at}(given),")));
+        index.push("  )".into());
     } else {
         index.push("  return {".into());
         index.extend((0..workers.len()).map(|at| format!("    ...calls{at}(given),")));
@@ -662,7 +723,9 @@ fn literal(value: &Json) -> String {
     }
 }
 
-/// The type as TypeScript; `pad` is the indent of its line.
+/// The type as TypeScript; `pad` is the indent of its line. Each member of an
+/// object ends with `;`: a parser can read a member that starts with `in`
+/// (`in_other`) as the operator `in` of the line before it.
 fn render(ty: &Ty, pad: &str) -> String {
     match ty {
         Ty::Unknown => "unknown".into(),
@@ -687,7 +750,7 @@ fn render(ty: &Ty, pad: &str) -> String {
                 }
                 let _ = writeln!(
                     out,
-                    "{inner}{}{}: {}",
+                    "{inner}{}{}: {};",
                     property(&field.key),
                     if field.optional { "?" } else { "" },
                     render(&field.ty, &inner)
@@ -773,7 +836,7 @@ mod tests {
             ty(
                 serde_json::json!({ "type": "object", "properties": { "a-b": { "type": "string", "description": "one */ two" }, "c": {} }, "required": ["a-b"] })
             ),
-            "{\n  /** one *\\/ two */\n  'a-b': string\n  c?: unknown\n}"
+            "{\n  /** one *\\/ two */\n  'a-b': string;\n  c?: unknown;\n}"
         );
         assert_eq!(
             ty(
@@ -795,7 +858,7 @@ mod tests {
         });
         assert_eq!(
             ty(schema),
-            "{\n  next?: unknown\n  v: number\n} | boolean | unknown"
+            "{\n  next?: unknown;\n  v: number;\n} | boolean | unknown"
         );
     }
 
@@ -857,7 +920,10 @@ mod tests {
             serde_json::json!([{ "id": "calls::save" }, { "id": "currentClient::save" }]),
         );
         let (files, exports) = worker_files(&calls).expect("the files");
-        assert_eq!(exports.calls, ["calls", "currentClient"]);
+        assert_eq!(
+            exports.calls,
+            [["calls", "save"], ["currentClient", "save"]]
+        );
         for file in &files {
             let names = bindings(&file.text);
             let once: BTreeSet<&String> = names.iter().collect();
@@ -1035,22 +1101,57 @@ mod tests {
     fn the_exports_on_the_disk_are_read_from_the_files() {
         let calls = interface(
             "orders",
-            serde_json::json!([{ "id": "orders::save" }, { "id": "shop::list" }]),
+            serde_json::json!([
+                { "id": "orders::it's\"\\\u{202e}::list_all",
+                  "description": "x: async (input) => client().call({ function_id: 'no::call', payload: input })," },
+                { "id": "shop::list" }
+            ]),
         );
         let (files, exports) = worker_files(&calls).expect("the files");
-        let read = exports_on_disk(Some(&files[0].text), Some(&files[1].text));
-        assert_eq!(read.calls, ["orders", "shop"]);
-        let mut types = exports.types.clone();
-        types.sort();
-        assert_eq!(read.types, types);
-        assert_eq!(
-            exports_on_disk(Some(&files[0].text), None).calls,
-            ["orders", "shop"]
+        let read = exports_on_disk(&files[0].text, &files[1].text);
+        assert_eq!(read.calls, exports.calls);
+        assert_eq!(read.calls[0][2], "listAll");
+        assert_eq!(read.types, exports.types);
+    }
+
+    #[test]
+    fn a_key_that_starts_with_an_operator_parses() {
+        let keys = [
+            "a",
+            "in_other",
+            "in",
+            "in1",
+            "instanceof_x",
+            "is",
+            "as",
+            "extends",
+        ];
+        let properties: serde_json::Map<String, serde_json::Value> = keys
+            .iter()
+            .map(|key| (key.to_string(), serde_json::json!({ "type": "string" })))
+            .collect();
+        let schema = serde_json::json!({ "type": "object", "properties": properties });
+        let functions = keys.iter().map(|key| {
+            serde_json::json!({ "id": format!("w::{key}"), "request": schema, "response": schema })
+        });
+        let (files, _) = worker_files(&interface("w", functions.collect())).expect("the files");
+        for (file, suffix) in files.iter().zip([".js", ".ts"]) {
+            let at = iii_fx_scan::syntax_error(suffix, file.text.as_bytes()).expect("a parser");
+            assert_eq!(at, None, "{}:\n{}", file.name, file.text);
+        }
+    }
+
+    #[test]
+    fn a_call_named_new_is_a_method_and_not_a_constructor() {
+        let functions = serde_json::json!([{ "id": "w::new" }, { "id": "w::a::new" }]);
+        let (files, _) = worker_files(&interface("w", functions)).expect("the files");
+        let types = &files[1].text;
+        assert!(
+            types.contains("\n    'new'(input: WNewInput): Promise<WNewOutput>;\n"),
+            "{types}"
         );
-        assert_eq!(
-            exports_on_disk(None, Some(&files[1].text)).calls,
-            ["orders", "shop"]
-        );
+        assert!(types.contains("\n      'new'(input: WANewInput): Promise<WANewOutput>;\n"));
+        assert_eq!(files[0].text.matches(" new: async (input) =>").count(), 2);
     }
 
     #[test]

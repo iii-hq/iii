@@ -4,7 +4,13 @@
 
 from typing import Any, Protocol
 
-from iii import current_client
+try:
+    from iii import current_client
+except ImportError as error:
+    raise ImportError(
+        "worker-clients: this worker has no iii-sdk with `current_client`. Install the iii-sdk of your version "
+        "of iii (`iii --version`), or the one of its source for an iii that you built from source."
+    ) from error
 
 
 class Client(Protocol):

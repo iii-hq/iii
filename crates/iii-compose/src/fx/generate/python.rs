@@ -27,8 +27,9 @@ use super::super::error::FxError;
 use super::super::json::Json;
 use super::calls::{self, Node, first_id};
 use super::schema::{Lang, Schemas, Ty};
+use super::sdk::{Published, published, tree_version};
 use super::select::Interface;
-use super::text::{GENERATED, comment_text, function_doc, header, id_of, worker_line};
+use super::text::{GENERATED, comment_text, function_doc, header, id_of, names_of, worker_line};
 use super::typed::{Def, Namer, Shape, folded, is_identifier, literal_kind, type_name};
 use super::{Exports, File, Found, Writer, files_in, found_by_header, shell_word};
 use crate::config::ComposeFile;
@@ -104,17 +105,32 @@ impl Writer for Python {
         files: &[String],
         _shown_file: &dyn Fn(&str) -> String,
     ) -> Result<Exports, FxError> {
+        let modules = files.iter().filter_map(|file| self.module_of(file));
         Ok(Exports {
-            calls: files
-                .iter()
-                .filter_map(|file| {
-                    file.strip_prefix(&format!("{PACKAGE}/"))?
-                        .strip_suffix(".py")
-                        .map(str::to_string)
-                })
-                .collect(),
+            calls: modules.map(|module| vec![module]).collect(),
             types: Vec::new(),
         })
+    }
+
+    fn module_of(&self, file: &str) -> Option<String> {
+        file.strip_prefix(&format!("{PACKAGE}/"))?
+            .strip_suffix(".py")
+            .map(str::to_string)
+    }
+
+    fn module_file(&self, name: &str, interfaces: &[&Interface]) -> Result<File, FxError> {
+        let mut node = IndexMap::new();
+        for interface in interfaces {
+            for (raw, item) in calls::tree(interface, NAMES, ".")? {
+                if let Node::Group(children) = item
+                    && folded(&raw, true) == name
+                {
+                    calls::merge(&mut node, children);
+                }
+            }
+        }
+        let mut schemas = Schemas::of(interfaces.len(), &PythonLang);
+        module_file(interfaces, name, &node, &mut schemas)
     }
 
     /// Python reads a name in NFKC; a file system can read a name in any case.
@@ -122,9 +138,15 @@ impl Writer for Python {
         folded(name, true).to_lowercase()
     }
 
-    fn clash(&self, first: &str, worker: &str, name: &str) -> String {
+    fn clash(&self, first: &str, worker: &str, names: &[String]) -> String {
+        let shown = names.join(".");
+        if names.len() > 1 {
+            return format!(
+                "`{first}` and `{worker}` both give `{shown}`: the package has one call of a name."
+            );
+        }
         format!(
-            "`{first}` and `{worker}` both give the module `{name}` (as Python or the file \
+            "`{first}` and `{worker}` both give the module `{shown}` (as Python or the file \
              system reads it): the package has one module of a name."
         )
     }
@@ -137,20 +159,30 @@ impl Writer for Python {
     ) -> Result<(Vec<File>, Vec<String>), FxError> {
         let modules: BTreeSet<&str> = workers
             .iter()
-            .flat_map(|(_, exports)| exports.calls.iter().map(String::as_str))
+            .flat_map(|(_, exports)| exports.calls.iter().map(|names| names[0].as_str()))
             .collect();
+        let version = tree_version();
+        let sdk = sdk_requirement(&version, published(&version));
+        let mut warnings = Vec::new();
+        if sdk.is_none() {
+            warnings.push(format!(
+                "the Python library names no iii-sdk: the published {} can be one with no current client. \
+                 Give the Python workers the iii-sdk of the source of this iii.",
+                pep440(&version)
+            ));
+        }
         let file = |name: &str, text: String| File {
             name: name.into(),
             text,
         };
         Ok((
             vec![
-                file("pyproject.toml", manifest()),
+                file("pyproject.toml", manifest(sdk.as_deref())),
                 file(&format!("{PACKAGE}/__init__.py"), init(&modules)),
                 file(&format!("{PACKAGE}/client.py"), CLIENT.into()),
                 file(&format!("{PACKAGE}/py.typed"), format!("# {GENERATED}\n")),
             ],
-            Vec::new(),
+            warnings,
         ))
     }
 
@@ -173,7 +205,6 @@ pub fn worker_files(interface: &Interface) -> Result<(Vec<File>, Exports), FxErr
     let tree = calls::tree(interface, NAMES, ".")?;
     let mut schemas = Schemas::new(&PythonLang);
     let mut files = Vec::new();
-    let mut exports = Exports::default();
     let mut modules = HashSet::new();
     for (name, node) in &tree {
         let Node::Group(children) = node else {
@@ -208,13 +239,14 @@ pub fn worker_files(interface: &Interface) -> Result<(Vec<File>, Exports), FxErr
                  it), the module of another function of the worker."
             )));
         }
-        files.push(File {
-            name: format!("{PACKAGE}/{name}.py"),
-            text: module(interface, &name, children, &mut schemas)?,
-        });
-        exports.calls.push(name);
+        files.push(module_file(&[interface], &name, children, &mut schemas)?);
     }
-    Ok((files, exports))
+    let mut calls = calls::paths(&tree);
+    for names in &mut calls {
+        names[0] = folded(&names[0], true); // the module, as Python reads it
+    }
+    let types = Vec::new();
+    Ok((files, Exports { calls, types }))
 }
 
 /// A name of a module, a namespace or a call that Python takes, else why not.
@@ -253,14 +285,14 @@ struct Group<'a> {
     node: &'a IndexMap<String, Node<'a>>,
 }
 
-/// The text of `worker_clients/<name>.py`.
-fn module(
-    interface: &Interface,
+/// `worker_clients/<name>.py`: the calls of `node`, which these workers give.
+fn module_file(
+    interfaces: &[&Interface],
     name: &str,
     node: &IndexMap<String, Node>,
     schemas: &mut Schemas,
-) -> Result<String, FxError> {
-    let worker = &interface.worker;
+) -> Result<File, FxError> {
+    let worker = &names_of(interfaces);
     // Each group, from the module, and its class.
     let mut groups = vec![Group {
         path: vec![name.to_string()],
@@ -396,10 +428,10 @@ fn module(
         }
     }
 
-    let mut lines: Vec<String> = header(&[interface])
-        .iter()
-        .chain([&worker_line(worker)])
-        .map(|line| format!("# {}", comment_text(line)))
+    let mut lines: Vec<String> = header(interfaces)
+        .into_iter()
+        .chain(interfaces.iter().map(|one| worker_line(&one.worker)))
+        .map(|line| format!("# {}", comment_text(&line)))
         .collect();
     lines.push(String::new());
     lines.push(format!(
@@ -437,7 +469,10 @@ fn module(
     }
     let mut text = lines.join("\n");
     text.push('\n');
-    Ok(text)
+    Ok(File {
+        name: format!("{PACKAGE}/{name}.py"),
+        text,
+    })
 }
 
 /// The class of the calls of a group, with a client.
@@ -691,17 +726,27 @@ impl Lang for PythonLang {
 // The common files
 // ---------------------------------------------------------------------------
 
-/// `pyproject.toml`: the package. The calls need `iii.current_client`, in
-/// iii-sdk since the version of this iii.
-fn manifest() -> String {
+/// The iii-sdk of the library for a version of iii, or None when no published
+/// one has `iii.current_client`: the worker then gives its own, and
+/// `client.py` tells it when that one has none.
+pub fn sdk_requirement(version: &str, published: Published) -> Option<String> {
+    let equal = match published {
+        Published::Only => "==",
+        Published::From => ">=",
+        Published::Nowhere => return None,
+    };
+    Some(format!("iii-sdk{equal}{}", pep440(version)))
+}
+
+/// `pyproject.toml`: the package, with its iii-sdk.
+fn manifest(sdk: Option<&str>) -> String {
+    let sdk = sdk.map_or_else(String::new, |sdk| format!("\"{sdk}\", "));
     format!(
         "# {GENERATED}\n\n[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \
          \"hatchling.build\"\n\n[project]\nname = \"worker-clients\"\nversion = \"0.0.0\"\n\
          description = \"The typed calls of the workers of the compose file.\"\n\
-         requires-python = \">=3.10\"\ndependencies = [\"iii-sdk>={}\", \
-         \"typing-extensions>=4.7\"]\n\n[tool.hatch.build.targets.wheel]\npackages = \
-         [\"{PACKAGE}\"]\n",
-        pep440(&super::sdk::tree_version())
+         requires-python = \">=3.10\"\ndependencies = [{sdk}\"typing-extensions>=4.7\"]\n\n\
+         [tool.hatch.build.targets.wheel]\npackages = [\"{PACKAGE}\"]\n"
     )
 }
 
@@ -778,7 +823,13 @@ const CLIENT: &str = r#"# iii:generated by fx::generate. Do not edit.
 
 from typing import Any, Protocol
 
-from iii import current_client
+try:
+    from iii import current_client
+except ImportError as error:
+    raise ImportError(
+        "worker-clients: this worker has no iii-sdk with `current_client`. Install the iii-sdk of your version "
+        "of iii (`iii --version`), or the one of its source for an iii that you built from source."
+    ) from error
 
 
 class Client(Protocol):
@@ -822,6 +873,30 @@ mod tests {
         assert_eq!(pep440("0.28.0-rc.2"), "0.28.0rc2");
         assert_eq!(pep440("0.27.1-alpha.1"), "0.27.1a1");
         assert_eq!(pep440("1.0.0"), "1.0.0");
+    }
+
+    #[test]
+    fn the_package_takes_no_iii_sdk_without_the_current_client() {
+        use super::super::sdk::published_since;
+        let dependencies = |version: &str| {
+            let published = published_since(version, Some("0.29.0-rc.1"));
+            let text = manifest(sdk_requirement(version, published).as_deref());
+            let table: toml::Table = text.parse().expect("toml");
+            table["project"]["dependencies"].to_string()
+        };
+        // pip takes the highest version that fits: `>=0.28.0a4` is 0.28.1, which has none.
+        assert_eq!(
+            dependencies("0.28.0-alpha.4"),
+            r#"["iii-sdk==0.28.0a4", "typing-extensions>=4.7"]"#
+        );
+        for (version, sdk) in [("0.29.0", "0.29.0"), ("0.29.0-rc.1", "0.29.0rc1")] {
+            assert_eq!(
+                dependencies(version),
+                format!(r#"["iii-sdk>={sdk}", "typing-extensions>=4.7"]"#)
+            );
+        }
+        // Built from source: the published 0.28.1rc1 is another source.
+        assert_eq!(dependencies("0.28.1-rc.1"), r#"["typing-extensions>=4.7"]"#);
     }
 
     #[test]

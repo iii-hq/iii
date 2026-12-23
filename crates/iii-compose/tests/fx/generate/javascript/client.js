@@ -10,7 +10,7 @@ export function currentClient() {
   const current = globalThis[CURRENT_CLIENT]
   if (typeof current !== 'function') {
     throw new Error(
-      'worker-clients: no iii SDK of this process gives its client. Call registerWorker of iii-sdk first, or use withClient(client).',
+      'worker-clients: no iii SDK of this process gives its client. Call registerWorker of iii-sdk first, or use withClient(client). An iii-sdk with no currentClient gives this error too: install the iii-sdk of your version of iii.',
     )
   }
   return current()

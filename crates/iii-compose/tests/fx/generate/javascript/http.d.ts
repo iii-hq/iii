@@ -8,25 +8,25 @@ interface Client {
 
 export type HttpConfigurationIdInput = Record<string, unknown>
 export type HttpConfigurationIdOutput = {
-  id: string
+  id: string;
 }
 
 export type HttpOnConfigChangeInput = Record<string, unknown>
 export type HttpOnConfigChangeOutput = {
-  ok: boolean
+  ok: boolean;
 }
 
 export type HttpStatusInput = Record<string, unknown>
 /** Where the public HTTP server listens in this process. */
 export type HttpStatusOutput = {
   /** The bound interface (`0.0.0.0` serves every network interface). None while the server is stopped. */
-  host?: string | null
+  host?: string | null;
   /** Last configuration reload failure, e.g. the port is already in use; cleared by the next successful reload. */
-  last_reload_error?: string | null
+  last_reload_error?: string | null;
   /** The bound port (the OS-assigned one for port 0). None while stopped. */
-  port?: number | null
+  port?: number | null;
   /** The base URL to open from this machine, e.g. `http://127.0.0.1:3111`: loopback when the server listens on every interface. */
-  url?: string | null
+  url?: string | null;
 }
 
 export type HttpWebhookListenerStatusInput = Record<string, unknown>
@@ -35,12 +35,12 @@ export type HttpWebhookListenerStatusOutput = {
   /** The listener this process has bound: the last successfully applied configuration (a failed bind keeps the previous one). None when the listener is off or the server is stopped. */
   applied?: {
     /** Loopback by default; expose only this listener through a reverse proxy. */
-    host?: string
+    host?: string;
     /** Restricted port, separate from the normal listener (3111). */
-    port?: number
-  } | null
+    port?: number;
+  } | null;
   /** Last configuration reload failure, e.g. the port is already in use; cleared by the next successful reload. */
-  last_reload_error?: string | null
+  last_reload_error?: string | null;
 }
 
 /** The calls of `http`, with the client that `client` gives at each call. */
@@ -52,21 +52,21 @@ export default function __iii_calls(client: () => Client): {
      * effects: not known
      * grade: unknown
      */
-    configurationId(input: HttpConfigurationIdInput): Promise<HttpConfigurationIdOutput>
+    configurationId(input: HttpConfigurationIdInput): Promise<HttpConfigurationIdOutput>;
     /**
      * Internal: reload http configuration from the authoritative store on change.
      *
      * effects: not known
      * grade: unknown
      */
-    onConfigChange(input: HttpOnConfigChangeInput): Promise<HttpOnConfigChangeOutput>
+    onConfigChange(input: HttpOnConfigChangeInput): Promise<HttpOnConfigChangeOutput>;
     /**
      * Where the public HTTP server listens: its host, its port and the base URL to open from this machine (for example http://127.0.0.1:3111). Read-only; use it instead of assuming port 3111.
      *
      * effects: not known
      * grade: unknown
      */
-    status(input: HttpStatusInput): Promise<HttpStatusOutput>
+    status(input: HttpStatusInput): Promise<HttpStatusOutput>;
     webhookListener: {
       /**
        * Internal: the restricted webhook listener this process has actually bound and the last reload error.
@@ -74,9 +74,9 @@ export default function __iii_calls(client: () => Client): {
        * effects: not known
        * grade: unknown
        */
-      status(input: HttpWebhookListenerStatusInput): Promise<HttpWebhookListenerStatusOutput>
-    }
-  }
+      status(input: HttpWebhookListenerStatusInput): Promise<HttpWebhookListenerStatusOutput>;
+    };
+  };
 }
 
 /** The client of the SDK: in a handler, the client of the handler; else the only client of the process. */

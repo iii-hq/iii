@@ -22,7 +22,7 @@ export default function __iii_calls(client: () => Client): {
      *   post stock:supplier.url (seen)
      * grade: confirmed
      */
-    refill(input: StockRefillInput): Promise<StockRefillOutput>
+    refill(input: StockRefillInput): Promise<StockRefillOutput>;
     /**
      * stock::reserve
      *
@@ -36,8 +36,8 @@ export default function __iii_calls(client: () => Client): {
      *   read stock:Stock (from stock::on-reserved, declared)
      * grade: declared · commutative (stated)
      */
-    reserve(input: StockReserveInput): Promise<StockReserveOutput>
-  }
+    reserve(input: StockReserveInput): Promise<StockReserveOutput>;
+  };
 }
 
 /** The client of the SDK: in a handler, the client of the handler; else the only client of the process. */

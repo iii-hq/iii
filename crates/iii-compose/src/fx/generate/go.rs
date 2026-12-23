@@ -116,7 +116,7 @@ impl Writer for Go {
         Ok((
             vec![file],
             Exports {
-                calls: vec![package],
+                calls: vec![vec![package]],
                 types: Vec::new(),
             },
         ))
@@ -130,14 +130,15 @@ impl Writer for Go {
         _shown_file: &dyn Fn(&str) -> String,
     ) -> Result<Exports, FxError> {
         Ok(Exports {
-            calls: vec![package_of(worker)],
+            calls: vec![vec![package_of(worker)]],
             types: Vec::new(),
         })
     }
 
     /// One package name, one container: `foo-bar` and `foobar` both give
     /// `foobar`, and a file that imports both must rename one.
-    fn clash(&self, first: &str, worker: &str, name: &str) -> String {
+    fn clash(&self, first: &str, worker: &str, names: &[String]) -> String {
+        let name = names.concat();
         format!(
             "`{first}` and `{worker}` both give the Go package `{name}`: the library has one \
              package of a name. Give one of the containers another key."
