@@ -1876,6 +1876,9 @@ config_override:
     old: null
 ```
 
+A worker whose schema wants a value at a key does not start with `null` there (`SCHEMA_INVALID`): give a
+complete value, such as `primary: { url: "sqlite::memory:" }` in the `databases` of `database`.
+
 The name of an entry is not a secret. Compose shows it in its output, in `compose::status`, and in
 the reason of a refusal, as the name of a key. Do not put a token in it. A text shows at most 200
 characters of a name, and quotes and escapes a name that has other characters than letters, digits,
