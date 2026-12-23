@@ -11,6 +11,7 @@ import {
   IconTerminal,
   IconX,
 } from '@/components/icons/iconly'
+import { DOWNLOAD_CLICKED } from '@/lib/analytics'
 import { downloads, type Platform } from '@/lib/download'
 import { askAbout, links } from '@/lib/site'
 import { cn } from '@/lib/utils'
@@ -23,7 +24,7 @@ type Item = {
   href: string
   icon?: Icon
   external?: boolean
-  /** A way to get iii: tracked as download_click from the footer. */
+  /** A way to get iii: tracked as download_clicked from the footer. */
   platform?: Platform
 }
 
@@ -156,7 +157,7 @@ function FooterLink({ item }: { item: Item }) {
     </>
   )
   return item.platform ? (
-    <TrackedLink {...props} event="download_click" params={{ platform: item.platform, location: 'footer' }}>
+    <TrackedLink {...props} event={DOWNLOAD_CLICKED} params={{ platform: item.platform, location: 'footer' }}>
       {body}
     </TrackedLink>
   ) : (

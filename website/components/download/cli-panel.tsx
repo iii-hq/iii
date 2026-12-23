@@ -5,7 +5,7 @@ import { AnimatePresence, motion } from 'motion/react'
 import { type CSSProperties, useEffect, useRef, useState } from 'react'
 
 import { IconCopy, IconTerminal, IconTickSquare } from '@/components/icons/iconly'
-import { detectInstallCommandType, trackInstallCommandCopy } from '@/lib/analytics'
+import { detectInstallCommandType, trackDownloadClicked, trackInstallCommandCopy } from '@/lib/analytics'
 import { type CliVariant, detectDevice } from '@/lib/download'
 import type { CodeLine, CodeToken } from '@/lib/highlight'
 import { links } from '@/lib/site'
@@ -65,6 +65,8 @@ export function CliPanel({ tabs, location }: { tabs: CliTab[]; location: string 
     )
     if (!written) return
     trackInstallCommandCopy({ commandType: detectInstallCommandType(text) ?? 'unknown', location, method: 'button' })
+    // Copying the command is how the CLI is downloaded, so it counts with the app downloads.
+    trackDownloadClicked('cli', location)
     setCopied(true)
     window.setTimeout(() => setCopied(false), 2000)
   }
