@@ -74,10 +74,16 @@ pub struct ComposeCli {
 
     /// Start beside a running copy of this project on the same engine
     /// (another directory, machine or pod) and take its workers over without a
-    /// gap. All of them move or none does. With nothing running, a plain
-    /// `--up`.
+    /// gap. All of them move or none does, and the running copy is asked to
+    /// stop what was replaced. With nothing running, a plain `--up`.
     #[arg(long, requires = "up")]
     pub take_over: bool,
+
+    /// With `--take-over`: replace this container but do not stop it in the
+    /// running copy, which goes on running it until that copy is stopped. For
+    /// one that something outside still sends requests to. May be repeated.
+    #[arg(long, value_name = "CONTAINER", requires = "take_over")]
+    pub leave_running: Vec<String>,
 
     /// The compose file. Only valid with `--up`. Defaults to
     /// `./worker-compose.yaml`, the same fallback `compose::up` uses when a
@@ -179,6 +185,8 @@ pub enum ComposeCommand {
         frozen: bool,
         /// Whether initial startup takes over a running copy of the project.
         take_over: bool,
+        /// The containers the taken-over copy is left running.
+        leave_running: Vec<String>,
     },
     /// Read process output through the already-running daemon.
     Logs {
@@ -203,6 +211,7 @@ impl ComposeCli {
                         || self.up
                         || self.frozen
                         || self.take_over
+                        || !self.leave_running.is_empty()
                         || self.file.is_some()
                     {
                         return Err(ComposeError::BuildConflictsWithServeOptions);
@@ -233,6 +242,9 @@ impl ComposeCli {
         if !self.up && self.take_over {
             return Err(ComposeError::TakeOverRequiresUp);
         }
+        if !self.take_over && !self.leave_running.is_empty() {
+            return Err(ComposeError::LeaveRunningRequiresTakeOver);
+        }
 
         let explicit_daemon_namespace = self.validated_namespace()?;
 
@@ -252,6 +264,7 @@ impl ComposeCli {
             start: self.up,
             frozen: self.frozen,
             take_over: self.take_over,
+            leave_running: self.leave_running.clone(),
         })
     }
 

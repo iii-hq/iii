@@ -60,8 +60,8 @@ pub struct EngineClient {
     /// What `engine::workers::list` shows as this connection's description, unique so it finds
     /// itself among daemons of one name.
     description: String,
-    /// A daemon that connected after this one has its name: it was taken over.
-    taken_over: std::sync::atomic::AtomicBool,
+    /// When the daemon that took this one over connected: it has this one's name. Zero until then.
+    successor_since: std::sync::atomic::AtomicU64,
 }
 
 /// The last few lines a container printed, for an error that would otherwise
@@ -141,7 +141,7 @@ impl EngineClient {
             namespace: "status-test".to_string(),
             exited: Default::default(),
             description: String::new(),
-            taken_over: Default::default(),
+            successor_since: Default::default(),
         }
     }
 
@@ -175,14 +175,16 @@ impl EngineClient {
             namespace: namespace.to_string(),
             exited: Default::default(),
             description,
-            taken_over: Default::default(),
+            successor_since: Default::default(),
         }
     }
 
     /// Whether `iii compose --up --take-over` moved this daemon's name to a later one. Sticky:
     /// the workers it left behind stay left behind when that one goes.
     pub(crate) fn is_taken_over(&self) -> bool {
-        self.taken_over.load(std::sync::atomic::Ordering::SeqCst)
+        self.successor_since
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != 0
     }
 
     /// Asks the engine, and says so once. The replaced connection stays listed beside its
@@ -204,19 +206,80 @@ impl EngineClient {
         else {
             return false;
         };
-        let taken = daemons().any(|worker| since(worker) > since(own));
-        if taken
-            && !self
-                .taken_over
-                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        let successor = daemons()
+            .map(since)
+            .filter(|connected| *connected > since(own))
+            .min();
+        let Some(successor) = successor else {
+            return false;
+        };
+        if self
+            .successor_since
+            .swap(successor, std::sync::atomic::Ordering::SeqCst)
+            == 0
         {
             crate::report::daemon_line(
-                "another copy of compose took this one over; its workers here are left as they \
-                 are until it is stopped",
+                "another copy of compose took this one over; it stops here the workers it \
+                 replaced, and what it did not replace stays supervised",
                 false,
             );
         }
-        taken
+        true
+    }
+
+    /// Whether `container`'s name is the successor's: its workers connected after it did. `None`
+    /// when the engine does not say.
+    pub(crate) async fn successor_holds(
+        &self,
+        daemon_name: &str,
+        namespace: &str,
+        container: &str,
+    ) -> Option<bool> {
+        if !self.check_taken_over(daemon_name).await {
+            return Some(false);
+        }
+        let since = self
+            .successor_since
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let workers = self.worker_entries().await.ok()?;
+        Some(workers.iter().any(|worker| {
+            worker["name"] == container
+                && worker["namespace"] == namespace
+                && worker["connected_at_ms"].as_u64().unwrap_or_default() > since
+        }))
+    }
+
+    /// The compose file the daemon being taken over has for the project of `namespace`.
+    pub(crate) async fn peer_project_file(&self, namespace: &str) -> Option<String> {
+        let listed = self
+            .call_daemon(
+                "compose::list",
+                json!({}),
+                Duration::from_millis(CALL_TIMEOUT_MS),
+            )
+            .await
+            .ok()?;
+        let project = listed["projects"]
+            .as_array()?
+            .iter()
+            .find(|project| project["namespace"] == namespace)?;
+        Some(project["file"].as_str()?.to_string())
+    }
+
+    /// `compose::down` of one container, on the daemon that holds the name `compose` here.
+    pub(crate) async fn stop_peer_container(
+        &self,
+        container: &str,
+        file: Option<String>,
+        within: Duration,
+    ) -> Result<()> {
+        let mut payload = json!({ "container": container });
+        if let Some(file) = file {
+            payload["file"] = json!(file);
+        }
+        self.call_daemon("compose::down", payload, within)
+            .await
+            .map(drop)
     }
 
     pub fn client(&self) -> &IIIClient {
@@ -537,6 +600,30 @@ impl EngineClient {
 
             tokio::time::sleep(READINESS_POLL_INTERVAL).await;
         }
+    }
+
+    /// A `compose::*` function, on whichever daemon holds the name in this namespace.
+    async fn call_daemon(
+        &self,
+        function_id: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.client
+            .call(
+                CallRequest {
+                    function_id: function_id.to_string(),
+                    payload,
+                    action: None,
+                    timeout_ms: Some(millis(timeout)),
+                }
+                .namespace(&self.namespace),
+            )
+            .await
+            .map_err(|source| ComposeError::EngineCallFailed {
+                function: function_id.to_string(),
+                message: source.to_string(),
+            })
     }
 
     async fn handover(

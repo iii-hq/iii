@@ -85,6 +85,9 @@ pub enum ComposeError {
     #[error("--take-over requires --up")]
     TakeOverRequiresUp,
 
+    #[error("--leave-running requires --take-over")]
+    LeaveRunningRequiresTakeOver,
+
     #[error(
         "--take-over needs an engine neither copy runs: this compose file starts its own \
          (`engine:`), so pass --engine <URL> or set III_URL to the one the running copy uses"
@@ -899,6 +902,7 @@ impl ComposeError {
             Self::FileRequiresUp => "FILE_REQUIRES_UP",
             Self::FrozenRequiresUp => "FROZEN_REQUIRES_UP",
             Self::TakeOverRequiresUp => "TAKE_OVER_REQUIRES_UP",
+            Self::LeaveRunningRequiresTakeOver => "LEAVE_RUNNING_REQUIRES_TAKE_OVER",
             Self::TakeOverNeedsEngine => "TAKE_OVER_NEEDS_ENGINE",
             Self::BuildConflictsWithServeOptions => "BUILD_CONFLICTS_WITH_SERVE_OPTIONS",
             Self::EngineSectionRequiresManagedStart { .. } => {

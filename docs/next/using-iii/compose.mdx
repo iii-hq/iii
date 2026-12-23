@@ -32,14 +32,15 @@ separately when the engine needs its own lifecycle. See
 iii compose --up --namespace dev -f worker-compose.dev.yaml
 ```
 
-| Option                 | Description                                                                                                                                              |
-| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--engine <URL>`       | Existing engine WebSocket address. Overrides the compose file and III_URL. The local default is used when none of them supplies a URL                    |
-| `-n, --namespace <NS>` | Namespace this daemon answers `compose::*` in and applies to every project it loads. Several daemons attach to one engine; this is what tells them apart |
-| `--up`                 | Serve with one project brought up first, starting its declared engine unless `--engine` selects an existing one                                          |
-| `--frozen`             | With `--up`, require the compose file and existing lock to match and skip package resolution                                                             |
-| `--take-over`          | With `--up`, start beside a running copy of the project and [take its workers over](#replacing-a-running-copy-of-a-project)                              |
-| `-f, --file <PATH>`    | The compose file. Only valid with `--up`. Defaults to `./worker-compose.yaml`, the same fallback `compose::up` uses when a call names no file            |
+| Option                  | Description                                                                                                                                              |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--engine <URL>`        | Existing engine WebSocket address. Overrides the compose file and III_URL. The local default is used when none of them supplies a URL                    |
+| `-n, --namespace <NS>`  | Namespace this daemon answers `compose::*` in and applies to every project it loads. Several daemons attach to one engine; this is what tells them apart |
+| `--up`                  | Serve with one project brought up first, starting its declared engine unless `--engine` selects an existing one                                          |
+| `--frozen`              | With `--up`, require the compose file and existing lock to match and skip package resolution                                                             |
+| `--take-over`           | With `--up`, start beside a running copy of the project and [take its workers over](#replacing-a-running-copy-of-a-project)                              |
+| `--leave-running <NAME> | With `--take-over`, [do not stop this worker](#replacing-a-running-copy-of-a-project) in the running copy. Repeatable                                    |
+| `-f, --file <PATH>`     | The compose file. Only valid with `--up`. Defaults to `./worker-compose.yaml`, the same fallback `compose::up` uses when a call names no file            |
 
 `Ctrl^C`, `SIGINT`, `SIGTERM`, and `SIGHUP` stop the daemon, its workers, and the engine it started
 with `--up`. [`compose::stop`](#stopping-the-daemon) does the same from a function call. An engine
@@ -148,14 +149,29 @@ of the second copy fails with `CONTAINER_NAME_TAKEN`.
    it has registered. Nothing has moved yet. Workers nobody holds start as usual.
 2. Compose moves each worker's name, functions, and observers to the new process, in `start_after`
    order. Each old process gets up to `stop_timeout` to answer the calls it already has.
-3. The daemon's own name, `compose`, moves last, so `compose::*` answers from the copy that is
+3. As workers move, Compose asks the first copy to stop the processes they replaced, so a schedule
+   does not keep firing there. Stopping a worker stops the workers that start after it, so one is
+   stopped once those have moved too.
+4. The daemon's own name, `compose`, moves last, so `compose::*` answers from the copy that is
    running the project at every moment.
-4. The first copy says that it was taken over and keeps its processes. They have no name,
-   functions, or observers any more, so the engine sends them nothing. Stop it when you are ready:
-   it stops them as usual, and does not restart them or take their names back.
+5. The first copy says that it was taken over. It does not restart what it stopped, and it goes on
+   supervising any worker that did not move. Stop it when you are ready.
 
-Stop the first copy as soon as your traffic has moved. A worker that acts on its own, such as `cron`
-on its schedules, keeps doing so in the first copy until it is stopped, so those runs happen twice.
+A process that something outside the engine still sends requests to, such as `http` behind a load
+balancer that switches after the take-over, must not stop yet. Name it with `--leave-running`, once
+for each:
+
+```bash
+iii compose --up --take-over --leave-running http --engine ws://127.0.0.1:49134
+```
+
+It is replaced on the engine like the others, but its old process runs until the first copy is
+stopped. So do the workers it starts after, when stopping one would stop it too. Stop the first copy
+as soon as your traffic has moved. A name that is not in the compose file is refused before
+anything starts. If the first copy does not stop a worker, Compose says so and carries on, and the
+first copy stops it when you stop that copy. While the first copy still runs a replaced process,
+stopping the second one leaves that name unserved, and another start fails with
+`CONTAINER_NAME_TAKEN` until the first copy is stopped.
 
 If a `required` worker fails to start in step 1, nothing moves: Compose stops what it started, puts
 the workers' configuration back, and exits with an error that names the worker. A worker that is not
@@ -178,8 +194,8 @@ Before you use it:
   the new process.
 - The two copies share each worker's [configuration](#configuration-precedence), so a worker that
   applies changes live gets the new values before the new process takes over.
-- If the engine restarts while both copies run, the first one stops its workers and stays
-  disconnected, but a worker process of it that reconnects first can still claim a name.
+- If the engine restarts while both copies run, the first one stops whatever it still runs and
+  stays disconnected, but a worker process of it that reconnects first can still claim a name.
 - A worker that runs in a VM cannot run twice. Neither can any worker on an engine without
   `engine::workers::handover`, or behind a listener whose `rbac` does not expose it. Compose says
   what it is waiting for, waits up to `startup_timeout` for the running copy to be stopped, and then

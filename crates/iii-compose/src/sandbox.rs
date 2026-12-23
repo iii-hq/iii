@@ -3287,7 +3287,7 @@ pub(crate) mod tests {
             sandbox_token: "t",
             empty_env_diagnostics: &diagnostics,
             legacy_vms: &Default::default(),
-            take_over: false,
+            take_over: None,
         };
         let failed = ChildRecord {
             pid: None,
@@ -3359,7 +3359,7 @@ pub(crate) mod tests {
             sandbox_token: "t",
             empty_env_diagnostics: &diagnostics,
             legacy_vms: &Default::default(),
-            take_over: false,
+            take_over: None,
         };
         for key in ["vm", "plain"] {
             assert!(own_vm_running(&ctx, key).await.is_none());
@@ -3412,7 +3412,7 @@ pub(crate) mod tests {
                 sandbox_token: "project-token",
                 empty_env_diagnostics: &diagnostics,
                 legacy_vms: &Default::default(),
-                take_over: false,
+                take_over: None,
             };
 
             destroy_vm(&ctx, "vm", "sandbox-libkrun", "shop", true).await;
@@ -3970,7 +3970,7 @@ pub(crate) mod tests {
                 sandbox_token: "t",
                 empty_env_diagnostics: &diagnostics,
                 legacy_vms: &Default::default(),
-                take_over: false,
+                take_over: None,
             };
             let began = tokio::time::Instant::now();
             destroy_vm(&ctx, "vm", "sandbox-libkrun", "shop", true).await;
@@ -4057,7 +4057,7 @@ pub(crate) mod tests {
                 sandbox_token: "t",
                 empty_env_diagnostics: &diagnostics,
                 legacy_vms: &Default::default(),
-                take_over: false,
+                take_over: None,
             };
             destroy_vm(&ctx, "vm", "sandbox-libkrun", "shop", prune).await;
             let mut calls = Vec::new();

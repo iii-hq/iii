@@ -719,7 +719,7 @@ pub struct Daemon {
     /// diverge in what they tear down.
     stop_requested: std::sync::atomic::AtomicBool,
     /// The next whole-project `up` takes over another copy of it (`--take-over`).
-    take_over: std::sync::atomic::AtomicBool,
+    take_over: std::sync::Mutex<Option<BTreeSet<String>>>,
     /// The open handover of this daemon's own name, until the name is moved.
     own_handover: std::sync::Mutex<Option<String>>,
     shutdown: crate::shutdown::ShutdownController,
@@ -1060,10 +1060,19 @@ impl Daemon {
 
     /// Makes the next whole-project `up` take over another copy of the project. `own_handover`
     /// is that of the daemon's name, when another daemon holds it.
-    pub(crate) fn set_take_over(&self, own_handover: Option<String>) {
-        self.take_over
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+    pub(crate) fn set_take_over(
+        &self,
+        own_handover: Option<String>,
+        leave_running: BTreeSet<String>,
+    ) {
+        *self.take_over() = Some(leave_running);
         *self.own_handover() = own_handover;
+    }
+
+    fn take_over(&self) -> std::sync::MutexGuard<'_, Option<BTreeSet<String>>> {
+        self.take_over
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn own_handover(&self) -> std::sync::MutexGuard<'_, Option<String>> {
@@ -1432,13 +1441,13 @@ impl Daemon {
             crate::report::containers_starting();
         })
         .await;
-        if container.is_none()
-            && self
-                .take_over
-                .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
+        let take_over = match container {
+            None => self.take_over().take(),
+            Some(_) => None,
+        };
+        if let Some(leave_running) = take_over {
             return Ok(project
-                .take_over_until_shutdown(operation_id, shutdown)
+                .take_over_until_shutdown(operation_id, shutdown, &leave_running)
                 .await);
         }
         Ok(project

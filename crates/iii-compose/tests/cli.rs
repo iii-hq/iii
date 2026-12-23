@@ -134,6 +134,7 @@ fn a_programmatic_file_without_up_is_refused() {
         up: false,
         frozen: false,
         take_over: false,
+        leave_running: vec![],
         file: Some("other.yaml".into()),
         command: None,
     }
@@ -235,6 +236,7 @@ fn build_conflicts_with_daemon_options() {
         up: true,
         frozen: false,
         take_over: false,
+        leave_running: vec![],
         file: None,
         command: Some(ComposeSubcommand::Build(BuildCli {
             file: "worker-compose.yaml".into(),
@@ -570,4 +572,17 @@ fn take_over_requires_up_and_reaches_the_plan() {
         panic!("expected to serve");
     };
     assert!(take_over);
+}
+
+#[test]
+fn leave_running_requires_take_over_and_may_be_repeated() {
+    assert!(Wrapper::try_parse_from(["iii", "compose", "--up", "--leave-running", "a"]).is_err());
+    let args = ["iii", "compose", "--up", "--take-over"];
+    let more = ["--leave-running", "http", "--leave-running", "api"];
+    let ComposeCommand::Serve { leave_running, .. } =
+        parse(&[&args[..], &more[..]].concat()).plan().unwrap()
+    else {
+        panic!("expected to serve");
+    };
+    assert_eq!(leave_running, ["http", "api"]);
 }

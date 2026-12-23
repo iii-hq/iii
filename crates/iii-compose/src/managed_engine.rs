@@ -1644,7 +1644,7 @@ port: 60123
             progress: crate::report::StartupProgress::start(true, &file),
             file,
             frozen: false,
-            take_over: false,
+            take_over: None,
             startup_timeout: Duration::ZERO,
             shape: Default::default(),
             resume: None,
