@@ -324,10 +324,7 @@ pub(crate) fn validated_namespace(namespace: Option<&str>) -> Result<Option<Stri
     };
 
     match reason {
-        Some(reason) => Err(ComposeError::InvalidNamespace {
-            namespace: namespace.to_string(),
-            reason,
-        }),
+        Some(reason) => Err(ComposeError::InvalidNamespace { reason }),
         None => Ok(Some(namespace.to_string())),
     }
 }

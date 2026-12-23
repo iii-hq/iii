@@ -189,13 +189,10 @@ pub enum ComposeError {
     },
 
     #[error(
-        "container '{container}': unsupported worker source '{source_uri}'. v1 supports \
-         path:// and package://"
+        "container '{container}': unsupported worker source. 'worker' must be path://<dir> or \
+         package://<name>"
     )]
-    UnsupportedWorkerSource {
-        container: String,
-        source_uri: String,
-    },
+    UnsupportedWorkerSource { container: String },
 
     /// A container key is also a directory name, under `.iii/build/` and `.iii/workers/` (spec
     /// 3.2).
@@ -249,21 +246,20 @@ pub enum ComposeError {
     },
 
     #[error(
-        "container '{container}': runtime.base_image '{value}' is not an image reference, such as \
+        "container '{container}': runtime.base_image is not an image reference, such as \
          docker.io/library/alpine:3.20"
     )]
-    InvalidBaseImage { container: String, value: String },
+    InvalidBaseImage { container: String },
 
     /// `runtime.base_image` is the image of the container's VM (spec 4.2).
     #[error(
         "container '{container}': runtime.base_image is the image of its VM, but scripts.{script} \
-         '{command}' keeps it on the host. Set scripts.build: iii call sandbox::build worker={container} and \
+         keeps it on the host. Set scripts.build: iii call sandbox::build worker={container} and \
          scripts.run: iii call sandbox::start worker={container}, or remove runtime.base_image"
     )]
     BaseImageWithoutVm {
         container: String,
         script: &'static str,
-        command: String,
     },
 
     /// A binary package names no image, so its container says which one its VM runs (spec 4.2).
@@ -287,11 +283,11 @@ pub enum ComposeError {
 
     #[error(
         "container '{container}': scripts.run is iii call sandbox::start, which boots what \
-         iii call sandbox::build built, but scripts.build is '{build}'. Set scripts.build: iii call \
+         iii call sandbox::build built, but scripts.build is something else. Set scripts.build: iii call \
          sandbox::build worker={container}, or run the worker on the host with a scripts.run of its \
          own"
     )]
-    SandboxRunWithoutBuild { container: String, build: String },
+    SandboxRunWithoutBuild { container: String },
 
     #[error(
         "container '{container}': iii call sandbox::start and iii call sandbox::build need Linux or \
@@ -336,8 +332,11 @@ pub enum ComposeError {
     #[error("container '{container}': 'pre_run_timeout' requires 'pre_run'")]
     PreRunTimeoutWithoutPreRun { container: String },
 
-    #[error("container '{container}': invalid duration '{value}'. Use 30s, 500ms or 2m")]
-    InvalidDuration { container: String, value: String },
+    #[error("container '{container}': {field} is not a duration. Use 30s, 500ms or 2m")]
+    InvalidDuration {
+        container: String,
+        field: &'static str,
+    },
 
     #[error("container '{container}': package workers require an explicit 'version'")]
     MissingVersionForPackage { container: String },
@@ -824,11 +823,8 @@ pub enum ComposeError {
     /// The id is the daemon's namespace *and* its state directory, so it is
     /// checked at parse time: the alternative is a daemon that starts, answers
     /// nothing an operator can address, and fails at its first write.
-    #[error("'{namespace}' cannot be a namespace: {reason}")]
-    InvalidNamespace {
-        namespace: String,
-        reason: &'static str,
-    },
+    #[error("invalid namespace: {reason}")]
+    InvalidNamespace { reason: &'static str },
 
     #[error("cannot locate a home directory for the daemon state")]
     StateDirUnavailable,

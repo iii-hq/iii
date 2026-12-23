@@ -572,7 +572,6 @@ fn check_scripts(file: &ComposeFile, no_vm_here: bool) -> Result<()> {
         {
             return Err(ComposeError::SandboxRunWithoutBuild {
                 container: key.clone(),
-                build: build.clone(),
             });
         }
     }
@@ -4284,6 +4283,20 @@ pub(crate) mod tests {
         assert_eq!(error.code(), "SANDBOX_WORKER_MISMATCH");
         assert!(error.to_string().contains("scripts.run"), "{error}");
         assert!(error.to_string().contains("'api'"), "{error}");
+    }
+
+    #[test]
+    fn a_refused_build_command_is_named_and_not_quoted() {
+        let file = ComposeFile::parse(
+            "containers:\n  api: {worker: package://api, version: 1.0.0, scripts: {run: iii call sandbox::start, build: \"npm ci --token ${CARGO_PKG_NAME}\"}}\n",
+            "/srv/app/worker-compose.yaml",
+        )
+        .unwrap();
+        let error = validate_script_rules(&file).unwrap_err();
+        assert_eq!(error.code(), "SANDBOX_RUN_WITHOUT_BUILD");
+        let message = error.to_string();
+        assert!(message.contains("scripts.build"), "{message}");
+        assert!(!message.contains("iii-compose"), "{message}");
     }
 
     /// A key or a guest command that `iii call` would decode as other JSON (`123`, `true`,
