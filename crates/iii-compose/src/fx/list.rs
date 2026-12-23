@@ -2180,7 +2180,7 @@ mod tests {
         let run = RunResult {
             functions: [
                 (ids[0].clone(), function("src/main.rs")),
-                (ids[1].clone(), function("OUT_DIR/pb/a.rs")),
+                (ids[1].clone(), function("$OUT_DIR/pb/a.rs")),
             ]
             .into_iter()
             .collect(),

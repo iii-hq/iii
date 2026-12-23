@@ -860,7 +860,7 @@ const LLVM: &str = "the llvm-cov export";
 
 /// The folder of the files that a `build.rs` wrote, in the names of [`Lines`]. The snapshot has
 /// the lines of them that ran, and no line that did not run: the host does not have the files.
-pub const OUT_DIR: &str = "OUT_DIR/";
+pub const OUT_DIR: &str = "$OUT_DIR/";
 
 /// `kept` and `more` lines, before the host adds the `more`: an error when
 /// they are more than `budget`.
@@ -1121,7 +1121,7 @@ fn build_file(folder: &Path, name: &str, outside: &BTreeSet<PathBuf>) -> Option<
     Some(parts.join("/"))
 }
 
-/// The name `OUT_DIR/a.rs` of a file that a `build.rs` wrote: cargo gives it the folder
+/// The name `$OUT_DIR/a.rs` of a file that a `build.rs` wrote: cargo gives it the folder
 /// `<target>/build/<package>-<hash>/out`, or `<target>/build/<package>/<hash>/out` in a newer
 /// version. None for another name.
 fn made_file(name: &str) -> Option<String> {
@@ -1653,7 +1653,7 @@ mod tests {
         let made = ["build/b.rs", "e.inc", "new.rs", "out.rs", "pb/a.rs"];
         assert_eq!(names, made.map(|file| format!("{OUT_DIR}{file}")));
         let expected = [(7, vec![1]), (8, vec![1])];
-        assert_eq!(counts(&lines, "OUT_DIR/out.rs"), expected);
+        assert_eq!(counts(&lines, "$OUT_DIR/out.rs"), expected);
     }
 
     /// `folder/file` as a JSON string of an export, without its quotes.

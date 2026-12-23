@@ -401,7 +401,8 @@ function: its types, its calls, and its grade.
   (`include!(concat!(env!("OUT_DIR"), "/a.rs"))`, or the `include_proto!` of tonic). A function whose
   case ran a line of such a file is at most `declared`, and `not_seen` names the file. For a higher
   grade, write the file in `src` (`.out_dir("src/pb")` of tonic and prost), keep it in the repository,
-  and make it a module: the scan reads it then. A constant, a plain type, or a derive in `OUT_DIR` has
+  and make it a module: the scan reads it then. A background task that runs the file during a case
+  counts for the function of that case. A constant, a plain type, or a derive in `OUT_DIR` has
   no line that runs, so it does not change the grade.
 - A field of a type of another crate, as `client: Client`, holds a function when the scan sees one
   go in it: `Client::new(|x| save(x))`. A function that reads the field reaches that one. When the
