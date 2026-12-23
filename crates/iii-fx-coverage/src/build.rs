@@ -194,9 +194,60 @@ pub fn build_additions(tool: Tool, build: &Path, bin: &str) -> Option<BuildAddit
     }
 }
 
+/// The Go `source` with each `//line` and `/*line` directive as a plain comment
+/// (`//Line`), or `None` when it has none. With such a directive, the coverage
+/// has the lines at the place that it names, and not at their place in the file.
+pub fn without_line_directives(source: &[u8]) -> Option<Vec<u8>> {
+    let mut out = source.to_vec();
+    let mut at = 0;
+    while at < source.len() {
+        let rest = &source[at..];
+        let after = |start: usize, end: &[u8]| {
+            let found = rest[start..]
+                .windows(end.len())
+                .position(|part| part == end);
+            found.map_or(rest.len(), |found| start + found + end.len())
+        };
+        at += match rest {
+            [b'/', kind @ (b'/' | b'*'), text @ ..] => {
+                if text.starts_with(b"line ") {
+                    out[at + 2] = b'L';
+                }
+                after(2, if *kind == b'/' { b"\n" } else { b"*/" })
+            }
+            [b'`', ..] => after(1, b"`"),
+            [quote @ (b'"' | b'\''), text @ ..] => {
+                let mut escaped = false;
+                let end = text.iter().position(|&c| {
+                    let last = !escaped && c == *quote;
+                    escaped = !escaped && c == b'\\';
+                    last
+                });
+                end.map_or(rest.len(), |end| end + 2)
+            }
+            _ => 1,
+        };
+    }
+    (out != source).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_directive_of_go_is_a_plain_comment() {
+        let source = "package a\n//line b.go:9\nfunc A() { /*line c.go:1:2*/ f() }\n";
+        let plain = "package a\n//Line b.go:9\nfunc A() { /*Line c.go:1:2*/ f() }\n";
+        let plain = Some(plain.as_bytes().to_vec());
+        assert_eq!(without_line_directives(source.as_bytes()), plain);
+        // Text, and other comments, stay.
+        let same = "var s = \"\\\"//line \" // the //line of\nvar r = `\n//line a.go:1\n`\nvar q = '\"'\n//lines\n/* //line */\n";
+        assert_eq!(without_line_directives(same.as_bytes()), None);
+        for open in ["\"", "`", "'\\", "/*", "//line"] {
+            assert_eq!(without_line_directives(open.as_bytes()), None);
+        }
+    }
 
     #[test]
     fn go_adds_one_file_and_two_flags() {

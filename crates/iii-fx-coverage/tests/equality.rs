@@ -375,8 +375,9 @@ fn the_vm_side_is_the_one_of_validate_py() {
 }
 
 /// The shims that the crate did not change are byte for byte the strings of
-/// validate.py. The V8 preload, the two summaries, the Go file and the C file
-/// differ on purpose: the preload also writes the text that V8 runs, a failed
+/// validate.py. The two preloads, the two summaries, the Go file and the C file
+/// differ on purpose: the V8 preload also writes the text that V8 runs, the
+/// Python one has no setting of the worker, a failed
 /// write keeps the counters and writes `<pid>.fail`, the C
 /// thread reads again after EINTR, the V8 summary commits its state before it
 /// removes a report, and the coverage.py summary prints each context that no
@@ -387,13 +388,13 @@ fn the_shims_that_did_not_change_are_the_ones_of_validate_py() {
     let side: Value = serde_json::from_str(&read("vm-side.json")).unwrap();
     let hash = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
     let same = [
-        ("coverage_preload.py", shims::PY_COVERAGE_PRELOAD),
         ("iii_fx_coverage.pth", shims::PY_COVERAGE_PTH),
         ("rustc-coverage.sh", shims::RUSTC_COVERAGE_WRAPPER),
     ];
     let changed = [
         ("coverage-preload.cjs", shims::COVERAGE_PRELOAD),
         ("coverage-summary.cjs", shims::COVERAGE_SUMMARY),
+        ("coverage_preload.py", shims::PY_COVERAGE_PRELOAD),
         ("coverage_summary.py", shims::PY_COVERAGE_SUMMARY),
         ("zz_iii_fx_coverage.go", shims::GO_COVERAGE_FILE),
         ("coverage.c", shims::RUST_COVERAGE_C),

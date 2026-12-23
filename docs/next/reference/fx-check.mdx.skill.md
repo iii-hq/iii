@@ -82,8 +82,8 @@ text; `interface.json` has only the grade.
   cases.json``. The check sees the connection to the host and the port, and not the SQL in it. More
   cases do not change the grade.
 - The check does not know the lines of a file of the function: `src/store.ts is not in the coverage:
-  the check does not know which of its lines ran`, or `the text of src/store.ts is not the one that
-  ran: ...` (see [Worker kinds](#worker-kinds)).
+  the check does not know which of its lines ran`, or `the coverage of src/store.ts is not exact:
+  ...` (see [Worker kinds](#worker-kinds)).
 - The database has a fixture, and no case showed the effect: `no case showed the delete of its table
   orders on pg:5432: add a case that deletes a row`.
 - The function is private, so only the case of another function can show it: `no case showed the read of
@@ -261,7 +261,8 @@ function: its types, its calls, and its grade.
   VM made. Not an ERROR: a file with `dist`, `vendor`, `node_modules`, `target`, `.venv`,
   `__pycache__`, or a hidden name on its path; a file of the worker folder with the `iii:generated`
   mark, not one that a build in the VM made; a file whose lines all ran at the start, with none in a
-  case; a Python file with no line that ran. For a Rust worker, see `Files that rustc read` in
+  case; a Python file with no line that ran; a file of data (`.json`, `.sql`, `.graphql`, `.gql`,
+  `.txt`, `.md`, `.yaml`, `.yml`), which a loader can give to Node as code. For a Rust worker, see `Files that rustc read` in
   [Rust builds](#rust-builds).
 - The code of a Go, JavaScript, or Python worker is the code of its folder and of its local
   dependencies, in the same bounds. Go: a `replace` to a local folder in `go.mod`, and each `use`
@@ -415,7 +416,7 @@ function: its types, its calls, and its grade.
 | The same; and the function has no item, in a worker that states effect types                                                                                                        | `<id>: <why>, and the check found no effect in its code: the check cannot read what its code does`                                                                                                                   |
 
 `<why>` is `src/store.rs:320 did not run`, `src/lazy.rs is not in the coverage`,
-`the text of src/store.ts is not the one that ran`,
+`the coverage of src/store.ts is not exact`,
 `no case calls it (src/store.rs:320 did not run)`, `no case calls it`, or
 `the run measured no coverage of it`. Here a line ran when a case of the function, or the start, ran
 it: a line of code that only the case of another function ran did not run. The engine refuses each
@@ -424,8 +425,9 @@ cases of the functions that call it count too: when its whole handler ran in suc
 thing of their steps has a type or a caller. They do not count when it also ran in the case of a
 function that does not call it. The start can run a line of the handler, such as the registration of a
 function by its name. That is no run of it: then a line that no other function has must run in the
-case of a function that calls it. A line that ran in part ran. A line with no code (blank, a comment,
-or only closing brackets such as `})`) is not counted.
+case of a function that calls it. A line that ran in part ran; in a Node worker, its first code or a
+function that starts on it must run. A line with no code (blank, a comment, or only closing brackets
+such as `})`) is not counted.
 The line is in the code that the fewest functions reach: the function's own code before a helper
 that many functions share.
 
@@ -1365,6 +1367,12 @@ still delete with a parameter that no case uses, and in production only the data
   and the socket and the cache of tsx in `/tmp/tsx-*`. Each one is an ERROR of the start, and each
   function is `unknown`. For code that Node cannot run itself (an `enum`, an import of `./a.js` for
   the file `a.ts`), `TSX_DISABLE_CACHE=1 node --import tsx src/index.ts` writes no file.
+- The coverage of a Python worker has each line of its files. The settings of the worker for
+  coverage.py (`omit`, `exclude_also`, a plugin) have no effect in a check, and a line with
+  `# pragma: no cover` is a line of code like each other. In the same way, `/* c8 ignore next */` and
+  other such comments have no effect for a Node worker.
+- When an import hook changes the code of a module of a Python worker, the check does not know which
+  lines of the module ran. A warning names it, and each function with code in it is at most `declared`.
 - A worker under test with no source fails with `FX_BAD_REQUEST`.
 - The install runs with the network open, before the record starts.
 - The VM of a Rust worker under test reads its coverage. Its install adds the `llvm-tools` of the

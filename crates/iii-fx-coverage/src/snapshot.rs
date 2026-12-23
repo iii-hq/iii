@@ -52,6 +52,11 @@ pub type Lines = BTreeMap<String, BTreeMap<u32, Vec<u64>>>;
 static SKIP_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(//|/\*|\*+(\s|/|$)|#)|^[\])};,]+$").expect("SKIP_LINE"));
 
+/// The block comments at the start of a line that end on it: code can follow
+/// them, as in `/* c8 ignore next */ save()`.
+static COMMENTS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^((/\*|\*+\s).*?\*/\s*|\*+/\s*)+").expect("COMMENTS"));
+
 /// The effect types of a worker (fx.ts, fx.py, fx/fx.go, src/fx.rs) and the
 /// generated bindings, as the demo had them: validate.py left them out by name.
 /// The check does not: a worker can have code of its own with such a name.
@@ -59,8 +64,10 @@ static FX_FILE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(^|/)(fx|workers)(/|\.\w+$)").expect("FX_FILE"));
 
 /// True when a stripped line of source is no code (`SKIP_LINE` of validate.py).
+/// Code after a comment on its line is code (validate.py skips it).
 pub fn skip_line(code: &str) -> bool {
-    SKIP_LINE.is_match(code)
+    let code = &code[COMMENTS.find(code).map_or(0, |comments| comments.end())..];
+    code.is_empty() || SKIP_LINE.is_match(code)
 }
 
 /// True when a file is of the effect types or of the generated bindings.
@@ -196,6 +203,9 @@ mod tests {
             "*/",
             "**/",
             "***",
+            "/* a comment */",
+            "/* one */ /* two */ // three",
+            "* the end */ }",
             "# python",
             "}",
             "})",
@@ -212,6 +222,9 @@ mod tests {
             "} else {",
             "return x",
             "x // a comment after code",
+            "/* c8 ignore next */ save()",
+            "* the end */ save()",
+            "*/ save()",
             "*p = 1",
             "*x += 1;",
             "**kwargs,",

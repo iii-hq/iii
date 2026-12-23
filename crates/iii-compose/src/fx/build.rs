@@ -40,7 +40,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use iii_fx_coverage::{BuildAdditions, BuildFile, Tool, build_additions};
+use iii_fx_coverage::{BuildAdditions, BuildFile, Tool, build_additions, without_line_directives};
 
 use super::builder::{GUEST_BUILD, GUEST_TARGET, guest_join, guest_path, slash_path};
 use super::env::{BuildEnv, go_env};
@@ -899,6 +899,13 @@ fn copy_go(plan: &Plan, folder: &Path) -> std::io::Result<Vec<Refused>> {
             fs::create_dir_all(parent)?;
         }
         gate.open(file)?.copy_to(to)?;
+        if plan.tool == Some(Tool::GoCover) && to.extension().is_some_and(|name| name == "go") {
+            // The coverage has the lines of the file, and not the ones that a directive names.
+            if let Some(text) = without_line_directives(&fs::read(to)?) {
+                fs::remove_file(to)?;
+                fs::write(to, text)?;
+            }
+        }
     }
     for (manifest, text) in texts.iter().filter(|(manifest, _)| manifest.exists()) {
         // The file keeps the mode of the host, which can be read-only.
@@ -1947,6 +1954,28 @@ not json: a line of a tool
             .map(|f| f.strip_prefix(&to).unwrap().to_path_buf())
             .collect();
         assert_eq!(copied, [PathBuf::from("go.mod"), PathBuf::from("pkg/a.go")]);
+    }
+
+    /// The coverage of a Go file with a `//line` directive has the lines of the file: only the copy
+    /// of a build with coverage changes.
+    #[tokio::test]
+    async fn the_go_copy_has_no_line_directive_with_coverage() {
+        let text = "package w\n\n//line other.go:7\nfunc W() {}\n";
+        for coverage in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let from = fs::canonicalize(dir.path()).unwrap().join("w");
+            fs::create_dir_all(&from).unwrap();
+            fs::write(from.join("go.mod"), "module w\n").unwrap();
+            fs::write(from.join("w.go"), text).unwrap();
+            let mut req = request("w", "go", Some("binary"), coverage);
+            req.folder = from.clone();
+            let plan = plan(LINUX_X86, &req, &dir.path().join("t")).unwrap();
+            prepare(&plan, &from).await.unwrap();
+            let copy = fs::read_to_string(plan.copy.unwrap().join("w.go")).unwrap();
+            let own = if coverage { "//Line" } else { "//line" };
+            assert_eq!(copy, text.replace("//line", own));
+            assert_eq!(fs::read_to_string(from.join("w.go")).unwrap(), text);
+        }
     }
 
     /// A relative path of a `go.mod` and of a `go.work` has its folder in the copy, and an
