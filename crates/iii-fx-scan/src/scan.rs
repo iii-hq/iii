@@ -362,8 +362,16 @@ impl<'a> Scanner<'a> {
         steps: usize,
     ) -> Option<Constant> {
         let mut values = BTreeSet::new();
+        // Python: `from kit import *` of a package can give the name another value.
+        let stars = match self.langs[file] {
+            Lang::Python => Lang::Python.imported(&self.scopes[file], "*"),
+            _ => None,
+        };
+        let mut stars = stars.into_iter().flatten();
+        if stars.any(|(module, _)| self.files_of(file, module).is_empty()) {
+            values.insert(None);
+        }
         for (module, original) in from {
-            self.scopes[file].step(1 + self.files.len() / 16);
             let all = original == "*";
             let original = if all { name } else { original };
             let files = self.files_of(file, module);
@@ -410,7 +418,12 @@ impl<'a> Scanner<'a> {
             let public = from.is_empty() || lang.declares_export(scopes, name);
             let of_all = || self.constant_from(file, name, &from, steps);
             // A name that the file does not export can be the one of an `export *` too.
-            (!public).then(of_all).flatten().or_else(|| own(name))
+            let of_file = || match lang.at_top(scopes, name) {
+                // JavaScript: an import is an export only in `named`.
+                Bound::Outside if lang == Lang::JavaScript => None,
+                _ => own(name),
+            };
+            (!public).then(of_all).flatten().or_else(of_file)
         } else {
             // `export { A as SAVE }` is `A`, also when the file has its own `SAVE`.
             let of_export = |(module, original): (Option<String>, String)| match module {
@@ -431,6 +444,7 @@ impl<'a> Scanner<'a> {
 
     /// The files of the worker that `module` can be in an import of `file`.
     fn files_of(&self, file: usize, module: &str) -> Vec<usize> {
+        self.scopes[file].step(1 + self.files.len() / 16);
         let Some((path, whole)) = module_path(self.name(file), module) else {
             return vec![];
         };

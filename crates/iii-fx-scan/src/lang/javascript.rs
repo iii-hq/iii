@@ -930,16 +930,41 @@ pub(super) fn imports(node: N) -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// The assignments in one statement that the scan goes through. TypeScript writes 50.
+const MOST_ASSIGNED: usize = 64;
+
+/// The value that an assignment gives: `save` of `exports.put = exports.set = save`.
+fn assigned(value: N) -> N {
+    let mut value = inside(value);
+    for _ in 0..MOST_ASSIGNED {
+        match value.field("right") {
+            Some(right) if value.kind() == "assignment_expression" => value = inside(right),
+            _ => break,
+        }
+    }
+    value
+}
+
 /// The names that a statement exports by another way than their declaration, each with its
 /// module and its name there: `export { save as put }`, `export { save } from './x'`,
 /// `export * from './x'`, `export default save`, `exports.put = save`,
 /// `module.exports = { put: save }`.
 fn exports_of(node: N) -> Vec<(String, Option<String>, String)> {
     let mut out = Vec::new();
+    // An empty name: the scan does not know the value, `exports.SAVE = SAVE || 'db::a'`.
     let mut add = |name: String, value: Option<N>| {
-        if let Some(value) = value.map(inside).filter(|v| v.kind() == "identifier") {
-            out.push((name, None, value.text()));
+        let Some(value) = value.map(assigned) else {
+            return;
+        };
+        // `exports.SAVE = void 0` of compiled code gives no value.
+        if text(value.field("operator")) == "void" {
+            return;
         }
+        let local = match value.kind() {
+            "identifier" | "shorthand_property_identifier" => value.text(),
+            _ => String::new(),
+        };
+        out.push((name, None, local));
     };
     if node.kind() == "export_statement" {
         add("default".to_string(), node.field("value"));
@@ -974,7 +999,10 @@ fn exports_of(node: N) -> Vec<(String, Option<String>, String)> {
     match names.as_slice() {
         [name] if start == "module" && name == "exports" => {
             add(name.clone(), Some(right));
-            for field in inside(right).named() {
+            for field in assigned(right).named() {
+                if field.kind() == "shorthand_property_identifier" {
+                    add(field.text(), Some(field));
+                }
                 if field.kind() == "pair"
                     && let Some(name) = field.field("key").and_then(key_name)
                 {
@@ -1003,7 +1031,7 @@ pub(super) fn local_exports(scopes: &Scopes) -> Vec<(String, String)> {
     let exports = scopes.uses(uses).exports.iter();
     let pairs = exports.flat_map(|(name, all)| all.iter().map(move |(_, local)| (name, local)));
     pairs
-        .filter(|(name, local)| name != local)
+        .filter(|(name, local)| name != local && !local.is_empty())
         .map(|(name, local)| (name.clone(), local.clone()))
         .collect()
 }

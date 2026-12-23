@@ -162,7 +162,6 @@ impl<'a> Scanner<'a> {
             };
             // A bare name of JavaScript can be a package, also with a file of that name.
             let module = |module: &str| {
-                self.scopes[file].step(1 + self.files.len() / 16);
                 (lang == Lang::Python || module.starts_with('.'))
                     && !self.files_of(file, module).is_empty()
             };
