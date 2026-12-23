@@ -223,7 +223,9 @@ function ranText(report, script) {
 
 const last = {}
 const gone = new Set()
-const unproved = new Set()
+const unproved = new Map()
+const OTHER_TEXT = `the start command gives Node another text than the one of this file, with no source map that fits, so the check does not know which of its lines ran; start the worker with \`node\`, which removes the types itself`
+const NO_BLOCKS = 'Node counts only the functions of this file, not their lines (the worker has a V8 coverage of its own, or a compile cache), so the check does not know which of its lines ran'
 for (const [name, report] of reports) {
   for (const script of report.result) {
     let file
@@ -242,20 +244,23 @@ for (const [name, report] of reports) {
     const ran = ranText(name, script)
     if (ran === undefined) {
       if (entry.marks === undefined) {
-        unproved.add(file)
+        unproved.set(file, OTHER_TEXT)
         entry.marks = null
       }
       continue
     }
     // Node removes the byte order mark of some files only.
     const bom = ran.startsWith('\uFEFF') ? 1 : 0
-    const places = placesOf(ran.slice(bom), text)
+    // With a V8 coverage of the worker itself, or a function from a compile cache,
+    // V8 has a count for the function and none for its blocks.
+    const blocks = !script.functions.some((f) => f.isBlockCoverage === false && f.ranges[0].count > 0)
+    const places = blocks ? placesOf(ran.slice(bom), text) : null
     // A file with two texts has no line that is proof (tsx has one for `import`
     // and one for `require`).
     if (entry.ran === undefined) entry.ran = places
     else if (JSON.stringify(places) !== JSON.stringify(entry.ran)) entry.ran = null
     if (!entry.ran) {
-      if (entry.marks !== null) unproved.add(file)
+      if (entry.marks !== null) unproved.set(file, blocks ? OTHER_TEXT : NO_BLOCKS)
       entry.marks = null
       delete last[file]
       continue
@@ -291,12 +296,7 @@ for (const [file, entry] of Object.entries(files)) {
   }
 }
 // Once for each file: the host makes a warning of it.
-if (unproved.size > 0) {
-  result.notes = [...unproved].map(
-    (file) =>
-`${path.relative(root, file)}: the start command gives Node another text than the one of this file, with no source map that fits, so the check does not know which of its lines ran; start the worker with \`node\`, which removes the types itself`,
-  )
-}
+if (unproved.size > 0) result.notes = [...unproved].map(([file, why]) => `${path.relative(root, file)}: ${why}`)
 
 // Write the archive and the next state, put the archive out, then commit.
 const inState = names.filter((n) => consumed.has(n)).concat(fresh)

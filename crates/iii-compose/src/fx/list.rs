@@ -162,9 +162,7 @@ pub fn not_reached(
 fn not_measured(file: &str, coverage: &Coverage) -> Option<String> {
     match coverage.files.get(file) {
         None => Some(format!("{file} is not in the coverage")),
-        Some(total) if total.unknown() => {
-            Some(format!("the text of {file} is not the one that ran"))
-        }
+        Some(total) if total.unknown() => Some(format!("the coverage of {file} is not exact")),
         Some(_) => None,
     }
 }
@@ -2170,7 +2168,7 @@ mod tests {
             (vec![ran("src/a.ts")], "src/b.ts is not in the coverage"),
             (
                 vec![ran("src/a.ts"), other],
-                "the text of src/b.ts is not the one that ran",
+                "the coverage of src/b.ts is not exact",
             ),
         ] {
             let part = entry(files);

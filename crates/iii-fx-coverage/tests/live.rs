@@ -1862,6 +1862,62 @@ fn v8_summary_has_no_line_of_a_text_that_it_does_not_know() {
     }
 }
 
+/// The snapshot after one call of a Node worker that loads `save.js`, whose line
+/// 3 does not run, after `head`. With `twice`, a first run of it ended before.
+fn v8_with(name: &'static str, head: &str, twice: bool) -> (Snapshot, String) {
+    let run = Run::empty(name);
+    run.prepare(Tool::V8);
+    let save =
+        "module.exports = ((a) => {\n  if (a > 5) {\n    globalThis.x = 2\n  }\n  return a\n})\n";
+    fs::write(run.path("work/save.js"), save).unwrap();
+    let main = format!(
+        "{head}\nconst save = require('./save.js')\nconsole.log('ready')\n\
+         require('readline').createInterface({{ input: process.stdin }})\n  \
+         .on('line', (line) => {{ save(0); console.log('done', line) }})\n"
+    );
+    fs::write(run.path("work/main.js"), main).unwrap();
+    if twice {
+        let first = ["/bin/sh", "-c", "node main.js < /dev/null"].map(String::from);
+        run.exec(&first, &run.path("work"), &[]);
+    }
+    let mut host = HostCoverage::new(Tool::V8, &run.path("work"), &run.path("host")).unwrap();
+    let mut node = Command::new("node");
+    node.arg("main.js");
+    let mut worker = run.start(Tool::V8, node, &[]);
+    worker.call("a");
+    let (ok, output) = run.snapshot(Tool::V8, &[]);
+    assert!(ok, "{output}");
+    let snapshot = run.take(&mut host, &output, None).0.unwrap();
+    (snapshot, host.lost().unwrap_or_default().to_string())
+}
+
+/// V8 has no count for the blocks of a function that it takes from a compile
+/// cache: no line of its file is proof.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_has_no_line_of_a_function_from_a_compile_cache() {
+    let head = "require('module').enableCompileCache('../cache')";
+    let (snapshot, lost) = v8_with("v8-no-cache", head, false);
+    assert_eq!(numbers(&snapshot.total["save.js"].not_run), [3], "{lost}");
+    let (snapshot, lost) = v8_with("v8-cache", head, true);
+    assert!(snapshot.total["save.js"].unknown(), "{snapshot:?}");
+    assert!(lost.starts_with("save.js: Node counts only"), "{lost}");
+}
+
+/// The worker ends the coverage of V8, as a coverage of its own does.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_has_no_line_of_a_worker_that_ends_the_coverage() {
+    let head = "const session = new (require('inspector').Session)()\nsession.connect()\n\
+        session.post('Profiler.enable')\n\
+        session.post('Profiler.startPreciseCoverage', { callCount: true, detailed: true })\n\
+        session.post('Profiler.stopPreciseCoverage')";
+    let (snapshot, lost) = v8_with("v8-own", head, false);
+    assert!(snapshot.last.is_empty(), "{snapshot:?}");
+    assert!(snapshot.total.values().all(|total| total.unknown()));
+    assert!(lost.contains("Node counts only"), "{lost}");
+}
+
 /// A loader changes the text and keeps the length of each line: the lengths do
 /// not show it, the text does.
 #[test]

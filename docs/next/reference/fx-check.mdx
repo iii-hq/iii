@@ -87,8 +87,8 @@ text; `interface.json` has only the grade.
   cases.json``. The check sees the connection to the host and the port, and not the SQL in it. More
   cases do not change the grade.
 - The check does not know the lines of a file of the function: `src/store.ts is not in the coverage:
-  the check does not know which of its lines ran`, or `the text of src/store.ts is not the one that
-  ran: ...` (see [Worker kinds](#worker-kinds)).
+  the check does not know which of its lines ran`, or `the coverage of src/store.ts is not exact:
+  ...` (see [Worker kinds](#worker-kinds)).
 - The database has a fixture, and no case showed the effect: `no case showed the delete of its table
   orders on pg:5432: add a case that deletes a row`.
 - The function is private, so only the case of another function can show it: `no case showed the read of
@@ -391,7 +391,7 @@ function: its types, its calls, and its grade.
 | The same; and the function has no item, in a worker that states effect types                                                                                                        | `<id>: <why>, and the check found no effect in its code: the check cannot read what its code does`                                                                                                                   |
 
 `<why>` is `src/store.rs:320 did not run`, `src/lazy.rs is not in the coverage`,
-`the text of src/store.ts is not the one that ran`,
+`the coverage of src/store.ts is not exact`,
 `no case calls it (src/store.rs:320 did not run)`, `no case calls it`, or
 `the run measured no coverage of it`. Here a line ran when a case of the function, or the start, ran
 it: a line of code that only the case of another function ran did not run. The engine refuses each
