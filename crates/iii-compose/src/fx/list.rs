@@ -154,6 +154,18 @@ pub fn not_reached(
         .collect()
 }
 
+/// For each file of a function that the coverage does not have, a text that says it: no line of
+/// it is known to have run.
+fn not_measured(handler: &[(String, usize, usize)], coverage: &Coverage) -> BTreeSet<String> {
+    handler
+        .iter()
+        .filter(|(file, ..)| !coverage.files.contains_key(file))
+        .map(|(file, ..)| {
+            format!("{file} is not in the coverage: the check does not know which of its lines ran")
+        })
+        .collect()
+}
+
 /// An effect as `interface.json` has it: its kind, its name for a caller, and its place as a detail.
 pub fn filed(effect: &Obj) -> Obj {
     let mut out = Obj::new();
@@ -1267,6 +1279,11 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             let needs_case = tried.is_none()
                 && is_private(&run.catalog, function_id)
                 && tables.any(|shown| shown.is_some());
+            let lines = handlers
+                .get(function_id)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let measured = run.coverage.as_ref().filter(|_| tried.is_some());
             // What the types of the function say, and the check did not see: each text once.
             let blind: IndexSet<String> = own
                 .iter()
@@ -1283,15 +1300,12 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                 .chain(needs_case.then(|| NEEDS_CASE.to_string()))
                 .chain(databases.not_told())
                 .chain(run.start.databases.not_told())
+                .chain(measured.into_iter().flat_map(|c| not_measured(lines, c)))
                 .collect();
             // Confirmed: the test called the function, it knows its lines, each one ran, and
             // it saw what the function does. An effect with no place is not one that the run can
             // confirm. What a called function does not show lowers the chain in the engine, not
             // the grade here.
-            let lines = handlers
-                .get(function_id)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
             let whole = own.iter().all(|&t| has_place(t))
                 && tried.is_some()
                 && run.coverage.is_some()

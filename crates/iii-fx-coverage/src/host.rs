@@ -40,6 +40,13 @@ pub const ARCHIVE_BUDGET: u64 = 64 * 1024 * 1024;
 /// `state` worker has 2392 lines.
 pub const LINES_BUDGET: usize = 1_000_000;
 
+/// What a summary of V8 says beside its snapshot: a file whose lines it does not know.
+#[derive(serde::Deserialize)]
+struct SummaryNotes {
+    #[serde(default)]
+    notes: Vec<String>,
+}
+
 /// Takes the archives of the snapshots of one worker, in order, and gives one
 /// [`Snapshot`] for each good snapshot (`HostCoverage` of validate.py, for
 /// all four tools). It keeps the total since the start.
@@ -248,9 +255,12 @@ impl HostCoverage {
     /// that the tool rejects gets a note in `notes`.
     fn take(&mut self, seq: u64, bytes: &[u8], notes: &mut Vec<String>) -> Result<(), Failure> {
         if matches!(self.tool, Tool::V8 | Tool::CoveragePy) {
-            let summary: Snapshot = serde_json::from_slice(bytes).map_err(|error| {
+            let rejected = |error| {
                 Failure::Rejected(format!("archive {seq}: no summary JSON: {error}"))
-            })?;
+            };
+            let summary: Snapshot = serde_json::from_slice(bytes).map_err(rejected)?;
+            let said: SummaryNotes = serde_json::from_slice(bytes).map_err(rejected)?;
+            notes.extend(said.notes);
             self.summaries = Some(match self.summaries.take() {
                 None => summary,
                 Some(mut all) => {
