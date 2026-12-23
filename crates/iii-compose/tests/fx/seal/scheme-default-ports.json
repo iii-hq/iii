@@ -14,7 +14,7 @@
             "place": {
               "env": "A"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       },
@@ -29,7 +29,7 @@
             "place": {
               "env": "B"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       },
@@ -44,7 +44,7 @@
             "place": {
               "env": "C"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       },
@@ -59,7 +59,7 @@
             "place": {
               "env": "D"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       },
@@ -74,7 +74,7 @@
             "place": {
               "env": "E"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       },
@@ -89,7 +89,7 @@
             "place": {
               "env": "F"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       },
@@ -104,7 +104,7 @@
             "place": {
               "env": "G"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       }

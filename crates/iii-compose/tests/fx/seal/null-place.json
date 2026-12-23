@@ -17,7 +17,7 @@
               "host": null,
               "port": null
             },
-            "grade": "in code"
+            "evidence": "in code"
           },
           {
             "kind": "post",
@@ -27,7 +27,7 @@
               "host": null,
               "port": null
             },
-            "grade": "in code"
+            "evidence": "in code"
           },
           {
             "kind": "read",
@@ -36,7 +36,7 @@
               "file": null,
               "config": "tls.ca"
             },
-            "grade": "in code"
+            "evidence": "in code"
           },
           {
             "kind": "read",
@@ -45,7 +45,7 @@
               "folder": null,
               "config": "data.dir"
             },
-            "grade": "in code"
+            "evidence": "in code"
           }
         ]
       }

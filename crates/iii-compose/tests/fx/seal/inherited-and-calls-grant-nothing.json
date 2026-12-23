@@ -11,7 +11,7 @@
           {
             "kind": "call",
             "function": "x::g",
-            "grade": "seen"
+            "evidence": "seen"
           },
           {
             "kind": "post",
@@ -50,12 +50,12 @@
             "place": {
               "memory": "notes"
             },
-            "grade": "seen"
+            "evidence": "seen"
           },
           {
             "kind": "call",
             "function": "configuration::get",
-            "grade": "in code"
+            "evidence": "in code"
           }
         ]
       }

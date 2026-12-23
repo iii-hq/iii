@@ -271,7 +271,7 @@ fn listed<'a>(checked: &'a Checked, function_id: &str) -> &'a Obj {
     entry.unwrap_or_else(|| panic!("no {function_id} in the list"))
 }
 
-/// `Delete<Orders> seen`: each own item of the function with its grade.
+/// `Delete<Orders> seen`: each own item of the function with its evidence.
 fn items(checked: &Checked, function_id: &str) -> Vec<String> {
     let text = |item: &Obj, key: &str| {
         let value = item.get(key).and_then(Json::as_str);
@@ -281,7 +281,7 @@ fn items(checked: &Checked, function_id: &str) -> Vec<String> {
     let effects = effects.and_then(Json::as_array).expect("effects");
     let items = effects.iter().filter_map(Json::as_obj);
     items
-        .map(|item| format!("{} {}", text(item, "type"), text(item, "grade")))
+        .map(|item| format!("{} {}", text(item, "type"), text(item, "evidence")))
         .collect()
 }
 

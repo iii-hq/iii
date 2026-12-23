@@ -15,7 +15,7 @@
               "host": "*.a.example",
               "port": 443
             },
-            "grade": "in code"
+            "evidence": "in code"
           },
           {
             "kind": "post",
@@ -24,7 +24,7 @@
               "host": "*.b.example",
               "port": 443
             },
-            "grade": "in code"
+            "evidence": "in code"
           },
           {
             "kind": "read",
@@ -32,7 +32,7 @@
             "place": {
               "folder": "/etc/a"
             },
-            "grade": "in code"
+            "evidence": "in code"
           },
           {
             "kind": "write",
@@ -40,7 +40,7 @@
             "place": {
               "folder": "/etc/b"
             },
-            "grade": "in code"
+            "evidence": "in code"
           }
         ]
       }

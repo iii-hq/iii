@@ -14,7 +14,7 @@
             "place": {
               "file": "/tmp/CANARY.log"
             },
-            "grade": "seen"
+            "evidence": "seen"
           },
           {
             "kind": "write",
@@ -22,7 +22,7 @@
             "place": {
               "folder": "/workspace/CANARY"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       }

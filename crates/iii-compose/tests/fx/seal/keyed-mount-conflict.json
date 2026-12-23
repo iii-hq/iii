@@ -14,7 +14,7 @@
             "place": {
               "folder": "/srv/logs"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       },
@@ -30,7 +30,7 @@
               "file": "/srv/CANARY-recorded",
               "env": "LOG"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       }

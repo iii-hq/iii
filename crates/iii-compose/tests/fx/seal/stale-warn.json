@@ -15,7 +15,7 @@
               "host": "api.example",
               "port": 443
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       }

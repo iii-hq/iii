@@ -12,7 +12,7 @@
             "kind": "read",
             "name": "w:A",
             "place": "CANARY",
-            "grade": "seen"
+            "evidence": "seen"
           },
           {
             "kind": "get",
@@ -21,12 +21,12 @@
               "host": "b.example",
               "port": 0
             },
-            "grade": "seen"
+            "evidence": "seen"
           },
           {
             "kind": "send",
             "name": "w:C",
-            "grade": "seen"
+            "evidence": "seen"
           },
           {
             "kind": "read",
@@ -36,7 +36,7 @@
               "host": "d.example",
               "port": 1
             },
-            "grade": "seen"
+            "evidence": "seen"
           },
           {
             "kind": "read",
@@ -46,7 +46,7 @@
           {
             "kind": "read",
             "name": "w:F",
-            "grade": "seen"
+            "evidence": "seen"
           },
           {
             "kind": "read",
@@ -55,7 +55,7 @@
               "folder": "/srv/g",
               "colour": "CANARY"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       }

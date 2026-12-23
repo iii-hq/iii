@@ -20,7 +20,7 @@
         {
           "kind": "call",
           "function": "notes::save",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "write",
@@ -52,7 +52,7 @@
         {
           "kind": "call",
           "function": "audit::log",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "write",
@@ -101,7 +101,7 @@
             "host": "cache.orders.internal",
             "port": 6379
           },
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "write",
@@ -109,7 +109,7 @@
           "place": {
             "file": "/work/data/health.log"
           },
-          "grade": "seen"
+          "evidence": "seen"
         }
       ]
     },
@@ -127,7 +127,7 @@
           "place": {
             "folder": "/work/data/drafts"
           },
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "delete",
@@ -135,7 +135,7 @@
           "place": {
             "folder": "/work/data/drafts"
           },
-          "grade": "seen"
+          "evidence": "seen"
         }
       ]
     },
@@ -198,7 +198,7 @@
             "host": "api.fiscal.example",
             "port": 443
           },
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "write",
@@ -208,7 +208,7 @@
             "host": "pg.orders.internal",
             "port": 5432
           },
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "post",
@@ -217,12 +217,12 @@
             "host": "api.shipfast.example",
             "port": 443
           },
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "call",
           "function": "notes::save",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "write",
@@ -267,7 +267,7 @@
           "place": {
             "file": "/work/data/export.csv"
           },
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "connect",
@@ -276,7 +276,7 @@
             "host": "sftp.partner.example",
             "port": 22
           },
-          "grade": "seen"
+          "evidence": "seen"
         }
       ]
     },
@@ -294,7 +294,7 @@
           "place": {
             "folder": "/work/data/drafts"
           },
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "write",
@@ -304,7 +304,7 @@
             "host": "pg.orders.internal",
             "port": 5432
           },
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "post",
@@ -314,12 +314,12 @@
             "host": "api.carrier.example",
             "port": 443
           },
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "call",
           "function": "stock::reserve",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "write",
@@ -452,7 +452,7 @@
             "host": "pg.orders.internal",
             "port": 5432
           },
-          "grade": "seen"
+          "evidence": "seen"
         }
       ]
     },
@@ -471,7 +471,7 @@
             "host": "sms.gateway.example",
             "port": 443
           },
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "connect",
@@ -480,7 +480,7 @@
             "host": "smtp.mail.example",
             "port": 587
           },
-          "grade": "in code"
+          "evidence": "in code"
         }
       ]
     },
@@ -522,7 +522,7 @@
           "place": {
             "folder": "/work/data/drafts"
           },
-          "grade": "ran"
+          "evidence": "ran"
         }
       ]
     },
@@ -537,7 +537,7 @@
         {
           "kind": "call",
           "function": "state::set",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "unknown",
@@ -550,7 +550,7 @@
         {
           "kind": "call",
           "function": "state::get",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "unknown",
@@ -573,7 +573,7 @@
         {
           "kind": "call",
           "function": "stock::reserve",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "write",
@@ -659,7 +659,7 @@
           "place": {
             "folder": "/work/data/drafts"
           },
-          "grade": "seen"
+          "evidence": "seen"
         }
       ]
     },
@@ -679,7 +679,7 @@
             "host": "api.carrier.example",
             "port": 443
           },
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "post",
@@ -688,12 +688,12 @@
             "host": "sms.gateway.example",
             "port": 443
           },
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "call",
           "function": "notes::save",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "write",
@@ -743,7 +743,7 @@
         {
           "kind": "call",
           "function": "notes::get",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "read",
@@ -773,7 +773,7 @@
             "host": "api.shipfast.example",
             "port": 443
           },
-          "grade": "seen"
+          "evidence": "seen"
         }
       ]
     }

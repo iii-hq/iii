@@ -14,7 +14,7 @@
             "place": {
               "file": "/srv/fixed.txt"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       },
@@ -31,7 +31,7 @@
               "config": "data.dir",
               "default": "data"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       },
@@ -47,7 +47,7 @@
               "folder": "/srv/CANARY-recorded",
               "env": "NOTES_DIR"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       },
@@ -63,7 +63,7 @@
               "host": "api.example",
               "port": 443
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       },
@@ -80,7 +80,7 @@
               "env": "CACHE_DIR",
               "default": "cache"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       }

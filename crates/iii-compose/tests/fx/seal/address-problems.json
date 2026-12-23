@@ -14,7 +14,7 @@
             "place": {
               "env": "C"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       },
@@ -29,7 +29,7 @@
             "place": {
               "env": "D"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       },
@@ -44,7 +44,7 @@
             "place": {
               "env": "E"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       }

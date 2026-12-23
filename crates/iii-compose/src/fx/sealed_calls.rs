@@ -348,15 +348,15 @@ mod tests {
       "worker": "storage",
       "functions": [
         { "id": "storage::claim", "effects": [
-          { "kind": "call", "function": "engine::workers::list", "grade": "in code" } ] },
+          { "kind": "call", "function": "engine::workers::list", "evidence": "in code" } ] },
         { "id": "storage::putObject", "effects": [
-          { "kind": "call", "function": "configuration::get", "grade": "in code" },
-          { "kind": "call", "function": "state::set", "grade": "in code" },
+          { "kind": "call", "function": "configuration::get", "evidence": "in code" },
+          { "kind": "call", "function": "state::set", "evidence": "in code" },
           { "kind": "call", "function": "configuration::register",
             "from": { "function": "state::set", "grade": "declared" } } ] },
         { "id": "storage::saveBucket", "effects": [
-          { "kind": "call", "function": "configuration::register", "grade": "in code" },
-          { "kind": "call", "function": "configuration::list", "grade": "in code" } ] }
+          { "kind": "call", "function": "configuration::register", "evidence": "in code" },
+          { "kind": "call", "function": "configuration::list", "evidence": "in code" } ] }
       ]
     }"#;
 

@@ -16,7 +16,7 @@
               "config": "databases.*.database",
               "default": "./data/iii.db"
             },
-            "grade": "in code"
+            "evidence": "in code"
           },
           {
             "kind": "write",
@@ -26,7 +26,7 @@
               "config": "databases.*.database",
               "default": "./data/iii.db"
             },
-            "grade": "in code"
+            "evidence": "in code"
           },
           {
             "kind": "write",
@@ -35,7 +35,7 @@
               "file": null,
               "config": "databases.*.url"
             },
-            "grade": "in code"
+            "evidence": "in code"
           },
           {
             "kind": "connect",
@@ -46,7 +46,7 @@
               "host": "localhost",
               "port": 5432
             },
-            "grade": "in code"
+            "evidence": "in code"
           }
         ]
       },
@@ -63,7 +63,7 @@
               "config": "databases.*.database",
               "default": "./data/iii.db"
             },
-            "grade": "in code"
+            "evidence": "in code"
           },
           {
             "kind": "read",
@@ -73,7 +73,7 @@
               "env": "GOOGLE_APPLICATION_CREDENTIALS",
               "default": "/srv/keys/adc.json"
             },
-            "grade": "in code"
+            "evidence": "in code"
           },
           {
             "kind": "write",
@@ -83,7 +83,7 @@
               "config": "audit_log",
               "default": "logs/audit.log"
             },
-            "grade": "in code"
+            "evidence": "in code"
           }
         ]
       }

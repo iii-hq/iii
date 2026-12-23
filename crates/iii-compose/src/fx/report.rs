@@ -205,7 +205,7 @@ pub fn list_lines(list: &Obj) -> Vec<String> {
                 let source = format!("observe {}{private}", text(effect, "function"));
                 out.push(format!(
                     "   {:<8} {source:<40} {}",
-                    text(effect, "grade"),
+                    text(effect, "evidence"),
                     text(effect, "at")
                 ));
                 let args = if truthy(effect, "args") {
@@ -220,10 +220,10 @@ pub fn list_lines(list: &Obj) -> Vec<String> {
                 ));
                 continue;
             }
-            let grade = if effect.contains_key("error") {
+            let evidence = if effect.contains_key("error") {
                 "ERROR".to_string()
             } else {
-                text(effect, "grade")
+                text(effect, "evidence")
             };
             let at = if truthy(effect, "type") {
                 text(effect, "type")
@@ -234,7 +234,7 @@ pub fn list_lines(list: &Obj) -> Vec<String> {
             } else {
                 "no type".into()
             };
-            out.push(format!("   {grade:<8} {:<40} {at}", effect_text(effect)));
+            out.push(format!("   {evidence:<8} {:<40} {at}", effect_text(effect)));
             if truthy(effect, "observer") {
                 out.push(format!(
                     "   {:<8}   the observer: {}",
@@ -399,8 +399,8 @@ mod tests {
                 "start": {"effects": []},
                 "stock::reserve": {"grade": "declared", "laws": ["idempotent"], "cases": 2,
                     "effects": [
-                        {"kind": "call", "function": "audit::log", "grade": "ran", "type": null, "at": "main.go:52"},
-                        {"kind": "write", "memory": "stock", "grade": "ran", "type": "Stock", "error": "x"}
+                        {"kind": "call", "function": "audit::log", "evidence": "ran", "type": null, "at": "main.go:52"},
+                        {"kind": "write", "memory": "stock", "evidence": "ran", "type": "Stock", "error": "x"}
                     ],
                     "not_reached": {"main.go": "50,53-54"}},
                 "stock::count": {"grade": "declared", "laws": [], "effects": []},

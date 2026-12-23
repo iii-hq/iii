@@ -14,7 +14,7 @@
             "place": {
               "file": ".env"
             },
-            "grade": "seen"
+            "evidence": "seen"
           },
           {
             "kind": "read",
@@ -22,7 +22,7 @@
             "place": {
               "folder": "."
             },
-            "grade": "seen"
+            "evidence": "seen"
           },
           {
             "kind": "write",
@@ -30,7 +30,7 @@
             "place": {
               "folder": ".iii/state"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       }

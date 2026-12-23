@@ -14,7 +14,7 @@
             "place": {
               "folder": "/srv/data"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       },
@@ -29,7 +29,7 @@
             "place": {
               "file": "/srv/data/sub"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       },
@@ -44,7 +44,7 @@
             "place": {
               "file": "/srv/data/sub/x"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       }

@@ -16,7 +16,7 @@
               "config": "data.dir",
               "default": "data"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       }
