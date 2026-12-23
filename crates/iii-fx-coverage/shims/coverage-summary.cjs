@@ -79,12 +79,15 @@ const lengthsOf = (text) => text.split(/[\n\u2028\u2029]/).map((line) => line.le
 //            != file, no such map                                 no line is proof
 function textOf(script, cached, text) {
   const lengths = cached?.lineLengths
+  const end = script.functions.find((f) => !f.functionName && f.ranges[0].startOffset === 0)?.ranges[0].endOffset
   if (!lengths) {
-    const whole = script.functions.find((f) => !f.functionName && f.ranges[0].startOffset === 0)
-    if (!whole) return undefined
+    if (end === undefined) return undefined
     const stripped = `${text}\n\n//# sourceURL=${script.url}`
-    return [text.length, stripped.length].includes(whole.ranges[0].endOffset) ? { length: text.length } : null
+    return [text.length, stripped.length].includes(end) ? { length: text.length } : null
   }
+  // A file can be two scripts (tsx has a text for `import` and one for `require`):
+  // Node gives one map, the one of the last.
+  if (end !== undefined && end !== lengths.reduce((all, length) => all + length + 1, -1)) return null
   if (`${lengths}` === `${lengthsOf(text)}`) return { length: text.length }
   const { data } = cached
   const own = data?.sourcesContent?.findIndex((content) => content?.replace(/^\uFEFF/, '') === text) ?? -1
@@ -248,10 +251,10 @@ for (const [file, counts] of Object.entries(last)) {
     .map((l) => l.line)
 }
 for (const [file, entry] of Object.entries(files)) {
-  if (!entry.marks) continue
-  const all = linesOf(entry, entry.marks)
+  // With no line that is proof, it has only the number of its lines.
+  const all = entry.marks ? linesOf(entry, entry.marks) : []
   result.total[path.relative(root, file)] = {
-    lines: all.length,
+    lines: entry.marks ? all.length : lines(entry.text, []).length,
     ran: all.filter((l) => l.min > 0).length,
     partly: all.filter((l) => l.min === 0 && l.max > 0).map((l) => [l.line, l.text]),
     not_run: all.filter((l) => l.max === 0).map((l) => [l.line, l.text]),
@@ -261,7 +264,7 @@ for (const [file, entry] of Object.entries(files)) {
 if (unproved.size > 0) {
   result.notes = [...unproved].map(
     (file) =>
-`${path.relative(root, file)}: the start command gives Node another text than the one of this file, with no source map that fits, so the check does not know which of its lines ran; start the worker with \`node\`, which removes the types itself, or with \`tsx\``,
+`${path.relative(root, file)}: the start command gives Node another text than the one of this file, with no source map that fits, so the check does not know which of its lines ran; start the worker with \`node\`, which removes the types itself`,
   )
 }
 

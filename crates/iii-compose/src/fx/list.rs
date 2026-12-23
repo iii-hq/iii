@@ -41,6 +41,10 @@ pub const NOT_SEEN_NOTE: &str = " not_seen: what the check did not see; the func
 /// The grades of an effect, the strongest first.
 pub const EFFECT_GRADES: [&str; 3] = ["seen", "ran", "in code"];
 
+/// For a file that the start command writes, and not the code of the worker.
+const NOT_THROUGH_NPM: &str =
+    "; a start through npm or tsx writes this file: start the worker with `node`";
+
 /// The keys of the place of an effect: the detail of the proof.
 const PLACE: [&str; 9] = [
     "table", "folder", "file", "memory", "env", "config", "default", "host", "port",
@@ -154,16 +158,15 @@ pub fn not_reached(
         .collect()
 }
 
-/// For each file of a function that the coverage does not have, a text that says it: no line of
-/// it is known to have run.
-fn not_measured(handler: &[(String, usize, usize)], coverage: &Coverage) -> BTreeSet<String> {
-    handler
-        .iter()
-        .filter(|(file, ..)| !coverage.files.contains_key(file))
-        .map(|(file, ..)| {
-            format!("{file} is not in the coverage: the check does not know which of its lines ran")
-        })
-        .collect()
+/// Why no line of `file` is known to have run, or `None`.
+fn not_measured(file: &str, coverage: &Coverage) -> Option<String> {
+    match coverage.files.get(file) {
+        None => Some(format!("{file} is not in the coverage")),
+        Some(total) if total.unknown() => {
+            Some(format!("the text of {file} is not the one that ran"))
+        }
+        Some(_) => None,
+    }
 }
 
 /// An effect as `interface.json` has it: its kind, its name for a caller, and its place as a detail.
@@ -956,9 +959,10 @@ fn first_unrun(
     let mut spans: Vec<&(String, usize, usize)> = lines.iter().collect();
     spans.sort_by_key(|span| (owners.get(span).copied().unwrap_or_default(), *span));
     spans.into_iter().find_map(|(file, first, last)| {
-        let Some(total) = coverage.files.get(file) else {
-            return Some(format!("{file} is not in the coverage"));
-        };
+        if let Some(why) = not_measured(file, coverage) {
+            return Some(why);
+        }
+        let total = coverage.files.get(file)?;
         let in_span = |n: &u32| (*first..=*last).contains(&(*n as usize));
         // A line with no code (`})`) is no line of the totals, and a case that
         // returns early with `?` does not run it.
@@ -1223,8 +1227,12 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             item.insert("grade".into(), "seen".into());
             item.insert("error".into(), "no type on a line that ran".into());
             effects.push(Json::Object(item));
+            let of_command = is_start
+                && matches!(thing, Thing::File { path, .. }
+                    if path.contains("/.npm/_logs/") || path.starts_with("/tmp/tsx-"));
+            let hint = if of_command { NOT_THROUGH_NPM } else { "" };
             let text = format!(
-                "{function_id}: {}: seen, no type on a line that ran",
+                "{function_id}: {}: seen, no type on a line that ran{hint}",
                 thing.text()
             );
             errors.push(Fault::of(text, std::slice::from_ref(function_id)));
@@ -1283,7 +1291,12 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                 .get(function_id)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            let measured = run.coverage.as_ref().filter(|_| tried.is_some());
+            let coverage = run.coverage.as_ref().filter(|_| tried.is_some());
+            let files: BTreeSet<&str> = lines.iter().map(|(file, ..)| file.as_str()).collect();
+            let not_measured = coverage
+                .into_iter()
+                .flat_map(|coverage| files.iter().filter_map(|file| not_measured(file, coverage)))
+                .map(|why| format!("{why}: the check does not know which of its lines ran"));
             // What the types of the function say, and the check did not see: each text once.
             let blind: IndexSet<String> = own
                 .iter()
@@ -1300,7 +1313,7 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                 .chain(needs_case.then(|| NEEDS_CASE.to_string()))
                 .chain(databases.not_told())
                 .chain(run.start.databases.not_told())
-                .chain(measured.into_iter().flat_map(|c| not_measured(lines, c)))
+                .chain(not_measured)
                 .collect();
             // Confirmed: the test called the function, it knows its lines, each one ran, and
             // it saw what the function does. An effect with no place is not one that the run can
@@ -2060,8 +2073,54 @@ mod tests {
         assert!(!did_not_run(&run));
     }
 
-    /// A function with a file that the coverage does not have is not `confirmed`, and the list
-    /// says why: no line of that file is known to have run.
+    /// The ERROR of a file that npm or tsx writes at the start says what to do. The code of a
+    /// function, or another file, gets no such text.
+    #[test]
+    fn the_error_of_a_file_of_the_start_command_says_what_to_do() {
+        let file = |path: &str| Thing::File {
+            access: "write".into(),
+            path: path.into(),
+        };
+        let paths = ["/.npm/_logs/x-debug-0.log", "/tmp/tsx-0", "/tmp/x"];
+        let plan = Plan {
+            name: "w".into(),
+            ..Plan::default()
+        };
+        let mut run = RunResult::default();
+        run.start.unexplained = paths.map(file).to_vec();
+        let seen = paths.iter().map(|path| (file(path), vec![])).collect();
+        let function = super::super::run::Function {
+            cases: 1,
+            seen,
+            ..Default::default()
+        };
+        run.functions = [("w::a".to_string(), function)].into_iter().collect();
+        run.catalog = [("w::a".to_string(), Json::Object(Obj::new()))]
+            .into_iter()
+            .collect();
+        let (_, errors, _) = build_list(&plan, &run);
+        let hint = |text: &str| text.ends_with("start the worker with `node`");
+        let with: Vec<&str> = errors
+            .iter()
+            .map(|e| e.text.as_str())
+            .filter(|t| hint(t))
+            .collect();
+        assert_eq!(with.len(), 2, "{errors:?}");
+        assert!(
+            with.iter().all(|text| text.starts_with("start: ")),
+            "{with:?}"
+        );
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|e| e.text.contains("no type on a line"))
+                .count(),
+            6
+        );
+    }
+
+    /// A function with a file that the coverage does not have, or whose text is not the one that
+    /// ran, is not `confirmed`, and the list says why: no line of it is known to have run.
     #[test]
     fn a_function_with_a_file_out_of_the_coverage_is_not_confirmed() {
         use iii_fx_coverage::{FileTotal, Tool};
@@ -2105,11 +2164,21 @@ mod tests {
         let whole = whole.as_obj().unwrap();
         assert_eq!(whole["grade"].as_str(), Some("confirmed"));
         assert!(!whole.contains_key("not_seen"));
-        let part = entry(vec![ran("src/a.ts")]);
-        let part = part.as_obj().unwrap();
-        assert_eq!(part["grade"].as_str(), Some("declared"));
-        let why = format!("{:?}", part["not_seen"]);
-        assert!(why.contains("src/b.ts is not in the coverage"), "{why}");
+        let mut other = ran("src/b.ts");
+        other.1.ran = 0;
+        for (files, why) in [
+            (vec![ran("src/a.ts")], "src/b.ts is not in the coverage"),
+            (
+                vec![ran("src/a.ts"), other],
+                "the text of src/b.ts is not the one that ran",
+            ),
+        ] {
+            let part = entry(files);
+            let part = part.as_obj().unwrap();
+            assert_eq!(part["grade"].as_str(), Some("declared"));
+            let seen = format!("{:?}", part["not_seen"]);
+            assert!(seen.contains(why), "{seen}");
+        }
     }
 
     /// A function with no case is not `confirmed`, also when the run holds calls of
