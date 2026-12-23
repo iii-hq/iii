@@ -34,6 +34,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -1428,20 +1429,19 @@ fn loader_report(loader: &str, file: &Path, text: &str) -> serde_json::Value {
     })
 }
 
+/// Writes one more report. A summary reads no name twice, and removes what it read.
+fn v8_write(run: &Run, report: &serde_json::Value) {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let name = format!(
+        "state/coverage/{:04}.json",
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    fs::write(run.path(&name), report.to_string()).unwrap();
+}
+
 /// The snapshot and the notes of the V8 summary after one more report.
 fn v8_next(run: &Run, report: &serde_json::Value) -> (Snapshot, Vec<String>) {
-    // A summary reads no name twice.
-    let name = (1..)
-        .map(|n| run.path(&format!("state/r{n}")))
-        .find(|path| !path.exists());
-    let name = name.unwrap();
-    fs::write(&name, "").unwrap();
-    let file = Path::new("state/coverage").join(name.file_name().unwrap());
-    fs::write(
-        run.dir.path().join(file).with_extension("json"),
-        report.to_string(),
-    )
-    .unwrap();
+    v8_write(run, report);
     let (ok, output) = v8_summary(run);
     assert!(ok, "{output}");
     let line = output.lines().find(|line| line.starts_with("{\"last\":"));
@@ -1531,14 +1531,68 @@ fn v8_summary_has_no_line_of_a_text_that_it_does_not_know() {
     }
 }
 
-/// Two texts of one file, in any order: no line of it is proof.
+/// The text of a loader with a map that has few places: line 3, which did not
+/// run, has none. The V8 text between the places around it says so.
+#[test]
+#[ignore = "needs node on PATH"]
+fn v8_summary_reads_a_line_with_no_place_by_the_text_around_it() {
+    let run = Run::empty("v8-coarse");
+    run.prepare(Tool::V8);
+    let (file, text) = (
+        run.path("work/store.ts"),
+        "let n = 0\nif (n) {\n  n = 1\n}\nn = 2\n",
+    );
+    fs::write(&file, text).unwrap();
+    let url = format!("file://{}", file.display());
+    let v8 = "'use strict'\nlet n = 0\nif (n) {\n  n = 1\n}\nn = 2\n";
+    let at = |part: &str| v8.find(part).unwrap();
+    let report = serde_json::json!({
+        "result": [{ "url": url, "functions": [{ "functionName": "", "ranges": [
+            { "startOffset": 0, "endOffset": v8.len(), "count": 1 },
+            { "startOffset": at("{\n"), "endOffset": at("\nn = 2"), "count": 0 },
+        ] }] }],
+        "source-map-cache": { &url: { "lineLengths": [12, 9, 8, 7, 1, 5, 0], "data": {
+            "version": 3, "names": [], "sources": [url], "sourcesContent": [text],
+            // Lines 1, 2, and 5 of the file, each at its first column.
+            "mappings": ";AAAA;AACA;;;AAGA",
+        } } },
+    });
+    let (snapshot, notes) = v8_next(&run, &report);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(
+        snapshot.last["store.ts"]
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        [1, 5]
+    );
+    assert_eq!(numbers(&snapshot.total["store.ts"].not_run), [2, 3]);
+}
+
+/// Two texts of one file, in any order, in one summary or in two: no line of it
+/// is proof. A report of a loader always has its map.
 #[test]
 #[ignore = "needs node on PATH"]
 fn v8_summary_has_no_line_of_a_file_with_two_texts() {
-    for (first, then) in [("tsx", "ts-node"), ("tsx", "node"), ("node", "tsx")] {
+    let pairs = [
+        ("tsx", "ts-node"),
+        ("tsx", "node"),
+        ("node", "tsx"),
+        ("tsx", "no word"),
+    ];
+    for (first, then) in pairs {
         let (run, file, text) = loader_run("v8-two");
         let report = |by: &str| match by {
             "node" => serde_json::from_str(&v8_report(&file, &text)).unwrap(),
+            "no word" => {
+                let mut report = loader_report("tsx", &file, &text);
+                report.as_object_mut().unwrap().remove("source-map-cache");
+                report["result"][0]["functions"]
+                    .as_array_mut()
+                    .unwrap()
+                    .remove(0);
+                report
+            }
             by => loader_report(by, &file, &text),
         };
         let (snapshot, notes) = v8_next(&run, &report(first));
@@ -1546,6 +1600,20 @@ fn v8_summary_has_no_line_of_a_file_with_two_texts() {
         let (snapshot, notes) = v8_next(&run, &report(then));
         assert_eq!(snapshot, Snapshot::default(), "{first}, {then}");
         assert_eq!(notes.len(), 1, "{first}, {then}");
+
+        let (run, ..) = loader_run("v8-two-at-once");
+        let to = |report: serde_json::Value| -> serde_json::Value {
+            let url = |file: &Path| format!("file://{}", file.display());
+            let new = url(&run.path("work/store.ts"));
+            serde_json::from_str(&report.to_string().replace(&url(&file), &new)).unwrap()
+        };
+        v8_write(&run, &to(report(first)));
+        let (snapshot, notes) = v8_next(&run, &to(report(then)));
+        assert_eq!(
+            (snapshot, notes.len()),
+            (Snapshot::default(), 1),
+            "{first}, {then}"
+        );
     }
 }
 
