@@ -39,7 +39,7 @@ iii compose --up --namespace dev -f worker-compose.dev.yaml
 | `--up`                  | Serve with one project brought up first, starting its declared engine unless `--engine` selects an existing one                                          |
 | `--frozen`              | With `--up`, require the compose file and existing lock to match and skip package resolution                                                             |
 | `--take-over`           | With `--up`, start beside a running copy of the project and [take its workers over](#replacing-a-running-copy-of-a-project)                              |
-| `--leave-running <NAME> | With `--take-over`, [do not stop this worker](#replacing-a-running-copy-of-a-project) in the running copy. Repeatable                                    |
+| `--leave-running <NAME>` | With `--take-over`, [do not stop this worker](#replacing-a-running-copy-of-a-project) in the running copy. Repeatable                                    |
 | `-f, --file <PATH>`     | The compose file. Only valid with `--up`. Defaults to `./worker-compose.yaml`, the same fallback `compose::up` uses when a call names no file            |
 
 `Ctrl^C`, `SIGINT`, `SIGTERM`, and `SIGHUP` stop the daemon, its workers, and the engine it started
