@@ -1309,9 +1309,11 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                 .into_iter()
                 .flat_map(|coverage| files.iter().filter_map(|file| not_measured(file, coverage)))
                 .map(|why| format!("{why}: the check does not know which of its lines ran"));
-            let made = tried.into_iter().flat_map(|data| data.lines.keys());
+            // A file with no line of a case has an empty text.
+            let made = tried.into_iter().flat_map(|data| &data.lines);
             let made = made
-                .filter_map(|file| file.strip_prefix(iii_fx_coverage::OUT_DIR))
+                .filter(|(_, lines)| !lines.is_empty())
+                .filter_map(|(file, _)| file.strip_prefix(iii_fx_coverage::OUT_DIR))
                 .map(|file| {
                     format!(
                         "a case ran code of {file}, which a `build.rs` wrote in OUT_DIR. The scan does not \
@@ -2160,9 +2162,11 @@ mod tests {
     #[test]
     fn a_function_that_ran_code_of_out_dir_is_not_confirmed() {
         use iii_fx_coverage::{FileTotal, Tool};
-        let function = |file: &str| super::super::run::Function {
+        let function = |made: &str| super::super::run::Function {
             cases: 1,
-            lines: [(file.to_string(), "1-3".to_string())].into(),
+            lines: [("src/main.rs", "1-3"), ("$OUT_DIR/pb/a.rs", made)]
+                .map(|(file, lines)| (file.to_string(), lines.to_string()))
+                .into(),
             ..Default::default()
         };
         let total = FileTotal {
@@ -2179,8 +2183,8 @@ mod tests {
         };
         let run = RunResult {
             functions: [
-                (ids[0].clone(), function("src/main.rs")),
-                (ids[1].clone(), function("$OUT_DIR/pb/a.rs")),
+                (ids[0].clone(), function("")),
+                (ids[1].clone(), function("2")),
             ]
             .into_iter()
             .collect(),
