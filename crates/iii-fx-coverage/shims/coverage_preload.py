@@ -7,7 +7,15 @@ _root = os.path.realpath(os.environ["III_FX_COVERAGE_ROOT"])
 # but it has no branches before Python 3.14. With greenlets that are not found
 # here (the worker adds their folder later), or before 3.12, no line is proof.
 _monitoring = hasattr(sys, "monitoring")
-_greenlets = _monitoring and importlib.util.find_spec("greenlet") is not None
+_found = _monitoring and importlib.util.find_spec("greenlet") is not None
+# coverage.py does not combine data with branches and data without: the first
+# process decides for each one.
+try:
+    os.symlink("lines" if _found else "branches", f"{_state}/mode")
+except FileExistsError:
+    pass
+_lines = os.readlink(f"{_state}/mode") == "lines"
+_greenlets = _monitoring and _lines
 def _places(code):
     lines = getattr(code, "co_linetable", None) or code.co_lnotab
     return [code.co_firstlineno, code.co_code, lines, *(_places(c) for c in code.co_consts if hasattr(c, "co_code"))]
@@ -34,7 +42,7 @@ sys.addaudithook(_check)
 # a plugin): it can take a line out. Each process has its own data file: the
 # first save of a process removes the file of that name.
 _cov = coverage.Coverage(data_file=f"{_state}/coverage.data", data_suffix=True, config_file=False,
-                         branch=not _greenlets, source=[_root])
+                         branch=not _lines, source=[_root])
 if _greenlets:
     _cov.set_option("run:core", "sysmon")
 _cov.start()

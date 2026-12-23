@@ -161,7 +161,7 @@ function lines(text, counts, starts = []) {
     if (!skip) {
       let min = Infinity
       let max
-      for (let j = line.indexOf(bare); j < line.length; j++) {
+      for (let j = line.length - afterComments(line).length; j < line.length; j++) {
         if (/\s/.test(line[j])) continue
         const c = counts[start + j] || 0
         min = Math.min(min, c)

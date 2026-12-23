@@ -1427,11 +1427,56 @@ fn greenlets(head: &str) -> Run {
 #[test]
 #[ignore = "needs python3 with venv and pip access to coverage and gevent"]
 fn coverage_py_gives_the_lines_of_a_greenlet_to_its_file() {
+    // Before Python 3.12, no line is proof: see the tests below.
+    let monitoring = ["-c", "import sys; sys.monitoring"];
+    let status = Command::new("python3").args(monitoring).status();
+    if !status.unwrap().success() {
+        return eprintln!("SKIP: no sys.monitoring");
+    }
     let snapshot = coverage_py_of_a_call(&greenlets(""), "main.py", &["gevent"]);
     assert_eq!(numbers(&snapshot.total["one.py"].not_run), [7]);
     assert_eq!(snapshot.last["one.py"], [5, 6, 8]);
     assert_eq!(snapshot.last["two.py"], [5, 6, 7, 8, 9]);
     assert_eq!(snapshot.last["main.py"], [5, 6, 7]);
+}
+
+/// A worker and its child, and only one of them finds greenlets at its start.
+fn two_modes(vendor: &str, child: &str) -> (Snapshot, Option<String>) {
+    let run = Run::empty("coverage-py-two-modes");
+    let f = "def f(x):\n    if x:\n        return 1\n    return 2\n";
+    fs::write(run.path("work/one.py"), f).unwrap();
+    fs::write(run.path("work/two.py"), f).unwrap();
+    let code = format!("{child}\nimport two\n\ntwo.f(1)\nprint('up', flush=True)\ninput()\n");
+    fs::write(run.path("work/child.py"), code).unwrap();
+    let main = python_worker(
+        "import os\nfrom subprocess import PIPE, Popen\nimport one",
+        &format!(
+            "one.f(0); child = Popen([sys.executable, '-B', 'child.py'], stdin=PIPE, stdout=PIPE, \
+             env={{**os.environ, 'PYTHONPATH': '{path}'}}); child.stdout.readline()",
+            path = if vendor.is_empty() { "../vendor" } else { "" }
+        ),
+    );
+    fs::write(run.path("work/main.py"), main).unwrap();
+    let packages = ["--target", "../vendor", "greenlet"];
+    let path = ("PYTHONPATH", vendor.to_string());
+    coverage_py_with(&run, "main.py", &packages, &[path])
+}
+
+#[test]
+#[ignore = "needs python3 with venv and pip access to coverage and greenlet"]
+fn coverage_py_combines_a_process_with_greenlets_and_one_without() {
+    for vendor in ["", "../vendor"] {
+        let (snapshot, lost) = two_modes(vendor, "");
+        assert_eq!(lost, None);
+        assert_eq!(numbers(&snapshot.total["one.py"].not_run), [3]);
+        assert_eq!(numbers(&snapshot.total["two.py"].not_run), [4]);
+        assert_eq!(snapshot.last["one.py"], [2, 4]);
+        assert_eq!(snapshot.last["two.py"], [1, 2, 3]);
+    }
+    // The worker decided for branches, and then greenlets come.
+    let (snapshot, lost) = two_modes("", "import greenlet");
+    assert!(lost.unwrap().starts_with("the worker has greenlets"));
+    assert!(snapshot.total["two.py"].unknown());
 }
 
 fn no_proof_with_greenlets((snapshot, lost): (Snapshot, Option<String>)) {
@@ -1760,11 +1805,11 @@ fn v8_summary_has_each_line_that_a_comment_excludes() {
     let run = Run::empty("v8-ignore");
     run.prepare(Tool::V8);
     let text = "/* c8 ignore next */\nif (a) put(1)\n/* istanbul ignore next */ if (a) put(2)\n\
-                /* v8 ignore start */\nif (a) put(3)\n/* v8 ignore stop */\n/* istanbul ignore file */\nb()\n/* c8 ignore next */ put(4)\n";
+                /* v8 ignore start */\nif (a) put(3)\n/* v8 ignore stop */\n/* istanbul ignore file */\nb()\n/* put(4) */ put(4)\n";
     let file = run.path("work/x.js");
     fs::write(&file, text).unwrap();
     let not = |part: &str| {
-        let at = text.find(part).unwrap();
+        let at = text.rfind(part).unwrap();
         serde_json::json!({ "functionName": "", "ranges": [{ "startOffset": at, "endOffset": at + part.len(), "count": 0 }] })
     };
     let report = serde_json::json!({ "result": [{
