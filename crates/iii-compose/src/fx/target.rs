@@ -417,9 +417,13 @@ fn build_of(
     Ok(out)
 }
 
-/// Loads a compose file for the check.
+/// Loads a compose file for the check, with its lock: it has the name of the package behind an
+/// alias. A lock that cannot be read changes nothing: the check does not run its versions.
 pub fn load_compose(path: &Path) -> Result<ComposeFile, FxError> {
-    ComposeFile::load(path).map_err(|error| bad(format!("the compose file: {error}")))
+    let mut compose =
+        ComposeFile::load(path).map_err(|error| bad(format!("the compose file: {error}")))?;
+    let _ = crate::lockfile::attach(&mut compose);
+    Ok(compose)
 }
 
 /// The key of the compose entry whose `path://` is `folder` (a canonical path).
@@ -757,13 +761,13 @@ fn needs_of(container: &Container) -> Result<Vec<String>, FxError> {
 }
 
 /// The container that Compose takes as the sandbox adapter of the project
-/// ([`sandbox::adapter_key`]). The check reads a manifest only with its own rules
-/// for the folder and its links. One that it does not read gives no name, and
-/// does not stop this search.
+/// ([`sandbox::adapter_key`]). It reads a manifest as [`needs_of`] does, so one that
+/// it cannot read stops [`load_project`] there. It takes the name also from a
+/// manifest that [`read_manifest`] refuses: Compose can take it, and a second
+/// container with that name is then a worker of the run.
 fn adapter_of(compose: &ComposeFile) -> Option<String> {
     let name = |dir: &Path| {
-        let folder = gate::worker_folder(&compose.base_dir, dir).ok()?;
-        let manifest = manifest_yaml(&folder.join(MANIFEST_FILE)).ok()??;
+        let manifest = manifest_yaml(&dir.join(MANIFEST_FILE)).ok()??;
         manifest.get("name")?.as_str().map(str::to_string)
     };
     let adapter = sandbox::adapter_name(compose);
@@ -1562,7 +1566,7 @@ mod tests {
 
         fn compose(&self, text: &str) -> ComposeFile {
             self.write("worker-compose.yaml", text);
-            ComposeFile::load(self.path("worker-compose.yaml")).expect("a compose file")
+            load_compose(&self.path("worker-compose.yaml")).expect("a compose file")
         }
     }
 
@@ -2064,6 +2068,7 @@ mod tests {
             "node a.js --description 'call sandbox::start'",
             "node a.js --description \"we call sandbox::start\" --port 1",
             "node a.js --description call\\ sandbox::start",
+            "node iii-worker.js --description 'call sandbox::start'",
         ] {
             assert_eq!(own(run).as_deref(), Some(run));
         }
@@ -2135,6 +2140,14 @@ mod tests {
             ),
             (
                 "sh -c \"iii 'call' sandbox::start worker=api\"",
+                "it does not start with `iii call sandbox::start`",
+            ),
+            (
+                "iii-dev call sandbox::start worker=api",
+                "it does not start with `iii call sandbox::start`",
+            ),
+            (
+                "PORT=1 ./bin/iii-dev call sandbox::start worker=api",
                 "it does not start with `iii call sandbox::start`",
             ),
             (
@@ -2407,6 +2420,99 @@ containers:
              of `mine` fails. If it is not the adapter, change the `name` in its manifest, \
              or `engine.sandbox.adapter` in the compose file."
         );
+    }
+
+    #[test]
+    fn the_lock_names_the_package_behind_an_alias() {
+        let tree = Tree::new();
+        for (folder, name) in [("api", "api"), ("copy", "sandbox-libkrun")] {
+            let text = format!("name: {name}\n{NODE}");
+            tree.write(&format!("{folder}/iii.worker.yaml"), &text)
+                .write(&format!("{folder}/cases.json"), CASES);
+        }
+        let entry = |name: &str, alias: Json, version: &str| {
+            serde_json::json!({
+                "worker": format!("package://{name}"),
+                "requested": "next",
+                "resolved": {
+                    "name": name, "alias_of": alias, "version": version, "type": "binary",
+                    "artifacts": {"any": {"url": "https://example.com/a", "sha256": "a".repeat(64)}},
+                },
+            })
+        };
+        let containers = serde_json::json!({
+            "sb": entry("my-sandbox", "sandbox-libkrun".into(), "0.5.0"),
+            "http": entry("http", Json::Null, "1.0.0"),
+        });
+        let lock = serde_json::json!({"version": 1, "containers": containers}).to_string();
+        let packages = "containers:\n  sb: {worker: package://my-sandbox, version: next}\n  \
+                        http: {worker: package://http, version: next}\n";
+        let mine = "mine: {worker: path://./copy";
+        for (lock, more, run) in [
+            (
+                lock.as_str(),
+                format!("api: {{worker: path://./api, start_after: [sb, http, mine]}}\n  {mine}}}"),
+                vec!["http", "mine", "api"],
+            ),
+            (
+                &lock,
+                format!(
+                    "api: {{worker: path://./api, start_after: [sb, http]}}\n  {mine}, start_after: [api]}}"
+                ),
+                vec!["http", "api", "mine"],
+            ),
+            // A lock that cannot be read: the names of the compose file.
+            (
+                "version: 9\n",
+                "api: {worker: path://./api, start_after: [sb, http]}".to_string(),
+                vec!["sb", "http", "api"],
+            ),
+        ] {
+            tree.write("worker-compose.lock", lock);
+            let compose = tree.compose(&format!("{packages}  {more}\n"));
+            let read = read_target("api", &tree.path(""), Some(&compose)).unwrap();
+            let names: Vec<&str> = read.members.iter().map(|m| m.name.as_str()).collect();
+            assert_eq!(names, run, "{more}");
+            assert_eq!(read.adapter_warning(Some(&compose)), None);
+            // The version stays the one of the compose file.
+            let http = read
+                .packages()
+                .find(|member| member.name == "http")
+                .unwrap();
+            assert!(matches!(&http.run, Run::Package { version, .. } if version == "next"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_that_is_not_the_adapter_stays_in_the_run() {
+        let outside = Tree::new();
+        outside.write("fork/iii.worker.yaml", "name: sandbox-libkrun\n");
+        let tree = Tree::new();
+        for (folder, name, more) in [
+            ("api", "api", ""),
+            ("copy", "sandbox-libkrun", ""),
+            // Compose takes it, and `read_manifest` refuses it.
+            ("odd", "sandbox-libkrun", "build: 3\n"),
+        ] {
+            let text = format!("name: {name}\n{NODE}{more}");
+            tree.write(&format!("{folder}/iii.worker.yaml"), &text);
+        }
+        tree.write("api/cases.json", CASES);
+        std::os::unix::fs::symlink(outside.path("fork"), tree.path("link")).unwrap();
+        for first in ["link", "odd"] {
+            for (after, run) in [("[dev]", vec!["api"]), ("[dev, mine]", vec!["mine", "api"])] {
+                let text = format!(
+                    "containers:\n  dev: {{worker: path://./{first}}}\n  api: {{worker: \
+                     path://./api, start_after: {after}}}\n  mine: {{worker: path://./copy}}\n"
+                );
+                let run: Vec<String> = run.into_iter().map(str::to_string).collect();
+                assert_eq!(run_with(&tree, &text, "api"), (run, None), "{text}");
+                let compose = tree.compose(&text);
+                let adapter = sandbox::adapter_key(&compose, "sandbox-libkrun").unwrap();
+                assert_eq!(adapter_of(&compose), adapter);
+            }
+        }
     }
 
     #[cfg(unix)]

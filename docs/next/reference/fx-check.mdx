@@ -905,9 +905,10 @@ read the line.
 The run holds the worker, the workers in its `start_after` and in its manifest `dependencies`, the
 workers they need in turn, and the workers whose `start_after` names the worker under test. The
 sandbox adapter of the project is not in it, because the check has its own: the first container with
-the package or manifest name of `engine.sandbox.adapter` (default: `sandbox-libkrun`). When the
-`dependencies` of a manifest in the run name that container, the check gives a warning: a call of its
-functions fails. Workers start in `start_after` order. Each one gets `III_URL` (the check's engine), `III_WORKER_NAME`, and
+the package or manifest name of `engine.sandbox.adapter` (default: `sandbox-libkrun`). For an alias of
+a package, `worker-compose.lock` gives the name. When the `dependencies` of a manifest in the run name
+that container, the check gives a warning: a call of its functions fails. Workers start in
+`start_after` order. Each one gets `III_URL` (the check's engine), `III_WORKER_NAME`, and
 `III_CONFIG_NAME`. A dependency's `interface.json` goes beside its program in its VM. The worker
 under test gets no `interface.json`, and `III_INTERFACE` empty, after the `env` of its `cases.json`:
 its SDK reads no file, so the schemas and the effects that it registers in the run are the ones of

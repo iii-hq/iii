@@ -322,7 +322,12 @@ pub(crate) fn calls_sandbox_start(command: &str) -> bool {
         if word == contract::SANDBOX_START && (called || before.contains('$')) {
             return true;
         }
-        called |= iii && word == "call";
+        // `iii-dev call`, but not `iii-worker.js --about 'call ...'`.
+        let near = before
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with("iii"));
+        called |= word == "call" && (iii || near);
         iii |= word.contains('$') || word.rsplit(['/', '=']).next() == Some("iii");
         before = word;
     }
