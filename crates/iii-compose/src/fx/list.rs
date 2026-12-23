@@ -31,8 +31,9 @@ pub const NOTE: &str = "Written by the boundary test. Each effect comes from a t
     laws: what the author states on the registration; no test proves a law. \
     not_reached: the lines of the function that no case ran.";
 
-/// The text for a private function with a type on a table, and no case.
-const NEEDS_CASE: &str = "a private function needs a case of its own too, which the engine refuses";
+/// The text for a private function with no case: with a type on a table, or with no effect.
+pub const NEEDS_CASE: &str =
+    "a private function needs a case of its own too, which the engine refuses";
 /// After [`NOTE`] in a list with a `not_seen`.
 pub const NOT_SEEN_NOTE: &str = " not_seen: what the check did not see; the function is at most declared, \
     also when the cases ran each line of it.";
@@ -877,8 +878,11 @@ fn unread_faults(plan: &Plan, run: &RunResult, listed: &Obj, errors: &[Fault]) -
             if !untyped && !no_item {
                 continue; // its types say what its code does (see Limits)
             }
+            // The case of another function can show the lines of a private one.
+            let shown = run.shown.get(function_id);
             // A function can be in the run only for the calls of its handler.
-            let called = run.functions.get(function_id).is_some_and(|f| f.cases > 0);
+            let called =
+                shown.is_some() || run.functions.get(function_id).is_some_and(|f| f.cases > 0);
             // The lines that only the cases of other functions ran.
             let own = ran_by.get(function_id.as_str());
             let start = run.start.lines.as_ref();
@@ -887,11 +891,13 @@ fn unread_faults(plan: &Plan, run: &RunResult, listed: &Obj, errors: &[Fault]) -
                 .map(|(&file, numbers)| {
                     let mine = own.and_then(|o| o.get(file));
                     let at_start = start.and_then(|s| s.get(file));
+                    let shown = shown.and_then(|s| s.get(file));
                     let left = numbers
                         .iter()
                         .copied()
                         .filter(|n| !mine.is_some_and(|o| o.contains(n)))
                         .filter(|n| !at_start.is_some_and(|s| s.contains(n)))
+                        .filter(|n| !shown.is_some_and(|s| s.contains(n)))
                         .collect();
                     (file, left)
                 })
