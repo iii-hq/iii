@@ -1415,6 +1415,7 @@ fn greenlets(head: &str) -> Run {
     let two = "import gevent\n\n\ndef g():\n    gevent.sleep(0)\n    gevent.sleep(0)\n    gevent.sleep(0)\n    gevent.sleep(0)\n    return 1\n";
     fs::write(run.path("work/one.py"), one).unwrap();
     fs::write(run.path("work/two.py"), two).unwrap();
+    fs::write(run.path("work/test_one.py"), "import one\n").unwrap();
     let main = python_worker(
         &format!("{head}\nimport gevent, one, two"),
         "gevent.joinall([gevent.spawn(one.f, 0), gevent.spawn(two.g)])",
@@ -1439,9 +1440,10 @@ fn no_proof_with_greenlets((snapshot, lost): (Snapshot, Option<String>)) {
         lost.starts_with("the worker has greenlets") && lost.contains("Python 3.12"),
         "{lost}"
     );
-    assert!(snapshot.last.is_empty());
+    assert!(snapshot.last.values().all(|lines| lines.is_empty()));
     let files = ["main.py", "one.py", "two.py"];
     assert!(files.iter().all(|file| snapshot.total[*file].unknown()));
+    assert_eq!(numbers(&snapshot.total["test_one.py"].not_run), [1]);
 }
 
 /// The worker adds the folder of the greenlets after its start.

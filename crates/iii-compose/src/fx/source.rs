@@ -1007,6 +1007,11 @@ pub(crate) fn unlisted(
     )))
 }
 
+/// The suffixes of data that a loader gives to node as code, such as `export default "<text>"`.
+const DATA: [&str; 8] = [
+    ".json", ".sql", ".graphql", ".gql", ".txt", ".md", ".yaml", ".yml",
+];
+
 /// The ERROR of the files of the worker that ran and that the scan did not read: a suffix that
 /// it does not know, a folder of tests, a link. The scan gives no function a line of such a
 /// file, so a line that did not run says nothing by itself. The names are of the VM: the host
@@ -1014,15 +1019,14 @@ pub(crate) fn unlisted(
 ///
 /// Not an ERROR: a file whose lines all ran at the start, with no line in a case; code that is
 /// not of the worker, which the docs name (a folder as `dist` and `vendor`, a hidden name); a
-/// file of the generator; JSON, which a loader gives to node as code. A Rust build has
-/// [`unlisted`].
+/// file of the generator; a file of data ([`DATA`]). A Rust build has [`unlisted`].
 pub(crate) fn not_scanned(plan: &Plan, source: &Obj, run: &RunResult) -> Option<String> {
     let tool = plan.tool.filter(|tool| *tool != Tool::Llvm)?;
     // With no case, only the start ran.
     let files = run.coverage.as_ref().map_or(&run.start.files, |c| &c.files);
     let others = |file: &str| {
         let mut parts = file.split('/');
-        file.ends_with(".json")
+        DATA.iter().any(|suffix| file.ends_with(suffix))
             || parts.any(|part| part.starts_with('.') || iii_fx_scan::third_party(part))
     };
     let in_a_case = |file: &str| {
@@ -1033,7 +1037,8 @@ pub(crate) fn not_scanned(plan: &Plan, source: &Obj, run: &RunResult) -> Option<
     for (file, total) in files {
         let whole = !total.unknown() && total.not_run.is_empty() && total.partly.is_empty();
         // Python lists the files that nothing imported too, as the tests.
-        let loaded = tool != Tool::CoveragePy || total.ran > 0 || !total.partly.is_empty();
+        let ran = total.unknown() || total.ran > 0 || !total.partly.is_empty();
+        let loaded = tool != Tool::CoveragePy || ran;
         let own = !source.contains_key(file) && !others(file) && !plan.generated.contains(file);
         if own && loaded && !(whole && !in_a_case(file)) {
             found.insert(file.clone());
@@ -2899,6 +2904,8 @@ mod tests {
             "src/a.ts",
             "package.json",
             "src/names.json",
+            "src/note.sql",
+            "src/note.yml",
             "dist/a.js",
             "vendor/a.js",
             ".pnp.cjs",
@@ -2912,6 +2919,10 @@ mod tests {
         assert!(!missing(Tool::V8, "bin/run", &all, ""));
         assert!(missing(Tool::V8, "bin/run", &all, "2"));
         assert!(missing(Tool::V8, "bin/run", &total(2, &[], &[2]), ""));
+        // No line is known: a loader or an import hook changed the text.
+        for tool in [Tool::V8, Tool::CoveragePy] {
+            assert!(missing(tool, "test/a.x", &total(0, &[], &[]), ""));
+        }
         // Only Python lists a file that nothing imported.
         let none = total(0, &[1, 2, 3], &[]);
         assert!(!missing(Tool::CoveragePy, "test_a.py", &none, ""));

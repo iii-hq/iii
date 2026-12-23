@@ -73,7 +73,8 @@ for file, data in files.items():
         result.setdefault("notes", []).append(
             f"{file}: an import hook changes the code of this file, "
             "so the check does not know which of its lines ran")
-    if changed or greenlets:
+    # A file that nothing imported has no line that ran, also with greenlets.
+    if changed or greenlets and data["executed_lines"]:
         lines = len(data["executed_lines"]) + len(data["missing_lines"])
         result["total"][file] = {"lines": lines, "ran": 0, "partly": [], "not_run": []}
         continue

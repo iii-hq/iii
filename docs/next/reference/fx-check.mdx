@@ -266,7 +266,8 @@ function: its types, its calls, and its grade.
   VM made. Not an ERROR: a file with `dist`, `vendor`, `node_modules`, `target`, `.venv`,
   `__pycache__`, or a hidden name on its path; a file of the worker folder with the `iii:generated`
   mark, not one that a build in the VM made; a file whose lines all ran at the start, with none in a
-  case; a Python file with no line that ran. For a Rust worker, see `Files that rustc read` in
+  case; a Python file with no line that ran; a file of data (`.json`, `.sql`, `.graphql`, `.gql`,
+  `.txt`, `.md`, `.yaml`, `.yml`), which a loader can give to Node as code. For a Rust worker, see `Files that rustc read` in
   [Rust builds](#rust-builds).
 - The code of a Go, JavaScript, or Python worker is the code of its folder and of its local
   dependencies, in the same bounds. Go: a `replace` to a local folder in `go.mod`, and each `use`
