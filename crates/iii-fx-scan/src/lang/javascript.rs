@@ -793,7 +793,7 @@ fn id_of<'a>(scopes: &Scopes<'a>, object: N<'a>, steps: usize) -> Vec<Asked<'a>>
 /// Code in `scope` can change the object that a name holds: it writes
 /// `function_id` or a computed field, or gives the object to other code. Not
 /// the use `at`, which the scan follows.
-fn changed<'a>(scopes: &Scopes<'a>, scope: N<'a>, at: N<'a>) -> bool {
+pub(super) fn changed<'a>(scopes: &Scopes<'a>, scope: N<'a>, at: N<'a>) -> bool {
     let name = at.text();
     scopes.changed(scope, &name, at, || {
         let uses = scopes.uses(uses).named(&name, scope);

@@ -148,6 +148,89 @@ fn javascript_names_the_module_or_the_object() {
     }
 }
 
+/// Code that writes a member of the object can give it another id. A write of another member
+/// does not.
+#[test]
+fn a_member_that_the_code_writes_is_not_known() {
+    let same = "const ID = 'db::a'\nconst ids = { SAVE: ID }";
+    let spread = "const ID = 'db::a'\nconst ids = { ...{}, SAVE: ID }";
+    for (before, expected) in [
+        (same, "db::a"),
+        (spread, "db::a"),
+        (&*format!("{same}\nids.OTHER = 'db::b'"), "db::a"),
+        (&*format!("{same}\nother[key] = 'db::b'"), "db::a"),
+        (&*format!("{same}\nids.SAVE = 'db::b'"), "?"),
+        (&*format!("{spread}\nids.SAVE = 'db::b'"), "?"),
+        (&*format!("{same}\nids['SAVE'] = 'db::b'"), "?"),
+        (&*format!("{same}\nids[key] = 'db::b'"), "?"),
+        (&*format!("{same}\nObject.assign(ids, other)"), "?"),
+        (
+            &*format!("{same}\nconst also = ids\nalso.SAVE = 'db::b'"),
+            "?",
+        ),
+        (&*format!("{same}\n;[ids.SAVE] = ['db::b']"), "?"),
+        (
+            &*format!("{same}\nconst fill = (o, k) => {{ o[k] = 'db::b' }}\nfill(ids, 'SAVE')"),
+            "?",
+        ),
+        (&*format!("{same}\nexport {{ ids }}"), "?"),
+        (&*format!("{same}\nconsole.log(ids, ids.SAVE)"), "db::a"),
+    ] {
+        let code = javascript(before, "ids.SAVE");
+        let scan = scan_of(&[("src/index.ts", &code)]);
+        assert_eq!(called(&scan), [expected], "{before}");
+    }
+    let own = "class Ids:\n    SAVE = 'db::a'";
+    for (before, expected) in [
+        (own, "db::a"),
+        (&*format!("{own}\nIds.OTHER = 'db::b'"), "db::a"),
+        (&*format!("{own}\nIds.SAVE = 'db::b'"), "?"),
+        (&*format!("{own}\nsetattr(Ids, 'SAVE', 'db::b')"), "?"),
+        (&*format!("{own}\nsetattr(Ids, key, 'db::b')"), "?"),
+    ] {
+        let scan = scan_of(&[("main.py", &python(before, "Ids.SAVE"))]);
+        assert_eq!(called(&scan), [expected], "{before}");
+    }
+    // The write is in another file.
+    let held = [
+        (
+            "held.cjs",
+            "const SAVE = 'db::a'\nmodule.exports = { SAVE }\n",
+        ),
+        ("ids.py", "class Ids:\n    SAVE = 'db::a'\n"),
+    ];
+    let (js, py) = (
+        "const ids = require('./held.cjs')",
+        "from ids import Ids as ids",
+    );
+    let index = javascript(js, "ids.SAVE");
+    let main = python(py, "ids.SAVE");
+    for (file, code, write, expected) in [
+        (
+            "index.js",
+            &index,
+            ("z.js", js, "ids.OTHER = 'db::b'"),
+            "db::a",
+        ),
+        ("index.js", &index, ("z.js", js, "ids.SAVE = 'db::b'"), "?"),
+        ("index.js", &index, ("z.js", js, "ids[key] = 'db::b'"), "?"),
+        (
+            "main.py",
+            &main,
+            ("z.py", py, "ids.OTHER = 'db::b'"),
+            "db::a",
+        ),
+        ("main.py", &main, ("z.py", py, "ids.SAVE = 'db::b'"), "?"),
+        ("main.py", &main, ("z.py", py, "setattr(ids, key, 1)"), "?"),
+    ] {
+        let (other, import, write) = write;
+        let write = format!("{import}\n{write}\n");
+        let [first, second] = held;
+        let scan = scan_of(&[first, second, (file, code), (other, &write)]);
+        assert_eq!(called(&scan), [expected], "{write}");
+    }
+}
+
 #[test]
 fn a_registration_with_a_constant_of_a_module() {
     let code = "import * as ids from './ids'\n\
@@ -201,6 +284,42 @@ fn python_names_the_module_or_the_class() {
         let mut files = others.to_vec();
         files.push(("main.py", &code));
         assert_eq!(called(&scan_of(&files)), [expected], "{before}: {id}");
+    }
+}
+
+/// A parameter, a variable or an import with the name of a class is not the class.
+#[test]
+fn a_python_name_of_a_class_can_be_another_value() {
+    let call = "iii.trigger({'function_id': Ids.SAVE, 'payload': p})";
+    for (run, expected) in [
+        ("def run(p):\n    return CALL", "db::a"),
+        ("def run(p):\n    f = lambda: CALL\n    return f()", "db::a"),
+        ("def run(p, Ids=Other):\n    return CALL", "?"),
+        ("def run(p):\n    Ids = p\n    return CALL", "?"),
+        ("def run(p):\n    for Ids in p:\n        CALL", "?"),
+        ("def run(p):\n    return [CALL for Ids in p]", "?"),
+        (
+            "def run(p):\n    global Ids\n    Ids = p\n    return CALL",
+            "?",
+        ),
+        ("def run(p):\n    from kit import Ids\n    return CALL", "?"),
+        (
+            "def run(p):\n    class Ids:\n        SAVE = 'db::a'\n    return CALL",
+            "db::a",
+        ),
+        ("def run(p):\n    return CALL\nIds = make()", "?"),
+        (
+            "def run(p):\n    return CALL\ndef swap():\n    global Ids\n    Ids = 1",
+            "?",
+        ),
+    ] {
+        let code = format!(
+            "from iii import register_worker\n\nclass Ids:\n    SAVE = 'db::a'\n\n\
+             iii = register_worker('ws://localhost', {{}})\n\n{}\n\n\
+             iii.register_function('w::run', run)\n",
+            run.replace("CALL", call)
+        );
+        assert_eq!(called(&scan_of(&[("main.py", &code)])), [expected], "{run}");
     }
 }
 

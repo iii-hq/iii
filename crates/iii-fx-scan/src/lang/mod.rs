@@ -17,8 +17,8 @@ mod scopes;
 pub(crate) use go::imports as go_imports;
 pub(crate) use javascript::string_value;
 pub(crate) use python::imports as python_imports;
-pub(crate) use python::imports_name;
 pub(crate) use python::nfkc as python_name;
+pub(crate) use python::{imports_name, names_class};
 mod rust;
 pub(crate) use library::Library;
 pub(crate) use names::{Name, Renamed, Renames};
@@ -367,6 +367,32 @@ impl Lang {
             Lang::JavaScript => javascript::name_in(value, name),
             _ => None,
         }
+    }
+
+    /// The members that the file writes: `SAVE` of `ids.SAVE = ..`, `setattr(ids, "SAVE", ..)`.
+    pub(crate) fn written_members(self, scopes: &Scopes) -> HashSet<String> {
+        match self {
+            Lang::JavaScript => javascript::all_uses(scopes).members.clone(),
+            Lang::Python => python::member_writes(scopes.root),
+            _ => HashSet::new(),
+        }
+    }
+
+    /// Code in `scope` gives the object of the name `at` to other code, which can write a
+    /// member of it: `fill(ids)`, `export { ids }`. JavaScript only.
+    pub(crate) fn gives<'a>(self, scopes: &Scopes<'a>, scope: N<'a>, at: N<'a>) -> bool {
+        self == Lang::JavaScript && javascript::changed(scopes, scope, at)
+    }
+
+    /// Code can write a member of `object` that it computes: `ids[key] = ..`,
+    /// `setattr(ids, key, ..)`, also in another file.
+    pub(crate) fn writes_any_of(self, scopes: &Scopes, object: &str) -> bool {
+        let uses = match self {
+            Lang::JavaScript => javascript::all_uses(scopes),
+            Lang::Python => python::all_uses(scopes),
+            _ => return false,
+        };
+        uses.objects.contains(object) || scopes.others_write_any()
     }
 
     /// The constants of a file with a text value, in the order of the source: the

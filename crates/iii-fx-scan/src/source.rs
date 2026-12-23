@@ -207,8 +207,8 @@ pub fn generated_files(folder: &Path) -> Result<BTreeSet<String>> {
     for path in paths {
         let name = parts_of(path.strip_prefix(folder).unwrap_or(&path)).join("/");
         if language_of(suffix(&name)).is_some() && path.is_file() {
-            let code = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-            if generated(&code) {
+            // The scan does not read each of them: `a.test.ts`.
+            if fs::read(&path).is_ok_and(|code| generated(&code)) {
                 out.insert(name);
             }
         }
