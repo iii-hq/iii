@@ -205,8 +205,9 @@ struct Scanner<'a> {
     roots: Vec<N<'a>>,
     /// The names of each JavaScript and Python file.
     scopes: Vec<Scopes<'a>>,
-    /// The constants of each crate: the worker first, then each path dependency.
-    constants: Vec<HashMap<String, String>>,
+    /// The constants of each crate: the worker first, then each path dependency. A constant
+    /// counts for code of its own language: a page in TypeScript gives none to Rust.
+    constants: Vec<HashMap<(Lang, String), String>>,
     /// The Rust constants with another value in another build, with their crate:
     /// the value is not known.
     varied: HashSet<(usize, String)>,
@@ -544,16 +545,19 @@ impl<'a> Scanner<'a> {
     /// other crates give it. A dependency's constant does not replace the worker's.
     fn constant(&self, file: usize, name: &str) -> Option<String> {
         let own = self.crate_of.get(file).copied().unwrap_or(0);
-        if self.varied.contains(&(own, name.to_string())) {
+        let lang = self.langs[file];
+        let rust = lang == Lang::Rust;
+        if rust && self.varied.contains(&(own, name.to_string())) {
             return None;
         }
-        if let Some(value) = self.constants.get(own).and_then(|c| c.get(name)) {
+        let key = (lang, name.to_string());
+        if let Some(value) = self.constants.get(own).and_then(|c| c.get(&key)) {
             return Some(value.clone());
         }
-        if self.varied.iter().any(|(_, varied)| varied == name) {
+        if rust && self.varied.iter().any(|(_, varied)| varied == name) {
             return None;
         }
-        let mut values = self.constants.iter().filter_map(|c| c.get(name));
+        let mut values = self.constants.iter().filter_map(|c| c.get(&key));
         let first = values.next()?;
         values.all(|value| value == first).then(|| first.clone())
     }
@@ -1486,6 +1490,7 @@ fn scan_files(
             s.varied.extend(names.map(|name| (s.crate_of[file], name)));
         }
         for (name, value) in lang.constants(root) {
+            let name = (lang, name);
             if s.constants[s.crate_of[file]]
                 .insert(name.clone(), value.clone())
                 .is_some_and(|old| old != value)
@@ -1553,7 +1558,8 @@ fn scan_files(
                 let ambiguous_id = match id_of {
                     Id::Written(expression) => {
                         let written = text(s.langs[file].unwrap(Some(expression)));
-                        ambiguous.contains(last_part(last_part(&written, "::"), "."))
+                        let name = last_part(last_part(&written, "::"), ".");
+                        ambiguous.contains(&(s.langs[file], name.to_string()))
                     }
                     _ => false,
                 };

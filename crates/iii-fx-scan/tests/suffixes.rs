@@ -244,6 +244,48 @@ fn a_type_in_each_suffix_of_typescript() {
     }
 }
 
+/// A constant counts for code of its own language: a name of the page is no name of the
+/// worker. TypeScript and JavaScript are one language.
+#[test]
+fn a_constant_of_the_page_is_not_one_of_the_worker() {
+    let call = "async fn send(ctx: &Ctx, target: String, p: Value) -> R {\n\
+        ctx.iii.trigger(TriggerRequest { function_id: target, payload: p }).await\n\
+        }\n\
+        async fn run(p: Value) -> R { send(&ctx, read_target().await?, p).await }\n\
+        fn main() { iii.register_function(\"w::run\", RegisterFunction::new_async(run)); }\n";
+    let helper = "fn register<F>(ctx: &Ctx, id: &'static str, handler: F) {\n\
+        ctx.iii.register_function(id, RegisterFunction::new_async(handler));\n\
+        }\n\
+        async fn run(p: Value) -> R { ctx.iii.trigger(TriggerRequest { function_id: \"db::a\".into(), payload: p }).await }\n\
+        fn main() { register(&ctx, \"w::run\", run); register(&ctx, \"w::other\", other); }\n";
+    let same_name = "const TARGET: &str = \"db::a\";\n\
+        async fn run(p: Value) -> R { iii.trigger(TriggerRequest { function_id: TARGET.into(), payload: p }).await }\n\
+        fn main() { iii.register_function(\"w::run\", RegisterFunction::new_async(run)); }\n";
+    let page = "const target = 'page::x'\nconst id = 'page::x'\nexport const TARGET = 'page::x'\n\
+        iii.registerFunction('w::page', async (p) => iii.trigger({ function_id: TARGET, payload: p }))\n";
+    for (code, expected) in [(call, "?"), (helper, "db::a"), (same_name, "db::a")] {
+        for file in ["ui/a.ts", "ui/z.js"] {
+            let alone = scan_of(&[("src/main.rs", code)]);
+            let scan = scan_of(&[("src/main.rs", code), (file, page)]);
+            assert_eq!(called(&alone), [expected], "{code}");
+            assert_eq!(called(&scan), [expected], "{file}: {code}");
+            let of_page = scan.calls.iter().find(|call| call.functions == ["w::page"]);
+            assert_eq!(of_page.unwrap().target.as_deref(), Some("page::x"));
+            for id in alone.functions.keys() {
+                assert_eq!(scan.functions[id], alone.functions[id], "{file}: {id}");
+            }
+        }
+    }
+    let scan = scan_of(&[
+        ("src/ids.js", "export const SAVE = 'db::a'\n"),
+        (
+            "src/index.ts",
+            "iii.registerFunction('w::run', async (p) => iii.trigger({ function_id: SAVE, payload: p }))\n",
+        ),
+    ]);
+    assert_eq!(called(&scan), ["db::a"]);
+}
+
 #[test]
 fn a_test_file_is_not_read() {
     let names = [

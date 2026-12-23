@@ -221,7 +221,8 @@ function: its types, its calls, and its grade.
   folder at or above the worker with a `.git`. A worker in no repository reads no path dependency. A
   Cargo.toml that links out of the repository is not read. A dependency in the worker folder is code
   of the worker; its path dependencies are read. At most 64 dependency folders. A constant has the
-  value of its own crate first. Code of a dependency reaches the code of its own crate and of its
+  value of its own crate first, and counts only for code of its own language (TypeScript and
+  JavaScript are one). Code of a dependency reaches the code of its own crate and of its
   path dependencies, and a method of an `impl` of a trait that it can see; not the worker's other
   code. A dependency that uses a crate that the scan does not read reaches all code. A file of a
   dependency has the path of its real file from the real worker folder:
