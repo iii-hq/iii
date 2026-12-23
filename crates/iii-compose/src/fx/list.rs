@@ -161,12 +161,11 @@ pub fn not_reached(
 /// Why no line of `file` is known to have run, or `None`.
 fn not_measured(file: &str, coverage: &Coverage) -> Option<String> {
     match coverage.files.get(file) {
+        None => Some(format!("{file} is not in the coverage")),
         Some(total) if total.unknown() => {
             Some(format!("the text of {file} is not the one that ran"))
         }
-        // A file with a function has a line, or it went away during the check.
-        Some(total) if total.lines > 0 => None,
-        _ => Some(format!("{file} is not in the coverage")),
+        Some(_) => None,
     }
 }
 
