@@ -193,6 +193,9 @@ enum Passed {
     Name(Span, String),
 }
 
+/// The text of a constant. None: the scan does not find one text for it.
+type Constant = Option<String>;
+
 /// A call of a helper: its file, the call, the argument, and whether it is weak.
 type Step<'a> = (usize, N<'a>, Option<N<'a>>, bool);
 
@@ -251,7 +254,7 @@ struct Scanner<'a> {
     /// The keys whose kept values are calls already (see [`Self::kept_calls`]).
     kept_keys: RefCell<HashSet<Key>>,
     /// See [`Scanner::exported_constant`], by the file, the name and the steps.
-    exported_constants: RefCell<HashMap<(usize, String, usize), Option<Option<String>>>>,
+    exported_constants: RefCell<HashMap<(usize, String, usize), Option<Constant>>>,
 }
 
 impl<'a> Scanner<'a> {
@@ -344,7 +347,7 @@ impl<'a> Scanner<'a> {
     /// The constant that an import gives the name `name` in `file`: the one that the file of
     /// the import exports, which can be of another file in turn. None for a name that no import
     /// gives, and `Some(None)` when the scan does not find one text for it.
-    fn imported(&self, file: usize, name: &str) -> Option<Option<String>> {
+    fn imported(&self, file: usize, name: &str) -> Option<Constant> {
         let from = self.langs[file].imported(&self.scopes[file], name)?;
         Some(self.constant_from(file, name, from, HELPER_STEPS).flatten())
     }
@@ -357,7 +360,7 @@ impl<'a> Scanner<'a> {
         name: &str,
         from: &[(String, String)],
         steps: usize,
-    ) -> Option<Option<String>> {
+    ) -> Option<Constant> {
         let mut values = BTreeSet::new();
         for (module, original) in from {
             self.scopes[file].step(1 + self.files.len() / 16);
@@ -379,7 +382,7 @@ impl<'a> Scanner<'a> {
     }
 
     /// The constant that `file` gives another file as `name`. None when it does not have it.
-    fn exported_constant(&self, file: usize, name: &str, steps: usize) -> Option<Option<String>> {
+    fn exported_constant(&self, file: usize, name: &str, steps: usize) -> Option<Constant> {
         let (lang, scopes) = (self.langs[file], &self.scopes[file]);
         let steps = steps.checked_sub(1).filter(|_| !scopes.over());
         let Some(steps) = steps else {
@@ -1177,7 +1180,7 @@ impl<'a> Scanner<'a> {
 }
 
 /// The only value of `values`, `Some(None)` for more than one.
-fn one_of(mut values: BTreeSet<Option<String>>) -> Option<Option<String>> {
+fn one_of(mut values: BTreeSet<Constant>) -> Option<Constant> {
     let one = values.pop_first()?;
     Some(one.filter(|_| values.is_empty()))
 }

@@ -1801,6 +1801,7 @@ mod tests {
                 "iii.worker.yaml",
                 "package-lock.json",
                 "package.json",
+                "tsconfig.json",
                 "worker.ts"
             ]
         );
