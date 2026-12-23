@@ -27,7 +27,7 @@ use super::super::error::FxError;
 use super::super::json::Json;
 use super::calls::{self, Node, first_id};
 use super::select::Interface;
-use super::text::{GENERATED, comment_text, function_doc, header, id_of, worker_line};
+use super::text::{GENERATED, comment_text, function_doc, header, id_of, names_of, worker_line};
 use super::typed::{
     Def, DefField, Namer, Shape, folded, is_identifier, literal_kind, type_name, unique,
 };
@@ -97,10 +97,29 @@ impl Writer for Rust {
         files: &[String],
         _shown_file: &dyn Fn(&str) -> String,
     ) -> Result<Exports, FxError> {
+        let modules = files.iter().filter_map(|file| self.module_of(file));
         Ok(Exports {
-            calls: files.iter().filter_map(|file| module_of(file)).collect(),
+            calls: modules.map(|module| vec![module]).collect(),
             types: Vec::new(),
         })
+    }
+
+    fn module_of(&self, file: &str) -> Option<String> {
+        file.strip_prefix("src/")?
+            .strip_suffix(".rs")
+            .map(str::to_string)
+    }
+
+    fn module_file(&self, module: &str, interfaces: &[&Interface]) -> Result<File, FxError> {
+        let mut node = IndexMap::new();
+        for interface in interfaces {
+            let mut tree = calls::tree(interface, NAMES, "::")?;
+            if let Some(Node::Group(children)) = tree.shift_remove(module) {
+                calls::merge(&mut node, children);
+            }
+        }
+        let mut budget = super::schema::Schemas::of(interfaces.len(), &RustLang);
+        module_file(interfaces, module, &node, &mut budget)
     }
 
     /// Rust reads a name in NFC; a file system can read a name in any case.
@@ -108,9 +127,15 @@ impl Writer for Rust {
         folded(name, false).to_lowercase()
     }
 
-    fn clash(&self, first: &str, worker: &str, name: &str) -> String {
+    fn clash(&self, first: &str, worker: &str, names: &[String]) -> String {
+        let shown = names.join("::");
+        if names.len() > 1 {
+            return format!(
+                "`{first}` and `{worker}` both give `{shown}`: the crate has one call of a name."
+            );
+        }
         format!(
-            "`{first}` and `{worker}` both give the module `{name}` (as Rust or the file system \
+            "`{first}` and `{worker}` both give the module `{shown}` (as Rust or the file system \
              reads it): the crate has one module of a name."
         )
     }
@@ -124,7 +149,7 @@ impl Writer for Rust {
         let (sdk, warnings) = super::sdk::rust_requirement(compose, folder)?;
         let mut modules: Vec<&str> = workers
             .iter()
-            .flat_map(|(_, exports)| exports.calls.iter().map(String::as_str))
+            .flat_map(|(_, exports)| exports.calls.iter().map(|names| names[0].as_str()))
             .collect();
         modules.sort();
         modules.dedup();
@@ -160,13 +185,6 @@ impl Writer for Rust {
     }
 }
 
-/// The module of a file of `src/`: `src/state.rs` is `state`.
-fn module_of(file: &str) -> Option<String> {
-    file.strip_prefix("src/")?
-        .strip_suffix(".rs")
-        .map(str::to_string)
-}
-
 /// A name of a call or a module that Rust takes, else why not.
 fn check_name(worker: &str, name: &str, id: &str) -> Result<(), FxError> {
     if !is_identifier(name) {
@@ -188,7 +206,6 @@ pub fn worker_files(interface: &Interface) -> Result<(Vec<File>, Exports), FxErr
     let tree = calls::tree(interface, NAMES, "::")?;
     let mut budget = super::schema::Schemas::new(&RustLang);
     let mut files = Vec::new();
-    let mut exports = Exports::default();
     for (name, node) in &tree {
         let Node::Group(children) = node else {
             let id = match node {
@@ -208,32 +225,40 @@ pub fn worker_files(interface: &Interface) -> Result<(Vec<File>, Exports), FxErr
                  a module."
             )));
         }
-        let mut lines: Vec<String> = header(&[interface])
-            .iter()
-            .chain([&worker_line(worker)])
-            .map(|line| format!("// {}", comment_text(line)))
-            .collect();
-        lines.push(String::new());
-        lines.push(format!(
-            "//! The calls of `{}`: `worker_clients::{name}::<call>(input).await`.",
-            comment_text(worker)
-        ));
-        lines.push(String::new());
-        module(
-            worker,
-            children,
-            std::slice::from_ref(name),
-            "",
-            &mut budget,
-            &mut lines,
-        )?;
-        files.push(File {
-            name: format!("src/{name}.rs"),
-            text: joined(&lines),
-        });
-        exports.calls.push(name.clone());
+        files.push(module_file(&[interface], name, children, &mut budget)?);
     }
+    let exports = Exports {
+        calls: calls::paths(&tree),
+        types: Vec::new(),
+    };
     Ok((files, exports))
+}
+
+/// `src/<name>.rs`: the calls of `node`, which these workers give.
+fn module_file(
+    interfaces: &[&Interface],
+    name: &str,
+    node: &IndexMap<String, Node>,
+    budget: &mut super::schema::Schemas,
+) -> Result<File, FxError> {
+    let workers = names_of(interfaces);
+    let mut lines: Vec<String> = header(interfaces)
+        .into_iter()
+        .chain(interfaces.iter().map(|one| worker_line(&one.worker)))
+        .map(|line| format!("// {}", comment_text(&line)))
+        .collect();
+    lines.push(String::new());
+    lines.push(format!(
+        "//! The calls of `{}`: `worker_clients::{name}::<call>(input).await`.",
+        comment_text(&workers)
+    ));
+    lines.push(String::new());
+    let path = [name.to_string()];
+    module(&workers, node, &path, "", budget, &mut lines)?;
+    Ok(File {
+        name: format!("src/{name}.rs"),
+        text: joined(&lines),
+    })
 }
 
 /// The items of one module at `pad`: `Calls`, its methods, a function per
@@ -322,13 +347,18 @@ fn module(
         format!("{inner}pub(crate) client: crate::client::Given<'a>,"),
         format!("{pad}}}"),
         String::new(),
-        format!("{pad}/// The calls with the client of the code that runs now."),
-        format!("{pad}const CURRENT: Calls<'static> = Calls {{"),
-        format!("{inner}client: crate::client::Given::Current,"),
-        format!("{pad}}};"),
-        String::new(),
-        format!("{pad}impl<'a> Calls<'a> {{"),
     ]);
+    // A module of groups only has no function that reads it.
+    if !roots.is_empty() {
+        out.extend([
+            format!("{pad}/// The calls with the client of the code that runs now."),
+            format!("{pad}const CURRENT: Calls<'static> = Calls {{"),
+            format!("{inner}client: crate::client::Given::Current,"),
+            format!("{pad}}};"),
+            String::new(),
+        ]);
+    }
+    out.push(format!("{pad}impl<'a> Calls<'a> {{"));
     let mut first = true;
     for (key, item) in node {
         if !first {
@@ -430,7 +460,7 @@ fn lines_of(text: &str) -> Vec<String> {
 
 /// A function signature as `rustfmt` writes it: on one line when it fits;
 /// else one parameter per line; then the `{` on its own line when the last
-/// line does not fit.
+/// line does not fit: `rustfmt` counts its indent twice.
 fn signature(pad: &str, head: &str, params: &[&str], result: &str) -> Vec<String> {
     let one = format!("{pad}{head}{}) -> {result} {{", params.join(", "));
     if one.chars().count() <= WIDTH {
@@ -439,7 +469,7 @@ fn signature(pad: &str, head: &str, params: &[&str], result: &str) -> Vec<String
     let mut out = vec![format!("{pad}{head}")];
     out.extend(params.iter().map(|param| format!("{pad}    {param},")));
     let last = format!("{pad}) -> {result} {{");
-    if last.chars().count() <= WIDTH {
+    if pad.len() + last.chars().count() <= WIDTH {
         out.push(last);
     } else {
         out.push(format!("{pad}) -> {result}"));
@@ -449,14 +479,19 @@ fn signature(pad: &str, head: &str, params: &[&str], result: &str) -> Vec<String
 }
 
 /// `crate::client::call(self.client, "<id>", input).await` as `rustfmt`
-/// writes it: the arguments on their own lines when they are wider than 60,
-/// or the line wider than [`WIDTH`].
+/// writes it: `.await` on its own line when the line is wider than [`WIDTH`],
+/// the arguments on their own lines when they are wider than 60.
 fn call_body(pad: &str, id: &str) -> Vec<String> {
     let id = rust_string(id);
     let args = format!("self.client, {id}, input");
-    let one = format!("{pad}crate::client::call({args}).await");
-    if args.chars().count() <= 60 && one.chars().count() <= WIDTH {
-        return vec![one];
+    let one = format!("{pad}crate::client::call({args})");
+    let width = one.chars().count();
+    if args.chars().count() <= 60 && width <= WIDTH {
+        return if width + ".await".len() <= WIDTH {
+            vec![format!("{one}.await")]
+        } else {
+            vec![one, format!("{pad}    .await")]
+        };
     }
     vec![
         format!("{pad}crate::client::call("),
@@ -815,5 +850,45 @@ mod tests {
         );
         assert_eq!(wide.len(), 3, "{wide:?}");
         assert_eq!(wide[2], ") -> crate::Result<AOutput> {");
+        let lines = |pad: usize, last: usize| {
+            let result = "R".repeat(last - pad - ") ->  {".len());
+            signature(&" ".repeat(pad), &long, &["input: AInput"], &result).len()
+        };
+        assert_eq!((lines(0, 100), lines(0, 101)), (3, 4));
+        assert_eq!((lines(12, 88), lines(12, 89)), (3, 4));
+    }
+
+    #[test]
+    fn a_wide_call_breaks_as_rustfmt_breaks_it() {
+        let id = "directory::agents::functions::remove";
+        let pad = " ".repeat(16);
+        assert_eq!(
+            call_body(&pad, id),
+            [
+                format!("{pad}crate::client::call(self.client, \"{id}\", input)"),
+                format!("{pad}    .await"),
+            ]
+        );
+        assert_eq!(call_body(&" ".repeat(12), id).len(), 1);
+        assert_eq!(call_body("", &"a".repeat(40)).len(), 6);
+    }
+
+    #[test]
+    fn a_module_of_groups_has_no_current_calls() {
+        // Nothing reads the constant there: a warning of each build of the worker.
+        let interface = |id: &str| Interface {
+            worker: "w".into(),
+            shown: "w/interface.json".into(),
+            sha256: "ab".into(),
+            value: Json::from(&serde_json::json!({ "functions": [{ "id": id }] }))
+                .as_obj()
+                .cloned()
+                .expect("an object"),
+        };
+        for (id, constants) in [("w::state::get", 1), ("w::get", 1), ("w::a::b::get", 1)] {
+            let (files, _) = worker_files(&interface(id)).expect("the files");
+            let text = &files[0].text;
+            assert_eq!(text.matches("const CURRENT: ").count(), constants, "{text}");
+        }
     }
 }

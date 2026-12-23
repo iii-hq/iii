@@ -21,6 +21,9 @@ SDK closes, aborts, or cancels each stream that the handler received. See
   0.26.x](../upgrading/from-0-26-x).
 </Note>
 
+The examples define their functions with `fn` (`@fn` in Python, `#[iii_sdk::function]` in Rust,
+`iii.Fn` in Go). See [Register a function](./functions#register-a-function).
+
 ## Receive a stream
 
 When the caller sends a stream in a field of the payload, the handler receives an `InputStream` in
@@ -29,21 +32,28 @@ that field. The payload does not contain the data. The handler reads the data fr
 A stream has one reader, so read each `InputStream` one time only. For the read operations, see
 [Read a stream from a result](../using-iii/streaming#read-a-stream-from-a-result).
 
+In the worker `files`:
+
+```yaml iii.worker.yaml
+iii: v1
+name: files
+```
+
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
-    import { registerWorker, type InputStream } from "iii-sdk";
+    import { fn, registerWorker, type InputStream } from "iii-sdk";
+
+    async function processFile({ filename, body }: { filename: string; body: InputStream }) {
+      let bytes = 0;
+      for await (const chunk of body) bytes += chunk.length;
+      return { filename, bytes };
+    }
+
+    // `process` is a global of Node.js, so the handler has another name and the id is given
+    fn(processFile, { function_id: "files::process" });
 
     const worker = registerWorker(process.env.III_URL ?? "ws://localhost:49134");
-
-    worker.registerFunction(
-      "files::process",
-      async ({ filename, body }: { filename: string; body: InputStream }) => {
-        let bytes = 0;
-        for await (const chunk of body) bytes += chunk.length;
-        return { filename, bytes };
-      },
-    );
     ```
 
   </Tab>
@@ -51,11 +61,10 @@ A stream has one reader, so read each `InputStream` one time only. For the read 
     ```python
     import os
 
-    from iii import InputStream, register_worker
-
-    worker = register_worker(os.environ.get("III_URL", "ws://localhost:49134"))
+    from iii import InputStream, fn, register_worker
 
 
+    @fn
     async def process(payload: dict) -> dict:
         body: InputStream = payload["body"]
         total = 0
@@ -64,49 +73,49 @@ A stream has one reader, so read each `InputStream` one time only. For the read 
         return {"filename": payload["filename"], "bytes": total}
 
 
-    worker.register_function("files::process", process)
+    worker = register_worker(os.environ.get("III_URL", "ws://localhost:49134"))
     ```
 
   </Tab>
   <Tab title="Rust">
     ```rust
-    use iii_sdk::{Error, InputStream, RegisterFunction};
+    use iii_sdk::{Error, InputStream};
     use schemars::JsonSchema;
     use serde::Deserialize;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
-    // A typed field: the stream binds to this worker on first read
+    // A typed field: the stream binds to the worker that received the call
     #[derive(Deserialize, JsonSchema)]
     struct Upload {
         filename: String,
         body: InputStream,
     }
 
-    worker.register_function(
-        "files::process",
-        RegisterFunction::new_async(|upload: Upload| async move {
-            let bytes = upload.body.read_all().await?.len();
-            Ok::<_, Error>(json!({ "filename": upload.filename, "bytes": bytes }))
-        }),
-    );
+    #[iii_sdk::function]
+    async fn process(upload: Upload) -> Result<Value, Error> {
+        let bytes = upload.body.read_all().await?.len();
+        Ok(json!({ "filename": upload.filename, "bytes": bytes }))
+    }
     ```
 
   </Tab>
   <Tab title="Go">
     ```go
     // The payload unmarshals into a struct, and the field into an *iii.InputStream
-    type upload struct {
+    type fileUpload struct {
     	Filename string           `json:"filename"`
     	Body     *iii.InputStream `json:"body"`
     }
 
-    iii.RegisterFunctionTyped(worker, "files::process", func(ctx context.Context, in upload) (map[string]any, error) {
+    func process(ctx context.Context, in fileUpload) (map[string]any, error) {
     	bytes, err := io.Copy(io.Discard, in.Body) // an InputStream is an io.Reader
     	if err != nil {
     		return nil, err
     	}
     	return map[string]any{"filename": in.Filename, "bytes": bytes}, nil
-    })
+    }
+
+    var _ = iii.Fn(process)
     ```
 
   </Tab>
@@ -124,33 +133,42 @@ the same field. The handler's SDK sends the result first, and then writes the da
 The SDK sends the same values as streams in a result and in a payload. For these values, see
 [Send a stream in a call](../using-iii/streaming#send-a-stream-in-a-call).
 
+In the worker `reports`:
+
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
+    import { fn } from "iii-sdk";
+
     async function* csvLines(reportId: string) {
       yield "id,total\n";
       for await (const row of db.rows(reportId)) yield `${row.id},${row.total}\n`;
     }
 
-    worker.registerFunction("reports::export", async ({ report_id }: { report_id: string }) => ({
-      report_id,
-      csv: csvLines(report_id), // an async generator, a Readable, or a Web ReadableStream
-    }));
+    async function exportReport({ report_id }: { report_id: string }) {
+      return {
+        report_id,
+        csv: csvLines(report_id), // an async generator, a Readable, or a Web ReadableStream
+      };
+    }
+
+    fn(exportReport, { function_id: "reports::export" });
     ```
 
   </Tab>
   <Tab title="Python">
     ```python
+    from iii import fn
+
     async def csv_lines(report_id: str):
         yield b"id,total\n"
         async for row in db.rows(report_id):
             yield f"{row.id},{row.total}\n".encode()
 
+
+    @fn
     async def export(payload: dict) -> dict:
         return {"report_id": payload["report_id"], "csv": csv_lines(payload["report_id"])}
-
-
-    worker.register_function("reports::export", export)
     ```
 
   </Tab>
@@ -158,7 +176,7 @@ The SDK sends the same values as streams in a result and in a payload. For these
     ```rust
     use bytes::Bytes;
     use futures::TryStreamExt;
-    use iii_sdk::{Error, InputStream, RegisterFunction};
+    use iii_sdk::{Error, InputStream};
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
 
@@ -173,15 +191,13 @@ The SDK sends the same values as streams in a result and in a payload. For these
         csv: InputStream,
     }
 
-    worker.register_function(
-        "reports::export",
-        RegisterFunction::new_async(|req: ExportRequest| async move {
-            let lines = db
-                .rows(req.report_id.clone())
-                .map_ok(|row| Bytes::from(format!("{},{}\n", row.id, row.total)));
-            Ok::<_, Error>(Export { report_id: req.report_id, csv: InputStream::from_stream(lines) })
-        }),
-    );
+    #[iii_sdk::function]
+    async fn export(req: ExportRequest) -> Result<Export, Error> {
+        let lines = db
+            .rows(req.report_id.clone())
+            .map_ok(|row| Bytes::from(format!("{},{}\n", row.id, row.total)));
+        Ok(Export { report_id: req.report_id, csv: InputStream::from_stream(lines) })
+    }
     ```
 
   </Tab>
@@ -191,19 +207,21 @@ The SDK sends the same values as streams in a result and in a payload. For these
     	ReportID string `json:"report_id"`
     }
 
-    type export struct {
+    type exportResult struct {
     	ReportID string           `json:"report_id"`
     	CSV      *iii.InputStream `json:"csv"`
     }
 
-    iii.RegisterFunctionTyped(worker, "reports::export", func(ctx context.Context, req exportRequest) (export, error) {
+    func export(ctx context.Context, req exportRequest) (exportResult, error) {
     	pr, pw := io.Pipe()
     	go func() {
     		// nil ends the stream, an error aborts it
     		pw.CloseWithError(writeCSV(pw, req.ReportID))
     	}()
-    	return export{ReportID: req.ReportID, CSV: iii.InputStreamFromReader(pr)}, nil
-    })
+    	return exportResult{ReportID: req.ReportID, CSV: iii.InputStreamFromReader(pr)}, nil
+    }
+
+    var _ = iii.Fn(export)
     ```
 
   </Tab>
@@ -218,40 +236,39 @@ A caller can pass a sink, which is a destination of its own for the data. The ha
 sink as an `OutputStream` and writes the data to it. A sink receives bytes only, so write the data
 with `write`. The caller's call resolves after the sink has received all the data.
 
+In the worker `reports`:
+
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
-    import type { OutputStream } from "iii-sdk";
+    import { fn, type OutputStream } from "iii-sdk";
 
-    worker.registerFunction(
-      "reports::render-pdf",
-      async ({ report_id, out }: { report_id: string; out: OutputStream }) => {
-        for await (const page of renderPages(report_id)) await out.write(page);
-        // Returning closes `out`. Throwing aborts it, so the caller gets an error, not a short file.
-      },
-    );
+    async function renderPdf({ report_id, out }: { report_id: string; out: OutputStream }) {
+      for await (const page of renderPages(report_id)) await out.write(page);
+      // Returning closes `out`. Throwing aborts it, so the caller gets an error, not a short file.
+    }
+
+    fn(renderPdf, { function_id: "reports::render-pdf" });
     ```
 
   </Tab>
   <Tab title="Python">
     ```python
-    from iii import OutputStream
+    from iii import OutputStream, fn
 
+    @fn(function_id="reports::render-pdf")
     async def render_pdf(payload: dict) -> None:
         out: OutputStream = payload["out"]
         async for page in render_pages(payload["report_id"]):
             await out.write(page)
         # Returning closes `out`. Raising aborts it, so the caller gets an error, not a short file.
-
-
-    worker.register_function("reports::render-pdf", render_pdf)
     ```
 
   </Tab>
   <Tab title="Rust">
     ```rust
     use futures::TryStreamExt;
-    use iii_sdk::{Error, OutputStream, RegisterFunction};
+    use iii_sdk::{Error, OutputStream};
     use schemars::JsonSchema;
     use serde::Deserialize;
 
@@ -261,32 +278,26 @@ with `write`. The caller's call resolves after the sink has received all the dat
         out: OutputStream,
     }
 
-    worker.register_function(
-        "reports::render-pdf",
-        RegisterFunction::new_async(|req: RenderPdf| async move {
-            let mut pages = render_pages(&req.report_id);
-            while let Some(page) = pages.try_next().await? {
-                req.out.write(&page).await?;
-            }
-            // Ok closes `out`. Err aborts it, so the caller gets an error, not a short file.
-            Ok::<_, Error>(())
-        }),
-    );
+    #[iii_sdk::function(function_id = "reports::render-pdf")]
+    async fn render_pdf(req: RenderPdf) -> Result<(), Error> {
+        let mut pages = render_pages(&req.report_id);
+        while let Some(page) = pages.try_next().await? {
+            req.out.write(&page).await?;
+        }
+        // Ok closes `out`. Err aborts it, so the caller gets an error, not a short file.
+        Ok(())
+    }
     ```
 
   </Tab>
   <Tab title="Go">
     ```go
-    type renderPDF struct {
+    type renderPDFRequest struct {
     	ReportID string            `json:"report_id"`
     	Out      *iii.OutputStream `json:"out"`
     }
 
-    worker.RegisterFunction("reports::render-pdf", func(ctx context.Context, data json.RawMessage) (any, error) {
-    	var req renderPDF
-    	if err := json.Unmarshal(data, &req); err != nil {
-    		return nil, err
-    	}
+    func renderPDF(ctx context.Context, req renderPDFRequest) (any, error) {
     	for _, page := range renderPages(req.ReportID) {
     		if err := req.Out.Write(ctx, page); err != nil {
     			return nil, err
@@ -294,7 +305,9 @@ with `write`. The caller's call resolves after the sink has received all the dat
     	}
     	// Returning closes Out. An error aborts it, so the caller gets an error, not a short file.
     	return nil, nil
-    })
+    }
+
+    var _ = iii.Fn(renderPDF, iii.RegisterFunctionOptions{FunctionID: "reports::render-pdf"})
     ```
 
   </Tab>
@@ -313,21 +326,25 @@ One stream can carry both. For example, a route that the HTTP worker calls sends
 headers of its `response` as messages, and the body as bytes. For the two types of frames, see
 [Bytes and messages](../understanding-iii/streaming#bytes-and-messages).
 
+In the worker `reports`:
+
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
-    import type { OutputStream } from "iii-sdk";
+    import { fn, type OutputStream } from "iii-sdk";
 
     type Download = { path_params: { id: string }; response: OutputStream };
 
-    worker.registerFunction("reports::download", async ({ path_params, response }: Download) => {
+    async function download({ path_params, response }: Download) {
       // Messages: the HTTP worker reads the status and the headers from text frames
       await response.send({ type: "set_status", status_code: 200 });
       await response.send({ type: "set_headers", headers: { "content-type": "text/csv" } });
       // Bytes: the body
       for await (const line of csvLines(path_params.id)) await response.write(line);
       // Returning closes the response, which ends the body.
-    });
+    }
+
+    fn(download);
 
     worker.observe(
       { function_id: "http::on-request", args: { method: "GET", path: "/reports/:id/csv" } },
@@ -338,8 +355,9 @@ headers of its `response` as messages, and the body as bytes. For the two types 
   </Tab>
   <Tab title="Python">
     ```python
-    from iii import OutputStream
+    from iii import OutputStream, fn
 
+    @fn
     async def download(req: dict) -> None:
         response: OutputStream = req["response"]
         # Messages: the HTTP worker reads the status and the headers from text frames
@@ -351,7 +369,6 @@ headers of its `response` as messages, and the body as bytes. For the two types 
         # Returning closes the response, which ends the body.
 
 
-    worker.register_function("reports::download", download)
     worker.observe(
         {"function_id": "http::on-request", "args": {"method": "GET", "path": "/reports/:id/csv"}},
         "reports::download",
@@ -363,7 +380,7 @@ headers of its `response` as messages, and the body as bytes. For the two types 
     ```rust
     use std::collections::HashMap;
 
-    use iii_sdk::{Error, OutputStream, RegisterFunction, Source};
+    use iii_sdk::{Error, OutputStream, Source};
     use schemars::JsonSchema;
     use serde::Deserialize;
     use serde_json::json;
@@ -374,21 +391,19 @@ headers of its `response` as messages, and the body as bytes. For the two types 
         response: OutputStream,
     }
 
-    worker.register_function(
-        "reports::download",
-        RegisterFunction::new_async(|req: Download| async move {
-            // Messages: the HTTP worker reads the status and the headers from text frames
-            req.response.send(&json!({ "type": "set_status", "status_code": 200 })).await?;
-            req.response
-                .send(&json!({ "type": "set_headers", "headers": { "content-type": "text/csv" } }))
-                .await?;
-            // Bytes: the body
-            let csv = render_csv(&req.path_params["id"]).await?;
-            req.response.write(csv.as_bytes()).await?;
-            // Ok closes the response, which ends the body.
-            Ok::<_, Error>(())
-        }),
-    );
+    #[iii_sdk::function]
+    async fn download(req: Download) -> Result<(), Error> {
+        // Messages: the HTTP worker reads the status and the headers from text frames
+        req.response.send(&json!({ "type": "set_status", "status_code": 200 })).await?;
+        req.response
+            .send(&json!({ "type": "set_headers", "headers": { "content-type": "text/csv" } }))
+            .await?;
+        // Bytes: the body
+        let csv = render_csv(&req.path_params["id"]).await?;
+        req.response.write(csv.as_bytes()).await?;
+        // Ok closes the response, which ends the body.
+        Ok(())
+    }
 
     worker.observe(
         Source::function("http::on-request").args(json!({ "method": "GET", "path": "/reports/:id/csv" })),
@@ -399,16 +414,12 @@ headers of its `response` as messages, and the body as bytes. For the two types 
   </Tab>
   <Tab title="Go">
     ```go
-    type download struct {
+    type downloadRequest struct {
     	PathParams map[string]string `json:"path_params"`
     	Response   *iii.OutputStream `json:"response"`
     }
 
-    worker.RegisterFunction("reports::download", func(ctx context.Context, data json.RawMessage) (any, error) {
-    	var req download
-    	if err := json.Unmarshal(data, &req); err != nil {
-    		return nil, err
-    	}
+    func download(ctx context.Context, req downloadRequest) (any, error) {
     	// Messages: the HTTP worker reads the status and the headers from text frames
     	if err := req.Response.Send(ctx, map[string]any{"type": "set_status", "status_code": 200}); err != nil {
     		return nil, err
@@ -425,7 +436,9 @@ headers of its `response` as messages, and the body as bytes. For the two types 
     	}
     	// Returning closes the response, which ends the body.
     	return nil, nil
-    })
+    }
+
+    var _ = iii.Fn(download)
 
     worker.Observe(iii.Source{
     	FunctionID: "http::on-request",
@@ -445,19 +458,24 @@ A handler can pass a stream that it received to another function. Put the stream
 the other call, and do not read it first. The SDK then sends the ref of the stream, so the data does
 not go through the worker that forwards it.
 
+In the worker `files`:
+
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
     import type { HttpRequest } from "@iii-dev/helpers/http";
+    import { fn } from "iii-sdk";
 
-    worker.registerFunction("files::upload", async (req: HttpRequest) => {
+    async function upload(req: HttpRequest) {
       // request_body is an InputStream: pass it on without reading it
       const result = await worker.call({
         function_id: "files::process",
         payload: { filename: req.path_params.name, body: req.request_body },
       });
       return { status_code: 200, body: result };
-    });
+    }
+
+    fn(upload);
 
     worker.observe(
       { function_id: "http::on-request", args: { method: "PUT", path: "/files/:name" } },
@@ -468,6 +486,9 @@ not go through the worker that forwards it.
   </Tab>
   <Tab title="Python">
     ```python
+    from iii import fn
+
+    @fn
     async def upload(req: dict) -> dict:
         # request_body is an InputStream: pass it on without reading it
         result = await worker.call_async(
@@ -478,7 +499,7 @@ not go through the worker that forwards it.
         )
         return {"status_code": 200, "body": result}
 
-    worker.register_function("files::upload", upload)
+
     worker.observe(
         {"function_id": "http::on-request", "args": {"method": "PUT", "path": "/files/:name"}},
         "files::upload",
@@ -490,10 +511,10 @@ not go through the worker that forwards it.
     ```rust
     use std::collections::HashMap;
 
-    use iii_sdk::{CallRequest, Error, InputStream, RegisterFunction, Source};
+    use iii_sdk::{CallRequest, Error, InputStream, Source};
     use schemars::JsonSchema;
     use serde::Deserialize;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     #[derive(Deserialize, JsonSchema)]
     struct PutFile {
@@ -501,23 +522,17 @@ not go through the worker that forwards it.
         request_body: InputStream,
     }
 
-    let client = worker.clone();
-    worker.register_function(
-        "files::upload",
-        RegisterFunction::new_async(move |req: PutFile| {
-            let client = client.clone();
-            async move {
-                // request_body is an InputStream: pass it on without reading it
-                let result = client
-                    .call(CallRequest::new(
-                        "files::process",
-                        json!({ "filename": req.path_params["name"], "body": req.request_body }),
-                    ))
-                    .await?;
-                Ok::<_, Error>(json!({ "status_code": 200, "body": result }))
-            }
-        }),
-    );
+    #[iii_sdk::function]
+    async fn upload(req: PutFile) -> Result<Value, Error> {
+        // request_body is an InputStream: pass it on without reading it
+        let result = iii_sdk::current_client()?
+            .call(CallRequest::new(
+                "files::process",
+                json!({ "filename": req.path_params["name"], "body": req.request_body }),
+            ))
+            .await?;
+        Ok(json!({ "status_code": 200, "body": result }))
+    }
 
     worker.observe(
         Source::function("http::on-request").args(json!({ "method": "PUT", "path": "/files/:name" })),
@@ -529,7 +544,7 @@ not go through the worker that forwards it.
   <Tab title="Go">
     ```go
     // iiihttp is github.com/iii-hq/iii/sdk/packages/go/iii/helpers/http
-    iii.RegisterFunctionTyped(worker, "files::upload", func(ctx context.Context, req iiihttp.Request[json.RawMessage]) (map[string]any, error) {
+    func upload(ctx context.Context, req iiihttp.Request[json.RawMessage]) (map[string]any, error) {
     	// RequestBody is an *iii.InputStream: pass it on without reading it
     	payload, err := json.Marshal(map[string]any{
     		"filename": req.PathParams["name"],
@@ -538,12 +553,18 @@ not go through the worker that forwards it.
     	if err != nil {
     		return nil, err
     	}
+    	worker, err := iii.CurrentClient(ctx)
+    	if err != nil {
+    		return nil, err
+    	}
     	result, err := worker.Call(ctx, iii.CallRequest{FunctionID: "files::process", Payload: payload})
     	if err != nil {
     		return nil, err
     	}
     	return map[string]any{"status_code": 200, "body": result}, nil
-    })
+    }
+
+    var _ = iii.Fn(upload)
 
     worker.Observe(iii.Source{
     	FunctionID: "http::on-request",
@@ -677,26 +698,27 @@ A handler can return its result first and write to an `OutputStream` later. Call
 stream before the handler returns. The SDK then does not close or abort the stream when the handler
 returns or throws. Your code must close or abort the stream when the work ends.
 
+In the worker `jobs`:
+
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
-    import type { OutputStream } from "iii-sdk";
+    import { fn, type OutputStream } from "iii-sdk";
 
-    worker.registerFunction(
-      "jobs::start",
-      async ({ job_id, log }: { job_id: string; log: OutputStream }) => {
-        log.keepOpen(); // this handler answers now and keeps writing
-        void (async () => {
-          try {
-            for await (const line of runJob(job_id)) await log.write(`${line}\n`);
-            await log.close();
-          } catch (err) {
-            await log.abort(String(err));
-          }
-        })();
-        return { started: true };
-      },
-    );
+    async function start({ job_id, log }: { job_id: string; log: OutputStream }) {
+      log.keepOpen(); // this handler answers now and keeps writing
+      void (async () => {
+        try {
+          for await (const line of runJob(job_id)) await log.write(`${line}\n`);
+          await log.close();
+        } catch (err) {
+          await log.abort(String(err));
+        }
+      })();
+      return { started: true };
+    }
+
+    fn(start);
     ```
 
   </Tab>
@@ -704,11 +726,12 @@ returns or throws. Your code must close or abort the stream when the work ends.
     ```python
     import asyncio
 
-    from iii import OutputStream
+    from iii import OutputStream, fn
 
     running: set[asyncio.Task] = set()
 
 
+    @fn
     async def start(payload: dict) -> dict:
         log: OutputStream = payload["log"]
         log.keep_open()  # this handler answers now and keeps writing
@@ -722,9 +745,6 @@ returns or throws. Your code must close or abort the stream when the work ends.
         running.add(task)
         task.add_done_callback(running.discard)
         return {"started": True}
-
-
-    worker.register_function("jobs::start", start)
     ```
 
   </Tab>
@@ -736,19 +756,17 @@ returns or throws. Your code must close or abort the stream when the work ends.
         log: OutputStream,
     }
 
-    worker.register_function(
-        "jobs::start",
-        RegisterFunction::new_async(|req: StartJob| async move {
-            req.log.keep_open(); // this handler answers now and keeps writing
-            tokio::spawn(async move {
-                match run_job(&req.job_id, &req.log).await {
-                    Ok(()) => req.log.close().await,
-                    Err(err) => req.log.abort(err.to_string()).await,
-                }
-            });
-            Ok::<_, Error>(json!({ "started": true }))
-        }),
-    );
+    #[iii_sdk::function]
+    async fn start(req: StartJob) -> Result<Value, Error> {
+        req.log.keep_open(); // this handler answers now and keeps writing
+        tokio::spawn(async move {
+            match run_job(&req.job_id, &req.log).await {
+                Ok(()) => req.log.close().await,
+                Err(err) => req.log.abort(err.to_string()).await,
+            }
+        });
+        Ok(json!({ "started": true }))
+    }
     ```
 
   </Tab>
@@ -759,7 +777,7 @@ returns or throws. Your code must close or abort the stream when the work ends.
     	Log   *iii.OutputStream `json:"log"`
     }
 
-    iii.RegisterFunctionTyped(worker, "jobs::start", func(ctx context.Context, req startJob) (map[string]bool, error) {
+    func start(ctx context.Context, req startJob) (map[string]bool, error) {
     	req.Log.KeepOpen() // this handler answers now and keeps writing
     	// ctx is cancelled when the worker's engine connection drops, which would cut the job short
     	jobCtx := context.WithoutCancel(ctx)
@@ -771,7 +789,9 @@ returns or throws. Your code must close or abort the stream when the work ends.
     		_ = req.Log.Close()
     	}()
     	return map[string]bool{"started": true}, nil
-    })
+    }
+
+    var _ = iii.Fn(start)
     ```
 
   </Tab>

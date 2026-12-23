@@ -12,6 +12,7 @@
 //! in it to a protected file is not found (hard links in a folder are allowed). The window left
 //! is a host process that moves an object between this check and the adapter's pin.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use iii_sandbox_contract::{SealMount, SealMountKind};
@@ -76,15 +77,27 @@ pub fn protected_paths(file: &ComposeFile, own: &OwnState) -> Vec<PathBuf> {
     paths
 }
 
+/// Whether nothing is at the host path of `mount`.
+pub(super) fn is_absent(mount: &SealMount) -> bool {
+    std::fs::symlink_metadata(&mount.host_path)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The host paths of the files of `mounts` that do not exist.
+pub fn absent_files(mounts: &[SealMount]) -> BTreeSet<String> {
+    mounts
+        .iter()
+        .filter(|mount| mount.kind == SealMountKind::File && is_absent(mount))
+        .map(|mount| mount.host_path.clone())
+        .collect()
+}
+
 /// Refuses the grants of `mounts` whose file or folder does not exist, with what the operator
 /// does for each. `sources` says who chose the path: only one that the author wrote is shown.
 pub fn check_exist(mounts: &[SealMount], sources: &PathSources) -> Result<(), Refusal> {
     let missing: Vec<String> = mounts
         .iter()
-        .filter(|mount| {
-            std::fs::symlink_metadata(&mount.host_path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        })
+        .filter(|mount| is_absent(mount))
         .filter_map(|mount| Some(missing(mount.kind, sources.get(&mount.host_path)?.first()?)))
         .collect();
     if missing.is_empty() {
@@ -98,41 +111,47 @@ pub fn check_exist(mounts: &[SealMount], sources: &PathSources) -> Result<(), Re
     Err(Refusal::new(PROTECTED, reason))
 }
 
-fn missing(kind: SealMountKind, from: &PathFrom) -> String {
+pub(super) fn missing(kind: SealMountKind, from: &PathFrom) -> String {
     let kind = match kind {
         SealMountKind::File => "file",
         SealMountKind::Directory => "folder",
     };
-    let (which, create) = match (&from.written, &from.key) {
+    let which = match (&from.written, &from.key) {
         (Some(path), key) => {
             let who = key.as_ref().map_or_else(
                 || "which the author wrote in the type".to_string(),
                 |key| format!("the default of {key}"),
             );
-            let relative = !(path.starts_with('/') || in_home(path));
-            (
-                format!("the {kind} {:?}, {who},", short(path)),
-                if relative {
-                    "create it in the compose folder"
-                } else {
-                    "create it"
-                },
-            )
+            format!("the {kind} {:?}, {who},", short(path))
         }
-        (None, Some(key)) => (format!("the {kind} that {key} names"), "create it"),
-        (None, None) => (format!("the {kind}"), "create it"),
-    };
-    let or_set = match &from.key {
-        Some(KeyRef::Env(_)) => {
-            format!(", or set the key in environment to a {kind} that exists")
-        }
-        Some(KeyRef::Config(_)) => {
-            format!(", or set the key in config_override to a {kind} that exists")
-        }
-        None => String::new(),
+        (None, Some(key)) => format!("the {kind} that {key} names"),
+        (None, None) => format!("the {kind}"),
     };
     let effect = shown(&from.effect);
-    format!("{effect}: {which} does not exist: {create}{or_set}")
+    let to_do = to_exist(kind, from.key.as_ref(), from.written.as_deref());
+    format!("{effect}: {which} does not exist: {to_do}")
+}
+
+/// What the operator does for a `kind` (a file or a folder) that does not exist. `written`: its
+/// path, when the author chose it. A `~` is another folder in the guest, so to make the file is no
+/// help when a key can name it.
+pub(super) fn to_exist(kind: &str, key: Option<&KeyRef>, written: Option<&str>) -> String {
+    let relative = written.is_some_and(|path| !(path.starts_with('/') || in_home(path)));
+    let create = if relative {
+        "create it in the compose folder"
+    } else {
+        "create it"
+    };
+    let set_in = match key {
+        Some(KeyRef::Env(_)) => "environment",
+        Some(KeyRef::Config(_)) => "config_override",
+        None => return create.to_string(),
+    };
+    let set = format!("set the key in {set_in} to a {kind} that exists");
+    if written.is_some_and(in_home) {
+        return set;
+    }
+    format!("{create}, or {set}")
 }
 
 /// Refuses a grant of `mounts` that aliases or reaches a protected object.

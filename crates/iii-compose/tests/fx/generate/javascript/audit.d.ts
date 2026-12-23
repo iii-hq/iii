@@ -27,7 +27,7 @@ export default function __iii_calls(client: () => Client): {
      *   read notes:Notes (from notes::get, confirmed)
      * grade: declared
      */
-    log(input: AuditLogInput): Promise<AuditLogOutput>
+    log(input: AuditLogInput): Promise<AuditLogOutput>;
     /**
      * audit::record
      *
@@ -35,7 +35,7 @@ export default function __iii_calls(client: () => Client): {
      *   write audit:AuditLog (seen)
      * grade: confirmed
      */
-    record(input: AuditRecordInput): Promise<AuditRecordOutput>
+    record(input: AuditRecordInput): Promise<AuditRecordOutput>;
     /**
      * audit::ship
      *
@@ -43,8 +43,8 @@ export default function __iii_calls(client: () => Client): {
      *   post audit:log_service.url (seen)
      * grade: confirmed
      */
-    ship(input: AuditShipInput): Promise<AuditShipOutput>
-  }
+    ship(input: AuditShipInput): Promise<AuditShipOutput>;
+  };
 }
 
 /** The client of the SDK: in a handler, the client of the handler; else the only client of the process. */

@@ -71,7 +71,7 @@ export default function __iii_calls(client: () => Client): {
      *   read notes:Notes (from notes::get, confirmed)
      * grade: confirmed
      */
-    addNote(input: OrdersAddNoteInput): Promise<OrdersAddNoteOutput>
+    addNote(input: OrdersAddNoteInput): Promise<OrdersAddNoteOutput>;
     /**
      * orders::cache-health
      *
@@ -80,7 +80,7 @@ export default function __iii_calls(client: () => Client): {
      *   write orders:HealthLog (seen)
      * grade: confirmed
      */
-    cacheHealth(input: OrdersCacheHealthInput): Promise<OrdersCacheHealthOutput>
+    cacheHealth(input: OrdersCacheHealthInput): Promise<OrdersCacheHealthOutput>;
     /**
      * orders::clear-drafts
      *
@@ -89,7 +89,7 @@ export default function __iii_calls(client: () => Client): {
      *   delete orders:Drafts (seen)
      * grade: confirmed
      */
-    clearDrafts(input: OrdersClearDraftsInput): Promise<OrdersClearDraftsOutput>
+    clearDrafts(input: OrdersClearDraftsInput): Promise<OrdersClearDraftsOutput>;
     /**
      * orders::create
      *
@@ -103,7 +103,7 @@ export default function __iii_calls(client: () => Client): {
      *   unknown state::get (from state::get, unknown)
      * grade: declared
      */
-    create(input: OrdersCreateInput): Promise<OrdersCreateOutput>
+    create(input: OrdersCreateInput): Promise<OrdersCreateOutput>;
     /**
      * orders::export
      *
@@ -112,7 +112,7 @@ export default function __iii_calls(client: () => Client): {
      *   connect orders:Sftp (seen)
      * grade: declared
      */
-    export(input: OrdersExportInput): Promise<OrdersExportOutput>
+    export(input: OrdersExportInput): Promise<OrdersExportOutput>;
     /**
      * orders::fulfil
      *
@@ -130,7 +130,7 @@ export default function __iii_calls(client: () => Client): {
      *   read stock:Stock (from stock::on-reserved, declared)
      * grade: declared
      */
-    fulfil(input: OrdersFulfilInput): Promise<OrdersFulfilOutput>
+    fulfil(input: OrdersFulfilInput): Promise<OrdersFulfilOutput>;
     /**
      * orders::get
      *
@@ -138,7 +138,7 @@ export default function __iii_calls(client: () => Client): {
      *   read orders:Orders (seen)
      * grade: declared
      */
-    get(input: OrdersGetInput): Promise<OrdersGetOutput>
+    get(input: OrdersGetInput): Promise<OrdersGetOutput>;
     /**
      * orders::notify
      *
@@ -147,14 +147,14 @@ export default function __iii_calls(client: () => Client): {
      *   connect orders:Smtp (in code)
      * grade: declared
      */
-    notify(input: OrdersNotifyInput): Promise<OrdersNotifyOutput>
+    notify(input: OrdersNotifyInput): Promise<OrdersNotifyOutput>;
     /**
      * orders::price
      *
      * effects: none
      * grade: confirmed · deterministic (stated)
      */
-    price(input: OrdersPriceInput): Promise<OrdersPriceOutput>
+    price(input: OrdersPriceInput): Promise<OrdersPriceOutput>;
     /**
      * orders::read-draft
      *
@@ -162,7 +162,7 @@ export default function __iii_calls(client: () => Client): {
      *   read orders:Drafts (ran)
      * grade: confirmed
      */
-    readDraft(input: OrdersReadDraftInput): Promise<OrdersReadDraftOutput>
+    readDraft(input: OrdersReadDraftInput): Promise<OrdersReadDraftOutput>;
     /**
      * orders::remember
      *
@@ -173,7 +173,7 @@ export default function __iii_calls(client: () => Client): {
      *   unknown state::get (from state::get, unknown)
      * grade: confirmed
      */
-    remember(input: OrdersRememberInput): Promise<OrdersRememberOutput>
+    remember(input: OrdersRememberInput): Promise<OrdersRememberOutput>;
     /**
      * orders::reserve
      *
@@ -188,7 +188,7 @@ export default function __iii_calls(client: () => Client): {
      *   read stock:Stock (from stock::on-reserved, declared)
      * grade: confirmed
      */
-    reserve(input: OrdersReserveInput): Promise<OrdersReserveOutput>
+    reserve(input: OrdersReserveInput): Promise<OrdersReserveOutput>;
     /**
      * orders::save-draft
      *
@@ -196,7 +196,7 @@ export default function __iii_calls(client: () => Client): {
      *   write orders:Drafts (seen)
      * grade: confirmed · idempotent (stated)
      */
-    saveDraft(input: OrdersSaveDraftInput): Promise<OrdersSaveDraftOutput>
+    saveDraft(input: OrdersSaveDraftInput): Promise<OrdersSaveDraftOutput>;
     /**
      * orders::ship
      *
@@ -209,7 +209,7 @@ export default function __iii_calls(client: () => Client): {
      *   unknown state::get (from state::get, unknown)
      * grade: declared
      */
-    ship(input: OrdersShipInput): Promise<OrdersShipOutput>
+    ship(input: OrdersShipInput): Promise<OrdersShipOutput>;
     /**
      * orders::summary
      *
@@ -218,7 +218,7 @@ export default function __iii_calls(client: () => Client): {
      *   read notes:Notes (from notes::get, confirmed)
      * grade: confirmed
      */
-    summary(input: OrdersSummaryInput): Promise<OrdersSummaryOutput>
+    summary(input: OrdersSummaryInput): Promise<OrdersSummaryOutput>;
     /**
      * orders::track
      *
@@ -226,8 +226,8 @@ export default function __iii_calls(client: () => Client): {
      *   get orders:ShipFast (seen)
      * grade: declared
      */
-    track(input: OrdersTrackInput): Promise<OrdersTrackOutput>
-  }
+    track(input: OrdersTrackInput): Promise<OrdersTrackOutput>;
+  };
 }
 
 /** The client of the SDK: in a handler, the client of the handler; else the only client of the process. */

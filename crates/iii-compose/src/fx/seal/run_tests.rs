@@ -713,12 +713,16 @@ async fn the_start_names_each_place_that_the_seal_leaves_out() {
     let fake = Fake::new();
     let mut start = start_with_a_place_left_out();
     start.seal.left_out_more = 3;
+    start.seal.notes.push(SealNote::NoJournal {
+        places: vec!["api:Db".into()],
+        more: 0,
+    });
     let left_out = start.seal.left_out.clone();
     let (run, lines) =
         crate::report::capture_daemon_lines(SealedRun::start(fake.clone(), start, same_package))
             .await;
     let run = run.unwrap();
-    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines.len(), 4, "{lines:?}");
     assert!(lines[0].starts_with("api: sealed run ready: "), "{lines:?}");
     assert_eq!(
         lines[1],
@@ -728,6 +732,8 @@ async fn the_start_names_each_place_that_the_seal_leaves_out() {
         lines[2],
         "api: left out of the seal: 3 more; compose::status lists 1 and counts the others"
     );
+    let of_database = "api: the seal lets the worker write an SQLite database, ";
+    assert!(lines[3].starts_with(of_database), "{lines:?}");
     assert_eq!((run.left_out(), run.left_out_more()), (left_out, 3));
     let sent = fake.payloads(WORKER_START_SEALED)[0].to_string();
     assert!(!sent.contains("6379"), "{sent}");

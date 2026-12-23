@@ -10,178 +10,178 @@ interface Client {
 export type StateBarrierInput = {
   condition_config?: {
     /** JSON pointer into the event for the value to accumulate (default: the whole event). */
-    carry?: string | null
+    carry?: string | null;
     /** A count, or the exact set of arrival keys. */
-    expect: number | string[]
+    expect: number | string[];
     /** Barrier identity. Two observers sharing an id share the barrier — that is how several predecessors feed one downstream. */
-    id: string
+    id: string;
     /** JSON pointer into the event for the arrival key (default `/key`); a pointer that resolves to nothing is an error. */
-    key_from?: string | null
-  } | null
-  event?: unknown
+    key_from?: string | null;
+  } | null;
+  event?: unknown;
 }
 /** The typed decision a condition returns. */
 export type StateBarrierOutput = {
-  decision: 'allow'
-  payload?: unknown
-  reason: string
+  decision: 'allow';
+  payload?: unknown;
+  reason: string;
 } | {
-  decision: 'skip'
-  reason: string
+  decision: 'skip';
+  reason: string;
 }
 
 /** Input for [`CLAIM_NAMESPACE_ID`]. The handler resolves the caller (see `caller_worker_id`) to its worker NAME and requires it to equal `functions_prefix`. `_caller_worker_id` is kept for 0.24 engines, which identify the caller only there, and is read only on such an engine. */
 export type StateClaimNamespaceInput = {
-  _caller_worker_id?: string | null
+  _caller_worker_id?: string | null;
   /** Must equal the calling worker's name. */
-  functions_prefix: string
+  functions_prefix: string;
   /** Storage scopes to reserve for this namespace. */
-  scopes: string[]
+  scopes: string[];
 }
 export type StateClaimNamespaceOutput = {
   /** False when the namespace already owned everything asked for. */
-  claimed: boolean
+  claimed: boolean;
   /** The accessor ids now serving this namespace. */
-  functions: string[]
+  functions: string[];
   /** Every scope this namespace owns after the call. */
-  scopes: string[]
+  scopes: string[];
 }
 
 /** Everything a function handler needs; one Arc cloned per registration. */
 export type StateCompareAndSetInput = {
   /** The value the caller believes is there. Omit to mean "expect absent" — the set-if-absent form. */
-  expected?: unknown
-  key: string
-  scope: string
-  value: unknown
+  expected?: unknown;
+  key: string;
+  scope: string;
+  value: unknown;
 }
 export type StateCompareAndSetOutput = {
   /** What is actually stored, when the swap did not happen. */
-  current?: unknown
-  swapped: boolean
+  current?: unknown;
+  swapped: boolean;
 }
 
 export type StateDeleteInput = {
   /** Identifier for the value to delete within the scope. */
-  key: string
+  key: string;
   /** Namespace that groups related keys. */
-  scope: string
+  scope: string;
 }
 /** The value that was deleted (read before delete), or null if it did not exist. */
 export type StateDeleteOutput = string | number | boolean | Record<string, unknown> | unknown[] | null
 
 export type StateGetInput = {
   /** Identifier for the value within the scope. */
-  key: string
+  key: string;
   /** Namespace that groups related keys. */
-  scope: string
+  scope: string;
 }
 /** The raw value stored at scope/key, or null if absent. */
 export type StateGetOutput = string | number | boolean | Record<string, unknown> | unknown[] | null
 
 export type StateListInput = {
   /** Namespace whose keys should be listed as a group. */
-  scope: string
+  scope: string;
 }
 /** The values in the given scope, as a JSON array (or null on the rare serialization failure). */
 export type StateListOutput = string | number | boolean | Record<string, unknown> | unknown[] | null
 
 export type StateListGroupsInput = Record<string, unknown>
 export type StateListGroupsOutput = {
-  groups: string[]
+  groups: string[];
 }
 
 export type StateListKeysInput = {
   /** Namespace whose keys should be listed as a group. */
-  scope: string
+  scope: string;
 }
 export type StateListKeysOutput = {
   /** Keys stored in the scope, in the adapter's natural order. */
-  keys: string[]
+  keys: string[];
 }
 
 export type StateOnConfigChangeInput = Record<string, unknown>
 export type StateOnConfigChangeOutput = {
-  ok: boolean
+  ok: boolean;
 }
 
 export type StateSetInput = {
   /** Identifier for the value within the scope. */
-  key: string
+  key: string;
   /** Namespace that groups related keys (e.g. `users`, `orders`). */
-  scope: string
+  scope: string;
   /** Arbitrary JSON value to store. Replaces any existing value at `scope`/`key`. */
-  value: unknown
+  value: unknown;
 }
 /** Result of a stream set operation. */
 export type StateSetOutput = {
   /** The value after the update */
-  new_value: unknown
+  new_value: unknown;
   /** Previous value (if it existed). */
-  old_value?: unknown
+  old_value?: unknown;
 }
 
 /** Input of the content function: the console asks for one asset by path. */
 export type StateUiContentInput = {
   /** The asset path from the observer's args (e.g. `state/page.js`). */
-  path: string
+  path: string;
 }
 /** Output of the content function. */
 export type StateUiContentOutput = {
   /** The asset source, verbatim. */
-  content: string
+  content: string;
   /** MIME type the console should serve the asset with. */
-  content_type: string
+  content_type: string;
 }
 
 export type StateUpdateInput = {
   /** Identifier for the value to update within the scope. */
-  key: string
+  key: string;
   /** Ordered list of update operations applied atomically to the existing value. */
   ops: ({
-    path: string
-    type: 'set'
-    value?: unknown
+    path: string;
+    type: 'set';
+    value?: unknown;
   } | {
-    path?: string | string[] | null
-    type: 'merge'
-    value: unknown
+    path?: string | string[] | null;
+    type: 'merge';
+    value: unknown;
   } | {
-    by: number
-    path: string
-    type: 'increment'
+    by: number;
+    path: string;
+    type: 'increment';
   } | {
-    by: number
-    path: string
-    type: 'decrement'
+    by: number;
+    path: string;
+    type: 'decrement';
   } | {
-    path?: string | string[] | null
-    type: 'append'
-    value: unknown
+    path?: string | string[] | null;
+    type: 'append';
+    value: unknown;
   } | {
-    path: string
-    type: 'remove'
-  })[]
+    path: string;
+    type: 'remove';
+  })[];
   /** Namespace that groups related keys. */
-  scope: string
+  scope: string;
 }
 /** Result of an atomic update operation */
 export type StateUpdateOutput = {
   /** Errors encountered while applying ops. Successfully applied ops are still reflected in `new_value`. Field is omitted from JSON when empty for backward compatibility. */
   errors?: {
     /** Stable error code, e.g. `"merge.path.too_deep"`. */
-    code: string
+    code: string;
     /** Optional documentation URL for this error class. */
-    doc_url?: string | null
+    doc_url?: string | null;
     /** Human-readable description with concrete numbers when applicable. */
-    message: string
+    message: string;
     /** Index of the offending op within the original `ops` array. */
-    op_index: number
-  }[]
+    op_index: number;
+  }[];
   /** The value after the update */
-  new_value: unknown
+  new_value: unknown;
   /** Previous value (if it existed). */
-  old_value?: unknown
+  old_value?: unknown;
 }
 
 /** The calls of `state`, with the client that `client` gives at each call. */
@@ -195,7 +195,7 @@ export default function __iii_calls(client: () => Client): {
      *   read state:Entry (ran)
      * grade: declared
      */
-    barrier(input: StateBarrierInput): Promise<StateBarrierOutput>
+    barrier(input: StateBarrierInput): Promise<StateBarrierOutput>;
     /**
      * Reserve a private state namespace for the calling worker (its own worker name only): its scopes leave public state::* and state::on-changed, and `<prefix>::state::{get, list, compare-and-set}` accessors are registered. Idempotent.
      *
@@ -206,7 +206,7 @@ export default function __iii_calls(client: () => Client): {
      *   call engine::workers::list (in code)
      * grade: declared · idempotent (stated)
      */
-    claimNamespace(input: StateClaimNamespaceInput): Promise<StateClaimNamespaceOutput>
+    claimNamespace(input: StateClaimNamespaceInput): Promise<StateClaimNamespaceOutput>;
     /**
      * Atomically set a value only if it currently equals `expected` (omit `expected` to mean 'only if absent'). Returns { swapped, current }; on a miss `current` is the stored value, so the caller can recompute and retry.
      *
@@ -216,7 +216,7 @@ export default function __iii_calls(client: () => Client): {
      *   call state::on-changed (in code)
      * grade: declared · idempotent (stated)
      */
-    compareAndSet(input: StateCompareAndSetInput): Promise<StateCompareAndSetOutput>
+    compareAndSet(input: StateCompareAndSetInput): Promise<StateCompareAndSetOutput>;
     /**
      * Delete the value stored at a key in a state scope
      *
@@ -227,7 +227,7 @@ export default function __iii_calls(client: () => Client): {
      *   call state::on-changed (in code)
      * grade: declared · commutative, idempotent (stated)
      */
-    delete(input: StateDeleteInput): Promise<StateDeleteOutput>
+    delete(input: StateDeleteInput): Promise<StateDeleteOutput>;
     /**
      * Read the value stored at a key in a state scope
      *
@@ -235,7 +235,7 @@ export default function __iii_calls(client: () => Client): {
      *   read state:Entry (ran)
      * grade: declared · commutative, idempotent (stated)
      */
-    get(input: StateGetInput): Promise<StateGetOutput>
+    get(input: StateGetInput): Promise<StateGetOutput>;
     /**
      * List every value stored in a state scope
      *
@@ -243,7 +243,7 @@ export default function __iii_calls(client: () => Client): {
      *   read state:Entry (ran)
      * grade: declared · commutative, idempotent (stated)
      */
-    list(input: StateListInput): Promise<StateListOutput>
+    list(input: StateListInput): Promise<StateListOutput>;
     /**
      * List all state scopes (groups) that hold values
      *
@@ -251,7 +251,7 @@ export default function __iii_calls(client: () => Client): {
      *   read state:Entry (ran)
      * grade: declared · commutative, idempotent (stated)
      */
-    listGroups(input: StateListGroupsInput): Promise<StateListGroupsOutput>
+    listGroups(input: StateListGroupsInput): Promise<StateListGroupsOutput>;
     /**
      * List the keys stored in a state scope
      *
@@ -259,7 +259,7 @@ export default function __iii_calls(client: () => Client): {
      *   read state:Entry (ran)
      * grade: declared · commutative, idempotent (stated)
      */
-    listKeys(input: StateListKeysInput): Promise<StateListKeysOutput>
+    listKeys(input: StateListKeysInput): Promise<StateListKeysOutput>;
     /**
      * Internal: reload state configuration from the authoritative store on change.
      *
@@ -269,7 +269,7 @@ export default function __iii_calls(client: () => Client): {
      *   call configuration::get (in code)
      * grade: declared
      */
-    onConfigChange(input: StateOnConfigChangeInput): Promise<StateOnConfigChangeOutput>
+    onConfigChange(input: StateOnConfigChangeInput): Promise<StateOnConfigChangeOutput>;
     /**
      * Store or write a value at a key in a state scope; it persists across sessions
      *
@@ -279,14 +279,14 @@ export default function __iii_calls(client: () => Client): {
      *   call state::on-changed (in code)
      * grade: declared · idempotent (stated)
      */
-    set(input: StateSetInput): Promise<StateSetOutput>
+    set(input: StateSetInput): Promise<StateSetOutput>;
     /**
      * Serve the state worker's injected console UI assets (the target of its ade::ui::asset observers; the console calls it through each asset's observer with {path}).
      *
      * effects: none
      * grade: unknown
      */
-    uiContent(input: StateUiContentInput): Promise<StateUiContentOutput>
+    uiContent(input: StateUiContentInput): Promise<StateUiContentOutput>;
     /**
      * Update part of a stored value: set, merge, increment, append or remove fields
      *
@@ -296,8 +296,8 @@ export default function __iii_calls(client: () => Client): {
      *   call state::on-changed (in code)
      * grade: declared
      */
-    update(input: StateUpdateInput): Promise<StateUpdateOutput>
-  }
+    update(input: StateUpdateInput): Promise<StateUpdateOutput>;
+  };
 }
 
 /** The client of the SDK: in a handler, the client of the handler; else the only client of the process. */

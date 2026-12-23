@@ -25,11 +25,13 @@ bulk-importer:
 ## Import a CSV from a stream
 
 The `bulk-importer` worker exposes one function that receives the CSV as an `InputStream`, reads it
-line by line, and calls `link::create` from the `link` worker for each row. Create
+line by line, and calls `link::create` from the `link` worker for each row. The name `importCsv`
+does not make the id `bulk-importer::import_csv`, so `fn` takes it as `function_id`. The call of
+`link::create` stays `worker.call`: the project has no library for `link`. Create
 `bulk-importer/src/index.ts`:
 
 ```typescript bulk-importer/src/index.ts
-import { registerWorker, type InputStream } from "iii-sdk";
+import { fn, registerWorker, type InputStream } from "iii-sdk";
 import { Logger } from "@iii-dev/helpers/observability";
 
 const worker = registerWorker(process.env.III_URL ?? "ws://localhost:49134", {
@@ -37,7 +39,7 @@ const worker = registerWorker(process.env.III_URL ?? "ws://localhost:49134", {
 });
 const logger = new Logger();
 
-worker.registerFunction("bulk-importer::import_csv", async (input: { csv: InputStream }) => {
+async function importCsv(input: { csv: InputStream }) {
   let imported = 0;
   let skipped = 0;
   let header = true;
@@ -71,7 +73,9 @@ worker.registerFunction("bulk-importer::import_csv", async (input: { csv: InputS
   }
   logger.info("bulk import complete", { imported, skipped });
   return { imported, skipped };
-});
+}
+
+fn(importCsv, { function_id: "bulk-importer::import_csv" });
 
 logger.info("bulk-importer ready");
 ```

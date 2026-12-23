@@ -16,13 +16,23 @@ call; see [Using iii / Functions](../using-iii/functions).
 
 ## Register a function
 
-Inside the worker, register the function with the SDK. The `id` is what callers and observers use as
-a `function_id`.
+Write the handler as a named function at module level, and define it with `fn` (`@fn` in Python,
+`#[iii_sdk::function]` in Rust, `iii.Fn` in Go). The id is the `name` in the worker's
+`iii.worker.yaml`, `::`, and the name of the handler. With this manifest, the handler `add` is the
+function `math::add`:
+
+```yaml iii.worker.yaml
+iii: v1
+name: math
+```
+
+The client registers each function that the worker defined. The id is what callers and observers use
+as a `function_id`.
 
 <Note>
   A function that is an observer's target receives what the observed function's documentation
-  describes. For example, a target of `cron::on-tick` receives the tick as its payload's `input`, and
-  a target of `http::on-request` receives an HTTP request with `body`, `headers`, and other
+  describes. For example, a target of `cron::on-tick` receives the tick as its payload's `input`,
+  and a target of `http::on-request` receives an HTTP request with `body`, `headers`, and other
   properties. Each worker's page at [workers.iii.dev](https://workers.iii.dev/) lists its functions,
   their input, and their `args`.
 </Note>
@@ -30,15 +40,17 @@ a `function_id`.
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
-    import { registerWorker } from "iii-sdk";
+    import { fn, registerWorker } from "iii-sdk";
+
+    async function add(payload: { a: number; b: number }) {
+      return { c: payload.a + payload.b };
+    }
+
+    fn(add);
 
     const url = process.env.III_URL;
     if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, { namespace: "orders" });
-
-    worker.registerFunction("math::add", async (payload: { a: number; b: number }) => {
-      return { c: payload.a + payload.b };
-    });
+    const worker = registerWorker(url);
     ```
 
   </Tab>
@@ -46,25 +58,28 @@ a `function_id`.
     ```python
     import os
 
-    from iii import InitOptions, register_worker
+    from iii import InitOptions, fn, register_worker
+
+    @fn
+    def add(payload: dict) -> dict:
+        return {"c": payload["a"] + payload["b"]}
 
     worker = register_worker(
         os.environ["III_URL"],
-        InitOptions(worker_name="math-worker", namespace="orders"),
+        InitOptions(worker_name="math"),
     )
-
-    def add_handler(payload: dict) -> dict:
-        return {"c": payload["a"] + payload["b"]}
-
-    worker.register_function("math::add", add_handler)
     ```
 
   </Tab>
   <Tab title="Rust">
+    Add the crates of the example: `cargo add schemars@0.8 serde_json` and
+    `cargo add serde --features derive`.
+
     ```rust
-    use iii_sdk::{register_worker, InitOptions, RegisterFunction};
+    use iii_sdk::{register_worker, Error, InitOptions};
     use schemars::JsonSchema;
     use serde::Deserialize;
+    use serde_json::{json, Value};
 
     #[derive(Deserialize, JsonSchema)]
     struct AddInput {
@@ -72,22 +87,22 @@ a `function_id`.
         b: f64,
     }
 
+    #[iii_sdk::function]
+    fn add(input: AddInput) -> Result<Value, Error> {
+        Ok(json!({ "c": input.a + input.b }))
+    }
+
     fn main() {
         let url = std::env::var("III_URL").expect("III_URL must be set");
         let worker = register_worker(
             &url,
-            InitOptions {
-                namespace: Some("orders".into()),
-                ..Default::default()
-            },
+            InitOptions::default(),
         );
 
-        worker.register_function(
-            "math::add",
-            RegisterFunction::new(|input: AddInput| {
-                Ok(serde_json::json!({ "c": input.a + input.b }))
-            }),
-        );
+        // the connection runs on a thread of its own: park so the process stays up
+        loop {
+            std::thread::park();
+        }
     }
     ```
 
@@ -98,34 +113,56 @@ a `function_id`.
 
     import (
     	"context"
-    	"encoding/json"
-    	"log"
     	"os"
+    	"os/signal"
 
     	iii "github.com/iii-hq/iii/sdk/packages/go/iii"
     )
 
-    func main() {
-    	client := iii.RegisterWorker(os.Getenv("III_URL"), iii.WithNamespace("orders"))
+    type AddInput struct {
+    	A float64 `json:"a"`
+    	B float64 `json:"b"`
+    }
 
-    	_, err := client.RegisterFunction("math::add", func(ctx context.Context, data json.RawMessage) (any, error) {
-    		var payload struct {
-    			A float64 `json:"a"`
-    			B float64 `json:"b"`
-    		}
-    		if err := json.Unmarshal(data, &payload); err != nil {
-    			return nil, err
-    		}
-    		return map[string]float64{"c": payload.A + payload.B}, nil
-    	})
-    	if err != nil {
-    		log.Fatal(err)
-    	}
+    func add(ctx context.Context, input AddInput) (map[string]float64, error) {
+    	return map[string]float64{"c": input.A + input.B}, nil
+    }
+
+    var _ = iii.Fn(add)
+
+    func main() {
+    	client := iii.RegisterWorker(os.Getenv("III_URL"))
+    	defer client.Close()
+
+    	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+    	defer stop()
+    	<-ctx.Done()
     }
     ```
 
   </Tab>
 </Tabs>
+
+The next examples show the definition only. The client stays the same.
+
+Give the id as `function_id` (`FunctionID` in Go) when the two names do not make it: `math::add-all`
+has a `-`, and `orders::add` does not start with the name of this worker. See
+[Define functions with fn](../how-to/define-functions-with-fn).
+
+<Info title="fn or registerFunction">
+  `registerFunction` on the client (`register_function` in Python and Rust,
+  `iii.RegisterFunctionTyped` in Go) registers a function in the same way as `fn`, and takes the id
+  and the handler. In Go, `client.RegisterFunction` takes a handler of raw JSON and infers no
+  schemas. In Python, `register_function` gives the handler the payload as it is, not as a Pydantic
+  model. Use it when:
+
+- the id or the handler depends on data that the worker reads when it runs
+- only one of the clients of the process registers the function
+- the worker [unregisters the function](#unregister-a-function) while it runs
+- the function is an [HTTP endpoint](#http-invoked-functions)
+- the worker runs in a browser: the browser SDK does not have `fn`
+
+</Info>
 
 ## Attach request and response schemas
 
@@ -143,48 +180,32 @@ the function. The schemas are stored with the function and surface in the iii co
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
-    import { registerWorker } from "iii-sdk";
+    import { fn } from "iii-sdk";
 
-    const url = process.env.III_URL;
-    if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, { namespace: "orders" });
+    async function add(payload: { a: number; b: number }) {
+      return { c: payload.a + payload.b };
+    }
 
-    worker.registerFunction(
-      "math::add",
-      async (payload: { a: number; b: number }) => ({ c: payload.a + payload.b }),
-      {
-        request_format: {
-          type: "object",
-          properties: { a: { type: "number" }, b: { type: "number" } },
-          required: ["a", "b"],
-        },
-        response_format: {
-          type: "object",
-          properties: { c: { type: "number" } },
-          required: ["c"],
-        },
+    fn(add, {
+      request_format: {
+        type: "object",
+        properties: { a: { type: "number" }, b: { type: "number" } },
+        required: ["a", "b"],
       },
-    );
+      response_format: {
+        type: "object",
+        properties: { c: { type: "number" } },
+        required: ["c"],
+      },
+    });
     ```
 
   </Tab>
   <Tab title="Python">
     ```python
-    import os
+    from iii import fn
 
-    from iii import InitOptions, register_worker
-
-    worker = register_worker(
-        os.environ["III_URL"],
-        InitOptions(worker_name="math-worker", namespace="orders"),
-    )
-
-    def add_handler(payload: dict) -> dict:
-        return {"c": payload["a"] + payload["b"]}
-
-    worker.register_function(
-        "math::add",
-        add_handler,
+    @fn(
         request_format={
             "type": "object",
             "properties": {"a": {"type": "number"}, "b": {"type": "number"}},
@@ -196,12 +217,14 @@ the function. The schemas are stored with the function and surface in the iii co
             "required": ["c"],
         },
     )
+    def add(payload: dict) -> dict:
+        return {"c": payload["a"] + payload["b"]}
     ```
 
   </Tab>
   <Tab title="Rust">
     ```rust
-    use iii_sdk::{register_worker, InitOptions, RegisterFunction};
+    use iii_sdk::Error;
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
 
@@ -216,25 +239,12 @@ the function. The schemas are stored with the function and surface in the iii co
         c: f64,
     }
 
-    fn main() {
-        let url = std::env::var("III_URL").expect("III_URL must be set");
-        let worker = register_worker(
-            &url,
-            InitOptions {
-                namespace: Some("orders".into()),
-                ..Default::default()
-            },
-        );
-
-        // The closure's input and output types give the schemas: schemars derives
-        // `request_format` from `AddInput` and `response_format` from `AddOutput`.
-        // No builder methods are needed.
-        worker.register_function(
-            "math::add",
-            RegisterFunction::new(|input: AddInput| -> Result<AddOutput, iii_sdk::Error> {
-                Ok(AddOutput { c: input.a + input.b })
-            }),
-        );
+    // The handler's input and output types give the schemas: schemars derives
+    // `request_format` from `AddInput` and `response_format` from `AddOutput`.
+    // No options are needed.
+    #[iii_sdk::function]
+    fn add(input: AddInput) -> Result<AddOutput, Error> {
+        Ok(AddOutput { c: input.a + input.b })
     }
     ```
 
@@ -245,8 +255,6 @@ the function. The schemas are stored with the function and surface in the iii co
 
     import (
     	"context"
-    	"log"
-    	"os"
 
     	iii "github.com/iii-hq/iii/sdk/packages/go/iii"
     )
@@ -260,17 +268,13 @@ the function. The schemas are stored with the function and surface in the iii co
     	C float64 `json:"c" jsonschema:"required"`
     }
 
-    func main() {
-    	client := iii.RegisterWorker(os.Getenv("III_URL"), iii.WithNamespace("orders"))
-
-    	// The schemas are reflected from AddInput and AddOutput at registration;
-    	// shape them with `json` and `jsonschema` struct tags.
-    	if _, err := iii.RegisterFunctionTyped(client, "math::add", func(ctx context.Context, input AddInput) (AddOutput, error) {
-    		return AddOutput{C: input.A + input.B}, nil
-    	}); err != nil {
-    		log.Fatal(err)
-    	}
+    func add(ctx context.Context, input AddInput) (AddOutput, error) {
+    	return AddOutput{C: input.A + input.B}, nil
     }
+
+    // The schemas are reflected from AddInput and AddOutput; shape them with
+    // `json` and `jsonschema` struct tags.
+    var _ = iii.Fn(add)
     ```
 
   </Tab>
@@ -297,48 +301,32 @@ you gate access on the fields you define.
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
-    import { registerWorker } from "iii-sdk";
+    import { fn } from "iii-sdk";
 
-    const url = process.env.III_URL;
-    if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, { namespace: "orders" });
+    async function add(payload: { a: number; b: number }) {
+      return { c: payload.a + payload.b };
+    }
 
-    worker.registerFunction(
-      "math::add",
-      async (payload: { a: number; b: number }) => ({ c: payload.a + payload.b }),
-      { metadata: { owner: "math-team", public: true } },
-    );
+    fn(add, { metadata: { owner: "math-team", public: true } });
     ```
 
   </Tab>
   <Tab title="Python">
     ```python
-    import os
+    from iii import fn
 
-    from iii import InitOptions, register_worker
-
-    worker = register_worker(
-        os.environ["III_URL"],
-        InitOptions(worker_name="math-worker", namespace="orders"),
-    )
-
-    def add_handler(payload: dict) -> dict:
+    @fn(metadata={"owner": "math-team", "public": True})
+    def add(payload: dict) -> dict:
         return {"c": payload["a"] + payload["b"]}
-
-    worker.register_function(
-        "math::add",
-        add_handler,
-        metadata={"owner": "math-team", "public": True},
-    )
     ```
 
   </Tab>
   <Tab title="Rust">
     ```rust
-    use iii_sdk::{register_worker, InitOptions, RegisterFunction};
+    use iii_sdk::Error;
     use schemars::JsonSchema;
     use serde::Deserialize;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     #[derive(Deserialize, JsonSchema)]
     struct AddInput {
@@ -346,23 +334,9 @@ you gate access on the fields you define.
         b: f64,
     }
 
-    fn main() {
-        let url = std::env::var("III_URL").expect("III_URL must be set");
-        let worker = register_worker(
-            &url,
-            InitOptions {
-                namespace: Some("orders".into()),
-                ..Default::default()
-            },
-        );
-
-        worker.register_function(
-            "math::add",
-            RegisterFunction::new(|input: AddInput| {
-                Ok(json!({ "c": input.a + input.b }))
-            })
-            .metadata(json!({ "owner": "math-team", "public": true })),
-        );
+    #[iii_sdk::function(metadata = json!({ "owner": "math-team", "public": true }))]
+    fn add(input: AddInput) -> Result<Value, Error> {
+        Ok(json!({ "c": input.a + input.b }))
     }
     ```
 
@@ -374,31 +348,22 @@ you gate access on the fields you define.
     import (
     	"context"
     	"encoding/json"
-    	"log"
-    	"os"
 
     	iii "github.com/iii-hq/iii/sdk/packages/go/iii"
     )
 
-    func main() {
-    	client := iii.RegisterWorker(os.Getenv("III_URL"), iii.WithNamespace("orders"))
-
-    	_, err := client.RegisterFunction("math::add", func(ctx context.Context, data json.RawMessage) (any, error) {
-    		var payload struct {
-    			A float64 `json:"a"`
-    			B float64 `json:"b"`
-    		}
-    		if err := json.Unmarshal(data, &payload); err != nil {
-    			return nil, err
-    		}
-    		return map[string]float64{"c": payload.A + payload.B}, nil
-    	}, iii.RegisterFunctionOptions{
-    		Metadata: json.RawMessage(`{"owner":"math-team","public":true}`),
-    	})
-    	if err != nil {
-    		log.Fatal(err)
-    	}
+    type AddInput struct {
+    	A float64 `json:"a"`
+    	B float64 `json:"b"`
     }
+
+    func add(ctx context.Context, input AddInput) (map[string]float64, error) {
+    	return map[string]float64{"c": input.A + input.B}, nil
+    }
+
+    var _ = iii.Fn(add, iii.RegisterFunctionOptions{
+    	Metadata: json.RawMessage(`{"owner":"math-team","public":true}`),
+    })
     ```
 
   </Tab>
@@ -417,69 +382,42 @@ whether it runs in the same worker or goes through the engine.
 <Tabs>
   <Tab title="Node / TypeScript">
     ```typescript
-    import { registerWorker } from "iii-sdk";
-
-    const url = process.env.III_URL;
-    if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, { namespace: "orders" });
+    import { fn } from "iii-sdk";
 
     // The second argument is `undefined` when the call carries no metadata.
-    worker.registerFunction(
-      "math::add",
-      async (payload: { a: number; b: number }, metadata) => ({
-        c: payload.a + payload.b,
-        metadata,
-      }),
-    );
+    async function add(payload: { a: number; b: number }, metadata?: unknown) {
+      return { c: payload.a + payload.b, metadata };
+    }
+
+    fn(add);
     ```
 
   </Tab>
   <Tab title="Python">
     ```python
-    import os
-
-    from iii import InitOptions, register_worker
-
-    worker = register_worker(
-        os.environ["III_URL"],
-        InitOptions(worker_name="math-worker", namespace="orders"),
-    )
+    from iii import fn
 
     # Metadata reaches a handler only when it declares a parameter named `metadata`
     # (positional or keyword-only); other signatures are called as before. The
     # parameter is `None` when the call carries no metadata.
-    def add_handler(payload: dict, metadata=None) -> dict:
+    @fn
+    def add(payload: dict, metadata=None) -> dict:
         return {"c": payload["a"] + payload["b"], "metadata": metadata}
-
-    worker.register_function("math::add", add_handler)
     ```
 
   </Tab>
   <Tab title="Rust">
     ```rust
-    use iii_sdk::{register_worker, InitOptions, RegisterFunction};
+    use iii_sdk::Error;
     use serde_json::{json, Value};
 
-    fn main() {
-        let url = std::env::var("III_URL").expect("III_URL must be set");
-        let worker = register_worker(
-            &url,
-            InitOptions {
-                namespace: Some("orders".into()),
-                ..Default::default()
-            },
-        );
-
-        // A two-argument closure receives the metadata as `Option<Value>`;
-        // one-argument closures keep working unchanged.
-        worker.register_function(
-            "math::add",
-            RegisterFunction::new_async(|input: Value, metadata: Option<Value>| async move {
-                let a = input["a"].as_f64().unwrap_or(0.0);
-                let b = input["b"].as_f64().unwrap_or(0.0);
-                Ok(json!({ "c": a + b, "metadata": metadata }))
-            }),
-        );
+    // The second argument receives the metadata as `Option<Value>`; a function
+    // with one argument does not receive it.
+    #[iii_sdk::function]
+    async fn add(input: Value, metadata: Option<Value>) -> Result<Value, Error> {
+        let a = input["a"].as_f64().unwrap_or(0.0);
+        let b = input["b"].as_f64().unwrap_or(0.0);
+        Ok(json!({ "c": a + b, "metadata": metadata }))
     }
     ```
 
@@ -490,32 +428,22 @@ whether it runs in the same worker or goes through the engine.
 
     import (
     	"context"
-    	"encoding/json"
-    	"log"
-    	"os"
 
     	iii "github.com/iii-hq/iii/sdk/packages/go/iii"
     )
 
-    func main() {
-    	client := iii.RegisterWorker(os.Getenv("III_URL"), iii.WithNamespace("orders"))
-
-    	// MetadataFromContext reports false when the call carries none.
-    	_, err := client.RegisterFunction("math::add", func(ctx context.Context, data json.RawMessage) (any, error) {
-    		var payload struct {
-    			A float64 `json:"a"`
-    			B float64 `json:"b"`
-    		}
-    		if err := json.Unmarshal(data, &payload); err != nil {
-    			return nil, err
-    		}
-    		metadata, _ := iii.MetadataFromContext(ctx)
-    		return map[string]any{"c": payload.A + payload.B, "metadata": metadata}, nil
-    	})
-    	if err != nil {
-    		log.Fatal(err)
-    	}
+    type AddInput struct {
+    	A float64 `json:"a"`
+    	B float64 `json:"b"`
     }
+
+    // MetadataFromContext reports false when the call carries none.
+    func add(ctx context.Context, input AddInput) (map[string]any, error) {
+    	metadata, _ := iii.MetadataFromContext(ctx)
+    	return map[string]any{"c": input.A + input.B, "metadata": metadata}, nil
+    }
+
+    var _ = iii.Fn(add)
     ```
 
   </Tab>
@@ -537,7 +465,8 @@ whether it runs in the same worker or goes through the engine.
 
 A worker can register a function that the engine invokes over HTTP. The registration carries an
 `HttpInvocationConfig` instead of a handler: the engine makes the HTTP call whenever the function is
-invoked, and the worker declares only the endpoint.
+invoked, and the worker declares only the endpoint. `fn` takes a handler only, so the registration
+is a `registerFunction` call.
 
 This is the mechanism that surfaces an existing API gateway, webhook, serverless platform (Lambda,
 Azure Functions, Google Cloud Functions), or third-party API as a regular iii function.
@@ -553,7 +482,7 @@ security controls.
 
     const url = process.env.III_URL;
     if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, { namespace: "orders" });
+    const worker = registerWorker(url);
 
     worker.registerFunction(
       "math::multiply",
@@ -578,7 +507,7 @@ security controls.
 
     worker = register_worker(
         os.environ["III_URL"],
-        InitOptions(worker_name="math-worker", namespace="orders"),
+        InitOptions(worker_name="math"),
     )
 
     worker.register_function(
@@ -605,10 +534,7 @@ security controls.
         let url = std::env::var("III_URL").expect("III_URL must be set");
         let worker = register_worker(
             &url,
-            InitOptions {
-                namespace: Some("orders".into()),
-                ..Default::default()
-            },
+            InitOptions::default(),
         );
 
         let mut headers = HashMap::new();
@@ -644,7 +570,7 @@ security controls.
     )
 
     func main() {
-    	client := iii.RegisterWorker(os.Getenv("III_URL"), iii.WithNamespace("orders"))
+    	client := iii.RegisterWorker(os.Getenv("III_URL"))
 
     	timeoutMs := uint64(5000)
     	_, err := client.RegisterHTTPFunction(
@@ -718,8 +644,9 @@ See [Observable functions](./observable-functions) for the hooks that run around
 ## Unregister a function
 
 `registerFunction` returns a handle with an `unregister()` method that removes the function from the
-engine at runtime. When the worker disconnects, all of its functions are removed automatically and
-pending invocations error out.
+engine at runtime. `fn` returns the handle in Node only, so the examples use `registerFunction`.
+When the worker disconnects, all of its functions are removed automatically and pending invocations
+error out.
 
 <Tabs>
   <Tab title="Node / TypeScript">
@@ -728,7 +655,7 @@ pending invocations error out.
 
     const url = process.env.III_URL;
     if (!url) throw new Error("III_URL must be set");
-    const worker = registerWorker(url, { namespace: "orders" });
+    const worker = registerWorker(url);
 
     const add = worker.registerFunction("math::add", async (payload: { a: number; b: number }) => {
       return { c: payload.a + payload.b };
@@ -746,7 +673,7 @@ pending invocations error out.
 
     worker = register_worker(
         os.environ["III_URL"],
-        InitOptions(worker_name="math-worker", namespace="orders"),
+        InitOptions(worker_name="math"),
     )
 
     def add_handler(payload: dict) -> dict:
@@ -774,10 +701,7 @@ pending invocations error out.
         let url = std::env::var("III_URL").expect("III_URL must be set");
         let worker = register_worker(
             &url,
-            InitOptions {
-                namespace: Some("orders".into()),
-                ..Default::default()
-            },
+            InitOptions::default(),
         );
 
         let add = worker.register_function(
@@ -806,7 +730,7 @@ pending invocations error out.
     )
 
     func main() {
-    	client := iii.RegisterWorker(os.Getenv("III_URL"), iii.WithNamespace("orders"))
+    	client := iii.RegisterWorker(os.Getenv("III_URL"))
 
     	add, err := client.RegisterFunction("math::add", func(ctx context.Context, data json.RawMessage) (any, error) {
     		var payload struct {

@@ -171,6 +171,15 @@ impl<'a> Values<'a> {
         Ok(path.map(|path| (path, origin)))
     }
 
+    /// Whether the value of a file or a folder is the URL of a server: it gives data no place there.
+    /// A database in memory is a place that the operator can choose.
+    pub fn is_server(&self, source: &Source<String>) -> bool {
+        let is_server = |value: &str| {
+            places::path_in(value) == Ok(None) && places::address_in(value, None) != Ok(None)
+        };
+        self.get(source).is_ok_and(|(value, _)| is_server(&value))
+    }
+
     /// The value of `key`, else `default`, and whether it is the default. An env name that
     /// compose reserves is refused: compose sets it, so neither the user env nor the default
     /// gives its value.
