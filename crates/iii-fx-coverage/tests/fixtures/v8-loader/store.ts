@@ -30,3 +30,24 @@ export const each = (notes: Note[]) =>
   notes.forEach((note) =>
     quiet(note),
   )
+
+function listed(note: Note): void { quiet(note) }
+const named = [
+  function one(note: Note) { quiet(note) },
+]
+export { listed, named }
+
+export function pick(kind: string): number {
+  let n = 0
+  switch (kind) {
+    case 'a':
+      n = 1
+      break
+    case 'b':
+      n = 2
+      break
+    default:
+      n = 3
+  }
+  return n
+}

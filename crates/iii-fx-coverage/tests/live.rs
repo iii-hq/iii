@@ -1455,7 +1455,8 @@ fn numbers(rows: &[(u32, String)]) -> Vec<u32> {
 }
 
 /// Each loader gives V8 another text than the one of the file, with a source
-/// map. The lines of the types are no lines that ran.
+/// map. The lines of the types are no lines that ran, and they do not make a
+/// function that ran one with a line that did not run.
 #[test]
 #[ignore = "needs node on PATH"]
 fn v8_summary_reads_the_text_of_a_loader_by_its_map() {
@@ -1463,19 +1464,24 @@ fn v8_summary_reads_the_text_of_a_loader_by_its_map() {
         let (run, file, text) = loader_run("v8-loader");
         let (snapshot, notes) = v8_next(&run, &loader_report(loader, &file, &text));
         assert!(notes.is_empty(), "{loader}: {notes:?}");
-        let last = &snapshot.last["store.ts"];
-        for ran in [8, 9, 12, 22, 23, 24, 29, 30] {
-            assert!(last.contains(&ran), "{loader}: {ran} of {last:?}");
-        }
-        for not in [3, 4, 5, 10, 16, 17, 19, 20, 31] {
-            assert!(!last.contains(&not), "{loader}: {not} of {last:?}");
-        }
+        // From the first function on: `always` (15 to 25) ran in full. Lines 27,
+        // 30: a function on the line did not run.
+        let last = snapshot.last["store.ts"].iter().copied();
+        let last: Vec<u32> = last.filter(|n| *n > 7 && ![18, 38].contains(n)).collect();
+        assert_eq!(
+            last,
+            [
+                8, 9, 12, 15, 22, 23, 24, 27, 29, 30, 35, 40, 41, 42, 43, 44, 45, 52
+            ],
+            "{loader}"
+        );
         let total = &snapshot.total["store.ts"];
-        // `save` keeps line 10, `each` keeps line 31, and `always` has no line.
-        let not_run = numbers(&total.not_run);
-        let functions: Vec<u32> = not_run.into_iter().filter(|n| *n > 7).collect();
-        assert_eq!(functions, [10, 31], "{loader}");
-        assert!(numbers(&total.partly).contains(&27), "{loader}: {total:?}");
+        let after = |rows| numbers(rows).into_iter().filter(|n| *n > 7).collect();
+        let (partly, not_run): (Vec<u32>, Vec<u32>) = (after(&total.partly), after(&total.not_run));
+        assert_eq!(partly, [9, 27, 30], "{loader}");
+        // `quiet(note),` in an arrow, a function on one line, one in a list,
+        // and the cases of a `switch`.
+        assert_eq!(not_run, [10, 31, 34, 36, 46, 47, 48, 49, 50], "{loader}");
     }
 }
 
@@ -1494,11 +1500,18 @@ fn v8_summary_has_no_line_of_a_text_that_it_does_not_know() {
         let data = &mut report["source-map-cache"][url]["data"];
         data.as_object_mut().unwrap().remove("sourcesContent");
     };
+    // A map ends a line at this character, and the check does not.
+    let separator = |report: &mut serde_json::Value, url: &str| {
+        let text = "// \u{2028}\n".to_string() + &fs::read_to_string(&url[7..]).unwrap();
+        fs::write(&url[7..], &text).unwrap();
+        report["source-map-cache"][url]["data"]["sourcesContent"][0] = text.into();
+    };
     type Change<'a> = &'a dyn Fn(&mut serde_json::Value, &str);
     for (name, change) in [
         ("none", &none as Change),
         ("other", &other),
         ("missing", &missing),
+        ("separator", &separator),
     ] {
         let (run, file, text) = loader_run("v8-no-map");
         let mut report = loader_report("tsx", &file, &text);

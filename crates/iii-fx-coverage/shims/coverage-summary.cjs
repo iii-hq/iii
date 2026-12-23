@@ -141,12 +141,11 @@ function lines(text, counts) {
   return out
 }
 
-// The lines of a file whose text a loader changed, by its map. The proof that a
-// line ran is a character of the V8 text at a place of that line, not the text
-// after it. The place must be code, each copy of it ran, and it comes after the
-// place before it: a map can put the end of a call on its line, and esbuild
-// goes back to the name of a function when it sets that name. A line ran in full
-// when the text up to each next place ran too.
+// The lines of a file whose text a loader changed, by its map. A line ran when a
+// place of it ran: all the V8 text up to the next place, for each copy of the
+// place (esbuild has the name of a function a second time where it sets that
+// name, and repeats a place on the white space of a new line). A place where the
+// line only closes code, or after its end, proves nothing.
 //
 // A line with no such place (a type) is never a line that ran. It did not run
 // when a character of the V8 text between the places around it did not; else
@@ -162,14 +161,13 @@ function mappedLines(text, counts, map) {
     copies.set(key, Math.min(copies.get(key) ?? Infinity, least(place[0], map[i + 1]?.[0])))
   })
   const found = new Map()
-  map.forEach((place, i) => {
+  for (const place of map) {
     const count = copies.get(`${place[1]}:${place[2]}`)
     const line = found.get(place[1]) ?? { min: Infinity, max: -1 }
     line.min = Math.min(line.min, count)
-    const forward = i === 0 || order(map[i - 1], place) < 0
-    if (forward && isCode(place)) line.max = Math.max(line.max, count)
+    if (isCode(place)) line.max = Math.max(line.max, count)
     found.set(place[1], line)
-  })
+  }
   const places = map.filter((place) => place[1] >= 0).sort((a, b) => order(a, b) || a[0] - b[0])
   return lines(text, []).flatMap((row) => {
     const at = row.line - 1
