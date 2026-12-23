@@ -169,6 +169,121 @@ fn the_fn_form_checks_as_the_registration_form() {
     }
 }
 
+/// The worker registers one function directly and gives the other to a
+/// workspace package that registers a list of contracts.
+fn workspace_registration_plan() -> Plan {
+    let root = tempfile::tempdir().expect("a temp folder");
+    let write = |file: &str, text: &str| {
+        let path = root.path().join(file);
+        fs::create_dir_all(path.parent().expect("a parent")).expect("make the folder");
+        fs::write(path, text).expect("write the file");
+    };
+    fs::create_dir(root.path().join(".git")).expect("the repository root");
+    write(
+        "pnpm-workspace.yaml",
+        "packages:\n  - orders\n  - registry\n",
+    );
+    write(
+        "registry/package.json",
+        r#"{"name":"registry","type":"module","exports":"./index.ts"}"#,
+    );
+    write(
+        "registry/index.ts",
+        r#"export function implement(contract, handler) { return { contract, handler } }
+export function serve(iii, entries) {
+  for (const { contract, handler } of entries) iii.registerFunction(contract.id, handler)
+}
+"#,
+    );
+    write(
+        "orders/iii.worker.yaml",
+        "name: orders\nlanguage: typescript\nscripts:\n  start: node worker.ts\n",
+    );
+    write(
+        "orders/package.json",
+        r#"{"name":"orders","type":"module","dependencies":{"iii-sdk":"*","registry":"workspace:*"}}"#,
+    );
+    write(
+        "orders/contracts.ts",
+        "export const get = { id: 'orders::get' }\n",
+    );
+    write(
+        "orders/worker.ts",
+        r#"import { registerWorker } from 'iii-sdk'
+import { implement, serve } from 'registry'
+import { get } from './contracts.ts'
+const iii = registerWorker(process.env.III_URL!)
+serve(iii, [implement(get, async () => 1)])
+iii.registerFunction('orders::count', async () => 2)
+"#,
+    );
+    write(
+        "orders/cases.json",
+        r#"{"cases":[{"function":"orders::get"},{"function":"orders::count"}]}"#,
+    );
+    let target = read_target("orders", root.path(), None).expect("the target");
+    let interfaces = IndexMap::new();
+    let reads = target.reads(&interfaces).expect("the scan");
+    target.plan(&reads, &interfaces).expect("the plan")
+}
+
+/// The scan reads the loop but cannot resolve contract.id. Both calls succeed.
+#[test]
+fn only_the_typescript_registration_with_a_dynamic_id_is_unknown() {
+    let plan = workspace_registration_plan();
+    let observed: Observed = serde_json::from_str(
+        r#"{
+        "start":{"mine":["orders::get","orders::count"],"ok":true,
+                 "snapshot":{"last":{"worker.ts":[1,2,3,4,5,6],"contracts.ts":[1]},
+                             "total":{"worker.ts":{"lines":6,"ran":4,"not_run":[],
+                                       "partly":[[5,"serve(iii, [implement(get, async () => 1)])"],
+                                                 [6,"iii.registerFunction('orders::count', async () => 2)"]]},
+                                      "contracts.ts":{"lines":1,"ran":1,"partly":[],"not_run":[]}}}},
+        "catalog":{"orders::get":{},"orders::count":{}},
+        "runs":[
+            {"function":"orders::get","case":"case 1","with_mocks":false,"ok":true,
+             "snapshot":{"last":{"worker.ts":[5]},
+                         "total":{"worker.ts":{"lines":6,"ran":5,"not_run":[],
+                                   "partly":[[6,"iii.registerFunction('orders::count', async () => 2)"]]},
+                                  "contracts.ts":{"lines":1,"ran":1,"partly":[],"not_run":[]}}}},
+            {"function":"orders::count","case":"case 2","with_mocks":false,"ok":true,
+             "snapshot":{"last":{"worker.ts":[6]},
+                         "total":{"worker.ts":{"lines":6,"ran":6,"partly":[],"not_run":[]},
+                                  "contracts.ts":{"lines":1,"ran":1,"partly":[],"not_run":[]}}}}
+        ]
+    }"#,
+    )
+    .expect("the run");
+    let checked = futures::executor::block_on(check_recorded(&plan, observed)).expect("the replay");
+
+    let missing = "orders::get: the check found no registration of it in the code that the scan reads \
+        (the scan cannot read the id at ../registry/index.ts:3)";
+    assert_eq!(
+        checked.errors,
+        [Fault {
+            text: missing.into(),
+            functions: Some(vec!["orders::get".into()]),
+        }]
+    );
+    assert!(checked.warnings.is_empty(), "{:?}", checked.warnings);
+
+    let source = checked.interface["source"].as_obj().expect("source");
+    assert_eq!(
+        source.keys().collect::<Vec<_>>(),
+        [
+            "../registry/index.ts",
+            "../registry/package.json",
+            "cases.json",
+            "contracts.ts",
+            "iii.worker.yaml",
+            "package.json",
+            "worker.ts",
+        ]
+    );
+    assert_eq!(told(&checked, "orders::get").0, "unknown");
+    assert_eq!(told(&checked, "orders::count").0, "confirmed");
+}
+
 /// A build tool renamed the function `create` of the `fn` form of `orders`:
 /// the worker registered `orders::create2`. The check gives a warning on the
 /// line of the definition, and no ERROR for it.
