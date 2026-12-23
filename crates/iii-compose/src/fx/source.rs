@@ -1043,8 +1043,8 @@ pub(crate) fn not_scanned(plan: &Plan, source: &Obj, run: &RunResult) -> Option<
         format!(
             "the worker ran code that the scan does not read, so a call or an effect of it can be \
              missing: {}. The scan reads a file with a suffix of its language (`.ts`, `.py`, `.go`) \
-             that is not of tests, and a `.tsx` or `.jsx` file that other code of its package \
-             imports.",
+             that is not of tests, and a `.tsx` or `.jsx` file that code of the package of \
+             the worker imports.",
             named(found)
         )
     })

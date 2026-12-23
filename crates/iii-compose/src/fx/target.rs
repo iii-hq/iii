@@ -1252,8 +1252,20 @@ impl Target {
             }
         }
         plan.source = Some(source);
-        plan.generated = iii_fx_scan::generated_files(&self.folder)
-            .map_err(|error| bad(unquoted(&format!("{error:#}"))))?;
+        let generated = |folder: &Path| {
+            iii_fx_scan::generated_files(folder)
+                .map_err(|error| bad(unquoted(&format!("{error:#}"))))
+        };
+        plan.generated = generated(&self.folder)?;
+        if let Some(library) = &self.library
+            && let Ok(place) = library.base.strip_prefix(&self.folder)
+        {
+            // The VM has it as a folder, also when it is a link here.
+            let files = generated(&library.folder)?;
+            let place = place.join(crate::vm_call::WORKER_CLIENTS_DIR);
+            let names = files.iter().map(|f| format!("{}/{f}", place.display()));
+            plan.generated.extend(names);
+        }
         plan.warnings = warnings;
         plan.warnings.extend(self.stale_library(reads));
         plan.warnings.extend(plan.left_out.iter().map(|file| {
@@ -2761,6 +2773,47 @@ mod tests {
         let web = library_target(&tree, "web");
         assert_eq!(web.library, None);
         assert_eq!(web.bindings(&IndexMap::new()), Bindings::default());
+    }
+
+    /// The coverage names a file of the library by its place in the VM, also when
+    /// `worker-clients` is a link on the host. A worker in `workers/<w>` has the library out of
+    /// its folder.
+    #[cfg(unix)]
+    #[test]
+    fn the_generated_files_of_a_worker_have_the_names_of_the_vm() {
+        let mark = "// iii:generated\n";
+        for (link, library) in [(false, "worker-clients"), (true, "shared/clients")] {
+            let tree = Tree::new();
+            tree.write(
+                "worker-compose.yaml",
+                "containers:\n  web:\n    worker: path://.\n  \
+                 other:\n    worker: path://./workers/other\n",
+            )
+            .write(&format!("{library}/javascript/a.js"), mark);
+            for folder in ["", "workers/other/"] {
+                tree.write(
+                    &format!("{folder}iii.worker.yaml"),
+                    "name: w\nlanguage: javascript\nscripts:\n  start: node w.js\n",
+                )
+                .write(&format!("{folder}w.js"), "")
+                .write(&format!("{folder}gen.js"), mark)
+                .write(&format!("{folder}cases.json"), CASES);
+            }
+            if link {
+                std::os::unix::fs::symlink(library, tree.path("worker-clients")).expect("a link");
+            }
+            let compose =
+                tree.compose(&fs::read_to_string(tree.path("worker-compose.yaml")).expect("read"));
+            let generated = |path: &str| {
+                let target = read_target(path, &compose.base_dir, Some(&compose)).expect(path);
+                assert!(target.library.is_some(), "{path}");
+                target.plan(&[], &IndexMap::new()).expect("plan").generated
+            };
+            let web = generated(".");
+            assert!(web.contains("gen.js") && !web.contains("w.js"));
+            assert!(web.contains("worker-clients/javascript/a.js"), "{link}");
+            assert_eq!(generated("workers/other"), ["gen.js".to_string()].into());
+        }
     }
 
     /// The library is read again with the interfaces of the run: an
