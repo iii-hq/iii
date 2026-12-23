@@ -4882,7 +4882,8 @@ async fn take_over_leaves_running_what_it_is_told_to() {
 }
 
 /// `--config-function` has the last word on what a worker is configured with, so the running copy
-/// never sees what only the second copy's file says; and what it refuses moves nothing.
+/// never sees what only the second copy's file says; what it refuses moves nothing; and a start that
+/// fails puts back what was there, whatever the function answers by then.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn take_over_writes_the_configuration_the_config_function_answers() {
@@ -4893,16 +4894,17 @@ async fn take_over_writes_the_configuration_the_config_function_answers() {
     let seen = Arc::new(Observed::new(port, namespace));
     let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
     let refuses = Arc::new(AtomicBool::new(false));
+    let host = Arc::new(std::sync::Mutex::new("host"));
     seen.client.register_function(
         "host::config",
         RegisterFunction::new({
-            let (asked, refuses) = (asked.clone(), refuses.clone());
+            let (asked, refuses, host) = (asked.clone(), refuses.clone(), host.clone());
             move |input: Value| {
                 let entry = (input["id"].clone(), input["value"].clone());
                 asked.lock().unwrap().push(entry);
                 match refuses.load(SeqCst) {
                     true => Err(iii_sdk::Error::Handler("not now".into())),
-                    false => Ok(json!({ "value": { "copy": "host" } })),
+                    false => Ok(json!({ "value": { "copy": *host.lock().unwrap() } })),
                 }
             }
         }),
@@ -4938,6 +4940,15 @@ async fn take_over_writes_the_configuration_the_config_function_answers() {
         assert!(asked.lock().unwrap().contains(&entry), "{entry:?}");
     }
     a.stop().await;
+
+    *host.lock().unwrap() = "later";
+    let mut fails = ProjectCopy::start_failing(port, namespace, "fails", &flags, "web", true);
+    assert!(!fails.exit().await.success(), "{}", fails.log());
+    for key in ["api", "web"] {
+        let now = seen.configuration(key).await;
+        assert_eq!(now, json!({ "copy": "host" }), "{key}\n{}", fails.log());
+    }
+    seen.answered_by(&b).await.expect("the running copy");
     b.stop().await;
     seen.client.shutdown_async().await;
 }

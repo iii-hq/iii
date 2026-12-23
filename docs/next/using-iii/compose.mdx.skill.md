@@ -34,6 +34,7 @@ iii compose --up --namespace dev -f worker-compose.dev.yaml
 | `--frozen`              | With `--up`, require the compose file and existing lock to match and skip package resolution                                                             |
 | `--take-over`           | With `--up`, start beside a running copy of the project and [take its workers over](#replacing-a-running-copy-of-a-project)                              |
 | `--leave-running <NAME>` | With `--take-over`, [do not stop this worker](#replacing-a-running-copy-of-a-project) in the running copy. Repeatable                                    |
+| `--config-function <ID>` | Ask this function for [the last word on each worker's configuration](#configuration-precedence) before writing it                                        |
 | `-f, --file <PATH>`     | The compose file. Only valid with `--up`. Defaults to `./worker-compose.yaml`, the same fallback `compose::up` uses when a call names no file            |
 
 `Ctrl^C`, `SIGINT`, `SIGTERM`, and `SIGHUP` stop the daemon, its workers, and the engine it started
@@ -206,10 +207,14 @@ Before you use it:
 - Each worker must be able to run twice for a moment, as with
   [`order: start-first`](#restarting-a-worker-without-a-gap). A worker that listens on a fixed port
   cannot when both copies run on one machine. Data a worker keeps in its own files does not move to
-  the new process: a `queue` that stores its messages there can leave one it had just accepted
-  undelivered. Give it storage that both copies share.
+  the new process: a `queue` that stores its messages there can leave one it had accepted
+  undelivered. Give it a broker that both copies use, not one directory: two `queue` processes
+  over the same files lose messages and run others twice.
 - The two copies share each worker's [configuration](#configuration-precedence), so a worker that
-  applies changes live gets the new values before the new process takes over.
+  applies changes live gets the new values before the new process takes over. If something other
+  than the compose file sets part of a configuration, start both copies with
+  [`--config-function`](#configuration-precedence), or the running worker gets the file's values
+  until that part is set again.
 - Each worker must register with an SDK that reports `III_ISOLATION`, which Compose sets on the
   processes of a take-over to tell them from the running copy's. One that does not, such as a
   command that does not pass its environment on to the process that registers, cannot be taken over,
@@ -1366,6 +1371,22 @@ the override keeps its current value; it does not restore the value from disk. S
 leaves the active value available. Restarting the configuration service discards unsaved memory
 values and reloads its adapter. Read or update failures stop startup with `CONFIG_FETCH_FAILED`,
 rather than silently falling back to defaults.
+
+A host that runs the project can keep part of a configuration for itself, such as the address `http`
+listens on or the URL of a database. With `--config-function <ID>`, Compose calls that function in
+the `default` namespace each time it starts a worker, with the entry and the merged value, and
+writes what it answers:
+
+```json
+{ "id": "default-http", "value": { "host": "127.0.0.1", "port": 3111 } }
+```
+
+```json
+{ "value": { "host": "0.0.0.0", "port": 3111 } }
+```
+
+It answers every entry, those it has nothing to say about with the value as it came. If it fails or
+answers no `value`, the worker does not start (`CONFIG_FETCH_FAILED`).
 
 ### Readable configuration names and migration
 

@@ -213,7 +213,7 @@ Before you use it:
 - Each worker must be able to run twice for a moment, as with
   [`order: start-first`](#restarting-a-worker-without-a-gap). A worker that listens on a fixed port
   cannot when both copies run on one machine. Data a worker keeps in its own files does not move to
-  the new process: a `queue` that stores its messages there can leave one it had just accepted
+  the new process: a `queue` that stores its messages there can leave one it had accepted
   undelivered. Give it a broker that both copies use, not one directory: two `queue` processes
   over the same files lose messages and run others twice.
 - The two copies share each worker's [configuration](#configuration-precedence), so a worker that
@@ -1380,7 +1380,7 @@ rather than silently falling back to defaults.
 
 A host that runs the project can keep part of a configuration for itself, such as the address `http`
 listens on or the URL of a database. With `--config-function <ID>`, Compose calls that function in
-the `default` namespace before every `configuration::set`, with the entry and the merged value, and
+the `default` namespace each time it starts a worker, with the entry and the merged value, and
 writes what it answers:
 
 ```json

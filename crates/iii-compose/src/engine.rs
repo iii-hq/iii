@@ -224,7 +224,7 @@ impl EngineClient {
         }
     }
 
-    /// From now on `function` has the last word on each configuration [`Self::set_config`] writes.
+    /// From now on `function` answers [`Self::last_word`].
     pub(crate) fn use_config_function(&self, function: String) {
         let _ = self.config_function.set(function);
     }
@@ -617,38 +617,48 @@ impl EngineClient {
             })
     }
 
-    /// Update active configuration before spawn without touching persistent storage. With a
-    /// `--config-function`, what is written is what it answers: a running worker that reads the
-    /// same entry never sees the value without it.
+    /// What a worker about to start is configured with: what the `--config-function` answers for
+    /// `value`, or `value` without one. Asked before the write, because a running copy reads the
+    /// same entry and would apply the value without it.
+    pub(crate) async fn last_word(
+        &self,
+        name: &str,
+        value: serde_yaml::Value,
+    ) -> Result<serde_yaml::Value> {
+        let Some(function) = self.config_function.get() else {
+            return Ok(value);
+        };
+        let failed = |message: String| ComposeError::ConfigFetchFailed {
+            name: name.into(),
+            message: format!("the --config-function {function} {message}"),
+        };
+        let value = serde_json::to_value(value).map_err(|err| failed(format!("failed: {err}")))?;
+        let mut answer = self
+            .client
+            .call(
+                CallRequest {
+                    function_id: function.clone(),
+                    payload: json!({"id": name, "value": value}),
+                    action: None,
+                    timeout_ms: Some(CALL_TIMEOUT_MS),
+                }
+                .namespace(DEFAULT_NAMESPACE),
+            )
+            .await
+            .map_err(|err| failed(format!("failed: {err}")))?;
+        let value = answer
+            .get_mut("value")
+            .map(Value::take)
+            .ok_or_else(|| failed("answered no `value`".into()))?;
+        serde_yaml::to_value(value).map_err(|err| failed(format!("answered: {err}")))
+    }
+
+    /// Update active configuration before spawn without touching persistent storage.
     pub async fn set_config(&self, name: &str, value: serde_yaml::Value) -> Result<()> {
-        let mut value =
-            serde_json::to_value(value).map_err(|err| ComposeError::ConfigFetchFailed {
-                name: name.into(),
-                message: err.to_string(),
-            })?;
-        if let Some(function) = self.config_function.get() {
-            let failed = |message: String| ComposeError::ConfigFetchFailed {
-                name: name.into(),
-                message: format!("the --config-function {function} {message}"),
-            };
-            let mut answer = self
-                .client
-                .call(
-                    CallRequest {
-                        function_id: function.clone(),
-                        payload: json!({"id": name, "value": value}),
-                        action: None,
-                        timeout_ms: Some(CALL_TIMEOUT_MS),
-                    }
-                    .namespace(DEFAULT_NAMESPACE),
-                )
-                .await
-                .map_err(|err| failed(format!("failed: {err}")))?;
-            value = answer
-                .get_mut("value")
-                .map(Value::take)
-                .ok_or_else(|| failed("answered no `value`".into()))?;
-        }
+        let value = serde_json::to_value(value).map_err(|err| ComposeError::ConfigFetchFailed {
+            name: name.into(),
+            message: err.to_string(),
+        })?;
         self.client
             .call(
                 CallRequest {

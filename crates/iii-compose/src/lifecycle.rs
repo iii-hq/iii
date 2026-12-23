@@ -2808,6 +2808,7 @@ async fn resolve_config(
     // GET supplies the current active value, not a forced reload from disk.
     // Omitting an override keeps that value, including after a worker restart.
     if let Some(value) = execution_value(value) {
+        let value = ctx.engine.last_word(&name, value).await?;
         ctx.engine.set_config(&name, value).await?;
     }
     Ok(ResolvedConfig { name })
@@ -2824,7 +2825,8 @@ async fn active_config(ctx: &LifecycleCtx<'_>, key: &str) -> Option<(String, ser
 }
 
 /// Puts back the configuration a running container had, which its replacement was started with
-/// another of: the two share one entry, and a worker that applies changes live has seen it.
+/// another of: the two share one entry, and a worker that applies changes live has seen it. As it
+/// was read: a `--config-function` had its word on it then, and may answer for the replacement now.
 async fn restore_config(
     ctx: &LifecycleCtx<'_>,
     key: &str,
