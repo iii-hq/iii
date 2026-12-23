@@ -163,7 +163,7 @@ function id is the worker's name and the handler's name.
 
         ```typescript src/main.ts
         import { registerWorker } from 'iii-sdk'
-        import './orders'
+        import './orders.ts'
 
         const worker = registerWorker()
         ```
@@ -176,7 +176,7 @@ function id is the worker's name and the handler's name.
           as in Vite, Vitest, and tsup, renames the function in
           `const create = fn(async function create() {})` to `create2`. Write
           `async function create() {}`, then `fn(create)`. A minifier renames each function: set
-          `function_id`. tsx keeps the names.
+          `function_id`. Node and tsx keep the names.
         </Warning>
       </Tab>
       <Tab title="Python">
@@ -334,10 +334,12 @@ function id is the worker's name and the handler's name.
     <Tabs>
       <Tab title="Node / TypeScript">
         ```bash
-        npx tsx src/main.ts
+        node src/main.ts
         ```
 
-        The SDK reads `iii.worker.yaml` from the folder of the program, so another working folder
+        Node 22.18 and later runs TypeScript with no build step. For the TypeScript that it cannot
+        run, see
+        [TypeScript workers](../creating-workers/worker-manifest#typescript-workers). The SDK reads `iii.worker.yaml` from the folder of the program, so another working folder
         gives the same id.
       </Tab>
       <Tab title="Python">
@@ -386,15 +388,13 @@ function id is the worker's name and the handler's name.
     ```
 
     The check starts the worker itself, with the start command of its `iii.worker.yaml` (or the
-    `scripts.run` of its compose entry). The start has no network, so `tsx` must be in the
-    `package.json` of the project (for example, `npm install --save-dev tsx`), and a
-    `scripts.install` of your own must install it. Add the start command:
+    `scripts.run` of its compose entry). Add the start command:
 
     ```yaml iii.worker.yaml
     iii: v1
     name: orders
     scripts:
-      start: npx tsx src/main.ts
+      start: node src/main.ts
     ```
 
     With a compose daemon that runs (`iii compose`), check the worker folder. A relative `path`

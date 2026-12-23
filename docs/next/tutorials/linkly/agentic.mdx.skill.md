@@ -622,9 +622,9 @@ Turn a browser tab into a worker.
   `allow_function_registration: true` (rbac-proxy refuses registrations in any namespace that is not
   a key there). Pin the same iii-sdk version as link/package.json and define the function with fn,
   as link/src/index.ts does: the handler is `browser` and the manifest name is `auth`. Give it
-  the standard node worker manifest (base_image `docker.io/iiidev/node:latest`, npm install and start
-  scripts) and set `LINKLY_BROWSER_TOKEN: dev-token` in a .env.browser file at the root where
-  worker-compose.yaml is. Add it with compose and set env_file on this worker to open .env.browser.
+  the runtime and scripts of link/iii.worker.yaml, with nodemon in its package.json, and set
+  `LINKLY_BROWSER_TOKEN: dev-token` in a .env.browser file at the root where worker-compose.yaml is.
+  Add it with compose and set env_file on this worker to open .env.browser.
 - Add link::delete and link::request_delete({ code, session }): before deleting, request_delete asks
   the tab's user::confirm_destructive_op in the `browser-${session}` namespace, which it builds from
   the session id the caller passes.

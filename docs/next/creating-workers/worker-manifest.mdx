@@ -77,7 +77,7 @@ dependencies. A run never repeats them. `start` runs the worker process, and it 
 scripts:
   setup: "apt-get update && apt-get install -y build-essential"
   install: "npm install"
-  start: "npx tsx watch src/index.ts"
+  start: "node_modules/.bin/nodemon --watch src --exec 'exec node' src/index.ts"
 ```
 
 ```yaml Python
@@ -109,6 +109,26 @@ will be removed in a later version.
 
 An omitted `install` skips the dependency install and prints a warning. `install: ""` skips it
 without a warning.
+
+### TypeScript workers
+
+Node 22.18 and later removes the types of a `.ts` file and runs it, with no build step. The `Node`
+tab above starts the worker with `node`, and starts it again after each save in `src`:
+
+| Part                        | Effect                                                                                                                                               |
+| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `node_modules/.bin/nodemon` | Starts the `nodemon` that the `package.json` of the worker installs. A start through `npm run` or `npx` writes a log file, which `fx::check` counts. |
+| `--watch src`               | A save in `src` starts the worker again. `node --watch` of Node 24 misses each save of a file after the first one in a VM.                           |
+| `--exec 'exec node'`        | The worker takes the place of the shell that `nodemon` opens, so a stop signal reaches the worker.                                                   |
+
+- A save ends the worker with `SIGUSR2`, so a `SIGTERM` handler of the worker does not run then.
+- `--signal` stays out of the command: `fx::check` reads the coverage with `SIGUSR2`, and with
+  another signal in `nodemon` it fails with `FX_COVERAGE_LOST`.
+- Node removes types only. It cannot run an `enum`, a parameter property
+  (`constructor(private id: string)`), or a `namespace` that holds values.
+- An import of a local file has the extension of the file: `./orders.ts`. An import that takes only
+  types is an `import type`.
+- `start: "node src/index.ts"` starts the worker with no watch.
 
 <Note>
   A registry bundle manifest rejects `scripts.setup` with `W180 BundleManifestRejected`. It accepts

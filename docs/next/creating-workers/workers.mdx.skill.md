@@ -33,13 +33,14 @@ for example `workers/my-worker`:
 name: my-worker
 description: One-line summary of what this worker does.
 scripts:
-  start: pnpm start
+  start: node src/index.ts
 ```
 
-`scripts.start` is the command that starts your entrypoint. For example, `pnpm start` runs the
-`start` script of `package.json`, and a Python worker can use `python src/main.py`. Install the
-dependencies of the project before you start it. With pnpm 11, run `pnpm approve-builds` if the
-install reports ignored build scripts, because `pnpm start` fails while they are ignored.
+`scripts.start` is the command that starts your entrypoint. For example, `node src/index.ts` runs a
+TypeScript entrypoint with Node 22.18 or later, and a Python worker can use `python src/main.py`.
+Install the dependencies of the project before you start it. For a start that watches your files,
+and for the TypeScript that Node cannot run, see
+[Worker manifest / TypeScript workers](./worker-manifest#typescript-workers).
 
 Start the engine in its own terminal:
 
