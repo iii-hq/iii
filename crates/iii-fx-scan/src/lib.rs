@@ -163,9 +163,9 @@ pub const OTHER_ID: &str = "another id";
 /// count and not a time, so a worker has the same result on each computer. When it is not
 /// enough, the scan leaves out the files with the most work, and starts again.
 ///
-/// The largest worker of iii needs 7 million, and a built file of 1 MB to 8 MB needs 10 to 100
-/// million: the form of the code counts more than its size. The limit does not bound the
-/// memory, or the time to parse a file.
+/// The largest worker of iii needs 7 million. Most built files of 3 MB to 13 MB need 8 to 40
+/// million, and one of 8 MB needed 99 million: the form of the code counts more than its size.
+/// The limit does not bound the memory, or the time to parse a file.
 pub const MOST_STEPS: usize = 100_000_000;
 
 /// The steps of a node that the scan visits the first time, in each of its stages.

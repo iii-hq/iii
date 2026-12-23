@@ -1614,3 +1614,60 @@ fn the_method_of_a_subclass_can_change_the_request() {
     assert_eq!(called(&[("w.py", &py("self"))]), "?");
     assert_eq!(called(&[("w.py", &py("super()"))]), "? db::a");
 }
+
+/// `copy(from, to)` gives each of its two parameters to `send(id)`: the scan follows the
+/// callers of both, and finds that the code keeps `pull` and `push` as values.
+#[test]
+fn a_wrapper_can_give_two_of_its_parameters() {
+    let js = |map: &str| {
+        format!(
+            "function send(id) {{ return iii.call({{ function_id: id }}) }}\n\
+             function copy(from, to) {{ send(from); send(to) }}\n\
+             function push(id) {{ copy('db::get', id) }}\n\
+             function pull(id) {{ copy(id, 'db::set') }}\n\
+             iii.registerFunction('u::known', async () => {{ push('s3::set'); pull('s3::get') }})\n\
+             iii.registerFunction('w::run', async (r) => r.all.map({map}))\n"
+        )
+    };
+    let py = |map: &str| {
+        format!(
+            "def send(id):\n    return iii.call({{'function_id': id}})\n\
+             def copy(src, dst):\n    send(src)\n    send(dst)\n\
+             def push(id):\n    copy('db::get', id)\ndef pull(id):\n    copy(id, 'db::set')\n\
+             def known(r):\n    push('s3::set')\n    pull('s3::get')\n\
+             def run(r):\n    return list(map({map}, r['all']))\n\
+             iii.register_function('u::known', known)\niii.register_function('w::run', run)\n"
+        )
+    };
+    for (map, expected) in [("push", "? db::get"), ("pull", "? db::set")] {
+        assert_eq!(called(&[("a.js", &js(map))]), expected);
+        assert_eq!(called(&[("a.py", &py(map))]), expected);
+    }
+}
+
+/// CI compares the bytes of `interface.json`.
+#[test]
+fn each_scan_gives_the_calls_in_one_order() {
+    let names = (0..12).map(|at| format!("k{at}")).collect::<Vec<_>>();
+    let list = |form: &dyn Fn(&str) -> String| {
+        let all: Vec<_> = names.iter().map(|name| form(name)).collect();
+        all.join(", ")
+    };
+    let code = format!(
+        "const save = (r) => iii.call(r)\nconst store = {{ {} }}\n\
+         iii.registerFunction('w::run', async (p) => [{}])\n",
+        list(&|name| format!("{name}: save")),
+        list(&|name| format!("p.map(store.{name})")),
+    );
+    let folder = tempfile::tempdir().expect("a temp folder");
+    fs::write(folder.path().join("index.js"), code).expect("write the file");
+    let texts = || -> Vec<String> {
+        let found = scan(folder.path(), None).expect("the scan reads the worker");
+        let calls = found.calls.into_iter().filter(|call| call.line == 3);
+        calls.map(|call| call.text).collect()
+    };
+    let expected: Vec<_> = names.iter().map(|name| format!("store.{name}")).collect();
+    for _ in 0..5 {
+        assert_eq!(texts(), expected);
+    }
+}

@@ -1255,14 +1255,14 @@ impl Target {
         plan.warnings = warnings;
         plan.warnings.extend(self.stale_library(reads));
         plan.warnings.extend(plan.left_out.iter().map(|file| {
-            let language = match file.ends_with(".py") || file.ends_with(".pyi") {
+            let language = match file.ends_with(".py") {
                 true => "Python",
                 false => "JavaScript and TypeScript",
             };
             format!(
                 "{file}: the scan does not read this file, because it needs too much work. The \
-                 {language} functions of the worker and its start are `unknown`. Use a smaller \
-                 file. If no code of the worker loads it, put it in a folder that the scan does \
+                 {language} functions of the worker are `unknown`, and its start has an \
+                 `unknown` item. Use a smaller file. If no code of the worker loads it, put it in a folder that the scan does \
                  not read, as `dist/`."
             )
         }));
@@ -2625,8 +2625,8 @@ mod tests {
             warnings,
             [
                 "built.js: the scan does not read this file, because it needs too much work. The \
-                 JavaScript and TypeScript functions of the worker and its start are `unknown`. \
-                 Use a smaller file. If no code of the worker loads it, put it in a folder that \
+                 JavaScript and TypeScript functions of the worker are `unknown`, and its start \
+                 has an `unknown` item. Use a smaller file. If no code of the worker loads it, put it in a folder that \
                  the scan does not read, as `dist/`."
             ]
         );

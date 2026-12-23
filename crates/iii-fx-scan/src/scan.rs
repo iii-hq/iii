@@ -1011,7 +1011,8 @@ impl<'a> Scanner<'a> {
             let Some(helper) = self.function_around(file, call).filter(|helper| {
                 matches!(lang, Lang::JavaScript | Lang::Python)
                     && lang.params(*helper).iter().any(|p| p.name == written)
-                    && seen.insert(span_of(file, *helper))
+                    // `copy(from, to)` can give each of the two to `send(id)`.
+                    && seen.insert(self.passed_by(file, *helper, written.clone()))
             }) else {
                 continue;
             };
@@ -1820,11 +1821,19 @@ fn scan_files(
         calls.extend(in_worker.map(|(call, asked)| (file, call, asked)));
     }
     // `client.call(r)` can be a call of the client and of a wrapper `call`: one entry.
-    let once = s.engine_calls(once).into_iter();
-    found.extend(
-        once.filter(|call| seen.insert(call.clone()))
-            .map(|(_, call)| call),
-    );
+    let mut once = s.engine_calls(once);
+    once.retain(|call| seen.insert(call.clone()));
+    // All of a call: the scan finds the calls of one line in an order that can change.
+    once.sort_by(|(at, a), (bt, b)| {
+        (at, &a.target, &a.how, &a.text, &a.functions).cmp(&(
+            bt,
+            &b.target,
+            &b.how,
+            &b.text,
+            &b.functions,
+        ))
+    });
+    found.extend(once.into_iter().map(|(_, call)| call));
     found.extend(s.engine_calls(others).into_iter().map(|(_, call)| call));
     for (file, calls) in bound.iter().enumerate() {
         for (call, target) in calls {
