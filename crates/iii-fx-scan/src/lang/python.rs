@@ -387,12 +387,20 @@ fn written_members(target: N) -> Vec<String> {
     attributes.map(|name| nfkc(&name.text())).collect()
 }
 
+/// The statements that write a member. The parser reads `type(self).SAVE = ..` as `type X = ..`.
+const WRITES: [&str; 4] = [
+    "assignment",
+    "augmented_assignment",
+    "for_statement",
+    "type_alias_statement",
+];
+
 /// The members of objects that the file writes: `SAVE` of `ids.SAVE = ..` and of
 /// `setattr(ids, "SAVE", ..)`. Not `self.SAVE = ..`, which only the one object has.
 pub(super) fn member_writes(root: N) -> HashSet<String> {
     let mut out = HashSet::new();
     for node in root.walk() {
-        if node.is(&["assignment", "augmented_assignment", "for_statement"]) {
+        if node.is(&WRITES) {
             let left = node.field("left").map(N::walk).into_iter().flatten();
             let members = left
                 .filter(|part| part.kind() == "attribute" && text(part.field("object")) != "self");
@@ -550,6 +558,12 @@ pub(super) fn imported<'s>(scopes: &'s Scopes, name: &str) -> Option<&'s [(Strin
 pub(crate) fn imports_name(scopes: &Scopes, name: N) -> bool {
     let imports = &scopes.uses(uses).imports;
     imports.contains_key(&nfkc(&name.text()))
+}
+
+/// The body of the class has one value for the name `name`.
+pub(crate) fn binds_once<'a>(scopes: &Scopes<'a>, class: N<'a>, name: &str) -> bool {
+    let declared = scopes.of(class, declared_in);
+    declared.bindings.get(&nfkc(name)).map_or(0, Vec::len) == 1
 }
 
 /// The name `node` is a class of the file: no parameter, variable or import has it there.

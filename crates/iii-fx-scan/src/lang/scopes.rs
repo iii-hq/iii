@@ -251,11 +251,6 @@ impl<'a> Scopes<'a> {
         self.members.get().is_some_and(|m| m.clients.contains(name))
     }
 
-    /// A file writes a member that it computes of an object of another file.
-    pub(super) fn others_write_any(&self) -> bool {
-        self.members.get().is_some_and(|m| m.written.contains("*"))
-    }
-
     /// A file can write the method `name` of an object of this file.
     pub(super) fn method_written(&self, name: &str, uses: &Uses) -> bool {
         let by_other = |m: &Rc<Members>| m.written.contains(name) || m.written.contains("*");

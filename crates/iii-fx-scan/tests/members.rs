@@ -159,6 +159,10 @@ fn a_member_that_the_code_writes_is_not_known() {
         (spread, "db::a"),
         (&*format!("{same}\nids.OTHER = 'db::b'"), "db::a"),
         (&*format!("{same}\nother[key] = 'db::b'"), "db::a"),
+        (
+            &*format!("{same}\nimport {{ cache }} from './cache'\ncache[key] = 'db::b'"),
+            "db::a",
+        ),
         // The objects of a class have the field.
         (
             &*format!("{same}\nclass A {{ SAVE = 1; constructor() {{ this.SAVE = 2 }} }}"),
@@ -200,6 +204,12 @@ fn a_member_that_the_code_writes_is_not_known() {
         (&*format!("{own}\nIds.SAVE = 'db::b'"), "?"),
         (&*format!("{own}\nsetattr(Ids, 'SAVE', 'db::b')"), "?"),
         (&*format!("{own}\nsetattr(Ids, key, 'db::b')"), "?"),
+        (
+            &*format!("{own}\n    def f(self):\n        type(self).SAVE = 'db::b'"),
+            "?",
+        ),
+        (&*format!("{own}\n    SAVE = pick()"), "?"),
+        (&*format!("{own}\n    SAVE += '2'"), "?"),
     ] {
         let scan = scan_of(&[("main.py", &python(before, "Ids.SAVE"))]);
         assert_eq!(called(&scan), [expected], "{before}");
@@ -217,6 +227,7 @@ fn a_member_that_the_code_writes_is_not_known() {
         "from ids import Ids as ids",
     );
     let index = javascript(js, "ids.SAVE");
+    let module = javascript("import * as ids from './held.cjs'", "ids.SAVE");
     let main = python(py, "ids.SAVE");
     for (file, code, write, expected) in [
         (
@@ -227,6 +238,13 @@ fn a_member_that_the_code_writes_is_not_known() {
         ),
         ("index.js", &index, ("z.js", js, "ids.SAVE = 'db::b'"), "?"),
         ("index.js", &index, ("z.js", js, "ids[key] = 'db::b'"), "?"),
+        // No code can write a member of a module that `import` gives.
+        (
+            "index.js",
+            &module,
+            ("z.js", js, "e.SAVE = 1; ids[key] = 1"),
+            "db::a",
+        ),
         (
             "main.py",
             &main,

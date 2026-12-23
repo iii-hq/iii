@@ -18,7 +18,7 @@ pub(crate) use go::imports as go_imports;
 pub(crate) use javascript::string_value;
 pub(crate) use python::imports as python_imports;
 pub(crate) use python::nfkc as python_name;
-pub(crate) use python::{imports_name, names_class};
+pub(crate) use python::{binds_once, imports_name, names_class};
 mod rust;
 pub(crate) use library::Library;
 pub(crate) use names::{Name, Renamed, Renames};
@@ -370,13 +370,26 @@ impl Lang {
     }
 
     /// The members that the file writes: `SAVE` of `ids.SAVE = ..`, `setattr(ids, "SAVE", ..)`.
-    /// Not the ones that a class gives its own objects.
+    /// Not the ones that a class gives its own objects. `*`: one that the file computes, of a
+    /// module or of a class of another file.
     pub(crate) fn written_members(self, scopes: &Scopes) -> HashSet<String> {
-        match self {
-            Lang::JavaScript => javascript::member_writes(scopes),
-            Lang::Python => python::member_writes(scopes.root),
-            _ => HashSet::new(),
+        let (mut out, uses) = match self {
+            Lang::JavaScript => (
+                javascript::member_writes(scopes),
+                javascript::all_uses(scopes),
+            ),
+            Lang::Python => (python::member_writes(scopes.root), python::all_uses(scopes)),
+            _ => return HashSet::new(),
+        };
+        let from = uses
+            .objects
+            .iter()
+            .filter_map(|name| uses.imports.get(name));
+        let whole = |(_, original): &(String, String)| self == Lang::Python || original == "*";
+        if from.flatten().any(whole) {
+            out.insert("*".to_string());
         }
+        out
     }
 
     /// Code in `scope` gives the object of the name `at` to other code, which can write a
@@ -385,15 +398,9 @@ impl Lang {
         self == Lang::JavaScript && javascript::changed(scopes, scope, at)
     }
 
-    /// Code can write a member of `object` that it computes: `ids[key] = ..`,
-    /// `setattr(ids, key, ..)`, also in another file.
+    /// The file writes a member of `object` that it computes: `setattr(Ids, key, ..)`. Python only.
     pub(crate) fn writes_any_of(self, scopes: &Scopes, object: &str) -> bool {
-        let uses = match self {
-            Lang::JavaScript => javascript::all_uses(scopes),
-            Lang::Python => python::all_uses(scopes),
-            _ => return false,
-        };
-        uses.objects.contains(object) || scopes.others_write_any()
+        self == Lang::Python && python::all_uses(scopes).objects.contains(object)
     }
 
     /// The constants of a file with a text value, in the order of the source: the
