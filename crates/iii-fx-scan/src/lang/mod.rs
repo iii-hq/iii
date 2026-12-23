@@ -17,6 +17,7 @@ mod scopes;
 pub(crate) use go::imports as go_imports;
 pub(crate) use javascript::string_value;
 pub(crate) use python::imports as python_imports;
+pub(crate) use python::imports_name;
 pub(crate) use python::nfkc as python_name;
 mod rust;
 pub(crate) use library::Library;

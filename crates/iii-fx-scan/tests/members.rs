@@ -154,6 +154,12 @@ fn python_names_the_module_or_the_class() {
         ("from ids import Ids", "Ids.SAVE", "db::b"),
         ("class Own:\n    SAVE = 'db::a'", "Own.SAVE", "db::a"),
         ("import ids", "ids.target", "?"),
+        // `app` is the package, and not the module `app.ids`.
+        ("import app.ids", "app.SAVE", "?"),
+        ("import app", "app.ids.SAVE", "?"),
+        // A `*` of a module gives the name `Ids`, and it is not the module.
+        ("from ids import *", "Ids.SAVE", "?"),
+        ("from ids import *", "request.SAVE", "?"),
         ("import kit", "kit.SAVE", "?"),
         ("from kit import Ids", "Ids.SAVE", "?"),
         ("opts = read()", "opts.id", "?"),
@@ -181,6 +187,17 @@ fn python_names_a_constant_of_its_own_class() {
     assert_eq!(called(&scan_of(&[("main.py", code)])), ["db::a"]);
     let two = scan_of(&[("main.py", code), ("next.py", next)]);
     assert_eq!(called(&two), ["?"]);
+    // The object can have its own value.
+    for (before, after) in [
+        (
+            "    SAVE = 'db::a'\n",
+            "    SAVE = 'db::a'\n    def __init__(self, id):\n        self.SAVE = id\n",
+        ),
+        ("    SAVE = 'db::a'\n", "    SAVE: str = 'db::a'\n"),
+    ] {
+        let scan = scan_of(&[("main.py", &code.replace(before, after))]);
+        assert_eq!(called(&scan), ["?"], "{after}");
+    }
 }
 
 #[test]

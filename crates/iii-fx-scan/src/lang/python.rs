@@ -529,7 +529,7 @@ pub(super) fn imported<'s>(scopes: &'s Scopes, name: &str) -> Option<&'s [(Strin
 }
 
 /// An import of the file has the name `name`, and not only a `*`.
-pub(super) fn imports_name(scopes: &Scopes, name: N) -> bool {
+pub(crate) fn imports_name(scopes: &Scopes, name: N) -> bool {
     let imports = &scopes.uses(uses).imports;
     imports.contains_key(&nfkc(&name.text()))
 }

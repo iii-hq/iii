@@ -319,10 +319,11 @@ function: its types, its calls, and its grade.
 - JavaScript, TypeScript, Python, and Go: an id with a dot, `ids.SAVE`, is a constant when `ids` is a
   module of the worker (`import * as ids`, `import app.ids`, a Go package), a Python class of the
   file or of an import, or an object of the file that names constants: `const ids = { SAVE }`.
-  `self.SAVE` is the constant of its class, when no other class has another value for the name. All
-  other forms are an `unknown` item, as a field of the payload: `p.target`. A name that the file does
-  not declare or import, and a Go constant, is an `unknown` item when the worker has two values for
-  it.
+  `self.SAVE` is the constant of its class, when no other class has another value for the name, no
+  code writes the field (`self.SAVE = ..`), and the class gives it no type: `SAVE: str = ..` can be
+  a parameter of a dataclass. All other forms are an `unknown` item, as a field of the payload:
+  `p.target`. A name that the file does not declare or import, and a Go constant, is an `unknown`
+  item when the worker has two values for it.
 - JavaScript, TypeScript, and Python: the scan follows a function under each name that the code
   gives it: `store.put = save`, `{ put: store.save }`, `const { save: put } = require('./store')`,
   `export { save as put }`, `put = client.save || noop`, `put = getattr(client, "save")`. The forms
