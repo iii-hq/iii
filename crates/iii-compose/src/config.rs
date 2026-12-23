@@ -675,6 +675,7 @@ fn expanded_document(text: &str, path: &Path) -> Result<serde_yaml::Value> {
 
 /// serde quotes the string it refused, which in an expanded document may hold an environment
 /// value. It escapes the quotes inside that string, so the last `", expected ` is its own.
+/// Matched loosely on purpose: a cut too wide garbles a message, a cut too narrow shows a value.
 fn shape_error(path: &Path, error: serde_yaml::Error) -> ComposeError {
     let mut message = error.to_string();
     if let Some(at) = message.find("string \"")
