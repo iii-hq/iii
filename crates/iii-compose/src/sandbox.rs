@@ -280,11 +280,9 @@ fn call_worker(command: &str) -> Option<serde_json::Value> {
     })
 }
 
-/// Whether `command` calls `sandbox::start`, in any form that `sh` runs: also in quotes
-/// (`sh -c '...'`), with another path to `iii`, or with a variable in its place. The words of a
-/// comment do not count.
-pub(crate) fn calls_sandbox_start(command: &str) -> bool {
-    let ends_word = |c: char| c.is_whitespace() || ";&|()<>`".contains(c);
+/// The text of `command` with quotes, backslashes and comments taken away, and whether a quote in
+/// it is not closed.
+fn unquoted(command: &str) -> (String, bool) {
     let (mut text, mut quote) = (String::new(), None);
     let mut chars = command.chars();
     while let Some(c) = chars.next() {
@@ -299,13 +297,38 @@ pub(crate) fn calls_sandbox_start(command: &str) -> bool {
             c => text.push(c),
         }
     }
-    // `call`, or a variable that can hold it, before the function.
-    let (mut called, mut before) = (false, "");
-    for word in text.split(ends_word).filter(|word| !word.is_empty()) {
+    (text, quote.is_some())
+}
+
+/// Whether an unquoted `c` ends a word of `sh`.
+fn ends_word(c: char) -> bool {
+    c.is_whitespace() || ";&|()<>`".contains(c)
+}
+
+/// Whether `command` calls `sandbox::start`, in any form that `sh` runs: the words `iii`, `call`
+/// and `sandbox::start` in this order, also in a quoted script for another program, with another
+/// path to `iii`, or with a variable in its place. The words of a comment do not count.
+pub(crate) fn calls_sandbox_start(command: &str) -> bool {
+    let (text, _) = unquoted(command);
+    // `iii` and then `call`, or a variable that can hold them, before the function.
+    let (mut iii, mut called, mut before) = (false, false, "");
+    for word in text
+        .split(ends_word)
+        .map(|word| word.trim_matches(['\'', '"']))
+    {
+        if word.is_empty() {
+            continue;
+        }
         if word == contract::SANDBOX_START && (called || before.contains('$')) {
             return true;
         }
-        called |= word == "call";
+        // `iii-dev call`, but not `iii-worker.js --about 'call ...'`.
+        let near = before
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with("iii"));
+        called |= word == "call" && (iii || near);
+        iii |= word.contains('$') || word.rsplit(['/', '=']).next() == Some("iii");
         before = word;
     }
     false
@@ -317,6 +340,9 @@ pub(crate) fn calls_sandbox_start(command: &str) -> bool {
 pub(crate) fn guest_command(key: &str, line: &str) -> std::result::Result<Option<String>, String> {
     use serde_json::{Map, Value};
     let (words, replaced) = shell_scan(line);
+    if unquoted(line).1 {
+        return Err("a quote in it is not closed".into());
+    }
     if !is_sandbox_run(line) || !words.iter().take(3).eq(SANDBOX_RUN.split(' ')) {
         return Err(format!("it does not start with `{SANDBOX_RUN}`"));
     }
@@ -551,27 +577,34 @@ pub fn adapter_name(file: &ComposeFile) -> &str {
 /// The first container that runs `adapter`, known by its package or manifest
 /// name, never by its key: the key only becomes `III_WORKER_NAME`.
 pub fn adapter_key(file: &ComposeFile, adapter: &str) -> Result<Option<String>> {
+    adapter_key_by(file, adapter, |dir| {
+        Ok(read_manifest(dir)?.and_then(|manifest| manifest.name))
+    })
+}
+
+/// [`adapter_key`], with `name_of` as the reader of the manifest name in the folder of a
+/// `path://` worker.
+pub(crate) fn adapter_key_by(
+    file: &ComposeFile,
+    adapter: &str,
+    name_of: impl Fn(&Path) -> Result<Option<String>>,
+) -> Result<Option<String>> {
     for (key, container) in &file.containers {
-        if runs_adapter(container, adapter)? {
+        let name = match &container.worker {
+            WorkerSource::Package { reference } => Some(match &container.resolved_package {
+                Some(package) => package
+                    .alias_of
+                    .clone()
+                    .unwrap_or_else(|| package.name.clone()),
+                None => crate::registry::split_reference(reference).1,
+            }),
+            WorkerSource::Path { dir, .. } => name_of(dir)?,
+        };
+        if name.as_deref() == Some(adapter) {
             return Ok(Some(key.clone()));
         }
     }
     Ok(None)
-}
-
-/// Whether `container` runs `adapter` (see [`adapter_key`]).
-pub(crate) fn runs_adapter(container: &Container, adapter: &str) -> Result<bool> {
-    let name = match &container.worker {
-        WorkerSource::Package { reference } => Some(match &container.resolved_package {
-            Some(package) => package
-                .alias_of
-                .clone()
-                .unwrap_or_else(|| package.name.clone()),
-            None => crate::registry::split_reference(reference).1,
-        }),
-        WorkerSource::Path { dir, .. } => read_manifest(dir)?.and_then(|manifest| manifest.name),
-    };
-    Ok(name.as_deref() == Some(adapter))
 }
 
 /// The release adapter container `key` runs: what the lock selected, else an exact declared
