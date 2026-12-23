@@ -43,7 +43,7 @@ use super::list::{Checked, Fault, build_list, called, interface_of, own_items};
 use super::places::{Given, resolve_addresses, resolve_paths};
 use super::refusals::{self, Refusals};
 use super::sealed_calls::{self, EngineCall, Own};
-use super::source::{made_by_build, not_scanned};
+use super::source::not_scanned;
 use super::stack::{CallsReader, Registered};
 use super::tiers::bound::Bound;
 
@@ -2002,7 +2002,6 @@ pub async fn check<D: Driver>(plan: &Plan, driver: &mut D) -> Result<Checked, Ru
     let source = plan.source.as_ref();
     let not_scanned = source.and_then(|source| not_scanned(plan, source, &run));
     errors.extend(not_scanned.map(Fault::all));
-    errors.extend(source.into_iter().flat_map(|_| made_by_build(&run)));
     // The last one: it reads the grades and the ERRORs.
     warnings.extend(failed_cases(
         plan,
@@ -2424,31 +2423,6 @@ mod tests {
         assert_eq!(found.grade_of("w::b", "declared".into()), "unknown");
         plan.source = Some(obj(r#"{"w.ts": "sha256:1"}"#));
         assert_eq!(checked(&plan).errors, []);
-    }
-
-    /// Only the functions whose cases ran the file that the build made are unknown.
-    #[test]
-    fn code_of_out_dir_makes_the_functions_that_ran_it_unknown() {
-        let lines = |file: &str| [(file.to_string(), "2-3".to_string())].into();
-        let function = |file| Function {
-            lines: lines(file),
-            ..Function::default()
-        };
-        let run = RunResult {
-            functions: [
-                ("w::a".to_string(), function("src/main.rs")),
-                ("w::b".to_string(), function("OUT_DIR/pb/a.rs")),
-                ("w::c".to_string(), function("OUT_DIR/pb/a.rs")),
-            ]
-            .into_iter()
-            .collect(),
-            ..RunResult::default()
-        };
-        let [fault] = made_by_build(&run).try_into().expect("one ERROR");
-        let ids = ["w::b".to_string(), "w::c".to_string()];
-        assert_eq!(fault.functions.as_deref(), Some(&ids[..]));
-        let start = "w::b, w::c: a case ran code that a `build.rs` wrote in OUT_DIR: pb/a.rs.";
-        assert!(fault.text.starts_with(start), "{}", fault.text);
     }
 
     /// The start ran a part of `run.es6`, or the coverage does not know its lines, and there is no

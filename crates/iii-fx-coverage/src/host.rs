@@ -1121,13 +1121,24 @@ fn build_file(folder: &Path, name: &str, outside: &BTreeSet<PathBuf>) -> Option<
     Some(parts.join("/"))
 }
 
-/// The name `OUT_DIR/a.rs` of a Rust file that a `build.rs` wrote: cargo gives it the folder
-/// `<target>/build/<package>-<hash>/out`. None for another name.
+/// The name `OUT_DIR/a.rs` of a file that a `build.rs` wrote: cargo gives it the folder
+/// `<target>/build/<package>-<hash>/out`, or `<target>/build/<package>/<hash>/out` in a newer
+/// version. None for another name.
 fn made_file(name: &str) -> Option<String> {
-    let (package, file) = name.rsplit_once("/build/")?.1.split_once("/out/")?;
-    let is_part = |part: &str| !part.is_empty() && part != "." && part != "..";
-    let is_file = file.ends_with(".rs") && file.split('/').all(is_part) && !file.contains('\0');
-    (is_file && !package.contains('/')).then(|| format!("{OUT_DIR}{file}"))
+    let is_hash = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_hexdigit());
+    let is_part = |part: &&str| !matches!(*part, "" | "." | "..") && !part.contains('\0');
+    let made = |rest: &str| {
+        let parts: Vec<&str> = rest.split('/').collect();
+        let file = match parts.as_slice() {
+            [package, "out", file @ ..] if is_hash(package.rsplit_once('-')?.1) => file,
+            [_, hash, "out", file @ ..] if is_hash(hash) => file,
+            _ => return None,
+        };
+        let is_file = !file.is_empty() && file.iter().all(is_part);
+        is_file.then(|| format!("{OUT_DIR}{}", file.join("/")))
+    };
+    let mut builds = name.match_indices("/build/");
+    builds.find_map(|(at, build)| made(&name[at + build.len()..]))
 }
 
 /// Checks `file`, the name of a file of an export after the worker folder:
@@ -1628,15 +1639,19 @@ mod tests {
         let json = export(&[
             ("/t/w/release/build/w-1a/out/out.rs", ran),
             ("/build/x/build/w-1a/out/pb/a.rs", ran),
-            // Not in the folder that cargo gives a build script, or not Rust code of it.
+            ("/t/w/release/build/w/c1c6b14763be0c08/out/new.rs", ran),
+            ("/t/w/release/build/w-1a/out/build/b.rs", ran),
+            ("/t/w/release/build/w-1a/out/e.inc", ran),
+            // Not in the folder that cargo gives a build script.
             ("/t/w/release/build/w-1a/out/../b.rs", ran),
-            ("/t/w/release/build/w-1a/out/b.json", ran),
             ("/t/w/release/build/w-1a/b.rs", ran),
+            ("/t/w/build/gen/out/b.rs", ran),
             ("/t/w/out/b.rs", ran),
         ]);
         let lines = llvm_lines(&json, work.path()).unwrap();
         let names: Vec<&str> = lines.keys().map(String::as_str).collect();
-        assert_eq!(names, ["OUT_DIR/out.rs", "OUT_DIR/pb/a.rs"]);
+        let made = ["build/b.rs", "e.inc", "new.rs", "out.rs", "pb/a.rs"];
+        assert_eq!(names, made.map(|file| format!("{OUT_DIR}{file}")));
         let expected = [(7, vec![1]), (8, vec![1])];
         assert_eq!(counts(&lines, "OUT_DIR/out.rs"), expected);
     }

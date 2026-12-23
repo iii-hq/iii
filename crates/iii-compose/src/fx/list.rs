@@ -1309,6 +1309,16 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                 .into_iter()
                 .flat_map(|coverage| files.iter().filter_map(|file| not_measured(file, coverage)))
                 .map(|why| format!("{why}: the check does not know which of its lines ran"));
+            let made = tried.into_iter().flat_map(|data| data.lines.keys());
+            let made = made
+                .filter_map(|file| file.strip_prefix(iii_fx_coverage::OUT_DIR))
+                .map(|file| {
+                    format!(
+                        "a case ran code of {file}, which a `build.rs` wrote in OUT_DIR. The scan does not \
+                         read it, so a call or an effect of it can be missing. Let the generator write it in \
+                         `src`, keep it in the repository, and make it a module (`mod`)"
+                    )
+                });
             // What the types of the function say, and the check did not see: each text once.
             let blind: IndexSet<String> = own
                 .iter()
@@ -1326,6 +1336,7 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                 .chain(databases.not_told())
                 .chain(run.start.databases.not_told())
                 .chain(not_measured)
+                .chain(made)
                 .collect();
             // Confirmed: the test called the function, it knows its lines, each one ran, and
             // it saw what the function does. An effect with no place is not one that the run can
@@ -2142,6 +2153,51 @@ mod tests {
                 .count(),
             6
         );
+    }
+
+    /// A function whose case ran a file that a `build.rs` wrote is not `confirmed`, and the list
+    /// names the file. Another function keeps its grade.
+    #[test]
+    fn a_function_that_ran_code_of_out_dir_is_not_confirmed() {
+        use iii_fx_coverage::{FileTotal, Tool};
+        let function = |file: &str| super::super::run::Function {
+            cases: 1,
+            lines: [(file.to_string(), "1-3".to_string())].into(),
+            ..Default::default()
+        };
+        let total = FileTotal {
+            lines: 3,
+            ran: 3,
+            ..Default::default()
+        };
+        let spans = vec![("src/main.rs".to_string(), 1, 3)];
+        let ids = ["w::a", "w::b"].map(str::to_string);
+        let plan = Plan {
+            name: "w".into(),
+            handlers: Some(ids.clone().map(|id| (id, spans.clone())).into()),
+            ..Plan::default()
+        };
+        let run = RunResult {
+            functions: [
+                (ids[0].clone(), function("src/main.rs")),
+                (ids[1].clone(), function("OUT_DIR/pb/a.rs")),
+            ]
+            .into_iter()
+            .collect(),
+            coverage: Some(Coverage {
+                tool: Tool::Llvm,
+                files: [("src/main.rs".to_string(), total)].into(),
+            }),
+            catalog: ids.clone().map(|id| (id, Json::Object(Obj::new()))).into(),
+            ..RunResult::default()
+        };
+        let (list, _, _) = build_list(&plan, &run);
+        let functions = list["functions"].as_obj().unwrap();
+        let of = |id: &str| functions[id].as_obj().unwrap();
+        assert_eq!(of("w::a")["grade"].as_str(), Some("confirmed"));
+        assert_eq!(of("w::b")["grade"].as_str(), Some("declared"));
+        let seen = format!("{:?}", of("w::b")["not_seen"]);
+        assert!(seen.contains("a case ran code of pb/a.rs, which"), "{seen}");
     }
 
     /// A function with a file that the coverage does not have, or whose text is not the one that
