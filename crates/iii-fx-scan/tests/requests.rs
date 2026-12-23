@@ -895,6 +895,13 @@ fn an_imported_id_is_the_one_of_its_file() {
         "run.js | import { SAVE } from './all' | all.js | const A = 'db::a'; export { A as SAVE } | z.js | db::a",
         "run.js | import SAVE from './all' | all.js | const A = 'db::a'; export default A | z.js | db::a",
         "run.py | from ids import SAVE | ids.py | from z import SAVE | z.py | db::other",
+        // What the file exports, and not its private name.
+        "run.js | import { SAVE } from './all' | all.js | const SAVE = 'db::x'; const A = 'db::a'; export { A as SAVE } | z.js | db::a",
+        "run.js | import { SAVE } from './all' | all.js | const SAVE = 'db::x'; export { SAVE } from './z' | z.js | db::other",
+        "run.js | import { SAVE } from './all' | all.js | const SAVE = 'db::x'; export * from './z' | z.js | db::other",
+        "run.js | import { SAVE } from './all' | all.js | export const SAVE = 'db::a'; export * from './z' | z.js | db::a",
+        "run.js | import { SAVE } from './all' | all.js | const SAVE = 'db::a'; export { SAVE }; export * from './z' | z.js | db::a",
+        "run.js | const { SAVE } = require('./all') | all.js | const SAVE = 'db::x'; const A = 'db::a'; module.exports = { SAVE: A } | z.js | db::a",
         // The scan does not know the value.
         "run.ts | import { SAVE } from './ids' | ids.ts | export const SAVE = make('a') | z.ts | ?",
         "run.ts | import { SAVE } from './ids' | ids.ts | export let SAVE = 'db::a'; SAVE = make('a') | z.ts | ?",
@@ -1670,4 +1677,157 @@ fn each_scan_gives_the_calls_in_one_order() {
     for _ in 0..5 {
         assert_eq!(texts(), expected);
     }
+}
+
+/// Code outside the worker can call `send` of `server.serve({ send })`. The worker has another
+/// function named `serve`.
+#[test]
+fn a_package_that_gets_a_wrapper_can_call_it() {
+    let js = |code: &str| {
+        format!(
+            "{code}\nasync function send(id) {{ return iii.call({{ function_id: id }}) }}\n\
+             iii.registerFunction('w::known', async () => send('db::a'))\n\
+             iii.registerFunction('w::run', async () => go({{ send }}))\n"
+        )
+    };
+    let py = |code: &str| {
+        format!(
+            "{code}\ndef send(id):\n    return iii.call({{'function_id': id}})\n\
+             def known(p):\n    return send('db::a')\ndef run(p):\n    return GO(send=send)\n\
+             iii.register_function('w::known', known)\niii.register_function('w::run', run)\n"
+        )
+    };
+    let own = "export function serve(x) { return x.send('db::b') }\n\
+               export class Store { constructor(x) { x.send('db::b') } }\n";
+    let own_py = "def serve(send):\n    return send('db::b')\nclass Store:\n    \
+                  def __init__(self, send):\n        self.send = send\n";
+    let cases = [
+        // The import, what gets `send`, and what `w::run` calls. The scan finds a
+        // function by its name, so it takes the `serve` of the worker too.
+        (
+            "import * as server from 'http-kit'",
+            "server.serve(",
+            "? db::b",
+        ),
+        ("import { serve } from 'http-kit'", "serve(", "? db::b"),
+        ("import { Store } from 'http-kit'", "new Store(", "?"),
+        (
+            "import kit from 'http-kit'\nconst server = kit.create()",
+            "server.serve(",
+            "? db::b",
+        ),
+        ("const { serve } = require('http-kit')", "serve(", "? db::b"),
+        ("", "context.serve(", "? db::b"),
+        ("import { serve } from './a.js'", "serve(", "db::b"),
+        ("import * as a from './a.js'", "a.serve(", "db::b"),
+        ("const a = require('./a.js')", "a.serve(", "db::b"),
+        (
+            "function serve(x) { return x.send('db::b') }",
+            "serve(",
+            "db::b",
+        ),
+        (
+            "class Hub { serve(x) { return x.send('db::b') } }\nconst hub = new Hub()",
+            "hub.serve(",
+            "db::b",
+        ),
+    ];
+    for (import, get, expected) in cases {
+        let code = js(import).replace("go(", get);
+        assert_eq!(
+            called(&[("a.js", own), ("w.js", &code)]),
+            expected,
+            "{code}"
+        );
+    }
+    let cases = [
+        ("import http_kit", "http_kit.serve(", "?"),
+        ("from http_kit import Store", "Store(", "?"),
+        ("import a", "a.serve(", "db::b"),
+        ("from a import serve", "serve(", "db::b"),
+        (
+            "def serve(send):\n    return send('db::b')",
+            "serve(",
+            "db::b",
+        ),
+    ];
+    for (import, get, expected) in cases {
+        let code = py(import).replace("GO(", get);
+        assert_eq!(
+            called(&[("a.py", own_py), ("w.py", &code)]),
+            expected,
+            "{code}"
+        );
+    }
+}
+
+/// Each module gives the constant through all the modules of the next layer: 14^6 ways to it.
+#[test]
+fn a_constant_through_many_modules_is_fast() {
+    const WIDE: usize = 14;
+    let mut files = vec![(
+        "w.js".to_string(),
+        "import { SAVE } from './m0_0.js'\n\
+         iii.registerFunction('w::run', async () => iii.call({ function_id: SAVE }))\n"
+            .to_string(),
+    )];
+    for layer in 0..7 {
+        let next = (0..WIDE).map(|at| format!("export * from './m{}_{at}.js'\n", layer + 1));
+        let text = match layer {
+            6 => "export const SAVE = 'db::a'\n".to_string(),
+            _ => next.collect(),
+        };
+        files.extend((0..WIDE).map(|at| (format!("m{layer}_{at}.js"), text.clone())));
+    }
+    let files: Vec<_> = (files.iter())
+        .map(|(name, text)| (&**name, &**text))
+        .collect();
+    let start = Instant::now();
+    assert_eq!(called(&files), "db::a");
+    let time = start.elapsed();
+    assert!(time < Duration::from_secs(20), "{time:?}");
+}
+
+/// A setting that is no file of the package, or that is too large, can give `dayjs` to a file
+/// of the worker: the scan does not open it, and no module is surely a package.
+#[cfg(unix)]
+#[test]
+fn a_setting_that_the_scan_does_not_open_makes_no_package_sure() {
+    use std::os::unix::fs::symlink;
+
+    let registry = r#"{ "dependencies": { "dayjs": "1" } }"#;
+    let large = format!("{registry}{}", " ".repeat(2 << 20));
+    let project = tempfile::tempdir().expect("a temp folder");
+    let folder = project.path().join("w");
+    let write = |file: &str, text: &str| {
+        let file = project.path().join(file);
+        fs::create_dir_all(file.parent().expect("a folder")).expect("make the folder");
+        fs::write(file, text).expect("write the file");
+    };
+    write("package.json", registry);
+    write(
+        "w/lib/a.js",
+        "export default async function wipe(p) { return iii.call({ function_id: 'db::a' }) }\n",
+    );
+    write(
+        "w/w.js",
+        "import dayjs from 'dayjs'\niii.registerFunction('w::run', async (p) => dayjs(p))\n",
+    );
+    let called = || {
+        let found = scan(&folder, None).expect("the scan reads the worker");
+        let mut calls = found.calls.into_iter();
+        calls.any(|call| call.functions.iter().any(|id| id == "w::run"))
+    };
+    let setting = folder.join("package.json");
+    write("w/package.json", registry);
+    assert!(!called());
+    write("w/package.json", &large);
+    assert!(called());
+    fs::remove_file(&setting).expect("remove the file");
+    symlink("../package.json", &setting).expect("make the link");
+    assert!(called());
+    fs::remove_file(&setting).expect("remove the link");
+    // A folder, as a pipe: no regular file.
+    fs::create_dir(&setting).expect("make the folder");
+    assert!(called());
 }

@@ -143,7 +143,7 @@ pub use gomod::{GoFolder, go_folders};
 pub use schema::{Derived, Schemas};
 pub use source::{
     LANGUAGES, LocalFiles, Source, language_of, local_dependency_files, path_modules,
-    path_modules_declared, source_files, sources, syntax_error,
+    path_modules_declared, setting_files, source_files, sources, syntax_error,
 };
 pub use value::{EFFECT, Effect, Value};
 

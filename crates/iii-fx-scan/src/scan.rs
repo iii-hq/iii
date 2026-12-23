@@ -250,6 +250,8 @@ struct Scanner<'a> {
     arguments: RefCell<HashMap<(usize, usize), Vec<Asked<'a>>>>,
     /// The keys whose kept values are calls already (see [`Self::kept_calls`]).
     kept_keys: RefCell<HashSet<Key>>,
+    /// See [`Scanner::exported_constant`], by the file, the name and the steps.
+    exported_constants: RefCell<HashMap<(usize, String, usize), Option<Option<String>>>>,
 }
 
 impl<'a> Scanner<'a> {
@@ -299,6 +301,7 @@ impl<'a> Scanner<'a> {
             arguments: RefCell::new(HashMap::new()),
             passed_ids: RefCell::new(HashMap::new()),
             kept_keys: RefCell::new(HashSet::new()),
+            exported_constants: RefCell::new(HashMap::new()),
         }
     }
 
@@ -338,19 +341,12 @@ impl<'a> Scanner<'a> {
         (None, "not known")
     }
 
-    /// The constant that an import gives the name `name` in `file`: the one at the top of
-    /// the file that the import names, or of the file that gives it that name in turn. None
-    /// for a name that no import gives, and `Some(None)` when the scan does not find one text
-    /// for it.
+    /// The constant that an import gives the name `name` in `file`: the one that the file of
+    /// the import exports, which can be of another file in turn. None for a name that no import
+    /// gives, and `Some(None)` when the scan does not find one text for it.
     fn imported(&self, file: usize, name: &str) -> Option<Option<String>> {
         let from = self.langs[file].imported(&self.scopes[file], name)?;
-        let from = from
-            .iter()
-            .map(|(module, name)| (Some(module.clone()), name.clone()));
-        Some(
-            self.constant_from(file, name, from.collect(), HELPER_STEPS)
-                .flatten(),
-        )
+        Some(self.constant_from(file, name, from, HELPER_STEPS).flatten())
     }
 
     /// The constant that the modules `from`, each with the name there, give `name` in `file`.
@@ -359,46 +355,75 @@ impl<'a> Scanner<'a> {
         &self,
         file: usize,
         name: &str,
-        from: Vec<(Option<String>, String)>,
+        from: &[(String, String)],
         steps: usize,
     ) -> Option<Option<String>> {
-        let Some(steps) = steps.checked_sub(1) else {
-            return Some(None);
-        };
-        let lang = self.langs[file];
         let mut values = BTreeSet::new();
         for (module, original) in from {
+            self.scopes[file].step(1 + self.files.len() / 16);
             let all = original == "*";
-            let original = if all { name } else { &original };
-            let files = match module {
-                Some(module) => self.files_of(file, &module),
-                None => vec![file],
-            };
+            let original = if all { name } else { original };
+            let files = self.files_of(file, module);
             if files.is_empty() && !all {
                 values.insert(None);
             }
             for to in files {
-                let scopes = &self.scopes[to];
-                let own = |name: &str| lang.at_top(scopes, name);
-                let value = match own(original) {
-                    Bound::Value(value, _) => Some(unquote(Some(value))),
-                    Bound::Outside => {
-                        let mut from = lang.exports(scopes, original);
-                        from.retain(|(module, name)| module.is_some() || name != original);
-                        let imports = lang.imported(scopes, original).unwrap_or_default();
-                        from.extend(imports.iter().map(|(m, n)| (Some(m.clone()), n.clone())));
-                        self.constant_from(to, original, from, steps)
-                    }
-                    _ => Some(None),
-                };
+                let value = self.exported_constant(to, original, steps);
                 // `export *` of two files: the other one can have it.
                 if value.is_some() || !all {
                     values.insert(value.flatten());
                 }
             }
         }
-        let one = values.pop_first()?;
-        Some(one.filter(|_| values.is_empty()))
+        one_of(values)
+    }
+
+    /// The constant that `file` gives another file as `name`. None when it does not have it.
+    fn exported_constant(&self, file: usize, name: &str, steps: usize) -> Option<Option<String>> {
+        let (lang, scopes) = (self.langs[file], &self.scopes[file]);
+        let steps = steps.checked_sub(1).filter(|_| !scopes.over());
+        let Some(steps) = steps else {
+            return Some(None);
+        };
+        let key = (file, name.to_string(), steps);
+        if let Some(known) = self.exported_constants.borrow().get(&key) {
+            return known.clone();
+        }
+        let of_import = |name: &str| {
+            let from = lang.imported(scopes, name)?;
+            self.constant_from(file, name, from, steps)
+        };
+        let own = |name: &str| match lang.at_top(scopes, name) {
+            Bound::Value(value, _) => Some(unquote(Some(value))),
+            Bound::Outside => of_import(name),
+            _ => Some(None),
+        };
+        let (all, named): (Vec<_>, Vec<_>) =
+            (lang.exports(scopes, name).into_iter()).partition(|(_, original)| original == "*");
+        let value = if named.is_empty() {
+            let from: Vec<_> = (all.into_iter())
+                .filter_map(|(module, original)| Some((module?, original)))
+                .collect();
+            let public = from.is_empty() || lang.declares_export(scopes, name);
+            let of_all = || self.constant_from(file, name, &from, steps);
+            // A name that the file does not export can be the one of an `export *` too.
+            (!public).then(of_all).flatten().or_else(|| own(name))
+        } else {
+            // `export { A as SAVE }` is `A`, also when the file has its own `SAVE`.
+            let of_export = |(module, original): (Option<String>, String)| match module {
+                Some(module) => self.constant_from(file, name, &[(module, original)], steps),
+                None => own(&original),
+            };
+            one_of(
+                named
+                    .into_iter()
+                    .map(|one| of_export(one).flatten())
+                    .collect(),
+            )
+        };
+        let mut known = self.exported_constants.borrow_mut();
+        known.insert(key, value.clone());
+        value
     }
 
     /// The files of the worker that `module` can be in an import of `file`.
@@ -1151,6 +1176,12 @@ impl<'a> Scanner<'a> {
     }
 }
 
+/// The only value of `values`, `Some(None)` for more than one.
+fn one_of(mut values: BTreeSet<Option<String>>) -> Option<Option<String>> {
+    let one = values.pop_first()?;
+    Some(one.filter(|_| values.is_empty()))
+}
+
 /// What a call names. A function of the library as a value names itself.
 fn callee(call: N) -> Option<N> {
     let is_name = call.is(&["identifier", "scoped_identifier"]);
@@ -1238,7 +1269,12 @@ pub(crate) fn scan(
         crate_of.extend(std::iter::repeat_n(index + 1, read.len()));
         files.extend(read);
     }
-    let packages = Rc::new(Packages::new(folder, &files));
+    let packages = Rc::new(Packages::new(files.iter().zip(&crate_of).map(
+        |(file, package)| match package.checked_sub(1) {
+            Some(dependency) => (&*dependencies[dependency].folder, file),
+            None => (folder, file),
+        },
+    )));
     let worker = Worker {
         folder,
         own,

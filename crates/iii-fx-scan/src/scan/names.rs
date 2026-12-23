@@ -137,23 +137,28 @@ impl<'a> Scanner<'a> {
 
     fn all_kept(&self) -> HashMap<Key, Vec<At<'a>>> {
         let mut out: HashMap<Key, Vec<At<'a>>> = HashMap::new();
-        let nodes = self.roots.iter().flat_map(|root| root.walk());
-        let classes = ["class_declaration", "class_definition", "class"];
-        let classes: HashSet<String> = nodes
-            .filter(|node| node.is(&classes))
-            .filter_map(|node| node.field("name").map(N::text))
-            .collect();
+        let mut classes: HashMap<String, Vec<usize>> = HashMap::new();
+        for (file, root) in self.roots.iter().enumerate() {
+            let kinds = ["class_declaration", "class_definition", "class"];
+            for name in (root.walk().filter(|node| node.is(&kinds))).filter_map(|n| n.field("name"))
+            {
+                classes.entry(name.text()).or_default().push(file);
+            }
+        }
         for (file, &root) in self.roots.iter().enumerate() {
             let lang = self.langs[file];
             if !matches!(lang, Lang::JavaScript | Lang::Python) {
                 continue;
             }
-            let own = |name: &str| {
+            let own = |name: &str, here: bool| {
                 let keys = [
                     Key::Name(name.to_string()),
                     Key::Member(lang, name.to_string()),
                 ];
-                classes.contains(name) || keys.iter().any(|key| self.definitions.contains_key(key))
+                let found = keys.iter().filter_map(|key| self.definitions.get(key));
+                let of_class = classes.get(name).into_iter().flatten().copied();
+                let mut files = found.flatten().map(|(to, _)| *to).chain(of_class);
+                files.any(|to| !here || to == file)
             };
             let mut callees = HashSet::new();
             for node in root.walk() {

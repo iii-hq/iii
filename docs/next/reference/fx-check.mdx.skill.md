@@ -475,6 +475,12 @@ git merge can make such a file.
   `Cargo.toml`, `Cargo.lock`, `go.mod`, `go.sum`, `go.work`, `package.json`, `package-lock.json`,
   `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, `bun.lockb`, `pyproject.toml`,
   `requirements.txt`, `setup.cfg`, `Pipfile`, `Pipfile.lock`, `uv.lock`, `poetry.lock`, `pdm.lock`.
+- Each setting that can give a JavaScript or Python file the name of a package, in a folder of the
+  code and in each folder above it up to the worker folder: `package.json`, `tsconfig*.json`,
+  `jsconfig*.json`, `deno*.json`, `import*.json`, `pnpm-workspace.yaml`, `.babelrc*`, a code or JSON
+  file with `.config.` in its name, `pyproject.toml`, `setup.cfg`, and `setup.py`. The scan opens a
+  regular file of at most 1 MiB whose real path is in the worker folder. When there is another one,
+  it takes no module for a package.
 - The `setup` file of each [fixture](#fixtures) of `cases.json`.
 - Each path dependency of a Rust worker, and each path dependency of those in turn: its code and its
   `Cargo.toml`, not its lockfile. The check reads `dependencies`, `build-dependencies`, and the
@@ -505,9 +511,9 @@ git merge can make such a file.
 - A key is the path from the worker folder, with `/`: `../crates/worker-paths/src/lib.rs`. The keys
   are in the order of their path parts.
 - Each local dependency of a Go, JavaScript, or Python worker that the scan reads (see
-  [The functions of the source](#the-functions-of-the-source)): its code that the scan reads and its
-  manifest (`go.mod`, `package.json`, `pyproject.toml`, `setup.py`, `setup.cfg`). One that the scan
-  cannot read is a warning, `<manifest>:<line>: <what> is a local dependency that the scan does not
+  [The functions of the source](#the-functions-of-the-source)): its code that the scan reads, its
+  settings, and its manifest (`go.mod`, `package.json`, `pyproject.toml`, `setup.py`, `setup.cfg`).
+  One that the scan cannot read is a warning, `<manifest>:<line>: <what> is a local dependency that the scan does not
   read: <why>.`
 - A path dependency on a package of the library [`worker-clients`](#the-library-worker-clients) is
   not in `source` and gives no warning, in each language. A package of the library is a folder whose

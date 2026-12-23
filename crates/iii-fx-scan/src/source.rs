@@ -528,14 +528,33 @@ fn sha256(bytes: &[u8]) -> String {
     hex
 }
 
+/// The settings that say which modules of the JavaScript and Python code `files` of `folder`
+/// are packages (`package.json`, `tsconfig.json`, `pyproject.toml`), each with its SHA-256.
+/// `files` are names of [`source_files`]. One that the scan cannot read is not here.
+pub fn setting_files<'n>(
+    folder: &Path,
+    files: impl Iterator<Item = &'n str>,
+) -> Vec<(String, String)> {
+    let read = files.filter(|file| {
+        language_of(suffix(file)).is_some_and(|(lang, _)| ["javascript", "python"].contains(&lang))
+    });
+    let settings = crate::lang::settings(folder, read).into_iter();
+    let named = settings.filter_map(|(path, bytes)| {
+        let name = parts_of(path.strip_prefix(folder).ok()?).join("/");
+        Some((name, sha256(&bytes.ok()?)))
+    });
+    named.collect()
+}
+
 /// The files of the local dependencies with their hash, and the texts of
 /// the ones that the scan cannot read: see [`local_dependency_files`].
 pub type LocalFiles = (Vec<(String, String)>, Vec<String>);
 
 /// The local dependencies of Go, JavaScript and Python of the worker in
-/// `folder` (see the scan): each file of them that the scan reads and each
-/// manifest of them, with its SHA-256, named from the worker folder
-/// (`../lib/index.ts`, `../lib/package.json`); and a text for each local
+/// `folder` (see the scan): each file of them that the scan reads, each
+/// manifest and each setting of them ([`setting_files`]), with its SHA-256,
+/// named from the worker folder (`../lib/index.ts`, `../lib/package.json`);
+/// and a text for each local
 /// dependency that the scan cannot read, which makes each function of the
 /// worker unread.
 pub fn local_dependency_files(folder: &Path) -> Result<LocalFiles> {
@@ -546,6 +565,11 @@ pub fn local_dependency_files(folder: &Path) -> Result<LocalFiles> {
         let read = dependency_sources(dependency)?;
         if read.is_empty() {
             refused.push(dependency.no_code());
+        }
+        let prefix = format!("{}/", dependency.prefix);
+        let names = read.iter().filter_map(|src| src.name.strip_prefix(&prefix));
+        for (name, hash) in setting_files(&dependency.folder, names) {
+            files.push((format!("{prefix}{name}"), hash));
         }
         for src in read {
             let hash = sha256(&src.code);

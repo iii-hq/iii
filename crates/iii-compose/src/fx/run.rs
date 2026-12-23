@@ -630,6 +630,7 @@ impl Plan {
                 types,
                 sites: &worker.scan.calls,
                 functions: &worker.scan.functions,
+                unread: &worker.scan.unread,
             })
             .collect();
         let mut plan = Plan {
@@ -2759,6 +2760,7 @@ mod tests {
             types: &plan.types,
             sites: &plan.sites,
             functions: plan.handlers.as_ref().expect("handlers"),
+            unread: &[],
         };
         plan.project = project_of(&[scanned], &IndexMap::new());
         futures::executor::block_on(check(&plan, &mut Replay::new(observed))).expect("run")

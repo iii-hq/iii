@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use iii_fx_scan::{Call, EFFECT, OTHER_ID, START, Type, Value};
+use iii_fx_scan::{Call, EFFECT, OTHER_ID, START, Type, Unread, Value};
 use indexmap::IndexMap;
 
 use super::databases::{not_listed_table, same_table};
@@ -583,6 +583,7 @@ pub struct Scanned<'a> {
     pub types: &'a [Found],
     pub sites: &'a [Call],
     pub functions: &'a Handlers,
+    pub unread: &'a [Unread],
 }
 
 /// What each function of the project does: from the source of its worker, or from
@@ -597,9 +598,11 @@ pub fn project_of(scanned: &[Scanned], interfaces: &IndexMap<String, Obj>) -> Pr
                 .filter(|t| t.functions.contains(function_id))
                 .cloned()
                 .collect();
-            let calls = calls_of(function_id, worker.types, worker.sites)
-                .into_keys()
-                .collect();
+            let calls = calls_of(function_id, worker.types, worker.sites).into_keys();
+            // Code that the scan cannot read can do more.
+            let mut unread = worker.unread.iter().filter_map(|one| one.id.as_ref());
+            let more = unread.any(|id| id == function_id).then_some(None);
+            let calls = calls.chain(more).collect();
             project.insert(
                 function_id.clone(),
                 Known::Source {
@@ -1123,9 +1126,48 @@ mod tests {
                 types: &notes,
                 sites: &sites,
                 functions: &functions,
+                unread: &[],
             }],
             &interfaces,
         )
+    }
+
+    /// The scan of another worker leaves out a file: its functions can do more than their
+    /// items, and a caller gets an `unknown` item for that.
+    #[test]
+    fn a_function_whose_code_the_scan_does_not_read_can_do_more() {
+        let types = [found(
+            "Write<Log>",
+            r#"{"kind": "write", "memory": "log"}"#,
+            (3, 3),
+            &["b::run"],
+        )];
+        let functions = Handlers::from([
+            ("b::run".to_string(), vec![("b.ts".to_string(), 1, 5)]),
+            ("b::ping".to_string(), vec![("b.py".to_string(), 1, 5)]),
+        ]);
+        let unread = [Unread {
+            file: "big.ts".into(),
+            line: 1,
+            id: Some("b::run".into()),
+            why: "the scan does not read this file".into(),
+        }];
+        let scanned = Scanned {
+            name: "b",
+            types: &types,
+            sites: &[],
+            functions: &functions,
+            unread: &unread,
+        };
+        let project = project_of(&[scanned], &IndexMap::new());
+        let kinds = |id| {
+            let effects = does(id, &project).into_iter();
+            effects
+                .map(|effect| py_str(&effect["kind"]))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kinds("b::run"), ["write", "unknown"]);
+        assert!(kinds("b::ping").is_empty());
     }
 
     #[test]

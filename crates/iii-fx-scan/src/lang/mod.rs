@@ -20,7 +20,7 @@ pub(crate) use python::nfkc as python_name;
 mod rust;
 pub(crate) use library::Library;
 pub(crate) use names::{Name, Renamed, Renames};
-pub(crate) use packages::Packages;
+pub(crate) use packages::{Packages, settings};
 pub(crate) use rust::{
     Piece, field_of_type, format_pieces, impl_of, impl_trait_path, impl_type, in_use,
     is_value_name, named_type, shorthand, type_name, typed_field, varied_constants,
@@ -31,10 +31,10 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 
-use crate::Bindings;
 use crate::source::elements;
 use crate::tree::{N, called, object_of, starts_upper, strip_chars, text, unquote};
 use crate::value::{Dict, Value};
+use crate::{Bindings, HELPER_STEPS};
 
 /// A parameter of a function, as a caller fills it.
 pub(crate) struct Param {
@@ -322,6 +322,15 @@ impl Lang {
             Lang::JavaScript => javascript::exports(scopes, name),
             _ => vec![],
         }
+    }
+
+    /// The statement at the top of a file that declares `name` exports it: `export const SAVE`.
+    pub(crate) fn declares_export(self, scopes: &Scopes, name: &str) -> bool {
+        let Bound::Value(value, _) = self.at_top(scopes, name) else {
+            return false;
+        };
+        let around = scopes.around(value);
+        around.iter().any(|p| p.kind() == "export_statement")
     }
 
     /// The constants of a file with a text value, in the order of the source.
@@ -619,13 +628,14 @@ impl Lang {
     /// The keys of the functions that the code keeps as a value at `node`: `send` of
     /// `requests.map(send)`, `client.send` of `client.send.bind(client)`. The scan follows
     /// another name (`const s = send`) and a member (`store.send = send`): they keep nothing
-    /// here. But not the field of an object that code outside the worker gets:
-    /// `serve({ send })`, where `own` does not know the function `serve`.
+    /// here. But not the field of an object that code outside the worker can get:
+    /// `serve({ send })`, when `serve` is not surely of the worker (see [`Lang::of_worker`]).
+    /// `own`: the worker has a function or a class of the name, or the file has it.
     pub(crate) fn kept_keys<'a>(
         self,
         scopes: &Scopes<'a>,
         node: N<'a>,
-        own: impl Fn(&str) -> bool,
+        own: impl Fn(&str, bool) -> bool,
     ) -> Vec<Key> {
         let (data, gets) = match (self, node.kind()) {
             (
@@ -643,7 +653,11 @@ impl Lang {
             }
             _ => return vec![],
         };
-        if data || gets.is_some_and(|gets| gets.is_none_or(|code| own(&last_name(code)))) {
+        let of_worker = |code: N<'a>| {
+            own(&last_name(code), false)
+                && self.of_worker(scopes, code, &|name| own(name, true), HELPER_STEPS)
+        };
+        if data || gets.is_some_and(|gets| gets.is_none_or(of_worker)) {
             return vec![];
         }
         let mut keys = self.held_keys(scopes, node, Use::Keep);
@@ -652,6 +666,53 @@ impl Lang {
             keys.push(Key::Name(node.text()));
         }
         keys
+    }
+
+    /// The function that the code calls as `code` is surely of the worker, by the name that it
+    /// starts at: a function or a class of the file (`in_file`), an import of a module that is
+    /// no package, or an object that such a function makes.
+    fn of_worker<'a>(
+        self,
+        scopes: &Scopes<'a>,
+        code: N<'a>,
+        in_file: &dyn Fn(&str) -> bool,
+        steps: usize,
+    ) -> bool {
+        let (start, own_method) = match self {
+            Lang::JavaScript => javascript::callee_start(scopes, code),
+            Lang::Python => python::callee_start(scopes, code),
+            Lang::Go | Lang::Rust => return false,
+        };
+        if own_method {
+            return true;
+        }
+        let Some(steps) = steps.checked_sub(1) else {
+            return false;
+        };
+        let own = |module: &str| scopes.own_module(self, module);
+        let again = |code: N<'a>| self.of_worker(scopes, code, in_file, steps);
+        match start.kind() {
+            "call_expression" | "new_expression" | "call" => {
+                if let Some(call) = javascript::required(Some(start)) {
+                    let module = self.call_args(call).first().copied();
+                    return javascript::string_value(module).is_some_and(|module| own(&module));
+                }
+                let made = ["function", "constructor"]
+                    .iter()
+                    .find_map(|f| start.field(f));
+                made.is_some_and(again)
+            }
+            "identifier" => match self.bound(scopes, start) {
+                Some(Bound::Value(value, _)) => value.is(self.function_types()) || again(value),
+                Some(Bound::Outside) => {
+                    let from = self.imported(scopes, &start.text()).unwrap_or_default();
+                    !from.is_empty() && from.iter().all(|(module, _)| own(module))
+                }
+                Some(Bound::Other) => in_file(&start.text()),
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     /// The keys of the functions that a node can name. JavaScript, Python and

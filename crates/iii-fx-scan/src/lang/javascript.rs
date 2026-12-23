@@ -488,6 +488,14 @@ fn own_method<'a>(scopes: &Scopes<'a>, function: N<'a>) -> Option<Own<'a>> {
     (!methods.is_empty()).then_some(Own { methods, sure })
 }
 
+/// What the function `code` of a call starts at: `http` of `http.server.serve`. And whether
+/// `code` is a method that the file writes.
+pub(super) fn callee_start<'a>(scopes: &Scopes<'a>, code: N<'a>) -> (N<'a>, bool) {
+    let code = inside(code);
+    let start = chain(Some(code)).0.map_or(code, inside);
+    (start, own_method(scopes, code).is_some())
+}
+
 /// The function of a call only reads the object of its first argument: it is the client, or
 /// a method of the file that does no more.
 fn call_reads<'a>(scopes: &Scopes<'a>, function: N<'a>) -> bool {
