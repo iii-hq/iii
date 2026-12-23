@@ -2852,7 +2852,6 @@ mod tests {
         assert!(error.contains("stale: a.md. Give"), "{error}");
     }
 
-    /// As `config-client` in 36 files of iii-hq/workers: a literal `#[path]` is no ERROR.
     #[test]
     fn a_file_that_ran_and_that_the_scan_did_not_read_is_an_error() {
         use super::super::run::{Coverage, Function};
@@ -2917,6 +2916,7 @@ mod tests {
         assert!(!missing(Tool::Llvm, "src/a.rs", &some, "1"));
     }
 
+    /// As `config-client` in 36 files of iii-hq/workers: a literal `#[path]` is no ERROR.
     #[test]
     fn a_path_module_out_of_the_package_is_an_error_only_when_its_path_is_not_read() {
         let tree = Tree::new();
