@@ -1431,7 +1431,10 @@ pub async fn run_cases<D: Driver>(plan: &Plan, driver: &mut D) -> Result<RunResu
                 // shows it for a private function that it ran too, when its type is on a line that
                 // ran. Only a case that passes, with each statement explained.
                 let shows = told && step.ok && is_last;
-                in_step.remove(function_id);
+                // The case calls it, and an observer can call it too.
+                if !plan.observing.iter().any(|o| o.target == function_id) {
+                    in_step.remove(function_id);
+                }
                 for id in private.ran_for(&step, &calls) {
                     let with = ran_with.entry(id.to_string()).or_default();
                     with.extend(in_step.iter().cloned());
@@ -3391,6 +3394,8 @@ s|}
                 &[],
                 "confirmed",
             ),
+            // The case of the target, which can make the event too.
+            ("its own source", "w::b", Some("w::b"), &[], ALL, "declared"),
             // The case of a function of the worker that makes the event, and calls it too.
             ("an own source", "w::d", Some("w::b"), &[], ALL, "declared"),
             (
@@ -3503,7 +3508,7 @@ s|}
             plan.cases.truncate(2);
             run.runs.truncate(2);
         }
-        let cases: [(&str, &str, &[u32], Change); 21] = [
+        let cases: [(&str, &str, &[u32], Change); 22] = [
             ("its case and its caller", "confirmed", ALL, |_, _| {}),
             ("a write of its caller", "declared", ALL, with_write),
             (
@@ -3551,8 +3556,28 @@ s|}
                 ALL,
                 |plan, run| {
                     only_in_code(plan, run);
+                    no_case_of_it(plan, run);
                     called_by(plan, &["w::b"]);
                     also_ran(run, 0, &[], true);
+                    let start = run.start.step.snapshot.as_mut().expect("lines");
+                    start.last.get_mut("w.ts").expect("w.ts").extend([21, 22]);
+                },
+            ),
+            (
+                "a write with no type in another case that runs its helper",
+                "unknown",
+                &[20, 21, 22, 30],
+                |plan, run| {
+                    let handlers = plan.handlers.as_mut().expect("handlers");
+                    let helper = ("w.ts".to_string(), 30, 30);
+                    handlers.get_mut("w::c").expect("w::c").push(helper.clone());
+                    handlers.get_mut("w::b").expect("w::b").push(helper);
+                    also_ran(run, 1, &[30], false);
+                    run.runs[1].step.files = vec![FileChange {
+                        access: "write".into(),
+                        path: "/work/x".into(),
+                        detail: "created".into(),
+                    }];
                 },
             ),
             (
