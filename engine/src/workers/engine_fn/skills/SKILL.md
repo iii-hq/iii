@@ -122,8 +122,8 @@ containers:
 - On the host, Compose ignores the manifest's `scripts.install`; use the container's `scripts.build`.
 - Compose sets `III_URL` and these connect calls read it: pass no address, even where an example does.
 - In Rust and Go, block at the end of `main`, or the worker exits.
-- After the project's first start, `compose::up` ignores hand edits to its file. Call `compose::add` with `{ workers: [{ worker: './workers/greeter', scripts: { build: 'npm install' } }] }` instead: it writes and starts the container, and unchanged workers keep running.
-- After a code change, run `compose::build` with `worker=greeter`, wait for it to finish, then `compose::restart` it: a restart never rebuilds.
+- After the project's first start, `compose::up` ignores hand edits to its file. Call `compose::add` with `{ workers: [{ worker: './workers/greeter', scripts: { build: 'npm install' } }] }` instead: it writes and starts the container, and unchanged workers keep running. It answers `accepted` with an `operation_id` before that is done: read `compose::operation` with that id until it says `succeeded`.
+- After a code change, run `compose::build` with `worker=greeter`, wait the same way for `succeeded`, then `compose::restart` it. A restart never rebuilds, so do not restart after a failed build.
 
 > Discover in order. Don't jump to a worker you remember; the registry may hold a better fit, and the right surface is whatever the live engine and registry report — not training-data recall.
 
