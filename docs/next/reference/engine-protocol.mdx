@@ -1667,6 +1667,9 @@ namespace of the named function). Both must pass before the provider gets the jo
 tiers do not admit the write of the provider cannot queue a function, as it cannot call the provider
 itself. A provider with no declared effects is `unknown`: the caller needs an `unknown` grant for it.
 The limits of the caller stop at the queue: the call that the queue makes later starts a new chain.
+If the worker of the provider registers it again between this check and the job, the `enqueue` can
+fail with the code `enqueue_error` and a message that starts with `FX_DENIED`. The provider then does
+not get the job, and a new `enqueue` is checked against the new registration.
 
 Observer creation checks read access for an available source worker (not merely a resource type) and
 coverage for an available target. An absent or still-publishing endpoint can stay pending; a known
