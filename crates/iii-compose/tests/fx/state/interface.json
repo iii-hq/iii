@@ -157,7 +157,7 @@
             "config": "adapter.config.file_path",
             "default": "data/state"
           },
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "read",
@@ -167,7 +167,7 @@
             "config": "adapter.config.file_path",
             "default": "data/state"
           },
-          "grade": "ran"
+          "evidence": "ran"
         }
       ]
     },
@@ -235,7 +235,7 @@
             "config": "adapter.config.file_path",
             "default": "data/state"
           },
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "read",
@@ -245,7 +245,7 @@
             "config": "adapter.config.file_path",
             "default": "data/state"
           },
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "delete",
@@ -255,12 +255,12 @@
             "config": "adapter.config.file_path",
             "default": "data/state"
           },
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "call",
           "function": "engine::workers::list",
-          "grade": "in code"
+          "evidence": "in code"
         }
       ]
     },
@@ -312,7 +312,7 @@
             "config": "adapter.config.file_path",
             "default": "data/state"
           },
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "read",
@@ -322,12 +322,12 @@
             "config": "adapter.config.file_path",
             "default": "data/state"
           },
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "call",
           "function": "state::on-changed",
-          "grade": "in code"
+          "evidence": "in code"
         }
       ]
     },
@@ -367,7 +367,7 @@
             "config": "adapter.config.file_path",
             "default": "data/state"
           },
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "write",
@@ -377,7 +377,7 @@
             "config": "adapter.config.file_path",
             "default": "data/state"
           },
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "delete",
@@ -387,12 +387,12 @@
             "config": "adapter.config.file_path",
             "default": "data/state"
           },
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "call",
           "function": "state::on-changed",
-          "grade": "in code"
+          "evidence": "in code"
         }
       ]
     },
@@ -432,7 +432,7 @@
             "config": "adapter.config.file_path",
             "default": "data/state"
           },
-          "grade": "ran"
+          "evidence": "ran"
         }
       ]
     },
@@ -468,7 +468,7 @@
             "config": "adapter.config.file_path",
             "default": "data/state"
           },
-          "grade": "ran"
+          "evidence": "ran"
         }
       ]
     },
@@ -505,7 +505,7 @@
             "config": "adapter.config.file_path",
             "default": "data/state"
           },
-          "grade": "ran"
+          "evidence": "ran"
         }
       ]
     },
@@ -550,7 +550,7 @@
             "config": "adapter.config.file_path",
             "default": "data/state"
           },
-          "grade": "ran"
+          "evidence": "ran"
         }
       ]
     },
@@ -677,7 +677,7 @@
             "config": "adapter.config.file_path",
             "default": "data/state"
           },
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "delete",
@@ -687,12 +687,12 @@
             "config": "adapter.config.file_path",
             "default": "data/state"
           },
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "call",
           "function": "configuration::get",
-          "grade": "in code"
+          "evidence": "in code"
         }
       ]
     },
@@ -744,7 +744,7 @@
             "config": "adapter.config.file_path",
             "default": "data/state"
           },
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "read",
@@ -754,12 +754,12 @@
             "config": "adapter.config.file_path",
             "default": "data/state"
           },
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "call",
           "function": "state::on-changed",
-          "grade": "in code"
+          "evidence": "in code"
         }
       ]
     },
@@ -1017,7 +1017,7 @@
             "config": "adapter.config.file_path",
             "default": "data/state"
           },
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "read",
@@ -1027,12 +1027,12 @@
             "config": "adapter.config.file_path",
             "default": "data/state"
           },
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "call",
           "function": "state::on-changed",
-          "grade": "in code"
+          "evidence": "in code"
         }
       ]
     }

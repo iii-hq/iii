@@ -15,7 +15,7 @@
               "config": "up.url",
               "default": "ws://peer.example:49135"
             },
-            "grade": "in code"
+            "evidence": "in code"
           }
         ]
       }

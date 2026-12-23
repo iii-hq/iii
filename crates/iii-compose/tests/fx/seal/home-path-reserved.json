@@ -16,7 +16,7 @@
               "env": "ADC_A",
               "default": "~/adc.json"
             },
-            "grade": "in code"
+            "evidence": "in code"
           },
           {
             "kind": "read",
@@ -26,7 +26,7 @@
               "env": "ADC_B",
               "default": "/var/lib/iii/adc.json"
             },
-            "grade": "in code"
+            "evidence": "in code"
           }
         ]
       }

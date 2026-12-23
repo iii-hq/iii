@@ -15,7 +15,7 @@
               "config": "svc",
               "default": "http://CANARY.example"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       },
@@ -31,7 +31,7 @@
               "config": "deep",
               "default": "http://CANARY.example"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       }

@@ -5637,7 +5637,7 @@ containers:
                 "effects": [{
                     "kind": "write", "name": "api:Data",
                     "place": {"folder": "/srv/recorded", "config": "data.dir", "default": "data"},
-                    "grade": "seen",
+                    "evidence": "seen",
                 }],
             }],
         });
@@ -5757,7 +5757,7 @@ containers:
         let backend = |key: &str, default: &str| {
             serde_json::json!({
                 "kind": "connect", "name": format!("queue:{key}"),
-                "place": {"config": key, "default": default}, "grade": "in code",
+                "place": {"config": key, "default": default}, "evidence": "in code",
             })
         };
         let interface = serde_json::json!({

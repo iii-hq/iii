@@ -9,7 +9,7 @@
       "grade": "confirmed",
       "laws": ["idempotent"],
       "effects": [
-        { "kind": "write", "name": "orders:Orders", "place": { "memory": "orders" }, "grade": "ran" }
+        { "kind": "write", "name": "orders:Orders", "place": { "memory": "orders" }, "evidence": "ran" }
       ]
     },
     {
@@ -20,7 +20,7 @@
       "grade": "declared",
       "laws": [],
       "effects": [
-        { "kind": "read", "name": "orders:Orders", "place": { "memory": "orders" }, "grade": "in code" }
+        { "kind": "read", "name": "orders:Orders", "place": { "memory": "orders" }, "evidence": "in code" }
       ]
     },
     {

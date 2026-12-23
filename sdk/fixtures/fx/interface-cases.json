@@ -39,12 +39,12 @@
                   "place": {
                     "memory": "notes"
                   },
-                  "grade": "ran"
+                  "evidence": "ran"
                 },
                 {
                   "kind": "call",
                   "function": "state::get",
-                  "grade": "seen"
+                  "evidence": "seen"
                 },
                 {
                   "kind": "read",
@@ -78,12 +78,12 @@
                 "place": {
                   "memory": "notes"
                 },
-                "grade": "ran"
+                "evidence": "ran"
               },
               {
                 "kind": "call",
                 "function": "state::get",
-                "grade": "seen"
+                "evidence": "seen"
               },
               {
                 "kind": "read",
@@ -148,12 +148,12 @@
                   "place": {
                     "memory": "stock"
                   },
-                  "grade": "seen"
+                  "evidence": "seen"
                 },
                 {
                   "kind": "call",
                   "function": "audit::log",
-                  "grade": "in code"
+                  "evidence": "in code"
                 },
                 {
                   "kind": "write",
@@ -185,7 +185,7 @@
                 {
                   "kind": "call",
                   "function": "configuration::get",
-                  "grade": "in code"
+                  "evidence": "in code"
                 }
               ]
             },
@@ -216,12 +216,12 @@
                 "place": {
                   "memory": "stock"
                 },
-                "grade": "seen"
+                "evidence": "seen"
               },
               {
                 "kind": "call",
                 "function": "audit::log",
-                "grade": "in code"
+                "evidence": "in code"
               },
               {
                 "kind": "write",
@@ -253,7 +253,7 @@
               {
                 "kind": "call",
                 "function": "configuration::get",
-                "grade": "in code"
+                "evidence": "in code"
               }
             ],
             "grade": "declared",
@@ -287,7 +287,7 @@
                   "place": {
                     "memory": "stock"
                   },
-                  "grade": "seen"
+                  "evidence": "seen"
                 }
               ]
             },
@@ -313,12 +313,12 @@
                     "host": "api.supplier.example",
                     "port": 443
                   },
-                  "grade": "seen"
+                  "evidence": "seen"
                 },
                 {
                   "kind": "call",
                   "function": "audit::log",
-                  "grade": "ran"
+                  "evidence": "ran"
                 },
                 {
                   "kind": "write",
@@ -353,12 +353,12 @@
                   "host": "api.supplier.example",
                   "port": 443
                 },
-                "grade": "seen"
+                "evidence": "seen"
               },
               {
                 "kind": "call",
                 "function": "audit::log",
-                "grade": "ran"
+                "evidence": "ran"
               },
               {
                 "kind": "write",
@@ -385,7 +385,7 @@
                 "place": {
                   "memory": "stock"
                 },
-                "grade": "seen"
+                "evidence": "seen"
               }
             ],
             "grade": "confirmed",
@@ -501,12 +501,12 @@
                   "place": {
                     "memory": "notes"
                   },
-                  "grade": "ran"
+                  "evidence": "ran"
                 },
                 {
                   "kind": "call",
                   "function": "state::get",
-                  "grade": "seen"
+                  "evidence": "seen"
                 },
                 {
                   "kind": "read",
@@ -683,12 +683,12 @@
                   "place": {
                     "memory": "notes"
                   },
-                  "grade": "ran"
+                  "evidence": "ran"
                 },
                 {
                   "kind": "call",
                   "function": "state::get",
-                  "grade": "seen"
+                  "evidence": "seen"
                 },
                 {
                   "kind": "read",
@@ -749,12 +749,12 @@
                   "place": {
                     "memory": "notes"
                   },
-                  "grade": "ran"
+                  "evidence": "ran"
                 },
                 {
                   "kind": "call",
                   "function": "state::get",
-                  "grade": "seen"
+                  "evidence": "seen"
                 },
                 {
                   "kind": "read",
@@ -799,12 +799,12 @@
                 "place": {
                   "memory": "notes"
                 },
-                "grade": "ran"
+                "evidence": "ran"
               },
               {
                 "kind": "call",
                 "function": "state::get",
-                "grade": "seen"
+                "evidence": "seen"
               },
               {
                 "kind": "read",
@@ -866,12 +866,12 @@
                   "place": {
                     "memory": "notes"
                   },
-                  "grade": "ran"
+                  "evidence": "ran"
                 },
                 {
                   "kind": "call",
                   "function": "state::get",
-                  "grade": "seen"
+                  "evidence": "seen"
                 },
                 {
                   "kind": "read",
@@ -918,12 +918,12 @@
                 "place": {
                   "memory": "notes"
                 },
-                "grade": "ran"
+                "evidence": "ran"
               },
               {
                 "kind": "call",
                 "function": "state::get",
-                "grade": "seen"
+                "evidence": "seen"
               },
               {
                 "kind": "read",
@@ -985,12 +985,12 @@
                   "place": {
                     "memory": "notes"
                   },
-                  "grade": "ran"
+                  "evidence": "ran"
                 },
                 {
                   "kind": "call",
                   "function": "state::get",
-                  "grade": "seen"
+                  "evidence": "seen"
                 },
                 {
                   "kind": "read",
@@ -1030,12 +1030,12 @@
                 "place": {
                   "memory": "notes"
                 },
-                "grade": "ran"
+                "evidence": "ran"
               },
               {
                 "kind": "call",
                 "function": "state::get",
-                "grade": "seen"
+                "evidence": "seen"
               },
               {
                 "kind": "read",
@@ -1089,12 +1089,12 @@
                   "place": {
                     "memory": "notes"
                   },
-                  "grade": "ran"
+                  "evidence": "ran"
                 },
                 {
                   "kind": "call",
                   "function": "state::get",
-                  "grade": "seen"
+                  "evidence": "seen"
                 },
                 {
                   "kind": "read",
@@ -1128,12 +1128,12 @@
                 "place": {
                   "memory": "notes"
                 },
-                "grade": "ran"
+                "evidence": "ran"
               },
               {
                 "kind": "call",
                 "function": "state::get",
-                "grade": "seen"
+                "evidence": "seen"
               },
               {
                 "kind": "read",
@@ -1206,12 +1206,12 @@
                   "place": {
                     "memory": "notes"
                   },
-                  "grade": "ran"
+                  "evidence": "ran"
                 },
                 {
                   "kind": "call",
                   "function": "state::get",
-                  "grade": "seen"
+                  "evidence": "seen"
                 },
                 {
                   "kind": "read",
@@ -1246,12 +1246,12 @@
                 "place": {
                   "memory": "notes"
                 },
-                "grade": "ran"
+                "evidence": "ran"
               },
               {
                 "kind": "call",
                 "function": "state::get",
-                "grade": "seen"
+                "evidence": "seen"
               },
               {
                 "kind": "read",
@@ -1313,12 +1313,12 @@
                   "place": {
                     "memory": "notes"
                   },
-                  "grade": "ran"
+                  "evidence": "ran"
                 },
                 {
                   "kind": "call",
                   "function": "state::get",
-                  "grade": "seen"
+                  "evidence": "seen"
                 },
                 {
                   "kind": "read",
@@ -1388,12 +1388,12 @@
                   "place": {
                     "memory": "notes"
                   },
-                  "grade": "ran"
+                  "evidence": "ran"
                 },
                 {
                   "kind": "call",
                   "function": "state::get",
-                  "grade": "seen"
+                  "evidence": "seen"
                 },
                 {
                   "kind": "read",
@@ -1463,12 +1463,12 @@
                   "place": {
                     "memory": "notes"
                   },
-                  "grade": "ran"
+                  "evidence": "ran"
                 },
                 {
                   "kind": "call",
                   "function": "state::get",
-                  "grade": "seen"
+                  "evidence": "seen"
                 },
                 {
                   "kind": "read",
@@ -1502,12 +1502,12 @@
                 "place": {
                   "memory": "notes"
                 },
-                "grade": "ran"
+                "evidence": "ran"
               },
               {
                 "kind": "call",
                 "function": "state::get",
-                "grade": "seen"
+                "evidence": "seen"
               },
               {
                 "kind": "read",
@@ -1569,12 +1569,12 @@
                   "place": {
                     "memory": "notes"
                   },
-                  "grade": "ran"
+                  "evidence": "ran"
                 },
                 {
                   "kind": "call",
                   "function": "state::get",
-                  "grade": "seen"
+                  "evidence": "seen"
                 },
                 {
                   "kind": "read",

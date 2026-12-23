@@ -50,12 +50,12 @@
           "place": {
             "memory": "notes"
           },
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "call",
           "function": "audit::record",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "write",
@@ -114,7 +114,7 @@
           "place": {
             "memory": "notes"
           },
-          "grade": "ran"
+          "evidence": "ran"
         }
       ]
     },
@@ -158,7 +158,7 @@
             "host": "feed.notes.example",
             "port": 443
           },
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "write",
@@ -166,7 +166,7 @@
           "place": {
             "file": "/work/pulled.txt"
           },
-          "grade": "seen"
+          "evidence": "seen"
         }
       ]
     },
@@ -212,12 +212,12 @@
           "place": {
             "memory": "notes"
           },
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "call",
           "function": "state::get",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "unknown",

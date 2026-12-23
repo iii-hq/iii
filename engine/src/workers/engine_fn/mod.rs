@@ -3453,8 +3453,8 @@ mod tests {
         let worker = crate::worker_connections::WorkerConnection::new(tx);
         let effects = serde_json::json!({
             "list": [
-                { "kind": "write", "name": "notes:Notes", "place": { "memory": "notes" }, "grade": "ran" },
-                { "kind": "call", "function": "state::get", "grade": "seen" },
+                { "kind": "write", "name": "notes:Notes", "place": { "memory": "notes" }, "evidence": "ran" },
+                { "kind": "call", "function": "state::get", "evidence": "seen" },
                 { "kind": "read", "name": "state:adapter.config.file_path",
                   "from": { "function": "state::get", "grade": "confirmed" } }
             ],

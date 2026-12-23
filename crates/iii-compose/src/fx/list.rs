@@ -15,7 +15,7 @@ use indexmap::{IndexMap, IndexSet};
 use super::databases::Databases;
 use super::json::{Json, Obj, dumps_sorted};
 use super::judge::{
-    Found, Thing, calls_of, does, flat, kind_of, named, not_seen, reads_of, visible,
+    Found, OWN_KEYS, Thing, calls_of, does, flat, kind_of, named, not_seen, reads_of, visible,
 };
 use super::places::{no_place_key, resolved, unset_key};
 use super::run::{Coverage, Plan, RunResult, is_private, spans};
@@ -24,7 +24,7 @@ use crate::fx_obj;
 /// The note at the top of the list.
 pub const NOTE: &str = "Written by the boundary test. Each effect comes from a type in the source, or from a call \
     to another worker (`by`: what that function does). name: the worker and the type. \
-    grade of an effect: seen (the test saw it), ran (its line ran), in code (its line did not run, \
+    evidence of an effect: seen (the test saw it), ran (its line ran), in code (its line did not run, \
     or its key has no value in the test). \
     grade of a function: confirmed (the cases ran each line of it, and the test knows the place of \
     each effect), declared (else). \
@@ -38,8 +38,8 @@ pub const NEEDS_CASE: &str =
 pub const NOT_SEEN_NOTE: &str = " not_seen: what the check did not see; the function is at most declared, \
     also when the cases ran each line of it.";
 
-/// The grades of an effect, the strongest first.
-pub const EFFECT_GRADES: [&str; 3] = ["seen", "ran", "in code"];
+/// The evidence of an effect, the strongest first.
+pub const EVIDENCE: [&str; 3] = ["seen", "ran", "in code"];
 
 /// For a file that the start command writes, and not the code of the worker.
 const NOT_THROUGH_NPM: &str =
@@ -212,21 +212,21 @@ pub fn filed(effect: &Obj) -> Obj {
 }
 
 /// One entry for each effect (types on many lines can say the same one), with
-/// the strongest grade, in the place of the first.
+/// the strongest evidence, in the place of the first.
 pub fn merged(effects: impl IntoIterator<Item = Obj>) -> Vec<Obj> {
     let mut out: IndexMap<String, (usize, Obj)> = IndexMap::new();
     for effect in effects {
         let without: Obj = effect
             .iter()
-            .filter(|(key, _)| *key != "grade")
+            .filter(|(key, _)| *key != "evidence")
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
         let key = dumps_sorted(&Json::Object(without));
         let rank = effect
-            .get("grade")
+            .get("evidence")
             .and_then(Json::as_str)
-            .and_then(|grade| EFFECT_GRADES.iter().position(|g| *g == grade))
-            .unwrap_or(EFFECT_GRADES.len());
+            .and_then(|evidence| EVIDENCE.iter().position(|e| *e == evidence))
+            .unwrap_or(EVIDENCE.len());
         match out.get_mut(&key) {
             Some(kept) if rank < kept.0 => *kept = (rank, effect),
             Some(_) => {}
@@ -464,7 +464,10 @@ impl<'a> Callees<'a> {
         let from = Json::Object(fx_obj! { "function" => called, "grade" => grade });
         for item in items {
             let next = call_target(&item).map(str::to_string);
-            let mut item: Obj = item.into_iter().filter(|(key, _)| key != "grade").collect();
+            let mut item: Obj = item
+                .into_iter()
+                .filter(|(key, _)| !OWN_KEYS.contains(&key.as_str()))
+                .collect();
             item.insert("from".into(), from.clone());
             out.push(item);
             if let Some(next) = next
@@ -666,13 +669,17 @@ pub fn interface_of(
 /// a function that no file has, and that has no `from` item in `committed`,
 /// is to one of them, and gets no item. None when two files have a called
 /// function: only the run says which worker registered it. None also for a
-/// `committed` with an id twice.
+/// `committed` with an id twice, or with the old name of `evidence`: the run
+/// writes it again.
 pub fn relink(
     committed: &Obj,
     files: &IndexMap<String, Obj>,
     fixtures: bool,
 ) -> Option<(Obj, Vec<String>)> {
-    if repeated_id(committed).is_some() {
+    let mut items = entries_of(committed)
+        .flat_map(effects_of)
+        .filter_map(Json::as_obj);
+    if repeated_id(committed).is_some() || items.any(|item| item.contains_key("grade")) {
         return None;
     }
     let own: IndexMap<String, (Json, Vec<Obj>)> = entries_of(committed)
@@ -1085,7 +1092,7 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
         let has_place = |t: usize| types[t].effect.as_ref().is_some_and(resolved);
         for &t in &own {
             let found = &types[t];
-            let grade = if shows(t) {
+            let evidence = if shows(t) {
                 "seen"
             } else if ran.contains(&t) && has_place(t) {
                 "ran"
@@ -1095,9 +1102,9 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             let mut effect = named(found, &plan.name);
             effect.insert("type".into(), found.text.as_str().into());
             effect.insert("at".into(), found.place().into());
-            effect.insert("grade".into(), grade.into());
+            effect.insert("evidence".into(), evidence.into());
             effects.push(Json::Object(effect));
-            if grade == "ran" && found.effect.as_ref().is_some_and(visible) {
+            if evidence == "ran" && found.effect.as_ref().is_some_and(visible) {
                 warnings.push(format!(
                     "{function_id}: {}, {}: its line ran, the test did not see it",
                     found.text,
@@ -1132,7 +1139,7 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             let Some(called) = called else {
                 effects.push(Json::Object(fx_obj! {
                     "kind" => "unknown", "function" => "an id not known", "type" => Json::Null,
-                    "at" => at.clone(), "grade" => "in code",
+                    "at" => at.clone(), "evidence" => "in code",
                 }));
                 let left_out = |file: &String| at.as_deref() == Some(format!("{file}:1").as_str());
                 if plan.left_out.iter().any(left_out) {
@@ -1167,7 +1174,7 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                     .and_then(|lines| lines.get(file))
                     .is_some_and(|lines| lines.contains(&line))
             };
-            let grade = if seen_calls.contains(&called) || absent.contains(called) {
+            let evidence = if seen_calls.contains(&called) || absent.contains(called) {
                 "seen"
             } else if typed_ran || at_start {
                 "ran"
@@ -1175,7 +1182,7 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                 "in code"
             };
             let typed: Option<&Found> = typed.map(|t| &types[t]);
-            if grade == "ran"
+            if evidence == "ran"
                 && typed_ran
                 && let Some(typed) = typed
             {
@@ -1187,7 +1194,7 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             }
             effects.push(Json::Object(fx_obj! {
                 "kind" => "call", "function" => called.as_str(),
-                "type" => typed.map(|t| t.text.as_str()), "at" => at.clone(), "grade" => grade,
+                "type" => typed.map(|t| t.text.as_str()), "at" => at.clone(), "evidence" => evidence,
             }));
             for mut effect in does(called, &plan.project) {
                 effect.insert("by".into(), called.as_str().into());
@@ -1236,7 +1243,7 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
                 Thing::Call(_) => continue,
             };
             item.insert("type".into(), Json::Null);
-            item.insert("grade".into(), "seen".into());
+            item.insert("evidence".into(), "seen".into());
             item.insert("error".into(), "no type on a line that ran".into());
             effects.push(Json::Object(item));
             let of_command = is_start
@@ -1260,7 +1267,7 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             if !owners_has {
                 continue;
             }
-            let grade = match (is_start, run.start.lines.as_ref()) {
+            let evidence = match (is_start, run.start.lines.as_ref()) {
                 (true, Some(lines)) => {
                     let line = u32::try_from(o.line).unwrap_or(u32::MAX);
                     if lines.get(&o.file).is_some_and(|l| l.contains(&line)) {
@@ -1280,7 +1287,7 @@ pub fn build_list(plan: &Plan, run: &RunResult) -> (Obj, Vec<Fault>, Vec<String>
             }
             effect.insert("type".into(), Json::Null);
             effect.insert("at".into(), format!("{}:{}", o.file, o.line).into());
-            effect.insert("grade".into(), grade.into());
+            effect.insert("evidence".into(), evidence.into());
             effects.push(Json::Object(effect));
             for mut read in reads_of(&o.source, &plan.project) {
                 read.insert("observing".into(), o.source.as_str().into());
@@ -1516,20 +1523,20 @@ mod tests {
     }
 
     #[test]
-    fn merged_keeps_the_strongest_grade_in_the_first_place() {
+    fn merged_keeps_the_strongest_evidence_in_the_first_place() {
         let effects = vec![
-            obj(r#"{"kind": "write", "name": "s:E", "grade": "in code"}"#),
-            obj(r#"{"kind": "read", "name": "s:E", "grade": "ran"}"#),
-            obj(r#"{"kind": "write", "name": "s:E", "grade": "seen"}"#),
-            obj(r#"{"kind": "write", "name": "s:E", "grade": "ran"}"#),
+            obj(r#"{"kind": "write", "name": "s:E", "evidence": "in code"}"#),
+            obj(r#"{"kind": "read", "name": "s:E", "evidence": "ran"}"#),
+            obj(r#"{"kind": "write", "name": "s:E", "evidence": "seen"}"#),
+            obj(r#"{"kind": "write", "name": "s:E", "evidence": "ran"}"#),
             obj(r#"{"kind": "call", "function": "a::b", "by": "x::y"}"#),
             obj(r#"{"function": "a::b", "kind": "call", "by": "x::y"}"#),
         ];
         assert_eq!(
             text(&merged(effects)),
             vec![
-                r#"{"kind": "write", "name": "s:E", "grade": "seen"}"#,
-                r#"{"kind": "read", "name": "s:E", "grade": "ran"}"#,
+                r#"{"kind": "write", "name": "s:E", "evidence": "seen"}"#,
+                r#"{"kind": "read", "name": "s:E", "evidence": "ran"}"#,
                 r#"{"kind": "call", "function": "a::b", "by": "x::y"}"#,
             ]
         );
@@ -1538,24 +1545,28 @@ mod tests {
     #[test]
     fn merged_compares_the_place_in_any_order() {
         let effects = vec![
-            obj(r#"{"kind": "write", "place": {"folder": "a", "config": "k"}, "grade": "ran"}"#),
-            obj(r#"{"kind": "write", "place": {"config": "k", "folder": "a"}, "grade": "seen"}"#),
-            obj(r#"{"kind": "write", "place": {"folder": "b", "config": "k"}, "grade": "seen"}"#),
+            obj(r#"{"kind": "write", "place": {"folder": "a", "config": "k"}, "evidence": "ran"}"#),
+            obj(
+                r#"{"kind": "write", "place": {"config": "k", "folder": "a"}, "evidence": "seen"}"#,
+            ),
+            obj(
+                r#"{"kind": "write", "place": {"folder": "b", "config": "k"}, "evidence": "seen"}"#,
+            ),
         ];
         let out = merged(effects);
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0].get("grade"), Some(&Json::from("seen")));
+        assert_eq!(out[0].get("evidence"), Some(&Json::from("seen")));
     }
 
     #[test]
     fn filed_puts_the_place_apart() {
         let effect = obj(
             r#"{"kind": "write", "folder": "data/state", "config": "adapter.config.file_path",
-                "default": "data/state", "name": "state:Entry", "type": "Write<Entry>", "at": "src/a.rs:1", "grade": "seen"}"#,
+                "default": "data/state", "name": "state:Entry", "type": "Write<Entry>", "at": "src/a.rs:1", "evidence": "seen"}"#,
         );
         assert_eq!(
             super::super::json::dumps(&Json::Object(filed(&effect))),
-            r#"{"kind": "write", "name": "state:Entry", "place": {"folder": "data/state", "config": "adapter.config.file_path", "default": "data/state"}, "grade": "seen"}"#
+            r#"{"kind": "write", "name": "state:Entry", "place": {"folder": "data/state", "config": "adapter.config.file_path", "default": "data/state"}, "evidence": "seen"}"#
         );
         let by = obj(r#"{"function": "a::b", "kind": "unknown", "by": "a::b"}"#);
         assert_eq!(
@@ -1595,7 +1606,7 @@ mod tests {
 
     /// Worker `a`: `a::f` writes and calls `b::g`; `a::h` calls `a::f`, an
     /// engine function, a function with no file, one with no effects, and one
-    /// of a file in the old format.
+    /// of a file in the old format (`by` items, `grade` for `evidence`).
     fn plan_and_list() -> (Plan, Obj, IndexMap<String, Json>) {
         let mut plan = Plan {
             name: "a".into(),
@@ -1608,13 +1619,13 @@ mod tests {
             "b".into(),
             obj(r#"{"worker": "b", "functions": [
                 {"id": "b::g", "grade": "declared", "effects": [
-                    {"kind": "read", "name": "b:R", "grade": "in code"},
-                    {"kind": "call", "function": "b::k", "grade": "seen"},
+                    {"kind": "read", "name": "b:R", "evidence": "in code"},
+                    {"kind": "call", "function": "b::k", "evidence": "seen"},
                     {"kind": "write", "name": "b:K", "from": {"function": "b::k", "grade": "confirmed"}}]},
                 {"id": "b::k", "grade": "confirmed", "effects": [
-                    {"kind": "write", "name": "b:K", "grade": "seen"},
-                    {"kind": "call", "function": "b::g", "grade": "seen"},
-                    {"kind": "call", "function": "a::f", "grade": "ran"}]}]}"#),
+                    {"kind": "write", "name": "b:K", "evidence": "seen"},
+                    {"kind": "call", "function": "b::g", "evidence": "seen"},
+                    {"kind": "call", "function": "a::f", "evidence": "ran"}]}]}"#),
         );
         plan.files.insert(
             "d".into(),
@@ -1631,16 +1642,16 @@ mod tests {
         );
         let list = obj(r#"{"worker": "a", "functions": {
             "a::f": {"grade": "confirmed", "laws": [], "effects": [
-                {"kind": "write", "name": "a:E", "file": "/work/e", "type": "Write<E>", "at": "a.rs:1", "grade": "seen"},
-                {"kind": "call", "function": "b::g", "type": null, "at": "a.rs:2", "grade": "seen"},
+                {"kind": "write", "name": "a:E", "file": "/work/e", "type": "Write<E>", "at": "a.rs:1", "evidence": "seen"},
+                {"kind": "call", "function": "b::g", "type": null, "at": "a.rs:2", "evidence": "seen"},
                 {"kind": "read", "name": "b:R", "by": "b::g"},
-                {"kind": "write", "file": "/work/x.log", "type": null, "grade": "seen", "error": "no type on a line that ran"}]},
+                {"kind": "write", "file": "/work/x.log", "type": null, "evidence": "seen", "error": "no type on a line that ran"}]},
             "a::h": {"grade": "declared", "laws": ["idempotent"], "effects": [
-                {"kind": "call", "function": "a::f", "grade": "seen"},
-                {"kind": "call", "function": "engine::x", "grade": "in code"},
-                {"kind": "call", "function": "c::none", "grade": "in code"},
-                {"kind": "call", "function": "d::null", "grade": "in code"},
-                {"kind": "call", "function": "o::p", "grade": "ran"}]}}}"#);
+                {"kind": "call", "function": "a::f", "evidence": "seen"},
+                {"kind": "call", "function": "engine::x", "evidence": "in code"},
+                {"kind": "call", "function": "c::none", "evidence": "in code"},
+                {"kind": "call", "function": "d::null", "evidence": "in code"},
+                {"kind": "call", "function": "o::p", "evidence": "ran"}]}}}"#);
         let catalog = ["a::h", "a::f"]
             .into_iter()
             .map(|id| (id.to_string(), Json::Object(obj(r#"{"description": "d"}"#))))
@@ -1716,15 +1727,15 @@ mod tests {
             r#"{"kind": "call", "function": "a::f", "from": {"function": "b::k", "grade": "confirmed"}}"#,
         ];
         let mut f = vec![
-            r#"{"kind": "write", "name": "a:E", "place": {"file": "/work/e"}, "grade": "seen"}"#,
-            r#"{"kind": "call", "function": "b::g", "grade": "seen"}"#,
+            r#"{"kind": "write", "name": "a:E", "place": {"file": "/work/e"}, "evidence": "seen"}"#,
+            r#"{"kind": "call", "function": "b::g", "evidence": "seen"}"#,
         ];
         f.extend(chain);
         // The `by` item of the list and the untyped thing are not in the file.
         assert_eq!(effects_of_entry(&interface, "a::f"), f);
 
         let mut h = vec![
-            r#"{"kind": "call", "function": "a::f", "grade": "seen"}"#,
+            r#"{"kind": "call", "function": "a::f", "evidence": "seen"}"#,
             // A function of the same worker: its items of this run.
             r#"{"kind": "write", "name": "a:E", "place": {"file": "/work/e"}, "from": {"function": "a::f", "grade": "confirmed"}}"#,
             b_g,
@@ -1734,14 +1745,14 @@ mod tests {
             // a::f is in the chain: it stops.
             r#"{"kind": "call", "function": "a::f", "from": {"function": "b::k", "grade": "confirmed"}}"#,
             // An engine function: no item of it.
-            r#"{"kind": "call", "function": "engine::x", "grade": "in code"}"#,
+            r#"{"kind": "call", "function": "engine::x", "evidence": "in code"}"#,
             // No file, and a file with no effects: unknown.
-            r#"{"kind": "call", "function": "c::none", "grade": "in code"}"#,
+            r#"{"kind": "call", "function": "c::none", "evidence": "in code"}"#,
             r#"{"kind": "unknown", "function": "c::none", "from": {"function": "c::none", "grade": "unknown"}}"#,
-            r#"{"kind": "call", "function": "d::null", "grade": "in code"}"#,
+            r#"{"kind": "call", "function": "d::null", "evidence": "in code"}"#,
             r#"{"kind": "unknown", "function": "d::null", "from": {"function": "d::null", "grade": "unknown"}}"#,
             // A file in the old format: its `by` items are skipped.
-            r#"{"kind": "call", "function": "o::p", "grade": "ran"}"#,
+            r#"{"kind": "call", "function": "o::p", "evidence": "ran"}"#,
             r#"{"kind": "write", "name": "o:P", "from": {"function": "o::p", "grade": "declared"}}"#,
             r#"{"kind": "call", "function": "q::r", "from": {"function": "o::p", "grade": "declared"}}"#,
             r#"{"kind": "unknown", "function": "q::r", "from": {"function": "q::r", "grade": "unknown"}}"#,
@@ -1778,7 +1789,7 @@ mod tests {
             "z".into(),
             obj(
                 r#"{"worker": "z", "functions": [{"id": "z::y", "grade": "declared", "effects": [
-                {"kind": "call", "function": "z::other", "grade": "seen"}]}]}"#,
+                {"kind": "call", "function": "z::other", "evidence": "seen"}]}]}"#,
             ),
         );
         let asked = called(&list, &catalog, &plan.files, &IndexMap::new());
@@ -1850,7 +1861,7 @@ mod tests {
             "b2".into(),
             obj(
                 r#"{"worker": "b2", "functions": [{"id": "b::g", "grade": "confirmed", "effects": [
-                {"kind": "delete", "name": "b2:D", "grade": "seen"}]}]}"#,
+                {"kind": "delete", "name": "b2:D", "evidence": "seen"}]}]}"#,
             ),
         );
         plan.files.insert("b".into(), b);
@@ -1942,7 +1953,7 @@ mod tests {
         );
         assert_eq!(
             effects_of_entry(&interface, "a::f")[0],
-            r#"{"kind": "write", "name": "a:E", "place": {"file": "/work/e"}, "grade": "seen"}"#
+            r#"{"kind": "write", "name": "a:E", "place": {"file": "/work/e"}, "evidence": "seen"}"#
         );
         assert_eq!(effects_of_entry(&interface, "a::f").len(), 7);
         // A caller sees the grade of the file.
@@ -2580,13 +2591,13 @@ mod tests {
         (plan, run)
     }
 
-    /// The grade of a function and the one of its first effect.
+    /// The grade of a function and the evidence of its first effect.
     fn grades(list: &Obj, id: &str) -> [String; 2] {
         let entry = list["functions"].as_obj().expect("functions")[id]
             .as_obj()
             .expect("an entry");
         let effect = effects_of(entry)[0].as_obj().expect("an effect");
-        [&entry["grade"], &effect["grade"]].map(super::super::json::py_str)
+        [&entry["grade"], &effect["evidence"]].map(super::super::json::py_str)
     }
 
     /// The host and the port of the first effect of a function, as JSON.
@@ -2847,13 +2858,13 @@ mod tests {
         assert_eq!(
             effects_of_entry(&interface, "w::unset"),
             [
-                r#"{"kind": "post", "name": "w:API_URL", "place": {"env": "API_URL", "host": null, "port": null}, "grade": "in code"}"#
+                r#"{"kind": "post", "name": "w:API_URL", "place": {"env": "API_URL", "host": null, "port": null}, "evidence": "in code"}"#
             ]
         );
         assert_eq!(
             effects_of_entry(&interface, "w::file"),
             [
-                r#"{"kind": "read", "name": "w:Api", "place": {"file": null, "config": "dbs.*.tls.ca"}, "grade": "in code"}"#
+                r#"{"kind": "read", "name": "w:Api", "place": {"file": null, "config": "dbs.*.tls.ca"}, "evidence": "in code"}"#
             ]
         );
 

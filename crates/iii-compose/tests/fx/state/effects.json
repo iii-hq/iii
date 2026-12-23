@@ -1,6 +1,6 @@
 {
   "worker": "state",
-  "note": "Written by the boundary test. Each effect comes from a type in the source, or from a call to another worker (`by`: what that function does). name: the worker and the type. grade of an effect: seen (the test saw it), ran (its line ran), in code (its line did not run, or its key has no value in the test). grade of a function: confirmed (the cases ran each line of it, and the test knows the place of each effect), declared (else). laws: what the author states on the registration; no test proves a law. not_reached: the lines of the function that no case ran.",
+  "note": "Written by the boundary test. Each effect comes from a type in the source, or from a call to another worker (`by`: what that function does). name: the worker and the type. evidence of an effect: seen (the test saw it), ran (its line ran), in code (its line did not run, or its key has no value in the test). grade of a function: confirmed (the cases ran each line of it, and the test knows the place of each effect), declared (else). laws: what the author states on the registration; no test proves a law. not_reached: the lines of the function that no case ran.",
   "functions": {
     "start": {
       "effects": [
@@ -13,7 +13,7 @@
           "name": "state:adapter.config.redis_url",
           "type": "Connect<Redis>",
           "at": "src/adapters.rs:731",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "write",
@@ -23,7 +23,7 @@
           "name": "state:Entry",
           "type": "Write<Entry>",
           "at": "src/functions.rs:291",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "read",
@@ -33,7 +33,7 @@
           "name": "state:Entry",
           "type": "Read<Entry>",
           "at": "src/functions.rs:290",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "write",
@@ -43,7 +43,7 @@
           "name": "state:Entry",
           "type": "Write<Entry>",
           "at": "src/functions.rs:299",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "read",
@@ -53,7 +53,7 @@
           "name": "state:Entry",
           "type": "Read<Entry>",
           "at": "src/functions.rs:1003",
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "read",
@@ -63,7 +63,7 @@
           "name": "state:Entry",
           "type": "Read<Entry>",
           "at": "src/functions.rs:1065",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "read",
@@ -73,7 +73,7 @@
           "name": "state:Entry",
           "type": "Read<Entry>",
           "at": "src/functions.rs:1095",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "read",
@@ -83,7 +83,7 @@
           "name": "state:Entry",
           "type": "Read<Entry>",
           "at": "src/store.rs:137",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "write",
@@ -93,7 +93,7 @@
           "name": "state:Entry",
           "type": "Write<Entry>",
           "at": "src/store.rs:154",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "write",
@@ -103,7 +103,7 @@
           "name": "state:Entry",
           "type": "Write<Entry>",
           "at": "src/store.rs:160",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "delete",
@@ -113,7 +113,7 @@
           "name": "state:Entry",
           "type": "Delete<Entry>",
           "at": "src/store.rs:162",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "delete",
@@ -123,7 +123,7 @@
           "name": "state:Entry",
           "type": "Delete<Entry>",
           "at": "src/store.rs:187",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "write",
@@ -133,14 +133,14 @@
           "name": "state:Entry",
           "type": "Write<Entry>",
           "at": "src/store.rs:267",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "call",
           "function": "configuration::register",
           "type": "Call<ConfigurationRegister>",
           "at": "src/configuration.rs:100",
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "unknown",
@@ -152,7 +152,7 @@
           "function": "configuration::get",
           "type": "Call<ConfigurationGet>",
           "at": "src/configuration.rs:99",
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "unknown",
@@ -164,7 +164,7 @@
           "function": "configuration::ensure",
           "type": "Call<ConfigurationEnsure>",
           "at": "src/configuration.rs:98",
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "unknown",
@@ -176,7 +176,7 @@
           "function": "engine::workers::list",
           "type": null,
           "at": "src/boot.rs:84",
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "unknown",
@@ -188,7 +188,7 @@
           "function": "configuration::set",
           "type": null,
           "at": "src/configuration.rs:132",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "unknown",
@@ -209,7 +209,7 @@
           "name": "state:Entry",
           "type": "Write<Entry>",
           "at": "src/functions.rs:434",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "read",
@@ -219,14 +219,14 @@
           "name": "state:Entry",
           "type": "Read<Entry>",
           "at": "src/functions.rs:433",
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "call",
           "function": "state::on-changed",
           "type": null,
           "at": "src/on_changed.rs:65",
-          "grade": "in code"
+          "evidence": "in code"
         }
       ],
       "cases": 2,
@@ -268,7 +268,7 @@
           "name": "state:Entry",
           "type": "Read<Entry>",
           "at": "src/functions.rs:566",
-          "grade": "ran"
+          "evidence": "ran"
         }
       ],
       "cases": 1,
@@ -309,7 +309,7 @@
           "name": "state:Entry",
           "type": "Write<Entry>",
           "at": "src/functions.rs:643",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "read",
@@ -319,14 +319,14 @@
           "name": "state:Entry",
           "type": "Read<Entry>",
           "at": "src/functions.rs:642",
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "call",
           "function": "state::on-changed",
           "type": null,
           "at": "src/on_changed.rs:65",
-          "grade": "in code"
+          "evidence": "in code"
         }
       ],
       "cases": 1,
@@ -370,7 +370,7 @@
           "name": "state:Entry",
           "type": "Write<Entry>",
           "at": "src/functions.rs:477",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "read",
@@ -380,14 +380,14 @@
           "name": "state:Entry",
           "type": "Read<Entry>",
           "at": "src/functions.rs:476",
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "call",
           "function": "state::on-changed",
           "type": null,
           "at": "src/on_changed.rs:65",
-          "grade": "in code"
+          "evidence": "in code"
         }
       ],
       "cases": 2,
@@ -430,7 +430,7 @@
           "name": "state:Entry",
           "type": "Read<Entry>",
           "at": "src/functions.rs:682",
-          "grade": "ran"
+          "evidence": "ran"
         }
       ],
       "cases": 1,
@@ -471,7 +471,7 @@
           "name": "state:Entry",
           "type": "Read<Entry>",
           "at": "src/functions.rs:715",
-          "grade": "ran"
+          "evidence": "ran"
         }
       ],
       "cases": 1,
@@ -512,7 +512,7 @@
           "name": "state:Entry",
           "type": "Read<Entry>",
           "at": "src/functions.rs:740",
-          "grade": "ran"
+          "evidence": "ran"
         }
       ],
       "cases": 1,
@@ -552,7 +552,7 @@
           "name": "state:Entry",
           "type": "Write<Entry>",
           "at": "src/functions.rs:541",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "read",
@@ -562,7 +562,7 @@
           "name": "state:Entry",
           "type": "Read<Entry>",
           "at": "src/functions.rs:540",
-          "grade": "ran"
+          "evidence": "ran"
         }
       ],
       "cases": 2,
@@ -606,7 +606,7 @@
           "name": "state:Entry",
           "type": "Read<Entry>",
           "at": "src/functions.rs:594",
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "write",
@@ -616,7 +616,7 @@
           "name": "state:Entry",
           "type": "Write<Entry>",
           "at": "src/functions.rs:604",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "delete",
@@ -626,14 +626,14 @@
           "name": "state:Entry",
           "type": "Delete<Entry>",
           "at": "src/functions.rs:603",
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "call",
           "function": "state::on-changed",
           "type": null,
           "at": "src/on_changed.rs:65",
-          "grade": "in code"
+          "evidence": "in code"
         }
       ],
       "cases": 1,
@@ -677,7 +677,7 @@
           "name": "state:Entry",
           "type": "Write<Entry>",
           "at": "src/functions.rs:291",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "read",
@@ -687,7 +687,7 @@
           "name": "state:Entry",
           "type": "Read<Entry>",
           "at": "src/functions.rs:290",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "write",
@@ -697,7 +697,7 @@
           "name": "state:Entry",
           "type": "Write<Entry>",
           "at": "src/functions.rs:299",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "write",
@@ -707,7 +707,7 @@
           "name": "state:Entry",
           "type": "Write<Entry>",
           "at": "src/functions.rs:984",
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "read",
@@ -717,7 +717,7 @@
           "name": "state:Entry",
           "type": "Read<Entry>",
           "at": "src/functions.rs:1065",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "read",
@@ -727,7 +727,7 @@
           "name": "state:Entry",
           "type": "Read<Entry>",
           "at": "src/functions.rs:1095",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "write",
@@ -737,7 +737,7 @@
           "name": "state:Entry",
           "type": "Write<Entry>",
           "at": "src/store.rs:154",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "write",
@@ -747,7 +747,7 @@
           "name": "state:Entry",
           "type": "Write<Entry>",
           "at": "src/store.rs:160",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "delete",
@@ -757,7 +757,7 @@
           "name": "state:Entry",
           "type": "Delete<Entry>",
           "at": "src/store.rs:162",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "delete",
@@ -767,14 +767,14 @@
           "name": "state:Entry",
           "type": "Delete<Entry>",
           "at": "src/store.rs:187",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "call",
           "function": "engine::workers::list",
           "type": null,
           "at": "src/functions.rs:817",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "unknown",
@@ -823,7 +823,7 @@
           "name": "state:Entry",
           "type": "Write<Entry>",
           "at": "src/store.rs:154",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "write",
@@ -833,7 +833,7 @@
           "name": "state:Entry",
           "type": "Write<Entry>",
           "at": "src/store.rs:160",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "delete",
@@ -843,7 +843,7 @@
           "name": "state:Entry",
           "type": "Delete<Entry>",
           "at": "src/store.rs:162",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "delete",
@@ -853,14 +853,14 @@
           "name": "state:Entry",
           "type": "Delete<Entry>",
           "at": "src/store.rs:187",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "call",
           "function": "configuration::get",
           "type": null,
           "at": "src/configuration.rs:199",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "unknown",

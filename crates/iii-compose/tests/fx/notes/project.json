@@ -694,12 +694,12 @@
               "place": {
                 "file": "/work/audit.log"
               },
-              "grade": "seen"
+              "evidence": "seen"
             },
             {
               "kind": "call",
               "function": "notes::get",
-              "grade": "in code"
+              "evidence": "in code"
             },
             {
               "kind": "read",
@@ -728,7 +728,7 @@
               "place": {
                 "file": "/work/audit.log"
               },
-              "grade": "seen"
+              "evidence": "seen"
             }
           ]
         },
@@ -748,7 +748,7 @@
                 "host": "logs.audit.example",
                 "port": 443
               },
-              "grade": "seen"
+              "evidence": "seen"
             }
           ]
         }

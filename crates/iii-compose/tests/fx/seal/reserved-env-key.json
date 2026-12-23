@@ -15,7 +15,7 @@
               "env": "III_COMPOSE_DIR",
               "default": "/srv/CANARY"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       }

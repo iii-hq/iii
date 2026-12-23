@@ -14,7 +14,7 @@
             "place": {
               "folder": "/srv/data"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       },
@@ -29,7 +29,7 @@
             "place": {
               "folder": "/srv/data"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       },
@@ -44,7 +44,7 @@
             "place": {
               "file": "/srv/data/a.txt"
             },
-            "grade": "seen"
+            "evidence": "seen"
           },
           {
             "kind": "write",
@@ -52,7 +52,7 @@
             "place": {
               "file": "/srv/data/b.txt"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       },
@@ -67,7 +67,7 @@
             "place": {
               "file": "/srv/old.txt"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       },
@@ -82,7 +82,7 @@
             "place": {
               "file": "/srv/ro.txt"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       }

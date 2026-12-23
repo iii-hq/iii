@@ -17,7 +17,7 @@
               "host": "*.amazonaws.com",
               "port": 443
             },
-            "grade": "in code"
+            "evidence": "in code"
           },
           {
             "kind": "get",
@@ -28,7 +28,7 @@
               "host": "storage.googleapis.com",
               "port": 443
             },
-            "grade": "in code"
+            "evidence": "in code"
           },
           {
             "kind": "read",
@@ -37,7 +37,7 @@
               "file": null,
               "config": "buckets.*.credentials_file"
             },
-            "grade": "in code"
+            "evidence": "in code"
           },
           {
             "kind": "read",
@@ -47,7 +47,7 @@
               "config": "providers.local.data_dir",
               "default": "data/storage"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       }

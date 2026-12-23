@@ -90,8 +90,8 @@ fn pairs(source: &Obj) -> BTreeSet<(&str, Option<&str>)> {
 /// from the `interface.json` of the other workers (see [`list::relink`]).
 /// The ERRORs of the file stay ERRORs. None: the run of the cases must make
 /// the file (another source or build, no `source`, a file that does not read,
-/// or two files of one called function). The second value: the worker has a
-/// test database (`fixtures` of its cases).
+/// items with the old name of `evidence`, or two files of one called function).
+/// The second value: the worker has a test database (`fixtures` of its cases).
 pub async fn relinked(
     folder: &Path,
     compose: Option<&Path>,

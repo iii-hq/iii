@@ -141,7 +141,7 @@ pub fn function_doc(entry: &Obj) -> Vec<String> {
 }
 
 /// One item of `effects`: its kind, what it is on (a name or a function), and
-/// its grade, or the function that it comes from and the grade of that one.
+/// its evidence, or the function that it comes from and the grade of that one.
 ///
 /// ```text
 /// write state:Entry (seen)
@@ -166,8 +166,8 @@ pub fn effect_text(item: &Json) -> String {
             }
         }
         None => {
-            if let Some(grade) = text("grade") {
-                out.push_str(&format!(" ({grade})"));
+            if let Some(evidence) = text("evidence") {
+                out.push_str(&format!(" ({evidence})"));
             }
         }
     }
@@ -211,8 +211,8 @@ mod tests {
             "grade": "confirmed",
             "laws": ["idempotent", "commutative"],
             "effects": [
-                { "kind": "delete", "name": "notes:Notes", "place": { "memory": "notes" }, "grade": "ran" },
-                { "kind": "call", "function": "audit::record", "grade": "seen" },
+                { "kind": "delete", "name": "notes:Notes", "place": { "memory": "notes" }, "evidence": "ran" },
+                { "kind": "call", "function": "audit::record", "evidence": "seen" },
                 { "kind": "write", "name": "audit:AuditLog",
                   "from": { "function": "audit::record", "grade": "confirmed" } },
                 { "kind": "unknown", "function": "state::get",
@@ -272,8 +272,9 @@ mod tests {
 
     #[test]
     fn a_text_of_a_worker_stays_on_its_line() {
-        let item =
-            Json::from(&serde_json::json!({ "kind": "write", "name": "a\nb", "grade": "seen\r" }));
+        let item = Json::from(
+            &serde_json::json!({ "kind": "write", "name": "a\nb", "evidence": "seen\r" }),
+        );
         assert_eq!(effect_text(&item), "write a b (seen )");
         // JavaScript ends a `//` comment at U+2028 and U+2029 too.
         let interface = Interface {

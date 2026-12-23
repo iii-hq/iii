@@ -15,7 +15,7 @@
               "host": "100.96.0.1",
               "port": 49134
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       }

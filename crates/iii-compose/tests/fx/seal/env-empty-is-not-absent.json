@@ -15,7 +15,7 @@
               "env": "API_URL",
               "default": "https://CANARY-default.example"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       }

@@ -16,7 +16,7 @@
               "config": "databases.*.database",
               "default": "./data/iii.db"
             },
-            "grade": "in code"
+            "evidence": "in code"
           },
           {
             "kind": "connect",
@@ -27,7 +27,7 @@
               "host": "localhost",
               "port": 5432
             },
-            "grade": "in code"
+            "evidence": "in code"
           }
         ]
       },
@@ -43,7 +43,7 @@
               "file": null,
               "env": "SOURCE"
             },
-            "grade": "in code"
+            "evidence": "in code"
           }
         ]
       }

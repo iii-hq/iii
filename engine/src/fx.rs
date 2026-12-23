@@ -220,8 +220,8 @@ mod tests {
     fn notes_save() -> Value {
         json!({
             "list": [
-                { "kind": "write", "name": "notes:Notes", "place": { "memory": "notes" }, "grade": "ran" },
-                { "kind": "call", "function": "state::get", "grade": "seen" },
+                { "kind": "write", "name": "notes:Notes", "place": { "memory": "notes" }, "evidence": "ran" },
+                { "kind": "call", "function": "state::get", "evidence": "seen" },
                 { "kind": "read", "name": "state:adapter.config.file_path",
                   "place": { "config": "adapter.config.file_path", "default": "data/state" },
                   "from": { "function": "state::get", "grade": "confirmed" } },

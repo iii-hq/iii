@@ -210,11 +210,11 @@ effects:
 grade: declared · idempotent (stated)
 ```
 
-| Line            | From the function entry                                                                                                                                                                                                    |
-| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The first lines | `description`, else the function id.                                                                                                                                                                                       |
-| `effects:`      | One line per item of `effects`, in the order of the file: `kind`, then `name` or `function`, then `(grade)`, or `(from <function>, <grade>)` for a `from` item. `effects: none` for `[]`; `effects: not known` for `null`. |
-| `grade:`        | `grade`, then ` · <laws> (stated)` when `laws` has a law.                                                                                                                                                                  |
+| Line            | From the function entry                                                                                                                                                                                                         |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The first lines | `description`, else the function id.                                                                                                                                                                                            |
+| `effects:`      | One line per item of `effects`, in the order of the file: `kind`, then `name` or `function`, then `(<evidence>)`, or `(from <function>, <grade>)` for a `from` item. `effects: none` for `[]`; `effects: not known` for `null`. |
+| `grade:`        | `grade`, then ` · <laws> (stated)` when `laws` has a law.                                                                                                                                                                       |
 
 The comment shows the items as the file has them: the generator does not sum effects.
 

@@ -1,6 +1,6 @@
 {
   "worker": "notes",
-  "note": "Written by the boundary test. Each effect comes from a type in the source, or from a call to another worker (`by`: what that function does). name: the worker and the type. grade of an effect: seen (the test saw it), ran (its line ran), in code (its line did not run, or its key has no value in the test). grade of a function: confirmed (the cases ran each line of it, and the test knows the place of each effect), declared (else). laws: what the author states on the registration; no test proves a law. not_reached: the lines of the function that no case ran.",
+  "note": "Written by the boundary test. Each effect comes from a type in the source, or from a call to another worker (`by`: what that function does). name: the worker and the type. evidence of an effect: seen (the test saw it), ran (its line ran), in code (its line did not run, or its key has no value in the test). grade of a function: confirmed (the cases ran each line of it, and the test knows the place of each effect), declared (else). laws: what the author states on the registration; no test proves a law. not_reached: the lines of the function that no case ran.",
   "functions": {
     "start": {
       "effects": []
@@ -15,14 +15,14 @@
           "name": "notes:Notes",
           "type": "Write<Notes>",
           "at": "src/main.rs:69",
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "call",
           "function": "state::get",
           "type": null,
           "at": "src/main.rs:62",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "unknown",
@@ -46,7 +46,7 @@
           "name": "notes:Notes",
           "type": "Read<Notes>",
           "at": "src/main.rs:47",
-          "grade": "ran"
+          "evidence": "ran"
         }
       ],
       "cases": 1,
@@ -65,14 +65,14 @@
           "name": "notes:Notes",
           "type": "Delete<Notes>",
           "at": "src/main.rs:88",
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "call",
           "function": "audit::record",
           "type": null,
           "at": "src/main.rs:90",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "file": "/work/audit.log",
@@ -99,7 +99,7 @@
           "name": "notes:FEED_URL",
           "type": "Get<Feed>",
           "at": "src/main.rs:161",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "write",
@@ -107,7 +107,7 @@
           "name": "notes:Pulled",
           "type": "Write<Pulled>",
           "at": "src/main.rs:174",
-          "grade": "seen"
+          "evidence": "seen"
         }
       ],
       "cases": 2,

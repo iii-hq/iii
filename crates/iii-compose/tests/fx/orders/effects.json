@@ -1,6 +1,6 @@
 {
   "worker": "orders",
-  "note": "Written by the boundary test. Each effect comes from a type in the source, or from a call to another worker (`by`: what that function does). name: the worker and the type. grade of an effect: seen (the test saw it), ran (its line ran), in code (its line did not run, or its key has no value in the test). grade of a function: confirmed (the cases ran each line of it, and the test knows the place of each effect), declared (else). laws: what the author states on the registration; no test proves a law. not_reached: the lines of the function that no case ran. not_seen: what the check did not see; the function is at most declared, also when the cases ran each line of it.",
+  "note": "Written by the boundary test. Each effect comes from a type in the source, or from a call to another worker (`by`: what that function does). name: the worker and the type. evidence of an effect: seen (the test saw it), ran (its line ran), in code (its line did not run, or its key has no value in the test). grade of a function: confirmed (the cases ran each line of it, and the test knows the place of each effect), declared (else). laws: what the author states on the registration; no test proves a law. not_reached: the lines of the function that no case ran. not_seen: what the check did not see; the function is at most declared, also when the cases ran each line of it.",
   "functions": {
     "start": {
       "effects": [
@@ -11,7 +11,7 @@
           "name": "orders:Pg",
           "type": "Connect<Pg>",
           "at": "worker.ts:43",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "write",
@@ -19,7 +19,7 @@
           "name": "orders:Data",
           "type": "Write<Data>",
           "at": "worker.ts:47",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "observe",
@@ -29,7 +29,7 @@
           "args": "{ method: 'POST', path: '/orders' }",
           "type": null,
           "at": "worker.ts:51",
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "function": "http::on-request",
@@ -44,7 +44,7 @@
           "args": "{ method: 'GET', path: '/orders/:id' }",
           "type": null,
           "at": "worker.ts:52",
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "function": "http::on-request",
@@ -78,7 +78,7 @@
           "name": "orders:Orders",
           "type": "Read<Orders>",
           "at": "worker.ts:59",
-          "grade": "seen"
+          "evidence": "seen"
         }
       ],
       "cases": 1,
@@ -105,7 +105,7 @@
           "name": "orders:ShipFast",
           "type": "Get<ShipFast>",
           "at": "worker.ts:65",
-          "grade": "seen"
+          "evidence": "seen"
         }
       ],
       "cases": 1,
@@ -128,7 +128,7 @@
           "name": "orders:Sms",
           "type": "Post<Sms>",
           "at": "worker.ts:72",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "connect",
@@ -137,7 +137,7 @@
           "name": "orders:Smtp",
           "type": "Connect<Smtp>",
           "at": "worker.ts:75",
-          "grade": "in code"
+          "evidence": "in code"
         }
       ],
       "cases": 1,
@@ -163,7 +163,7 @@
           "name": "orders:Fiscal",
           "type": "Post<Fiscal>",
           "at": "worker.ts:83",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "write",
@@ -173,7 +173,7 @@
           "name": "orders:Orders",
           "type": "Write<Orders>",
           "at": "worker.ts:87",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "post",
@@ -182,14 +182,14 @@
           "name": "orders:ShipFast",
           "type": "Post<ShipFast>",
           "at": "worker.ts:88",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "call",
           "function": "notes::save",
           "type": null,
           "at": "worker.ts:85",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "write",
@@ -222,7 +222,7 @@
           "name": "orders:Drafts",
           "type": "Write<Drafts>",
           "at": "worker.ts:94",
-          "grade": "seen"
+          "evidence": "seen"
         }
       ],
       "cases": 1,
@@ -241,7 +241,7 @@
           "name": "orders:Drafts",
           "type": "Read<Drafts>",
           "at": "worker.ts:100",
-          "grade": "ran"
+          "evidence": "ran"
         }
       ],
       "cases": 1,
@@ -260,7 +260,7 @@
           "name": "orders:Export",
           "type": "Write<Export>",
           "at": "worker.ts:106",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "connect",
@@ -269,7 +269,7 @@
           "name": "orders:Sftp",
           "type": "Connect<Sftp>",
           "at": "worker.ts:107",
-          "grade": "seen"
+          "evidence": "seen"
         }
       ],
       "cases": 1,
@@ -291,7 +291,7 @@
           "name": "orders:Drafts",
           "type": "Read<Drafts>",
           "at": "worker.ts:113",
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "delete",
@@ -299,7 +299,7 @@
           "name": "orders:Drafts",
           "type": "Delete<Drafts>",
           "at": "worker.ts:115",
-          "grade": "seen"
+          "evidence": "seen"
         }
       ],
       "cases": 1,
@@ -317,7 +317,7 @@
           "function": "notes::save",
           "type": null,
           "at": "worker.ts:122",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "write",
@@ -335,7 +335,7 @@
           "function": "audit::log",
           "type": null,
           "at": "worker.ts:123",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "file": "/work/audit.log",
@@ -370,7 +370,7 @@
           "function": "notes::get",
           "type": null,
           "at": "worker.ts:129",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "read",
@@ -394,7 +394,7 @@
           "function": "stock::reserve",
           "type": null,
           "at": "worker.ts:134",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "write",
@@ -451,7 +451,7 @@
           "function": "state::set",
           "type": null,
           "at": "worker.ts:142",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "unknown",
@@ -463,7 +463,7 @@
           "function": "state::get",
           "type": null,
           "at": "worker.ts:143",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "unknown",
@@ -489,7 +489,7 @@
           "name": "orders:CARRIER_URL",
           "type": "Post<Carrier>",
           "at": "worker.ts:152",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "post",
@@ -498,14 +498,14 @@
           "name": "orders:Sms",
           "type": "Post<Sms>",
           "at": "worker.ts:158",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "call",
           "function": "notes::save",
           "type": null,
           "at": "worker.ts:157",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "write",
@@ -546,7 +546,7 @@
           "name": "orders:Cache",
           "type": "Connect<Cache>",
           "at": "worker.ts:180",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "write",
@@ -554,7 +554,7 @@
           "name": "orders:HealthLog",
           "type": "Write<HealthLog>",
           "at": "worker.ts:184",
-          "grade": "seen"
+          "evidence": "seen"
         }
       ],
       "cases": 2,
@@ -583,7 +583,7 @@
           "name": "orders:Drafts",
           "type": "Read<Drafts>",
           "at": "worker.ts:191",
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "write",
@@ -593,7 +593,7 @@
           "name": "orders:Orders",
           "type": "Write<Orders>",
           "at": "worker.ts:197",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "post",
@@ -603,14 +603,14 @@
           "name": "orders:CARRIER_URL",
           "type": "Post<Carrier>",
           "at": "worker.ts:199",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "call",
           "function": "stock::reserve",
           "type": null,
           "at": "worker.ts:193",
-          "grade": "seen"
+          "evidence": "seen"
         },
         {
           "kind": "write",

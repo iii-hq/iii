@@ -14,7 +14,7 @@
             "place": {
               "folder": "/srv/data"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       },
@@ -29,7 +29,7 @@
             "place": {
               "file": "/srv/data/out.log"
             },
-            "grade": "seen"
+            "evidence": "seen"
           },
           {
             "kind": "read",
@@ -37,7 +37,7 @@
             "place": {
               "file": "/srv/data/out.log"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       }

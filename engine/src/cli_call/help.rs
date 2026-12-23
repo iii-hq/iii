@@ -323,22 +323,21 @@ fn effects_md(meta: &Value) -> Option<String> {
         md.push_str("\n  *(no effects)*\n");
         return Some(md);
     };
-    md.push_str("|:-:|:-:|:-:|:-:|\n|kind|on|grade|from|\n|:-|:-|:-|:-|\n");
+    md.push_str("|:-:|:-:|:-:|:-:|\n|kind|on|evidence|from|\n|:-|:-|:-|:-|\n");
     for item in list {
         // A resource or a host has a `name`; a call names its `function`.
         let on = item.get("name").or_else(|| item.get("function"));
+        // An item of a called function has no evidence: `from` has that function and its grade.
         let from = item.get("from");
-        // An item of a called function has the grade of that function.
-        let grade = item
-            .get("grade")
-            .or_else(|| from.and_then(|from| from.get("grade")));
+        let grade = from.and_then(|from| from.get("grade"));
+        let grade = grade.map(|grade| format!(" ({})", text(Some(grade))));
         let from = from.and_then(|from| from.get("function"));
         md.push_str(&format!(
             "|{}|`{}`|{}|{}|\n",
             text(item.get("kind")),
             text(on),
-            text(grade),
-            from.map(|from| format!("`{}`", text(Some(from))))
+            text(item.get("evidence")),
+            from.map(|from| format!("`{}`{}", text(Some(from)), grade.unwrap_or_default()))
                 .unwrap_or_default(),
         ));
     }
@@ -633,8 +632,8 @@ mod tests {
             "function_id": "notes::save",
             "effects": {
                 "list": [
-                    { "kind": "write", "name": "notes:Notes", "grade": "ran" },
-                    { "kind": "call", "function": "state::get", "grade": "seen" },
+                    { "kind": "write", "name": "notes:Notes", "evidence": "ran" },
+                    { "kind": "call", "function": "state::get", "evidence": "seen" },
                     { "kind": "read", "name": "state:file_path",
                       "from": { "function": "state::get", "grade": "confirmed" } }
                 ],
@@ -647,11 +646,11 @@ mod tests {
             help.contains("**Effects:** grade `confirmed` · idempotent, commutative (stated)"),
             "{help}"
         );
-        assert!(help.contains("|kind|on|grade|from|"), "{help}");
+        assert!(help.contains("|kind|on|evidence|from|"), "{help}");
         assert!(help.contains("|write|`notes:Notes`|ran||"), "{help}");
         assert!(help.contains("|call|`state::get`|seen||"), "{help}");
         assert!(
-            help.contains("|read|`state:file_path`|confirmed|`state::get`|"),
+            help.contains("|read|`state:file_path`||`state::get` (confirmed)|"),
             "{help}"
         );
 
@@ -737,7 +736,7 @@ mod tests {
     fn worker_controlled_effects_are_sanitized() {
         let meta = json!({
             "effects": {
-                "list": [{ "kind": "write\u{1b}[31m", "name": "a|b\nc", "grade": "ran" }],
+                "list": [{ "kind": "write\u{1b}[31m", "name": "a|b\nc", "evidence": "ran" }],
                 "grade": "con\u{202e}firmed",
                 "laws": ["idem\u{7f}potent"]
             }

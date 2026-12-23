@@ -15,7 +15,7 @@
               "file": "/srv/x",
               "env": "LOG"
             },
-            "grade": "seen"
+            "evidence": "seen"
           },
           {
             "kind": "write",
@@ -24,7 +24,7 @@
               "folder": "/srv/x",
               "config": "cache.dir"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       }

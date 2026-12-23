@@ -15,7 +15,7 @@
               "config": "svc",
               "default": "http://CANARY.example"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       }

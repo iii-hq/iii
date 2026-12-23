@@ -26,7 +26,7 @@
           "place": {
             "memory": "stock"
           },
-          "grade": "in code"
+          "evidence": "in code"
         }
       ]
     },
@@ -46,7 +46,7 @@
             "host": "api.supplier.example",
             "port": 443
           },
-          "grade": "seen"
+          "evidence": "seen"
         }
       ]
     },
@@ -64,12 +64,12 @@
           "place": {
             "memory": "stock"
           },
-          "grade": "ran"
+          "evidence": "ran"
         },
         {
           "kind": "call",
           "function": "audit::log",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "write",
@@ -104,7 +104,7 @@
         {
           "kind": "call",
           "function": "stock::on-reserved",
-          "grade": "in code"
+          "evidence": "in code"
         },
         {
           "kind": "read",

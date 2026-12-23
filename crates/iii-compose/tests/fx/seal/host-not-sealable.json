@@ -14,7 +14,7 @@
             "place": {
               "env": "H1"
             },
-            "grade": "seen"
+            "evidence": "seen"
           },
           {
             "kind": "get",
@@ -22,7 +22,7 @@
             "place": {
               "env": "H2"
             },
-            "grade": "seen"
+            "evidence": "seen"
           },
           {
             "kind": "get",
@@ -31,7 +31,7 @@
               "host": "CANARY_host.example",
               "port": 80
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       }

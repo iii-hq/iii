@@ -73,6 +73,10 @@ effect on a table of a host is at most `declared`, and the list says why in
 - `generate/`: the grade in the comments of the two functions, and the hash of
   `orders/interface.json`.
 
+Later the `grade` of an item became `evidence`, in each file with an item (also
+in `seal/` and in `project.json`), and the `note` of the lists says so. The hash
+of each interface in `generate/` is new.
+
 The live check of `state` writes the bytes of `state/interface.json`.
 
 ## How to make them again

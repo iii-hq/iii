@@ -15,7 +15,7 @@
               "file": null,
               "config": "buckets.*.credentials_file"
             },
-            "grade": "in code"
+            "evidence": "in code"
           }
         ]
       }

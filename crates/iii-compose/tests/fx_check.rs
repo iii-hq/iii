@@ -1279,7 +1279,7 @@ async fn a_relative_path_starts_at_the_folder_of_the_file_a_link_names() {
 // ---------------------------------------------------------------------------
 
 /// The SHA-256 of the golden `interface.json` of `state`: no test changes it.
-const STATE_GOLDEN: &str = "327d180fac57d498de8363db99c3919e26c6443abb7504a93474f4229411b690";
+const STATE_GOLDEN: &str = "55f687325a5611f4099674cf87f859ba8873b3eecb1f2a89dc5e970053837a65";
 
 /// A bench that must not run: a relinked check runs no case and starts no VM.
 struct NoRun;
@@ -1773,6 +1773,29 @@ async fn a_second_owner_that_does_not_read_runs_the_cases() {
     let mut text = std::fs::read_to_string(&compose).expect("compose");
     text.push_str("  other:\n    worker: path://./other\n");
     std::fs::write(&compose, text).expect("compose");
+    assert_runs_the_cases(&compose).await;
+}
+
+/// A file of a test version has `grade` for `evidence`. The check writes such a file again, and
+/// does not copy the old name from the file of another worker.
+#[tokio::test]
+async fn a_file_with_the_old_name_of_evidence_runs_the_cases() {
+    let root = tempfile::tempdir().expect("root");
+    let (compose, orders, text) = relink_project(root.path(), "");
+    let old = |text: &str| {
+        let old = text.replace("\"evidence\": ", "\"grade\": ");
+        assert_ne!(old, text);
+        old
+    };
+    let notes = root.path().join("notes/interface.json");
+    let called = std::fs::read_to_string(&notes).expect("notes");
+    std::fs::write(&notes, old(&called)).expect("notes");
+    let result = run(&NoRun, &verify("./orders"), &project_place(&compose))
+        .await
+        .expect("relinked");
+    assert_eq!(result["stale"], false, "{}", result["diff"]);
+
+    std::fs::write(orders.join("interface.json"), old(&text)).expect("the file");
     assert_runs_the_cases(&compose).await;
 }
 

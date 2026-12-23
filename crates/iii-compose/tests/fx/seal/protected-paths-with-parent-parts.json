@@ -14,7 +14,7 @@
             "place": {
               "file": "/home/op/secrets.env"
             },
-            "grade": "seen"
+            "evidence": "seen"
           },
           {
             "kind": "read",
@@ -22,7 +22,7 @@
             "place": {
               "file": ".env"
             },
-            "grade": "seen"
+            "evidence": "seen"
           }
         ]
       }

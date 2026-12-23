@@ -528,6 +528,10 @@ fn unknown(function: &str) -> Obj {
     fx_obj! { "kind" => "unknown", "function" => function }
 }
 
+/// The keys that an item has only in the entry of its own function: `evidence`, and `grade`, its
+/// name in the test versions of iii fx.
+pub(super) const OWN_KEYS: [&str; 2] = ["evidence", "grade"];
+
 /// What a function does, from its entry in an `interface.json`. An item of
 /// another function (`by`, or `from` in the plan format) is part of it: the
 /// list names the called function in its own `by`.
@@ -542,7 +546,8 @@ pub fn effects_from(entry: &Obj) -> Vec<Obj> {
         .map(|effect| {
             flat(effect)
                 .into_iter()
-                .filter(|(key, _)| !["grade", "by", "from"].contains(&key.as_str()))
+                .filter(|(key, _)| !["by", "from"].contains(&key.as_str()))
+                .filter(|(key, _)| !OWN_KEYS.contains(&key.as_str()))
                 .collect()
         })
         .collect();
@@ -1113,8 +1118,8 @@ mod tests {
                         {"kind": "call", "function": "state::set", "grade": "seen"},
                         {"kind": "unknown", "function": "state::set", "by": "state::set"}]},
                     {"id": "audit::plan", "effects": [
-                        {"kind": "write", "name": "audit:Log", "place": {"file": "/work/audit.log"}, "grade": "seen"},
-                        {"kind": "call", "function": "state::set", "grade": "seen"},
+                        {"kind": "write", "name": "audit:Log", "place": {"file": "/work/audit.log"}, "evidence": "seen"},
+                        {"kind": "call", "function": "state::set", "evidence": "seen"},
                         {"kind": "unknown", "function": "state::set",
                          "from": {"function": "state::set", "grade": "unknown"}}]},
                     {"id": "audit::blind", "effects": null}]}"#,
