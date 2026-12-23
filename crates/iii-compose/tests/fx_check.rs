@@ -1599,6 +1599,40 @@ fn project_place(compose: &Path) -> Place {
     }
 }
 
+/// A relink starts no worker, so it does not need the line that boots its VM.
+#[tokio::test]
+async fn a_relink_does_not_read_the_line_of_a_vm() {
+    let root = tempfile::tempdir().expect("root");
+    let (compose, orders, text) = relink_project(root.path(), "");
+    let plain = std::fs::read_to_string(&compose).expect("compose");
+    for (worker, after, line) in [
+        ("orders", "", "iii call sandbox::start worker=orders"),
+        (
+            "orders",
+            "",
+            "iii call sandbox::start worker=orders mounts=[]",
+        ),
+        ("orders", "", "exec iii call sandbox::start worker=orders"),
+        (
+            "notes",
+            "orders",
+            "iii call sandbox::start worker=notes mounts=[]",
+        ),
+    ] {
+        let entry = format!("    worker: path://./{worker}\n");
+        let more = format!("{entry}    start_after: [{after}]\n    scripts: {{run: \"{line}\"}}\n");
+        assert_eq!(plain.matches(&entry).count(), 1);
+        std::fs::write(&compose, plain.replace(&entry, &more)).expect("compose");
+        let result = run(&NoRun, &verify("./orders"), &project_place(&compose))
+            .await
+            .unwrap_or_else(|error| panic!("{line}: {error}"));
+        assert_eq!(result["relinked"], true, "{line}: {result}");
+        assert_eq!(result["stale"], false, "{line}: {result}");
+        let now = std::fs::read_to_string(orders.join("interface.json")).expect("the file");
+        assert_eq!(now, text, "{line}");
+    }
+}
+
 /// `notes::save` is `declared` in the file of `notes` now.
 fn notes_save_declared(root: &Path) {
     let file = root.join("notes/interface.json");

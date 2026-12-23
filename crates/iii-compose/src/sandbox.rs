@@ -118,7 +118,7 @@ pub fn build_line(key: &str) -> String {
 
 /// The words of the first command `sh` runs out of `command`, with single and double quotes and
 /// backslashes taken away and comments left out; enough for the `key=value` arguments of an
-/// `iii call` line. An unquoted newline, `;`, `&` or `|` ends that command; the `&` of a
+/// `iii call` line. An unquoted newline, `;`, `&` or `|` ends that command; the `&` or `|` of a
 /// redirection does not.
 pub(crate) fn shell_words(command: &str) -> Vec<String> {
     shell_scan(command).0
@@ -127,6 +127,11 @@ pub(crate) fn shell_words(command: &str) -> Vec<String> {
 /// [`shell_words`] of `command`, and whether `sh` replaces a part of them: a `$` or a backquote
 /// that no single quote or backslash protects.
 fn shell_scan(command: &str) -> (Vec<String>, bool) {
+    fn end(tokens: &mut Vec<(String, bool)>, word: &mut String, on: &mut bool, quoted: &mut bool) {
+        if std::mem::take(on) {
+            tokens.push((std::mem::take(word), std::mem::take(quoted)));
+        }
+    }
     let mut replaced = false;
     // Each word, and whether any of it was quoted or escaped: only an unquoted word can be a
     // redirection.
@@ -169,18 +174,27 @@ fn shell_scan(command: &str) -> (Vec<String>, bool) {
                     word.extend(next);
                 }
             },
-            // A redirection (`2>&1`, `>&2`, `<&0`, `&>file`) is part of the command: its `&`
-            // ends nothing.
-            '&' if word.ends_with(['>', '<']) || chars.clone().next() == Some('>') => {
+            // A redirection (`2>&1`, `>&2`, `<&0`, `>|file`, `&>file`) is part of the command: its
+            // `&` or `|` ends nothing.
+            '&' | '|' if !quoted && word.ends_with(['>', '<']) => word.push(c),
+            '&' if chars.clone().next() == Some('>') => {
+                end(&mut tokens, &mut word, &mut in_word, &mut quoted);
                 in_word = true;
                 word.push('&');
             }
-            '\n' | ';' | '&' | '|' => break,
-            c if c.is_whitespace() => {
-                if std::mem::take(&mut in_word) {
-                    tokens.push((std::mem::take(&mut word), std::mem::take(&mut quoted)));
+            // It ends the word before it, but for its own number or `&`.
+            '<' | '>' => {
+                let own = word == "&"
+                    || word.chars().all(|c| c.is_ascii_digit())
+                    || redirection(&word) == Some("");
+                if quoted || !own {
+                    end(&mut tokens, &mut word, &mut in_word, &mut quoted);
                 }
+                in_word = true;
+                word.push(c);
             }
+            '\n' | ';' | '&' | '|' => break,
+            c if c.is_whitespace() => end(&mut tokens, &mut word, &mut in_word, &mut quoted),
             // A `#` that starts a word starts a comment, to the end of its line, which ends the
             // command.
             '#' if !in_word => break,
@@ -191,9 +205,7 @@ fn shell_scan(command: &str) -> (Vec<String>, bool) {
             }
         }
     }
-    if in_word {
-        tokens.push((word, quoted));
-    }
+    end(&mut tokens, &mut word, &mut in_word, &mut quoted);
     // A redirection and its operand are no arguments: `> worker=log` names a file.
     let mut words = Vec::with_capacity(tokens.len());
     let mut tokens = tokens.into_iter();
@@ -209,15 +221,15 @@ fn shell_scan(command: &str) -> (Vec<String>, bool) {
     (words, replaced)
 }
 
-/// What follows the operator when `word` starts with a redirection (`>`, `>>`, `<`, `<<`, `&>`,
-/// with a descriptor number before it): the attached operand, `""` when the next word is it.
+/// What follows the operator when `word` starts with a redirection (`>`, `>>`, `>|`, `<`, `<<`,
+/// `&>`, with a descriptor number before it): the attached operand, `""` when the next word is it.
 fn redirection(word: &str) -> Option<&str> {
     let rest = word.trim_start_matches(|c: char| c.is_ascii_digit());
     let rest = rest
         .strip_prefix('&')
         .filter(|rest| rest.starts_with('>'))
         .unwrap_or(rest);
-    let operator = [">>", "<<", ">", "<"]
+    let operator = [">>", "<<", ">|", ">", "<"]
         .into_iter()
         .find(|operator| rest.starts_with(operator))?;
     Some(&rest[operator.len()..])
@@ -264,17 +276,35 @@ fn call_worker(command: &str) -> Option<serde_json::Value> {
     })
 }
 
-/// Whether `command` runs `iii` with `sandbox::start`, in any form: also one that is no
-/// [`is_sandbox_run`], which Compose runs on the host as it is.
+/// Whether `command` calls `sandbox::start`, in any form that `sh` runs: also in quotes
+/// (`sh -c '...'`), with another path to `iii`, or with a variable in its place. The words of a
+/// comment do not count.
 pub(crate) fn calls_sandbox_start(command: &str) -> bool {
-    let named = command.contains(contract::SANDBOX_START)
-        || shell_words(command)
-            .iter()
-            .any(|word| word == contract::SANDBOX_START);
-    named
-        && command
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|word| word == "iii")
+    let ends_word = |c: char| c.is_whitespace() || ";&|()<>`".contains(c);
+    let (mut text, mut quote) = (String::new(), None);
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' if quote.is_none() => quote = Some(c),
+            c if quote == Some(c) => quote = None,
+            '\\' if quote != Some('\'') => text.extend(chars.next().filter(|c| *c != '\n')),
+            '#' if quote.is_none() && text.chars().next_back().is_none_or(ends_word) => {
+                chars.by_ref().find(|c| *c == '\n');
+                text.push('\n');
+            }
+            c => text.push(c),
+        }
+    }
+    // `call`, or a variable that can hold it, before the function.
+    let (mut called, mut before) = (false, "");
+    for word in text.split(ends_word).filter(|word| !word.is_empty()) {
+        if word == contract::SANDBOX_START && (called || before.contains('$')) {
+            return true;
+        }
+        called |= word == "call";
+        before = word;
+    }
+    false
 }
 
 /// What the guest of container `key` runs for its [`is_sandbox_run`] line, with the arguments as
