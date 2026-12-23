@@ -133,6 +133,9 @@ function paint(functions, length) {
 // does not prove that its line ran.
 const CLOSES = /[)\]};,]/
 
+// Code after a comment on its line is code: `/* c8 ignore next */ save()`.
+const afterComments = (code) => code.replace(/^\s*((\/\*|\*+\s).*?\*\/\s*|\*+\/\s*)*/, '')
+
 // A line ran when its first code did, or a function that starts on it (`starts`:
 // the offset of each function). A count of a later character proves nothing:
 // after a `return` in an `if`, V8 gives 0 to the code only up to the next `??`,
@@ -144,8 +147,7 @@ function lines(text, counts, starts = []) {
   text.split('\n').forEach((line, i) => {
     const code = line.trim()
     // A `*` starts a line of a block comment, not a generator method (`*items() {`).
-    // Code after a comment on its line is code: `/* c8 ignore next */ save()`.
-    const bare = code.replace(/^((\/\*|\*+\s).*?\*\/\s*|\*+\/\s*)+/, '')
+    const bare = afterComments(code)
     const skip = !bare || /^(\/\/|\/\*|\*+(\s|\/|$))/.test(bare) || /^[\])};,\s]+$/.test(bare)
     if (!skip) {
       let min = Infinity
@@ -175,7 +177,8 @@ function lines(text, counts, starts = []) {
 // there is no code of it to run, and it is left out.
 function mappedLines(text, counts, map, starts) {
   const code = text.split('\n')
-  const isCode = ([, line, column]) => /\S/.test(code[line]?.[column] ?? '') && !CLOSES.test(code[line][column])
+  const first = code.map((line) => line.length - afterComments(line).length)
+  const isCode = ([, line, column]) => /\S/.test(code[line]?.[column] ?? '') && !CLOSES.test(code[line][column]) && column >= first[line]
   const order = (a, b) => a[1] - b[1] || a[2] - b[2]
   const least = (from, to) => counts.slice(from, to).reduce((a, b) => Math.min(a, b), Infinity)
   const copies = new Map()

@@ -1932,16 +1932,17 @@ fn v8_has_the_line_after_a_return_that_did_not_run() {
 }
 
 /// The same with the text of a loader: the count after the `??` is no proof. A
-/// place ran in part when its first character ran. In a later call, only the
-/// arrow at the end of line 1 runs.
+/// place ran in part when its first character ran, and a place in a comment
+/// before the code proves nothing. In a later call, only the arrow at the end of
+/// line 1 runs.
 #[test]
 #[ignore = "needs node on PATH"]
 fn v8_summary_reads_the_first_place_of_a_line() {
     let (run, file, _) = loader_run("v8-first-place");
-    let text = "f(() => {\n  keep(a, b ?? c, d)\n})\nn?.f(1)\n";
+    let text = "f(() => {\n  keep(a, b ?? c, d)\n})\nn?.f(1)\n/* c */ put(2)\n";
     fs::write(&file, text).unwrap();
-    // Each line at its start, and lines 1 and 2 also at `() =>` and `d`.
-    let map = map_of(&file, text, ";AAAA,EAAE;EACA,gBAAgB;AAClB;AACA");
+    // Each line at its start, and lines 1, 2 and 5 also at `() =>`, `d` and `put`.
+    let map = map_of(&file, text, ";AAAA,EAAE;EACA,gBAAgB;AAClB;AACA;AACA,QAAQ");
     let v8 = with_map(&format!("'use strict'\n{text}"), &map);
     let at = |part: &str| v8.find(part).unwrap();
     let mut report = serde_json::json!({ "result": [{
@@ -1951,6 +1952,7 @@ fn v8_summary_reads_the_first_place_of_a_line() {
             { "ranges": [
                 { "startOffset": 0, "endOffset": v8.len(), "count": 1 },
                 { "startOffset": at("?.f"), "endOffset": at("?.f") + 3, "count": 0 },
+                { "startOffset": at("put"), "endOffset": at("put") + 6, "count": 0 },
             ] },
             { "ranges": [
                 { "startOffset": at("() =>"), "endOffset": at("})") + 1, "count": 1 },
@@ -1960,7 +1962,7 @@ fn v8_summary_reads_the_first_place_of_a_line() {
     }]});
     let (snapshot, notes) = v8_next(&run, &report);
     assert!(notes.is_empty(), "{notes:?}");
-    assert_eq!(numbers(&snapshot.total["store.ts"].not_run), [2]);
+    assert_eq!(numbers(&snapshot.total["store.ts"].not_run), [2, 5]);
     assert_eq!(numbers(&snapshot.total["store.ts"].partly), [4]);
     let functions = report["result"][0]["functions"].as_array_mut().unwrap();
     functions.remove(0);
