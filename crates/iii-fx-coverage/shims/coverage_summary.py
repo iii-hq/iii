@@ -50,22 +50,25 @@ other_file = f"{state}/other-text"
 other = {json.loads(line) for line in open(other_file)} if os.path.exists(other_file) else set()
 greenlets = os.path.exists(f"{state}/greenlets")
 if greenlets:
-    result["notes"] = ["the worker has greenlets (gevent, eventlet, SQLAlchemy) on a Python before 3.12, "
-                       "so the check does not know which lines ran; use Python 3.12 or later"]
+    result["notes"] = ["the worker has greenlets (gevent, eventlet, SQLAlchemy) from a folder that Python "
+                       "does not have at its start, or on a Python before 3.12, so the check does not know "
+                       "which lines ran; install them in the environment of the worker, with Python 3.12 or later"]
 
 
 def idle_lines(text):
-    # The lines with only `...` or a text as their code, as in a Protocol: it does nothing.
+    # The lines with only `...` or a text as their code, as in a Protocol: it does
+    # nothing. Not `case x if save(x): ...`, and not `except kinds(): ...`.
     lines = {}
+    names = (ast.Constant, ast.Name, ast.Attribute, ast.Tuple)
     for node in ast.walk(ast.parse(text)):
-        if isinstance(node, ast.stmt):
-            idle = isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
+        if isinstance(node, (ast.stmt, ast.expr)):
+            idle = isinstance(node, names) or isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
             lines[node.lineno] = lines.get(node.lineno, True) and idle
     return {line for line, idle in lines.items() if idle}
 
 
 for file, data in files.items():
-    changed = os.path.join(root, file) in other
+    changed = file in other
     if changed:
         result.setdefault("notes", []).append(
             f"{file}: an import hook changes the code of this file, "

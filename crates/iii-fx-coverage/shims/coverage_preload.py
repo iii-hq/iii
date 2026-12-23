@@ -1,16 +1,24 @@
 import importlib.util, json, os, signal, sys, coverage
 _state = os.environ["III_FX_COVERAGE_STATE"]
 _pids = os.environ["III_FX_COVERAGE_PIDS"]
-_root = os.environ["III_FX_COVERAGE_ROOT"]
+_root = os.path.realpath(os.environ["III_FX_COVERAGE_ROOT"])
+# A trace function gives lines of a greenlet (gevent, eventlet, SQLAlchemy) to
+# the file of another one. The core on sys.monitoring (Python 3.12) does not,
+# but it has no branches before Python 3.14. With greenlets that are not found
+# here (the worker adds their folder later), or before 3.12, no line is proof.
+_monitoring = hasattr(sys, "monitoring")
+_greenlets = _monitoring and importlib.util.find_spec("greenlet") is not None
 def _places(code):
     lines = getattr(code, "co_linetable", None) or code.co_lnotab
     return [code.co_firstlineno, code.co_code, lines, *(_places(c) for c in code.co_consts if hasattr(c, "co_code"))]
 # Each module that runs. An import hook can change the text of a file: then the
 # lines that run are not the lines of the file, and the summary leaves it out.
 def _check(event, args):
+    if event == "import" and args[0].endswith("._greenlet") and not _greenlets:
+        open(f"{_state}/greenlets", "w").close()
     if event != "exec" or not hasattr(args[0], "co_filename"):
         return
-    file = args[0].co_filename
+    file = os.path.realpath(args[0].co_filename)  # as coverage.py names it
     if not file.startswith(_root + "/") or "/site-packages/" in file:
         return
     try:
@@ -20,17 +28,11 @@ def _check(event, args):
         same = False
     if not same:
         with open(f"{_state}/other-text", "a") as out:
-            out.write(json.dumps(file) + "\n")
+            out.write(json.dumps(os.path.relpath(file, _root)) + "\n")
 sys.addaudithook(_check)
 # No setting of the worker for coverage.py is in effect (`omit`, `exclude_also`,
 # a plugin): it can take a line out. Each process has its own data file: the
 # first save of a process removes the file of that name.
-#
-# A trace function gives lines of a greenlet (gevent, eventlet, SQLAlchemy) to
-# the file of another one. The core on sys.monitoring (Python 3.12) does not,
-# but it has no branches before Python 3.14. Before 3.12, no line is proof.
-_monitoring = hasattr(sys, "monitoring")
-_greenlets = _monitoring and importlib.util.find_spec("greenlet") is not None
 _cov = coverage.Coverage(data_file=f"{_state}/coverage.data", data_suffix=True, config_file=False,
                          branch=not _greenlets, source=[_root])
 if _greenlets:
@@ -41,8 +43,6 @@ _n = [0]
 os.makedirs(_pids, exist_ok=True)
 open(f"{_pids}/{os.getpid()}", "w").close()
 def _snapshot(signum, frame):
-    if not _monitoring and "greenlet" in sys.modules:
-        open(f"{_state}/greenlets", "w").close()
     _cov.save()
     _n[0] += 1
     _cov.switch_context(f"{os.getpid()}.{_n[0]}")
