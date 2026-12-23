@@ -79,12 +79,15 @@ const lengthsOf = (text) => text.split(/[\n\u2028\u2029]/).map((line) => line.le
 //            != file, no such map                                 no line is proof
 function textOf(script, cached, text) {
   const lengths = cached?.lineLengths
+  const end = script.functions.find((f) => !f.functionName && f.ranges[0].startOffset === 0)?.ranges[0].endOffset
   if (!lengths) {
-    const whole = script.functions.find((f) => !f.functionName && f.ranges[0].startOffset === 0)
-    if (!whole) return undefined
+    if (end === undefined) return undefined
     const stripped = `${text}\n\n//# sourceURL=${script.url}`
-    return [text.length, stripped.length].includes(whole.ranges[0].endOffset) ? { length: text.length } : null
+    return [text.length, stripped.length].includes(end) ? { length: text.length } : null
   }
+  // A file can be two scripts (tsx has a text for `import` and one for `require`):
+  // Node gives one map, the one of the last.
+  if (end !== undefined && end !== lengths.reduce((all, length) => all + length + 1, -1)) return null
   if (`${lengths}` === `${lengthsOf(text)}`) return { length: text.length }
   const { data } = cached
   const own = data?.sourcesContent?.findIndex((content) => content?.replace(/^\uFEFF/, '') === text) ?? -1

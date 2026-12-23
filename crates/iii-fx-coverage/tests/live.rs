@@ -1512,12 +1512,18 @@ fn v8_summary_has_no_line_of_a_text_that_it_does_not_know() {
         fs::write(&url[7..], &text).unwrap();
         report["source-map-cache"][url]["data"]["sourcesContent"][0] = text.into();
     };
+    // The map is of another script of the same file.
+    let script = |report: &mut serde_json::Value, _: &str| {
+        let range = &mut report["result"][0]["functions"][0]["ranges"][0];
+        range["endOffset"] = (range["endOffset"].as_u64().unwrap() + 1).into();
+    };
     type Change<'a> = &'a dyn Fn(&mut serde_json::Value, &str);
     for (name, change) in [
         ("none", &none as Change),
         ("other", &other),
         ("missing", &missing),
         ("separator", &separator),
+        ("script", &script),
     ] {
         let (run, file, text) = loader_run("v8-no-map");
         let mut report = loader_report("tsx", &file, &text);
@@ -1565,13 +1571,7 @@ fn v8_summary_reads_a_line_with_no_place_by_the_text_around_it() {
     });
     let (snapshot, notes) = v8_next(&run, &report);
     assert!(notes.is_empty(), "{notes:?}");
-    assert_eq!(
-        snapshot.last["store.ts"]
-            .iter()
-            .copied()
-            .collect::<Vec<_>>(),
-        [1, 5]
-    );
+    assert_eq!(snapshot.last["store.ts"], [1, 5]);
     assert_eq!(numbers(&snapshot.total["store.ts"].not_run), [2, 3]);
 }
 

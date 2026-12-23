@@ -53,8 +53,8 @@ static SKIP_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(//|/\*|\*+(\s|/|$)|#)|^[\])};,]+$").expect("SKIP_LINE"));
 
 /// The effect types of a worker (fx.ts, fx.py, fx/fx.go, src/fx.rs) and the
-/// generated bindings. They are what the iii SDK would export, so the coverage
-/// leaves them out.
+/// generated bindings, as the demo had them: validate.py left them out by name.
+/// The check does not: a worker can have code of its own with such a name.
 static FX_FILE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(^|/)(fx|workers)(/|\.\w+$)").expect("FX_FILE"));
 
