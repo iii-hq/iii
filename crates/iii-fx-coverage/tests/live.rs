@@ -1661,14 +1661,15 @@ fn v8_summary_has_no_note_for_a_file_with_only_types() {
     assert_eq!(snapshot.total["store.ts"], Default::default());
 }
 
-/// A `)` or a `,` after a call that did not run does not prove its line.
+/// A `)` or a `,` after a call that did not run does not prove its line. A line
+/// with only such characters, as `] })`, is no line of code.
 #[test]
 #[ignore = "needs node on PATH"]
 fn v8_summary_does_not_count_what_only_closes_a_call() {
     let run = Run::empty("v8-closes");
     run.prepare(Tool::V8);
     let file = run.path("work/x.js");
-    let text = "list.map((x) =>\n  put(x),\n)\nif (a) {\n  b()\n} else {\n  c()\n}\n";
+    let text = "list.map((x) =>\n  put(x),\n)\nif (a) {\n  b()\n} else {\n  c()\n}\nd({ e: [\n  1,\n] })\n";
     fs::write(&file, text).unwrap();
     let at = |part: &str| text.find(part).unwrap();
     let not = |from: usize, to: usize| serde_json::json!({ "ranges": [{ "startOffset": from, "endOffset": to, "count": 0 }] });
@@ -1681,6 +1682,6 @@ fn v8_summary_does_not_count_what_only_closes_a_call() {
         ],
     }]});
     let (snapshot, _) = v8_next(&run, &report);
-    assert_eq!(snapshot.last["x.js"], [1, 4, 6, 7]);
+    assert_eq!(snapshot.last["x.js"], [1, 4, 6, 7, 9, 10]);
     assert_eq!(numbers(&snapshot.total["x.js"].not_run), [2, 5]);
 }
