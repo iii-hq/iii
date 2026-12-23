@@ -588,7 +588,15 @@ fn generate(project: &Project) -> Vec<Value> {
     let mut written = strings(&first["written"]);
     written.sort();
     assert_eq!(written, LIBRARY, "the files of the library: {first}");
-    assert_eq!(first["warnings"], json!([]), "{first}");
+    // The `source` of a worker now has its settings, as `ui/package.json`. Only this version of iii
+    // can write `state/interface.json` of iii-hq/workers with them, so the file there can be older.
+    let older = "../workers/state/interface.json is older than the source of `state`. \
+                 `iii call fx::check path=../workers/state` writes it again.";
+    let mut warnings = strings(&first["warnings"]);
+    if let Some(at) = warnings.iter().position(|warning| warning == older) {
+        warnings.remove(at);
+    }
+    assert_eq!(warnings, Vec::<String>::new(), "{first}");
     assert_eq!(first["workers"], json!(["state"]), "{first}");
     let installs = first["installs"].as_array().expect("installs").clone();
     let mut seen: Vec<(String, String, String)> = installs
