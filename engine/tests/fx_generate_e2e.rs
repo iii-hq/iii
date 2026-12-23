@@ -28,7 +28,7 @@
 //!   microVMs (KVM or HVF).
 //!
 //! - `III_FX_E2E_WORKERS`: a checkout of iii-hq/workers at `feat/effects`. The
-//!   test copies `state` and the crates it reads, and writes nothing there.
+//!   test copies `state` and `crates`, and writes nothing there.
 //! - `III_E2E_SANDBOX_LIBKRUN` (VM test): a `sandbox-libkrun` binary that mounts
 //!   `/worker-clients`, as in `compose_sandbox_e2e`. `fx::check` uses it too.
 //! - `III_FX_SANDBOX_HOME` (VM test): as for `fx::check`.
@@ -76,9 +76,6 @@ const LIBRARY: [&str; 6] = [
 /// The install line of the result, the same for both workers.
 const INSTALL: &str = "npm install ../../worker-clients/javascript";
 const WORKERS: [&str; 2] = ["orders-a", "orders-b"];
-/// The crates of iii-hq/workers that `state` reads: its path dependencies, and
-/// `config-client`, a module of it through `#[path]`.
-const STATE_CRATES: [&str; 4] = ["config-client", "console-ui", "native-ui", "worker-paths"];
 /// The UI files that the build of `state` embeds. The test does not build the UI.
 const STATE_UI: [&str; 2] = ["page.js", "styles.css"];
 /// The native app files that the build of `state` embeds, with their stand-ins.
@@ -229,18 +226,13 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
-/// `state` and the crates it reads, copied to `<to>/workers`, and built. Its
+/// `state` and the shared crates, copied to `<to>/workers`, and built. Its
 /// program is `<state>/state`, the start of the compose file and of the check.
 /// Returns the `state` folder.
 fn build_state(workers: &Path, to: &Path) -> PathBuf {
     let copy = to.join("workers");
     copy_tree(&workers.join("state"), &copy.join("state"));
-    for name in STATE_CRATES {
-        copy_tree(
-            &workers.join("crates").join(name),
-            &copy.join("crates").join(name),
-        );
-    }
+    copy_tree(&workers.join("crates"), &copy.join("crates"));
     let toolchain = workers.join("rust-toolchain.toml");
     if toolchain.is_file() {
         std::fs::copy(&toolchain, copy.join("rust-toolchain.toml")).expect("rust-toolchain.toml");
